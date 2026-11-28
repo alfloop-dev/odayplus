@@ -95,6 +95,15 @@ describe("Assignment, SLA, Transfer, Pause, Escalation & Conflict Suite (ODP-INT
       expect(html).not.toContain(record.ownerSubjectId);
     });
 
+    it("offers initial assignment only through the explicit callback on an ownerless UNASSIGNED record", () => {
+      const record = { ...sampleIntakeRecord, assignmentStatus: "UNASSIGNED", owner: null, ownerSubjectId: null };
+      expect(renderToString(<AssignmentSlaSummary record={record} />)).not.toContain("asg-btn-assign");
+      const html = renderToString(<AssignmentSlaSummary record={record} busy onOpenAssign={vi.fn()} />);
+      expect(html).toContain('data-testid="asg-btn-assign"'); expect(html).toContain("disabled");
+      expect(html).not.toContain("asg-btn-claim");
+      expect(renderToString(<AssignmentSlaSummary record={sampleIntakeRecord} onOpenAssign={vi.fn()} />)).not.toContain("asg-btn-assign");
+    });
+
     it("verifies SLA text plus icon/pattern mapping for WCAG AA compliance", () => {
       expect(SLA_STATE_MAP.ON_TRACK.pattern).toBe("[✓ ON TRACK]");
       expect(SLA_STATE_MAP.DUE_SOON.pattern).toBe("[⚠ DUE SOON]");
