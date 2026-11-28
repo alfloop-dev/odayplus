@@ -1603,6 +1603,27 @@ describe("native inline initial assignment in the original Detail and command ow
     expect(fetchImpl.mock.calls[0]![1]?.body).toBeUndefined();
   });
 
+  it.each(["account", "role"] as const)("refuses foreign references and stale form ownership after %s replacement", async (kind) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(initialNativeTargets())).mockRejectedValueOnce(new TypeError("lost"));
+    const receiptOwner = { subject: nativeId(14), tenantId: nativeId(10), roleId: "expansion-manager" };
+    const context = { ...nativeContext(fetchImpl), receiptOwner }, parent = unassignedNative();
+    const view = render(nativeAssignmentView(parent, context));
+    await chooseInitialRecipient(); fireEvent.click(screen.getByTestId("native-assign-submit"));
+    await screen.findByRole("button", { name: "重試原操作" });
+    const savedKey = window.sessionStorage.key(0)!, saved = window.sessionStorage.getItem(savedKey);
+    const replacementFetch = vi.fn<typeof fetch>();
+    const replacement = { ...nativeContext(replacementFetch), contextKey: "different-verified-binding", receiptOwner: {
+      ...receiptOwner, ...(kind === "account" ? { subject: nativeId(15) } : { roleId: "data-steward" }) } };
+    view.rerender(nativeAssignmentView(parent, replacement));
+    expect(screen.queryByRole("button", { name: "重試原操作" })).toBeNull();
+    expect(screen.queryByTestId("native-assign-reason")).toBeNull(); expect(replacementFetch).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(savedKey)).toBe(saved);
+    view.rerender(nativeAssignmentView(parent, context));
+    await screen.findByText(/登入範圍已變更/);
+    expect(fetchImpl).toHaveBeenCalledTimes(2); expect(screen.getByTestId("asg-btn-assign")).toBeDisabled();
+    expect(window.sessionStorage.getItem(savedKey)).toBe(saved);
+  });
+
   it.each(["context", "resource", "form"] as const)("cancels pending target reads on %s replacement and ignores their late bodies", async (kind) => {
     let resolve!: (value: Response) => void;
     const fetchImpl = vi.fn<typeof fetch>(() => new Promise((done) => { resolve = done; }));

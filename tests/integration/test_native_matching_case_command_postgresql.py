@@ -584,9 +584,11 @@ def test_native_browser_password_session_and_registered_worker_read_real_persist
         assert url_manual_browser, "The original full packet uses the URL_MANUAL preconditions only"
     proposed = None if create_case else _match(matching_case)
     _add_sql_manager(database, ids["tenant"], ids["reviewer"])
-    independent_reviewer = str(uuid4()) if create_case or url_manual_browser else None
-    if independent_reviewer:
-        _add_sql_manager(database, ids["tenant"], independent_reviewer)
+    # Every original profile exercises a distinct actual assignee session on a
+    # fresh browser-created UNASSIGNED workflow. This account also retains its
+    # existing independent-review responsibility for graph/manual profiles.
+    independent_reviewer = str(uuid4())
+    _add_sql_manager(database, ids["tenant"], independent_reviewer)
     monkeypatch.setenv(IDENTITY_SIGNING_KEY_ENV, "Owned synthetic browser execution signing material only")
     monkeypatch.setenv(IDENTITY_POLICY_ENV, canonical_json({"policy_id": "owned-native-browser-identity", "version": 1,
         "max_attempts": 3, "deadline_seconds": 120, "backoff_seconds": [1, 2]}))
@@ -602,6 +604,10 @@ def test_native_browser_password_session_and_registered_worker_read_real_persist
     assert evidence["service_identity_transport"] == "isolated-loopback-metadata-emulator"
     assert evidence["metadata_requests"]["accepted"] > 0 and evidence["metadata_requests"]["rejected"] == 2
     assert evidence["cloud_run_iam_verified"] is False
+    assignment = evidence["initial_assignment"]
+    assert assignment["actor_id"] == ids["reviewer"] and assignment["assignee_id"] == independent_reviewer
+    assert assignment["assign_PUT_count"] == 1 and assignment["recovered_by_exact_GET"]
+    assert assignment["reopened_claimed"] and assignment["non_assignee_claim_status"] == 403
 
     if path := os.environ.get("ODP_NATIVE_BROWSER_EVIDENCE_PATH"):
         profile = ("URL_MANUAL" if url_manual_browser else "CASE_CONTEXT_APPEND_DIRECT" if create_case and not append_receipt_probe else

@@ -8,7 +8,7 @@ import {
 } from "@playwright/test";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { CanonicalIdentityReceipt, CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakeReceipt, MatchCaseReceipt } from "@oday-plus/openapi-client";
+import type { AssignmentReceipt, InitialAssignmentTargetPage, CanonicalIdentityReceipt, CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakeReceipt, MatchCaseReceipt } from "@oday-plus/openapi-client";
 
 import { test, createPgNavigationControl, loginNativeSession, nativeBrowserInput, openNativeIntakeList, openPgRadar, openPgScenario, PG_WEB, reloadPgIntake, submitNativeURL, type PgScenario } from "./_intakeScorePg";
 
@@ -88,20 +88,22 @@ async function selectNativeIntake(page: Page, intakeId: string, refresh = false)
 
 // One fault control for the original native command callers. Only the browser
 // response is lost: the ordinary BFF/API transaction must first really commit.
-async function recoverNativeCommandResponse<R extends { audit_event_id: string; correlation_id: string }>(page: Page,
+async function recoverNativeCommandResponse<R extends { audit_event_id: string; correlation_id?: string }>(page: Page,
   scope: { actor_id: string; tenant_id: string; intake_id: string }, commandPath: string,
   expectedStatus: 200 | 201 | 202, submit: () => Promise<unknown>,
   options: { storageFailure?: boolean; waitForReadyOnConflict?: boolean;
-    beforeReload?: (receipt: R, key: string) => Promise<void>; receiptPath?: string } = {}) {
+    beforeReload?: (receipt: R, key: string) => Promise<void>; receiptPath?: string; method?: "PUT" } = {}) {
+  const method = options.method ?? "POST";
+  if (method === "PUT") expect(commandPath).toMatch(/^\/api\/v1\/intakes\/[0-9a-f-]{36}\/assignment$/);
   let recordCommitted!: (result: { receipt: R; capturedKey: string }) => void;
   const committed = new Promise<{ receipt: R; capturedKey: string }>((resolve) => { recordCommitted = resolve; });
   const seenKeys: string[] = [];
   page.on("request", (request) => {
-    if (request.method() === "POST" && new URL(request.url()).pathname === commandPath)
+    if (request.method() === method && new URL(request.url()).pathname === commandPath)
       seenKeys.push(request.headers()["idempotency-key"]);
   });
   await page.route("**" + commandPath, async (route) => {
-    expect(route.request().method()).toBe("POST");
+    expect(route.request().method()).toBe(method);
     const headers = route.request().headers();
     const capturedKey = headers["idempotency-key"];
     expect(capturedKey).toBeTruthy();
@@ -195,7 +197,11 @@ async function recoverNativeCommandResponse<R extends { audit_event_id: string; 
   const status = page.getByRole("region", { name: "先前收件操作", exact: true }).getByRole("status");
   await expect(status).toContainText("原操作已收到回執");
   await expect(status).toContainText(receipt.audit_event_id);
-  await expect(status).toContainText(receipt.correlation_id);
+  if (receipt.correlation_id !== undefined) await expect(status).toContainText(receipt.correlation_id);
+  else {
+    // AssignmentReceipt has no correlation field; never invent one from the Intake.
+    expect(method).toBe("PUT"); await expect(status).toContainText("查詢編號 未提供");
+  }
   await expect(page.getByRole("button", { name: "重試原操作", exact: true })).toHaveCount(0);
   expect(seenKeys).toEqual([capturedKey]);
   return { actor_id: scope.actor_id, tenant_id: scope.tenant_id, command_path: commandPath,
@@ -681,8 +687,97 @@ test("canonical native: 1 exact submission replay keeps one durable Intake witho
     headers: { "Idempotency-Key": pauseKey, "If-Actor-Match": input.actor_id, "If-Tenant-Match": input.tenant_id } });
   expect(observed.status(), await observed.text()).toBe(200);
   expect((await observed.json()).receipt).toEqual(await paused.json());
+  // The same newly created ownerless native workflow now gets its FIRST owner
+  // through the actual inline directory/form. No HTTP preassignment or legacy
+  // transfer dialog may substitute this journey.
+  const intakeId = command.receipt.intake_id;
+  const beforeResponse = await page.request.get(`/api/v1/canonical-intakes/${intakeId}`);
+  expect(beforeResponse.status(), await beforeResponse.text()).toBe(200);
+  const before = await beforeResponse.json();
+  expect(before.workflow).toMatchObject({ assignment_status: "UNASSIGNED", owner_subject_id: null, owner_role: null });
+  expect(new Set([intakeId, before.workflow.assignment_id, before.workflow.sla_instance_id]).size).toBe(3);
+  const directoryResponse = page.waitForResponse((response) => response.request().method() === "GET"
+    && new URL(response.url()).pathname === `/api/v1/intakes/${intakeId}/assignment/targets`);
+  await summary.getByTestId("asg-btn-assign").click();
+  const directory = await directoryResponse;
+  expect(directory.status(), await directory.text()).toBe(200);
+  const targets = await directory.json() as InitialAssignmentTargetPage;
+  expect(targets).toMatchObject({ intake_id: intakeId, intake_version: before.version,
+    assignment_id: before.workflow.assignment_id, assignment_version: before.workflow.assignment_version, due_at: before.workflow.due_at });
+  expect(input.independent_reviewer).toBeTruthy();
+  const assignee = input.independent_reviewer!;
+  expect(assignee.actor_id).not.toBe(input.actor_id);
+  const target = targets.items.find((item) => item.subject_id === assignee.actor_id && item.owner_role === "site-reviewer");
+  expect(target, "Actual scoped SQL Registry must return the independently authenticated recipient").toBeDefined();
+  await expect(page.getByTestId("native-assign-submit")).toBeDisabled();
+  await page.getByTestId("native-assign-target").selectOption(JSON.stringify([target!.subject_id, target!.owner_role]));
+  await expect(page.getByTestId("native-assign-submit")).toBeDisabled();
+  const initialReason = "明確指派給另一位已核對範圍與角色的處理人員，沿用已記錄的政策期限。";
+  await page.getByTestId("native-assign-reason").fill(initialReason);
+  const initialPut = page.waitForRequest((request) => request.method() === "PUT"
+    && new URL(request.url()).pathname === `/api/v1/intakes/${intakeId}/assignment`);
+  const assigned = await recoverNativeCommandResponse<AssignmentReceipt>(page,
+    { ...input, intake_id: intakeId }, `/api/v1/intakes/${intakeId}/assignment`, 200,
+    () => page.getByTestId("native-assign-submit").click(), { method: "PUT", beforeReload: async (receipt, key) => {
+      expect(receipt).toMatchObject({ assignment_id: targets.assignment_id, status: "ASSIGNED",
+        owner_subject_id: target!.subject_id, version: targets.assignment_version + 1 });
+      const references = await page.evaluate(() => Object.entries(sessionStorage)
+        .filter(([name]) => name.startsWith("oday.canonicalIntake.receipt.v1:")));
+      expect(references).toHaveLength(1);
+      expect(JSON.parse(references[0][1])).toEqual({ kind: "workflow", action: "assign", key, resourceId: intakeId,
+        expectedVersion: targets.intake_version, assignmentId: targets.assignment_id, assignmentVersion: targets.assignment_version });
+      expect(references[0][1]).not.toContain(initialReason); expect(references[0][1]).not.toContain(target!.subject_id);
+    } });
+  const put = await initialPut;
+  expect(put.headers()["if-match"]).toBe(`W/"${targets.intake_version}"`);
+  expect(put.postDataJSON()).toEqual({ owner_subject_id: target!.subject_id, owner_role: target!.owner_role,
+    due_at: targets.due_at, reason: initialReason });
+  const afterResponse = await page.request.get(`/api/v1/canonical-intakes/${intakeId}`);
+  expect(afterResponse.status(), await afterResponse.text()).toBe(200);
+  const after = await afterResponse.json();
+  expect(after.version).toBe(before.version);
+  expect(after.workflow).toMatchObject({ assignment_id: targets.assignment_id, assignment_version: assigned.receipt.version,
+    assignment_status: "ASSIGNED", owner_subject_id: target!.subject_id });
+  const deniedClaim = await page.request.post(`/api/v1/assignments/${targets.assignment_id}/actions/claim`, {
+    headers: { "Idempotency-Key": `synthetic-non-assignee:${crypto.randomUUID()}`, "If-Match": `W/"${assigned.receipt.version}"` },
+    data: { reason: "A manager cannot claim another assignee's work" } });
+  expect(deniedClaim.status(), await deniedClaim.text()).toBe(403);
+  const assigneeContext = await browser.newContext({ baseURL: new URL(page.url()).origin, extraHTTPHeaders: {} });
+  let claimReceipt!: AssignmentReceipt;
+  let claimKey!: string;
+  try {
+    const assigneePage = await assigneeContext.newPage();
+    await loginNativeSession(assigneePage, assignee);
+    await selectNativeIntake(assigneePage, intakeId);
+    await expect(assigneePage.getByTestId("asg-btn-assign")).toHaveCount(0);
+    const [claimed] = await Promise.all([assigneePage.waitForResponse((response) => response.request().method() === "POST"
+      && new URL(response.url()).pathname === `/api/v1/assignments/${targets.assignment_id}/actions/claim`),
+    assigneePage.getByTestId("asg-btn-claim").click()]);
+    expect(claimed.status(), await claimed.text()).toBe(200);
+    claimKey = claimed.request().headers()["idempotency-key"];
+    expect(claimed.request().headers()["if-match"]).toBe(`W/"${assigned.receipt.version}"`);
+    expect(claimed.request().headers()["if-actor-match"]).toBe(assignee.actor_id);
+    claimReceipt = await claimed.json() as AssignmentReceipt;
+    expect(claimReceipt).toMatchObject({ assignment_id: targets.assignment_id, owner_subject_id: assignee.actor_id,
+      status: "CLAIMED", version: assigned.receipt.version + 1 });
+    await assigneePage.reload();
+    await expect(assigneePage.getByTestId("assignment-sla-summary")).toContainText("CLAIMED");
+  } finally { await assigneeContext.close(); }
+  // Reopen through the original inbox, not the pre-command form or an inferred
+  // optimistic state; both real sessions must observe the persisted claim.
   await page.getByTestId("intake-return-button").click();
-  await expect(page.getByRole("button", { name: new RegExp(command.receipt.intake_id) })).toHaveCount(1);
+  await page.getByRole("button", { name: new RegExp(intakeId) }).click();
+  await expect(summary).toContainText("CLAIMED");
+  writeFileSync(join(dirname(process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE!), "native-initial-assignment.json"), JSON.stringify({
+    intake_id: intakeId, actor_id: input.actor_id, assignee_id: assignee.actor_id, tenant_id: input.tenant_id,
+    initial: { intake_version: targets.intake_version, assignment_id: targets.assignment_id,
+      assignment_version: targets.assignment_version, due_at: targets.due_at },
+    owner_role: target!.owner_role, assign_key: assigned.key, assigned: assigned.receipt, claim_key: claimKey, claimed: claimReceipt,
+    whole_page_reload: assigned.whole_page_reload, recovered_by_exact_GET: assigned.recovered_by_exact_GET,
+    assign_PUT_count: assigned.postCount(), non_assignee_claim_status: deniedClaim.status(), reopened_claimed: true,
+  }));
+  await page.getByTestId("intake-return-button").click();
+  await expect(page.getByRole("button", { name: new RegExp(intakeId) })).toHaveCount(1);
   if (process.env.ODP_OPERATOR_PRODUCT_GATE === "1") {
     // A separate real session keeps replay's tab-local receipt state out of
     // the identity fault/reload controls. It uses the same owned SQL scenario,
