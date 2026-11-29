@@ -308,6 +308,8 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
     policy_admissions = {policy: [] for policy in ("SOURCE_BLOCKED", "POLICY_UNKNOWN")}
     fetch_policy_admissions = {policy: [] for policy in policy_sources} if product_browser_phase else {}
     fetch_io = None
+    assignment_controls = []
+    assignment_control_phases = ("target-revoked", "target-restored", "actor-revoked", "actor-restored")
 
     if url_manual_capture is not None:
         from modules.listing.application.native_intake_parser import NativeIntakeParserOwner
@@ -435,10 +437,39 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             assert proposal["intake_id"] == str(intake_id) and proposal["outcome"] == "NEW"
             url_matches.append(proposal)
 
+        def assignment_revocation_control(connection):
+            # Closed test-only handshake in this original fixture lifetime. The
+            # browser pauses its real PUT after directory lookup; only these
+            # two already-created accounts can lose/regain their existing role.
+            # No product endpoint, directory override or workflow row is added.
+            request = private_dir / "native-assignment-control.json"
+            if not request.exists():
+                return
+            phase = json.loads(request.read_text())
+            if assignment_controls and phase == assignment_controls[-1]:
+                return
+            assert len(assignment_controls) < len(assignment_control_phases)
+            assert phase == assignment_control_phases[len(assignment_controls)]
+            account = independent_reviewer if phase.startswith("target-") else ids["reviewer"]
+            assert account and account != ids["actor"]
+            if phase.endswith("-revoked"):
+                changed = connection.execute("DELETE FROM identity.account_roles WHERE account_id=%s AND role='site_reviewer' "
+                    "RETURNING account_id", (account,)).fetchall()
+                assert len(changed) == 1
+            else:
+                connection.execute("INSERT INTO identity.account_roles(account_id,role,granted_by) "
+                    "VALUES(%s,'site_reviewer','synthetic-fixture')", (account,))
+            assignment_controls.append(phase)
+            ack = private_dir / "native-assignment-control-ack.json"
+            temporary = ack.with_suffix(".tmp")
+            temporary.write_text(json.dumps(phase))
+            temporary.replace(ack)
+
         with database.connect() as connection:
             connection.autocommit = True
             while not stop.is_set():
                 try:
+                    assignment_revocation_control(connection)
                     if credentials["url_manual"] is not None:
                         admit_browser_event(connection, credentials["url_manual"]["original_url"], url_admissions, 4)
                         match_browser_manual(connection)
@@ -593,6 +624,12 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         assert initial_assignment["assign_PUT_count"] == 1 and initial_assignment["whole_page_reload"]
         assert initial_assignment["recovered_by_exact_GET"] and initial_assignment["reopened_claimed"]
         assert initial_assignment["non_assignee_claim_status"] == 403
+        assert assignment_controls == list(assignment_control_phases)
+        assert [entry["kind"] for entry in initial_assignment["revocations"]] == ["target", "actor"]
+        for denied in initial_assignment["revocations"]:
+            assert denied["status"] == 403 and denied["directory_rechecked"] and denied["workflow_unchanged"]
+            assert worker_bundle.assisted_intake_store.read_command_replay(ids["tenant"], ids["reviewer"],
+                "assignIntake", denied["key"], initial_assignment["intake_id"]) is None
         for operation, actor, key, expected in (("assignIntake", ids["reviewer"], initial_assignment["assign_key"], initial_assignment["assigned"]),
                 ("claimAssignment", independent_reviewer, initial_assignment["claim_key"], initial_assignment["claimed"])):
             resource = initial_assignment["intake_id"] if operation == "assignIntake" else initial_assignment["initial"]["assignment_id"]

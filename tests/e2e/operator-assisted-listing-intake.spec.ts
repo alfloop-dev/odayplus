@@ -6,7 +6,7 @@ import {
   type Page,
   type TestInfo,
 } from "@playwright/test";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AssignmentReceipt, InitialAssignmentTargetPage, CanonicalIdentityReceipt, CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakeReceipt, MatchCaseReceipt } from "@oday-plus/openapi-client";
 
@@ -714,6 +714,57 @@ test("canonical native: 1 exact submission replay keeps one durable Intake witho
   await expect(page.getByTestId("native-assign-submit")).toBeDisabled();
   const initialReason = "明確指派給另一位已核對範圍與角色的處理人員，沿用已記錄的政策期限。";
   await page.getByTestId("native-assign-reason").fill(initialReason);
+  const revocations: { kind: string; key: string; status: number; directory_rechecked: boolean; workflow_unchanged: boolean }[] = [];
+  const controlDirectory = dirname(process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE!);
+  const controlAssignmentRole = async (phase: string) => {
+    const request = join(controlDirectory, "native-assignment-control.json");
+    writeFileSync(request + ".tmp", JSON.stringify(phase)); renameSync(request + ".tmp", request);
+    const ack = join(controlDirectory, "native-assignment-control-ack.json");
+    await expect.poll(() => existsSync(ack) ? JSON.parse(readFileSync(ack, "utf8")) : null).toBe(phase);
+  };
+  for (const kind of ["target", "actor"] as const) {
+    // The original form still holds the observed recipient and real versions.
+    // Revoke only after the bound browser transport has dispatched its PUT, so
+    // this proves the API's current SQL check, not merely a hidden UI action.
+    let directoryRechecked = false;
+    await page.route(`**/api/v1/intakes/${intakeId}/assignment`, async (route) => {
+      expect(route.request().method()).toBe("PUT");
+      await controlAssignmentRole(kind + "-revoked");
+      const currentDirectory = await page.request.get(`/api/v1/intakes/${intakeId}/assignment/targets`);
+      if (kind === "actor") expect(currentDirectory.status(), await currentDirectory.text()).toBe(403);
+      else {
+        expect(currentDirectory.status(), await currentDirectory.text()).toBe(200);
+        const current = await currentDirectory.json() as InitialAssignmentTargetPage;
+        expect(current.items.some((item) => item.subject_id === target!.subject_id && item.owner_role === target!.owner_role)).toBe(false);
+      }
+      directoryRechecked = true;
+      await route.continue();
+    });
+    let deniedKey = "";
+    let deniedStatus = 0;
+    try {
+      const [denied] = await Promise.all([page.waitForResponse((response) => response.request().method() === "PUT"
+        && new URL(response.url()).pathname === `/api/v1/intakes/${intakeId}/assignment`),
+      page.getByTestId("native-assign-submit").click()]);
+      deniedKey = denied.request().headers()["idempotency-key"]; deniedStatus = denied.status();
+      expect(deniedStatus, await denied.text()).toBe(403);
+      expect(denied.request().headers()["if-match"]).toBe(`W/"${targets.intake_version}"`);
+      await expect(page.getByTestId("native-assign-submit")).toBeEnabled();
+      await expect(page.getByTestId("native-workflow-receipt")).toHaveCount(0);
+    } finally {
+      await page.unroute(`**/api/v1/intakes/${intakeId}/assignment`);
+      await controlAssignmentRole(kind + "-restored");
+    }
+    const unchanged = await page.request.get(`/api/v1/canonical-intakes/${intakeId}`);
+    expect(unchanged.status(), await unchanged.text()).toBe(200);
+    const current = await unchanged.json();
+    expect(current.version).toBe(before.version); expect(current.workflow).toEqual(before.workflow);
+    revocations.push({ kind, key: deniedKey, status: deniedStatus, directory_rechecked: directoryRechecked, workflow_unchanged: true });
+    // Explicit rejection clears no successful receipt and permits another
+    // human attempt, unlike the uncertain lost-response control below.
+    await expect(page.getByTestId("native-assign-reason")).toHaveValue(initialReason);
+  }
+  expect(new Set(revocations.map((entry) => entry.key)).size).toBe(2);
   const initialPut = page.waitForRequest((request) => request.method() === "PUT"
     && new URL(request.url()).pathname === `/api/v1/intakes/${intakeId}/assignment`);
   const assigned = await recoverNativeCommandResponse<AssignmentReceipt>(page,
@@ -773,6 +824,7 @@ test("canonical native: 1 exact submission replay keeps one durable Intake witho
     initial: { intake_version: targets.intake_version, assignment_id: targets.assignment_id,
       assignment_version: targets.assignment_version, due_at: targets.due_at },
     owner_role: target!.owner_role, assign_key: assigned.key, assigned: assigned.receipt, claim_key: claimKey, claimed: claimReceipt,
+    revocations,
     whole_page_reload: assigned.whole_page_reload, recovered_by_exact_GET: assigned.recovered_by_exact_GET,
     assign_PUT_count: assigned.postCount(), non_assignee_claim_status: deniedClaim.status(), reopened_claimed: true,
   }));
