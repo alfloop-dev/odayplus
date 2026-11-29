@@ -96,7 +96,7 @@ describe("Assignment, SLA, Transfer, Pause, Escalation & Conflict Suite (ODP-INT
     });
 
     it("offers initial assignment only through the explicit callback on an ownerless UNASSIGNED record", () => {
-      const record = { ...sampleIntakeRecord, assignmentStatus: "UNASSIGNED", owner: null, ownerSubjectId: null };
+      const record: AssistedIntake = { ...sampleIntakeRecord, assignmentStatus: "UNASSIGNED", owner: null, ownerSubjectId: null };
       expect(renderToString(<AssignmentSlaSummary record={record} />)).not.toContain("asg-btn-assign");
       const html = renderToString(<AssignmentSlaSummary record={record} busy onOpenAssign={vi.fn()} />);
       expect(html).toContain('data-testid="asg-btn-assign"'); expect(html).toContain("disabled");

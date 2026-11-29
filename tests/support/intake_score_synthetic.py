@@ -685,12 +685,13 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                 if body["original_url"] != credentials["fresh_urls"]["replay"]:
                     assert assignment[1:] == ("UNASSIGNED", 1) and sla == (assignment[0], 1)
                 else:
-                    # The browser paused and resumed this SLA through the
-                    # original V1 controls; the native Intake row is untouched.
+                    # Pause/resume and the initial assign's schedule resolution
+                    # each advance the actual SLA; claim does not. The canonical
+                    # Intake row still retains its independent version.
                     initial = initial_assignment["initial"]
                     assert initial_assignment["intake_id"] == fresh_id and str(assignment[0]) == initial["assignment_id"]
                     assert initial["intake_version"] == row[2] == 1 and initial["assignment_version"] in {1, 2}
-                    assert sla == (assignment[0], 3) and assignment[1:] == ("CLAIMED", initial["assignment_version"] + 2)
+                    assert sla == (assignment[0], 4) and assignment[1:] == ("CLAIMED", initial["assignment_version"] + 2), (sla, assignment, initial)
                     owner = connection.execute("SELECT owner_subject_id,owner_role,due_at FROM workflow.assignments "
                         "WHERE tenant_id=%s AND assignment_id=%s", (ids["tenant"], assignment[0])).fetchone()
                     assert str(owner[0]) == independent_reviewer and owner[1] == initial_assignment["owner_role"]
@@ -707,7 +708,7 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                     assert [str(r[0]) for r in connection.execute("SELECT permission FROM workflow.sla_transitions "
                         "WHERE tenant_id=%s AND sla_instance_id=(SELECT sla_instance_id FROM workflow.sla_instances "
                         "WHERE tenant_id=%s AND intake_id=%s) ORDER BY sequence_no",
-                        (ids["tenant"], ids["tenant"], fresh_id)).fetchall()] == ["sla.create", "sla.pause", "sla.resume"]
+                        (ids["tenant"], ids["tenant"], fresh_id)).fetchall()] == ["sla.create", "sla.pause", "sla.resume", "sla.schedule_resolved"]
                     pause, = connection.execute("SELECT created_by,approved_by,expected_resume_at,resumed_at,version "
                         "FROM workflow.sla_pause_intervals WHERE tenant_id=%s AND sla_instance_id=(SELECT sla_instance_id "
                         "FROM workflow.sla_instances WHERE tenant_id=%s AND intake_id=%s)",
