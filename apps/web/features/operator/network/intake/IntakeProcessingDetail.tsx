@@ -239,11 +239,13 @@ function NativeWorkflowControls({ canonical, workflow, context, busy, onRefresh 
     if (form?.action !== "assign" && form?.action !== "transfer") return;
     const controller = new AbortController();
     let current = true;
-    const load = form.action === "assign" ? readCanonicalInitialAssignmentTargets(context, canonical, controller.signal)
-      : readCanonicalAssignmentTransferTargets(context, workflow.assignment_id, workflow.assignment_version, controller.signal);
-    void load.then((page) => {
+    const load = form.action === "assign"
+      ? readCanonicalInitialAssignmentTargets(context, canonical, controller.signal).then((page) => ({ page, initial: page }))
+      : readCanonicalAssignmentTransferTargets(context, workflow.assignment_id, workflow.assignment_version, controller.signal)
+        .then((page) => ({ page, initial: null }));
+    void load.then(({ page, initial }) => {
       if (!current) return;
-      if ("intake_id" in page) setInitial(page);
+      setInitial(initial);
       setTargets({ status: "ready", items: page.items });
     }, (error) => { if (current) setTargets({ status: "error", error }); });
     return () => { current = false; controller.abort(); };
