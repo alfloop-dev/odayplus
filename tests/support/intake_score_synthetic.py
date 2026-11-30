@@ -308,6 +308,8 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
     policy_admissions = {policy: [] for policy in ("SOURCE_BLOCKED", "POLICY_UNKNOWN")}
     fetch_policy_admissions = {policy: [] for policy in policy_sources} if product_browser_phase else {}
     fetch_io = None
+    assignment_controls = []
+    assignment_control_phases = ("target-revoked", "target-restored", "actor-revoked", "actor-restored")
 
     if url_manual_capture is not None:
         from modules.listing.application.native_intake_parser import NativeIntakeParserOwner
@@ -435,10 +437,39 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             assert proposal["intake_id"] == str(intake_id) and proposal["outcome"] == "NEW"
             url_matches.append(proposal)
 
+        def assignment_revocation_control(connection):
+            # Closed test-only handshake in this original fixture lifetime. The
+            # browser pauses its real PUT after directory lookup; only these
+            # two already-created accounts can lose/regain their existing role.
+            # No product endpoint, directory override or workflow row is added.
+            request = private_dir / "native-assignment-control.json"
+            if not request.exists():
+                return
+            phase = json.loads(request.read_text())
+            if assignment_controls and phase == assignment_controls[-1]:
+                return
+            assert len(assignment_controls) < len(assignment_control_phases)
+            assert phase == assignment_control_phases[len(assignment_controls)]
+            account = independent_reviewer if phase.startswith("target-") else ids["reviewer"]
+            assert account and account != ids["actor"]
+            if phase.endswith("-revoked"):
+                changed = connection.execute("DELETE FROM identity.account_roles WHERE account_id=%s AND role='site_reviewer' "
+                    "RETURNING account_id", (account,)).fetchall()
+                assert len(changed) == 1
+            else:
+                connection.execute("INSERT INTO identity.account_roles(account_id,role,granted_by) "
+                    "VALUES(%s,'site_reviewer','synthetic-fixture')", (account,))
+            assignment_controls.append(phase)
+            ack = private_dir / "native-assignment-control-ack.json"
+            temporary = ack.with_suffix(".tmp")
+            temporary.write_text(json.dumps(phase))
+            temporary.replace(ack)
+
         with database.connect() as connection:
             connection.autocommit = True
             while not stop.is_set():
                 try:
+                    assignment_revocation_control(connection)
                     if credentials["url_manual"] is not None:
                         admit_browser_event(connection, credentials["url_manual"]["original_url"], url_admissions, 4)
                         match_browser_manual(connection)
@@ -586,6 +617,24 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             saved = worker_bundle.assisted_intake_store.read_command_replay(
                 ids["tenant"], actor, operation, entry["key"], resource)
             assert saved is not None and saved[1] == entry["receipt"] and saved[2] == (200 if is_review else 201)
+        initial_assignment = json.loads((private_dir / "native-initial-assignment.json").read_text())
+        assert (initial_assignment["actor_id"], initial_assignment["assignee_id"], initial_assignment["tenant_id"]) == (
+            ids["reviewer"], independent_reviewer, ids["tenant"])
+        assert initial_assignment["actor_id"] != initial_assignment["assignee_id"]
+        assert initial_assignment["assign_PUT_count"] == 1 and initial_assignment["whole_page_reload"]
+        assert initial_assignment["recovered_by_exact_GET"] and initial_assignment["reopened_claimed"]
+        assert initial_assignment["non_assignee_claim_status"] == 403
+        assert assignment_controls == list(assignment_control_phases)
+        assert [entry["kind"] for entry in initial_assignment["revocations"]] == ["target", "actor"]
+        for denied in initial_assignment["revocations"]:
+            assert denied["status"] == 403 and denied["directory_rechecked"] and denied["workflow_unchanged"]
+            assert worker_bundle.assisted_intake_store.read_command_replay(ids["tenant"], ids["reviewer"],
+                "assignIntake", denied["key"], initial_assignment["intake_id"]) is None
+        for operation, actor, key, expected in (("assignIntake", ids["reviewer"], initial_assignment["assign_key"], initial_assignment["assigned"]),
+                ("claimAssignment", independent_reviewer, initial_assignment["claim_key"], initial_assignment["claimed"])):
+            resource = initial_assignment["intake_id"] if operation == "assignIntake" else initial_assignment["initial"]["assignment_id"]
+            saved = worker_bundle.assisted_intake_store.read_command_replay(ids["tenant"], actor, operation, key, resource)
+            assert saved is not None and saved[1] == expected and saved[2] == 200
         fresh_commands = [json.loads(path.read_text()) for path in sorted(private_dir.glob("native-url-command-*.json"))]
         # Original five URL submissions and two a11y positives; full130 also
         # exercises its original FindAreas caller in this same SQL lifetime.
@@ -636,13 +685,30 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                 if body["original_url"] != credentials["fresh_urls"]["replay"]:
                     assert assignment[1:] == ("UNASSIGNED", 1) and sla == (assignment[0], 1)
                 else:
-                    # The browser paused and resumed this SLA through the
-                    # original V1 controls; the native Intake row is untouched.
-                    assert sla == (assignment[0], 3) and assignment[1] == "UNASSIGNED" and assignment[2] in {1, 2}
+                    # Pause/resume and the initial assign's schedule resolution
+                    # each advance the actual SLA; claim does not. The canonical
+                    # Intake row still retains its independent version.
+                    initial = initial_assignment["initial"]
+                    assert initial_assignment["intake_id"] == fresh_id and str(assignment[0]) == initial["assignment_id"]
+                    assert initial["intake_version"] == row[2] == 1 and initial["assignment_version"] in {1, 2}
+                    assert sla == (assignment[0], 4) and assignment[1:] == ("CLAIMED", initial["assignment_version"] + 2), (sla, assignment, initial)
+                    owner = connection.execute("SELECT owner_subject_id,owner_role,due_at FROM workflow.assignments "
+                        "WHERE tenant_id=%s AND assignment_id=%s", (ids["tenant"], assignment[0])).fetchone()
+                    assert str(owner[0]) == independent_reviewer and owner[1] == initial_assignment["owner_role"]
+                    assert owner[2] == datetime.fromisoformat(initial["due_at"].replace("Z", "+00:00"))
+                    history = connection.execute("SELECT permission,from_status,to_status,actor_subject_id,expected_version,resulting_version "
+                        "FROM workflow.assignment_transitions WHERE tenant_id=%s AND assignment_id=%s "
+                        "AND permission IN ('assignment.assign','assignment.claim') ORDER BY sequence_no",
+                        (ids["tenant"], assignment[0])).fetchall()
+                    assert len(history) == 2
+                    assert tuple(map(str, history[0])) == ("assignment.assign", "UNASSIGNED", "ASSIGNED", ids["reviewer"],
+                        str(initial["assignment_version"]), str(initial["assignment_version"] + 1))
+                    assert tuple(map(str, history[1])) == ("assignment.claim", "ASSIGNED", "CLAIMED", independent_reviewer,
+                        str(initial["assignment_version"] + 1), str(initial["assignment_version"] + 2))
                     assert [str(r[0]) for r in connection.execute("SELECT permission FROM workflow.sla_transitions "
                         "WHERE tenant_id=%s AND sla_instance_id=(SELECT sla_instance_id FROM workflow.sla_instances "
                         "WHERE tenant_id=%s AND intake_id=%s) ORDER BY sequence_no",
-                        (ids["tenant"], ids["tenant"], fresh_id)).fetchall()] == ["sla.create", "sla.pause", "sla.resume"]
+                        (ids["tenant"], ids["tenant"], fresh_id)).fetchall()] == ["sla.create", "sla.pause", "sla.resume", "sla.schedule_resolved"]
                     pause, = connection.execute("SELECT created_by,approved_by,expected_resume_at,resumed_at,version "
                         "FROM workflow.sla_pause_intervals WHERE tenant_id=%s AND sla_instance_id=(SELECT sla_instance_id "
                         "FROM workflow.sla_instances WHERE tenant_id=%s AND intake_id=%s)",
@@ -884,6 +950,7 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             "committed_response_lost_whole_reload": reload,
             "resolved_listing_id": str(result[1]), "worker_errors": worker_errors, "manager_region_id": manager_region_id,
             "independent_reviewer_id": independent_reviewer, "real_reviewer_sessions": reviewer_sessions,
+            "initial_assignment": initial_assignment,
             "manual_context_appended": bool(append_property),
             "new_url_manual_admissions": url_admissions,
             "new_url_parser_admissions": url_parser_admissions,

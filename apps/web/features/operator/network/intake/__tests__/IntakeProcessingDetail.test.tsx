@@ -21,6 +21,7 @@ import { IntakeStageTimeline, jobStatusBadgeColors } from "../IntakeStageTimelin
 import { EvidencePanel } from "../EvidencePanel";
 import type { CanonicalIntakeReadContext } from "../canonicalIntakeReadClient";
 import { CanonicalIntakeCommandProvider } from "../useCanonicalIntakeCommand";
+import { CanonicalIntakeCommandStatus } from "../CanonicalIntakeCasePicker";
 import { isSnapshotStale } from "../intakeFreshness";
 
 const nav = vi.hoisted(() => {
@@ -1504,6 +1505,164 @@ function nativeNextPage(parent: CanonicalIntakeDetail, marker = "synthetic-next-
 function nativeContext(fetchImpl = vi.fn<typeof fetch>()): CanonicalIntakeReadContext {
   return { fetchImpl, contextKey: "synthetic-native-A", headers: { "X-Operator-Role": "expansion-manager" } };
 }
+
+function unassignedNative(): CanonicalIntakeDetail {
+  return { ...nativeDetail(), workflow: { assignment_id: nativeId(61), assignment_version: 7, assignment_status: "UNASSIGNED",
+    owner_subject_id: null, owner_role: null, queue_key: "existing-queue", sla_instance_id: nativeId(62), sla_version: 3,
+    sla_state: "ON_TRACK", policy_version: "existing-policy", calendar_version: "existing-calendar",
+    started_at: "2026-10-15T08:00:00Z", due_soon_at: "2026-10-15T09:00:00Z",
+    due_at: "2026-10-15T10:00:00Z", breach_at: "2026-10-15T11:00:00Z" } };
+}
+const initialNativeTargets = () => ({ intake_id: nativeId(1), intake_version: 3, assignment_id: nativeId(61), assignment_version: 7,
+  due_at: "2026-10-15T10:00:00Z", items: ["expansion-staff", "staff-secondary"].map((owner_role) => ({
+    subject_id: nativeId(13), display_name: "Explicit observed recipient", owner_role })) });
+const initialNativeReceipt = () => ({ assignment_id: nativeId(61), version: 8, status: "ASSIGNED", owner_subject_id: nativeId(13),
+  due_at: "2026-10-15T10:00:00Z", audit_event_id: nativeId(70) });
+function nativeAssignmentView(parent: CanonicalIntakeDetail, context: CanonicalIntakeReadContext) {
+  return <CanonicalIntakeCommandProvider context={context}>
+    <CanonicalIntakeCommandStatus />
+    <IntakeProcessingDetail canonical={parent} readContext={context} matchCase={null} intakeId={parent.intake_id}
+      detailHref={`/intake/${parent.intake_id}`} onClose={vi.fn()} onRefresh={vi.fn()}><p>Original case owner</p></IntakeProcessingDetail>
+  </CanonicalIntakeCommandProvider>;
+}
+async function chooseInitialRecipient() {
+  fireEvent.click(screen.getByTestId("asg-btn-assign"));
+  await screen.findByTestId("native-assign-target");
+  fireEvent.change(screen.getByTestId("native-assign-target"), { target: { value: JSON.stringify([nativeId(13), "staff-secondary"]) } });
+  fireEvent.change(screen.getByTestId("native-assign-reason"), { target: { value: "Human entered routing reason" } });
+}
+
+describe("native inline initial assignment in the original Detail and command owner", () => {
+  beforeEach(() => window.sessionStorage.clear());
+  it("uses the finalized directory, explicit role pair/reason and recorded schedule without a dialog", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(initialNativeTargets())).mockResolvedValueOnce(nativeJson(initialNativeReceipt()));
+    render(nativeAssignmentView(unassignedNative(), nativeContext(fetchImpl)));
+    expect(screen.queryByTestId("asg-btn-claim")).toBeNull();
+    fireEvent.click(screen.getByTestId("asg-btn-assign"));
+    const form = screen.getByRole("form", { name: "首次指派" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("native-assign-submit")).toBeDisabled();
+    await screen.findByTestId("native-assign-target");
+    expect(within(form).getAllByRole("option")).toHaveLength(3);
+    expect(screen.getByTestId("native-assign-schedule")).toHaveTextContent("2026-10-15T10:00:00Z");
+    fireEvent.change(screen.getByTestId("native-assign-reason"), { target: { value: "Human entered routing reason" } });
+    expect(screen.getByTestId("native-assign-submit")).toBeDisabled();
+    fireEvent.change(screen.getByTestId("native-assign-target"), { target: { value: JSON.stringify([nativeId(13), "staff-secondary"]) } });
+    fireEvent.click(screen.getByTestId("native-assign-submit"));
+    expect(await screen.findByTestId("native-workflow-receipt")).toHaveTextContent("版本 8");
+    const [path, init] = fetchImpl.mock.calls[1]!;
+    expect(path).toBe(`/api/v1/intakes/${nativeId(1)}/assignment`); expect(init?.method).toBe("PUT");
+    expect(new Headers(init?.headers).get("If-Match")).toBe('W/"3"');
+    expect(JSON.parse(String(init?.body))).toEqual({ owner_subject_id: nativeId(13), owner_role: "staff-secondary",
+      due_at: initialNativeTargets().due_at, reason: "Human entered routing reason" });
+  });
+
+  it("keeps a policy-bound long owner_role alias selectable and sends it unchanged in the original PUT", async () => {
+    const alias = "staff-secondary-" + "a".repeat(496);
+    const page = { ...initialNativeTargets(), items: [initialNativeTargets().items[0]!, { ...initialNativeTargets().items[0]!, owner_role: alias }] };
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(page)).mockResolvedValueOnce(nativeJson(initialNativeReceipt()));
+    render(nativeAssignmentView(unassignedNative(), nativeContext(fetchImpl)));
+    fireEvent.click(screen.getByTestId("asg-btn-assign"));
+    await screen.findByTestId("native-assign-target");
+    expect(within(screen.getByRole("form", { name: "首次指派" })).getAllByRole("option")).toHaveLength(3);
+    fireEvent.change(screen.getByTestId("native-assign-target"), { target: { value: JSON.stringify([nativeId(13), alias]) } });
+    fireEvent.change(screen.getByTestId("native-assign-reason"), { target: { value: "Human entered routing reason" } });
+    fireEvent.click(screen.getByTestId("native-assign-submit"));
+    expect(await screen.findByTestId("native-workflow-receipt")).toHaveTextContent("版本 8");
+    expect(alias).toHaveLength(512);
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]![1]?.body))).toEqual({ owner_subject_id: nativeId(13), owner_role: alias,
+      due_at: initialNativeTargets().due_at, reason: "Human entered routing reason" });
+  });
+
+  it("retains only one closed reference after lost PUT, GET absence/denial cannot replace it, and retry reuses the packet", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(initialNativeTargets()))
+      .mockRejectedValueOnce(new TypeError("lost PUT response"))
+      .mockResolvedValueOnce(nativeJson({ observation: "NOT_OBSERVED", observed_at: "2026-10-15T10:00:00Z" }))
+      .mockResolvedValueOnce(nativeJson({ detail: "revoked" }, 403))
+      .mockResolvedValueOnce(nativeJson(initialNativeReceipt()));
+    const context = { ...nativeContext(fetchImpl), receiptOwner: { subject: nativeId(14), tenantId: nativeId(10), roleId: "expansion-manager" } };
+    render(nativeAssignmentView(unassignedNative(), context));
+    await chooseInitialRecipient(); fireEvent.click(screen.getByTestId("native-assign-submit"));
+    await screen.findByRole("button", { name: "重試原操作" });
+    const saved = window.sessionStorage.getItem(window.sessionStorage.key(0)!)!;
+    expect(JSON.parse(saved)).toMatchObject({ kind: "workflow", action: "assign", resourceId: nativeId(1), expectedVersion: 3,
+      assignmentId: nativeId(61), assignmentVersion: 7 });
+    expect(saved).not.toContain("Human entered"); expect(saved).not.toContain("staff-secondary"); expect(saved).not.toContain(nativeId(13));
+    fireEvent.click(screen.getByRole("button", { name: "查詢原操作回執" }));
+    await screen.findByText(/這次查詢尚未觀察到原回執/);
+    fireEvent.click(screen.getByRole("button", { name: "查詢原操作回執" }));
+    await screen.findByText(/上次嘗試未取得可驗證回執/);
+    expect(window.sessionStorage.getItem(window.sessionStorage.key(0)!)).toBe(saved);
+    expect(screen.getByTestId("native-assign-submit")).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "重試原操作" }));
+    await screen.findByTestId("native-workflow-receipt");
+    const writes = fetchImpl.mock.calls.filter(([, init]) => init?.method === "PUT");
+    expect(writes).toHaveLength(2); expect(writes[0]![1]?.body).toBe(writes[1]![1]?.body);
+    expect(new Headers(writes[0]![1]?.headers).get("Idempotency-Key")).toBe(new Headers(writes[1]![1]?.headers).get("Idempotency-Key"));
+    for (const [, init] of fetchImpl.mock.calls.slice(2, 4)) {
+      expect(init?.method).toBeUndefined(); expect(init?.body).toBeUndefined(); expect(new Headers(init?.headers).has("If-Match")).toBe(false);
+    }
+  });
+
+  it("a fresh Provider restores only original receipt GET and has no PUT sender", async () => {
+    const firstFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(initialNativeTargets())).mockRejectedValueOnce(new TypeError("lost"));
+    const receiptOwner = { subject: nativeId(14), tenantId: nativeId(10), roleId: "expansion-manager" };
+    const first = render(nativeAssignmentView(unassignedNative(), { ...nativeContext(firstFetch), receiptOwner }));
+    await chooseInitialRecipient(); fireEvent.click(screen.getByTestId("native-assign-submit"));
+    await screen.findByRole("button", { name: "重試原操作" }); first.unmount();
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(nativeJson({ observation: "RECEIPT_COMMITTED",
+      observed_at: "2026-10-15T10:00:00Z", original_http_status: 200, receipt: initialNativeReceipt() }));
+    render(nativeAssignmentView(unassignedNative(), { ...nativeContext(fetchImpl), receiptOwner }));
+    await screen.findByText(/指派 .*版本 8.*ASSIGNED/);
+    expect(screen.queryByRole("button", { name: "重試原操作" })).toBeNull();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0]![0]).toBe(`/api/v1/intakes/${nativeId(1)}/assignment/receipt`);
+    expect(fetchImpl.mock.calls[0]![1]?.body).toBeUndefined();
+  });
+
+  it.each(["account", "role"] as const)("refuses foreign references and stale form ownership after %s replacement", async (kind) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(initialNativeTargets())).mockRejectedValueOnce(new TypeError("lost"));
+    const receiptOwner = { subject: nativeId(14), tenantId: nativeId(10), roleId: "expansion-manager" };
+    const context = { ...nativeContext(fetchImpl), receiptOwner }, parent = unassignedNative();
+    const view = render(nativeAssignmentView(parent, context));
+    await chooseInitialRecipient(); fireEvent.click(screen.getByTestId("native-assign-submit"));
+    await screen.findByRole("button", { name: "重試原操作" });
+    const savedKey = window.sessionStorage.key(0)!, saved = window.sessionStorage.getItem(savedKey);
+    const replacementFetch = vi.fn<typeof fetch>();
+    const replacement = { ...nativeContext(replacementFetch), contextKey: "different-verified-binding", receiptOwner: {
+      ...receiptOwner, ...(kind === "account" ? { subject: nativeId(15) } : { roleId: "data-steward" }) } };
+    view.rerender(nativeAssignmentView(parent, replacement));
+    expect(screen.queryByRole("button", { name: "重試原操作" })).toBeNull();
+    expect(screen.queryByTestId("native-assign-reason")).toBeNull(); expect(replacementFetch).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(savedKey)).toBe(saved);
+    view.rerender(nativeAssignmentView(parent, context));
+    await screen.findByText(/登入範圍已變更/);
+    expect(fetchImpl).toHaveBeenCalledTimes(2); expect(screen.getByTestId("asg-btn-assign")).toBeDisabled();
+    expect(window.sessionStorage.getItem(savedKey)).toBe(saved);
+  });
+
+  it.each(["context", "resource", "form"] as const)("cancels pending target reads on %s replacement and ignores their late bodies", async (kind) => {
+    let resolve!: (value: Response) => void;
+    const fetchImpl = vi.fn<typeof fetch>(() => new Promise((done) => { resolve = done; }));
+    const context = nativeContext(fetchImpl), parent = unassignedNative();
+    const view = render(nativeAssignmentView(parent, context));
+    fireEvent.click(screen.getByTestId("asg-btn-assign"));
+    await waitFor(() => expect(resolve).toBeDefined());
+    const signal = fetchImpl.mock.calls[0]![1]?.signal;
+    if (kind === "form") fireEvent.click(within(screen.getByRole("form", { name: "首次指派" })).getByRole("button", { name: "取消" }));
+    else view.rerender(nativeAssignmentView(kind === "resource" ? { ...parent, version: 4 } : parent,
+      kind === "context" ? { ...nativeContext(), contextKey: "new-actor" } : context));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => resolve(nativeJson(initialNativeTargets())));
+    expect(screen.queryByTestId("native-assign-target")).toBeNull(); expect(screen.queryByDisplayValue("Human entered routing reason")).toBeNull();
+  });
+  it.each([403, 409, 503])("never enables initial submit when the real directory refuses HTTP %s", async (status) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(nativeJson({ detail: "directory refused" }, status));
+    render(nativeAssignmentView(unassignedNative(), nativeContext(fetchImpl)));
+    fireEvent.click(screen.getByTestId("asg-btn-assign")); await screen.findByRole("alert");
+    expect(screen.getByTestId("native-assign-submit")).toBeDisabled(); expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("native recorded history in the original continuous detail", () => {
   it("keeps the specified submission, Assignment/SLA, processing and source order without duplicate sections or inferred progress", () => {

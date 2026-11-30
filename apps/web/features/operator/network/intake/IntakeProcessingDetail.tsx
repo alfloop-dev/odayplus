@@ -4,11 +4,12 @@ import { useEffect, useMemo, useRef, useState, type SyntheticEvent, type ReactNo
 import type {
   AssignmentReceipt, AssistedIntake, AuditReference, CanonicalIntakeDetail, CorrectionReceipt, DecisionReceipt,
   FieldValue, IntakeSubmissionReceipt, JobReceipt, MatchCaseSummary, PromotionDecisionReceipt, SlaReceipt, TransitionReceipt,
-  CanonicalIntakeParserRunMetadata, CanonicalIntakeParserFields,
+  CanonicalIntakeParserRunMetadata, CanonicalIntakeParserFields, InitialAssignmentTargetPage,
 } from "@oday-plus/openapi-client";
 import { AssistedEntryForm } from "./AssistedEntryForm";
 import {
-  CANONICAL_INTAKE_STAGE_LABEL, readCanonicalAssignmentTransferTargets, readCanonicalIntakeParserFields, submitCanonicalWorkflow,
+  CANONICAL_INTAKE_STAGE_LABEL, readCanonicalInitialAssignmentTargets, canonicalWorkflowReceiptReference,
+  readCanonicalAssignmentTransferTargets, readCanonicalIntakeParserFields, submitCanonicalWorkflow,
   type CanonicalIntakeReadContext, type CanonicalWorkflowAction, type CanonicalWorkflowCommand, type CanonicalWorkflowReceipt,
 } from "./canonicalIntakeReadClient";
 import { useCanonicalIntakeCommand } from "./useCanonicalIntakeCommand";
@@ -139,6 +140,8 @@ function NativeIntakeSections({ canonical, context, recovery, busy, onLineageSel
 }) {
   const epoch = useRef(0);
   const frame = useMemo(() => ({ canonical, context }), [canonical, context]);
+  const workflowLifetime = useRef({ frame, generation: 0 });
+  if (workflowLifetime.current.frame !== frame) workflowLifetime.current = { frame, generation: workflowLifetime.current.generation + 1 };
   const [selected, setSelected] = useState<{ frame: typeof frame;
     run: CanonicalIntakeParserRunMetadata; epoch: number } | null>(null);
   const current = selected?.frame === frame ? selected : null;
@@ -161,8 +164,8 @@ function NativeIntakeSections({ canonical, context, recovery, busy, onLineageSel
         <Meta label="HeatZone 識別碼" value={canonical.scope.heat_zone_id ?? null} />
       </div>
     </section>
-    {canonical.workflow ? <NativeWorkflowControls key={`${canonical.workflow.assignment_id}:${canonical.workflow.assignment_version}:${canonical.workflow.sla_version}`}
-      workflow={canonical.workflow} context={context} busy={busy} onRefresh={onRefresh} />
+    {canonical.workflow ? <NativeWorkflowControls key={workflowLifetime.current.generation}
+      canonical={canonical} workflow={canonical.workflow} context={context} busy={busy} onRefresh={onRefresh} />
       : <p>尚無可讀取的指派與 SLA 資料。</p>}
     <section data-intake-section="processing" data-testid="intake-processing-stages">
       <IntakeStageTimeline canonical={canonical} context={context} />
@@ -201,18 +204,17 @@ function NativeIntakeSections({ canonical, context, recovery, busy, onLineageSel
 }
 
 type NativeWorkflow = NonNullable<CanonicalIntakeDetail["workflow"]>;
-type WorkflowForm = { action: "transfer" | "pause" } | null;
+type WorkflowForm = { action: "assign" | "transfer" | "pause" } | null;
 
 /** Native detail wires the shared summary to the original V1 actions.
  * One account-bound owner captures each command; retries reuse its key/body/version. */
-function NativeWorkflowControls({ workflow, context, busy, onRefresh }: {
-  workflow: NativeWorkflow; context: CanonicalIntakeReadContext; busy: boolean; onRefresh: () => void;
+function NativeWorkflowControls({ canonical, workflow, context, busy, onRefresh }: {
+  canonical: CanonicalIntakeDetail; workflow: NativeWorkflow; context: CanonicalIntakeReadContext; busy: boolean; onRefresh: () => void;
 }) {
   const command = useCanonicalIntakeCommand<CanonicalWorkflowCommand, CanonicalWorkflowReceipt>(context,
     (packet, signal) => submitCanonicalWorkflow(context, packet, signal),
     (packet) => `${WORKFLOW_ACTION_LABEL[packet.action]}：${packet.resourceId}`,
-    (packet) => ({ kind: "workflow", key: packet.key, action: packet.action, resourceId: packet.resourceId,
-      expectedVersion: packet.expectedVersion }));
+    canonicalWorkflowReceiptReference);
   const [form, setForm] = useState<WorkflowForm>(null);
   const [reason, setReason] = useState("");
   const [handoff, setHandoff] = useState("");
@@ -220,22 +222,36 @@ function NativeWorkflowControls({ workflow, context, busy, onRefresh }: {
   const [target, setTarget] = useState("");
   const [targets, setTargets] = useState<{ status: "idle" | "loading" } | { status: "error"; error: unknown }
     | { status: "ready"; items: { subject_id: string; display_name: string; owner_role: string }[] }>({ status: "idle" });
+  const [initial, setInitial] = useState<InitialAssignmentTargetPage | null>(null);
   const locked = busy || command.busy || command.blocked || command.hasPending || Boolean(command.receipt);
   const status = workflow.assignment_status, sla = workflow.sla_state;
-  const send = (action: CanonicalWorkflowAction, body: CanonicalWorkflowCommand["body"]) => {
+  const send = (action: Exclude<CanonicalWorkflowAction, "assign">, body: Exclude<CanonicalWorkflowCommand, { action: "assign" }>["body"]) => {
     const sla = action === "pause" || action === "resume";
     void command.submit(() => ({ key: `canonical-workflow:${crypto.randomUUID()}`, action,
       resourceId: sla ? workflow.sla_instance_id : workflow.assignment_id,
       expectedVersion: sla ? workflow.sla_version : workflow.assignment_version, body }));
   };
   const explicit = (value: string) => value.trim().length >= 3;
-  const openTransfer = () => {
-    setForm({ action: "transfer" }); setTargets({ status: "loading" });
-    const controller = new AbortController();
-    void readCanonicalAssignmentTransferTargets(context, workflow.assignment_id, workflow.assignment_version, controller.signal).then(
-      (page) => setTargets({ status: "ready", items: page.items }), (error) => setTargets({ status: "error", error }));
+  const openTargets = (action: "assign" | "transfer") => {
+    setTarget(""); setReason(""); setHandoff(""); setInitial(null); setTargets({ status: "loading" }); setForm({ action });
   };
-  const selected = targets.status === "ready" ? targets.items.find((item) => item.subject_id === target) : undefined;
+  useEffect(() => {
+    if (form?.action !== "assign" && form?.action !== "transfer") return;
+    const controller = new AbortController();
+    let current = true;
+    const load = form.action === "assign"
+      ? readCanonicalInitialAssignmentTargets(context, canonical, controller.signal).then((page) => ({ page, initial: page }))
+      : readCanonicalAssignmentTransferTargets(context, workflow.assignment_id, workflow.assignment_version, controller.signal)
+        .then((page) => ({ page, initial: null }));
+    void load.then(({ page, initial }) => {
+      if (!current) return;
+      setInitial(initial);
+      setTargets({ status: "ready", items: page.items });
+    }, (error) => { if (current) setTargets({ status: "error", error }); });
+    return () => { current = false; controller.abort(); };
+  }, [canonical, context, workflow, form]);
+  const targetKey = (item: { subject_id: string; owner_role: string }) => JSON.stringify([item.subject_id, item.owner_role]);
+  const selected = targets.status === "ready" ? targets.items.find((item) => targetKey(item) === target) : undefined;
   return <div data-testid="native-workflow-controls">
     <AssignmentSlaSummary record={{
       owner: null, ownerSubjectId: workflow.owner_subject_id,
@@ -247,10 +263,37 @@ function NativeWorkflowControls({ workflow, context, busy, onRefresh }: {
     }} assignmentResourceVersion={workflow.assignment_version}
       slaResourceVersion={workflow.sla_version} busy={locked}
       onClaim={["ASSIGNED", "TRANSFERRED", "ESCALATED"].includes(status) ? () => { setForm(null); send("claim", { reason: "認領指派的收件處理工作" }); } : undefined}
-      onOpenTransfer={["ASSIGNED", "CLAIMED"].includes(status) ? openTransfer : undefined}
+      onOpenAssign={status === "UNASSIGNED" && workflow.owner_subject_id === null && workflow.owner_role === null
+        && !["PAUSED", "COMPLETED", "BREACHED"].includes(sla) ? () => openTargets("assign") : undefined}
+      onOpenTransfer={["ASSIGNED", "CLAIMED"].includes(status) ? () => openTargets("transfer") : undefined}
       onOpenPause={["ON_TRACK", "DUE_SOON", "OVERDUE"].includes(sla) ? () => setForm({ action: "pause" }) : undefined}
       onResume={sla === "PAUSED" ? () => { setForm(null); send("resume", { reason: "恢復 SLA 計時" }); } : undefined}
       onComplete={["CLAIMED", "ESCALATED"].includes(status) ? () => { setForm(null); send("complete", { reason: "完成收件處理工作" }); } : undefined} />
+    {form?.action === "assign" ? <form aria-label="首次指派" className={styles.sectionBox} onSubmit={(event) => {
+      event.preventDefault();
+      if (locked || !initial || !selected || !explicit(reason)) return;
+      void command.submit(() => ({ key: `canonical-workflow:${crypto.randomUUID()}`, action: "assign",
+        resourceId: initial.intake_id, expectedVersion: initial.intake_version,
+        assignmentId: initial.assignment_id, assignmentVersion: initial.assignment_version,
+        body: { owner_subject_id: selected.subject_id, owner_role: selected.owner_role, due_at: initial.due_at, reason: reason.trim() } }));
+    }}>
+      <div className={styles.sectionHead}>首次指派 INITIAL ASSIGNMENT</div>
+      {targets.status === "loading" ? <p role="status">正在讀取可指派對象…</p> : targets.status === "error"
+        ? <CanonicalIntakeFailure error={targets.error} /> : targets.status === "ready" ? (targets.items.length === 0
+          ? <p>目前沒有可指派的對象。</p> : <label className={styles.fieldLabel}>指派對象<select className={styles.select}
+            data-testid="native-assign-target" value={target} disabled={locked} onChange={(event) => setTarget(event.target.value)}>
+            <option value="">請選擇</option>
+            {targets.items.map((item) => <option key={targetKey(item)} value={targetKey(item)}>{item.display_name} · {item.owner_role}</option>)}
+          </select></label>) : null}
+      {initial ? <p data-testid="native-assign-schedule">已記錄到期時間 {initial.due_at} · 政策 {workflow.policy_version} · 日曆 {workflow.calendar_version}
+        <br />收件版本 {initial.intake_version} · 指派版本 {initial.assignment_version}</p> : null}
+      <label className={styles.fieldLabel}>指派原因<input className={styles.input} data-testid="native-assign-reason" value={reason}
+        disabled={locked} maxLength={16384} onChange={(event) => setReason(event.target.value)} /></label>
+      <div className={styles.timelineActions}>
+        <button className={styles.primaryButton} data-testid="native-assign-submit" disabled={locked || !initial || !selected || !explicit(reason)} type="submit">送出首次指派</button>
+        <button className={styles.secondaryButton} disabled={locked} type="button" onClick={() => setForm(null)}>取消</button>
+      </div>
+    </form> : null}
     {form?.action === "pause" ? <form aria-label="暫停 SLA" className={styles.sectionBox} onSubmit={(event) => {
       event.preventDefault();
       if (!explicit(reason) || !resumeAt) return;
@@ -273,7 +316,7 @@ function NativeWorkflowControls({ workflow, context, busy, onRefresh }: {
           ? <p>目前沒有可轉交的對象。</p> : <label>轉交對象<select data-testid="native-transfer-target" value={target} disabled={locked}
             onChange={(event) => setTarget(event.target.value)}>
             <option value="">請選擇</option>
-            {targets.items.map((item) => <option key={item.subject_id} value={item.subject_id}>{item.display_name} · {item.owner_role}</option>)}
+            {targets.items.map((item) => <option key={targetKey(item)} value={targetKey(item)}>{item.display_name} · {item.owner_role}</option>)}
           </select></label>) : null}
       <label>轉交原因<input data-testid="native-transfer-reason" value={reason} disabled={locked} onChange={(event) => setReason(event.target.value)} /></label>
       <label>交接說明<input data-testid="native-transfer-handoff" value={handoff} disabled={locked} onChange={(event) => setHandoff(event.target.value)} /></label>
@@ -295,7 +338,7 @@ function NativeWorkflowControls({ workflow, context, busy, onRefresh }: {
 }
 
 const WORKFLOW_ACTION_LABEL: Record<CanonicalWorkflowAction, string> = {
-  claim: "認領指派", transfer: "轉交指派", complete: "完成指派", pause: "暫停 SLA", resume: "恢復 SLA",
+  assign: "首次指派", claim: "認領指派", transfer: "轉交指派", complete: "完成指派", pause: "暫停 SLA", resume: "恢復 SLA",
 };
 
 function NativeParserFields({ canonical, context, selected }: {

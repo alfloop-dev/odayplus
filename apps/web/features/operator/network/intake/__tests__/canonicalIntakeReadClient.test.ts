@@ -7,7 +7,7 @@ import {
   readCanonicalIntakeParserFields,
   readCanonicalURLReceipt, readCanonicalMatchCaseReceipt, readCanonicalIdentityReceipt, readCanonicalAssistedEntryReceipt,
   canonicalMatchCaseReceiptReference, parseCanonicalCommandReceiptReference, readCanonicalCommandReceipt,
-  readCanonicalAssignmentTransferTargets, submitCanonicalWorkflow,
+  readCanonicalAssignmentTransferTargets, readCanonicalInitialAssignmentTargets, submitCanonicalWorkflow, canonicalWorkflowReceiptReference,
   type CanonicalURLCommand, type CanonicalIdentityCommand, type CanonicalAssistedEntryCommand,
   type CanonicalIntakeReadContext, type CanonicalMatchCaseCommand,
 } from "../canonicalIntakeReadClient";
@@ -28,7 +28,7 @@ const caseSummary = () => ({ match_case_id: id(20), intake_id: id(1), intake_ver
 const resolution = () => ({ listing_id: id(51), listing_version: 14, lifecycle_state: "ACTIVE", current_revision_id: id(52),
   property_id_at_creation: id(41), effective_property_id: id(42), property_version: 12 });
 const workflow = () => ({ assignment_id: id(61), assignment_version: 2, assignment_status: "UNASSIGNED", owner_subject_id: null,
-  owner_role: null, queue_key: "existing-synthetic-queue", sla_instance_id: id(62), sla_version: 3, sla_state: "ON_TRACK",
+  owner_role: null, queue_key: "existing-synthetic-queue", sla_instance_id: id(62), sla_version: 3, sla_state: "ON_TRACK" as const,
   policy_version: "existing-policy-v1", calendar_version: "existing-calendar-v1", started_at: "2026-10-15T08:00:00Z",
   due_soon_at: "2026-10-15T09:00:00Z", due_at: "2026-10-15T10:00:00Z", breach_at: "2026-10-15T11:00:00Z" });
 function context(...responses: Response[]) {
@@ -43,9 +43,17 @@ describe("canonical Intake read transport", () => {
     expect((await readCanonicalIntakeCase(value, id(1), signal)).intake.workflow).toEqual(saved);
   });
 
+  it.each([201, 512])("reads back a persisted ASSIGNED workflow whose verbatim policy alias owner_role has %s characters", async (length) => {
+    const alias = "staff-secondary-" + "a".repeat(length - "staff-secondary-".length);
+    const saved = { ...workflow(), assignment_version: 3, assignment_status: "ASSIGNED", owner_subject_id: id(13), owner_role: alias };
+    const { value, signal } = context(json({ ...summary(), workflow: saved }), json(caseSummary()));
+    const read = (await readCanonicalIntakeCase(value, id(1), signal)).intake.workflow;
+    expect(read).toEqual(saved); expect(read?.owner_role).toHaveLength(length);
+  });
+
   it.each([
     { assignment_id: "ASG-legacy" }, { assignment_version: 0 }, { assignment_status: "INVENTED" }, { assignment_status: ["ASSIGNED"] },
-    { owner_subject_id: "unknown" }, { owner_role: 7 }, { queue_key: " " },
+    { owner_subject_id: "unknown" }, { owner_role: 7 }, { owner_role: "" }, { owner_role: "   " }, { queue_key: " " },
     { sla_instance_id: null }, { sla_version: 1.5 }, { sla_state: "INVENTED" }, { sla_state: ["ON_TRACK"] },
     { policy_version: "" }, { calendar_version: " " }, { due_soon_at: null },
     { started_at: "2026-10-15T08:00:00" }, { due_at: "2026-10-15T10:00:00" },
@@ -431,6 +439,92 @@ describe("native Assignment/SLA original action receipts", () => {
     expect(await readCanonicalAssignmentTransferTargets(value, id(61), 3, signal)).toEqual(page);
     await expect(readCanonicalAssignmentTransferTargets(value, id(61), 3, signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
   });
+});
+
+describe("native initial assignment uses independent Intake and Assignment bindings", () => {
+  const parent = () => ({ ...summary(), workflow: { ...workflow(), assignment_status: "UNASSIGNED" as const } });
+  const target = { subject_id: id(13), display_name: "Synthetic recipient", owner_role: "expansion-staff" };
+  const directory = () => ({ intake_id: id(1), intake_version: 3, assignment_id: id(61), assignment_version: 2,
+    due_at: workflow().due_at, items: [target, { ...target, owner_role: "staff-secondary" }] });
+  const packet = () => ({ key: "canonical-workflow:synthetic-initial", action: "assign" as const, resourceId: id(1), expectedVersion: 3,
+    assignmentId: id(61), assignmentVersion: 2, body: { owner_subject_id: target.subject_id, owner_role: target.owner_role,
+      due_at: workflow().due_at, reason: "Explicit initial assignment reason" } });
+  const receipt = () => ({ assignment_id: id(61), version: 3, status: "ASSIGNED", owner_subject_id: id(13),
+    due_at: workflow().due_at, audit_event_id: id(70) });
+
+  it("reads only the finalized initial directory and preserves two roles for one subject", async () => {
+    const { value, signal, fetchImpl } = context(json(directory()));
+    expect(await readCanonicalInitialAssignmentTargets(value, parent(), signal)).toEqual(directory());
+    const [path, init] = fetchImpl.mock.calls[0]!;
+    expect(path).toBe(`/api/v1/intakes/${id(1)}/assignment/targets`);
+    expect(init?.method).toBeUndefined(); expect(init?.body).toBeUndefined(); expect(init?.cache).toBe("no-store");
+  });
+  it("preserves all 201 eligible subject/role pairs without a client-side directory cap", async () => {
+    const page = { ...directory(), items: Array.from({ length: 201 }, (_, n) => ({ ...target, subject_id: id(1000 + n) })) };
+    const { value, signal } = context(json(page));
+    expect(await readCanonicalInitialAssignmentTargets(value, parent(), signal)).toEqual(page);
+  });
+  it.each([201, 255])("preserves an eligible account's %s-character display name", async (length) => {
+    const page = { ...directory(), items: [{ ...target, display_name: "名".repeat(length) }] };
+    const { value, signal } = context(json(page));
+    expect(await readCanonicalInitialAssignmentTargets(value, parent(), signal)).toEqual(page);
+  });
+  it.each([129, 512])("preserves a policy-bound %s-character owner_role alias beside ordinary eligible targets", async (length) => {
+    const alias = "staff-secondary-" + "a".repeat(length - "staff-secondary-".length);
+    const page = { ...directory(), items: [target, { ...target, owner_role: alias }] };
+    const { value, signal } = context(json(page));
+    const read = await readCanonicalInitialAssignmentTargets(value, parent(), signal);
+    expect(read).toEqual(page); expect(read.items[1]!.owner_role).toHaveLength(length);
+  });
+  it.each([{ items: [{ ...target, owner_role: "   " }] }, { items: [{ ...target, owner_role: 129 }] },
+    { items: [{ ...target, owner_role: null }] }])("refuses a blank or non-string owner_role: %j", async (change) => {
+    const { value, signal } = context(json({ ...directory(), ...change }));
+    await expect(readCanonicalInitialAssignmentTargets(value, parent(), signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
+  });
+  it.each([{ intake_id: id(2) }, { intake_version: 4 }, { assignment_id: id(99) }, { assignment_version: 3 },
+    { due_at: "2026-10-15T11:00:00Z" }, { due_at: "2026-10-15T10:00:00" }, { items: [target, target] },
+    { items: null }, { items: {} }, { items: [null] },
+    { items: [{ ...target, display_name: 201 }] }, { items: [{ ...target, display_name: "   " }] },
+    { items: [{ ...target, owner_role: "" }] }, { items: [{ ...target, subject_id: "guessed" }] },
+    { items: [{ ...target, private_value: "not allowed" }] }])("refuses unrelated/stale/malformed target facts: %j", async (change) => {
+    const { value, signal } = context(json({ ...directory(), ...change }));
+    await expect(readCanonicalInitialAssignmentTargets(value, parent(), signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
+  });
+  it.each([403, 409, 503])("retains original directory refusal HTTP %s without a transfer fallback", async (status) => {
+    const { value, signal, fetchImpl } = context(json({ detail: "refused" }, status));
+    await expect(readCanonicalInitialAssignmentTargets(value, parent(), signal)).rejects.toMatchObject({ status });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+  it("sends original PUT with Intake If-Match, not Assignment If-Match", async () => {
+    const { value, signal, fetchImpl } = context(json(receipt()));
+    expect(await submitCanonicalWorkflow(value, packet(), signal)).toEqual(receipt());
+    const [path, init] = fetchImpl.mock.calls[0]!;
+    expect(path).toBe(`/api/v1/intakes/${id(1)}/assignment`); expect(init?.method).toBe("PUT");
+    expect(new Headers(init?.headers).get("If-Match")).toBe('W/"3"');
+    expect(JSON.parse(String(init?.body))).toEqual(packet().body);
+    expect(receipt().version).not.toBe(packet().expectedVersion + 1);
+  });
+  it("restores only the closed reference, and original GET cannot resend PUT", async () => {
+    const ref = canonicalWorkflowReceiptReference(packet());
+    expect(parseCanonicalCommandReceiptReference(ref)).toEqual(ref);
+    const { value, signal, fetchImpl } = context(json({ observation: "RECEIPT_COMMITTED", observed_at: "2026-10-29T07:00:00Z",
+      original_http_status: 200, receipt: receipt() }));
+    await expect(readCanonicalCommandReceipt(value, ref, signal)).resolves.toMatchObject({ receipt: receipt() });
+    const [path, init] = fetchImpl.mock.calls[0]!;
+    expect(path).toBe(`/api/v1/intakes/${id(1)}/assignment/receipt`);
+    expect(init?.method).toBeUndefined(); expect(init?.body).toBeUndefined();
+    expect(new Headers(init?.headers).has("If-Match")).toBe(false);
+    expect(new Headers(init?.headers).get("Idempotency-Key")).toBe(ref.key);
+    expect(ref).not.toHaveProperty("body"); expect(ref).not.toHaveProperty("owner_subject_id");
+    for (const change of [{ assignmentId: undefined }, { assignmentVersion: undefined }, { assignmentVersion: 0 },
+      { assignmentId: id(1) }, { body: packet().body }, { due_at: workflow().due_at }, { items: [target] }])
+      expect(parseCanonicalCommandReceiptReference({ ...ref, ...change })).toBeNull();
+  });
+  it.each([{ assignment_id: id(1) }, { version: 4 }, { version: 2 }, { status: "CLAIMED" }, { owner_subject_id: null }])(
+    "refuses malformed initial receipts without deriving Assignment version from Intake: %j", async (change) => {
+      const { value, signal } = context(json({ ...receipt(), ...change }));
+      await expect(submitCanonicalWorkflow(value, packet(), signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
+    });
 });
 
 const evidenceSnapshot = () => ({ kind: "SNAPSHOT" as const, recorded_at: "2026-10-15T08:00:00Z", metadata: {

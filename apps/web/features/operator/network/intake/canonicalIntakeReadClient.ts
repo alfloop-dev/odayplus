@@ -5,7 +5,7 @@ import type {
   CanonicalMatchCasePropertyPage, CreateMatchCaseRequest, MatchCaseReceipt,
   DuplicateProposal, IdentityReviewRequest, ListingConfirmation, MatchCaseSummary, MergeProposal, NativeAssistedEntryCommand, SplitProposal, SubmitCanonicalIntakeRequest,
   NativeReceiptCommitted_CanonicalIntakeReceipt_, NativeReceiptNotObserved,
-  AssignmentReceipt, AssignmentTransferRequest, AssignmentTransferTargetPage, ReasonCommand, SlaPauseRequest, SlaReceipt,
+  AssignmentReceipt, AssignmentRequest, InitialAssignmentTargetPage, AssignmentTransferRequest, AssignmentTransferTargetPage, ReasonCommand, SlaPauseRequest, SlaReceipt,
 } from "@oday-plus/openapi-client";
 
 import { CanonicalIntakeReadError, type CanonicalIntakeReadContext } from "./canonicalIntakeTransport";
@@ -65,7 +65,10 @@ function workflow(v: unknown): v is CanonicalIntakeWorkflow {
   return uuid(v.assignment_id) && version(v.assignment_version)
     && typeof v.assignment_status === "string"
     && ["UNASSIGNED", "ASSIGNED", "CLAIMED", "TRANSFERRED", "ESCALATED", "COMPLETED"].includes(v.assignment_status)
-    && nullableUuid(v.owner_subject_id) && (v.owner_role === null || text(v.owner_role)) && text(v.queue_key)
+    && nullableUuid(v.owner_subject_id)
+    // owner_role is the policy alias the producer stores verbatim (unbounded
+    // str|null); only type/nonblank is a contract boundary here.
+    && (v.owner_role === null || typeof v.owner_role === "string" && v.owner_role.trim().length > 0) && text(v.queue_key)
     && uuid(v.sla_instance_id) && version(v.sla_version)
     && typeof v.sla_state === "string"
     && ["ON_TRACK", "DUE_SOON", "OVERDUE", "BREACHED", "COMPLETED", "PAUSED"].includes(v.sla_state)
@@ -186,7 +189,7 @@ function matchCase(v: unknown): v is MatchCaseSummary {
 }
 
 async function read(context: CanonicalIntakeReadContext, path: string, signal: AbortSignal,
-  command?: { body: unknown; key: string; expectedVersion?: number },
+  command?: { body: unknown; key: string; expectedVersion?: number; method?: "PUT" },
   receiptReference?: { key: string; expectedVersion?: number }): Promise<unknown> {
   signal.throwIfAborted();
   const headers = new Headers(context.headers);
@@ -210,7 +213,7 @@ async function read(context: CanonicalIntakeReadContext, path: string, signal: A
     if (command.expectedVersion !== undefined) headers.set("If-Match", `W/"${command.expectedVersion}"`);
   }
   const response = await context.fetchImpl(path, { headers, cache: "no-store", credentials: "same-origin", signal,
-    ...(command ? { method: "POST", body: JSON.stringify(command.body) } : {}) });
+    ...(command ? { method: command.method ?? "POST", body: JSON.stringify(command.body) } : {}) });
   signal.throwIfAborted();
   const receivedCorrelation = response.headers.get("x-correlation-id") || correlationId;
   if (!response.ok) {
@@ -571,26 +574,37 @@ export async function readCanonicalAssistedEntryReceipt(context: CanonicalIntake
     signal, command, 202, (value) => assistedEntryReceipt(value, command));
 }
 
-// Existing V1 Assignment/SLA actions on a native workflow resource. The POST
-// URL/body/If-Match are unchanged; the closed reference names only the action,
-// resource, key and captured version for the thin GET receipt observation.
-export type CanonicalWorkflowAction = "claim" | "transfer" | "complete" | "pause" | "resume";
-export type CanonicalWorkflowCommand = { key: string; action: CanonicalWorkflowAction; resourceId: string;
-  expectedVersion: number; body: ReasonCommand | AssignmentTransferRequest | SlaPauseRequest };
-export type CanonicalWorkflowReceiptReference = Pick<CanonicalWorkflowCommand, "key" | "action" | "resourceId" | "expectedVersion">;
+// Original V1 Assignment/SLA commands and their exact receipt namespaces.
+// Initial assignment uses PUT with the Intake fence; other actions keep POST
+// and their own resource fences. No receipt lookup reconstructs a command.
+export type CanonicalWorkflowAction = "assign" | "claim" | "transfer" | "complete" | "pause" | "resume";
+export type CanonicalWorkflowReceiptReference = { key: string; resourceId: string; expectedVersion: number } & (
+  { action: Exclude<CanonicalWorkflowAction, "assign"> }
+  // Initial PUT fences the Intake, not the independently versioned Assignment.
+  | { action: "assign"; assignmentId: string; assignmentVersion: number }
+);
+export type CanonicalWorkflowCommand = (Extract<CanonicalWorkflowReceiptReference, { action: "assign" }> & { body: AssignmentRequest })
+  | (Exclude<CanonicalWorkflowReceiptReference, { action: "assign" }> & { body: ReasonCommand | AssignmentTransferRequest | SlaPauseRequest });
+export function canonicalWorkflowReceiptReference(packet: CanonicalWorkflowReceiptReference): CanonicalWorkflowReceiptReference & { kind: "workflow" } {
+  const reference = { kind: "workflow" as const, key: packet.key, action: packet.action,
+    resourceId: packet.resourceId, expectedVersion: packet.expectedVersion };
+  return packet.action === "assign" ? { ...reference, action: "assign", assignmentId: packet.assignmentId,
+    assignmentVersion: packet.assignmentVersion } : { ...reference, action: packet.action };
+}
 export type CanonicalWorkflowReceipt = AssignmentReceipt | SlaReceipt;
-const WORKFLOW_ACTIONS: readonly CanonicalWorkflowAction[] = ["claim", "transfer", "complete", "pause", "resume"];
+const WORKFLOW_ACTIONS: readonly CanonicalWorkflowAction[] = ["assign", "claim", "transfer", "complete", "pause", "resume"];
 const ASSIGNMENT_STATES = ["UNASSIGNED", "ASSIGNED", "CLAIMED", "TRANSFERRED", "ESCALATED", "COMPLETED"];
 const SLA_STATES = ["ON_TRACK", "DUE_SOON", "OVERDUE", "BREACHED", "COMPLETED", "PAUSED"];
 
-function workflowPath(reference: Pick<CanonicalWorkflowReceiptReference, "action" | "resourceId">): string {
-  if (!WORKFLOW_ACTIONS.includes(reference.action) || !uuid(reference.resourceId))
+function workflowPath(reference: CanonicalWorkflowReceiptReference): string {
+  if (!parseCanonicalCommandReceiptReference(canonicalWorkflowReceiptReference(reference)))
     throw new CanonicalIntakeReadError(422, "CANONICAL_COMMAND_INVALID", "");
+  if (reference.action === "assign") return `/api/v1/intakes/${encodeURIComponent(reference.resourceId)}/assignment`;
   const family = reference.action === "pause" || reference.action === "resume" ? "sla-instances" : "assignments";
   return `/api/v1/${family}/${encodeURIComponent(reference.resourceId)}/actions/${reference.action}`;
 }
 
-function workflowReceipt(v: unknown, reference: Pick<CanonicalWorkflowReceiptReference, "action" | "resourceId">): CanonicalWorkflowReceipt {
+function workflowReceipt(v: unknown, reference: CanonicalWorkflowReceiptReference): CanonicalWorkflowReceipt {
   const sla = reference.action === "pause" || reference.action === "resume";
   if (!object(v) || !version(v.version) || !uuid(v.audit_event_id) || !timestamp(v.due_at)
     || (sla ? !(v.sla_instance_id === reference.resourceId && typeof v.state === "string" && SLA_STATES.includes(v.state)
@@ -598,8 +612,10 @@ function workflowReceipt(v: unknown, reference: Pick<CanonicalWorkflowReceiptRef
         && (v.due_soon_at === undefined || v.due_soon_at === null || timestamp(v.due_soon_at))
         && (v.active_pause_interval_id === undefined || nullableUuid(v.active_pause_interval_id))
         && (reference.action === "pause") === (v.state === "PAUSED") && (reference.action === "pause") === uuid(v.active_pause_interval_id))
-      : !(v.assignment_id === reference.resourceId && typeof v.status === "string" && ASSIGNMENT_STATES.includes(v.status)
+      : !(v.assignment_id === (reference.action === "assign" ? reference.assignmentId : reference.resourceId) && typeof v.status === "string" && ASSIGNMENT_STATES.includes(v.status)
         && uuid(v.owner_subject_id))))
+    throw new CanonicalIntakeReadError(200, "CANONICAL_RESPONSE_INVALID", "");
+  if (reference.action === "assign" && (v.status !== "ASSIGNED" || v.version !== reference.assignmentVersion + 1))
     throw new CanonicalIntakeReadError(200, "CANONICAL_RESPONSE_INVALID", "");
   return v as CanonicalWorkflowReceipt;
 }
@@ -608,13 +624,35 @@ export async function submitCanonicalWorkflow(context: CanonicalIntakeReadContex
   signal: AbortSignal): Promise<CanonicalWorkflowReceipt> {
   // Captured once by the shared owner; an uncertain result is retried with the
   // same key, body and If-Match, never a fresh command.
-  return workflowReceipt(await read(context, workflowPath(command), signal, command), command);
+  const reference = canonicalWorkflowReceiptReference(command);
+  return workflowReceipt(await read(context, workflowPath(reference), signal,
+    { key: command.key, expectedVersion: command.expectedVersion, body: command.body,
+      ...(command.action === "assign" ? { method: "PUT" as const } : {}) }), reference);
 }
 
 export async function readCanonicalWorkflowReceipt(context: CanonicalIntakeReadContext, reference: CanonicalWorkflowReceiptReference,
   signal: AbortSignal): Promise<CanonicalReceiptObservation<CanonicalWorkflowReceipt>> {
   return readReceipt(context, workflowPath(reference) + "/receipt", signal, { key: reference.key }, 200,
     (value) => workflowReceipt(value, reference));
+}
+
+export async function readCanonicalInitialAssignmentTargets(context: CanonicalIntakeReadContext,
+  parent: CanonicalIntakeDetail, signal: AbortSignal): Promise<InitialAssignmentTargetPage> {
+  const saved = parent.workflow;
+  if (!uuid(parent.intake_id) || !version(parent.version) || !saved || !workflow(saved)
+    || saved.assignment_status !== "UNASSIGNED" || saved.owner_subject_id !== null || saved.owner_role !== null)
+    throw new CanonicalIntakeReadError(422, "CANONICAL_COMMAND_INVALID", "");
+  const v = await read(context, `/api/v1/intakes/${encodeURIComponent(parent.intake_id)}/assignment/targets`, signal);
+  if (!object(v) || !onlyKeys(v, ["intake_id", "intake_version", "assignment_id", "assignment_version", "due_at", "items"])
+    || v.intake_id !== parent.intake_id || v.intake_version !== parent.version
+    || v.assignment_id !== saved.assignment_id || v.assignment_version !== saved.assignment_version
+    || v.assignment_id === v.intake_id || !timestamp(v.due_at) || Date.parse(v.due_at) !== Date.parse(saved.due_at)
+    || !Array.isArray(v.items) || !v.items.every((item) => object(item) && onlyKeys(item, ["subject_id", "display_name", "owner_role"])
+      && uuid(item.subject_id) && typeof item.display_name === "string" && item.display_name.trim().length > 0
+      && typeof item.owner_role === "string" && item.owner_role.trim().length > 0)
+    || new Set(v.items.map((item) => JSON.stringify([item.subject_id, item.owner_role]))).size !== v.items.length)
+    throw new CanonicalIntakeReadError(200, "CANONICAL_RESPONSE_INVALID", "");
+  return v as InitialAssignmentTargetPage;
 }
 
 export async function readCanonicalAssignmentTransferTargets(context: CanonicalIntakeReadContext, assignmentId: string,
@@ -643,9 +681,12 @@ export function parseCanonicalCommandReceiptReference(value: unknown): Canonical
   const only = (keys: string[]) => Object.keys(value).every((key) => ["kind", "key", ...keys].includes(key));
   if (value.kind === "url" && only([])) return value as CanonicalCommandReceiptReference;
   if (!version(value.expectedVersion)) return null;
-  if (value.kind === "workflow" && only(["expectedVersion", "action", "resourceId"])
-    && WORKFLOW_ACTIONS.includes(value.action as CanonicalWorkflowAction) && uuid(value.resourceId))
-    return value as CanonicalCommandReceiptReference;
+  if (value.kind === "workflow" && WORKFLOW_ACTIONS.includes(value.action as CanonicalWorkflowAction) && uuid(value.resourceId)) {
+    if (value.action === "assign" ? only(["expectedVersion", "action", "resourceId", "assignmentId", "assignmentVersion"])
+      && uuid(value.assignmentId) && version(value.assignmentVersion) && value.assignmentId !== value.resourceId
+      : only(["expectedVersion", "action", "resourceId"])) return value as CanonicalCommandReceiptReference;
+    return null;
+  }
   if (value.kind === "identity" && only(["expectedVersion", "matchCaseId", "decisionId"])
     && uuid(value.matchCaseId) && (value.decisionId === undefined || uuid(value.decisionId))) return value as CanonicalCommandReceiptReference;
   if (!uuid(value.intakeId)) return null;
