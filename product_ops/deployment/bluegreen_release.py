@@ -773,7 +773,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--namespace", default="")
 
     # switch
-    sw = sub.add_parser("switch", help="Execute blue→green 100% traffic switch")
+    sw = sub.add_parser("switch", help="Execute blue→green 100%% traffic switch")
     sw.add_argument("--api-service", required=True)
     sw.add_argument("--web-service", required=True)
     sw.add_argument("--green-api-revision", required=True)
