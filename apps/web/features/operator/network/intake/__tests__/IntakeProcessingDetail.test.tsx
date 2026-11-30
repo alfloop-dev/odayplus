@@ -1557,6 +1557,23 @@ describe("native inline initial assignment in the original Detail and command ow
       due_at: initialNativeTargets().due_at, reason: "Human entered routing reason" });
   });
 
+  it("keeps a policy-bound long owner_role alias selectable and sends it unchanged in the original PUT", async () => {
+    const alias = "staff-secondary-" + "a".repeat(113);
+    const page = { ...initialNativeTargets(), items: [initialNativeTargets().items[0]!, { ...initialNativeTargets().items[0]!, owner_role: alias }] };
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(page)).mockResolvedValueOnce(nativeJson(initialNativeReceipt()));
+    render(nativeAssignmentView(unassignedNative(), nativeContext(fetchImpl)));
+    fireEvent.click(screen.getByTestId("asg-btn-assign"));
+    await screen.findByTestId("native-assign-target");
+    expect(within(screen.getByRole("form", { name: "首次指派" })).getAllByRole("option")).toHaveLength(3);
+    fireEvent.change(screen.getByTestId("native-assign-target"), { target: { value: JSON.stringify([nativeId(13), alias]) } });
+    fireEvent.change(screen.getByTestId("native-assign-reason"), { target: { value: "Human entered routing reason" } });
+    fireEvent.click(screen.getByTestId("native-assign-submit"));
+    expect(await screen.findByTestId("native-workflow-receipt")).toHaveTextContent("版本 8");
+    expect(alias).toHaveLength(129);
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]![1]?.body))).toEqual({ owner_subject_id: nativeId(13), owner_role: alias,
+      due_at: initialNativeTargets().due_at, reason: "Human entered routing reason" });
+  });
+
   it("retains only one closed reference after lost PUT, GET absence/denial cannot replace it, and retry reuses the packet", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(initialNativeTargets()))
       .mockRejectedValueOnce(new TypeError("lost PUT response"))

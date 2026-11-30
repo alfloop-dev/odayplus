@@ -461,6 +461,18 @@ describe("native initial assignment uses independent Intake and Assignment bindi
     const { value, signal } = context(json(page));
     expect(await readCanonicalInitialAssignmentTargets(value, parent(), signal)).toEqual(page);
   });
+  it.each([129, 512])("preserves a policy-bound %s-character owner_role alias beside ordinary eligible targets", async (length) => {
+    const alias = "staff-secondary-" + "a".repeat(length - "staff-secondary-".length);
+    const page = { ...directory(), items: [target, { ...target, owner_role: alias }] };
+    const { value, signal } = context(json(page));
+    const read = await readCanonicalInitialAssignmentTargets(value, parent(), signal);
+    expect(read).toEqual(page); expect(read.items[1]!.owner_role).toHaveLength(length);
+  });
+  it.each([{ items: [{ ...target, owner_role: "   " }] }, { items: [{ ...target, owner_role: 129 }] },
+    { items: [{ ...target, owner_role: null }] }])("refuses a blank or non-string owner_role: %j", async (change) => {
+    const { value, signal } = context(json({ ...directory(), ...change }));
+    await expect(readCanonicalInitialAssignmentTargets(value, parent(), signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
+  });
   it.each([{ intake_id: id(2) }, { intake_version: 4 }, { assignment_id: id(99) }, { assignment_version: 3 },
     { due_at: "2026-10-15T11:00:00Z" }, { due_at: "2026-10-15T10:00:00" }, { items: [target, target] },
     { items: null }, { items: {} }, { items: [null] },
