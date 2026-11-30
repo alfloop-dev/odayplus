@@ -455,7 +455,10 @@ describe("native Intake and case selection", () => {
       policy_version: "existing-policy-v1", calendar_version: "existing-calendar-v1", started_at: "2000-01-01T08:00:00Z",
       due_soon_at: "2000-01-01T09:00:00Z", due_at: "2000-01-01T10:00:00Z", breach_at: "2000-01-01T11:00:00Z",
     } };
+    const targetsPath = `/api/v1/intakes/${id(1)}/assignment/targets`;
     const context = makeContext((path) => path.startsWith("/api/v1/canonical-intakes?") ? json({ items: [parent], next_cursor: null })
+      : path === targetsPath ? json({ intake_id: id(1), intake_version: 3, assignment_id: id(61), assignment_version: 2,
+        due_at: "2000-01-01T10:00:00Z", items: [{ subject_id: id(71), display_name: "Existing Router", owner_role: "intake-router" }] })
       : path.endsWith("/match-case") ? json({ detail: "CANONICAL_MATCH_CASE_NOT_FOUND" }, 404) : json(parent));
     const view = render(<CanonicalIntakeCasePicker context={context} />); open();
     await screen.findByRole("button", { name: new RegExp(id(1)) }); await select(1);
@@ -465,11 +468,34 @@ describe("native Intake and case selection", () => {
     expect(within(summary).getByTestId("asg-sla-status")).toHaveTextContent("正常 (On Track)");
     expect(summary).not.toHaveTextContent(id(61));
     expect(summary).not.toHaveTextContent(id(62));
-    // UNASSIGNED work has no claim/transfer/complete; the ON_TRACK SLA may be paused.
-    expect(within(summary).getAllByRole("button").map((button) => button.dataset.testid)).toEqual(["asg-btn-pause"]);
+    // UNASSIGNED work has no claim/transfer/complete; it offers initial
+    // assignment and the ON_TRACK SLA may be paused.
+    expect(within(summary).getAllByRole("button").map((button) => button.dataset.testid)).toEqual(["asg-btn-assign", "asg-btn-pause"]);
     expect(summary).not.toHaveTextContent("RESOURCE_VERSION_UNAVAILABLE");
     expect(posts(context)).toHaveLength(0);
     expect(screen.getByText("這筆收件目前沒有比對案件。")).toBeVisible();
+    const dialogs = screen.queryAllByRole("dialog").length;
+    fireEvent.click(within(summary).getByTestId("asg-btn-assign"));
+    // The initial-assignment form is inline in the same Detail workflow region:
+    // no extra modal/drawer, one GET of the original target read, no command.
+    const form = await screen.findByRole("form", { name: "首次指派" });
+    expect(screen.getByTestId("native-workflow-controls")).toContainElement(form);
+    expect(screen.queryAllByRole("dialog")).toHaveLength(dialogs);
+    const target = await within(form).findByTestId("native-assign-target");
+    expect(within(form).getByTestId("native-assign-schedule")).toHaveTextContent("2000-01-01T10:00:00Z");
+    const targetReads = vi.mocked(context.fetchImpl).mock.calls.filter(([path]) => String(path) === targetsPath);
+    expect(targetReads).toHaveLength(1);
+    expect(targetReads[0][1]?.method).toBeUndefined();
+    expect(targetReads[0][1]?.body).toBeUndefined();
+    const submit = within(form).getByTestId("native-assign-submit");
+    expect(submit).toBeDisabled();
+    fireEvent.change(target, { target: { value: JSON.stringify([id(71), "intake-router"]) } });
+    expect(submit).toBeDisabled();
+    fireEvent.change(within(form).getByTestId("native-assign-reason"), { target: { value: "依值班表指派給路由人員" } });
+    expect(submit).toBeEnabled();
+    fireEvent.click(within(form).getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("form", { name: "首次指派" })).not.toBeInTheDocument();
+    expect(vi.mocked(context.fetchImpl).mock.calls.filter(([, init]) => init?.method && init.method !== "GET")).toHaveLength(0);
     view.rerender(<CanonicalIntakeCasePicker context={{ ...context, contextKey: "B" }} />);
     expect(screen.queryByTestId("assignment-sla-summary")).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
