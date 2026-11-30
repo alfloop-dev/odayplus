@@ -1538,3 +1538,209 @@ def test_native_sql_completion_audit_hydration_for_rejected_completed_and_tamper
                 verify_completion(st_tampered, st_tampered.intakes[ids["intake_id"]], [job_req])
     finally:
         bundle.engine.close()
+
+
+def _native_route_client(bundle):
+    """Compose the original /api/v1 assisted-intake router over the native SQL bundle."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from apps.api.app.routes import listings
+
+    app = FastAPI()
+    app.state.persistence_bundle = bundle
+    app.include_router(listings.create_assisted_intake_router(
+        bundle.assisted_intake_store, workflow_policy=bundle.assisted_intake_workflow_policy,
+    ), prefix="/api/v1")
+    return TestClient(app)
+
+
+def _native_route_headers(actor, key, *, roles="site_reviewer,expansion_user", if_match=None, tenant=TENANT):
+    return {
+        "x-subject-id": actor, "x-tenant-id": tenant, "x-roles": roles,
+        "x-correlation-id": str(uuid4()), "Idempotency-Key": key,
+        **({"If-Match": if_match} if if_match is not None else {}),
+    }
+
+
+_NATIVE_REQUEST_BODY = {
+    "target_format_code": "ODAY_G2", "reason": "Synthetic native route request",
+    "gate_snapshot_sha256": "a" * 64, "risk_acknowledged": True,
+}
+_NATIVE_REVIEW_BODY = {"decision": "APPROVE", "reason": "Synthetic independent native route approval",
+                       "risk_acknowledged": True}
+
+
+def _native_route_counts(db):
+    tenant_counts = {
+        "promotions": "SELECT count(*) FROM expansion.promotion_decisions WHERE tenant_id=%s",
+        "candidates": "SELECT count(*) FROM expansion.candidate_sites WHERE tenant_id=%s",
+        "score_jobs": "SELECT count(*) FROM workflow.jobs WHERE tenant_id=%s AND job_type='intake-sitescore'",
+        "outbox": "SELECT count(*) FROM workflow.outbox_events WHERE tenant_id=%s",
+        "audits": "SELECT count(*) FROM audit.audit_events WHERE tenant_id=%s AND resource_type='promotion_decision'",
+    }
+    with db.connect() as conn:
+        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+        counts = {name: conn.execute(sql, (TENANT,)).fetchone()[0] for name, sql in tenant_counts.items()}
+        counts["shadow_docs"] = conn.execute(
+            "SELECT count(*) FROM odp_runtime.durable_documents "
+            "WHERE collection LIKE '%listing.candidates%' OR collection LIKE '%promotions%'"
+        ).fetchone()[0]
+        return counts
+
+
+def test_native_sql_promotion_routes_request_review_read_and_replay(intake_db, tmp_path):
+    """POST request/review and GET reads select the native SQL owner for native-owned Intakes."""
+    worm_dir = tmp_path / "synthetic-native-route-worm"
+    bundle = _native_bundle(intake_db, worm_dir)
+    try:
+        ids = _seed_native_ready_intake(intake_db)
+        client = _native_route_client(bundle)
+        request_path = f"/api/v1/intakes/{ids['intake_id']}/promotion-requests"
+        req_headers = _native_route_headers(MANAGER, "synthetic-native-route-request", if_match='W/"3"')
+        requested = client.post(request_path, json=_NATIVE_REQUEST_BODY, headers=req_headers)
+        assert requested.status_code == 202, requested.text
+        assert requested.headers["idempotency-replayed"] == "false"
+        decision = requested.json()
+        pid = decision["promotion_decision_id"]
+        assert decision["status"] == "PENDING_REVIEW"
+        assert decision["intake_id"] == ids["intake_id"] and decision["listing_id"] == ids["listing_id"]
+        assert decision["proposer_subject_id"] == MANAGER
+        assert decision["correlation_id"] == req_headers["x-correlation-id"]
+        assert requested.headers["etag"] == f'W/"{decision["version"]}"'
+
+        # Same key/payload replays the committed receipt; another payload is refused.
+        replayed = client.post(request_path, json=_NATIVE_REQUEST_BODY, headers=req_headers)
+        assert replayed.status_code == 202 and replayed.json() == decision, replayed.text
+        assert replayed.headers["idempotency-replayed"] == "true"
+        reused = client.post(request_path, json={**_NATIVE_REQUEST_BODY, "reason": "Another synthetic payload"},
+                             headers=req_headers)
+        assert reused.status_code == 409, reused.text
+
+        # Reads use the same native owner and committed audit evidence.
+        for path in (f"/api/v1/promotion-decisions/{pid}", f"/api/v1/intakes/{ids['intake_id']}/promotion-decision"):
+            read = client.get(path, headers=_native_route_headers(APPROVER, "synthetic-native-route-read"))
+            assert read.status_code == 200 and read.json() == decision, read.text
+
+        review_path = f"/api/v1/promotion-decisions/{pid}/actions/review"
+        before_denials = _native_route_counts(intake_db)
+        self_review = client.post(review_path, json=_NATIVE_REVIEW_BODY, headers=_native_route_headers(
+            MANAGER, "synthetic-native-route-self-review", if_match=f'W/"{decision["version"]}"'))
+        assert self_review.status_code == 403 and "SELF_REVIEW_DENIED" in self_review.text, self_review.text
+        staff_review = client.post(review_path, json=_NATIVE_REVIEW_BODY, headers=_native_route_headers(
+            APPROVER, "synthetic-native-route-staff-review", roles="expansion_user",
+            if_match=f'W/"{decision["version"]}"'))
+        assert staff_review.status_code == 403 and "ROLE_DENIED" in staff_review.text, staff_review.text
+        stale_review = client.post(review_path, json=_NATIVE_REVIEW_BODY, headers=_native_route_headers(
+            APPROVER, "synthetic-native-route-stale-review", if_match=f'W/"{decision["version"] + 1}"'))
+        assert stale_review.status_code == 409, stale_review.text
+        assert _native_route_counts(intake_db) == before_denials
+
+        review_headers = _native_route_headers(APPROVER, "synthetic-native-route-review",
+                                               if_match=f'W/"{decision["version"]}"')
+        reviewed = client.post(review_path, json=_NATIVE_REVIEW_BODY, headers=review_headers)
+        assert reviewed.status_code == 200, reviewed.text
+        assert reviewed.headers["idempotency-replayed"] == "false"
+        receipt = reviewed.json()
+        assert receipt["status"] == "SCORE_QUEUED"
+        assert receipt["candidate_site_id"] and receipt["site_score_job_id"]
+        assert receipt["reviewer_subject_id"] == APPROVER and receipt["proposer_subject_id"] == MANAGER
+        assert receipt["correlation_id"] == review_headers["x-correlation-id"]
+        again = client.post(review_path, json=_NATIVE_REVIEW_BODY, headers=review_headers)
+        assert again.status_code == 200 and again.json() == receipt, again.text
+        assert again.headers["idempotency-replayed"] == "true"
+
+        job = client.get(f"/api/v1/jobs/{receipt['site_score_job_id']}/receipt",
+                         headers=_native_route_headers(APPROVER, "synthetic-native-route-job"))
+        assert job.status_code == 200, job.text
+        assert job.json()["job_id"] == receipt["site_score_job_id"] and job.json()["status"] == "QUEUED"
+
+        counts = _native_route_counts(intake_db)
+        assert counts["promotions"] == 1 and counts["candidates"] == 1 and counts["score_jobs"] == 1
+        assert counts["shadow_docs"] == 0
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            assert conn.execute("SELECT lifecycle_state FROM expansion.listings WHERE listing_id=%s",
+                                (ids["listing_id"],)).fetchone() == ("ACTIVE",)
+            for audit_id, actor, action in ((decision["audit_event_id"], MANAGER, "intake.promotion_requested"),
+                                            (receipt["audit_event_id"], APPROVER, "promotion.score_queued")):
+                row = conn.execute("SELECT actor_subject_id,action,resource_id FROM audit.audit_events "
+                                   "WHERE audit_event_id=%s", (audit_id,)).fetchone()
+                assert row is not None and (str(row[0]), row[1], str(row[2])) == (actor, action, pid)
+        bundle.assisted_intake_store.refresh(TENANT)
+        assert ids["intake_id"] not in bundle.assisted_intake_store.intakes
+        assert pid not in bundle.assisted_intake_store.promotions
+    finally:
+        bundle.engine.close()
+
+    # Cold read through a new engine and router returns the same committed decision.
+    reopened = _native_bundle(intake_db, worm_dir)
+    try:
+        client = _native_route_client(reopened)
+        read = client.get(f"/api/v1/promotion-decisions/{pid}",
+                          headers=_native_route_headers(APPROVER, "synthetic-native-route-cold"))
+        assert read.status_code == 200 and read.json() == receipt, read.text
+    finally:
+        reopened.engine.close()
+
+
+def test_native_sql_promotion_routes_deny_without_document_fallback(intake_db, tmp_path):
+    """Native-owned denials leave no SQL or document artifacts and never consult shadow documents."""
+    bundle = _native_bundle(intake_db, tmp_path / "synthetic-native-route-denial-worm")
+    try:
+        ids = _seed_native_ready_intake(intake_db)
+        client = _native_route_client(bundle)
+        path = f"/api/v1/intakes/{ids['intake_id']}/promotion-requests"
+        before = _native_route_counts(intake_db)
+
+        unavailable = client.post(path, json={**_NATIVE_REQUEST_BODY, "target_format_code": "FORMAT-A"},
+                                  headers=_native_route_headers(MANAGER, "synthetic-native-route-format",
+                                                                if_match='W/"3"'))
+        assert unavailable.status_code == 422 and "HARD_RULE_POLICY_UNAVAILABLE" in unavailable.text
+        stale = client.post(path, json=_NATIVE_REQUEST_BODY,
+                            headers=_native_route_headers(MANAGER, "synthetic-native-route-stale", if_match='W/"2"'))
+        assert stale.status_code == 409, stale.text
+        missing_if_match = client.post(path, json=_NATIVE_REQUEST_BODY,
+                                       headers=_native_route_headers(MANAGER, "synthetic-native-route-no-etag"))
+        # The original header contract rejects a missing precondition before any owner runs.
+        assert missing_if_match.status_code == 422 and "If-Match" in missing_if_match.text, missing_if_match.text
+        foreign_tenant = str(uuid4())
+        foreign = client.post(path, json=_NATIVE_REQUEST_BODY, headers=_native_route_headers(
+            MANAGER, "synthetic-native-route-foreign", if_match='W/"3"', tenant=foreign_tenant))
+        assert foreign.status_code == 404, foreign.text
+
+        # A shadow Address document cannot stand in for the revoked SQL Address.
+        shadow_repo = bundle.listing_repository_for_tenant(TENANT)
+        shadow_repo._store.put(shadow_repo._ADDRESSES, ids["address_id"], AddressLocation(
+            address_id=ids["address_id"], raw_address="Synthetic shadow address",
+            normalized_address="Synthetic shadow address", geocode_confidence=0.99, h3_res_9="8929a1d4d67ffff"))
+        with intake_db.connect() as conn:
+            conn.execute("DELETE FROM core.address_locations WHERE address_id=%s", (ids["address_id"],))
+        revoked = client.post(path, json=_NATIVE_REQUEST_BODY,
+                              headers=_native_route_headers(MANAGER, "synthetic-native-route-revoked",
+                                                            if_match='W/"3"'))
+        assert revoked.status_code == 422 and "NATIVE_ADDRESS_UNAVAILABLE" in revoked.text, revoked.text
+        after = _native_route_counts(intake_db)
+        assert {key: after[key] for key in ("promotions", "candidates", "score_jobs", "audits")} == {
+            key: before[key] for key in ("promotions", "candidates", "score_jobs", "audits")}
+        bundle.assisted_intake_store.refresh(TENANT)
+        assert bundle.assisted_intake_store.promotions == {}
+        assert ids["intake_id"] not in bundle.assisted_intake_store.intakes
+
+        # A recorded native decision whose parent Intake is gone is denied, not re-parented.
+        live = _seed_native_ready_intake(intake_db, h3_index="8929a1d4d6bffff")
+        proposed = client.post(f"/api/v1/intakes/{live['intake_id']}/promotion-requests", json=_NATIVE_REQUEST_BODY,
+                               headers=_native_route_headers(MANAGER, "synthetic-native-route-live", if_match='W/"3"'))
+        assert proposed.status_code == 202, proposed.text
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            conn.execute("UPDATE intake.intakes SET deleted_at=now() WHERE intake_id=%s", (live["intake_id"],))
+        orphan = client.post(f"/api/v1/promotion-decisions/{proposed.json()['promotion_decision_id']}/actions/review",
+                             json=_NATIVE_REVIEW_BODY,
+                             headers=_native_route_headers(APPROVER, "synthetic-native-route-orphan",
+                                                           if_match=f'W/"{proposed.json()["version"]}"'))
+        assert orphan.status_code == 404, orphan.text
+        assert bundle.canonical_intakes().get_promotion(
+            TENANT, proposed.json()["promotion_decision_id"])["status"] == "PENDING_REVIEW"
+    finally:
+        bundle.engine.close()

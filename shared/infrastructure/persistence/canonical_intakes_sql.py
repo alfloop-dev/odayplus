@@ -627,7 +627,9 @@ def load_native_intake_projection(
     }
 
 
-def _row_to_promotion_dict(row: dict[str, Any], *, audit_event_id: str | None = None) -> dict[str, Any]:
+def _row_to_promotion_dict(
+    row: dict[str, Any], *, audit_event_id: str | None = None, correlation_id: str | None = None,
+) -> dict[str, Any]:
     gate_snapshot = _json_value(row.get("gate_snapshot"))
     if not isinstance(gate_snapshot, dict):
         gate_snapshot = {}
@@ -659,6 +661,10 @@ def _row_to_promotion_dict(row: dict[str, Any], *, audit_event_id: str | None = 
     }
     if audit_event_id is not None:
         result["audit_event_id"] = audit_event_id
+    if correlation_id is not None:
+        # The receipt correlation is the one recorded by the committed
+        # canonical audit for this exact version/status, never a caller value.
+        result["correlation_id"] = str(correlation_id)
     return result
 
 
@@ -2386,7 +2392,10 @@ class CanonicalIntakeRepository:
             audit = self._promotion_latest_committed_audit(
                 tenant, pid, version=int(row["version"]), status=row["status"],
             )
-            return _row_to_promotion_dict(row, audit_event_id=audit["audit_event_id"] if audit else None)
+            return _row_to_promotion_dict(
+                row, audit_event_id=audit["audit_event_id"] if audit else None,
+                correlation_id=audit.get("correlation_id") if audit else None,
+            )
 
     def get_promotion_for_intake(self, tenant: str, intake_id: str) -> dict[str, Any] | None:
         iid = _valid_uuid(intake_id)
@@ -2404,7 +2413,10 @@ class CanonicalIntakeRepository:
             audit = self._promotion_latest_committed_audit(
                 tenant, pid, version=int(row["version"]), status=row["status"],
             )
-            return _row_to_promotion_dict(row, audit_event_id=audit["audit_event_id"] if audit else None)
+            return _row_to_promotion_dict(
+                row, audit_event_id=audit["audit_event_id"] if audit else None,
+                correlation_id=audit.get("correlation_id") if audit else None,
+            )
 
     def list_promotions(self, tenant: str, *, intake_id: str | None = None) -> list[dict[str, Any]]:
         with self.graph.transaction(tenant):
@@ -2429,7 +2441,10 @@ class CanonicalIntakeRepository:
                 audit = self._promotion_latest_committed_audit(
                     tenant, pid, version=int(row["version"]), status=row["status"],
                 )
-                result.append(_row_to_promotion_dict(row, audit_event_id=audit["audit_event_id"] if audit else None))
+                result.append(_row_to_promotion_dict(
+                    row, audit_event_id=audit["audit_event_id"] if audit else None,
+                    correlation_id=audit.get("correlation_id") if audit else None,
+                ))
             return result
 
     def _native_promotion_adapters(
@@ -2918,6 +2933,7 @@ class CanonicalIntakeRepository:
                 ),
             )
             updated["reviewer_subject_id"] = actor_id
+            updated["correlation_id"] = corr
             audit_id = str(uuid4())
             updated["audit_event_id"] = audit_id
             at = _instant(self.engine.query_one("SELECT clock_timestamp() AS at")["at"])

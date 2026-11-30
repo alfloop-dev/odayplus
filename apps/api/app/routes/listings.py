@@ -1906,13 +1906,19 @@ else:
                 raise HTTPException(409, "SCORE_JOB_AUTHORITY_UNAVAILABLE")
             return job, None
 
-        def score_job_parent(request: Request, job: dict[str, Any], tenant_id: str):
+        def score_job_parent(request: Request, job: dict[str, Any], tenant_id: str, state: Any = None):
             if job.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
-            intake = V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(
-                job.get("intake_id", "")
-            )
-            promotion = active.promotions.get(job.get("promotion_decision_id"))
+            if state is None:
+                intake = V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(
+                    job.get("intake_id", "")
+                )
+                promotion = active.promotions.get(job.get("promotion_decision_id"))
+            else:
+                # A native job is bound only through the same locked normalized
+                # SQL parent and decision; retained documents are never read.
+                intake = state.intakes.get(job.get("intake_id"))
+                promotion = state.promotions.get(job.get("promotion_decision_id"))
             if (intake is None or not isinstance(promotion, dict)
                     or intake.get("intake_id") != job.get("intake_id")
                     or (intake.get("scope") or {}).get("tenant_id") != tenant_id
@@ -2081,7 +2087,13 @@ else:
                 raise HTTPException(503, "CANONICAL_INTAKE_STORAGE_UNAVAILABLE") from exc
             from apps.api.app.routes.canonical_match_cases import _http_errors
             with _http_errors():
-                intake_id = repo.workflow_owner(tenant_id, **resource)
+                if "promotion_decision_id" in resource:
+                    # A recorded normalized SQL decision names its own parent;
+                    # the shared native unit then reloads and scopes that Intake.
+                    owner = repo.promotion_owner(tenant_id, **resource)
+                    intake_id = None if owner is None else owner["intake_id"]
+                else:
+                    intake_id = repo.workflow_owner(tenant_id, **resource)
             return None if intake_id is None else (repo, intake_id)
 
         @contextmanager
@@ -2119,6 +2131,74 @@ else:
                 return receipt_model(**updated).model_dump(), 200
 
             return replay(key, body, tenant_id, principal.subject_id, operation_id, make, resource_id=resource_id)
+
+        def native_intake_owner(request: Request, tenant_id: str, intake_id: str | None) -> tuple[Any, str] | None:
+            """Retained Intake records keep their path; otherwise only a recorded native row selects native."""
+            if not intake_id or V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(intake_id) is not None:
+                return None
+            return native_workflow_owner(request, tenant_id, intake_id=intake_id)
+
+        def authorize_native_intake(request: Request, principal: Principal, state: Any, intake_id: str,
+                                    action: str, **checks: Any) -> dict[str, Any]:
+            """Apply the original Intake action matrix to the locked native parent."""
+            native_intake = state.intakes[intake_id]
+            authorize_intake_action(
+                principal, action, resource=intake_auth_resource(native_intake),
+                operator_role_id=get_operator_role_id(request), audit_log=active_audit_log,
+                correlation_id=request.headers.get("x-correlation-id"), **checks,
+            )
+            return native_intake
+
+        def native_promotion_receipt(response: Response, value: dict[str, Any] | None,
+                                     tenant_id: str) -> PromotionDecisionReceipt:
+            """Present one native decision only with its committed canonical audit evidence."""
+            if value is None:
+                raise HTTPException(404, "promotion decision not found")
+            if value.get("tenant_id") != tenant_id:
+                raise HTTPException(403, "TENANT_SCOPE_DENIED")
+            if not value.get("audit_event_id") or not value.get("correlation_id"):
+                raise HTTPException(503, "PROMOTION_AUDIT_EVIDENCE_UNAVAILABLE")
+            response.headers["ETag"] = f'W/"{value["version"]}"'
+            return PromotionDecisionReceipt(**value)
+
+        def raise_promotion_request_error(exc: Exception) -> None:
+            """Map one PromotionService request denial for retained and native owners."""
+            exc_str = str(exc)
+            code_val = str(getattr(exc, "code", ""))
+            if "DEPENDENCY_CONFLICT" in code_val or "DUPLICATE" in exc_str or "DEPENDENCY" in exc_str:
+                raise HTTPException(409, "DUPLICATE_CANDIDATE") from exc
+            if "WORKFLOW_STATE_DENIED" in code_val or "WORKFLOW_STATE" in exc_str:
+                raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
+            if "SOURCE_POLICY_DENIED" in code_val or "SOURCE_POLICY_DENIED" in exc_str:
+                raise HTTPException(422, f"SOURCE_POLICY_DENIED: {exc}") from exc
+            raise HTTPException(422, exc_str) from exc
+
+        def raise_promotion_review_error(exc: Exception) -> None:
+            """Map one PromotionService review denial; unknown failures are re-raised by the caller."""
+            _raise_score_delivery_http_error(exc)
+            if "SELF_REVIEW_DENIED" in str(exc):
+                raise HTTPException(403, "SELF_REVIEW_DENIED") from exc
+            if "DUPLICATE_CANDIDATE" in str(exc) or "DEPENDENCY_CONFLICT" in str(exc):
+                raise HTTPException(409, "DUPLICATE_CANDIDATE") from exc
+            if "WORKFLOW_STATE_DENIED" in str(exc):
+                raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
+            if isinstance(exc, (DomainValidationError, ValueError)):
+                raise HTTPException(422, str(exc)) from exc
+
+        def review_score_queue_hook(request: Request) -> Callable[[], None] | None:
+            """Resolve the explicit CI-only queue fault probe; it never manufactures a receipt."""
+            test_fault = request.headers.get("x-odp-test-fault")
+            if not test_fault:
+                return None
+            if os.getenv("CI") != "1":
+                raise HTTPException(403, "TEST_CONTROL_DENIED")
+            if test_fault != "score-failure":
+                raise HTTPException(422, "UNKNOWN_TEST_FAULT")
+
+            def fail_score_queue() -> None:
+                raise RuntimeError("ODP_TEST_SCORE_FAILURE")
+
+            return fail_score_queue
 
         def native_assignment_authority(state: Any, assignment: dict[str, Any], principal: Principal) -> None:
             try:
@@ -2281,14 +2361,17 @@ else:
                 raise
             return result, code, False
 
-        def require_version(if_match: str | None, current: int = 1) -> None:
+        def if_match_version(if_match: str | None) -> int:
+            """Parse the one accepted weak If-Match form into its expected version."""
             if if_match is None:
                 raise HTTPException(428, "If-Match is required")
             import re
             if not re.match(r'^W/"[1-9][0-9]*"$', if_match):
                 raise HTTPException(400, "invalid If-Match format")
-            supplied = if_match.strip('W/"')
-            if supplied != str(current):
+            return int(if_match.strip('W/"'))
+
+        def require_version(if_match: str | None, current: int = 1) -> None:
+            if if_match_version(if_match) != current:
                 raise HTTPException(409, f"version conflict; current version is {current}")
 
         def validate_idempotency_key(key: str | None) -> None:
@@ -3394,7 +3477,10 @@ else:
                 raise HTTPException(404, "job not found")
             if not initial.get("intake_id"):
                 raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
-            with promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")):
+            native = native_intake_owner(request, tenant_id, initial["intake_id"])
+            unit = (native_workflow_unit(request, tenant_id, *native) if native is not None
+                    else promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")))
+            with unit as native_context:
                 validate_idempotency_key(key)
                 job, score_repository = lookup_job(request, job_id, tenant_id)
                 if job is None:
@@ -3402,26 +3488,37 @@ else:
 
                 if job.get("tenant_id") != tenant_id:
                     raise HTTPException(403, "TENANT_SCOPE_DENIED")
-                principal = get_principal(request)
+                if native_context is not None:
+                    # Native score work is retried only through the same locked
+                    # normalized SQL parent/decision and the original score owner.
+                    principal, state = native_context
+                    if score_repository is None or job.get("intake_id") != initial["intake_id"]:
+                        raise HTTPException(409, "SCORE_JOB_BINDING_CONFLICT")
+                    intake = score_job_parent(request, job, tenant_id, state)
+                    if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
+                        raise HTTPException(403, "ROLE_DENIED")
+                else:
+                    principal = get_principal(request)
                 actor_id = principal.subject_id
 
                 intake_id = job.get("intake_id")
-                intake = (
-                    V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(intake_id)
-                    if intake_id
-                    else None
-                )
-                if intake is None:
-                    raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
-                intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
-                if intake_tenant != tenant_id:
-                    raise HTTPException(403, "TENANT_SCOPE_DENIED")
-                if score_repository is not None:
-                    intake = score_job_parent(request, job, tenant_id)
-                    # This is a candidate business job. Steward parser/matcher
-                    # authority does not independently authorize score replay.
-                    if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
-                        raise HTTPException(403, "ROLE_DENIED")
+                if native_context is None:
+                    intake = (
+                        V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(intake_id)
+                        if intake_id
+                        else None
+                    )
+                    if intake is None:
+                        raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
+                    intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
+                    if intake_tenant != tenant_id:
+                        raise HTTPException(403, "TENANT_SCOPE_DENIED")
+                    if score_repository is not None:
+                        intake = score_job_parent(request, job, tenant_id)
+                        # This is a candidate business job. Steward parser/matcher
+                        # authority does not independently authorize score replay.
+                        if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
+                            raise HTTPException(403, "ROLE_DENIED")
                 operator_role_id = get_operator_role_id(request)
                 correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
@@ -3514,6 +3611,18 @@ else:
                 raise HTTPException(404, "job not found")
             if not initial.get("intake_id"):
                 raise HTTPException(409, "DEPENDENCY_CONFLICT: job has no linked intake")
+            native = native_intake_owner(request, tenant_id, initial["intake_id"])
+            if native is not None:
+                with native_workflow_unit(request, tenant_id, *native) as (principal, state):
+                    job, score_repository = lookup_job(request, job_id, tenant_id)
+                    if job is None:
+                        raise HTTPException(404, "job not found")
+                    if score_repository is None or job.get("intake_id") != initial["intake_id"]:
+                        raise HTTPException(409, "SCORE_JOB_BINDING_CONFLICT")
+                    intake = score_job_parent(request, job, tenant_id, state)
+                    authorize_native_intake(request, principal, state, intake["intake_id"], "view")
+                response.headers["ETag"] = f'W/"{job["version"]}"'
+                return JobReceipt(**_job_receipt_payload(job))
             with promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")):
                 job, score_repository = lookup_job(request, job_id, tenant_id)
                 if job is None:
@@ -3690,6 +3799,33 @@ else:
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> PromotionDecisionReceipt:
             active.refresh(tenant_id)
+            native = native_intake_owner(request, tenant_id, intake_id)
+            if native is not None:
+                # Actual normalized SQL ownership: the single PromotionService
+                # runs inside the original native Graph UoW with its canonical
+                # audit, outbox and replay receipt. No document fallback.
+                repo, _ = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    authorize_native_intake(request, principal, state, intake_id, "promote",
+                                            risk_acknowledged=body.risk_acknowledged, risk_summary=body.reason)
+                    validate_idempotency_key(key)
+                    expected_version = if_match_version(if_match)
+                    try:
+                        val, was_replayed = repo.request_promotion(
+                            tenant_id, principal.subject_id, intake_id=intake_id,
+                            expected_intake_version=expected_version,
+                            target_format_code=body.target_format_code, reason=body.reason,
+                            gate_snapshot_sha256=body.gate_snapshot_sha256, idempotency_key=key,
+                            correlation_id=request.headers.get("x-correlation-id"),
+                            actor_role=PrincipalRole.EXPANSION_STAFF,
+                            request_digest=fingerprint(body.model_dump()), return_replay_status=True,
+                        )
+                    except DomainValidationError as exc:
+                        raise_promotion_request_error(exc)
+                        raise
+                response.status_code = 202
+                response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
+                return native_promotion_receipt(response, val, tenant_id)
             with promotion_unit(tenant_id, intake_id):
                 intake_repository = V1IntakeRepositoryAdapter(active, request.app.state)
                 current = intake_repository.get_listing_intake(intake_id)
@@ -3758,15 +3894,7 @@ else:
                             context=proposer_context,
                         )
                     except Exception as exc:
-                        exc_str = str(exc)
-                        code_val = str(getattr(exc, "code", ""))
-                        if "DEPENDENCY_CONFLICT" in code_val or "DUPLICATE" in exc_str or "DEPENDENCY" in exc_str:
-                            raise HTTPException(409, "DUPLICATE_CANDIDATE") from exc
-                        if "WORKFLOW_STATE_DENIED" in code_val or "WORKFLOW_STATE" in exc_str:
-                            raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                        if "SOURCE_POLICY_DENIED" in code_val or "SOURCE_POLICY_DENIED" in exc_str:
-                            raise HTTPException(422, f"SOURCE_POLICY_DENIED: {exc}") from exc
-                        raise HTTPException(422, str(exc)) from exc
+                        raise_promotion_request_error(exc)
 
                     current["version"] += 1
                     if "auditEvents" in current:
@@ -3833,7 +3961,15 @@ else:
             intake_repository = V1IntakeRepositoryAdapter(active, request.app.state)
             intake = intake_repository.get_listing_intake(intake_id)
             if intake is None:
-                raise HTTPException(404, "intake not found")
+                native = native_workflow_owner(request, tenant_id, intake_id=intake_id)
+                if native is None:
+                    raise HTTPException(404, "intake not found")
+                repo, _ = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    authorize_native_intake(request, principal, state, intake_id, "view")
+                    return native_promotion_receipt(
+                        response, repo.get_promotion_for_intake(tenant_id, intake_id), tenant_id,
+                    )
             intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
             if intake_tenant != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
@@ -3879,7 +4015,15 @@ else:
             active.refresh(tenant_id)
             val = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
             if val is None:
-                raise HTTPException(404, "promotion decision not found")
+                native = native_workflow_owner(request, tenant_id, promotion_decision_id=promotion_decision_id)
+                if native is None:
+                    raise HTTPException(404, "promotion decision not found")
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    authorize_native_intake(request, principal, state, intake_id, "view")
+                    return native_promotion_receipt(
+                        response, repo.get_promotion(tenant_id, promotion_decision_id), tenant_id,
+                    )
 
             if val.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
@@ -5169,7 +5313,46 @@ else:
             active.refresh(tenant_id)
             initial = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
             if initial is None:
-                raise HTTPException(404, "promotion decision not found")
+                native = native_workflow_owner(request, tenant_id, promotion_decision_id=promotion_decision_id)
+                if native is None:
+                    raise HTTPException(404, "promotion decision not found")
+                # A recorded native decision is reviewed only by the native SQL
+                # owner: candidate/promotion CAS, canonical audit, outbox,
+                # first-score reservation and replay share one Graph UoW.
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    validate_idempotency_key(key)
+                    if not workflow_roles(request, principal)[0]:
+                        raise HTTPException(403, "ROLE_DENIED")
+                    if not body.reason or not body.reason.strip():
+                        raise HTTPException(422, "RISK_ACKNOWLEDGEMENT_REQUIRED: risk summary is required")
+                    if not body.risk_acknowledged:
+                        raise HTTPException(422, "RISK_ACKNOWLEDGEMENT_REQUIRED: risk acknowledgement is required")
+                    expected_version = if_match_version(if_match)
+                    score_queue_hook = review_score_queue_hook(request)
+                    approve = body.decision == ReviewDecision.APPROVE
+                    try:
+                        val, was_replayed = repo.review_promotion(
+                            tenant_id, principal.subject_id, promotion_decision_id=promotion_decision_id,
+                            expected_version=expected_version, decision="APPROVE" if approve else "REJECT",
+                            reason=body.reason, risk_acknowledged=body.risk_acknowledged, idempotency_key=key,
+                            correlation_id=request.headers.get("x-correlation-id"),
+                            actor_role=PrincipalRole.EXPANSION_MANAGER,
+                            score_dispatcher=score_job_repository(request) if approve else None,
+                            score_queue_hook=score_queue_hook,
+                            request_digest=fingerprint(body.model_dump()), return_replay_status=True,
+                        )
+                    except DomainValidationError as exc:
+                        raise_promotion_review_error(exc)
+                        raise
+                    except HTTPException:
+                        raise
+                    except Exception as exc:
+                        _raise_score_delivery_http_error(exc)
+                        raise
+                response.status_code = 200
+                response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
+                return native_promotion_receipt(response, val, tenant_id)
             with promotion_unit(tenant_id, initial["intake_id"], promotion_decision_id):
                 validate_idempotency_key(key)
                 current = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
@@ -5223,20 +5406,7 @@ else:
                     )
 
                     repository = _repository(request)
-                    test_fault = request.headers.get("x-odp-test-fault")
-                    score_queue_hook = None
-                    if test_fault:
-                        import os
-
-                        if os.getenv("CI") != "1":
-                            raise HTTPException(403, "TEST_CONTROL_DENIED")
-                        if test_fault != "score-failure":
-                            raise HTTPException(422, "UNKNOWN_TEST_FAULT")
-
-                        def fail_score_queue() -> None:
-                            raise RuntimeError("ODP_TEST_SCORE_FAILURE")
-
-                        score_queue_hook = fail_score_queue
+                    score_queue_hook = review_score_queue_hook(request)
 
                     promo_service = PromotionService(
                         promotion_repository=V1PromotionRepositoryAdapter(active, request.app.state),
@@ -5276,15 +5446,7 @@ else:
                         audit_promotion(request, before_promotion, failed, actor_id)
                         return {"detail": str(exc)}, 422
                     except Exception as exc:
-                        _raise_score_delivery_http_error(exc)
-                        if "SELF_REVIEW_DENIED" in str(exc):
-                            raise HTTPException(403, "SELF_REVIEW_DENIED") from exc
-                        if "DUPLICATE_CANDIDATE" in str(exc) or "DEPENDENCY_CONFLICT" in str(exc):
-                            raise HTTPException(409, "DUPLICATE_CANDIDATE") from exc
-                        if "WORKFLOW_STATE_DENIED" in str(exc):
-                            raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                        if isinstance(exc, (DomainValidationError, ValueError)):
-                            raise HTTPException(422, str(exc)) from exc
+                        raise_promotion_review_error(exc)
                         raise
 
                     updated["reviewer_subject_id"] = actor_id

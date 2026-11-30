@@ -1258,3 +1258,70 @@ def test_native_sql_same_job_retry_preserves_candidate_and_never_overwrites_appr
             ).fetchone()[0] == 1
     finally:
         bundle.engine.close()
+
+
+def test_native_sql_job_receipt_and_retry_routes_use_native_score_owner(intake_db, tmp_path):
+    """The original /jobs receipt/retry routes bind native score work to its SQL parent and decision."""
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _claim_native_score_job,
+        _native_bundle,
+        _native_route_client,
+        _native_route_headers,
+    )
+
+    class PermanentFailureRuntime(RecordingRuntime):
+        def infer(self, **kwargs):
+            raise ProductionModelInputError("Synthetic native permanent input failure")
+
+    bundle = _native_bundle(intake_db, tmp_path / "synthetic-native-retry-route-worm")
+    try:
+        _, receipt = _approve_native_score(intake_db, bundle)
+        job_id, candidate_id = receipt["site_score_job_id"], receipt["candidate_site_id"]
+        client = _native_route_client(bundle)
+        receipt_path, retry_path = f"/api/v1/jobs/{job_id}/receipt", f"/api/v1/jobs/{job_id}/retry"
+        retry_body = {"checkpoint": "SCORE_QUEUED", "reason": "Synthetic repaired native input",
+                      "risk_acknowledged": True}
+
+        queued = client.get(receipt_path, headers=_native_route_headers(APPROVER, "synthetic-native-job-read"))
+        assert queued.status_code == 200 and queued.json()["status"] == "QUEUED", queued.text
+        not_failed = client.post(retry_path, json=retry_body, headers=_native_route_headers(
+            APPROVER, "synthetic-native-retry-early", if_match=queued.headers["etag"]))
+        assert not_failed.status_code == 409, not_failed.text
+
+        handle_intake_score(_claim_native_score_job(bundle, job_id), bundle, model_runtime=PermanentFailureRuntime())
+        failed = _physical(intake_db, job_id)
+        assert failed["status"] == "FAILED"
+        accepted = bundle.canonical_intakes().get_promotion(TENANT, receipt["promotion_decision_id"])
+        assert accepted["status"] == "COMPLETED"
+        failed_read = client.get(receipt_path, headers=_native_route_headers(APPROVER, "synthetic-native-job-read"))
+        assert failed_read.status_code == 200 and failed_read.json()["status"] == "FAILED", failed_read.text
+        etag = failed_read.headers["etag"]
+
+        staff = client.post(retry_path, json=retry_body, headers=_native_route_headers(
+            APPROVER, "synthetic-native-retry-staff", roles="expansion_user", if_match=etag))
+        assert staff.status_code == 403, staff.text
+        assert _physical(intake_db, job_id)["version"] == failed["version"]
+
+        retry_headers = _native_route_headers(APPROVER, "synthetic-native-retry-route", if_match=etag)
+        retried = client.post(retry_path, json=retry_body, headers=retry_headers)
+        assert retried.status_code == 202, retried.text
+        assert retried.json()["status"] == "QUEUED"
+        assert retried.headers["idempotency-replayed"] == "false"
+        replay = client.post(retry_path, json=retry_body, headers=retry_headers)
+        assert replay.status_code == 202 and replay.json() == retried.json(), replay.text
+        assert replay.headers["idempotency-replayed"] == "true"
+        # Retry never recreates promotion acceptance.
+        assert bundle.canonical_intakes().get_promotion(TENANT, receipt["promotion_decision_id"]) == accepted
+
+        handle_intake_score(_claim_native_score_job(bundle, job_id), bundle, model_runtime=RecordingRuntime())
+        assert _physical(intake_db, job_id)["status"] == "SUCCEEDED"
+        done = client.get(receipt_path, headers=_native_route_headers(APPROVER, "synthetic-native-job-read"))
+        assert done.status_code == 200 and done.json()["status"] == "SUCCEEDED", done.text
+        candidates = bundle.listing_repository_for_tenant(TENANT).list_candidates()
+        assert len(candidates) == 1 and candidates[0].candidate_site.candidate_site_id == candidate_id
+        assert len(_report_repository(bundle).history(candidate_id)) == 1
+        bundle.assisted_intake_store.refresh(TENANT)
+        assert job_id not in bundle.assisted_intake_store.jobs
+    finally:
+        bundle.engine.close()
