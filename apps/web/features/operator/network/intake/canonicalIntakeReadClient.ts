@@ -644,8 +644,9 @@ export async function readCanonicalInitialAssignmentTargets(context: CanonicalIn
     || v.intake_id !== parent.intake_id || v.intake_version !== parent.version
     || v.assignment_id !== saved.assignment_id || v.assignment_version !== saved.assignment_version
     || v.assignment_id === v.intake_id || !timestamp(v.due_at) || Date.parse(v.due_at) !== Date.parse(saved.due_at)
-    || !rows(v.items, 200, (item) => onlyKeys(item, ["subject_id", "display_name", "owner_role"])
-      && uuid(item.subject_id) && text(item.display_name) && text(item.owner_role, 128))
+    || !Array.isArray(v.items) || !v.items.every((item) => object(item) && onlyKeys(item, ["subject_id", "display_name", "owner_role"])
+      && uuid(item.subject_id) && typeof item.display_name === "string" && item.display_name.trim().length > 0
+      && text(item.owner_role, 128))
     || new Set(v.items.map((item) => JSON.stringify([item.subject_id, item.owner_role]))).size !== v.items.length)
     throw new CanonicalIntakeReadError(200, "CANONICAL_RESPONSE_INVALID", "");
   return v as InitialAssignmentTargetPage;

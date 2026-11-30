@@ -451,8 +451,20 @@ describe("native initial assignment uses independent Intake and Assignment bindi
     expect(path).toBe(`/api/v1/intakes/${id(1)}/assignment/targets`);
     expect(init?.method).toBeUndefined(); expect(init?.body).toBeUndefined(); expect(init?.cache).toBe("no-store");
   });
+  it("preserves all 201 eligible subject/role pairs without a client-side directory cap", async () => {
+    const page = { ...directory(), items: Array.from({ length: 201 }, (_, n) => ({ ...target, subject_id: id(1000 + n) })) };
+    const { value, signal } = context(json(page));
+    expect(await readCanonicalInitialAssignmentTargets(value, parent(), signal)).toEqual(page);
+  });
+  it.each([201, 255])("preserves an eligible account's %s-character display name", async (length) => {
+    const page = { ...directory(), items: [{ ...target, display_name: "名".repeat(length) }] };
+    const { value, signal } = context(json(page));
+    expect(await readCanonicalInitialAssignmentTargets(value, parent(), signal)).toEqual(page);
+  });
   it.each([{ intake_id: id(2) }, { intake_version: 4 }, { assignment_id: id(99) }, { assignment_version: 3 },
     { due_at: "2026-10-15T11:00:00Z" }, { due_at: "2026-10-15T10:00:00" }, { items: [target, target] },
+    { items: null }, { items: {} }, { items: [null] },
+    { items: [{ ...target, display_name: 201 }] }, { items: [{ ...target, display_name: "   " }] },
     { items: [{ ...target, owner_role: "" }] }, { items: [{ ...target, subject_id: "guessed" }] },
     { items: [{ ...target, private_value: "not allowed" }] }])("refuses unrelated/stale/malformed target facts: %j", async (change) => {
     const { value, signal } = context(json({ ...directory(), ...change }));
