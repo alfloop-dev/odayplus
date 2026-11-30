@@ -546,32 +546,9 @@ class IntakeScoreJobRepository:
         native = self._is_native_row(row)
         self._promotion(promotion, "COMPLETED", native=native)
         if native:
-            tenant = str(row["tenant_id"])
-            CanonicalAuditBacklog(self.engine).require_available(tenant)
-            graph = self._native_graph()
-            audit_id = str(uuid4())
-            promotion["audit_event_id"] = audit_id
-            at = self._now().astimezone(UTC).isoformat().replace("+00:00", "Z")
-            gate_snapshot = promotion.get("gate_snapshot") if isinstance(promotion.get("gate_snapshot"), dict) else {}
-            graph.audit_sink.persist(
-                {
-                    "audit_event_id": audit_id,
-                    "tenant_id": tenant,
-                    "resource_type": "promotion_decision",
-                    "resource_id": promotion["promotion_decision_id"],
-                    "decision_id": promotion["promotion_decision_id"],
-                    "action": "candidate.promotion_completed",
-                    "result": "SUCCEEDED",
-                    "actor_subject_id": row["payload"]["actor_id"],
-                    "service_principal": "sitescore_worker",
-                    "correlation_id": str(row["correlation_id"]),
-                    "occurred_at": at,
-                    "source_snapshot_id": gate_snapshot.get("source_snapshot_id"),
-                    "parser_run_id": gate_snapshot.get("parser_run_id"),
-                    "before_value": before,
-                    "after_value": deepcopy(promotion),
-                },
-                intake["scope"],
+            audit_id = self._native_promotion_audit(
+                row, intake, before, promotion, "candidate.promotion_completed",
+                row["payload"]["actor_id"], "sitescore_worker",
             )
         else:
             audit_id = record_workflow_change(
@@ -785,7 +762,12 @@ class IntakeScoreJobRepository:
                                  delivery_state=JobDeliveryState.DEAD_LETTER if exhausted else None)
         self._schedule_delivery(current, None, after_status_update=True)
         if not self._accepted(row, promotion):
-            self._promotion(promotion, "SCORE_FAILED", native=self._is_native_row(row))
+            before = deepcopy(promotion)
+            native = self._is_native_row(row)
+            self._promotion(promotion, "SCORE_FAILED", native=native)
+            if native:
+                self._native_promotion_audit(row, intake, before, promotion, "promotion.score_failed",
+                                             row["payload"]["actor_id"], "sitescore_worker")
         failed = _with_candidate_status(candidate, "SCORING_FAILED")
         if candidate.candidate_site.site_status not in {"approved", "opened"}:
             self._repository(str(row["tenant_id"])).save_candidate(failed)
@@ -823,7 +805,11 @@ class IntakeScoreJobRepository:
                 raise ScoreDeliveryDenied("SITESCORE_REPLAY_BUDGET_CHANGE_DENIED")
             native = self._is_native_row(row)
             if not accepted:
+                before = deepcopy(promotion)
                 self._promotion(promotion, "SCORE_QUEUED", native=native)
+                if native:
+                    self._native_promotion_audit(row, intake, before, promotion, "promotion.score_queued",
+                                                 actor_id, "job_platform")
             if candidate.candidate_site.site_status not in {"approved", "opened"}:
                 candidate = _with_candidate_status(candidate, "new")
                 self._repository(tenant_id).save_candidate(candidate)
@@ -935,6 +921,42 @@ class IntakeScoreJobRepository:
         promotion["status"] = status
         promotion["version"] += 1
         self.store.promotions[promotion["promotion_decision_id"]] = promotion
+
+    def _native_promotion_audit(self, row: dict, intake: dict, before: dict, promotion: dict,
+                                action: str, actor: str, service: str) -> str:
+        """Commit the canonical audit for one native promotion version in this UoW.
+
+        Every native promotion version must carry its own committed audit so
+        promotion receipts and workflow_command_state stay provable.
+        """
+        tenant = str(row["tenant_id"])
+        CanonicalAuditBacklog(self.engine).require_available(tenant)
+        graph = self._native_graph()
+        audit_id = str(uuid4())
+        promotion["audit_event_id"] = audit_id
+        at = self._now().astimezone(UTC).isoformat().replace("+00:00", "Z")
+        gate_snapshot = promotion.get("gate_snapshot") if isinstance(promotion.get("gate_snapshot"), dict) else {}
+        graph.audit_sink.persist(
+            {
+                "audit_event_id": audit_id,
+                "tenant_id": tenant,
+                "resource_type": "promotion_decision",
+                "resource_id": promotion["promotion_decision_id"],
+                "decision_id": promotion["promotion_decision_id"],
+                "action": action,
+                "result": "SUCCEEDED",
+                "actor_subject_id": actor,
+                "service_principal": service,
+                "correlation_id": str(row["correlation_id"]),
+                "occurred_at": at,
+                "source_snapshot_id": gate_snapshot.get("source_snapshot_id"),
+                "parser_run_id": gate_snapshot.get("parser_run_id"),
+                "before_value": before,
+                "after_value": deepcopy(promotion),
+            },
+            intake["scope"],
+        )
+        return audit_id
 
     def _audit(self, row: dict, intake: dict, action: str, actor: str, *, result: str = "SUCCEEDED") -> None:
         service = ("candidate_promotion_service" if action == "sitescore.enqueue"

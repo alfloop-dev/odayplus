@@ -1325,3 +1325,120 @@ def test_native_sql_job_receipt_and_retry_routes_use_native_score_owner(intake_d
         assert job_id not in bundle.assisted_intake_store.jobs
     finally:
         bundle.engine.close()
+
+
+def test_native_sql_pre_acceptance_failure_and_retry_keep_promotion_reads_provable(intake_db, tmp_path):
+    """SCORE_FAILED and its retry each commit a canonical promotion audit read by the original routes."""
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _claim_native_score_job,
+        _native_bundle,
+        _native_route_client,
+        _native_route_headers,
+    )
+
+    worm_dir = tmp_path / "synthetic-native-pre-acceptance-worm"
+    bundle = _native_bundle(intake_db, worm_dir)
+    try:
+        ids, receipt = _approve_native_score(intake_db, bundle)
+        job_id, candidate_id = receipt["site_score_job_id"], receipt["candidate_site_id"]
+        promo_id = receipt["promotion_decision_id"]
+        client = _native_route_client(bundle)
+        decision_paths = (f"/api/v1/promotion-decisions/{promo_id}",
+                          f"/api/v1/intakes/{ids['intake_id']}/promotion-decision")
+
+        def read_decision(key):
+            bodies = []
+            for path in decision_paths:
+                read = client.get(path, headers=_native_route_headers(APPROVER, key))
+                assert read.status_code == 200, read.text
+                assert read.headers["etag"] == f'W/"{read.json()["version"]}"'
+                bodies.append(read.json())
+            assert bodies[0] == bodies[1]
+            return bodies[0]
+
+        def promotion_audit(audit_id):
+            with intake_db.connect() as conn:
+                conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+                return conn.execute(
+                    "SELECT action,resource_type,resource_id::text,actor_subject_id::text,service_principal,result,"
+                    "after_value->>'status',(after_value->>'version')::int,correlation_id::text "
+                    "FROM audit.audit_events WHERE tenant_id=%s AND audit_event_id=%s",
+                    (TENANT, audit_id),
+                ).fetchone()
+
+        # Revoke the source before worker acceptance: the real worker settles a
+        # pre-acceptance permanent failure without any inference.
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            conn.execute("UPDATE intake.source_registry SET kill_switch=true WHERE source_id=%s",
+                         (ids["source_id"],))
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim_native_score_job(bundle, job_id), bundle, model_runtime=runtime)
+        assert runtime.calls == []
+        failed = _physical(intake_db, job_id)
+        assert failed["status"] == "FAILED" and "worker_acceptance" not in failed["payload"]
+        failed_decision = read_decision("synthetic-native-failed-read")
+        assert failed_decision["status"] == "SCORE_FAILED"
+        assert failed_decision["version"] == receipt["version"] + 1
+        assert failed_decision["audit_event_id"] != receipt["audit_event_id"]
+        job = _physical(intake_db, job_id)
+        assert promotion_audit(failed_decision["audit_event_id"]) == (
+            "promotion.score_failed", "promotion_decision", promo_id, job["payload"]["actor_id"], "sitescore_worker",
+            "SUCCEEDED", "SCORE_FAILED", failed_decision["version"], str(job["correlation_id"]),
+        )
+
+        # Restore the source and retry through the original job route.
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            conn.execute("UPDATE intake.source_registry SET kill_switch=false WHERE source_id=%s",
+                         (ids["source_id"],))
+        receipt_path, retry_path = f"/api/v1/jobs/{job_id}/receipt", f"/api/v1/jobs/{job_id}/retry"
+        failed_read = client.get(receipt_path, headers=_native_route_headers(APPROVER, "synthetic-native-failed-job"))
+        assert failed_read.status_code == 200 and failed_read.json()["status"] == "FAILED", failed_read.text
+        retried = client.post(retry_path, json={
+            "checkpoint": "SCORE_QUEUED", "reason": "Synthetic restored native source", "risk_acknowledged": True,
+        }, headers=_native_route_headers(APPROVER, "synthetic-native-pre-acceptance-retry",
+                                         if_match=failed_read.headers["etag"]))
+        assert retried.status_code == 202 and retried.json()["status"] == "QUEUED", retried.text
+        requeued = read_decision("synthetic-native-requeued-read")
+        assert requeued["status"] == "SCORE_QUEUED"
+        assert requeued["version"] == failed_decision["version"] + 1
+        assert requeued["audit_event_id"] not in {receipt["audit_event_id"], failed_decision["audit_event_id"]}
+        assert promotion_audit(requeued["audit_event_id"]) == (
+            "promotion.score_queued", "promotion_decision", promo_id, APPROVER, "job_platform",
+            "SUCCEEDED", "SCORE_QUEUED", requeued["version"], str(job["correlation_id"]),
+        )
+        assert bundle.listing_repository_for_tenant(TENANT).list_candidates()[0].candidate_site.site_status == "new"
+
+        # The same job and candidate are then genuinely accepted and scored.
+        handle_intake_score(_claim_native_score_job(bundle, job_id), bundle, model_runtime=RecordingRuntime())
+        assert _physical(intake_db, job_id)["status"] == "SUCCEEDED"
+        completed = read_decision("synthetic-native-completed-read")
+        assert completed["status"] == "COMPLETED" and completed["version"] == requeued["version"] + 1
+        assert completed["candidate_site_id"] == candidate_id and completed["site_score_job_id"] == job_id
+        assert len(_report_repository(bundle).history(candidate_id)) == 1
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            assert conn.execute(
+                "SELECT action FROM audit.audit_events WHERE tenant_id=%s AND resource_type='promotion_decision' "
+                "AND resource_id=%s ORDER BY sequence_no",
+                (TENANT, promo_id),
+            ).fetchall() == [("intake.promotion_requested",), ("promotion.score_queued",),
+                             ("promotion.score_failed",), ("promotion.score_queued",),
+                             ("candidate.promotion_completed",)]
+            assert conn.execute(
+                "SELECT count(*) FROM workflow.outbox_events WHERE tenant_id=%s AND event_type='sitescore.failed'",
+                (TENANT,),
+            ).fetchone()[0] == 1
+    finally:
+        bundle.engine.close()
+
+    # Cold reload reads the same committed decision.
+    reopened = _native_bundle(intake_db, worm_dir)
+    try:
+        read = _native_route_client(reopened).get(
+            decision_paths[0], headers=_native_route_headers(APPROVER, "synthetic-native-cold-completed"))
+        assert read.status_code == 200 and read.json() == completed, read.text
+    finally:
+        reopened.engine.close()

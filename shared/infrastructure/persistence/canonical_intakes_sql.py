@@ -2329,54 +2329,18 @@ class CanonicalIntakeRepository:
             return None
         return {**loaded, "intake_id": intake_id}, acceptance, result
 
-    def promotion_owner(
-        self,
-        tenant: str,
-        *,
-        intake_id: str | None = None,
-        promotion_decision_id: str | None = None,
-        candidate_site_id: str | None = None,
-        listing_id: str | None = None,
-    ) -> dict[str, Any] | None:
-        """Identify actual tenant-qualified normalized SQL ownership for promotion/candidate paths."""
-        selected = [v for v in (intake_id, promotion_decision_id, candidate_site_id, listing_id) if v is not None]
-        if len(selected) != 1:
-            raise ValueError("Exactly one native promotion/candidate resource is required")
-        clean_id = _valid_uuid(selected[0])
+    def promotion_owner(self, tenant: str, *, promotion_decision_id: str) -> dict[str, Any] | None:
+        """Identify actual tenant-qualified normalized SQL ownership of one promotion decision."""
+        clean_id = _valid_uuid(promotion_decision_id)
         if clean_id is None:
             return None
         with self.graph.transaction(tenant):
-            if promotion_decision_id is not None:
-                row = self.engine.query_one(
-                    "SELECT promotion_decision_id,intake_id,listing_id,property_id,candidate_site_id,site_score_job_id "
-                    "FROM expansion.promotion_decisions WHERE tenant_id=? AND promotion_decision_id=?",
-                    (tenant, clean_id),
-                )
-                return None if row is None else {"owner": "native_sql", **{k: str(v) if v is not None else None for k, v in row.items()}}
-            if candidate_site_id is not None:
-                row = self.engine.query_one(
-                    "SELECT candidate_site_id,promotion_decision_id,source_listing_id AS listing_id,property_id "
-                    "FROM expansion.candidate_sites WHERE tenant_id=? AND candidate_site_id=?",
-                    (tenant, clean_id),
-                )
-                return None if row is None else {"owner": "native_sql", **{k: str(v) if v is not None else None for k, v in row.items()}}
-            if listing_id is not None:
-                row = self.engine.query_one(
-                    "SELECT listing_id,property_id FROM expansion.listings WHERE tenant_id=? AND listing_id=?",
-                    (tenant, clean_id),
-                )
-                return None if row is None else {"owner": "native_sql", **{k: str(v) if v is not None else None for k, v in row.items()}}
-            if is_native_sql_owned(self.engine, tenant, intake_id=clean_id):
-                row = self.engine.query_one(
-                    "SELECT intake_id,resolved_listing_id FROM intake.intakes WHERE tenant_id=? AND intake_id=? AND deleted_at IS NULL",
-                    (tenant, clean_id),
-                )
-                return None if row is None else {
-                    "owner": "native_sql",
-                    "intake_id": str(row["intake_id"]),
-                    "listing_id": str(row["resolved_listing_id"]) if row.get("resolved_listing_id") else None,
-                }
-            return None
+            row = self.engine.query_one(
+                "SELECT promotion_decision_id,intake_id,listing_id,property_id,candidate_site_id,site_score_job_id "
+                "FROM expansion.promotion_decisions WHERE tenant_id=? AND promotion_decision_id=?",
+                (tenant, clean_id),
+            )
+            return None if row is None else {"owner": "native_sql", **{k: str(v) if v is not None else None for k, v in row.items()}}
 
     def get_promotion(self, tenant: str, promotion_decision_id: str) -> dict[str, Any] | None:
         pid = _valid_uuid(promotion_decision_id)
@@ -2417,35 +2381,6 @@ class CanonicalIntakeRepository:
                 row, audit_event_id=audit["audit_event_id"] if audit else None,
                 correlation_id=audit.get("correlation_id") if audit else None,
             )
-
-    def list_promotions(self, tenant: str, *, intake_id: str | None = None) -> list[dict[str, Any]]:
-        with self.graph.transaction(tenant):
-            if intake_id is not None:
-                iid = _valid_uuid(intake_id)
-                if iid is None:
-                    return []
-                rows = self.engine.query(
-                    "SELECT * FROM expansion.promotion_decisions WHERE tenant_id=? AND intake_id=? "
-                    "ORDER BY created_at,promotion_decision_id",
-                    (tenant, iid),
-                )
-            else:
-                rows = self.engine.query(
-                    "SELECT * FROM expansion.promotion_decisions WHERE tenant_id=? "
-                    "ORDER BY created_at,promotion_decision_id",
-                    (tenant,),
-                )
-            result = []
-            for row in rows:
-                pid = str(row["promotion_decision_id"])
-                audit = self._promotion_latest_committed_audit(
-                    tenant, pid, version=int(row["version"]), status=row["status"],
-                )
-                result.append(_row_to_promotion_dict(
-                    row, audit_event_id=audit["audit_event_id"] if audit else None,
-                    correlation_id=audit.get("correlation_id") if audit else None,
-                ))
-            return result
 
     def _native_promotion_adapters(
         self,

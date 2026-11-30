@@ -1562,6 +1562,161 @@ def test_native_sql_completion_audit_hydration_for_rejected_completed_and_tamper
         bundle.engine.close()
 
 
+def test_native_sql_completion_rejects_stale_foreign_and_failed_producer_evidence(intake_db, tmp_path):
+    """After a cold reload, only current, self-bound, accepted producer evidence proves completion."""
+    from modules.listing.application.intake_completion import (
+        CompletionRequirement,
+        IntakeWorkIncomplete,
+        verify_completion,
+    )
+    from modules.listing.application.intake_score_delivery import IntakeScoreJobRepository
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+
+    promo_req = CompletionRequirement.parse({
+        "kind": "promotion", "allowed_states": ["COMPLETED"], "minimum_count": 1, "require_audit": True,
+    })
+    job_req = CompletionRequirement.parse({
+        "kind": "job", "allowed_states": ["SUCCEEDED"], "minimum_count": 1, "require_audit": True,
+        "action": "intake-sitescore",
+    })
+
+    def physical(job_id):
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            return conn.execute(
+                "SELECT row_to_json(j) FROM workflow.jobs j WHERE job_id=%s", (job_id,),
+            ).fetchone()[0]
+
+    def write_job(job_id, *, payload=None, result=None):
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            if payload is not None:
+                conn.execute("UPDATE workflow.jobs SET payload=%s::jsonb WHERE job_id=%s",
+                             (json.dumps(payload), job_id))
+            if result is not None:
+                conn.execute("UPDATE workflow.jobs SET result=%s::jsonb WHERE job_id=%s",
+                             (json.dumps(result), job_id))
+
+    worm_dir = tmp_path / "synthetic-native-completion-reject-worm"
+    bundle = _native_bundle(intake_db, worm_dir)
+    try:
+        canonical = bundle.canonical_intakes()
+        score_jobs = IntakeScoreJobRepository(bundle)
+
+        def approve(h3_index, key):
+            seeded = _seed_native_ready_intake(intake_db, h3_index=h3_index)
+            proposed = canonical.request_promotion(
+                TENANT, MANAGER, intake_id=seeded["intake_id"], expected_intake_version=3,
+                target_format_code="ODAY_G2", reason=f"Synthetic completion {key} request",
+                gate_snapshot_sha256="a" * 64, idempotency_key=f"synthetic-comp-{key}-req",
+            )
+            reviewed = canonical.review_promotion(
+                TENANT, APPROVER, promotion_decision_id=proposed["promotion_decision_id"],
+                expected_version=proposed["version"], decision="APPROVE",
+                reason=f"Synthetic independent {key} approval", risk_acknowledged=True,
+                idempotency_key=f"synthetic-comp-{key}-rev", score_dispatcher=score_jobs,
+            )
+            return seeded, reviewed
+
+        # Failed producer: the source is revoked before worker acceptance, so the
+        # real worker settles promotion SCORE_FAILED and the job FAILED.
+        failed_ids, failed = approve("8929a1d4d63ffff", "failed")
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            conn.execute("UPDATE intake.source_registry SET kill_switch=true WHERE source_id=%s",
+                         (failed_ids["source_id"],))
+        failed_runtime = RecordingRuntime()
+        handle_intake_score(_claim_native_score_job(bundle, failed["site_score_job_id"]), bundle,
+                            model_runtime=failed_runtime)
+        assert failed_runtime.calls == []
+
+        # Two genuinely completed producers; B supplies foreign evidence for A.
+        a_ids, a_rev = approve("8929a1d4d67ffff", "a")
+        handle_intake_score(_claim_native_score_job(bundle, a_rev["site_score_job_id"]), bundle,
+                            model_runtime=RecordingRuntime())
+        b_ids, b_rev = approve("8929a1d4d6bffff", "b")
+        handle_intake_score(_claim_native_score_job(bundle, b_rev["site_score_job_id"]), bundle,
+                            model_runtime=RecordingRuntime())
+    finally:
+        bundle.engine.close()
+
+    reopened = _native_bundle(intake_db, worm_dir)
+    try:
+        cold = reopened.canonical_intakes()
+
+        def evaluate(intake_id, requirements):
+            with reopened.canonical_identity_graph().transaction(TENANT):
+                state = cold.workflow_command_state(TENANT, intake_id)
+                return state, verify_completion(state, state.intakes[intake_id], requirements)
+
+        def assert_rejected(intake_id, *requirements):
+            with reopened.canonical_identity_graph().transaction(TENANT):
+                state = cold.workflow_command_state(TENANT, intake_id)
+                for requirement in requirements:
+                    with pytest.raises(IntakeWorkIncomplete):
+                        verify_completion(state, state.intakes[intake_id], [requirement])
+                return state
+
+        # Failed: the decision has its own committed audit, but neither accepted
+        # promotion nor score success is proven by failed producer evidence.
+        failed_job = physical(failed["site_score_job_id"])
+        assert failed_job["status"] == "FAILED" and "worker_acceptance" not in failed_job["payload"]
+        failed_promo = cold.get_promotion(TENANT, failed["promotion_decision_id"])
+        assert failed_promo["status"] == "SCORE_FAILED" and failed_promo["audit_event_id"]
+        failed_state = assert_rejected(failed_ids["intake_id"], promo_req, job_req)
+        assert failed_state.promotions[failed["promotion_decision_id"]]["status"] == "SCORE_FAILED"
+        assert "audit_event_id" not in failed_state.promotions[failed["promotion_decision_id"]]
+        assert failed_state.jobs[failed["site_score_job_id"]]["status"] == "FAILED"
+        assert "worker_acceptance" not in failed_state.jobs[failed["site_score_job_id"]]
+
+        # Positive baselines after cold reload.
+        for seeded in (a_ids, b_ids):
+            _, proofs = evaluate(seeded["intake_id"], [promo_req, job_req])
+            assert {item["resource_type"] for item in proofs} == {"promotion", "job"}
+
+        # Foreign: A's acceptance/result rebound to B's tenant/intake/job/audit/report.
+        a_job_id, b_job_id = a_rev["site_score_job_id"], b_rev["site_score_job_id"]
+        a_job, b_job = physical(a_job_id), physical(b_job_id)
+        b_acceptance = b_job["payload"]["worker_acceptance"]
+        acceptance_tampers = {
+            "audit_event_id": b_acceptance["audit_event_id"],
+            "intake_id": b_ids["intake_id"],
+            "job_id": b_job_id,
+            "promotion_decision_id": b_rev["promotion_decision_id"],
+            "tenant_id": str(uuid4()),
+        }
+        for field, foreign_value in acceptance_tampers.items():
+            payload = deepcopy(a_job["payload"])
+            payload["worker_acceptance"][field] = foreign_value
+            write_job(a_job_id, payload=payload)
+            assert_rejected(a_ids["intake_id"], promo_req, job_req)
+            write_job(a_job_id, payload=a_job["payload"])
+        # A foreign immutable report receipt breaks only score/report completion;
+        # promotion acceptance remains separately proven.
+        foreign_result = {**a_job["result"], **{key: b_job["result"][key] for key in (
+            "report_id", "report_version", "sitescore_run_id", "prediction_run_id")}}
+        write_job(a_job_id, result=foreign_result)
+        with reopened.canonical_identity_graph().transaction(TENANT):
+            state = cold.workflow_command_state(TENANT, a_ids["intake_id"])
+            assert verify_completion(state, state.intakes[a_ids["intake_id"]], [promo_req])
+            with pytest.raises(IntakeWorkIncomplete):
+                verify_completion(state, state.intakes[a_ids["intake_id"]], [job_req])
+        write_job(a_job_id, result=a_job["result"])
+        _, restored = evaluate(a_ids["intake_id"], [promo_req, job_req])
+        assert len(restored) == 2
+
+        # Stale: listing version drift after completion invalidates the bound
+        # gate snapshot, so neither promotion nor score evidence stays current.
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            conn.execute("UPDATE expansion.listings SET version=version+1 WHERE listing_id=%s",
+                         (b_ids["listing_id"],))
+        assert_rejected(b_ids["intake_id"], promo_req, job_req)
+    finally:
+        reopened.engine.close()
+
+
 def _native_route_client(bundle):
     """Compose the original /api/v1 assisted-intake router over the native SQL bundle."""
     from fastapi import FastAPI
