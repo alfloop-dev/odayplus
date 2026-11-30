@@ -832,6 +832,239 @@ def test_preflight_rejects_missing_config_memory_and_live_provider_mode() -> Non
     assert by_name["runtime:external_provider_mode_off"].ok is False
 
 
+DATABASE_SECRET_CHECK = "secret-reference:ODAY_DATABASE_URL_SECRET"
+DATABASE_SECRET_PIN_DETAILS = frozenset(
+    {
+        "missing or placeholder",
+        "production requires <secret>:<numeric version>; no version selected (value redacted)",
+        "production requires a supported Secret Manager secret name (value redacted)",
+        "production refuses a mutable latest/alias version selector (value redacted)",
+        "production requires a canonical positive numeric version (value redacted)",
+    }
+)
+
+
+def _database_secret_check(reference: str, environment: str) -> object:
+    env = {**complete_env(), "ODP_DEPLOY_ENV": environment, "ODAY_DATABASE_URL_SECRET": reference}
+    checks = validator.preflight_checks(
+        env=env,
+        expected_environment=environment,
+        expected_sha=EXPECTED_SHA,
+        root=ROOT,
+    )
+    matching = [check for check in checks if check.name == DATABASE_SECRET_CHECK]
+    assert len(matching) == 1
+    return matching[0]
+
+
+@pytest.mark.parametrize("environment", ["production", "prod"])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "oday-database-url:1",
+        "oday_database_url:42",
+        "projects/123456789/secrets/oday-database-url:7",
+        "projects/odayplus-prod-1/secrets/oday-database-url:3",
+        f"oday-database-url:{2**63 - 1}",
+        "d:1",
+        "a" * 255 + ":1",
+    ],
+)
+def test_production_preflight_accepts_a_pinned_numeric_database_secret_version(
+    environment: str, reference: str
+) -> None:
+    check = _database_secret_check(reference, environment)
+
+    assert check.ok is True
+    assert check.detail == "configured immutable numeric version (value redacted)"
+    assert reference not in check.name + check.detail
+
+
+@pytest.mark.parametrize("environment", ["production", "prod"])
+@pytest.mark.parametrize(
+    ("reference", "detail"),
+    [
+        ("", "missing or placeholder"),
+        ("changeme", "missing or placeholder"),
+        ("oday-database-url:latest", "production refuses a mutable latest/alias version selector (value redacted)"),
+        ("oday-database-url:stable", "production refuses a mutable latest/alias version selector (value redacted)"),
+        ("projects/123456789/secrets/oday-db:current", "production refuses a mutable latest/alias version selector (value redacted)"),
+        ("oday-database-url:LATEST", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:new", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url", "production requires <secret>:<numeric version>; no version selected (value redacted)"),
+        ("oday-database-url:", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:0", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:007", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:-3", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:+3", "production requires a canonical positive numeric version (value redacted)"),
+        (f"oday-database-url:{2**63}", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:" + "9" * 5000, "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:3 ", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:3\n", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:3;id", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:3$(id)", "production requires a canonical positive numeric version (value redacted)"),
+        (" oday-database-url:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        (":3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("oday database url:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("oday.database.url:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("a" * 256 + ":1", "production requires a supported Secret Manager secret name (value redacted)"),
+        (
+            "oday-database-url:3,ODP_AUTH_PRINCIPAL_MAP=other-secret:1",
+            "production requires a supported Secret Manager secret name (value redacted)",
+        ),
+        ("oday-database-url:2:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        # A resource-path version is not gcloud's `--set-secrets` `<secret>:<version>` grammar.
+        (
+            "projects/123456789/secrets/oday-db/versions/3",
+            "production requires <secret>:<numeric version>; no version selected (value redacted)",
+        ),
+        ("projects/123456789/secrets/oday-db/versions/3:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("projects/Prod_Project/secrets/oday-db:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("projects/0123/secrets/oday-db:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        (f"projects/{2**63}/secrets/oday-db:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        (
+            "postgresql://oday_user:s3cr3t-pass@10.20.30.40:5432/oday",
+            "production requires a supported Secret Manager secret name (value redacted)",
+        ),
+        (
+            "postgresql+psycopg://oday_user:s3cr3t-pass@db.internal/oday?sslmode=require",
+            "production requires a supported Secret Manager secret name (value redacted)",
+        ),
+    ],
+)
+def test_production_preflight_refuses_a_drifting_or_malformed_database_secret_reference(
+    environment: str, reference: str, detail: str
+) -> None:
+    check = _database_secret_check(reference, environment)
+
+    assert check.ok is False
+    assert check.detail == detail
+    assert check.detail in DATABASE_SECRET_PIN_DETAILS
+    if reference.strip():
+        assert reference not in check.name + check.detail
+    assert "s3cr3t" not in check.detail
+    assert "oday_user" not in check.detail
+
+
+@pytest.mark.parametrize("environment", ["dev", "staging"])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "secret-name-0:latest",
+        "oday-database-url:stable",
+        "oday-database-url",
+        "oday-database-url:3",
+    ],
+)
+def test_non_production_preflight_keeps_accepting_configured_database_secret_references(
+    environment: str, reference: str
+) -> None:
+    check = _database_secret_check(reference, environment)
+
+    assert check.ok is True
+    assert check.detail == "configured (value redacted)"
+
+
+def test_production_pin_leaves_other_secret_references_and_job_selectors_unchanged() -> None:
+    env = {
+        **complete_env(),
+        "ODP_DEPLOY_ENV": "production",
+        "ODAY_DATABASE_URL_SECRET": "oday-database-url:5",
+    }
+    checks = validator.preflight_checks(
+        env=env,
+        expected_environment="production",
+        expected_sha=EXPECTED_SHA,
+        root=ROOT,
+    )
+    by_name = {check.name: check for check in checks}
+
+    for name in validator.REQUIRED_SECRET_REFERENCES:
+        assert by_name[f"secret-reference:{name}"].ok is True
+        if name != "ODAY_DATABASE_URL_SECRET":
+            assert env[name].endswith(":latest")
+            assert by_name[f"secret-reference:{name}"].detail == "configured (value redacted)"
+    # Job-description selectors keep the documented latest/alias semantics.
+    assert validator._usable_secret_version("latest") is True
+    assert validator._usable_secret_version("stable") is True
+    assert validator._usable_secret_version("5") is True
+
+
+@pytest.mark.parametrize(
+    ("reference", "expected_ok"),
+    [
+        ("oday-database-url:latest", False),
+        ("postgresql://oday_user:s3cr3t-pass@10.20.30.40:5432/oday", False),
+        ("oday-database-url:5", True),
+    ],
+)
+def test_production_preflight_cli_report_never_echoes_the_database_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    reference: str,
+    expected_ok: bool,
+) -> None:
+    env = {**complete_env(), "ODP_DEPLOY_ENV": "production", "ODAY_DATABASE_URL_SECRET": reference}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    report_path = tmp_path / "cloud-run-preflight.json"
+
+    exit_code = validator.main(
+        [
+            "preflight",
+            "--environment",
+            "production",
+            "--release-sha",
+            EXPECTED_SHA,
+            "--output",
+            str(report_path),
+        ]
+    )
+
+    report_text = report_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    output = capsys.readouterr()
+    database_check = next(
+        check for check in report["checks"] if check["name"] == DATABASE_SECRET_CHECK
+    )
+    assert database_check["ok"] is expected_ok
+    if not expected_ok:
+        assert exit_code == 1
+        assert report["ok"] is False
+        assert f"- {DATABASE_SECRET_CHECK}: {database_check['detail']}" in output.out
+    for text in (report_text, output.out, output.err):
+        assert reference not in text
+        assert "s3cr3t" not in text
+
+
+def test_production_database_pin_runs_before_backup_build_and_every_binding() -> None:
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    preflight = script.index("validate_cloud_run_live_deployment.py preflight")
+
+    assert preflight < script.index("docker build")
+    assert preflight < script.index('gcloud run jobs deploy "${MIGRATION_CANDIDATE_JOB}"')
+    assert preflight < script.index('gcloud run deploy "${API_SERVICE}"')
+    assert preflight < script.index("--set-secrets=")
+    # Every consumer reads the operator's reference verbatim through the two
+    # binding strings; the preflight validates the value they will receive.
+    assert re.findall(r"[^\n]*\$\{ODAY_DATABASE_URL_SECRET\}[^\n]*", script) == [
+        'API_SECRET_BINDINGS="ODAY_DATABASE_URL=${ODAY_DATABASE_URL_SECRET}"',
+        'WEB_SECRET_BINDINGS="ODAY_DATABASE_URL=${ODAY_DATABASE_URL_SECRET}"',
+    ]
+    assert script.count("ODAY_DATABASE_URL_SECRET") == 2
+    assert preflight < script.index("API_SECRET_BINDINGS=")
+    assert preflight < script.index("WEB_SECRET_BINDINGS=")
+
+    workflow = (ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8")
+    step = workflow.index("- name: Run the live runtime preflight")
+    step_body = workflow[step : workflow.index("- name:", step + 1)]
+    assert "if: ${{ inputs.environment != 'staging' }}" in step_body
+    assert '--environment "${ODP_DEPLOY_ENV}"' in step_body
+    assert step < workflow.index("- name: Take pre-migration production Cloud SQL backup")
+    assert step < workflow.index("- name: Deploy Cloud Run by immutable digest")
+
+
 class DeterministicRuntimeHandler(BaseHTTPRequestHandler):
     release_sha = EXPECTED_SHA
     data_mode = "live"
