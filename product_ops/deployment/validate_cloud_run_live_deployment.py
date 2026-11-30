@@ -112,8 +112,12 @@ OIDC_REQUIRED_PUBLIC_CONFIG = (
     "ODP_WEB_OIDC_ISSUER",
     "ODP_WEB_OIDC_CLIENT_ID",
 )
+# The Secret Manager reference `deploy_cloud_run_waji.sh` hands gcloud as
+# `ODAY_DATABASE_URL=${ODAY_DATABASE_URL_SECRET}` for migration, API, Web and
+# every Job. Production must pin it (see `_production_database_secret_pin_error`).
+DATABASE_SECRET_REFERENCE_ENV = "ODAY_DATABASE_URL_SECRET"
 REQUIRED_SECRET_REFERENCES = (
-    "ODAY_DATABASE_URL_SECRET",
+    DATABASE_SECRET_REFERENCE_ENV,
     "ODP_AUTH_PRINCIPAL_MAP_SECRET",
     # The same Secret Manager version is bound to API and Web. Web signs the
     # local access token while API verifies it through its local issuer/key
@@ -1458,7 +1462,18 @@ def preflight_checks(
             )
         )
 
+    production = expected_environment.strip().lower() in {"prod", "production"}
     for name in REQUIRED_SECRET_REFERENCES:
+        if production and name == DATABASE_SECRET_REFERENCE_ENV:
+            pin_error = _production_database_secret_pin_error(env.get(name, ""))
+            checks.append(
+                CheckResult(
+                    ok=pin_error is None,
+                    name=f"secret-reference:{name}",
+                    detail=pin_error or "configured immutable numeric version (value redacted)",
+                )
+            )
+            continue
         checks.append(
             CheckResult(
                 ok=_configured(env.get(name, "")),
@@ -4024,6 +4039,35 @@ def _usable_secret_version(value: Any) -> bool:
     if value.lower() in _RESERVED_SECRET_VERSION_ALIASES:
         return False
     return _SECRET_VERSION_ALIAS_PATTERN.fullmatch(value) is not None
+
+
+def _production_database_secret_pin_error(value: str) -> str | None:
+    """Return why a production database reference is not pinned, or ``None``.
+
+    `deploy_cloud_run_waji.sh` passes the configured value verbatim to
+    `gcloud ... --set-secrets=ODAY_DATABASE_URL=<value>`, whose grammar is
+    `<secret>:<version>`. A `latest` or alias selector lets the secret behind the
+    migration and runtime drift between this preflight and every later
+    consumer, so production requires the secret-name grammar
+    `_usable_secret_name` already enforces for Job descriptions plus an explicit
+    canonical positive int64 version (`_usable_resource_number`). The value is
+    read exactly as the shell will pass it: nothing is stripped, rewritten or
+    resolved, and no detail echoes it. A pin fixes the reference only; it does
+    not prove which database the secret's payload connects to.
+    """
+
+    if not _configured(value):
+        return "missing or placeholder"
+    secret, separator, version = value.rpartition(":")
+    if not separator:
+        return "production requires <secret>:<numeric version>; no version selected (value redacted)"
+    if not _usable_secret_name(secret):
+        return "production requires a supported Secret Manager secret name (value redacted)"
+    if _usable_resource_number(version):
+        return None
+    if _usable_secret_version(version):
+        return "production refuses a mutable latest/alias version selector (value redacted)"
+    return "production requires a canonical positive numeric version (value redacted)"
 
 
 def _malformed_secret_selector_members(
