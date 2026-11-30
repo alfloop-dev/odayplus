@@ -5312,7 +5312,12 @@ class DurableListingRepository:
     def tenant_id(self) -> str:
         return getattr(self._store, "tenant_id", "")
 
-    def _native_tenant(self) -> str | None:
+    def native_sql_tenant(self) -> str | None:
+        """Return the tenant only when this port can read normalized SQL owners.
+
+        This is the single native-ownership capability for the candidate
+        read/save port; callers holding another repository never probe SQL.
+        """
         from shared.infrastructure.persistence.canonical_intakes_sql import (
             _valid_uuid,
             native_intake_tables_available,
@@ -5337,7 +5342,7 @@ class DurableListingRepository:
     def save_listing(
         self, listing: Listing, address: AddressLocation | None = None, key: ListingDedupKey | None = None
     ) -> None:
-        native_tenant = self._native_tenant()
+        native_tenant = self.native_sql_tenant()
         if native_tenant is not None:
             from shared.infrastructure.persistence.canonical_intakes_sql import (
                 is_native_sql_owned,
@@ -5388,7 +5393,7 @@ class DurableListingRepository:
         from dataclasses import replace
         candidate_id = candidate.candidate_site.candidate_site_id
         with self.candidate_guard(candidate_id):
-            native_tenant = self._native_tenant()
+            native_tenant = self.native_sql_tenant()
             if native_tenant is not None:
                 from shared.infrastructure.persistence.canonical_intakes_sql import (
                     is_native_sql_owned,
@@ -5413,7 +5418,7 @@ class DurableListingRepository:
                               expected_state: str) -> None:
         candidate_id = candidate.candidate_site.candidate_site_id
         with self.candidate_guard(candidate_id):
-            native_tenant = self._native_tenant()
+            native_tenant = self.native_sql_tenant()
             if native_tenant is not None:
                 from shared.infrastructure.persistence.canonical_intakes_sql import (
                     is_native_sql_owned,
@@ -5439,7 +5444,7 @@ class DurableListingRepository:
             self._store.put(self._CANDIDATES, candidate_id, candidate)
 
     def list_candidates(self) -> list[CandidateSiteDraft]:
-        native_tenant = self._native_tenant()
+        native_tenant = self.native_sql_tenant()
         if native_tenant is not None:
             from shared.infrastructure.persistence.canonical_intakes_sql import (
                 list_native_candidate_drafts,
@@ -5457,8 +5462,16 @@ class DurableListingRepository:
         return self._store.list_all(self._CANDIDATES)
 
     def list_listings(self) -> list[Listing]:
-        native_tenant = self._native_tenant()
+        """Project retained listings plus native listings owned by an SQL candidate.
+
+        Native identity/intake rows without a candidate_sites relation were never
+        part of this candidate-facing listing projection; they stay out of it
+        (and their ids still suppress any same-id document row). Candidate-owned
+        native rows fail closed exactly like ``list_candidates``.
+        """
+        native_tenant = self.native_sql_tenant()
         if native_tenant is not None:
+            from modules.listing.domain.intake_states import DomainValidationError
             from shared.infrastructure.persistence.canonical_intakes_sql import (
                 _ensure_tenant_context,
                 load_native_listing_bundle,
@@ -5468,20 +5481,26 @@ class DurableListingRepository:
             engine = self._store.engine
             with engine.lock:
                 _ensure_tenant_context(engine, native_tenant)
+                native_ids = {
+                    str(row["listing_id"]) for row in engine.query(
+                        "SELECT listing_id FROM expansion.listings WHERE tenant_id=?",
+                        (native_tenant,),
+                    )
+                }
                 rows = engine.query(
-                    "SELECT listing_id FROM expansion.listings WHERE tenant_id=? ORDER BY created_at,listing_id",
+                    "SELECT source_listing_id AS listing_id,min(created_at) AS first_candidate_at "
+                    "FROM expansion.candidate_sites WHERE tenant_id=? "
+                    "GROUP BY source_listing_id ORDER BY first_candidate_at,source_listing_id",
                     (native_tenant,),
                 )
                 native: list[Listing] = []
-                native_ids: set[str] = set()
                 for row in rows:
                     lid = str(row["listing_id"])
                     native_ids.add(lid)
-                    has_cand = False
                     try:
                         prove_native_listing_candidate_relation(engine, native_tenant, listing_id=lid)
                         has_cand = True
-                    except Exception:
+                    except DomainValidationError:
                         has_cand = False
                     bundle = load_native_listing_bundle(
                         engine, native_tenant, lid,
@@ -5496,8 +5515,9 @@ class DurableListingRepository:
         return self._store.list_all(self._LISTINGS)
 
     def get_listing(self, listing_id: str) -> Listing | None:
-        native_tenant = self._native_tenant()
+        native_tenant = self.native_sql_tenant()
         if native_tenant is not None:
+            from modules.listing.domain.intake_states import DomainValidationError
             from shared.infrastructure.persistence.canonical_intakes_sql import (
                 is_native_sql_owned,
                 load_native_listing_bundle,
@@ -5507,11 +5527,10 @@ class DurableListingRepository:
             engine = self._store.engine
             with engine.lock:
                 if is_native_sql_owned(engine, native_tenant, listing_id=listing_id):
-                    has_cand = False
                     try:
                         prove_native_listing_candidate_relation(engine, native_tenant, listing_id=listing_id)
                         has_cand = True
-                    except Exception:
+                    except DomainValidationError:
                         has_cand = False
                     bundle = load_native_listing_bundle(
                         engine, native_tenant, listing_id,
@@ -5521,7 +5540,7 @@ class DurableListingRepository:
         return self._store.get(self._LISTINGS, listing_id)
 
     def get_address(self, address_id: str) -> AddressLocation | None:
-        native_tenant = self._native_tenant()
+        native_tenant = self.native_sql_tenant()
         if native_tenant is not None:
             from shared.infrastructure.persistence.canonical_intakes_sql import (
                 _row_to_domain_address,

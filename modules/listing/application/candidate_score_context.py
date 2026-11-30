@@ -58,14 +58,19 @@ def read_current_candidate_inputs(
     advisory key, including when no metadata row exists yet.
     """
     engine = getattr(getattr(repository, "_store", None), "engine", None)
-    tenant_id = getattr(repository, "tenant_id", "")
-    if getattr(engine, "dialect", None) == "postgresql" and tenant_id:
+    native_sql_tenant = getattr(repository, "native_sql_tenant", None)
+    tenant_id = native_sql_tenant() if callable(native_sql_tenant) else None
+    claims_native = getattr(candidate, "parent_owner", None) == "native_sql"
+    if claims_native and tenant_id is None:
+        # A native parent claim never falls back to retained documents.
+        _denied("SITESCORE_CURRENT_INPUT_UNAVAILABLE")
+    if tenant_id is not None:
         from shared.infrastructure.persistence.canonical_intakes_sql import (
             is_native_sql_owned,
             read_native_current_candidate_inputs,
         )
 
-        if getattr(candidate, "parent_owner", None) == "native_sql" or is_native_sql_owned(
+        if claims_native or is_native_sql_owned(
             engine,
             tenant_id,
             candidate_site_id=candidate.candidate_site.candidate_site_id,
@@ -214,13 +219,19 @@ class CandidateScoreContextReader:
             load_native_score_parents,
         )
 
-        is_native = payload.get("parent_owner") == "native_sql" or is_native_sql_owned(
+        native_sql_tenant = getattr(self.repository, "native_sql_tenant", None)
+        native_tenant = native_sql_tenant() if callable(native_sql_tenant) else None
+        claims_native = payload.get("parent_owner") == "native_sql"
+        if claims_native and native_tenant != self.tenant_id:
+            # A native job claim never falls back to retained document parents.
+            _denied("SITESCORE_PARENT_BINDING_DENIED")
+        is_native = native_tenant == self.tenant_id and (claims_native or is_native_sql_owned(
             self.engine,
             self.tenant_id,
             promotion_decision_id=promotion_id,
             candidate_site_id=candidate.candidate_site.candidate_site_id,
             listing_id=candidate.candidate_site.listing_id,
-        )
+        ))
         if is_native:
             # Match worker parent lock order before locking the exact job.
             # Native SQL parents never fall back to durable_documents.

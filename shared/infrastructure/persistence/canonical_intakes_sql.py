@@ -709,7 +709,7 @@ def reconstruct_native_candidate_draft(
         str(cand_row["source_listing_id"]),
         expected_address_id=str(gate_snapshot["address_id"]),
         lock_mode=min(lock_mode, 1),
-        domain_status="candidate" if True else "active",
+        domain_status="candidate",
     )
     if bundle["listing_row"]["lifecycle_state"] != "ACTIVE":
         raise DomainValidationError(DenialCode.WORKFLOW_STATE_DENIED, "NATIVE_LISTING_NOT_ACTIVE")

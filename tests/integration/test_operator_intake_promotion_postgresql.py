@@ -1202,6 +1202,28 @@ def test_native_sql_promotion_positive_cold_read_replay_and_active_listing_prese
         assert len(candidates) == 1
         assert candidates[0].candidate_site.candidate_site_id == reviewed["candidate_site_id"]
         assert candidates[0].listing.listing_status == "candidate"
+        # Retained-path regression for the Operator network read: a native
+        # identity/intake Listing without a candidate_sites owner is not part
+        # of the candidate-facing listing projection, so its own unavailable
+        # Property cannot fail the whole list closed. A direct native read of
+        # that row still denies without any document fallback.
+        from modules.listing.domain.intake_states import DomainValidationError
+
+        orphan = _seed_native_ready_intake(intake_db)
+        with intake_db.connect(autocommit=False) as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            conn.execute(
+                "UPDATE identity.properties SET status='QUARANTINED',version=version+1 "
+                "WHERE tenant_id=%s AND property_id=%s",
+                (TENANT, orphan["property_id"]),
+            )
+            conn.commit()
+        listing_port = reopened.listing_repository_for_tenant(TENANT)
+        assert [(item.listing_id, item.listing_status) for item in listing_port.list_listings()] == [
+            (ids["listing_id"], "candidate"),
+        ]
+        with pytest.raises(DomainValidationError, match="NATIVE_PROPERTY_UNAVAILABLE"):
+            listing_port.get_listing(orphan["listing_id"])
     finally:
         reopened.engine.close()
 
