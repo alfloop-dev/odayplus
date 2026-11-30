@@ -1558,7 +1558,7 @@ describe("native inline initial assignment in the original Detail and command ow
   });
 
   it("keeps a policy-bound long owner_role alias selectable and sends it unchanged in the original PUT", async () => {
-    const alias = "staff-secondary-" + "a".repeat(113);
+    const alias = "staff-secondary-" + "a".repeat(496);
     const page = { ...initialNativeTargets(), items: [initialNativeTargets().items[0]!, { ...initialNativeTargets().items[0]!, owner_role: alias }] };
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(page)).mockResolvedValueOnce(nativeJson(initialNativeReceipt()));
     render(nativeAssignmentView(unassignedNative(), nativeContext(fetchImpl)));
@@ -1569,7 +1569,7 @@ describe("native inline initial assignment in the original Detail and command ow
     fireEvent.change(screen.getByTestId("native-assign-reason"), { target: { value: "Human entered routing reason" } });
     fireEvent.click(screen.getByTestId("native-assign-submit"));
     expect(await screen.findByTestId("native-workflow-receipt")).toHaveTextContent("版本 8");
-    expect(alias).toHaveLength(129);
+    expect(alias).toHaveLength(512);
     expect(JSON.parse(String(fetchImpl.mock.calls[1]![1]?.body))).toEqual({ owner_subject_id: nativeId(13), owner_role: alias,
       due_at: initialNativeTargets().due_at, reason: "Human entered routing reason" });
   });

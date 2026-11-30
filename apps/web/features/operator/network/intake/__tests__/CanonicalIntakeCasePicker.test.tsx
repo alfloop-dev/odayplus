@@ -501,6 +501,79 @@ describe("native Intake and case selection", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("assigns a >200-character policy alias, rereads and reopens the persisted Detail, and lets the distinct assignee claim", async () => {
+    // owner_role is stored verbatim by the producer, so the refreshed and
+    // reopened workflow readback must accept the same alias the PUT sent.
+    const alias = "staff-secondary-" + "a".repeat(512 - "staff-secondary-".length);
+    const schedule = { queue_key: "existing-synthetic-queue", sla_instance_id: id(62), sla_version: 3, sla_state: "ON_TRACK",
+      policy_version: "existing-policy-v1", calendar_version: "existing-calendar-v1", started_at: "2000-01-01T08:00:00Z",
+      due_soon_at: "2000-01-01T09:00:00Z", due_at: "2000-01-01T10:00:00Z", breach_at: "2000-01-01T11:00:00Z" };
+    const unassigned = { ...intake(1), processing_state: "SUBMITTED", workflow: { assignment_id: id(61), assignment_version: 2,
+      assignment_status: "UNASSIGNED", owner_subject_id: null, owner_role: null, ...schedule } };
+    const assigned = { ...unassigned, workflow: { ...unassigned.workflow, assignment_version: 3, assignment_status: "ASSIGNED",
+      owner_subject_id: id(71), owner_role: alias } };
+    let persisted: typeof unassigned | typeof assigned = unassigned;
+    const assignmentPath = `/api/v1/intakes/${id(1)}/assignment`;
+    const claimPath = `/api/v1/assignments/${id(61)}/actions/claim`;
+    const handler = (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/v1/canonical-intakes?")) return json({ items: [persisted], next_cursor: null });
+      if (path === assignmentPath + "/targets") return json({ intake_id: id(1), intake_version: 3, assignment_id: id(61),
+        assignment_version: 2, due_at: schedule.due_at, items: [
+          { subject_id: id(71), display_name: "Existing Router", owner_role: "intake-router" },
+          { subject_id: id(71), display_name: "Existing Router", owner_role: alias }] });
+      if (path === assignmentPath && init?.method === "PUT") {
+        persisted = assigned;
+        return json({ assignment_id: id(61), version: 3, status: "ASSIGNED", owner_subject_id: id(71),
+          due_at: schedule.due_at, audit_event_id: id(70) });
+      }
+      if (path === claimPath && init?.method === "POST") return json({ assignment_id: id(61), version: 4, status: "CLAIMED",
+        owner_subject_id: id(71), due_at: schedule.due_at, audit_event_id: id(72) });
+      if (path.endsWith("/match-case")) return json({ detail: "CANONICAL_MATCH_CASE_NOT_FOUND" }, 404);
+      return json(persisted);
+    };
+    const router = makeContext(handler);
+    const view = render(<CanonicalIntakeCasePicker context={router} />); open();
+    await screen.findByRole("button", { name: new RegExp(id(1)) }); await select(1);
+    fireEvent.click(within(await screen.findByTestId("assignment-sla-summary")).getByTestId("asg-btn-assign"));
+    const form = await screen.findByRole("form", { name: "首次指派" });
+    fireEvent.change(await within(form).findByTestId("native-assign-target"), { target: { value: JSON.stringify([id(71), alias]) } });
+    fireEvent.change(within(form).getByTestId("native-assign-reason"), { target: { value: "依值班表指派給路由人員" } });
+    fireEvent.click(within(form).getByTestId("native-assign-submit"));
+    expect(await screen.findByTestId("native-workflow-receipt")).toHaveTextContent("ASSIGNED");
+    const writes = vi.mocked(router.fetchImpl).mock.calls.filter(([, init]) => init?.method === "PUT");
+    expect(writes).toHaveLength(1);
+    expect(String(writes[0][0])).toBe(assignmentPath);
+    expect(JSON.parse(String(writes[0][1]?.body)).owner_role).toHaveLength(512);
+    expect(JSON.parse(String(writes[0][1]?.body)).owner_role).toBe(alias);
+
+    // Refresh the same Detail: the persisted ASSIGNED workflow with the long
+    // alias is read, not refused as CANONICAL_RESPONSE_INVALID.
+    fireEvent.click(screen.getByRole("button", { name: "重新讀取指派與 SLA" }));
+    await waitFor(() => expect(within(screen.getByTestId("assignment-sla-summary")).getByTestId("asg-btn-claim")).toBeVisible());
+    expect(screen.queryByText(/CANONICAL_RESPONSE_INVALID/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "首次指派" })).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("assignment-sla-summary")).queryByTestId("asg-btn-assign")).toBeNull();
+
+    // The distinct assignee reopens the persisted Detail from its durable URL in
+    // a fresh mount under its own account context and claims against the actual
+    // Assignment version from that readback.
+    const durable = window.location.href;
+    expect(durable).toContain(id(1));
+    view.unmount();
+    const claimant = { ...makeContext(handler, "assignee"), headers: { "X-Operator-Role": "intake-router" } };
+    render(<CanonicalIntakeCasePicker context={claimant} />);
+    expect(window.location.href).toBe(durable);
+    const reopened = await screen.findByTestId("assignment-sla-summary");
+    expect(reopened).toHaveTextContent("已指派");
+    fireEvent.click(within(reopened).getByTestId("asg-btn-claim"));
+    expect(await screen.findByTestId("native-workflow-receipt")).toHaveTextContent("CLAIMED");
+    const claims = posts(claimant);
+    expect(claims).toHaveLength(1);
+    expect(String(claims[0][0])).toBe(claimPath);
+    expect(new Headers(claims[0][1]?.headers).get("If-Match")).toBe('W/"3"');
+    expect(vi.mocked(claimant.fetchImpl).mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(0);
+  });
+
   it("restores an uncertain native workflow reference after provider replacement and only probes its receipt", async () => {
     const reference = { kind: "workflow", key: "canonical-workflow:restored-0001", action: "transfer",
       resourceId: id(61), expectedVersion: 2 };

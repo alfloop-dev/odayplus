@@ -65,7 +65,10 @@ function workflow(v: unknown): v is CanonicalIntakeWorkflow {
   return uuid(v.assignment_id) && version(v.assignment_version)
     && typeof v.assignment_status === "string"
     && ["UNASSIGNED", "ASSIGNED", "CLAIMED", "TRANSFERRED", "ESCALATED", "COMPLETED"].includes(v.assignment_status)
-    && nullableUuid(v.owner_subject_id) && (v.owner_role === null || text(v.owner_role)) && text(v.queue_key)
+    && nullableUuid(v.owner_subject_id)
+    // owner_role is the policy alias the producer stores verbatim (unbounded
+    // str|null); only type/nonblank is a contract boundary here.
+    && (v.owner_role === null || typeof v.owner_role === "string" && v.owner_role.trim().length > 0) && text(v.queue_key)
     && uuid(v.sla_instance_id) && version(v.sla_version)
     && typeof v.sla_state === "string"
     && ["ON_TRACK", "DUE_SOON", "OVERDUE", "BREACHED", "COMPLETED", "PAUSED"].includes(v.sla_state)

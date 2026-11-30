@@ -43,9 +43,17 @@ describe("canonical Intake read transport", () => {
     expect((await readCanonicalIntakeCase(value, id(1), signal)).intake.workflow).toEqual(saved);
   });
 
+  it.each([201, 512])("reads back a persisted ASSIGNED workflow whose verbatim policy alias owner_role has %s characters", async (length) => {
+    const alias = "staff-secondary-" + "a".repeat(length - "staff-secondary-".length);
+    const saved = { ...workflow(), assignment_version: 3, assignment_status: "ASSIGNED", owner_subject_id: id(13), owner_role: alias };
+    const { value, signal } = context(json({ ...summary(), workflow: saved }), json(caseSummary()));
+    const read = (await readCanonicalIntakeCase(value, id(1), signal)).intake.workflow;
+    expect(read).toEqual(saved); expect(read?.owner_role).toHaveLength(length);
+  });
+
   it.each([
     { assignment_id: "ASG-legacy" }, { assignment_version: 0 }, { assignment_status: "INVENTED" }, { assignment_status: ["ASSIGNED"] },
-    { owner_subject_id: "unknown" }, { owner_role: 7 }, { queue_key: " " },
+    { owner_subject_id: "unknown" }, { owner_role: 7 }, { owner_role: "" }, { owner_role: "   " }, { queue_key: " " },
     { sla_instance_id: null }, { sla_version: 1.5 }, { sla_state: "INVENTED" }, { sla_state: ["ON_TRACK"] },
     { policy_version: "" }, { calendar_version: " " }, { due_soon_at: null },
     { started_at: "2026-10-15T08:00:00" }, { due_at: "2026-10-15T10:00:00" },
