@@ -30,6 +30,15 @@ cloud_sql_tier             = "db-custom-4-15360"
 cloud_sql_disk_gb          = 100
 cloud_sql_retained_backups = 30
 
+# #1783 recovery baseline (owner decision (a) 2026-12-01): a new database and
+# user on oday-prod-foundation-sql plus a new numeric version of
+# oday-prod-database-url. The database `oday`, user oday_app and every earlier
+# secret version stay as they are. Production only; dev and staging never set it.
+baseline_database = {
+  name = "oday_r1783"
+  user = "oday_r1783"
+}
+
 # The existing registry the deployer pushes promoted images to (GCP_AR_REPO).
 artifact_registry_repository = "oday-plus"
 
