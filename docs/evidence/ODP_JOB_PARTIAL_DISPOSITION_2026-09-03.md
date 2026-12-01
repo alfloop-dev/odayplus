@@ -305,7 +305,7 @@ rg -n --glob '*.py' --glob '*.ts' --glob '*.tsx' 'JobStatus\s*\.\s*PARTIAL' apps
 
 - **Manifest 索引狀態**：因預設 worker registry 已無新 `JobStatus.PARTIAL` 寫入路徑，`delivery_toolchain/governance/set_valued_requirements.json` 中 `ODP-FR-SHARED-001 / PARTIAL` 回復為 `status: "absent"`，並維持 `disposition.state: "BLOCKED_BY_EVIDENCE"`（`HB-SHARED001-PARTIAL-001`，不代人類簽署 `DECIDED` 亦不冒充 `VERIFIED`）。
 - **自動化驗證套件（可重建合成資料）**：
-  - `tests/reliability/test_durable_partial_batch.py`（SQLite／in-memory 原子提交、回滾、暫態重試、fence／version loss、授權／遮罩、歷史 `PARTIAL` 唯讀與排空、同步 HTTP 207／XLSX 逐項結果對照）
+  - `tests/reliability/test_durable_partial_batch.py`（SQLite／in-memory 原子提交、回滾、暫態重試、fence／version loss、授權／遮罩、歷史 `PARTIAL` 唯讀與排空、同步 HTTP 207／XLSX 逐項結果對照；in-memory 無 SQL 交易時，回滾只移除該嘗試自建之 intake 列，完成稽核與 `SUCCEEDED` 終態在同一 queue commit section 內寫入，兩個 `ODayWorker` 共用同一 bundle 之跨租戶交錯取消不回滾他租戶已完成資料、不留下被取消工作的成功稽核且稽核鏈完整）
   - `tests/integration/test_assisted_listing_postgresql_runtime.py`（隔離 PostgreSQL：跨連線不可見未提交寫入、併發取消／fence／version loss 回滾、重啟讀回、混合批次與同步 207／XLSX 對照）
   - `tests/governance/test_job_partial_disposition.py`、`tests/governance/test_remediation_truth_reconciliation.py`、`delivery_toolchain/governance/check_requirement_members.py`
 - **明確非 Production 聲明**：所有自動化 SQLite 與隔離 PostgreSQL 測試僅驗證代碼庫行為，**不等同於** live production 環境驗證、線上排空認可或 H06 人類治理批准。

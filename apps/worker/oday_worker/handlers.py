@@ -671,7 +671,6 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
     checkpoints or landed intakes are fenced for explicit operator drain and
     reconciliation without mutating historical data.
     """
-    import copy
     from contextlib import contextmanager
 
     from apps.worker.oday_worker.main import active_job_lease_state
@@ -792,25 +791,26 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
     if engine is not None:
         service.transaction_scope(engine, tenant_id)
 
+    # Intake ids this attempt itself created. Without a SQL engine the unit of
+    # work is process-local and may share its repository with other jobs and
+    # tenants, so a rollback removes exactly these records and nothing else.
+    created_intake_ids: list[str] = []
+
     @contextmanager
     def _atomic_unit():
         if engine is not None:
             with engine.transaction():
                 yield
-        else:
-            intake_repo = service._intakes
-            before_intakes = (
-                copy.deepcopy(intake_repo.intakes)
-                if hasattr(intake_repo, "intakes") and isinstance(intake_repo.intakes, dict)
-                else None
-            )
-            try:
-                yield
-            except BaseException:
-                if before_intakes is not None:
-                    intake_repo.intakes.clear()
-                    intake_repo.intakes.update(before_intakes)
-                raise
+            return
+        intake_records = getattr(service._intakes, "intakes", None)
+        if not isinstance(intake_records, dict):
+            raise RuntimeError("In-memory batch listing intake requires the process-local intake repository")
+        try:
+            yield
+        except BaseException:
+            for intake_id in created_intake_ids:
+                intake_records.pop(intake_id, None)
+            raise
 
     with _atomic_unit():
         _verify_live_lease()
@@ -930,6 +930,9 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                 )
 
             executed_item_ids.add(item_id)
+            if result_ref is not None:
+                # require_absent=True: a returned record was created by this attempt.
+                created_intake_ids.append(result_ref)
             completed_items.append(
                 ItemReceipt(
                     item_id=item_id,
@@ -1006,38 +1009,48 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     event=completion_audit_event,
                 )
             else:
+                # No SQL transaction: the in-memory queue's state lock is the
+                # commit boundary. While it is held no cancel, reclaim or other
+                # job's completion can run, so the completion audit is the
+                # chain tail exactly until the SUCCEEDED transition lands.
+                commit_section = getattr(persistence.job_queue, "commit_section", None)
+                if not callable(commit_section):
+                    raise RuntimeError(
+                        "In-memory batch listing intake requires the queue commit section"
+                    )
                 audit_log = getattr(persistence, "audit_log", None)
-                audit_events = (
-                    audit_log._events
-                    if hasattr(audit_log, "_events") and isinstance(audit_log._events, list)
-                    else None
-                )
-                before_audit_len = len(audit_events) if audit_events is not None else None
-                try:
-                    _record_audit_in_transaction(
-                        persistence,
-                        tenant_id=tenant_id,
-                        event=completion_audit_event,
+                audit_events = getattr(audit_log, "_events", None)
+                if audit_log is not None and not isinstance(audit_events, list):
+                    raise RuntimeError(
+                        "In-memory batch listing intake requires the process-local audit log"
                     )
+                with commit_section():
                     commit_version = _verify_live_lease()
-                    persistence.job_queue.update_status(
-                        job.job_id,
-                        JobStatus.SUCCEEDED,
-                        payload=final_payload,
-                        delivery_state=None,
-                        expected_version=commit_version,
-                        fence_token=job.fence_token,
-                        expected_status=JobStatus.RUNNING,
-                    )
-                except BaseException:
-                    if (
-                        audit_events is not None
-                        and before_audit_len is not None
-                        and len(audit_events) > before_audit_len
-                        and audit_events[-1].event_id == completion_audit_event.event_id
-                    ):
-                        audit_events.pop()
-                    raise
+                    before_audit_len = len(audit_events) if audit_events is not None else 0
+                    try:
+                        _record_audit_in_transaction(
+                            persistence,
+                            tenant_id=tenant_id,
+                            event=completion_audit_event,
+                        )
+                        commit_version = _verify_live_lease()
+                        persistence.job_queue.update_status(
+                            job.job_id,
+                            JobStatus.SUCCEEDED,
+                            payload=final_payload,
+                            delivery_state=None,
+                            expected_version=commit_version,
+                            fence_token=job.fence_token,
+                            expected_status=JobStatus.RUNNING,
+                        )
+                    except BaseException:
+                        if (
+                            audit_events is not None
+                            and len(audit_events) == before_audit_len + 1
+                            and audit_events[-1] is completion_audit_event
+                        ):
+                            audit_events.pop()
+                        raise
 
 
 def handle_store_ops_materialize(job: JobRecord, persistence: PersistenceBundle) -> None:

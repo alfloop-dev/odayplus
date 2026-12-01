@@ -993,6 +993,181 @@ def test_4_fence_version_cancel_and_expiry_roll_back_business_writes(
         bundle.engine.close()
 
 
+def _enqueue_memory_atomic_batch(bundle, tenant_id: str, prefix: str):
+    record, _ = bundle.job_queue.enqueue(
+        JobRequest(
+            job_type=BATCH_LISTING_INTAKE_JOB_TYPE,
+            payload={
+                "tenant_id": tenant_id,
+                "execution_mode": BATCH_LISTING_INTAKE_EXECUTION_MODE,
+                "items": [
+                    {"item_id": f"{prefix}-1", "address_raw": f"台北市中山區{prefix}1號"},
+                    {"item_id": f"{prefix}-2", "address_raw": f"台北市中山區{prefix}2號"},
+                ],
+            },
+        ),
+        correlation_id=f"corr-{prefix}",
+    )
+    expected_ids = {
+        batch_listing_intake_id(tenant_id, record.job_id, f"{prefix}-1"),
+        batch_listing_intake_id(tenant_id, record.job_id, f"{prefix}-2"),
+    }
+    return record, expected_ids
+
+
+def _completion_audits(bundle) -> list[Any]:
+    return [
+        evt
+        for evt in bundle.audit_log.list_events()
+        if evt.event_type == "batch.listing_intake.completed"
+    ]
+
+
+def test_4_memory_two_worker_cancel_rolls_back_only_own_rows_and_keeps_other_tenant() -> None:
+    """Two ODayWorkers share one memory bundle; cancelling one job never undoes the other.
+
+    Job A (tenant A) has written all of its rows when worker B runs job B (tenant B)
+    to SUCCEEDED; A is then cancelled through the queue. A's commit check must
+    reject, remove only A's own rows and record no completion audit, while B's
+    rows, receipt and audit chain stay intact.
+    """
+    import threading
+
+    bundle = _memory_bundle_with_intake_repo()
+    registry = build_default_registry()
+    worker_a = ODayWorker(persistence=bundle, registry=registry, heartbeat_interval_seconds=60.0)
+    worker_b = ODayWorker(persistence=bundle, registry=registry, heartbeat_interval_seconds=60.0)
+    job_a, ids_a = _enqueue_memory_atomic_batch(bundle, "tenant-two-worker-a", "ta")
+    job_b, ids_b = _enqueue_memory_atomic_batch(bundle, "tenant-two-worker-b", "tb")
+
+    a_rows_written = threading.Event()
+    release_a = threading.Event()
+    real_executor = _default_batch_listing_item_executor
+
+    def pause_after_a_rows(item, tenant_id, persistence, **ctx):
+        result = real_executor(item, tenant_id, persistence, **ctx)
+        if ctx["job_id"] == job_a.job_id and ctx["item_id"] == "ta-2":
+            a_rows_written.set()
+            assert release_a.wait(10.0)
+        return result
+
+    failures: list[BaseException] = []
+
+    def run_a() -> None:
+        try:
+            assert worker_a.run_once() is True
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            failures.append(exc)
+
+    with patch(
+        "apps.worker.oday_worker.handlers._default_batch_listing_item_executor",
+        side_effect=pause_after_a_rows,
+    ):
+        thread_a = threading.Thread(target=run_a)
+        thread_a.start()
+        assert a_rows_written.wait(10.0)
+        assert ids_a <= set(bundle.operator_intake_repository.intakes)
+
+        assert worker_b.run_once() is True
+        assert bundle.job_queue.get(job_b.job_id).status == JobStatus.SUCCEEDED
+
+        bundle.job_queue.update_status(
+            job_a.job_id, JobStatus.CANCELLED, expected_status=JobStatus.RUNNING
+        )
+        release_a.set()
+        thread_a.join(10.0)
+    assert not thread_a.is_alive()
+    assert failures == []
+
+    after_a = bundle.job_queue.get(job_a.job_id)
+    after_b = bundle.job_queue.get(job_b.job_id)
+    assert after_a.status == JobStatus.CANCELLED
+    assert (after_a.payload.get("receipt") or {}).get("status") != "SUCCEEDED"
+    assert after_b.status == JobStatus.SUCCEEDED
+    assert after_b.payload["receipt"]["status"] == "SUCCEEDED"
+    assert {item["result_ref"] for item in after_b.payload["receipt"]["items"]} == ids_b
+    assert set(bundle.operator_intake_repository.intakes) == ids_b
+    assert [evt.job_id for evt in _completion_audits(bundle)] == [job_b.job_id]
+    assert bundle.audit_log.verify_chain().ok is True
+
+
+def test_4_memory_two_worker_commit_section_excludes_interleaving_after_audit() -> None:
+    """Pausing A right after its completion audit holds back B's claim and A's cancel.
+
+    The in-memory completion audit and SUCCEEDED transition are one queue commit
+    section, so neither another worker's whole run nor a cancel can land between
+    them: B and the cancel wait, A commits, the cancel is rejected as no longer
+    RUNNING, and B then succeeds with its own rows, the audit chain intact.
+    """
+    import threading
+
+    bundle = _memory_bundle_with_intake_repo()
+    registry = build_default_registry()
+    worker_a = ODayWorker(persistence=bundle, registry=registry, heartbeat_interval_seconds=60.0)
+    worker_b = ODayWorker(persistence=bundle, registry=registry, heartbeat_interval_seconds=60.0)
+    job_a, ids_a = _enqueue_memory_atomic_batch(bundle, "tenant-commit-section-a", "ca")
+    job_b, ids_b = _enqueue_memory_atomic_batch(bundle, "tenant-commit-section-b", "cb")
+
+    a_audited = threading.Event()
+    release_a = threading.Event()
+    real_record = bundle.audit_log.record
+
+    def pause_after_a_completion_audit(event):
+        recorded = real_record(event)
+        if event.event_type == "batch.listing_intake.completed" and event.job_id == job_a.job_id:
+            a_audited.set()
+            assert release_a.wait(10.0)
+        return recorded
+
+    failures: list[BaseException] = []
+    cancel_outcome: list[BaseException | None] = []
+
+    def run(worker) -> None:
+        try:
+            assert worker.run_once() is True
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            failures.append(exc)
+
+    def cancel_a() -> None:
+        try:
+            bundle.job_queue.update_status(
+                job_a.job_id, JobStatus.CANCELLED, expected_status=JobStatus.RUNNING
+            )
+            cancel_outcome.append(None)
+        except BaseException as exc:
+            cancel_outcome.append(exc)
+
+    with patch.object(bundle.audit_log, "record", side_effect=pause_after_a_completion_audit):
+        thread_a = threading.Thread(target=run, args=(worker_a,))
+        thread_a.start()
+        assert a_audited.wait(10.0)
+        thread_b = threading.Thread(target=run, args=(worker_b,))
+        thread_cancel = threading.Thread(target=cancel_a)
+        thread_b.start()
+        thread_cancel.start()
+        thread_b.join(0.5)
+        thread_cancel.join(0.5)
+        # Both wait on A's commit section: no B rows, no cancel yet.
+        assert thread_b.is_alive()
+        assert thread_cancel.is_alive()
+        assert not (ids_b & set(bundle.operator_intake_repository.intakes))
+        release_a.set()
+        for thread in (thread_a, thread_b, thread_cancel):
+            thread.join(10.0)
+            assert not thread.is_alive()
+    assert failures == []
+    assert len(cancel_outcome) == 1
+    assert isinstance(cancel_outcome[0], JobFenceRejectedError)
+
+    after_a = bundle.job_queue.get(job_a.job_id)
+    after_b = bundle.job_queue.get(job_b.job_id)
+    assert after_a.status == JobStatus.SUCCEEDED
+    assert after_b.status == JobStatus.SUCCEEDED
+    assert set(bundle.operator_intake_repository.intakes) == ids_a | ids_b
+    assert [evt.job_id for evt in _completion_audits(bundle)] == [job_a.job_id, job_b.job_id]
+    assert bundle.audit_log.verify_chain().ok is True
+
+
 def test_4_pure_version_loss_on_in_memory_queue_rolls_back_and_records_stale_worker() -> None:
     """External version bump (same fence token, same RUNNING status) triggers rollback."""
     bundle = _memory_bundle_with_intake_repo()

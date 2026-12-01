@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import RLock
@@ -186,6 +187,17 @@ class InMemoryJobQueue:
             if request.idempotency_key:
                 self._idempotency_index[request.idempotency_key] = record.job_id
             return record, True
+
+    def commit_section(self) -> AbstractContextManager[Any]:
+        """Hold this queue's state lock across a caller's dependent writes.
+
+        The in-memory queue has no SQL transaction. A handler whose process-local
+        side effects (for example an audit record) must be indivisible from its
+        terminal transition holds this so a concurrent cancel, reclaim or another
+        job's completion cannot interleave between them. Reentrant for the
+        holding thread; every queue method takes the same lock.
+        """
+        return self._reservation_lock
 
     def get(self, job_id: str) -> JobRecord | None:
         with self._reservation_lock:
