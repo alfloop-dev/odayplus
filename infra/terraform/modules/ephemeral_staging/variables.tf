@@ -152,6 +152,12 @@ variable "cloud_sql_service_account_email" {
   description = "Service account of the staging Cloud SQL instance; it writes and reads the verify backup/restore drill dump in the release bucket."
 }
 
+variable "restore_rehearsal_ab_service_account_emails" {
+  type        = list(string)
+  default     = []
+  description = "Service accounts of the two isolated W3 A/B restore rehearsal Cloud SQL instances; empty unless the A/B rehearsal input is set."
+}
+
 variable "network_name" {
   type        = string
   description = "Name of the shared staging VPC network."

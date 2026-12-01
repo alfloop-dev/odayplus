@@ -382,6 +382,17 @@ resource "google_storage_bucket_iam_member" "staging_sql_backup_drill" {
   member = "serviceAccount:${var.cloud_sql_service_account_email}"
 }
 
+# Optional #1783 W3 isolated A->B restore rehearsal: the two operator-created
+# ZONAL instances import/export synthetic fixture rows via the release bucket.
+# Unset by default so ordinary staging plans are unchanged; GCS's own service
+# agent performs CMEK encryption, so no KMS grant is added here.
+resource "google_storage_bucket_iam_member" "staging_sql_restore_rehearsal_ab" {
+  for_each = toset(var.restore_rehearsal_ab_service_account_emails)
+  bucket   = google_storage_bucket.staging_data.name
+  role     = "roles/storage.objectAdmin"
+  member   = "serviceAccount:${each.value}"
+}
+
 # Deployer can act as the staging service accounts.
 resource "google_service_account_iam_member" "deployer_sa_user_runtime" {
   service_account_id = google_service_account.staging_runtime.name
