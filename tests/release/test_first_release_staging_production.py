@@ -52,8 +52,10 @@ from delivery_toolchain.release.probe_release_target_absence import (
 )
 from delivery_toolchain.release.release_lease import (
     LEASE_STATES,
+    LINEAGE_RECOVERY_INCIDENT,
     STATE_CONSUMED,
     STATE_ISSUED,
+    STATE_REVOKED,
     LeaseStateError,
     LeaseStateStore,
     build_lease,
@@ -830,6 +832,9 @@ def _admit(
     production_records: list[dict] | None = None,
     component_images: dict[str, str] | None = None,
     target_registry: str | None = None,
+    prior_production_state: str = STATE_CONSUMED,
+    lineage_recovery=None,
+    lease_tamper=None,
 ) -> tuple[int, dict, dict, LeaseStateStore]:
     """Admit *manifest* into *environment* with separate per-environment stores.
 
@@ -839,6 +844,13 @@ def _admit(
     written to production's store; a staging admission sees it only through
     ``--lineage-state-uri``. ``lineage`` is ``"production"`` (pass production's
     store to a staging admission), ``None`` (pass nothing), or a literal value.
+
+    ``prior_production_state`` is the state the prior production lease is left
+    in. ``lineage_recovery`` is called with that prior lease (or ``None``) and
+    returns the binding the Supervisor signs into the admitting lease.
+    ``lease_tamper`` is called with the lease document handed to admission and
+    the prior lease, and mutates only that document, never the record the
+    Supervisor stored at issuance.
     """
 
     private_pem, public_pem = generate_keypair()
@@ -857,6 +869,7 @@ def _admit(
         (production_dir / f"lease-{index:032x}.json").write_text(
             json.dumps(raw), encoding="utf-8"
         )
+    prior = None
     if prior_production_digest is not None:
         prior = build_lease(
             task_id=TASK_ID,
@@ -868,7 +881,10 @@ def _admit(
             private_key=private_key,
         )
         production_store.record_issued(prior)
-        production_store.consume(prior, consumed_by="earlier-production-admission")
+        if prior_production_state == STATE_CONSUMED:
+            production_store.consume(prior, consumed_by="earlier-production-admission")
+        elif prior_production_state == STATE_REVOKED:
+            production_store.revoke(prior, reason="earlier-production-revocation")
     lease = build_lease(
         task_id=TASK_ID,
         release_id=manifest["release_id"],
@@ -877,9 +893,13 @@ def _admit(
         target_environment=environment,
         allowed_action="deploy",
         private_key=private_key,
+        lineage_recovery=lineage_recovery(prior) if lineage_recovery is not None else None,
     )
     store.record_issued(lease)
-    (tmp_path / "lease.json").write_text(json.dumps(lease), encoding="utf-8")
+    presented = copy.deepcopy(lease)
+    if lease_tamper is not None:
+        lease_tamper(presented, prior)
+    (tmp_path / "lease.json").write_text(json.dumps(presented), encoding="utf-8")
     argv = [
         "--sha", SHA,
         "--environment", environment,
@@ -1889,3 +1909,277 @@ def test_mutation_without_the_environment_restriction_staging_would_admit_promot
 
     assert code == 0, result.get("errors")
     assert store.get(lease["lease_id"])["state"] == STATE_CONSUMED
+
+
+# --------------------------------------------------------------------------
+# Lineage recovery (alfloop-dev/odayplus#1783): one signed exception
+# --------------------------------------------------------------------------
+
+DATABASE_TARGET = "a" * 64
+UNRELATED = "sha256:" + "7" * 64
+
+
+def _binding(snapshot: dict | None = None, **overrides):
+    """Return a ``lineage_recovery`` factory naming the prior production lease.
+
+    ``snapshot`` receives the prior record's bytes as they stood before the
+    admission, so a test can prove the record was never rewritten.
+    """
+
+    def make(prior: dict | None) -> dict:
+        if prior is not None and snapshot is not None:
+            snapshot.update(_prior_record_bytes(prior))
+        binding = {
+            "incident": LINEAGE_RECOVERY_INCIDENT,
+            "superseded_lease_id": prior["lease_id"] if prior else "lease-" + "c" * 32,
+            "superseded_manifest_digest": prior["manifest_digest"] if prior else OTHER,
+            "superseded_run_id": "46250084828",
+            "database_target_digest": DATABASE_TARGET,
+            "approval_id": "issuecomment-7296676564",
+        }
+        binding.update(overrides)
+        return binding
+
+    return make
+
+
+_PRIOR_DIRS: list[Path] = []
+
+
+def _prior_record_bytes(prior: dict) -> dict[str, bytes]:
+    for directory in _PRIOR_DIRS:
+        path = directory / f"{prior['lease_id']}.json"
+        if path.exists():
+            return {prior["lease_id"]: path.read_bytes()}
+    raise AssertionError("prior production record not found")
+
+
+@pytest.fixture
+def production_dirs(tmp_path: Path):
+    _PRIOR_DIRS[:] = [tmp_path / "leases", tmp_path / "production-leases"]
+    yield
+    _PRIOR_DIRS.clear()
+
+
+def _assert_prior_untouched(snapshot: dict[str, bytes]) -> None:
+    assert snapshot, "the prior production record was never captured"
+    for lease_id, before in snapshot.items():
+        assert _prior_record_bytes({"lease_id": lease_id})[lease_id] == before
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_the_bound_recovery_release_is_admitted_over_exactly_that_record(
+    tmp_path: Path, staging_manifest: dict, environment: str, production_dirs
+) -> None:
+    snapshot: dict[str, bytes] = {}
+    code, result, lease, store = _admit(
+        tmp_path, staging_manifest, environment=environment,
+        receipt=_fresh(staging_manifest, environment),
+        prior_production_digest=OTHER,
+        lineage_recovery=_binding(snapshot),
+    )
+
+    assert code == 0, result.get("errors")
+    assert result["admitted"] is True
+    assert store.get(lease["lease_id"])["state"] == STATE_CONSUMED
+    # The deploy job compares this with its live database-target readback.
+    assert result["database_target_digest"] == DATABASE_TARGET
+    assert result["lineage_recovery"]["superseded_manifest_digest"] == OTHER
+    _assert_prior_untouched(snapshot)
+
+
+def test_an_ordinary_admission_names_no_database_target(
+    tmp_path: Path, staging_manifest: dict
+) -> None:
+    code, result, _, _ = _admit(
+        tmp_path, staging_manifest, environment="production",
+        receipt=_fresh(staging_manifest, "production"),
+    )
+    assert code == 0, result.get("errors")
+    assert result["database_target_digest"] is None
+    assert result["lineage_recovery"] is None
+
+
+def _recovery_refusals(manifest: dict) -> list[tuple[str, dict, str]]:
+    def unsigned(presented: dict, prior: dict | None) -> None:
+        presented["lineage_recovery"] = _binding()(prior)
+
+    def tampered(presented: dict, prior: dict | None) -> None:
+        presented["lineage_recovery"]["database_target_digest"] = "b" * 64
+
+    return [
+        (
+            "wrong-lease-id",
+            {"lineage_recovery": _binding(superseded_lease_id="lease-" + "c" * 32)},
+            "which is not in production's lease store",
+        ),
+        (
+            "wrong-superseded-digest",
+            {"lineage_recovery": _binding(superseded_manifest_digest=UNRELATED)},
+            "not the bound superseded_manifest_digest",
+        ),
+        (
+            "same-manifest-as-superseded",
+            {
+                "prior_production_digest": manifest["manifest_digest"],
+                "lineage_recovery": _binding(),
+            },
+            "which is the manifest being admitted",
+        ),
+        (
+            "superseded-record-missing",
+            {"prior_production_digest": None, "lineage_recovery": _binding()},
+            "which is not in production's lease store",
+        ),
+        (
+            "superseded-record-issued",
+            {"prior_production_state": STATE_ISSUED, "lineage_recovery": _binding()},
+            "is 'issued', not consumed",
+        ),
+        (
+            "superseded-record-revoked",
+            {"prior_production_state": STATE_REVOKED, "lineage_recovery": _binding()},
+            "is 'revoked', not consumed",
+        ),
+        (
+            "extra-unrelated-consumed-record",
+            {
+                "production_records": [_record(STATE_CONSUMED, "production", UNRELATED)],
+                "lineage_recovery": _binding(),
+            },
+            "production already admitted release",
+        ),
+        (
+            "tampered-binding",
+            {"lineage_recovery": _binding(), "lease_tamper": tampered},
+            "signature does not verify",
+        ),
+        (
+            "unsigned-binding",
+            {"lease_tamper": unsigned},
+            "signature does not verify",
+        ),
+        (
+            "lease-without-binding",
+            {},
+            "must bind that release as rollback_release",
+        ),
+    ]
+
+
+_RECOVERY_REFUSAL_IDS = [
+    "wrong-lease-id",
+    "wrong-superseded-digest",
+    "same-manifest-as-superseded",
+    "superseded-record-missing",
+    "superseded-record-issued",
+    "superseded-record-revoked",
+    "extra-unrelated-consumed-record",
+    "tampered-binding",
+    "unsigned-binding",
+    "lease-without-binding",
+]
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("case", range(len(_RECOVERY_REFUSAL_IDS)), ids=_RECOVERY_REFUSAL_IDS)
+def test_every_unbound_recovery_is_refused_with_the_lease_unspent(
+    tmp_path: Path, staging_manifest: dict, environment: str, case: int, production_dirs
+) -> None:
+    name, kwargs, expected = _recovery_refusals(staging_manifest)[case]
+    assert name == _RECOVERY_REFUSAL_IDS[case]
+    kwargs = {"prior_production_digest": OTHER, **kwargs}
+    code, result, lease, store = _admit(
+        tmp_path, staging_manifest, environment=environment,
+        receipt=_fresh(staging_manifest, environment), **kwargs,
+    )
+
+    assert code != 0
+    assert result["admitted"] is False
+    assert any(expected in error for error in result["errors"]), result["errors"]
+    assert store.get(lease["lease_id"])["state"] == STATE_ISSUED
+    assert result["database_target_digest"] is None
+
+
+def test_after_the_recovery_release_is_consumed_the_lineage_closes_again(
+    tmp_path: Path, staging_manifest: dict
+) -> None:
+    recovery_dir = tmp_path / "recovery"
+    recovery_dir.mkdir()
+    code, result, _, store = _admit(
+        recovery_dir, staging_manifest, environment="production",
+        receipt=_fresh(staging_manifest, "production"),
+        prior_production_digest=OTHER,
+        lineage_recovery=_binding(),
+    )
+    assert code == 0, result.get("errors")
+    history = store.list_records()
+    assert sorted(record["state"] for record in history) == [STATE_CONSUMED, STATE_CONSUMED]
+
+    later = first_release(created_at="2026-10-21T08:00:00+00:00")
+    assert later["manifest_digest"] != staging_manifest["manifest_digest"]
+    replayed = result["lineage_recovery"]
+    for environment in ("staging", "production"):
+        for name, binding in (("plain", None), ("replayed-binding", lambda _prior: replayed)):
+            attempt = tmp_path / f"{environment}-{name}"
+            attempt.mkdir()
+            code, refused, lease, attempt_store = _admit(
+                attempt, later, environment=environment,
+                receipt=_fresh(later, environment),
+                production_records=history,
+                lineage_recovery=binding,
+            )
+            assert code != 0, (environment, name)
+            assert any(
+                staging_manifest["manifest_digest"] in error and "rollback_release" in error
+                for error in refused["errors"]
+            ), refused["errors"]
+            assert attempt_store.get(lease["lease_id"])["state"] == STATE_ISSUED
+
+
+def test_a_binding_for_a_manifest_that_is_not_an_initial_release_is_refused(
+    tmp_path: Path,
+) -> None:
+    store = LeaseStateStore(tmp_path / "leases")
+    errors = check_runtime_admission.initial_release_admission_errors(
+        {"manifest_digest": THIS, "rollback_release": {"release_id": "odp-older"}},
+        environment="production",
+        receipt=None,
+        state_store=store,
+        now=NOW,
+        lineage_recovery=_binding()(None),
+    )
+    assert any("accepted only for an initial-release manifest" in e for e in errors), errors
+    assert check_runtime_admission.initial_release_admission_errors(
+        {"manifest_digest": THIS}, environment="production", receipt=None,
+        state_store=store, now=NOW,
+    ) == []
+
+
+def test_the_lineage_reader_skips_only_the_bound_record() -> None:
+    superseded = _record(STATE_CONSUMED, "production", OTHER)
+    binding = {"superseded_lease_id": "lease-x", "superseded_manifest_digest": OTHER}
+    assert initial_release_lineage_errors(
+        [superseded], environment="production", manifest_digest=THIS,
+        lineage_recovery=binding,
+    ) == []
+    duplicated = initial_release_lineage_errors(
+        [superseded, copy.deepcopy(superseded)], environment="production",
+        manifest_digest=THIS, lineage_recovery=binding,
+    )
+    assert any("appears 2 times" in error for error in duplicated), duplicated
+    staged = _record(STATE_CONSUMED, "staging", OTHER)
+    assert any(
+        "not a production one" in error
+        for error in initial_release_lineage_errors(
+            [staged], environment="production", manifest_digest=THIS,
+            lineage_recovery=binding,
+        )
+    )
+    assert any(
+        "refusing to skip any record" in error
+        for error in initial_release_lineage_errors(
+            [superseded], environment="production", manifest_digest=THIS,
+            lineage_recovery={"superseded_lease_id": "lease-x"},
+        )
+    )

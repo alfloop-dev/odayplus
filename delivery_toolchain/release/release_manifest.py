@@ -1792,6 +1792,7 @@ def initial_release_lineage_errors(
     environment: str,
     manifest_digest: Any,
     lineage_target_store: bool = False,
+    lineage_recovery: Any = None,
 ) -> list[str]:
     """Return why the durable lease history says this is not a first release.
 
@@ -1813,6 +1814,16 @@ def initial_release_lineage_errors(
     refused rather than read as "production never admitted anything". With
     ``lineage_target_store`` every record must also be a production lease; a
     store holding anything else is not the production store.
+
+    ``lineage_recovery`` is the admitting lease's Supervisor-signed binding
+    (alfloop-dev/odayplus#1783), passed only once its signature verified. It
+    skips exactly one consumed production record: the one whose lease id *and*
+    manifest digest it names, and only for a manifest other than that one.
+    The bound record has to be in this store, ``consumed``, and a production
+    lease; otherwise the binding names nothing that happened and the admission
+    is refused. Every other consumed record still refuses, so once the recovery
+    release itself is consumed the next release must bind it as
+    ``rollback_release`` again. Records are only read, never rewritten.
     """
 
     if environment not in INITIAL_RELEASE_LINEAGE_ENVIRONMENTS:
@@ -1823,6 +1834,42 @@ def initial_release_lineage_errors(
             f"{INITIAL_RELEASE_LINEAGE_TARGET} has never admitted a release"
         ]
     errors: list[str] = []
+    superseded_lease_id: str | None = None
+    superseded_digest: str | None = None
+    if lineage_recovery is not None:
+        if not isinstance(lineage_recovery, dict):
+            return ["lineage_recovery binding is not an object; refusing to skip any record"]
+        superseded_lease_id = lineage_recovery.get("superseded_lease_id")
+        superseded_digest = lineage_recovery.get("superseded_manifest_digest")
+        if not isinstance(superseded_lease_id, str) or not is_sha256_digest(superseded_digest):
+            return [
+                "lineage_recovery binding does not name a superseded lease id and "
+                "manifest digest; refusing to skip any record"
+            ]
+        if superseded_digest == manifest_digest:
+            errors.append(
+                "lineage_recovery supersedes manifest "
+                f"{superseded_digest!r}, which is the manifest being admitted; a "
+                "recovery admits a new manifest, it does not re-admit the superseded one"
+            )
+        bound = [
+            record
+            for record in lease_records
+            if isinstance(record, dict) and record.get("lease_id") == superseded_lease_id
+        ]
+        if not bound:
+            errors.append(
+                f"lineage_recovery names lease {superseded_lease_id!r}, which is not in "
+                f"{INITIAL_RELEASE_LINEAGE_TARGET}'s lease store; it supersedes nothing"
+            )
+        elif len(bound) > 1:
+            # One lease id is one durable record; two are a damaged store, and
+            # skipping both would skip more than the one record the binding names.
+            return errors + [
+                f"lineage_recovery names lease {superseded_lease_id!r}, which appears "
+                f"{len(bound)} times in {INITIAL_RELEASE_LINEAGE_TARGET}'s lease store; "
+                "refusing an initial-release admission rather than guessing"
+            ]
     for index, record in enumerate(lease_records):
         problem = _lineage_record_problem(record)
         if problem is None and lineage_target_store:
@@ -1840,6 +1887,15 @@ def initial_release_lineage_errors(
             )
             continue
         lease = record["lease"]
+        if superseded_lease_id is not None and record["lease_id"] == superseded_lease_id:
+            problem = _superseded_record_problem(record, superseded_digest)
+            if problem is None:
+                continue
+            errors.append(
+                f"lineage_recovery names lease {superseded_lease_id!r}, but that "
+                f"record {problem}; refusing to skip it"
+            )
+            continue
         if lease["target_environment"] != INITIAL_RELEASE_LINEAGE_TARGET:
             continue
         if record["state"] != "consumed":
@@ -1854,6 +1910,22 @@ def initial_release_lineage_errors(
             "rollback_release"
         )
     return errors
+
+
+def _superseded_record_problem(record: dict[str, Any], superseded_digest: Any) -> str | None:
+    """Return why a classified record is not the consumed one a recovery binds."""
+
+    lease = record["lease"]
+    if lease["target_environment"] != INITIAL_RELEASE_LINEAGE_TARGET:
+        return f"is a {lease['target_environment']!r} lease, not a {INITIAL_RELEASE_LINEAGE_TARGET} one"
+    if record["state"] != "consumed":
+        return f"is {record['state']!r}, not consumed"
+    if lease["manifest_digest"] != superseded_digest:
+        return (
+            f"consumed manifest {lease['manifest_digest']!r}, not the bound "
+            f"superseded_manifest_digest {superseded_digest!r}"
+        )
+    return None
 
 
 def _lineage_record_problem(record: Any) -> str | None:

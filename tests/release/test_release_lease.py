@@ -17,6 +17,8 @@ import pytest
 from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
 
 from delivery_toolchain.release.release_lease import (
+    LINEAGE_RECOVERY_INCIDENT,
+    LINEAGE_RECOVERY_KEYS,
     MAX_TTL_SECONDS,
     NOT_BEFORE_SKEW_SECONDS,
     STATE_CONSUMED,
@@ -28,6 +30,7 @@ from delivery_toolchain.release.release_lease import (
     LeaseStateStore,
     admit_and_consume,
     build_lease,
+    build_receipt,
     canonical_payload,
     generate_keypair,
     load_lease,
@@ -524,3 +527,159 @@ def test_a_non_object_lease_is_rejected(keys, store) -> None:
     assert verify_lease(
         "lease-0001", public_key=public_key, state_store=store, **expectations()
     ) == ["lease must be a JSON object"]
+
+
+# --------------------------------------------------------------------------
+# lineage_recovery (alfloop-dev/odayplus#1783): signed, shape-checked, and
+# accepted only on the leases that read production's lineage
+# --------------------------------------------------------------------------
+
+
+def recovery_binding(**overrides) -> dict:
+    binding = {
+        "incident": LINEAGE_RECOVERY_INCIDENT,
+        "superseded_lease_id": "lease-" + "c" * 32,
+        "superseded_manifest_digest": "sha256:" + "d" * 64,
+        "superseded_run_id": "46250084828",
+        "database_target_digest": "e" * 64,
+        "approval_id": "issuecomment-7296676564",
+    }
+    binding.update(overrides)
+    return binding
+
+
+def production_expectations(**overrides) -> dict:
+    return expectations(expected_environment="production", **overrides)
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_a_lineage_recovery_binding_is_signed_into_the_lease(keys, store, environment) -> None:
+    private_key, public_key = keys
+    lease = issued(
+        private_key, store, target_environment=environment,
+        lineage_recovery=recovery_binding(),
+    )
+
+    assert lease["lineage_recovery"] == recovery_binding()
+    assert canonical_payload(lease)["lineage_recovery"] == recovery_binding()
+    assert store.get(lease["lease_id"])["lease"]["lineage_recovery"] == recovery_binding()
+    assert verify_lease(
+        lease, public_key=public_key, state_store=store,
+        **expectations(expected_environment=environment),
+    ) == []
+
+
+@pytest.mark.parametrize("key", LINEAGE_RECOVERY_KEYS)
+def test_tampering_with_any_lineage_recovery_key_fails_the_signature(keys, store, key) -> None:
+    private_key, public_key = keys
+    lease = issued(
+        private_key, store, target_environment="production",
+        lineage_recovery=recovery_binding(),
+    )
+    lease["lineage_recovery"][key] = recovery_binding(
+        superseded_lease_id="lease-" + "f" * 32,
+        superseded_manifest_digest="sha256:" + "f" * 64,
+        superseded_run_id="1",
+        database_target_digest="f" * 64,
+        approval_id="another-approval",
+        incident="alfloop-dev/odayplus#1",
+    )[key]
+
+    errors = verify_lease(lease, public_key=public_key, state_store=store, **production_expectations())
+    assert any("signature does not verify" in error for error in errors), errors
+
+
+def test_a_binding_added_to_a_lease_after_signing_is_not_attested(keys, store) -> None:
+    private_key, public_key = keys
+    lease = issued(private_key, store, target_environment="production")
+    lease["lineage_recovery"] = recovery_binding()
+
+    errors = verify_lease(lease, public_key=public_key, state_store=store, **production_expectations())
+    assert any("signature does not verify" in error for error in errors), errors
+
+
+def test_dropping_a_signed_binding_from_the_lease_fails_the_signature(keys, store) -> None:
+    private_key, public_key = keys
+    lease = issued(
+        private_key, store, target_environment="production",
+        lineage_recovery=recovery_binding(),
+    )
+    del lease["lineage_recovery"]
+
+    errors = verify_lease(lease, public_key=public_key, state_store=store, **production_expectations())
+    assert any("signature does not verify" in error for error in errors), errors
+
+
+def _malformed_bindings() -> list[tuple[str, object, str]]:
+    missing = recovery_binding()
+    del missing["superseded_run_id"]
+    return [
+        ("not-object", ["lease-x"], "must be an object"),
+        ("unknown-key", recovery_binding(note="extra"), "unknown keys ['note']"),
+        ("missing-key", missing, "is missing ['superseded_run_id']"),
+        ("incident", recovery_binding(incident="alfloop-dev/odayplus#1"), "incident must be"),
+        ("lease-id", recovery_binding(superseded_lease_id="lease-x"), "superseded_lease_id must be"),
+        (
+            "manifest-digest",
+            recovery_binding(superseded_manifest_digest="d" * 64),
+            "superseded_manifest_digest must be",
+        ),
+        ("run-id-int", recovery_binding(superseded_run_id=46250084828), "superseded_run_id must be"),
+        ("run-id-zero", recovery_binding(superseded_run_id="0"), "superseded_run_id must be"),
+        (
+            "target-digest-prefixed",
+            recovery_binding(database_target_digest="sha256:" + "e" * 64),
+            "database_target_digest must be",
+        ),
+        (
+            "target-digest-upper",
+            recovery_binding(database_target_digest="E" * 64),
+            "database_target_digest must be",
+        ),
+        ("approval-empty", recovery_binding(approval_id=" "), "approval_id must be"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "case", range(len(_malformed_bindings())), ids=[name for name, _, _ in _malformed_bindings()]
+)
+def test_a_malformed_binding_refuses_issuance(keys, case) -> None:
+    private_key, _ = keys
+    _name, binding, fragment = _malformed_bindings()[case]
+    with pytest.raises(LeaseIssuanceError) as excinfo:
+        make_lease(private_key, target_environment="production", lineage_recovery=binding)
+    assert any(fragment in error for error in excinfo.value.errors), excinfo.value.errors
+
+
+def test_a_dev_lease_cannot_be_issued_a_binding(keys) -> None:
+    private_key, _ = keys
+    with pytest.raises(LeaseIssuanceError) as excinfo:
+        make_lease(private_key, target_environment="dev", lineage_recovery=recovery_binding())
+    assert any("not 'dev'" in error for error in excinfo.value.errors), excinfo.value.errors
+
+
+def test_a_dev_lease_signed_with_a_binding_anyway_is_refused(keys, store) -> None:
+    """The verifier enforces the environment rule even for a validly signed lease."""
+
+    private_key, public_key = keys
+    lease = make_lease(private_key, target_environment="dev")
+    lease["lineage_recovery"] = recovery_binding()
+    lease["signature"] = sign_lease(lease, private_key=private_key)
+    store.record_issued(lease)
+
+    errors = verify_lease(lease, public_key=public_key, state_store=store, **expectations())
+    assert any("lease.lineage_recovery is accepted only on" in error for error in errors), errors
+
+
+def test_the_receipt_states_the_lease_s_binding(keys, store) -> None:
+    private_key, _ = keys
+    lease = issued(
+        private_key, store, target_environment="production",
+        lineage_recovery=recovery_binding(),
+    )
+    receipt = build_receipt(lease, errors=[], admitted=False, verified_at=NOW, verifier="test")
+    assert receipt["lineage_recovery"] == recovery_binding()
+    ordinary = issued(private_key, store, target_environment="production")
+    assert build_receipt(
+        ordinary, errors=[], admitted=False, verified_at=NOW, verifier="test"
+    )["lineage_recovery"] is None
