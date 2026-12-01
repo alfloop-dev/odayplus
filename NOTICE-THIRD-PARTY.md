@@ -321,7 +321,7 @@ File-level copyleft: source of any modified MPL file must be offered.
 - `reportlab` 5.0.1 (pypi)
 - `scikit-learn` 1.9.0 (pypi)
 - `scipy` 1.18.0 (pypi)
-- `semver` 3.0.4 (pypi)
+- `semver` 3.2.0 (pypi)
 - `skops` 0.14.0 (pypi)
 - `smmap` 5.0.3 (pypi)
 - `sqlparse` 0.6.0 (pypi)
