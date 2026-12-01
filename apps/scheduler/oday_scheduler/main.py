@@ -188,6 +188,32 @@ class ODayScheduler:
                 error_code=type(exc).__name__,
             )
 
+    def _store_ops_materialize_tenants(self, tenant_id: str, correlation_id: str) -> list[str]:
+        """Configured tenant first, then every other active canonical tenant.
+
+        The configured tenant is the deployment's scheduled scope (on dev, the
+        deploy smoke tenant), but operators read Store Ops for the tenants in
+        ``core.tenants``. Listing is best effort: a failure is logged and the
+        configured tenant is still materialized.
+        """
+        tenants = [tenant_id]
+        try:
+            listed = self.persistence.tenant_repository.list_tenants()
+        except Exception as exc:
+            self.telemetry.logger.error(
+                f"Failed to list tenants for store-ops-materialize: {exc}",
+                correlation_id=correlation_id,
+                actor="scheduler",
+                resource="scheduler/tick",
+                error_code=type(exc).__name__,
+            )
+            return tenants
+        for tenant in listed:
+            candidate = str(tenant.tenant_id or "").strip()
+            if tenant.status == "active" and candidate and candidate not in tenants:
+                tenants.append(candidate)
+        return tenants
+
     def _run_native_intake(self, tenant_id: str, correlation_id: str) -> None:
         """Resume existing owners from canonical state, without a second queue.
 
@@ -308,7 +334,10 @@ class ODayScheduler:
             tenant_id = self._require_tenant_id()
             job_types = self.recurring_job_types()
             if STORE_OPS_MATERIALIZE_JOB_TYPE in job_types:
-                self._enqueue_store_ops_materialize(tenant_id, correlation_id)
+                for materialize_tenant_id in self._store_ops_materialize_tenants(
+                    tenant_id, correlation_id
+                ):
+                    self._enqueue_store_ops_materialize(materialize_tenant_id, correlation_id)
             if EXTERNAL_FETCH_JOB_TYPE not in job_types:
                 self.telemetry.logger.info(
                     "Scheduler tick enqueued no external-fetch job: external fetch is "
