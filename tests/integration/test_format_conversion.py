@@ -12,6 +12,7 @@ Scope & disclaimer:
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -387,12 +388,20 @@ def test_acceptance_1_controlled_downtime_lowers_year1_ncf_and_extends_payback()
             r45.metrics.simple_payback.payback_months >= r30.metrics.simple_payback.payback_months
         )
 
-    # Exact zero-tax conservation: Year-1 unlevered NCF drops by exact downtime_loss.
+    # Zero-tax decomposition: a 30-day closure costs the baseline downtime_loss
+    # exactly once PLUS the new-format trading forgone while closed (the store is
+    # closed for business, so it cannot also earn new-format revenue).
     r0_notax = run_for_downtime(0, tax_rate=0.0)
     r30_notax = run_for_downtime(30, tax_rate=0.0)
-    assert (
-        r0_notax.year1_net_unlevered_cash_flow - r30_notax.year1_net_unlevered_cash_flow
-    ) == pytest.approx(14_500.0 * 30, abs=0.1)
+    ncf_delta = r0_notax.year1_net_unlevered_cash_flow - r30_notax.year1_net_unlevered_cash_flow
+
+    def year1_operating_margin(res) -> float:
+        return sum(item.gross_revenue - item.total_opex for item in res.monthly_schedule[:12])
+
+    forgone_trading = year1_operating_margin(r0_notax) - year1_operating_margin(r30_notax)
+    assert forgone_trading > 0.0
+    assert ncf_delta == pytest.approx(14_500.0 * 30 + forgone_trading, abs=0.5)
+    assert ncf_delta > 14_500.0 * 30
 
 
 # ---------------------------------------------------------------------------
@@ -762,6 +771,139 @@ def test_conversion_ramp_curve_differs_from_greenfield_and_never_falls_back() ->
     ev = FormatConversionEvent.from_dict(_make_event_dict(ramp_curve_id="UNREGISTERED-CURVE-V1"))
     with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_UNREGISTERED"):
         service.simulate_event(ev, params)
+
+
+def _official_case1_event_with_downtime(downtime_days: int) -> FormatConversionEvent:
+    bundle = load_conversion_bundle(SIMULATED_BUNDLE_PATH)
+    case1 = next(
+        ev for ev in bundle.events if ev.event_id == "33333333-3333-4333-8333-333333333301"
+    )
+    return replace(case1, downtime_days=downtime_days)
+
+
+def _simulate_official_case1(downtime_days: int):
+    registry = synthetic_g2_registry()
+    service = FormatConversionService(
+        InMemoryFormatConversionRepository(), format_registry=registry
+    )
+    for curve in load_conversion_bundle(SIMULATED_BUNDLE_PATH).ramp_curves:
+        service.register_ramp_curve(curve)
+    return service.simulate_event(
+        _official_case1_event_with_downtime(downtime_days), _flagship_operating_params()
+    )
+
+
+def test_conversion_closure_months_earn_nothing_and_ramp_starts_at_reopening() -> None:
+    """Closed-for-business days earn no new-format revenue; ramp month 1 is the reopening month.
+
+    Uses the official SIMULATED bundle case 1 through FormatConversionService and
+    changes ONLY downtime_days (SIMULATED inputs; not real-data validation).
+    """
+    days_in_month = 365.25 / 12.0
+    conv_curve = (0.65, 0.80, 0.92, 1.00)
+    r0 = _simulate_official_case1(0)
+    r61 = _simulate_official_case1(61)
+    assert r0.is_fully_quantified is True and r61.is_fully_quantified is True
+
+    # 61 days > two full months: months 1-2 are fully closed.
+    for item in r61.monthly_schedule[:2]:
+        assert item.total_cycles_count == 0.0
+        assert item.gross_revenue == 0.0
+        assert item.ramp_multiplier == 0.0
+    assert r61.monthly_downtime_losses[:2] == (
+        pytest.approx(14_500.0 * days_in_month, abs=0.01),
+        pytest.approx(14_500.0 * days_in_month, abs=0.01),
+    )
+
+    # Reopening month 3 starts the conversion ramp at its first multiplier; the
+    # closure did not consume ramp months.
+    reopened = r61.monthly_schedule[2:6]
+    assert [item.ramp_multiplier for item in reopened] == pytest.approx(list(conv_curve))
+    assert [item.ramp_multiplier for item in r0.monthly_schedule[:4]] == pytest.approx(
+        list(conv_curve)
+    )
+    assert reopened[0].total_cycles_count > 0.0
+    assert reopened[0].gross_revenue > 0.0
+    assert r61.monthly_downtime_losses[2] == pytest.approx(
+        14_500.0 * (61 - 2 * days_in_month), abs=0.01
+    )
+    assert all(loss == 0.0 for loss in r61.monthly_downtime_losses[3:])
+    assert sum(r61.monthly_downtime_losses) == pytest.approx(14_500.0 * 61, abs=0.05)
+
+    # Downtime loss is charged exactly once per month (no double charge on top of
+    # zero closed-day revenue).
+    for item, loss in zip(r61.monthly_schedule, r61.monthly_downtime_losses, strict=True):
+        assert item.ebitda == pytest.approx(item.gross_revenue - item.total_opex - loss, abs=0.02)
+
+    assert r61.year1_net_unlevered_cash_flow < r0.year1_net_unlevered_cash_flow
+    assert r61.year1_net_levered_cash_flow < r0.year1_net_levered_cash_flow
+
+
+def test_conversion_partial_month_closure_prorates_operating_days() -> None:
+    """A 15-day closure leaves month 1 trading only on its remaining open days."""
+    days_in_month = 365.25 / 12.0
+    r0 = _simulate_official_case1(0)
+    r15 = _simulate_official_case1(15)
+
+    open_share = (days_in_month - 15) / days_in_month
+    m1_full, m1_partial = r0.monthly_schedule[0], r15.monthly_schedule[0]
+    # Same calendar month and same reopening ramp month, so only operating days differ.
+    assert m1_partial.ramp_multiplier == pytest.approx(0.65)
+    assert m1_partial.gross_revenue == pytest.approx(m1_full.gross_revenue * open_share, abs=0.05)
+    assert m1_partial.total_cycles_count == pytest.approx(
+        m1_full.total_cycles_count * open_share, abs=0.2
+    )
+    assert r15.monthly_downtime_losses[0] == pytest.approx(14_500.0 * 15, abs=0.01)
+    assert all(loss == 0.0 for loss in r15.monthly_downtime_losses[1:])
+    # From month 2 onward both timelines trade fully on the same ramp positions.
+    for full, partial in zip(r0.monthly_schedule[1:12], r15.monthly_schedule[1:12], strict=True):
+        assert partial.gross_revenue == pytest.approx(full.gross_revenue, abs=0.01)
+
+
+def test_conversion_ramp_curve_without_multipliers_is_rejected_not_greenfield(
+    tmp_path: Path,
+) -> None:
+    """A conversion curve record omitting monthly_multipliers MUST NOT become a greenfield curve."""
+
+    raw = json.loads(SIMULATED_BUNDLE_PATH.read_text(encoding="utf-8"))
+    for curve in raw["ramp_curves"]:
+        if curve["spec_id"] == "CONV-RAMP-UPGRADE-SIM-V1":
+            del curve["monthly_multipliers"]
+    broken_bundle = tmp_path / "missing-multipliers.json"
+    broken_bundle.write_text(json.dumps(raw), encoding="utf-8")
+    missing_multipliers = "CONVERSION_RAMP_MULTIPLIERS_REQUIRED"
+
+    with pytest.raises(FormatConversionValidationError, match=missing_multipliers):
+        load_conversion_bundle(broken_bundle)
+
+    # Same production entry used for SIMULATED and future real H04 bundles:
+    # rejected before any event is persisted or simulated.
+    repo = InMemoryFormatConversionRepository(
+        known_stores={
+            STORE_A_ID: SIM_TENANT_ID,
+            STORE_B_ID: SIM_TENANT_ID,
+            STORE_C_ID: SIM_TENANT_ID,
+        }
+    )
+    service = FormatConversionService(repo, format_registry=synthetic_g2_registry())
+    with pytest.raises(FormatConversionValidationError, match=missing_multipliers):
+        service.load_and_ingest_bundle(broken_bundle)
+    assert repo.list_by_tenant(SIM_TENANT_ID) == []
+    assert service.ramp_registry.list_ids() == []
+
+    registry = ConversionRampCurveRegistry()
+    with pytest.raises(FormatConversionValidationError, match=missing_multipliers):
+        registry.load_from_dicts([{"spec_id": "CONV-X", "version": "1"}])
+    for bad in ([], ["0.5"], [True], [float("nan")], [-0.1], "0.5"):
+        with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_INVALID"):
+            registry.load_from_dicts(
+                [{"spec_id": "CONV-X", "version": "1", "monthly_multipliers": bad}]
+            )
+    assert registry.list_ids() == []
+
+    # Greenfield RampCurveSpec.from_dict keeps its existing default behaviour.
+    greenfield = RampCurveSpec.from_dict({"spec_id": "GF", "version": "1"})
+    assert greenfield.monthly_multipliers == (0.40, 0.55, 0.70, 0.82, 0.90, 0.96, 1.00)
 
 
 # ---------------------------------------------------------------------------

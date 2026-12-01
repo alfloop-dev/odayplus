@@ -60,7 +60,7 @@
 No simulated values above are hardcoded in `modules/site_economics/` or `shared/infrastructure/persistence/`.
 Every value in [simulated-conversion-events.json](simulated-conversion-events.json) enters the system through:
 
-1. `load_conversion_bundle(path)` → parses `RampCurveSpec` and `FormatConversionEvent` records.
+1. `load_conversion_bundle(path)` → parses `RampCurveSpec` (via `parse_conversion_ramp_curve`; `monthly_multipliers` must be explicit, never defaulted to greenfield) and `FormatConversionEvent` records.
 2. `FormatConversionService.register_ramp_curve(curve)` → registers curves into `ConversionRampCurveRegistry` (starts empty; never defaults to greenfield `RAMP-V1`).
 3. `FormatConversionService.ingest_event(event)` → validates contract + `TargetFormatRegistry` membership and writes idempotently via `SqlFormatConversionRepository` (`store_format_conversions` / `core.store_format_conversions`).
 4. `FormatConversionService.simulate_event(event, operating_params)` → delegates to `SiteEconomicsSimulator.simulate_conversion(ConversionSimulationInput)`.

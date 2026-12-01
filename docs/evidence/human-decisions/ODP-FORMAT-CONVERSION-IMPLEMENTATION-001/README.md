@@ -2,7 +2,7 @@
 
 - **Task**: `ODP-FORMAT-CONVERSION-IMPLEMENTATION-001`
 - **Requirement**: `ODP-FR-SITE-001 / FORMAT_CONVERSION` (WP-31 Stage B)
-- **Owner**: Antigravity6
+- **Owner**: Claude (reassigned from Antigravity6 on 2026-12-01 after two review reopens)
 - **Reviewer**: Codex
 - **Base Commit (`origin/dev`)**: `d1bdf78c67163f6e8df6e8670b2cfc8188c90c99`
 - **Date**: 2026-12-01
@@ -74,6 +74,15 @@ The reviewer reproduced two defects on isolated PostgreSQL 16. Both are fixed in
 
 - **Concurrent replay**: two independent connections that both saw "event not found" ended as `['UniqueViolation', 'created']`. `SqlFormatConversionRepository.record_event` now inserts with `ON CONFLICT DO NOTHING` (the existing `job_queue` pattern). When the insert is a no-op, it resolves against the committed row through the same `event_id` / `(tenant_id, idempotency_key)` lookups and the canonical payload comparison used for sequential replays. Identical replays return the idempotent receipt. Real payload conflicts and cross-tenant `event_id` reuse still raise `FormatConversionConflictError`. Null or omitted keys still never collapse.
 - **Money precision**: `remodeling_capex=1.005` was accepted, PG `NUMERIC(14,2)` stored `1.01`, and replaying the original payload conflicted. The contract now rejects `remodeling_capex`, `residual_value`, `disposal_cost` and `daily_baseline_revenue` values with more than 2 decimal places or `>= 10^12`, so the stored amount always equals the submitted amount. Replay comparison also treats `recorded_at` as a UTC instant, because PG returns `timestamptz` in the session time zone (`+08:00` input reads back as `+00:00`).
+
+
+### 2.2 Review round 2026-12-01 (Codex reopen of `caf7389cea9f`) — SIMULATED engineering test
+
+Both P1 defects are fixed in the original conversion entry points; no second loader, registry or simulator path was added.
+
+- **Missing conversion curve fell back to greenfield**: `load_conversion_bundle` and `ConversionRampCurveRegistry.load_from_dicts` used `RampCurveSpec.from_dict`, which fills an omitted `monthly_multipliers` with the greenfield `[0.40, 0.55, 0.70, 0.82, 0.90, 0.96, 1.00]`. Both now use `parse_conversion_ramp_curve` (`modules/site_economics/domain/format_conversion.py`). It rejects a curve record without explicit `monthly_multipliers` with `CONVERSION_RAMP_MULTIPLIERS_REQUIRED`. It also applies the same multiplier checks that `ConversionRampCurveRegistry.register` uses (shared `_validate_conversion_ramp_curve`). A bundle with such a curve is rejected before any event is persisted. Greenfield `RampCurveSpec.from_dict` behaviour is unchanged.
+- **Closure months still traded and consumed the ramp**: `simulate_conversion` now uses one closure/reopening timeline. The store is closed for business for `downtime_days` from month 1 (Stage A `event-contract-draft.json`, `conversion_start_date` / `closure_start_date`). Each month trades only on its open days, so fully closed months have zero cycles, revenue and variable cost, and `ramp_multiplier=0`. A partially closed month is pro-rated by its open days. The conversion ramp starts at the reopening month (`ramp_curve_id`, post-conversion ramp). The foregone baseline trading is still charged once per closure month through the unchanged `downtime_loss = daily_baseline_revenue * downtime_days` allocation. Fixed costs (rent, fixed utilities, maintenance contract, insurance) keep running while the store is closed.
+- **Regressions** (`tests/integration/test_format_conversion.py`): official SIMULATED bundle case 1 run through `FormatConversionService` with only `downtime_days=61` (two full closed months, ramp starting at month 3) and `downtime_days=15` (pro-rated partial month). The tests also check missing-multiplier rejection through `load_conversion_bundle`, `load_and_ingest_bundle` and `load_from_dicts`, and that the greenfield default is preserved. Acceptance Test 1 now checks that a 30-day closure costs `downtime_loss` plus the forgone new-format trading, not just the deduction.
 
 ---
 

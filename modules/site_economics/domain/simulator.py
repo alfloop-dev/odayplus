@@ -919,6 +919,9 @@ class SiteEconomicsSimulator:
         - ``downtime_loss = daily_baseline_revenue * downtime_days``
         - ``net_capex = remodeling_capex - residual_value + disposal_cost``
         - Explicit conversion ramp curve (never falls back to greenfield ramp)
+        - Closure timeline: closed days earn no new-format revenue and the
+          conversion ramp starts at reopening; the baseline revenue lost while
+          closed is charged once through ``downtime_loss``
         - Null != zero semantics: any missing optional financial parameter marks
           the result unquantified without zero or greenfield substitution.
         """
@@ -1156,16 +1159,32 @@ class SiteEconomicsSimulator:
         unlevered_tax_loss_carryforward = 0.0
         dscr_values: list[float] = []
 
+        # Closure / reopening timeline (Stage A contract): the store is closed for
+        # business for ``downtime_days`` from month 1, and the post-conversion ramp
+        # starts at reopening. Closed days earn no new-format cycles or revenue and
+        # do not consume the conversion ramp; the foregone baseline trading is
+        # charged once via ``downtime_loss = daily_baseline_revenue * downtime_days``.
+        reopening_month = int(conv_input.downtime_days // days_in_month) + 1
+
         for m in range(1, horizon + 1):
             year = (m - 1) // 12 + 1
             cal_month = (params.opening_start_calendar_month + m - 2) % 12 + 1
             is_terminal = m == horizon
 
-            # Conversion-specific ramp curve ONLY (never format_spec.ramp_spec).
-            if ramp_months == 0 or m > ramp_months:
+            closed_days_m = max(
+                0.0, min(conv_input.downtime_days - (m - 1) * days_in_month, days_in_month)
+            )
+            operating_days_m = days_in_month - closed_days_m
+            post_reopening_month = m - reopening_month + 1
+
+            # Conversion-specific ramp curve ONLY (never format_spec.ramp_spec),
+            # indexed from the reopening month rather than from conversion start.
+            if operating_days_m <= 0.0:
+                ramp_factor = 0.0
+            elif ramp_months == 0 or post_reopening_month > ramp_months:
                 ramp_factor = 1.0
             else:
-                ramp_factor = conversion_ramp_spec.get_ramp_for_month(m)
+                ramp_factor = conversion_ramp_spec.get_ramp_for_month(post_reopening_month)
 
             seas_factor = format_spec.seasonality_spec.get_factor_for_calendar_month(cal_month)
             composite_scale = ramp_factor * seas_factor
@@ -1184,7 +1203,7 @@ class SiteEconomicsSimulator:
                     item.machine_model.max_turns_per_day,
                     item.effective_turns_per_day * effective_demand_m,
                 )
-                cycles_item_m = turns_day_m * item.quantity * days_in_month
+                cycles_item_m = turns_day_m * item.quantity * operating_days_m
                 cycles_count += cycles_item_m
                 gross_revenue += cycles_item_m * item.effective_price_per_cycle
                 util_water += (
@@ -1239,9 +1258,6 @@ class SiteEconomicsSimulator:
             )
 
             # Allocate downtime_loss = daily_baseline_revenue * downtime_days across closure months.
-            closed_days_m = max(
-                0.0, min(conv_input.downtime_days - (m - 1) * days_in_month, days_in_month)
-            )
             downtime_loss_m = daily_baseline_revenue * closed_days_m
             monthly_downtime_losses.append(round(downtime_loss_m, 2))
 

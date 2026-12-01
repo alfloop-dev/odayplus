@@ -639,6 +639,64 @@ def validate_format_conversion_event(
         ) from exc
 
 
+def _validate_conversion_ramp_curve(curve: Any) -> str:
+    """Validate an explicit conversion ramp curve and return its ``spec_id``."""
+    if not isinstance(curve, RampCurveSpec):
+        raise FormatConversionValidationError(
+            "CONVERSION_RAMP_INVALID: curve must be a RampCurveSpec"
+        )
+    spec_id = _require_nonempty_str(curve.spec_id, "ramp_curve_id")
+    _require_nonempty_str(curve.version, "ramp_curve_version")
+    if not curve.monthly_multipliers:
+        raise FormatConversionValidationError(
+            f"CONVERSION_RAMP_INVALID: curve '{spec_id}' must declare at least one monthly multiplier"
+        )
+    for mult in curve.monthly_multipliers:
+        if type(mult) not in (int, float) or not math.isfinite(float(mult)) or float(mult) < 0.0:
+            raise FormatConversionValidationError(
+                f"CONVERSION_RAMP_INVALID: curve '{spec_id}' has invalid multiplier {mult!r}"
+            )
+    return spec_id
+
+
+def parse_conversion_ramp_curve(data: Any) -> RampCurveSpec:
+    """Parse a conversion ramp curve record without any greenfield default.
+
+    ``RampCurveSpec.from_dict`` keeps its greenfield behaviour of filling an
+    omitted ``monthly_multipliers`` with the default greenfield ramp. A
+    conversion curve record (SIMULATED bundle or a future real H04 export)
+    MUST declare its multipliers explicitly; omission is rejected here so the
+    conversion path never silently simulates on a greenfield curve.
+    """
+    if not isinstance(data, Mapping):
+        raise FormatConversionValidationError(
+            "CONVERSION_RAMP_INVALID: ramp curve record must be an object"
+        )
+    spec_id = _require_nonempty_str(data.get("spec_id"), "ramp_curve_id")
+    version = _require_nonempty_str(data.get("version"), "ramp_curve_version")
+    raw_multipliers = data.get("monthly_multipliers")
+    if raw_multipliers is None:
+        raise FormatConversionValidationError(
+            f"CONVERSION_RAMP_MULTIPLIERS_REQUIRED: curve '{spec_id}' must declare "
+            "monthly_multipliers explicitly; greenfield ramp is never substituted"
+        )
+    if not isinstance(raw_multipliers, list | tuple):
+        raise FormatConversionValidationError(
+            f"CONVERSION_RAMP_INVALID: curve '{spec_id}' monthly_multipliers must be a list"
+        )
+    curve = RampCurveSpec(
+        spec_id=spec_id,
+        version=version,
+        monthly_multipliers=tuple(raw_multipliers),
+    )
+    _validate_conversion_ramp_curve(curve)
+    return RampCurveSpec(
+        spec_id=spec_id,
+        version=version,
+        monthly_multipliers=tuple(float(v) for v in raw_multipliers),
+    )
+
+
 class ConversionRampCurveRegistry:
     """Explicit registry of brownfield post-conversion ramp curves.
 
@@ -653,21 +711,7 @@ class ConversionRampCurveRegistry:
             self.register(curve)
 
     def register(self, curve: RampCurveSpec) -> None:
-        if not isinstance(curve, RampCurveSpec):
-            raise FormatConversionValidationError(
-                "CONVERSION_RAMP_INVALID: curve must be a RampCurveSpec"
-            )
-        spec_id = _require_nonempty_str(curve.spec_id, "ramp_curve_id")
-        _require_nonempty_str(curve.version, "ramp_curve_version")
-        if not curve.monthly_multipliers:
-            raise FormatConversionValidationError(
-                f"CONVERSION_RAMP_INVALID: curve '{spec_id}' must declare at least one monthly multiplier"
-            )
-        for mult in curve.monthly_multipliers:
-            if type(mult) not in (int, float) or not math.isfinite(float(mult)) or float(mult) < 0.0:
-                raise FormatConversionValidationError(
-                    f"CONVERSION_RAMP_INVALID: curve '{spec_id}' has invalid multiplier {mult!r}"
-                )
+        spec_id = _validate_conversion_ramp_curve(curve)
         existing = self._curves.get(spec_id)
         if existing is not None:
             if existing != curve:
@@ -691,4 +735,4 @@ class ConversionRampCurveRegistry:
 
     def load_from_dicts(self, items: Sequence[Mapping[str, Any]]) -> None:
         for item in items:
-            self.register(RampCurveSpec.from_dict(item))
+            self.register(parse_conversion_ramp_curve(item))

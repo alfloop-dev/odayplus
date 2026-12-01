@@ -20,6 +20,7 @@ from modules.site_economics.domain.format_conversion import (
     FormatConversionEvent,
     FormatConversionValidationError,
     FormatConversionWriteResult,
+    parse_conversion_ramp_curve,
     validate_format_conversion_event,
 )
 from modules.site_economics.domain.formats import (
@@ -83,7 +84,7 @@ def load_conversion_bundle(path: str | Path) -> ConversionDataBundle:
         raise FormatConversionValidationError(
             "FORMAT_CONVERSION_BUNDLE_INVALID: events must be a list"
         )
-    curves = tuple(RampCurveSpec.from_dict(item) for item in raw_curves)
+    curves = tuple(parse_conversion_ramp_curve(item) for item in raw_curves)
     events = tuple(FormatConversionEvent.from_dict(item) for item in raw_events)
     return ConversionDataBundle(
         data_provenance=provenance,
