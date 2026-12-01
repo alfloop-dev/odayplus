@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import http.client
 import importlib
 import inspect
@@ -26,7 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -4542,6 +4543,575 @@ def job_secret_binding_checks(
     return checks, report
 
 
+# --------------------------------------------------------------------------
+# database_target: which database production writes to (#1783 contract §2-§4)
+# --------------------------------------------------------------------------
+#
+# `_production_database_secret_pin_error` fixes the *reference* to one numeric
+# Secret Manager version; it does not prove which database the payload behind
+# that version connects to. The target below is built only from what the
+# deploying identity reads back from the management plane (Cloud Resource
+# Manager project number, Cloud SQL Admin instances.get / databases.get /
+# users.list, Secret Manager version metadata, Cloud Run attachments). The
+# pinned DSN is then held against it in memory (the "session bridge"): its
+# socket host, database and user must name the same instance, database and
+# user. Only the target object and its digest leave this module; the DSN and
+# its password never do. W0 / the workflow consume the digest as an opaque
+# value (lease `lineage_recovery.database_target_digest`).
+DATABASE_TARGET_SCHEMA = "odp.database_target.v1"
+DATABASE_TARGET_FIELDS = (
+    "schema",
+    "project_id",
+    "project_number",
+    "region",
+    "instance",
+    "connection_name",
+    "instance_create_time",
+    "database",
+    "db_user",
+    "dsn_secret",
+    "dsn_secret_version",
+)
+#: The approved database and DB user on the production instance. The deploy
+#: forwards the *verified* target's values to the runtime as
+#: ODAY_EXPECTED_DATABASE / ODAY_EXPECTED_DB_USER; these inputs only say which
+#: names the readback must find.
+DATABASE_TARGET_DATABASE_ENV = "ODP_DATABASE_TARGET_DATABASE"
+DATABASE_TARGET_DB_USER_ENV = "ODP_DATABASE_TARGET_DB_USER"
+#: Other DB users that may exist on the instance (comma separated), e.g. the
+#: preserved pre-#1783 application user that keeps its old database.
+DATABASE_TARGET_PERMITTED_DB_USERS_ENV = "ODP_DATABASE_TARGET_PERMITTED_DB_USERS"
+#: Cloud SQL for PostgreSQL's built-in account as `users.list` reports it. The
+#: internal `cloudsql*` roles are not returned by `users.list`; if one ever is,
+#: the inventory refuses rather than silently widening this set.
+CLOUD_SQL_BUILT_IN_DB_USERS = frozenset({"postgres"})
+#: Owner decision (c): only the production services/jobs use the instance.
+PRODUCTION_WRITER_NAME_PREFIX = "oday-prod-"
+#: The query parameters a Cloud SQL socket DSN may carry. libpq also accepts
+#: `dbname`, `user`, `hostaddr`, `port`, ... in the query string and lets them
+#: override the URI's own parts, so any other key is refused.
+_DSN_ALLOWED_QUERY_KEYS = frozenset({"host"})
+_DSN_SCHEMES = frozenset({"postgresql", "postgres", "postgresql+psycopg"})
+_POSTGRES_IDENTIFIER_PATTERN = re.compile(r"[a-z][a-z0-9_]{2,62}")
+_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
+_INVENTORY_REPORT_LIMIT = 16
+DATABASE_TARGET_READBACK_TIMEOUT_SECONDS = 120.0
+
+#: One read-only management-plane call: gcloud argv (without `gcloud`) to stdout.
+DatabaseTargetReadback = Callable[[tuple[str, ...]], str]
+
+
+class DatabaseTargetError(ValueError):
+    """A database_target readback or binding failed; the message is value-free."""
+
+    def __init__(self, check: str, detail: str) -> None:
+        super().__init__(detail)
+        self.check = check
+        self.detail = detail
+
+
+def _gcloud_readback(args: tuple[str, ...]) -> str:
+    """Run one read-only gcloud call and return stdout; never echo it on failure."""
+
+    try:
+        result = subprocess.run(
+            ["gcloud", *args, "--quiet"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=DATABASE_TARGET_READBACK_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DatabaseTargetError(
+            "database-target:readback",
+            f"gcloud {' '.join(args[:3])} could not run ({type(exc).__name__})",
+        ) from None
+    if result.returncode != 0:
+        raise DatabaseTargetError(
+            "database-target:readback",
+            f"gcloud {' '.join(args[:3])} failed with exit {result.returncode}",
+        )
+    return result.stdout
+
+
+def database_target_digest(target: Mapping[str, Any]) -> str:
+    """Contract §3 digest: sha256 over the canonical compact sorted JSON."""
+
+    canonical = json.dumps(dict(target), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _readback_json(
+    readback: DatabaseTargetReadback, args: tuple[str, ...], *, what: str
+) -> Any:
+    raw = readback(args)
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        raise DatabaseTargetError(
+            "database-target:readback", f"{what} readback is not JSON"
+        ) from None
+
+
+def _readback_object(
+    readback: DatabaseTargetReadback, args: tuple[str, ...], *, what: str
+) -> Mapping[str, Any]:
+    payload = _readback_json(readback, args, what=what)
+    if not isinstance(payload, Mapping):
+        raise DatabaseTargetError(
+            "database-target:readback", f"{what} readback is not a JSON object"
+        )
+    return payload
+
+
+def _readback_list(
+    readback: DatabaseTargetReadback, args: tuple[str, ...], *, what: str
+) -> list[Mapping[str, Any]]:
+    payload = _readback_json(readback, args, what=what)
+    if not isinstance(payload, list) or not all(isinstance(row, Mapping) for row in payload):
+        raise DatabaseTargetError(
+            "database-target:readback", f"{what} readback is not a JSON list of objects"
+        )
+    return payload
+
+
+def _identity_mismatch(what: str, fields: list[str]) -> DatabaseTargetError:
+    return DatabaseTargetError(
+        "database-target:identity",
+        f"{what} readback does not match the configured target: {','.join(fields)}",
+    )
+
+
+def _required_identifier(env: Mapping[str, str], name: str) -> str:
+    value = env.get(name, "")
+    if not _POSTGRES_IDENTIFIER_PATTERN.fullmatch(value):
+        raise DatabaseTargetError(
+            "database-target:config", f"{name} must name a PostgreSQL identifier"
+        )
+    return value
+
+
+def _permitted_db_users(env: Mapping[str, str]) -> frozenset[str]:
+    raw = env.get(DATABASE_TARGET_PERMITTED_DB_USERS_ENV, "")
+    names = [part.strip() for part in raw.split(",") if part.strip()]
+    if not all(_POSTGRES_IDENTIFIER_PATTERN.fullmatch(name) for name in names):
+        raise DatabaseTargetError(
+            "database-target:config",
+            f"{DATABASE_TARGET_PERMITTED_DB_USERS_ENV} must be comma-separated PostgreSQL identifiers",
+        )
+    return frozenset(names)
+
+
+def _configured_target_request(env: Mapping[str, str]) -> dict[str, str]:
+    """The names the readback must find, from the deployment's own inputs."""
+
+    project = env.get("GCP_PROJECT", "")
+    region = env.get("GCP_REGION", "")
+    connection = env.get("GCP_CLOUD_SQL_INSTANCE", "")
+    parts = connection.split(":")
+    if (
+        not _SECRET_PROJECT_ID_PATTERN.fullmatch(project)
+        or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region)
+        or len(parts) != 3
+        or parts[0] != project
+        or parts[1] != region
+        or not re.fullmatch(r"[a-z][a-z0-9-]{0,96}[a-z0-9]", parts[2])
+    ):
+        raise DatabaseTargetError(
+            "database-target:config",
+            "GCP_CLOUD_SQL_INSTANCE must be <GCP_PROJECT>:<GCP_REGION>:<instance>",
+        )
+    reference = env.get(DATABASE_SECRET_REFERENCE_ENV, "")
+    pin_error = _production_database_secret_pin_error(reference)
+    if pin_error is not None:
+        raise DatabaseTargetError("database-target:config", f"{DATABASE_SECRET_REFERENCE_ENV}: {pin_error}")
+    secret, _, version = reference.rpartition(":")
+    path = _SECRET_PATH_PATTERN.fullmatch(secret)
+    if path is None:
+        secret_project, secret_id = project, secret
+    else:
+        secret_project, secret_id = path.group("project"), secret.rsplit("/", 1)[-1]
+    return {
+        "project_id": project,
+        "region": region,
+        "instance": parts[2],
+        "connection_name": connection,
+        "database": _required_identifier(env, DATABASE_TARGET_DATABASE_ENV),
+        "db_user": _required_identifier(env, DATABASE_TARGET_DB_USER_ENV),
+        "secret_project": secret_project,
+        "secret_id": secret_id,
+        "secret_version": version,
+    }
+
+
+def _dsn_mismatched_fields(
+    payload: str, *, connection_name: str, database: str, db_user: str
+) -> list[str]:
+    """Session bridge: which DSN fields disagree with the target (names only).
+
+    The payload is parsed in memory and nothing derived from it is returned
+    except field names, so neither the DSN nor its password can reach a check
+    detail, a report or an exception message.
+    """
+
+    try:
+        parsed = urllib.parse.urlsplit(payload)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=bool(parsed.query))
+        port = parsed.port
+        username = parsed.username
+        password = parsed.password
+        hostname = parsed.hostname
+    except (ValueError, TypeError, UnicodeError):
+        return ["format"]
+    mismatched: list[str] = []
+    if payload != payload.strip():
+        mismatched.append("whitespace")
+    if parsed.scheme not in _DSN_SCHEMES:
+        mismatched.append("scheme")
+    if hostname or port is not None:
+        mismatched.append("tcp_host")
+    if username is None or urllib.parse.unquote(username) != db_user:
+        mismatched.append("user")
+    if not password:
+        mismatched.append("password")
+    if urllib.parse.unquote(parsed.path) != f"/{database}":
+        mismatched.append("database")
+    if set(query) - _DSN_ALLOWED_QUERY_KEYS:
+        mismatched.append("query")
+    if query.get("host") != [f"/cloudsql/{connection_name}"]:
+        mismatched.append("host")
+    if parsed.fragment:
+        mismatched.append("fragment")
+    return mismatched
+
+
+def _read_database_target(
+    request: Mapping[str, str], readback: DatabaseTargetReadback
+) -> tuple[dict[str, str], list[Mapping[str, Any]]]:
+    """Read the target back once; also return the `users.list` rows it used."""
+
+    project, instance = request["project_id"], request["instance"]
+
+    project_row = _readback_object(
+        readback, ("projects", "describe", project, "--format=json"), what="project"
+    )
+    project_number = project_row.get("projectNumber")
+    if project_row.get("projectId") != project or not isinstance(project_number, str) or not _usable_resource_number(project_number):
+        raise _identity_mismatch("project", ["projectId/projectNumber"])
+
+    instance_row = _readback_object(
+        readback,
+        ("sql", "instances", "describe", instance, f"--project={project}", "--format=json"),
+        what="Cloud SQL instance",
+    )
+    expected_instance = {
+        "project": project,
+        "region": request["region"],
+        "name": instance,
+        "connectionName": request["connection_name"],
+    }
+    mismatched = sorted(key for key, value in expected_instance.items() if instance_row.get(key) != value)
+    create_time = instance_row.get("createTime")
+    if _parse_utc_timestamp(create_time) is None or create_time != str(create_time).strip():
+        mismatched.append("createTime")
+    if mismatched:
+        raise _identity_mismatch("Cloud SQL instance", mismatched)
+
+    database_row = _readback_object(
+        readback,
+        (
+            "sql", "databases", "describe", request["database"],
+            f"--instance={instance}", f"--project={project}", "--format=json",
+        ),
+        what="Cloud SQL database",
+    )
+    expected_database = {"name": request["database"], "instance": instance, "project": project}
+    mismatched = sorted(key for key, value in expected_database.items() if database_row.get(key) != value)
+    if mismatched:
+        raise _identity_mismatch("Cloud SQL database", mismatched)
+
+    users = _readback_list(
+        readback,
+        ("sql", "users", "list", f"--instance={instance}", f"--project={project}", "--format=json"),
+        what="Cloud SQL users",
+    )
+    if not any(user.get("name") == request["db_user"] for user in users):
+        raise _identity_mismatch("Cloud SQL users", ["db_user"])
+
+    version_row = _readback_object(
+        readback,
+        (
+            "secrets", "versions", "describe", request["secret_version"],
+            f"--secret={request['secret_id']}", f"--project={request['secret_project']}",
+            "--format=json",
+        ),
+        what="Secret Manager version",
+    )
+    dsn_secret = f"projects/{project_number}/secrets/{request['secret_id']}"
+    mismatched = []
+    if version_row.get("name") != f"{dsn_secret}/versions/{request['secret_version']}":
+        mismatched.append("name")
+    if version_row.get("state") != "ENABLED":
+        mismatched.append("state")
+    if mismatched:
+        raise _identity_mismatch("Secret Manager version", mismatched)
+
+    target = {
+        "schema": DATABASE_TARGET_SCHEMA,
+        "project_id": project,
+        "project_number": project_number,
+        "region": request["region"],
+        "instance": instance,
+        "connection_name": request["connection_name"],
+        "instance_create_time": create_time,
+        "database": request["database"],
+        "db_user": request["db_user"],
+        "dsn_secret": dsn_secret,
+        "dsn_secret_version": request["secret_version"],
+    }
+    return target, users
+
+
+def build_database_target(
+    env: Mapping[str, str],
+    *,
+    readback: DatabaseTargetReadback,
+) -> tuple[dict[str, str], str]:
+    """Build the contract §3 `database_target` from management-plane readback.
+
+    Every field is read back by the deploying identity (Cloud Resource Manager
+    project number; Cloud SQL Admin instances.get incl. createTime and
+    connectionName, databases.get, users.list; Secret Manager version metadata
+    ENABLED + numeric) and held against the deployment's configured names. Any
+    disagreement, unreadable or malformed readback raises the value-free
+    `DatabaseTargetError`. Returns the object and its digest.
+    """
+
+    target, _ = _read_database_target(_configured_target_request(env), readback)
+    return target, database_target_digest(target)
+
+
+def _resource_name(resource: Mapping[str, Any]) -> str:
+    metadata = resource.get("metadata")
+    name = metadata.get("name") if isinstance(metadata, Mapping) else None
+    name = name or resource.get("name")
+    return name.rsplit("/", 1)[-1] if isinstance(name, str) else ""
+
+
+def _attaches_instance(value: Any, connection_name: str) -> bool:
+    """Whether any string in a Cloud Run resource names the instance.
+
+    The v1 dialect carries the attachment as the comma-separated
+    `run.googleapis.com/cloudsql-instances` annotation and v2 as
+    `cloudSqlInstance.instances`; matching every string member covers both and
+    errs towards counting a resource as a writer.
+    """
+
+    if isinstance(value, str):
+        return connection_name in (part.strip() for part in value.split(","))
+    if isinstance(value, Mapping):
+        return any(_attaches_instance(item, connection_name) for item in value.values())
+    if isinstance(value, list):
+        return any(_attaches_instance(item, connection_name) for item in value)
+    return False
+
+
+def _bounded_names(names: list[str]) -> str:
+    shown = sorted(names)[:_INVENTORY_REPORT_LIMIT]
+    more = len(names) - len(shown)
+    return ",".join(shown) + (f" (+{more} more)" if more > 0 else "")
+
+
+def _expected_target_errors(
+    target: Mapping[str, Any], digest: str, *, expected_target: Mapping[str, Any]
+) -> list[str]:
+    changed = sorted(
+        field for field in DATABASE_TARGET_FIELDS if target.get(field) != expected_target.get(field)
+    )
+    if not changed:
+        return []
+    reasons = []
+    if "instance_create_time" in changed:
+        reasons.append("instance recreated (createTime differs)")
+    if "dsn_secret_version" in changed:
+        reasons.append("numeric secret version drift")
+    return [
+        f"database_target drifted from the earlier readback: fields={','.join(changed)}"
+        + (f" ({'; '.join(reasons)})" if reasons else "")
+        + f" expected={database_target_digest(expected_target)} actual={digest}"
+    ]
+
+
+def load_expected_database_target(path: Path) -> dict[str, str]:
+    """Read the verified target from an earlier passing database_target report."""
+
+    report = _read_json_object(path)
+    target = report.get("database_target")
+    if (
+        report.get("ok") is not True
+        or not isinstance(target, Mapping)
+        or tuple(sorted(target)) != tuple(sorted(DATABASE_TARGET_FIELDS))
+        or target.get("schema") != DATABASE_TARGET_SCHEMA
+        or report.get("database_target_digest") != database_target_digest(target)
+    ):
+        raise ValueError("earlier report does not carry a verified database_target")
+    return {key: str(value) for key, value in target.items()}
+
+
+def database_target_checks(
+    *,
+    env: Mapping[str, str],
+    readback: DatabaseTargetReadback,
+    expected_digest: str | None = None,
+    expected_target: Mapping[str, Any] | None = None,
+) -> tuple[list[CheckResult], dict[str, Any]]:
+    """Bind production to one database_target and refuse competing writers.
+
+    Run by `preflight --database-target` before backup/migration and again by
+    `database-target` before migration and before the traffic switch, each a
+    fresh readback. Every check is read-only; nothing is created or changed.
+    """
+
+    report: dict[str, Any] = {
+        "database_target_read_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "secret_values_redacted": True,
+    }
+    names = (
+        "database-target:identity",
+        "database-target:session_bridge",
+        "database-target:cloud_run_writers",
+        "database-target:db_users",
+    )
+    if expected_digest is not None and not _DIGEST_PATTERN.fullmatch(expected_digest):
+        return [
+            CheckResult(False, "database-target:expected", "expected database_target digest must be 64 lowercase hex characters")
+        ], report
+    try:
+        request = _configured_target_request(env)
+        permitted = _permitted_db_users(env)
+        target, users = _read_database_target(request, readback)
+    except DatabaseTargetError as exc:
+        checks = [CheckResult(False, exc.check, exc.detail)]
+        checks.extend(
+            CheckResult(False, name, "not evaluated: database_target is unreadable or unbound")
+            for name in names
+            if name != exc.check
+        )
+        return checks, report
+    digest = database_target_digest(target)
+    report["database_target"] = target
+    report["database_target_digest"] = digest
+    checks = [CheckResult(True, names[0], f"database_target readback bound: digest={digest}")]
+
+    # Session bridge: the pinned version's payload must name this target.
+    try:
+        payload = readback(
+            (
+                "secrets", "versions", "access", request["secret_version"],
+                f"--secret={request['secret_id']}", f"--project={request['secret_project']}",
+            )
+        )
+        mismatched = _dsn_mismatched_fields(
+            payload,
+            connection_name=target["connection_name"],
+            database=target["database"],
+            db_user=target["db_user"],
+        )
+        del payload
+        checks.append(
+            CheckResult(
+                not mismatched,
+                names[1],
+                (
+                    "pinned DSN host/database/user equal the database_target (value redacted)"
+                    if not mismatched
+                    else f"pinned DSN does not match the database_target: fields={','.join(mismatched)} (value redacted)"
+                ),
+            )
+        )
+    except DatabaseTargetError as exc:
+        checks.append(CheckResult(False, names[1], exc.detail))
+
+    # Writer inventory 1: every Cloud Run service/job attached to the instance.
+    try:
+        foreign: list[str] = []
+        attached: list[str] = []
+        for kind in ("services", "jobs"):
+            rows = _readback_list(
+                readback,
+                (
+                    "run", kind, "list", f"--project={target['project_id']}",
+                    f"--region={target['region']}", "--format=json",
+                ),
+                what=f"Cloud Run {kind}",
+            )
+            for row in rows:
+                if not _attaches_instance(row, target["connection_name"]):
+                    continue
+                name = _resource_name(row)
+                attached.append(f"{kind}/{name or '<unnamed>'}")
+                if not name.startswith(PRODUCTION_WRITER_NAME_PREFIX):
+                    foreign.append(f"{kind}/{name or '<unnamed>'}")
+        report["cloud_run_writers"] = sorted(attached)
+        checks.append(
+            CheckResult(
+                not foreign,
+                names[2],
+                (
+                    f"every Cloud Run resource attached to the instance is {PRODUCTION_WRITER_NAME_PREFIX}*"
+                    if not foreign
+                    else f"unexpected Cloud Run consumers of the instance: {_bounded_names(foreign)}"
+                ),
+            )
+        )
+    except DatabaseTargetError as exc:
+        checks.append(CheckResult(False, names[2], exc.detail))
+
+    # Writer inventory 2: DB users on the instance (the same users.list read).
+    allowed = {target["db_user"], *permitted, *CLOUD_SQL_BUILT_IN_DB_USERS}
+    observed = [user.get("name") for user in users]
+    unexpected = [
+        name if isinstance(name, str) and name else "<unnamed>"
+        for name in observed
+        if name not in allowed
+    ]
+    report["db_users"] = sorted(name for name in observed if isinstance(name, str))
+    checks.append(
+        CheckResult(
+            not unexpected,
+            names[3],
+            (
+                "instance DB users are the target user, permitted users and Cloud SQL built-ins"
+                if not unexpected
+                else f"unexpected instance DB users: {_bounded_names(unexpected)}"
+            ),
+        )
+    )
+
+    if expected_digest is not None:
+        checks.append(
+            CheckResult(
+                digest == expected_digest,
+                "database-target:expected_digest",
+                (
+                    "database_target digest equals the required digest"
+                    if digest == expected_digest
+                    else f"database_target digest mismatch: expected={expected_digest} actual={digest}"
+                ),
+            )
+        )
+    if expected_target is not None:
+        errors = _expected_target_errors(target, digest, expected_target=expected_target)
+        checks.append(
+            CheckResult(
+                not errors,
+                "database-target:unchanged",
+                errors[0] if errors else "database_target unchanged since the earlier readback",
+            )
+        )
+    return checks, report
+
+
 def cloud_run_job_checks(
     *,
     kind: str,
@@ -4868,6 +5438,27 @@ def main(argv: list[str] | None = None) -> int:
     preflight.add_argument("--release-sha", required=True)
     preflight.add_argument("--root", type=Path, default=ROOT)
     preflight.add_argument("--output", type=Path)
+    preflight.add_argument(
+        "--database-target",
+        action="store_true",
+        help="read the production database_target back and bind the pinned DSN to it",
+    )
+    preflight.add_argument(
+        "--expected-database-target-digest",
+        help="refuse unless the read-back database_target has exactly this digest",
+    )
+
+    # The same database_target checks on their own, for the re-reads before
+    # migration and before the traffic switch (the full preflight is not rerun
+    # there: later deploy steps export short-lived tokens into the process env).
+    database_target = subparsers.add_parser("database-target")
+    database_target.add_argument("--expected-database-target-digest")
+    database_target.add_argument(
+        "--expected-database-target-report",
+        type=Path,
+        help="an earlier passing preflight/database-target report the target must still equal",
+    )
+    database_target.add_argument("--output", type=Path)
 
     smoke = subparsers.add_parser("smoke")
     smoke.add_argument("--api-url", required=True)
@@ -4978,6 +5569,36 @@ def main(argv: list[str] | None = None) -> int:
         print(name)
         return 0
 
+    if args.command == "database-target":
+        try:
+            expected_target = (
+                load_expected_database_target(args.expected_database_target_report)
+                if args.expected_database_target_report is not None
+                else None
+            )
+        except (OSError, ValueError):
+            checks = [
+                CheckResult(
+                    False,
+                    "database-target:expected",
+                    "the earlier report does not carry a verified database_target",
+                )
+            ]
+            report: dict[str, Any] = {"secret_values_redacted": True}
+        else:
+            checks, report = database_target_checks(
+                env=os.environ,
+                readback=_gcloud_readback,
+                expected_digest=args.expected_database_target_digest,
+                expected_target=expected_target,
+            )
+        return _finalize(
+            checks=checks,
+            report=report,
+            output=args.output,
+            label="Cloud Run production database_target check",
+        )
+
     if args.command == "preflight":
         checks = preflight_checks(
             env=os.environ,
@@ -4990,6 +5611,14 @@ def main(argv: list[str] | None = None) -> int:
             "release_sha": args.release_sha,
             "secret_values_redacted": True,
         }
+        if args.database_target or args.expected_database_target_digest is not None:
+            target_checks, target_report = database_target_checks(
+                env=os.environ,
+                readback=_gcloud_readback,
+                expected_digest=args.expected_database_target_digest,
+            )
+            checks.extend(target_checks)
+            report.update(target_report)
         return _finalize(
             checks=checks,
             report=report,
