@@ -223,7 +223,7 @@ class DurableBrandTransferObservationRepository:
             clauses.append("source_brand_id = ?")
             params.append(source_brand_id)
         sql = (
-            "SELECT * FROM brand_transfer_observations "
+            "SELECT * FROM brand_transfer_observations "  # nosec B608 -- clauses are fixed literal column predicates; values bound as ?.
             f"WHERE {' AND '.join(clauses)} "
             "ORDER BY observation_window_end DESC, ingested_at DESC, observation_id DESC"
         )
