@@ -1,0 +1,352 @@
+{
+  "metadata": {
+    "task_id": "ODP-BRAND-TRANSFER-IMPLEMENTATION-001",
+    "contract_version": "1.0.0",
+    "data_origin": "simulated",
+    "validation_notice": "VALIDATED_ON_SIMULATED_DATA_ONLY: deterministic simulated observations per 2026-12-01 owner decision; not real-data or live validation.",
+    "assumptions_doc": "docs/evidence/human-decisions/ODP-BRAND-TRANSFER-IMPLEMENTATION-001/SIMULATED_ASSUMPTIONS.md"
+  },
+  "observations": [
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "10000000-0000-4000-8000-000000000001",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "source_brand_id": "aaaa0001-0000-4000-8000-000000000001",
+      "target_brand_id": "bbbb0001-0000-4000-8000-000000000001",
+      "source_brand_type": "competitor",
+      "target_brand_type": "owned",
+      "observation_period": {
+        "start": "2026-10-16",
+        "end": "2026-11-15",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308280fffff",
+        "location_type": "urban",
+        "region_code": "TPE-DAAN"
+      },
+      "store_context": {
+        "store_format_code": "ODAY_G2",
+        "store_age_bucket": "12m_plus"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": 0.32,
+        "transfer_volume": 80,
+        "denominator_count": 250,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 250,
+        "min_sample_size": 30,
+        "measurement_method": "receipt_panel"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#high-transfer",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-11-16T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    },
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "10000000-0000-4000-8000-000000000002",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "source_brand_id": "aaaa0001-0000-4000-8000-000000000001",
+      "target_brand_id": "bbbb0001-0000-4000-8000-000000000001",
+      "source_brand_type": "competitor",
+      "target_brand_type": "owned",
+      "observation_period": {
+        "start": "2026-10-16",
+        "end": "2026-11-15",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308281fffff",
+        "location_type": "urban",
+        "region_code": "TPE-XINYI"
+      },
+      "store_context": {
+        "store_format_code": "ODAY_G2",
+        "store_age_bucket": "6_12m"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": 0.12,
+        "transfer_volume": 24,
+        "denominator_count": 200,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 200,
+        "min_sample_size": 30,
+        "measurement_method": "loyalty_crossover"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#moderate-transfer",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-11-16T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    },
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "10000000-0000-4000-8000-000000000003",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "source_brand_id": "aaaa0001-0000-4000-8000-000000000001",
+      "target_brand_id": "bbbb0001-0000-4000-8000-000000000001",
+      "source_brand_type": "competitor",
+      "target_brand_type": "owned",
+      "observation_period": {
+        "start": "2026-10-16",
+        "end": "2026-11-15",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308282fffff",
+        "location_type": "urban",
+        "region_code": "TPE-ZHONGSHAN"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": 0.25,
+        "transfer_volume": 50,
+        "denominator_count": 200,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 200,
+        "min_sample_size": 30,
+        "measurement_method": "receipt_panel"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#multi-source-a",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-11-16T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    },
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "10000000-0000-4000-8000-000000000004",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "source_brand_id": "aaaa0002-0000-4000-8000-000000000002",
+      "target_brand_id": "bbbb0001-0000-4000-8000-000000000001",
+      "source_brand_type": "external",
+      "target_brand_type": "owned",
+      "observation_period": {
+        "start": "2026-10-16",
+        "end": "2026-11-15",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308282fffff",
+        "location_type": "urban",
+        "region_code": "TPE-ZHONGSHAN"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": 0.05,
+        "transfer_volume": 5,
+        "denominator_count": 100,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 100,
+        "min_sample_size": 30,
+        "measurement_method": "pos_transaction_matching"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#multi-source-b",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-11-16T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    },
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "10000000-0000-4000-8000-000000000005",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "source_brand_id": "aaaa0001-0000-4000-8000-000000000001",
+      "target_brand_id": "bbbb0001-0000-4000-8000-000000000001",
+      "source_brand_type": "competitor",
+      "target_brand_type": "owned",
+      "observation_period": {
+        "start": "2026-10-16",
+        "end": "2026-11-15",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308283fffff",
+        "location_type": "suburban",
+        "region_code": "NTP-BANQIAO"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": 0.0,
+        "transfer_volume": 0,
+        "denominator_count": 160,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 160,
+        "min_sample_size": 30,
+        "measurement_method": "receipt_panel"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#observed-zero",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-11-16T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    },
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "10000000-0000-4000-8000-000000000006",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "source_brand_id": "aaaa0001-0000-4000-8000-000000000001",
+      "target_brand_id": "bbbb0001-0000-4000-8000-000000000001",
+      "source_brand_type": "competitor",
+      "target_brand_type": "owned",
+      "observation_period": {
+        "start": "2026-06-01",
+        "end": "2026-07-01",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308284fffff",
+        "location_type": "urban",
+        "region_code": "TPE-NEIHU"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": 0.4,
+        "transfer_volume": 80,
+        "denominator_count": 200,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 200,
+        "min_sample_size": 30,
+        "measurement_method": "receipt_panel"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#stale-observation",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-07-02T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    },
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "10000000-0000-4000-8000-000000000007",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "source_brand_id": "aaaa0001-0000-4000-8000-000000000001",
+      "target_brand_id": "bbbb0001-0000-4000-8000-000000000001",
+      "source_brand_type": "competitor",
+      "target_brand_type": "owned",
+      "observation_period": {
+        "start": "2026-10-16",
+        "end": "2026-11-15",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308285fffff",
+        "location_type": "urban",
+        "region_code": "TPE-SHILIN"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": 0.454545,
+        "transfer_volume": 5,
+        "denominator_count": 11,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 11,
+        "min_sample_size": 30,
+        "measurement_method": "survey_panel"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#insufficient-sample",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-11-16T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    },
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "10000000-0000-4000-8000-000000000008",
+      "tenant_id": "11111111-1111-4111-8111-111111111111",
+      "source_brand_id": "aaaa0001-0000-4000-8000-000000000001",
+      "target_brand_id": "bbbb0001-0000-4000-8000-000000000001",
+      "source_brand_type": "competitor",
+      "target_brand_type": "owned",
+      "observation_period": {
+        "start": "2026-10-16",
+        "end": "2026-11-15",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308286fffff",
+        "location_type": "mixed",
+        "region_code": "TPE-WENSHAN"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": null,
+        "transfer_volume": null,
+        "denominator_count": null,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 100,
+        "min_sample_size": 30,
+        "measurement_method": "receipt_panel"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#missing-ratio",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-11-16T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    },
+    {
+      "contract_version": "1.0.0",
+      "observation_id": "20000000-0000-4000-8000-000000000001",
+      "tenant_id": "22222222-2222-4222-8222-222222222222",
+      "source_brand_id": "cccc0001-0000-4000-8000-000000000001",
+      "target_brand_id": "dddd0001-0000-4000-8000-000000000001",
+      "source_brand_type": "competitor",
+      "target_brand_type": "franchise",
+      "observation_period": {
+        "start": "2026-10-16",
+        "end": "2026-11-15",
+        "granularity": "monthly"
+      },
+      "geography": {
+        "geo_cell_id": "8926308280fffff",
+        "location_type": "urban",
+        "region_code": "TPE-DAAN"
+      },
+      "transfer_metrics": {
+        "transfer_ratio": 0.85,
+        "transfer_volume": 170,
+        "denominator_count": 200,
+        "denominator_definition": "active_source_brand_customers",
+        "sample_size": 200,
+        "min_sample_size": 30,
+        "measurement_method": "loyalty_crossover"
+      },
+      "data_quality": {
+        "staleness_threshold_days": 90
+      },
+      "lineage": {
+        "source_reference": "simulated://odp/h03-brand-transfer-panel/v1#tenant-b-isolated",
+        "source_custodian": "Market Intelligence Lead (SIMULATED_CUSTODY_PLACEHOLDER)",
+        "ingested_at": "2026-11-16T00:00:00Z",
+        "data_origin": "simulated"
+      }
+    }
+  ]
+}

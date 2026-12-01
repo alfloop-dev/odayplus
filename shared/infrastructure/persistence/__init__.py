@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from modules.opsboard.application.store_ops import DurableStoreOpsRepository
 from shared.infrastructure.persistence.audit_log import DurableAuditLog
+from shared.infrastructure.persistence.brand_transfer import (
+    BrandTransferObservationRepository,
+    DurableBrandTransferObservationRepository,
+    InMemoryBrandTransferObservationRepository,
+)
 from shared.infrastructure.persistence.decision_policy import (
     DurableDecisionPolicyRepository,
     SqlDecisionPolicyRepository,
@@ -87,12 +92,14 @@ __all__ = [
     "DEFAULT_DB_PATH",
     "DEFAULT_SCHEMA_VERSION",
     "MODEL_READY_SNAPSHOT_TYPE",
+    "BrandTransferObservationRepository",
     "DatasetSnapshotMaterializer",
     "DocumentStoreLineageRecorder",
     "DurableAVMRepository",
     "DurableAdLiftRepository",
     "DurableArtifactStore",
     "DurableAuditLog",
+    "DurableBrandTransferObservationRepository",
     "DurableCommentRepository",
     "DurableDecisionStore",
     "DurableDecisionPolicyRepository",
@@ -117,6 +124,7 @@ __all__ = [
     "InMemoryTenantRepository",
     "DurableTenantRepository",
     "InMemoryBrandRepository",
+    "InMemoryBrandTransferObservationRepository",
     "DurableBrandRepository",
     "InMemoryAddressLocationRepository",
     "DurableAddressLocationRepository",
