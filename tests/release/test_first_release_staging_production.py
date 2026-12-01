@@ -835,6 +835,7 @@ def _admit(
     prior_production_state: str = STATE_CONSUMED,
     lineage_recovery=None,
     lease_tamper=None,
+    production_uri: str | None = None,
 ) -> tuple[int, dict, dict, LeaseStateStore]:
     """Admit *manifest* into *environment* with separate per-environment stores.
 
@@ -860,11 +861,13 @@ def _admit(
     (tmp_path / "registry.json").write_text(
         json.dumps(_registry(manifest["manifest_digest"], environment)), encoding="utf-8"
     )
-    store = LeaseStateStore(tmp_path / "leases")
+    store = LeaseStateStore(
+        production_uri if environment == "production" and production_uri else tmp_path / "leases"
+    )
     production_dir = (
         tmp_path / "leases" if environment == "production" else tmp_path / "production-leases"
     )
-    production_store = LeaseStateStore(production_dir)
+    production_store = LeaseStateStore(production_uri or production_dir)
     for index, raw in enumerate(production_records or []):
         (production_dir / f"lease-{index:032x}.json").write_text(
             json.dumps(raw), encoding="utf-8"
@@ -905,7 +908,7 @@ def _admit(
         "--environment", environment,
         "--task-id", TASK_ID,
         "--lease-file", str(tmp_path / "lease.json"),
-        "--lease-state-dir", str(tmp_path / "leases"),
+        "--lease-state-dir", str(store.directory),
         "--public-key-file", str(tmp_path / "lease.pub"),
         "--registry", str(tmp_path / "registry.json"),
         "--manifest", str(tmp_path / "manifest.json"),
@@ -918,7 +921,7 @@ def _admit(
         argv += ["--initial-release-receipt", str(tmp_path / "initial.json")]
     if lineage == "production":
         if environment == "staging":
-            argv += ["--lineage-state-uri", str(production_dir)]
+            argv += ["--lineage-state-uri", str(production_store.directory)]
     elif lineage is not None:
         argv += ["--lineage-state-uri", lineage]
     for name, image in (component_images or {}).items():
@@ -1214,11 +1217,11 @@ def test_a_non_object_production_record_refuses_admission_unspent(
 
 
 @pytest.mark.parametrize("environment", ["staging", "production"])
-def test_mutation_returning_a_null_record_would_admit_over_a_corrupt_history(
+def test_a_null_get_result_cannot_silently_drop_an_enumerated_record(
     tmp_path: Path, staging_manifest: dict, monkeypatch: pytest.MonkeyPatch,
     environment: str,
 ) -> None:
-    """Without the object check, ``null`` is skipped and the lease is spent."""
+    """Even a get returning None cannot turn an enumerated record into absence."""
 
     def old_get(self, lease_id):
         path = self._path(lease_id)
@@ -1232,8 +1235,10 @@ def test_mutation_returning_a_null_record_would_admit_over_a_corrupt_history(
         receipt=_fresh(staging_manifest, environment), production_records=[None],
     )
 
-    assert code == 0, result.get("errors")
-    assert store.get(lease["lease_id"])["state"] == STATE_CONSUMED
+    assert code != 0
+    assert any("incomplete lease history" in error for error in result["errors"])
+    assert result["consumed_at"] is None
+    assert store.get(lease["lease_id"])["state"] == STATE_ISSUED
 
 
 # Bytes that are not UTF-8 are damage of the same kind. ``read_text`` raises
@@ -1331,6 +1336,187 @@ def test_mutation_without_the_utf8_wrap_the_verifier_dies_without_a_receipt(
             receipt=_fresh(staging_manifest, environment),
         )
     assert not (tmp_path / "receipt.json").exists()
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("fault", ["stat-missing", "stat-denied", "get-missing", "read-denied"])
+def test_directory_incomplete_history_refuses_normal_admission_unspent(
+    tmp_path: Path, staging_manifest: dict, monkeypatch: pytest.MonkeyPatch,
+    environment: str, fault: str,
+) -> None:
+    original_glob, original_stat = Path.glob, Path.stat
+    original_exists, original_read = Path.exists, Path.read_text
+    observed: dict[Path, bytes] = {}
+    pending: set[Path] = set()
+
+    def enumerate_records(directory, pattern):
+        paths = list(original_glob(directory, pattern))
+        if directory not in {tmp_path / "leases", tmp_path / "production-leases"} or pattern != "*.json":
+            return iter(paths)
+        for path in paths:
+            if path.is_file() and json.loads(original_read(path))["state"] == STATE_CONSUMED:
+                observed[path] = path.read_bytes()
+                pending.add(path)
+        return iter(paths)
+
+    def metadata(path, *args, **kwargs):
+        if path in pending and fault in {"stat-missing", "stat-denied"}:
+            pending.remove(path)
+            error = FileNotFoundError if fault == "stat-missing" else PermissionError
+            raise error("synthetic metadata unavailable")
+        return original_stat(path, *args, **kwargs)
+
+    def exists(path):
+        if path in pending and fault == "get-missing":
+            pending.remove(path)
+            return False
+        return original_exists(path)
+
+    def read(path, *args, **kwargs):
+        if path in pending and fault == "read-denied":
+            pending.remove(path)
+            raise PermissionError("synthetic record unavailable")
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", enumerate_records)
+    monkeypatch.setattr(Path, "stat", metadata)
+    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(Path, "read_text", read)
+    code, result, lease, store = _admit(
+        tmp_path, staging_manifest, environment=environment,
+        receipt=_fresh(staging_manifest, environment), prior_production_digest=OTHER,
+    )
+    assert observed and not pending
+    assert code == 1 and result["admitted"] is False
+    assert any("cannot read production lease history" in error for error in result["errors"])
+    assert result["consumed_at"] is None
+    assert store.get(lease["lease_id"])["state"] == STATE_ISSUED
+    assert all(path.read_bytes() == payload for path, payload in observed.items())
+
+
+@pytest.fixture
+def mocked_history_gcs(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """In-memory provider boundary only; no ADC, bucket or network access."""
+    class NotFound(Exception):
+        pass
+
+    class PreconditionFailed(Exception):
+        pass
+
+    state = {"records": {}, "fault": None, "observed": {}, "download_checks": []}
+    records = state["records"]
+    missing: set[str] = set()
+
+    class Blob:
+        def __init__(self, name):
+            self.name = name
+            self.generation = None
+
+        def reload(self):
+            if self.name not in records or (
+                self.name in missing and state["fault"] == "reload-not-found"
+            ):
+                raise NotFound()
+            self.generation = records[self.name][1]
+
+        def download_as_text(self, *, if_generation_match):
+            payload, generation = records[self.name]
+            state["download_checks"].append((if_generation_match, generation))
+            if self.name in missing:
+                if state["fault"] == "download-not-found":
+                    raise NotFound()
+                if state["fault"] == "generation-conflict":
+                    raise PreconditionFailed()
+                if state["fault"] == "unreadable":
+                    raise PermissionError("synthetic-private-provider-detail")
+            assert if_generation_match == generation
+            return payload
+
+        def upload_from_string(self, payload, **kwargs):
+            expected = kwargs["if_generation_match"]
+            current = records.get(self.name)
+            if (expected == 0 and current is not None) or (
+                expected != 0 and (current is None or current[1] != expected)
+            ):
+                raise PreconditionFailed()
+            records[self.name] = (payload, expected + 1)
+
+    class Bucket:
+        def exists(self):
+            return True
+
+        def blob(self, name):
+            return Blob(name)
+
+    class Client:
+        def bucket(self, name):
+            assert name == "synthetic-lease-bucket"
+            return Bucket()
+
+        def list_blobs(self, bucket, *, prefix):
+            # Filter-only entries must not cause reads or incomplete history.
+            for name in ("notes.json", "nested/lease-" + "0" * 32 + ".json", "note.txt"):
+                yield Blob(prefix + name)
+            items = sorted(records.items(), key=lambda item: json.loads(item[1][0])["state"] == STATE_CONSUMED)
+            for name, item in items:
+                if not name.startswith(prefix):
+                    continue
+                if json.loads(item[0])["state"] == STATE_CONSUMED:
+                    state["observed"][name] = item
+                    missing.add(name)
+                    if state["fault"] == "enumeration-error":
+                        raise PermissionError("synthetic-private-provider-detail")
+                yield Blob(name)
+
+    from google.cloud import storage
+
+    monkeypatch.setattr(storage, "Client", Client)
+    return state
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("history", [
+    "empty", "same-manifest", "other-manifest", "reload-not-found",
+    "download-not-found", "generation-conflict", "unreadable", "enumeration-error",
+])
+def test_gcs_history_through_normal_admission(
+    tmp_path: Path, staging_manifest: dict, mocked_history_gcs: dict,
+    environment: str, history: str,
+) -> None:
+    state = mocked_history_gcs
+    # A readable neighbour precedes any consumed record; a later failure must
+    # not return that partial list, including on staging's cross-store read.
+    good = _record(STATE_ISSUED, "production", OTHER)
+    good_id = "lease-" + "f" * 32
+    good["lease_id"] = good["lease"]["lease_id"] = good_id
+    if history != "empty":
+        state["records"][f"production/{good_id}.json"] = (json.dumps(good), 7)
+    prior_digest = None if history == "empty" else (
+        staging_manifest["manifest_digest"] if history == "same-manifest" else OTHER
+    )
+    if history not in {"empty", "same-manifest", "other-manifest"}:
+        state["fault"] = history
+    uri = "gs://synthetic-lease-bucket/production"
+    code, result, lease, store = _admit(
+        tmp_path, staging_manifest, environment=environment,
+        receipt=_fresh(staging_manifest, environment),
+        prior_production_digest=prior_digest, production_uri=uri,
+    )
+    accepted = history in {"empty", "same-manifest"}
+    assert code == (0 if accepted else 1), result.get("errors")
+    assert result["admitted"] is accepted
+    assert store.get(lease["lease_id"])["state"] == (STATE_CONSUMED if accepted else STATE_ISSUED)
+    if not accepted:
+        assert result["consumed_at"] is None
+        fragment = "production already admitted" if history == "other-manifest" else "incomplete lease history"
+        assert any(fragment in error for error in result["errors"]), result["errors"]
+    assert "synthetic-private-provider-detail" not in json.dumps(result)
+    assert all(state["records"][name] == item for name, item in state["observed"].items())
+    assert all(expected == actual for expected, actual in state["download_checks"])
+    history_store = LeaseStateStore(uri, require_existing=True)
+    assert history_store.get("lease-" + "0" * 32) is None
+    if history == "empty" and environment == "staging":
+        assert history_store.list_records() == []
 
 
 def test_production_refuses_a_lineage_store_other_than_its_own(

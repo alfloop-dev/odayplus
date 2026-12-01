@@ -39,6 +39,7 @@ import json
 import os
 import re
 import secrets
+import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -514,11 +515,18 @@ class _GCSLeaseStateStore:
                 if not LEASE_ID_PATTERN.fullmatch(lease_id):
                     continue
                 record = self.get(lease_id)
-                if record is not None:
-                    records.append(record)
+                if record is None:
+                    # NotFound is legitimate for a direct get, but not after
+                    # enumeration has established that this record exists.
+                    raise LeaseStateError("incomplete lease history: an enumerated record is missing")
+                records.append(record)
             return records
         except Exception as exc:
-            raise LeaseStateError(f"cannot list lease records in {self._uri}: {exc}") from exc
+            # Provider errors can carry request details; the public admission
+            # receipt needs only the refusal, never payloads or credentials.
+            raise LeaseStateError(
+                f"cannot list lease records in {self._uri}: incomplete lease history"
+            ) from exc
 
     def find_leases_for_task(self, task_id: str) -> list[dict[str, Any]]:
         matching: list[dict[str, Any]] = []
@@ -581,17 +589,23 @@ class LeaseStateStore:
         records: list[dict[str, Any]] = []
         try:
             for path in sorted(self._dir.glob("*.json")):
-                if not path.is_file():
-                    continue
                 lease_id = path.stem
                 if not LEASE_ID_PATTERN.fullmatch(lease_id):
                     continue
+                # is_file() hides a disappearance between glob and stat as a
+                # non-record. Keep real non-files filtered, but fail closed
+                # when metadata for an enumerated eligible name is lost.
+                if not stat.S_ISREG(path.stat().st_mode):
+                    continue
                 record = self.get(lease_id)
-                if record is not None:
-                    records.append(record)
+                if record is None:
+                    raise LeaseStateError("incomplete lease history: an enumerated record is missing")
+                records.append(record)
             return records
         except OSError as exc:
-            raise LeaseStateError(f"cannot list lease records in {self._dir}: {exc}") from exc
+            raise LeaseStateError(
+                f"cannot list lease records in {self._dir}: incomplete lease history"
+            ) from exc
 
     def find_leases_for_task(self, task_id: str) -> list[dict[str, Any]]:
         if self._remote is not None:

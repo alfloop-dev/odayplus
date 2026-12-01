@@ -429,6 +429,22 @@ def test_gcs_state_store_fails_closed_when_bucket_is_missing(monkeypatch) -> Non
         LeaseStateStore("gs://missing-bucket/leases", require_existing=True)
 
 
+def test_directory_history_keeps_empty_complete_and_non_record_filters(keys, store) -> None:
+    assert store.list_records() == []
+    assert store.get("lease-" + "0" * 32) is None
+    directory = Path(store.directory)
+    (directory / "notes.json").write_text("not a record", encoding="utf-8")
+    (directory / ("lease-" + "1" * 32 + ".txt")).write_text("ignored", encoding="utf-8")
+    (directory / ("lease-" + "2" * 32 + ".json")).mkdir()
+    nested = directory / "nested"
+    nested.mkdir()
+    (nested / ("lease-" + "3" * 32 + ".json")).write_text("ignored", encoding="utf-8")
+    assert store.list_records() == []
+    private_key, _ = keys
+    lease = issued(private_key, store)
+    assert store.list_records() == [store.get(lease["lease_id"])]
+
+
 def test_a_blocked_release_does_not_burn_the_lease(keys, store) -> None:
     """Gate failures must not consume a lease that could never have admitted."""
 

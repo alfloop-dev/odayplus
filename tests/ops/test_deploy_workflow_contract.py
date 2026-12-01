@@ -1654,6 +1654,7 @@ case "$1 $2 $3" in
     done
     exit 0 ;;
   "sql backups list")
+    [ -n "${FAKE_BACKUP_LIST_FAIL:-}" ] && { echo "listing failed" >&2; exit 1; }
     python3 - <<'PY'
 import json, os
 description = open(os.environ["FAKE_DESCRIPTION_FILE"]).read() if os.path.exists(os.environ["FAKE_DESCRIPTION_FILE"]) else ""
@@ -1662,11 +1663,20 @@ if description:
     rows.append({
         "id": "1729760000000",
         "status": os.environ.get("FAKE_BACKUP_STATUS", "SUCCESSFUL"),
-        "type": "ON_DEMAND",
+        "type": os.environ.get("FAKE_BACKUP_TYPE", "ON_DEMAND"),
+        "instance": json.loads(os.environ.get("FAKE_BACKUP_INSTANCE_JSON", '"oday-prod-sql"')),
         "description": description,
         "windowStartTime": "2026-10-24T00:00:00Z",
         "endTime": "2026-10-24T00:01:00Z",
+        "selfLink": "https://private-provider-row-never-publish.invalid/backup",
     })
+    if os.environ.get("FAKE_BACKUP_INSTANCE_MISSING"):
+        del rows[-1]["instance"]
+    if os.environ.get("FAKE_BACKUP_ID_MISSING"):
+        del rows[-1]["id"]
+    if os.environ.get("FAKE_BACKUP_DUPLICATE"):
+        contradictory = dict(rows[-1], instance="private-contradictory-instance-never-publish")
+        rows.insert(1 if os.environ["FAKE_BACKUP_DUPLICATE"] == "first" else len(rows), contradictory)
 print(json.dumps(rows))
 PY
     exit 0 ;;
@@ -1916,24 +1926,54 @@ def test_backup_step_records_the_confirmed_backup_id(fake_cloud: dict[str, objec
     receipt = json.loads(
         (fake_cloud["receipts"] / "production-predeploy-cloud-sql-backup.json").read_text(encoding="utf-8")  # type: ignore[operator]
     )
-    assert receipt["backup_id"] == "1729760000000"
-    assert receipt["status"] == "SUCCESSFUL"
-    assert receipt["type"] == "ON_DEMAND"
-    assert receipt["release_sha"] == PROD_RELEASE_SHA
-    assert receipt["instance"] == "oday-prod-sql"
-    assert receipt["description"] == f"odp-predeploy-{PROD_RELEASE_SHA[:12]}-run-4242-1"
-    create = next(call for call in _gcloud_calls(fake_cloud) if call.startswith("sql backups create"))
-    assert "--instance=oday-prod-sql" in create
-    assert "--project=oday-prod" in create
+    assert receipt == {
+        "kind": "production-predeploy-cloud-sql-backup",
+        "environment": "production",
+        "release_sha": PROD_RELEASE_SHA,
+        "manifest_digest": env["MANIFEST_DIGEST"],
+        "cloud_sql_instance": "oday-prod:asia-east1:oday-prod-sql",
+        "instance": "oday-prod-sql",
+        "backup_id": "1729760000000",
+        "status": "SUCCESSFUL",
+        "type": "ON_DEMAND",
+        "description": f"odp-predeploy-{PROD_RELEASE_SHA[:12]}-run-4242-1",
+        "window_start_time": "2026-10-24T00:00:00Z",
+        "end_time": "2026-10-24T00:01:00Z",
+        "github_run_id": "4242",
+        "github_run_attempt": "1",
+    }
+    assert _gcloud_calls(fake_cloud) == [
+        "sql backups create --instance=oday-prod-sql --project=oday-prod "
+        f"--description={receipt['description']} --quiet",
+        "sql backups list --instance=oday-prod-sql --project=oday-prod --format=json",
+    ]
+    assert "private-provider-row-never-publish" not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(
     "override",
     [
         pytest.param({"FAKE_BACKUP_CREATE_FAIL": "1"}, id="create-fails"),
+        pytest.param({"FAKE_BACKUP_LIST_FAIL": "1"}, id="list-fails"),
         pytest.param({"FAKE_BACKUP_STATUS": "FAILED"}, id="backup-not-successful"),
         pytest.param({"FAKE_BACKUP_STATUS": "RUNNING"}, id="backup-not-finished"),
+        pytest.param({"FAKE_BACKUP_TYPE": "AUTOMATED"}, id="not-on-demand"),
+        pytest.param({"FAKE_BACKUP_ID_MISSING": "1"}, id="missing-backup-id"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '"private-wrong-instance-never-publish"'}, id="wrong-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_MISSING": "1"}, id="missing-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '""'}, id="empty-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '" oday-prod-sql "'}, id="untrimmed-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '"ODAY-PROD-SQL"'}, id="case-sensitive-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '"oday-prod:asia-east1:oday-prod-sql"'}, id="full-binding-not-name"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": "null"}, id="null-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": "true"}, id="boolean-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": "123"}, id="numeric-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '["oday-prod-sql"]'}, id="array-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '{"name": "oday-prod-sql"}'}, id="object-instance"),
+        pytest.param({"FAKE_BACKUP_DUPLICATE": "first"}, id="contradictory-duplicate-first"),
+        pytest.param({"FAKE_BACKUP_DUPLICATE": "last"}, id="contradictory-duplicate-last"),
         pytest.param({"GCP_CLOUD_SQL_INSTANCE": "other-project:asia-east1:oday-prod-sql"}, id="foreign-instance"),
+        pytest.param({"GCP_CLOUD_SQL_INSTANCE": "oday-prod:other-region:oday-prod-sql"}, id="foreign-region"),
         pytest.param({"GCP_CLOUD_SQL_INSTANCE": "oday-prod-sql"}, id="bare-instance-name"),
         pytest.param({"GCP_CLOUD_SQL_INSTANCE": ""}, id="unbound-instance"),
     ],
@@ -1949,8 +1989,23 @@ def test_backup_step_fails_closed_without_a_confirmed_backup(
     assert result.returncode != 0
     assert "backup_id" not in _outputs(fake_cloud)
     assert not (fake_cloud["receipts"] / "production-predeploy-cloud-sql-backup.json").exists()  # type: ignore[operator]
+    summary = Path(env["GITHUB_STEP_SUMMARY"])
+    assert not summary.exists() or not summary.read_text(encoding="utf-8")
+    for private in (
+        "private-provider-row-never-publish",
+        "private-wrong-instance-never-publish",
+        "private-contradictory-instance-never-publish",
+    ):
+        assert private not in result.stdout + result.stderr
+    calls = _gcloud_calls(fake_cloud)
     if "GCP_CLOUD_SQL_INSTANCE" in override:
-        assert _gcloud_calls(fake_cloud) == []
+        assert calls == []
+    else:
+        # Refusing the readback does not undo the already-requested backup.
+        assert len(calls) == (1 if "FAKE_BACKUP_CREATE_FAIL" in override else 2)
+        assert calls[0].startswith("sql backups create --instance=oday-prod-sql --project=oday-prod ")
+        if len(calls) == 2:
+            assert calls[1] == "sql backups list --instance=oday-prod-sql --project=oday-prod --format=json"
 
 
 def test_staging_closeout_defers_cleanup_until_a_watch_receipt_exists() -> None:

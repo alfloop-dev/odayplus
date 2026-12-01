@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import errno
 import json
+import os
+import re
 import urllib.error
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from apps.cli.oday_cli.ops import OpsPlanError
 from modules.external_data.application.market_data_facade import (
     CUTOVER_MODE_LEGACY_ONLY,
     FACADE_MODE_ENV,
@@ -16,6 +21,8 @@ from product_ops.deployment import cloud_run_job_entrypoint as entrypoint
 from shared.infrastructure.persistence.factory import build_persistence
 from shared.jobs.queue import InMemoryJobQueue, JobRequest, JobStatus
 from tests.integration._gcs_worm_stub import owned_production_gcs_worm
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_worker_retry_receipt_returns_nonzero_even_when_run_once_returns_true(
@@ -195,7 +202,7 @@ def test_scheduler_reports_native_configuration_failure_without_leaking_values(m
 
 def test_migration_receipt_propagates_failure(monkeypatch) -> None:
     def fail_migration(**_kwargs):
-        raise entrypoint.OpsPlanError("migration failed")
+        raise OpsPlanError("migration failed")
 
     monkeypatch.setattr(entrypoint, "build_migration_run", fail_migration)
     monkeypatch.setenv("ODAY_DATABASE_URL", "postgresql://user:pass@db/oday")
@@ -226,7 +233,7 @@ def test_migration_receipt_requires_successful_runner(monkeypatch) -> None:
     monkeypatch.setattr(entrypoint, "build_migration_run", migration_run)
     verified: list[str] = []
     monkeypatch.setattr(
-        entrypoint, "_verify_runtime_schema", lambda database_url: verified.append(database_url)
+        entrypoint, "_verify_runtime_schema", lambda database_url, _outcome: verified.append(database_url)
     )
     monkeypatch.setenv("ODAY_DATABASE_URL", "postgresql://user:pass@db/oday")
     assert entrypoint.run_migration() == 0
@@ -250,6 +257,427 @@ def test_database_urls_normalize_sqlalchemy_and_psycopg_drivers() -> None:
         "postgresql+psycopg://user:pass@db/oday",
         "postgresql://user:pass@db/oday",
     )
+
+
+def _clear_session_target(monkeypatch) -> None:
+    for name in ("ODAY_EXPECTED_DATABASE", "ODAY_EXPECTED_DB_USER", "ODP_DEPLOY_ENV"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _forbid_migration_writes(monkeypatch) -> None:
+    from apps.cli.oday_cli import ops
+
+    monkeypatch.setattr(ops.subprocess, "run", lambda *_a, **_k: pytest.fail("Alembic started"))
+    monkeypatch.setattr(ops, "apply_upgrade_to_database", lambda _url: pytest.fail("intake started"))
+    monkeypatch.setattr(
+        entrypoint, "_verify_runtime_schema", lambda _url, _outcome: pytest.fail("bootstrap started")
+    )
+
+
+@pytest.mark.parametrize(
+    ("deploy_env", "variables"),
+    [
+        ("production", {}),
+        ("prod", {}),
+        ("production", {"ODAY_EXPECTED_DATABASE": "oday_r1783"}),
+        ("dev", {"ODAY_EXPECTED_DB_USER": "oday_r1783"}),
+    ],
+)
+def test_missing_or_partial_session_target_refuses_before_any_migration_write(
+    monkeypatch, capsys, deploy_env, variables,
+) -> None:
+    _clear_session_target(monkeypatch)
+    monkeypatch.setenv("ODP_DEPLOY_ENV", deploy_env)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("ODAY_DATABASE_URL", "postgresql://user:pass@db/oday")
+    _forbid_migration_writes(monkeypatch)
+
+    assert entrypoint.run_migration() == entrypoint.EXIT_FAILED
+    output = capsys.readouterr().out
+    receipt = json.loads(output)
+    assert receipt["status"] == "failed"
+    assert receipt["failed_stage"] == "session_target"
+    assert receipt["committed_stages"] == []
+    assert "oday_r1783" not in output and "pass@" not in output
+
+
+def test_non_production_migration_without_session_target_is_unchanged(monkeypatch, capsys) -> None:
+    from apps.cli.oday_cli import ops
+
+    _clear_session_target(monkeypatch)
+    monkeypatch.setenv("ODP_DEPLOY_ENV", "dev")
+    monkeypatch.setenv("ODAY_DATABASE_URL", "postgresql://user:pass@db/oday")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        ops.subprocess, "run",
+        lambda command, **_kwargs: calls.append("alembic") or SimpleNamespace(returncode=0),
+    )
+    monkeypatch.setattr(
+        ops, "apply_upgrade_to_database",
+        lambda url: calls.append("intake") or SimpleNamespace(manifest_sha256="a" * 64, steps=("001",)),
+    )
+    monkeypatch.setattr(
+        entrypoint, "_verify_runtime_schema", lambda url, _outcome: calls.append("bootstrap")
+    )
+
+    assert entrypoint.run_migration() == 0
+    assert calls == ["alembic", "intake", "bootstrap"]
+    assert json.loads(capsys.readouterr().out)["status"] == "succeeded"
+
+
+def test_alembic_failure_reports_its_commit_as_unknown_not_rolled_back(monkeypatch, capsys) -> None:
+    """Alembic owns its transaction in a subprocess; a nonzero exit does not
+    show whether it refused before writing or failed while committing."""
+
+    from apps.cli.oday_cli import ops
+
+    _clear_session_target(monkeypatch)
+    monkeypatch.setenv("ODAY_DATABASE_URL", "postgresql://user:pass@db/oday")
+    monkeypatch.setattr(ops.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(ops, "apply_upgrade_to_database", lambda _url: pytest.fail("intake started"))
+    monkeypatch.setattr(
+        entrypoint, "_verify_runtime_schema", lambda _url, _outcome: pytest.fail("bootstrap started")
+    )
+
+    assert entrypoint.run_migration() == entrypoint.EXIT_FAILED
+    output = capsys.readouterr().out
+    receipt = json.loads(output)
+    assert receipt["failed_stage"] == "alembic_upgrade"
+    assert receipt["committed_stages"] == []
+    assert receipt["commit_unknown_stages"] == ["alembic_upgrade"]
+    assert "rolled" not in output.lower() and "rollback" not in output.lower()
+
+
+class _FakeCursor:
+    def __init__(self, row=None) -> None:
+        self.row = row
+        self.rowcount = -1
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return []
+
+
+class _FakeWritingConnection:
+    """A psycopg-shaped connection that records commits and injects one fault.
+
+    ``pre_write_refusal`` reports another session database; ``before_commit``
+    fails the first INSERT inside the transaction; ``commit_failure`` raises
+    from the commit itself; ``after_commit`` fails the first catalog read
+    after the transaction committed (readback / schema validation).
+    """
+
+    def __init__(self, fault: str) -> None:
+        import psycopg
+
+        self._psycopg = psycopg
+        self.fault = fault
+        self.committed = False
+        self.writes: list[str] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        return False
+
+    @contextmanager
+    def transaction(self):
+        yield self
+        if self.fault == "commit_failure" and self.writes:
+            raise self._psycopg.OperationalError("synthetic connection loss during COMMIT")
+        self.committed = True
+
+    def execute(self, sql, params=None):
+        from shared.infrastructure.persistence.postgresql import SESSION_TARGET_SQL
+
+        text = sql if isinstance(sql, str) else str(sql)
+        if text == SESSION_TARGET_SQL:
+            database = "other_db" if self.fault == "pre_write_refusal" else "review_db"
+            return _FakeCursor({"current_database": database, "current_user": "review_user"})
+        if "to_regclass" in text:
+            if self.committed and self.fault == "after_commit":
+                raise RuntimeError("synthetic catalog read failure after commit")
+            return _FakeCursor({"relation": None})
+        stripped = text.lstrip().upper()
+        if stripped.startswith(("CREATE", "INSERT", "ALTER", "--")):
+            if stripped.startswith("INSERT") and self.fault == "before_commit":
+                raise RuntimeError("synthetic write failure before commit")
+            self.writes.append(text)
+        return _FakeCursor()
+
+
+class _FakePool:
+    def __init__(self, connection) -> None:
+        self._connection_object = connection
+
+    @contextmanager
+    def connection(self):
+        yield self._connection_object
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("stage", ["assisted_intake_upgrade", "runtime_bootstrap"])
+@pytest.mark.parametrize(
+    ("fault", "commit_outcome"),
+    [
+        ("pre_write_refusal", "not_committed"),
+        ("before_commit", "not_committed"),
+        ("commit_failure", "unknown"),
+        ("after_commit", "committed"),
+    ],
+)
+def test_failed_receipt_reports_what_each_transaction_owner_observed(
+    monkeypatch, capsys, stage, fault, commit_outcome,
+) -> None:
+    """Real run_migration -> ops -> intake apply / PostgresEngine bootstrap.
+
+    A stage that fails after its own commit (intake readback, runtime schema
+    validation) reports that stage as committed; a failed commit is unknown;
+    a refusal or failure inside the transaction is neither. A wrong session
+    target sends no write at all.
+    """
+
+    from apps.cli.oday_cli import ops
+    from shared.infrastructure.persistence import postgresql
+
+    _clear_session_target(monkeypatch)
+    monkeypatch.setenv("ODP_DEPLOY_ENV", "production")
+    monkeypatch.setenv("ODAY_EXPECTED_DATABASE", "review_db")
+    monkeypatch.setenv("ODAY_EXPECTED_DB_USER", "review_user")
+    monkeypatch.setenv("ODAY_DATABASE_URL", "postgresql://review_user:synthetic@invalid/review_db")
+    monkeypatch.setattr(ops.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=0))
+    connection = _FakeWritingConnection(fault)
+    if stage == "assisted_intake_upgrade":
+        monkeypatch.setattr("psycopg.connect", lambda *_a, **_k: connection)
+        monkeypatch.setattr(
+            entrypoint, "_verify_runtime_schema", lambda _url, _outcome: pytest.fail("bootstrap started")
+        )
+        committed_before = ["alembic_upgrade"]
+    else:
+        monkeypatch.setattr(
+            ops, "apply_upgrade_to_database",
+            lambda _url: SimpleNamespace(manifest_sha256="a" * 64, steps=("001",)),
+        )
+        monkeypatch.setattr(postgresql, "_build_pool", lambda *_a, **_k: _FakePool(connection))
+        committed_before = ["alembic_upgrade", "assisted_intake_upgrade"]
+
+    assert entrypoint.run_migration() == entrypoint.EXIT_FAILED
+    output = capsys.readouterr().out
+    receipt = json.loads(output.strip().splitlines()[-1])
+
+    assert receipt["status"] == "failed" and receipt["failed_stage"] == stage
+    assert connection.committed is (commit_outcome == "committed")
+    if fault == "pre_write_refusal":
+        assert connection.writes == []
+    else:
+        assert connection.writes
+    assert receipt["committed_stages"] == committed_before + (
+        [stage] if commit_outcome == "committed" else []
+    )
+    assert receipt["commit_unknown_stages"] == ([stage] if commit_outcome == "unknown" else [])
+    assert "rolled" not in output.lower() and "rollback" not in output.lower()
+    assert "synthetic@" not in output
+
+
+# --- Real PostgreSQL through the real migration entrypoint --------------------
+
+_requires_postgis = pytest.mark.skipif(
+    not os.environ.get("INTAKE_TEST_DATABASE_URL"),
+    reason="INTAKE_TEST_DATABASE_URL (PostGIS) is not configured",
+)
+_WRITE_SQL = re.compile(r"^\s*(CREATE|ALTER|INSERT|UPDATE|DELETE|DROP|COMMENT|GRANT|REVOKE|TRUNCATE)\b", re.I)
+
+
+def _session_target_env(monkeypatch, database, *, deploy_env="production", db_name=None, user=None):
+    _clear_session_target(monkeypatch)
+    monkeypatch.setenv("ODP_DEPLOY_ENV", deploy_env)
+    monkeypatch.setenv("ODAY_DATABASE_URL", database.url())
+    monkeypatch.setenv("ODAY_EXPECTED_DATABASE", db_name or database.dbname)
+    monkeypatch.setenv("ODAY_EXPECTED_DB_USER", user or str(database.server.admin_params.get("user") or "postgres"))
+
+
+def _untouched(database) -> bool:
+    with database.connect() as conn:
+        row = conn.execute(
+            "SELECT to_regclass('public.oday_plus_alembic_version'), to_regclass('public.alembic_version'), "
+            "to_regnamespace('odp_runtime'), to_regnamespace('core'), "
+            "(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            " WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'tiger', "
+            " 'tiger_data', 'topology') AND c.relkind IN ('r', 'p') AND c.relname <> 'spatial_ref_sys')"
+        ).fetchone()
+    return tuple(row) == (None, None, None, None, 0)
+
+
+@_requires_postgis
+def test_real_migration_entrypoint_passes_on_the_approved_session_target(
+    intake_blank_db, monkeypatch, capsys,
+) -> None:
+    _session_target_env(monkeypatch, intake_blank_db)
+
+    assert entrypoint.run_migration() == 0, capsys.readouterr().out
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt["status"] == "succeeded" and receipt["runtime_schema_verified"] is True
+    assert not _untouched(intake_blank_db)
+
+
+@_requires_postgis
+@pytest.mark.parametrize("mismatch", ["database", "user"])
+def test_real_migration_entrypoint_refuses_wrong_session_target_before_any_write(
+    intake_blank_db, monkeypatch, capsys, mismatch,
+) -> None:
+    _session_target_env(
+        monkeypatch, intake_blank_db,
+        db_name="oday_r1783" if mismatch == "database" else None,
+        user="oday_r1783" if mismatch == "user" else None,
+    )
+
+    assert entrypoint.run_migration() == entrypoint.EXIT_FAILED
+    output = capsys.readouterr().out
+    receipt = json.loads(output.strip().splitlines()[-1])
+    assert receipt["failed_stage"] == "alembic_upgrade" and receipt["committed_stages"] == []
+    assert _untouched(intake_blank_db)
+    assert intake_blank_db.dbname not in output
+
+
+@_requires_postgis
+def test_real_migration_entrypoint_refuses_alembic_config_url_override(
+    intake_blank_db, intake_pg_server, monkeypatch, capsys, tmp_path,
+) -> None:
+    """An Alembic config naming a second database cannot replace the target."""
+
+    import subprocess
+
+    from apps.cli.oday_cli import ops
+    from tests.conftest import IntakeDatabase
+
+    other = IntakeDatabase(server=intake_pg_server, dbname=intake_pg_server.create_database())
+    try:
+        source = (ROOT / "infra/db/migrations/alembic.ini").read_text(encoding="utf-8")
+        override = tmp_path / "alembic.ini"
+        override.write_text(
+            source.replace(
+                "[alembic]\n",
+                "[alembic]\nsqlalchemy.url = " + other.url(driver="psycopg").replace("%", "%%") + "\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        real_run = subprocess.run
+
+        def with_override(command, **kwargs):
+            command = list(command)
+            command[command.index("-c") + 1] = str(override)
+            return real_run(command, cwd=ROOT, **kwargs)
+
+        monkeypatch.setattr(ops.subprocess, "run", with_override)
+        # Both URLs name the same user; only the database differs.
+        _session_target_env(monkeypatch, intake_blank_db)
+
+        assert entrypoint.run_migration() == entrypoint.EXIT_FAILED
+        receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert receipt["failed_stage"] == "alembic_upgrade"
+        assert _untouched(intake_blank_db) and _untouched(other)
+    finally:
+        intake_pg_server.drop_database(other.dbname)
+
+
+@_requires_postgis
+@pytest.mark.parametrize("approved", [True, False])
+def test_every_writing_connection_checks_the_session_target_before_its_first_write(
+    intake_blank_db, monkeypatch, capsys, approved,
+) -> None:
+    """Spy on every statement psycopg sends (Alembic, intake and bootstrap).
+
+    Alembic runs in-process here so the spy sees its connection too. On each
+    connection the target query must precede the first write; with a wrong
+    target no write may be sent at all.
+    """
+
+    import psycopg
+    from alembic.config import main as alembic_main
+
+    from apps.cli.oday_cli import ops
+    from shared.infrastructure.persistence.postgresql import SESSION_TARGET_SQL
+
+    # Keep connection objects (not ids) so a closed one is never confused
+    # with a later connection that reuses its address.
+    statements: list[tuple[object, str]] = []
+    real_execute = psycopg.Cursor.execute
+
+    def spy(cursor, query, *args, **kwargs):
+        text = query if isinstance(query, str) else query.as_string(cursor.connection)
+        statements.append((cursor.connection, text))
+        return real_execute(cursor, query, *args, **kwargs)
+
+    def in_process_alembic(command, **_kwargs):
+        try:
+            alembic_main(argv=list(command[1:]))
+        except (Exception, SystemExit):
+            return SimpleNamespace(returncode=1)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(psycopg.Cursor, "execute", spy)
+    monkeypatch.setattr(ops.subprocess, "run", in_process_alembic)
+    _session_target_env(monkeypatch, intake_blank_db, user=None if approved else "oday_r1783")
+
+    result = entrypoint.run_migration()
+    capsys.readouterr()
+
+    writes = [(conn, sql) for conn, sql in statements if _WRITE_SQL.match(sql)]
+    if not approved:
+        assert result == entrypoint.EXIT_FAILED
+        assert writes == []
+        assert _untouched(intake_blank_db)
+        return
+    assert result == 0
+    writing_connections = list({id(conn): conn for conn, _sql in writes}.values())
+    # Alembic, assisted intake and bootstrap each write on their own connection.
+    assert len(writing_connections) >= 3
+    for conn in writing_connections:
+        own = [sql for owner, sql in statements if owner is conn]
+        first_write = next(index for index, sql in enumerate(own) if _WRITE_SQL.match(sql))
+        assert SESSION_TARGET_SQL in own[:first_write], own[:first_write]
+
+
+@_requires_postgis
+@pytest.mark.parametrize("stage", ["assisted_intake_upgrade", "runtime_bootstrap"])
+def test_real_post_commit_validation_failure_reports_the_stage_as_committed(
+    intake_blank_db, monkeypatch, capsys, stage,
+) -> None:
+    """The intake readback and the runtime schema validation run after their
+    own commit; failing them leaves that stage's ledger written."""
+
+    from shared.infrastructure.persistence import assisted_listing_intake
+
+    _session_target_env(monkeypatch, intake_blank_db)
+    if stage == "assisted_intake_upgrade":
+        monkeypatch.setattr(
+            assisted_listing_intake, "ALL_TABLES",
+            (*assisted_listing_intake.ALL_TABLES, "odp_runtime.r1783_absent_relation"),
+        )
+        ledger = "odp_runtime.assisted_intake_schema_migrations"
+        expected = ["alembic_upgrade", "assisted_intake_upgrade"]
+    else:
+        def missing_tables(_engine):
+            raise RuntimeError("synthetic validation failure after bootstrap commit")
+
+        monkeypatch.setattr(assisted_listing_intake, "validate_required_tables", missing_tables)
+        ledger = "odp_runtime.schema_migrations"
+        expected = ["alembic_upgrade", "assisted_intake_upgrade", "runtime_bootstrap"]
+
+    assert entrypoint.run_migration() == entrypoint.EXIT_FAILED
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt["failed_stage"] == stage
+    assert receipt["committed_stages"] == expected
+    assert receipt["commit_unknown_stages"] == []
+    with intake_blank_db.connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {ledger}").fetchone()[0] > 0
 
 
 def test_public_egress_probe_fails_closed_on_timeout(monkeypatch, capsys) -> None:

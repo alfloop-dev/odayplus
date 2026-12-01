@@ -246,6 +246,23 @@ variable "database_user" {
   }
 }
 
+variable "baseline_database" {
+  type = object({
+    name = string
+    user = string
+  })
+  description = "Production only (#1783 recovery baseline): an additional database and built-in user on the same Cloud SQL instance, with a new numeric version of the existing database URL secret pointing at them. Unset (null) declares nothing. database_name / database_user and their secret versions are never changed by it."
+  default     = null
+
+  validation {
+    condition = var.baseline_database == null ? true : (
+      can(regex("^[a-z][a-z0-9_]{2,62}$", var.baseline_database.name))
+      && can(regex("^[a-z][a-z0-9_]{2,62}$", var.baseline_database.user))
+    )
+    error_message = "baseline_database name and user must be valid PostgreSQL identifiers."
+  }
+}
+
 variable "cloud_sql_tier" {
   type        = string
   description = "Cloud SQL machine tier."
