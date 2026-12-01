@@ -1147,6 +1147,60 @@ class RecoveryBaselineStaticContractTests(unittest.TestCase):
         for environment in ("dev", "staging"):
             self.assertNotIn("baseline_database", (ROOT / "env" / f"{environment}.tfvars.example").read_text(encoding="utf-8"))
 
+    # Driver's read-only readback of the production state (#1783 comment
+    # 7298016489): gs://odayplus-prod-20260826-tfstate/oday-plus/prod/default.tfstate,
+    # serial 11. These are the addresses it holds for the old database path.
+    PRODUCTION_STATE_ADDRESSES = (
+        ("module", "runtime_foundation", "google_sql_database_instance", "primary"),
+        (None, None, "google_sql_database", "app"),
+        (None, None, "google_sql_user", "app"),
+        (None, None, "google_secret_manager_secret", "database_url"),
+        (None, None, "google_secret_manager_secret_version", "database_url"),
+    )
+
+    def test_old_database_path_keeps_the_production_state_addresses(self) -> None:
+        database = (ROOT / "database.tf").read_text(encoding="utf-8")
+        self.assertIn("7298016489", database)
+        self.assertIn("gs://odayplus-prod-20260826-tfstate/\n# oday-plus/prod/default.tfstate", database)
+        module = re.search(
+            r'^module "runtime_foundation" \{\n(.*?)^\}$',
+            (ROOT / "network.tf").read_text(encoding="utf-8"),
+            re.MULTILINE | re.DOTALL,
+        )
+        assert module is not None
+        self.assertIn('source = "./modules/runtime_foundation"', module.group(1))
+        self.assertNotRegex(module.group(1), r"(?m)^  (count|for_each)\b")
+        for kind, module_name, resource, name in self.PRODUCTION_STATE_ADDRESSES:
+            with self.subTest(address=".".join(part for part in (kind, module_name, resource, name) if part)):
+                text = (
+                    (ROOT / "modules" / module_name / "database.tf").read_text(encoding="utf-8")
+                    if kind == "module"
+                    else database
+                )
+                block = self._resource(text, resource, name)
+                # An uncounted block at this exact address (no count/for_each
+                # index) that is never disabled.
+                self.assertNotRegex(block, r"(?m)^  (count|for_each)\b")
+                self.assertNotRegex(block, r"(?m)^\s+enabled\s*=\s*false")
+        # No moved block re-addresses them away and no removed block forgets
+        # them. (network.tf moving the instance *to* its module address is the
+        # address the state already holds.)
+        addresses = [
+            ".".join(part for part in address if part) for address in self.PRODUCTION_STATE_ADDRESSES
+        ]
+        tf_files = [*ROOT.glob("*.tf"), *(ROOT / "modules" / "runtime_foundation").glob("*.tf")]
+        for tf_file in sorted(tf_files):
+            in_module = tf_file.parent != ROOT
+            text = tf_file.read_text(encoding="utf-8")
+            for kind, body in re.findall(r"(?ms)^(moved|removed) \{\n(.*?)^\}$", text):
+                for address in addresses:
+                    if in_module and not address.startswith("module.runtime_foundation."):
+                        continue
+                    # Inside the module its addresses are module-relative.
+                    seen_as = address.removeprefix("module.runtime_foundation.") if in_module else address
+                    with self.subTest(file=str(tf_file.relative_to(ROOT)), block=kind, address=address):
+                        self.assertNotRegex(body, rf"(?m)^\s+from\s*=\s*{re.escape(seen_as)}\s*$")
+
     @staticmethod
     def _variable(name: str) -> str:
         variables = (ROOT / "variables.tf").read_text(encoding="utf-8")

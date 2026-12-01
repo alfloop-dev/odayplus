@@ -65,6 +65,20 @@ resource "google_secret_manager_secret_version" "database_url" {
 # arguments, so the old database, user and secret versions plan no change.
 # A new secret version does not disable the earlier ones.
 #
+# Production state ownership is not inferred from this repo (prod.backend.hcl
+# is external). It rests on the driver's read-only state readback, #1783
+# comment 7298016489 (2026-12-01): gs://odayplus-prod-20260826-tfstate/
+# oday-plus/prod/default.tfstate, sha256 6a40c3fc...dede5, serial 11, lineage
+# dc3b7dbe-bf0a-ce1e-f40e-2c4a1624b9e4, holds
+# module.runtime_foundation.google_sql_database_instance.primary
+# (oday-prod-foundation-sql), google_sql_database.app (oday),
+# google_sql_user.app (oday_app), google_secret_manager_secret.database_url
+# (oday-prod-database-url) and google_secret_manager_secret_version.database_url
+# (versions/2), and live matched. Secret version 1 is live but outside state, so
+# terraform never manages it. The empty-state contract plans prove only that
+# these blocks are unchanged; before apply the driver runs a credentialed plan
+# against that state and accepts create-only.
+#
 # Every baseline object is ABANDON on destroy: unsetting baseline_database,
 # or replacing one of these, only drops it from state. Nothing here can drop
 # the database, remove the user or destroy/disable a secret version.
