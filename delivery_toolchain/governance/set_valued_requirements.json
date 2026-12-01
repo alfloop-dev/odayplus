@@ -667,11 +667,10 @@
         {
           "name": "CDC",
           "status": "satisfied",
-          "note": "Program delivered, scoped: H07 was ruled on 2026-09-13 and PR #1340 (merge dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc, ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001) implemented it in apps/data_platform/cdc.py: change streams for orders and device_log only (SCOPED_CDC_POLICIES; thirteen collections stay batch-only), resume-token checkpoints with snapshot recovery, in-adapter redaction, soft delete plus audit tombstone, GDPR erasure, and the data_plane.cdc_staging_events / cdc_checkpoints control tables, wired as STOPPED Dagster sensors. Earlier audit trail: ODP_INT001_CDC_SOURCE_EVIDENCE_2026-09-03.md, ODP_INT001_CDC_DISPOSITION_2026-09-03.md, D20 (2026-09-08), Stage 34A PR #1258. A scoped adapter is not a live CDC verification: no stream has been opened against the real cluster, the control-table DDL has not run on the real PostgreSQL, and latency is unmeasured.",
+          "note": "Program delivered, scoped: H07 was ruled on 2026-09-13 and PR #1340 (merge dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc, ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001) implemented it in apps/data_platform/cdc.py: change streams for orders and device_log only (SCOPED_CDC_POLICIES; thirteen collections stay batch-only), resume-token checkpoints with snapshot recovery, in-adapter redaction, soft delete plus audit tombstone, GDPR erasure, and the data_plane.cdc_staging_events / cdc_checkpoints control tables, wired as STOPPED Dagster sensors. Earlier audit trail: ODP_INT001_CDC_SOURCE_EVIDENCE_2026-09-03.md, ODP_INT001_CDC_DISPOSITION_2026-09-03.md, D20 (2026-09-08), Stage 34A PR #1258. A scoped adapter is not a live CDC verification: no stream has been opened against the real cluster, the control-table DDL has not run on the real PostgreSQL, and latency is unmeasured. 2026-12-01: the owner (蔡尚志) recorded a named time-bounded waiver for live CDC verification (state DECIDED, expiry 2027-03-01); see disposition.formal_decision_ref. This waiver does not verify live CDC.",
           "disposition": {
-            "state": "BLOCKED_BY_EVIDENCE",
-            "previous_state": "OPEN",
-            "assigned_to": "Data Platform Lead",
+            "state": "DECIDED",
+            "previous_state": "BLOCKED_BY_EVIDENCE",
             "history": [
               {
                 "state": "OPEN",
@@ -688,15 +687,28 @@
                 "date": "2026-10-03",
                 "observed_ref": "1b14b276447a7778f1dad1045ced1a5bd6abe01e",
                 "source_sha": "dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc",
-                "note": "H07 ruled 2026-09-13; Stage 34B scoped adapter merged in PR #1340. Reclassified satisfied in code, blocked on live evidence."
+                "note": "H07 ruled 2026-09-13; Stage 34B scoped adapter merged in PR #1340. Reclassified satisfied in code, blocked on live evidence.",
+                "previous_state": "OPEN",
+                "assigned_to": "Data Platform Lead",
+                "evidence_needed": "Live evidence the ruled scope runs: upstream replica-set and oplog-window readback (rs.status() or db.getReplicationInfo()), the odp_cdc_reader role readback, cdc_checkpoints/cdc_staging_events DDL applied on the real PostgreSQL through the install path, and measured orders/device_log end-to-end latency against the sub-10s target from a started scoped CDC sensor.",
+                "evidence_owner": "Data Platform Lead",
+                "next_review_date": "2026-10-17",
+                "rationale": "The adapter implements every H07 decision in code with offline tests, so the member is satisfied as code. The module itself states it proves nothing about the live cluster, so the member stays blocked on live evidence and is not VERIFIED. H07 is already decided and is not asked again.",
+                "evidence_ref": "docs/evidence/human-decisions/ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001/README.md",
+                "formal_handback_ref": "docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md"
               }
             ],
+            "formal_decision_ref": "docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md#int001-cdc-waiver-2026-12-01",
+            "decider": "蔡尚志 (負責人 / Owner)",
+            "decision_date": "2026-12-01",
+            "scope": "ODP-FR-INT-001::CDC only: live CDC verification of the scoped adapter (PR #1340) is waived while every source feeds daily batch. The delivered code stays as merged and its sensors stay STOPPED. Does not cover EVENT or any other member, does not start a sensor, change credentials, infrastructure or data, and does not assert that live CDC was verified.",
+            "risk_owner": "蔡尚志 (負責人 / Owner)",
+            "expiry": "2027-03-01",
+            "reopen_trigger": "Any source needs sub-daily freshness, real live CDC evidence becomes available, or the owner revises the decision; the waiver also lapses after 2027-03-01 and the member then returns to OPEN. Any claim that CDC runs live (VERIFIED) still requires every item in evidence_needed.",
+            "decision_record": "Pantheon canonical task HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001 (archived terminal done, superseded_by ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001), activity event 2026-12-01T06:32:26Z, item (5) INT-001 CDC.",
             "evidence_needed": "Live evidence the ruled scope runs: upstream replica-set and oplog-window readback (rs.status() or db.getReplicationInfo()), the odp_cdc_reader role readback, cdc_checkpoints/cdc_staging_events DDL applied on the real PostgreSQL through the install path, and measured orders/device_log end-to-end latency against the sub-10s target from a started scoped CDC sensor.",
-            "evidence_owner": "Data Platform Lead",
-            "next_review_date": "2026-10-17",
-            "rationale": "The adapter implements every H07 decision in code with offline tests, so the member is satisfied as code. The module itself states it proves nothing about the live cluster, so the member stays blocked on live evidence and is not VERIFIED. H07 is already decided and is not asked again.",
             "evidence_ref": "docs/evidence/human-decisions/ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001/README.md",
-            "formal_handback_ref": "docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md"
+            "rationale": "Owner ruling 2026-12-01: all sources are daily batch, so CDC is not applicable until a source needs sub-daily freshness; the time-bounded waiver records that. The scoped adapter remains satisfied as code (PR #1340) and has no live receipt, so the member is not VERIFIED. The 2026-10-03 BLOCKED_BY_EVIDENCE record is kept in history and its live evidence list stays required for any live claim."
           },
           "evidence": "apps/data_platform/cdc.py::ScopedCdcAdapter"
         }

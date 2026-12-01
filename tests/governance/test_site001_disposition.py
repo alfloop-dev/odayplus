@@ -132,7 +132,8 @@ def test_no_synthetic_wiring_in_sitescore_or_simulator() -> None:
 
 
 def test_overall_governance_checker_passes_with_live_manifest() -> None:
-    failures, tally = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 9, 3))
+    # The INT-001 CDC waiver is dated 2026-12-01; earlier dates would see it as future-dated.
+    failures, tally = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 1))
     assert failures == [], f"Governance checks failed with errors: {[f.describe() for f in failures]}"
     assert tally["requirements"] >= 6
     assert tally["dispositions"]["BLOCKED_BY_EVIDENCE"] >= 3
