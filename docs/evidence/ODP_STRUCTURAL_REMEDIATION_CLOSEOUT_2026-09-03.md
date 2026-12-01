@@ -12,11 +12,11 @@
 | 狀態 | 項數 | 項目 |
 |---|---:|---|
 | `VERIFIED` | 11 | 1、2、4、5、6、9、13、14、16、17、18 |
-| `DECIDED`（引用正式裁決） | 3 | 10、15、19 |
+| `DECIDED`（引用正式裁決） | 1 | 19 |
 | `BLOCKED_BY_EVIDENCE` | 3 | 3（AVM 折舊 runtime 綁定）、7（Prediction Drift production 收據）、20（SHARED-008 與四條 NFR） |
-| `OPEN` | 3 | 8（`root_cause` 裁決 §8 未定）、11（#1802／#1803 未合併）、12（#1804 未合併） |
+| `OPEN` | 5 | 8（`root_cause` 裁決 §8 未定）、10（`ODP-SHARED001-DURABLE-ATOMIC-261201` 未完成）、11（#1802／#1803 未合併）、12（#1804 未合併）、15（`ODP-INT001-CDC-WAIVER-261201` 未合併；`EVENT` 仍缺證據） |
 
-第 3、7、8 項不在 2026-12-01 指派時已知的三張未合併 PR 之內，是本次逐項對帳新發現仍未關閉的項目；它們沒有被 2026-12-01 負責人裁決涵蓋，本文件不代為裁決或豁免。
+第 3、7、8、10、15 項不在 2026-12-01 指派時已知的三張未合併 PR（#1802／#1803／#1804）之內。第 10、15 項已有 2026-12-01 負責人正式裁決，但工程與治理清冊尚未跟上，各由具名 task 處理；第 3、7、8 項沒有被 2026-12-01 負責人裁決涵蓋，本文件不代為裁決或豁免。
 
 NetPlan production solve → Operator UI → approval receipt E2E 與四類 governance／DB 閘在凍結 SHA 為綠（見「凍結 SHA 上的閘」）；這兩項驗收已滿足，但不改變上表的未結項目。
 
@@ -37,14 +37,14 @@ NetPlan production solve → Operator UI → approval receipt E2E 與四類 gove
 | 5 | canonical model 其餘五個 | `VERIFIED` | 與第 1 項同一 task、同一答案（計畫第 3 批不可拆） | #1327（同第 1 項） | 同第 1 項；`check_measurement_defaults` 不再有 `shared/domain/models.py::` 條目 |
 | 6 | 三份租戶檢查的 `PLATFORM_ADMIN` 不一致 | `VERIFIED` | `ODP-TENANT-PLATFORM-ADMIN-FAILCLOSED-001`：fail closed 統一 | #1164 `541eb1fe2d` → `b678c18f20` | `tests/security/test_tenant_isolation_guard.py`、`tests/integration/test_market_data_facade.py` |
 | 7 | Prediction Drift（`LH-005`） | `BLOCKED_BY_EVIDENCE` | `ODP-LH-PREDICTION-DRIFT-001` 程式與 worker 接線已合併；登錄表 §4.6 與 manifest `ODP-FR-LH-005/PREDICTION_DRIFT` 仍為 `BLOCKED_BY_EVIDENCE`：缺對 PRODUCTION alias 模型、真實 reference／current snapshot 與受治理 DecisionPolicy 執行 `monitor_prediction_drift` 並讀回 `MonitoringEvaluation` 的 production 收據（evidence owner：ML Monitoring Lead；登錄的 next review 2026-10-17 已過） | #1154 `0cbc5330f6` → `a7f7b7d9d1` | `modules/learninghub/tests/test_prediction_drift.py`（離線正反兩向；不是 production 收據） |
-| 8 | `root_cause` 無生產者（`FCT-004`） | `OPEN` | `ODP-FCT-ROOT-CAUSE-CONTRACT-001` 已把欄位標為 `RESERVED (unproduced)`；登錄表 §4.8 為 `IMPLEMENTATION_READY`（Wave 5+），並明載原待裁決清單 §8「保留或刪除」仍為 `OPEN`。未有正式 amendment／waiver | #1155 `ee05af41b8` → `ec662b2ad3` | `tests/contract/test_root_cause_contract_disposition.py` |
+| 8 | `root_cause` 無生產者（`FCT-004`） | `OPEN` | `ODP-FCT-ROOT-CAUSE-CONTRACT-001` 已把欄位標為 `RESERVED (unproduced)`。凍結 SHA 另含 `61ae630c4`（`ODP-OPERATOR-R7-PARITY-INTEGRATION-001`）導入的 `ScopedDiagnosticEvidenceReader`：只保留不可變診斷事實，域層拒絕填 `cause_candidates`，Store Ops 讀取回 `ROOT_CAUSE_CANDIDATE_UNPRODUCED`，與 `RESERVED (unproduced)` 一致，不是根因推導。登錄表 §4.8 為 `IMPLEMENTATION_READY`（Wave 5+），並明載原待裁決清單 §8「保留或刪除」仍為 `OPEN`；治理未收到正式 amendment／waiver | #1155 `ee05af41b8` → `ec662b2ad3` | `tests/contract/test_root_cause_contract_disposition.py`、`tests/integration/test_forecastops_root_cause_evidence.py`（本機 37 passed，見下） |
 | 9 | 人工校正無寫入路徑（`INT-006`） | `VERIFIED` | `ODP-INT-MANUAL-CORRECTION-AUDIT-001`：寫入路徑連同稽核 | #1175 `f02960fa81` → `0b3e1987d4` | `tests/contract/test_manual_correction_contract.py`、`tests/integration/test_manual_correction_persistence.py`（不在 `requires_live_env` selector 內，本文件未單獨證實其 CI job） |
-| 10 | `PARTIAL` 無生產者（`SHARED-001`） | `DECIDED` | 2026-12-01 負責人正式修訂：per-item partial 只限既有批次匯入路徑（XLSX／207 multi-status），durable `JobStatus` job 維持 all-or-nothing 加重試（見「2026-12-01 負責人裁決」）。前置 `ODP-JOB-PARTIAL-DISPOSITION-001` 已合併。**repo 內登錄表 §4.5 與 manifest 仍為 `BLOCKED_BY_EVIDENCE`，尚未依此修訂對帳**（非本任務 owned path） | #1319 `4298fc1527` → `a8c25a70fe` | `tests/governance/test_job_partial_disposition.py`；裁決記錄見下 |
+| 10 | `PARTIAL` 無生產者（`SHARED-001`） | `OPEN` | 裁決：2026-12-01 負責人正式修訂（`DECIDED`）—— per-item partial 只限既有批次匯入路徑（XLSX／207 multi-status），durable `JobStatus` job 維持 all-or-nothing 加重試（見「2026-12-01 負責人裁決」）。工程現況與修訂不符：現行 `/api/v1/jobs` → default worker registry → `apps/worker/oday_worker/handlers.py::handle_batch_listing_intake` 仍逐列 commit 並寫 durable `PARTIAL`（`ODP-DURABLE-PARTIAL-IMPL-001` PR #1285 `91dd050ad1`），因此既不能寫「無 producer」，也不能寫「已符合 all-or-nothing」。修正由 `ODP-SHARED001-DURABLE-ATOMIC-261201`（2026-12-01 編製時 `todo`，未有 PR）處理；XLSX／207 路徑保留。repo 內登錄表 §4.5 與 manifest 仍為 `BLOCKED_BY_EVIDENCE` | #1319 `4298fc1527` → `a8c25a70fe`（disposition）；#1285 `91dd050ad1`（現行 durable PARTIAL） | `tests/governance/test_job_partial_disposition.py`；裁決記錄見下 |
 | 11 | `SITE-001` Brand Transfer／Format Conversion | `OPEN` | 2026-12-01 負責人裁決為「以標明 SIMULATED 的輸入實作」，不是 waiver。實作未合併：Brand Transfer = `ODP-BRAND-TRANSFER-IMPLEMENTATION-001` PR [#1802](https://github.com/alfloop-dev/odayplus/pull/1802)（OPEN，review_approved，merge 排隊中）；Format Conversion = `ODP-FORMAT-CONVERSION-IMPLEMENTATION-001` PR [#1803](https://github.com/alfloop-dev/odayplus/pull/1803)（OPEN，in_progress）。manifest 兩成員仍 `absent`／`BLOCKED_BY_EVIDENCE` | 前置 #1316 `1e0f00b37c` → `ec36073c48`（disposition） | `tests/governance/test_site001_disposition.py`（只驗目前缺口形狀） |
 | 12 | `NET-002` 租約限制 | `OPEN` | LEASE：2026-12-01 負責人裁決為以 3–5 家試點門市 SIMULATED 租約實作；`ODP-NET002-LEASE-IMPLEMENTATION-001` PR [#1804](https://github.com/alfloop-dev/odayplus/pull/1804)（OPEN，in_progress）。SEQUENCING 已在 manifest 為 `DECIDED`（登錄表 §4.1 正式 waiver），不影響本項仍 `OPEN` | 前置 #1321 `a04010cde2` → `8247088456`（disposition） | `tests/integration/test_net002_lease_disposition.py`（只驗目前缺口形狀） |
 | 13 | `HZ-006` 熱區合併／拆分 | `VERIFIED` | `ODP-HZ006-MERGE-SPLIT-IMPLEMENTATION-001` | #1170 `eed8d51bb8` → `0585dd4997` | `tests/models/test_heatzone_merge_split.py`、`tests/integration/test_heatzone_composition_api.py`、`tests/ops/test_heatzone_composition_migration.py` |
 | 14 | `PRICE-006` Bandit + Gate | `VERIFIED` | `ODP-PRICE006-BANDIT-GATED-001`：bandit 與 gate 同批 | #1179 `470f495d95` → `282a88fb88` | `tests/integration/test_priceops_bandit_gating.py`、`tests/unit/test_pricing_bandit.py`、`tests/contract/test_price_exploration_gate_schema.py` |
-| 15 | `INT-001` CDC 接入 | `DECIDED` | 2026-12-01 負責人具期限 waiver（到 2027-03-01）：來源為每日批次，在有來源需要 sub-daily freshness 前 CDC 不適用。前置 `ODP-INT001-CDC-DISPOSITION-001` 已合併；scoped adapter（#1340）已在 repo 但維持 `STOPPED`。**登錄表 §4.7 與 manifest 的 `EVENT`、`CDC` 兩成員仍為 `BLOCKED_BY_EVIDENCE`，尚未對帳**；裁決文字只點名 CDC，`EVENT`（同一 `device_log` change stream 路徑）是否一併涵蓋，需在登錄表對帳時由負責人確認 | #1317 `fa9cfb4a36` → `062dd0075b` | `tests/integration/test_int001_cdc_disposition.py`；裁決記錄見下 |
+| 15 | `INT-001` CDC 接入 | `OPEN` | 裁決：2026-12-01 負責人具期限 waiver（到 2027-03-01，`DECIDED`）——來源為每日批次，在有來源需要 sub-daily freshness 前 CDC 不適用。寫回既有治理清冊由 `ODP-INT001-CDC-WAIVER-261201`（2026-12-01 編製時 `in_progress`，未合併）處理；在此之前登錄表 §4.7 與 manifest 的 `CDC` 仍為 `BLOCKED_BY_EVIDENCE`。`EVENT` 成員不在此 waiver 內，依原證據維持 `BLOCKED_BY_EVIDENCE`（scoped sensor `STOPPED`、機台事件 lifecycle 欄位與 live 實測仍缺）。前置 `ODP-INT001-CDC-DISPOSITION-001` 已合併；scoped adapter（#1340）已在 repo | #1317 `fa9cfb4a36` → `062dd0075b` | `tests/integration/test_int001_cdc_disposition.py`；裁決記錄見下 |
 | 16 | `INTV-006` Adjust | `VERIFIED` | `ODP-INTV006-ADJUST-WORKFLOW-001`：stop-plus-recreate 與 lineage；營運實務由負責人 2026-10-09 確認（#1446 收據） | #1159 `ccb7c34d96` → `ea7b6cae2d` | `tests/integration/test_intervention_workflow.py`、`tests/governance/test_remediation_truth_reconciliation.py` |
 | 17 | `LH-003` Backtest 發布閘 | `VERIFIED` | `ODP-LH003-BACKTEST-RELEASE-GATE-001` | #1165 `d3e344353a` → `ce7a3fadd7` | `modules/learninghub/tests/test_backtest_release_gate.py`、`tests/ops/test_backtest_migration.py` |
 | 18 | `OPS-002` 留言 | `VERIFIED` | `ODP-OPS002-DECISION-COMMENTS-001` | #1158 `c1371572af` → `54e8c8f37d` | `tests/integration/test_operator_comments_api.py`、`apps/web/features/operator/__tests__/DecisionCommentsPanel.test.tsx` |
@@ -84,7 +84,7 @@ repo 內的 [`requirement-disposition-approval-receipt.json`](human-decisions/HU
 
 ### 本機重跑（凍結 SHA，`uv run --frozen`，Python 3.12）
 
-2026-12-01T13:43:03Z–13:56:29Z，`git rev-parse HEAD` = `206dca5b850487a4935b4476d3b4ddadcc87cf6f`，worktree 無修改。結果以各命令自身 exit code 與 JUnit 為準；JUnit 只存在執行機 `/tmp`，未提交，sha256 供同機比對。
+主批次 2026-12-01T13:43:03Z–13:56:29Z，PostGIS 重跑與第 8 項於其後同日補跑；`git rev-parse HEAD` = `206dca5b850487a4935b4476d3b4ddadcc87cf6f`，執行時 worktree 除本文件外無修改。結果以各命令自身 exit code 與 JUnit 為準；JUnit 只存在執行機 `/tmp`，未提交，sha256 供同機比對。
 
 | 命令 | exit | 結果 |
 |---|---:|---|
@@ -94,6 +94,7 @@ repo 內的 [`requirement-disposition-approval-receipt.json`](human-decisions/HU
 | `pytest -q delivery_toolchain/governance/test_check_measurement_defaults.py delivery_toolchain/governance/test_check_requirement_members.py delivery_toolchain/governance/test_generate_vocabularies.py` | 0 | 136 tests、0 failure（JUnit sha256 `64f2da7c…70b6`） |
 | `pytest -q tests/integration/test_netplan_disclosure_ui_e2e.py tests/governance/test_netplan_disclosure_policy.py tests/integration/test_netplan_hard_constraints.py tests/integration/test_netplan_production_constraints.py` | 0 | 77 tests、0 failure（JUnit sha256 `f1bd696b…c1fe05`） |
 | 各項 regression：依上表 selector 選出的 21 個非 web 檔（見下方完整命令） | 1 | 408 tests、405 passed、3 failed；3 支皆為 `tests/integration/test_avm_valuation.py::test_postgresql_durable_avm_repository_*`，錯誤 `extension "postgis" is not available`（本機內建 pgserver 無 PostGIS）（JUnit sha256 `75988561…edfc74b`） |
+| `pytest -q tests/contract/test_root_cause_contract_disposition.py tests/integration/test_forecastops_root_cause_evidence.py`（第 8 項） | 0 | 37 tests、0 failure（JUnit sha256 `e8a54668…f732159`） |
 | 同 3 支，`env INTAKE_TEST_DATABASE_URL=<本機 postgis/postgis:16-3.5 容器>` | 0 | 3 tests、0 failure（JUnit sha256 `21c5c093…d4be9d`）；3 支皆為 `requires_live_env`，亦在 hosted `product-db` step 的 selector 內 |
 
 各項 regression 完整命令：
@@ -127,7 +128,7 @@ uv run --frozen pytest -q \
 
 ## 未完成、未驗證或不在本任務範圍
 
-1. 第 3、7、20 項缺 production／runtime 收據；第 8 項缺正式裁決；第 11、12 項的實作 PR #1802／#1803／#1804 未合併。任一項未關閉前，本 ledger 不得改寫為全案完成。
-2. 第 10、15 項的 2026-12-01 裁決尚未對帳進 `docs/governance/ODP_REQUIREMENT_DISPOSITIONS.md` 與 `delivery_toolchain/governance/set_valued_requirements.json`（兩者仍為 `BLOCKED_BY_EVIDENCE`）。本任務 owned path 只有本文件，未改動登錄表或 manifest。
+1. 第 3、7、20 項缺 production／runtime 收據；第 8 項缺正式裁決；第 10 項待 `ODP-SHARED001-DURABLE-ATOMIC-261201` 讓 durable job 符合修訂；第 15 項待 `ODP-INT001-CDC-WAIVER-261201` 寫回清冊，且 `EVENT` 仍缺證據；第 11、12 項的實作 PR #1802／#1803／#1804 未合併。任一項未關閉前，本 ledger 不得改寫為全案完成。
+2. 第 10、15 項的 2026-12-01 裁決尚未對帳進 `docs/governance/ODP_REQUIREMENT_DISPOSITIONS.md` 與 `delivery_toolchain/governance/set_valued_requirements.json`（兩者仍為 `BLOCKED_BY_EVIDENCE`）。本任務 owned path 只有本文件，未改動登錄表或 manifest；寫回由上列 task 處理。
 3. `measurement_default_exemptions.json` 剩下的 5 筆是 migration 000004 的歷史 DDL 條目，全部 `expires: 2027-01-31`；屆時 `check_measurement_defaults` 會因過期豁免失敗，需在到期前決定處理方式。
 4. 本文件未執行 staging／production 部署、未讀取 GCP runtime，也未改動 GitHub 設定；第 19 項的 ruleset 只做唯讀讀回。
