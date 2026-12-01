@@ -906,6 +906,68 @@ def test_conversion_ramp_curve_without_multipliers_is_rejected_not_greenfield(
     assert greenfield.monthly_multipliers == (0.40, 0.55, 0.70, 0.82, 0.90, 0.96, 1.00)
 
 
+@pytest.mark.parametrize(
+    "bad_multipliers",
+    [(), (float("nan"),), (float("inf"), 1.0), (0.65, -0.1, 1.0), (True,), ("0.5",)],
+    ids=["empty", "nan", "inf", "negative", "bool", "str"],
+)
+def test_conversion_ramp_override_uses_shared_curve_rule_not_padding(
+    bad_multipliers: tuple,
+) -> None:
+    """Service override and direct simulator input obey the registry curve rule.
+
+    Official SIMULATED bundle case 1 (SIMULATED inputs only; not real-data
+    validation). An invalid curve with the event's ramp_curve_id must be
+    rejected exactly like ``register_ramp_curve``; it must never be padded to
+    1.0 and reported as fully quantified.
+    """
+    bundle = load_conversion_bundle(SIMULATED_BUNDLE_PATH)
+    event = _official_case1_event_with_downtime(0)
+    service = FormatConversionService(
+        InMemoryFormatConversionRepository(), format_registry=synthetic_g2_registry()
+    )
+    for curve in bundle.ramp_curves:
+        service.register_ramp_curve(curve)
+    params = _flagship_operating_params()
+    bad = RampCurveSpec(
+        spec_id=event.ramp_curve_id,
+        version="1",
+        monthly_multipliers=bad_multipliers,
+    )
+
+    with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_INVALID"):
+        service.register_ramp_curve(bad)
+    with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_INVALID"):
+        service.simulate_event(event, params, conversion_ramp_spec=bad)
+
+    direct_input = ConversionSimulationInput.from_event(
+        event,
+        target_format_spec=service.format_registry.get(event.to_format_code),
+        operating_params=params,
+        conversion_ramp_spec=bad,
+    )
+    with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_INVALID"):
+        SiteEconomicsSimulator().simulate_conversion(direct_input)
+    # A curve supplied without a ramp_curve_id is still checked, not silently used.
+    with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_INVALID"):
+        SiteEconomicsSimulator().simulate_conversion(replace(direct_input, ramp_curve_id=None))
+
+    # Valid override with the same id and the existing id check are unchanged.
+    registered = service.ramp_registry.get(event.ramp_curve_id)
+    baseline = service.simulate_event(event, params)
+    override = service.simulate_event(event, params, conversion_ramp_spec=registered)
+    assert baseline.is_fully_quantified is True
+    assert [m.ramp_multiplier for m in override.monthly_schedule[:4]] == pytest.approx(
+        [0.65, 0.80, 0.92, 1.00]
+    )
+    assert override.year1_net_unlevered_cash_flow == pytest.approx(
+        baseline.year1_net_unlevered_cash_flow
+    )
+    mismatched = replace(registered, spec_id="CONV-RAMP-OTHER-SIM-V1")
+    with pytest.raises(ValueError, match="CONVERSION_RAMP_ID_MISMATCH"):
+        service.simulate_event(event, params, conversion_ramp_spec=mismatched)
+
+
 # ---------------------------------------------------------------------------
 # Validation, Format Registry, Trust Boundaries & Migration Contract Tests
 # ---------------------------------------------------------------------------

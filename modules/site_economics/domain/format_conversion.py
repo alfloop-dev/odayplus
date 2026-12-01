@@ -639,7 +639,7 @@ def validate_format_conversion_event(
         ) from exc
 
 
-def _validate_conversion_ramp_curve(curve: Any) -> str:
+def validate_conversion_ramp_curve(curve: Any) -> str:
     """Validate an explicit conversion ramp curve and return its ``spec_id``."""
     if not isinstance(curve, RampCurveSpec):
         raise FormatConversionValidationError(
@@ -689,7 +689,7 @@ def parse_conversion_ramp_curve(data: Any) -> RampCurveSpec:
         version=version,
         monthly_multipliers=tuple(raw_multipliers),
     )
-    _validate_conversion_ramp_curve(curve)
+    validate_conversion_ramp_curve(curve)
     return RampCurveSpec(
         spec_id=spec_id,
         version=version,
@@ -711,7 +711,7 @@ class ConversionRampCurveRegistry:
             self.register(curve)
 
     def register(self, curve: RampCurveSpec) -> None:
-        spec_id = _validate_conversion_ramp_curve(curve)
+        spec_id = validate_conversion_ramp_curve(curve)
         existing = self._curves.get(spec_id)
         if existing is not None:
             if existing != curve:

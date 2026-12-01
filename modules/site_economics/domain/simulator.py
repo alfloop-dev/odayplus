@@ -11,7 +11,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from modules.site_economics.domain.format_conversion import FormatConversionEvent
+from modules.site_economics.domain.format_conversion import (
+    FormatConversionEvent,
+    validate_conversion_ramp_curve,
+)
 from modules.site_economics.domain.formats import (
     DEFAULT_FORMAT_REGISTRY,
     TargetFormatSpec,
@@ -970,6 +973,12 @@ class SiteEconomicsSimulator:
             type(conv_input.ramp_months) is not int or conv_input.ramp_months < 0
         ):
             raise ValueError("ramp_months must be None or an integer >= 0")
+
+        # Every conversion ramp curve reaching the calculation (registry lookup,
+        # service override or a direct ConversionSimulationInput) passes the same
+        # shared curve rule as the registry; missing multipliers are never padded.
+        if conv_input.conversion_ramp_spec is not None:
+            validate_conversion_ramp_curve(conv_input.conversion_ramp_spec)
 
         if conv_input.ramp_curve_id is not None:
             if (
