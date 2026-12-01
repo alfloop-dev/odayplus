@@ -37,6 +37,7 @@ export type CanonicalBuilder = {
     entity_id: string; action: NetPlanAction; expected_gross_margin: number;
     budget_cost: number; risk_score: number; capacity_delta: number;
     source_snapshot_ids: string[]; notes: string[];
+    lease_admissibility?: { status: string; is_simulated: boolean; reason: string } | null;
   }[]>;
   statusHistory: { from_status: string; to_status: string; actor: string; reason: string; occurred_at: string }[];
   modelVersion: string; featureVersion: string; solverVersion: string; policyVersion: string;
@@ -79,7 +80,9 @@ export function isCanonicalBuilder(x: unknown): x is CanonicalBuilder {
   return Object.keys(x.optionsByEntity).length > 0 && Object.entries(x.optionsByEntity).every(([id, options]) => Array.isArray(options) && options.length > 0
     && options.every(o => object(o) && o.entity_id === id && NETPLAN_ACTIONS.includes(o.action as NetPlanAction)
       && ["expected_gross_margin", "budget_cost", "risk_score", "capacity_delta"].every(k => finite(o[k]))
-      && strings(o.source_snapshot_ids) && strings(o.notes)));
+      && strings(o.source_snapshot_ids) && strings(o.notes)
+      && (o.lease_admissibility == null || (object(o.lease_admissibility)
+        && typeof o.lease_admissibility.status === "string" && typeof o.lease_admissibility.is_simulated === "boolean"))));
 }
 
 export function isLifecycleState(value: unknown, scenarioId: string): value is LifecycleState {

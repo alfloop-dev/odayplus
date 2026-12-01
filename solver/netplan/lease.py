@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -385,6 +385,32 @@ class LeaseDataset:
     dataset_id: str = ""
     is_simulated: bool = False
 
+    def __post_init__(self) -> None:
+        _require_bool(self.is_simulated, field_name="is_simulated")
+        if not self.is_simulated:
+            return
+        # A dataset declared SIMULATED marks every record it carries. Rows are
+        # persisted and re-read individually, so the flag has to live on each
+        # row or a simulated input would read back as authoritative evidence.
+        object.__setattr__(
+            self,
+            "existing_stores",
+            tuple(
+                contract
+                if contract.is_simulated
+                else replace(contract, is_simulated=True)
+                for contract in self.existing_stores
+            ),
+        )
+        object.__setattr__(
+            self,
+            "candidate_sites",
+            tuple(
+                terms if terms.is_simulated else replace(terms, is_simulated=True)
+                for terms in self.candidate_sites
+            ),
+        )
+
     @property
     def stores_by_id(self) -> dict[str, StoreLeaseContract]:
         return {contract.store_id: contract for contract in self.existing_stores}
@@ -420,13 +446,24 @@ def parse_lease_dataset(payload: Mapping[str, Any]) -> LeaseDataset:
     raw_stores = payload.get("existing_stores", ())
     raw_candidates = payload.get("candidate_sites", ())
 
+    def _row_simulated(item: Mapping[str, Any], *, record_id: str) -> bool:
+        row_flag = _require_bool(
+            item.get("is_simulated", dataset_simulated), field_name="is_simulated"
+        )
+        if dataset_simulated and not row_flag:
+            raise ValueError(
+                f"lease record {record_id!r} declares is_simulated=false inside a "
+                "dataset declared is_simulated=true; a simulated dataset cannot "
+                "carry authoritative rows"
+            )
+        return row_flag
+
     stores = tuple(
         StoreLeaseContract.from_mapping(
             {
                 **dict(item),
-                "is_simulated": _require_bool(
-                    item.get("is_simulated", dataset_simulated),
-                    field_name="is_simulated",
+                "is_simulated": _row_simulated(
+                    item, record_id=str(item.get("store_id", "?"))
                 ),
             }
         )
@@ -436,9 +473,8 @@ def parse_lease_dataset(payload: Mapping[str, Any]) -> LeaseDataset:
         CandidateSiteLeaseTerms.from_mapping(
             {
                 **dict(item),
-                "is_simulated": _require_bool(
-                    item.get("is_simulated", dataset_simulated),
-                    field_name="is_simulated",
+                "is_simulated": _row_simulated(
+                    item, record_id=str(item.get("candidate_site_id", "?"))
                 ),
             }
         )
@@ -1036,7 +1072,15 @@ class LeaseAdmissibilityChecker:
                 evaluation_date + timedelta(days=source.break_notice_months * 30),
             )
 
-        if dest.available_to is not None and source_exit_date > dest.available_to:
+        # Destination handover (acquisition / move-in) date: the earliest day
+        # the site can be taken over and not before the evaluation date. The
+        # candidate-side check above already proved this falls inside the
+        # destination availability window [available_from, available_to];
+        # available_to is the landlord's listing cut-off (field dictionary
+        # section 3), not a bound on when the *source* lease ends, so the source
+        # exit date is checked only against the overlap cap below.
+        handover_date = max(dest.available_from, evaluation_date)
+        if dest.available_to is not None and handover_date > dest.available_to:
             return LeaseAdmissibilityResult(
                 entity_id=pair_id,
                 action=NetworkAction.MOVE,
@@ -1045,14 +1089,14 @@ class LeaseAdmissibilityChecker:
                 adjusted_budget_cost=None,
                 overlap_window_days=None,
                 reason=(
-                    f"Source exit date ({source_exit_date.isoformat()}) falls after destination "
-                    f"available_to ({dest.available_to.isoformat()})."
+                    f"Destination handover date ({handover_date.isoformat()}) falls after "
+                    f"destination available_to ({dest.available_to.isoformat()})."
                 ),
                 evidence_snapshot_id=combined_snap,
                 is_simulated=combined_sim,
             )
 
-        overlap_days = max(0, (source_exit_date - dest.available_from).days)
+        overlap_days = max(0, (source_exit_date - handover_date).days)
         if overlap_days > overlap_cap:
             return LeaseAdmissibilityResult(
                 entity_id=pair_id,
@@ -1063,7 +1107,7 @@ class LeaseAdmissibilityChecker:
                 overlap_window_days=overlap_days,
                 reason=(
                     f"MOVE overlap window ({overlap_days} days between handover "
-                    f"{dest.available_from.isoformat()} and exit {source_exit_date.isoformat()}) "
+                    f"{handover_date.isoformat()} and exit {source_exit_date.isoformat()}) "
                     f"exceeds max_overlap_days ({overlap_cap})."
                 ),
                 evidence_snapshot_id=combined_snap,
@@ -1100,7 +1144,9 @@ class LeaseAdmissibilityChecker:
             adjusted_budget_cost=adjusted_budget_cost,
             overlap_window_days=overlap_days,
             reason=(
-                f"Dual-side MOVE admissible (overlap={overlap_days}d, grace={dest.fitout_grace_days}d, "
+                f"Dual-side MOVE admissible (handover={handover_date.isoformat()}, "
+                f"exit={source_exit_date.isoformat()}, "
+                f"overlap={overlap_days}d, grace={dest.fitout_grace_days}d, "
                 f"penalty={source.early_termination_penalty:.2f}, "
                 f"restoration={source.restoration_cost_estimate:.2f}, "
                 f"deposit={dest.security_deposit:.2f}, "

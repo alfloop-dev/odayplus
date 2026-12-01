@@ -1525,3 +1525,547 @@ class TestReviewRegressionsR1ToR5:
         diag_codes_lease = [d.violated_constraint for d in mip_lease.diagnostics]
         assert "DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY" in diag_codes_lease
         assert "max_budget" not in diag_codes_lease
+
+
+class TestReviewRegressionsR6ToR10:
+    """Second-round review findings (R6-R10). All lease inputs are SIMULATED pilot data."""
+
+    @staticmethod
+    def _tpe_store(**overrides) -> ExistingStoreInput:
+        values = {
+            "store_id": "STR-TPE-001",
+            "baseline_gross_margin": 1_000.0,
+            "improve_gross_margin_uplift": 50.0,
+            "improve_cost": 7_000.0,
+            "move_gross_margin_uplift": 300.0,
+            "move_cost": 50_000.0,
+            "exit_cost": 5_000.0,
+            "source_snapshot_ids": ("store-tpe-001",),
+            "move_destination_site_id": "CND-TPE-NORTH-01",
+        }
+        values.update(overrides)
+        return ExistingStoreInput(**values)
+
+    @staticmethod
+    def _north_site() -> CandidateSiteInput:
+        return CandidateSiteInput(
+            candidate_site_id="CND-TPE-NORTH-01",
+            expected_gross_margin=300.0,
+            open_cost=150_000.0,
+            risk_score=0.2,
+            source_snapshot_ids=("cand-tpe-north-01",),
+        )
+
+    @staticmethod
+    def _exit_option(scenario: NetPlanScenario) -> ActionOption:
+        return next(
+            option
+            for option in scenario.options_by_entity["STR-TPE-001"]
+            if option.action is NetworkAction.EXIT
+        )
+
+    def test_r6_lease_toggle_restores_original_costs_service_durable_and_http(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """R6: enable->disable lease enforcement restores every pre-lease option cost exactly."""
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        tenant_id = "tenant-r6"
+        engine = SqliteEngine(tmp_path / "r6_toggle.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        service = NetPlanService(repository=repo, runtime_mode="dev")
+        service.load_lease_dataset(tenant_id, PILOT_LEASE_DATASET_PATH)
+
+        off = NetPlanConstraints(max_budget=100.0, min_action_counts={NetworkAction.EXIT: 1})
+        on = replace(off, enforce_lease_admissibility=True)
+
+        # Exact reviewer repro: exit_cost=5000, budget=100, min EXIT=1.
+        scenario = service.create_scenario(
+            tenant_id=tenant_id,
+            scenario_name="R6 toggle",
+            planning_horizon=HORIZON,
+            constraints=off,
+            existing_stores=(self._tpe_store(),),
+            candidate_sites=(self._north_site(),),
+            correlation_id="corr-r6",
+        )
+        original_options = scenario.options_by_entity
+        assert self._exit_option(scenario).budget_cost == 5_000.0
+        assert service.solve(scenario.scenario_id).result.solver_status == STATUS_INFEASIBLE
+
+        enabled = service.update_scenario(scenario.scenario_id, constraints=on)
+        exit_on = self._exit_option(enabled)
+        assert exit_on.budget_cost == 390_000.0  # simulated penalty 240000 + restoration 150000
+        assert exit_on.lease_admissibility is not None
+        assert exit_on.lease_admissibility.base_budget_cost == 5_000.0
+        # Every evaluated option records the exact pre-lease cost it replaced.
+        for entity_id, options in enabled.options_by_entity.items():
+            for before, after in zip(original_options[entity_id], options, strict=True):
+                assert after.lease_admissibility is not None
+                assert after.lease_admissibility.base_budget_cost == before.budget_cost
+
+        # Durable roundtrip keeps base_budget_cost on the persisted evaluation.
+        reread = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            scenario.scenario_id
+        )
+        assert reread is not None
+        assert self._exit_option(reread).lease_admissibility.base_budget_cost == 5_000.0
+
+        # Toggle twice: costs never drift (5000 -> 390000 -> 5000 -> 390000 -> 5000).
+        for _ in range(2):
+            disabled = service.update_scenario(scenario.scenario_id, constraints=off)
+            assert disabled.options_by_entity == original_options
+            assert self._exit_option(disabled).budget_cost == 5_000.0
+            assert service.solve(scenario.scenario_id).result.solver_status == STATUS_INFEASIBLE
+            re_enabled = service.update_scenario(scenario.scenario_id, constraints=on)
+            assert self._exit_option(re_enabled).budget_cost == 390_000.0
+        disabled = service.update_scenario(scenario.scenario_id, constraints=off)
+        reread = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            scenario.scenario_id
+        )
+        assert reread is not None
+        assert reread.options_by_entity == original_options
+        assert self._exit_option(reread).budget_cost == 5_000.0
+
+        # HTTP PUT toggle on the same durable repository.
+        client = TestClient(
+            create_app(netplan_repository=repo),
+            headers=auth_headers(Role.EXECUTIVE),
+        )
+        create_resp = client.post(
+            "/api/v1/netplan/scenarios",
+            json={
+                "tenant_id": tenant_id,
+                "scenario_name": "R6 HTTP toggle",
+                "planning_horizon": HORIZON,
+                "constraints": {"max_budget": 100.0, "min_action_counts": {"EXIT": 1}},
+                "existing_stores": [
+                    {
+                        "store_id": "STR-TPE-001",
+                        "baseline_gross_margin": 1_000.0,
+                        "exit_cost": 5_000.0,
+                        "source_snapshot_ids": ["store-tpe-001"],
+                    }
+                ],
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        api_id = create_resp.json()["scenario_id"]
+
+        def _http_exit(payload: dict) -> dict:
+            return next(
+                opt
+                for opt in payload["options_by_entity"]["STR-TPE-001"]
+                if opt["action"] == "EXIT"
+            )
+
+        put_on = client.put(
+            f"/api/v1/netplan/scenarios/{api_id}",
+            json={
+                "constraints": {
+                    "max_budget": 100.0,
+                    "min_action_counts": {"EXIT": 1},
+                    "enforce_lease_admissibility": True,
+                }
+            },
+        )
+        assert put_on.status_code == 200, put_on.text
+        assert _http_exit(put_on.json())["budget_cost"] == 390_000.0
+        assert _http_exit(put_on.json())["lease_admissibility"]["base_budget_cost"] == 5_000.0
+
+        put_off = client.put(
+            f"/api/v1/netplan/scenarios/{api_id}",
+            json={"constraints": {"max_budget": 100.0, "min_action_counts": {"EXIT": 1}}},
+        )
+        assert put_off.status_code == 200, put_off.text
+        http_exit_off = _http_exit(put_off.json())
+        assert http_exit_off["budget_cost"] == 5_000.0
+        assert "lease_admissibility" not in http_exit_off
+        solve_off = client.post(f"/api/v1/netplan/scenarios/{api_id}/solve", json={})
+        assert solve_off.status_code == 200, solve_off.text
+        assert solve_off.json()["result"]["solver_status"] == STATUS_INFEASIBLE
+        engine.close()
+
+    def test_r6_strip_refuses_to_invent_cost_when_base_was_not_recorded(self) -> None:
+        """R6: a lease evaluation without base_budget_cost cannot be stripped to a guessed 0.0."""
+        from modules.netplan.domain.planning import strip_lease_admissibility_from_options
+
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        options = build_scenario_options(
+            existing_stores=(self._tpe_store(),),
+            store_leases={"STR-TPE-001": dataset.stores_by_id["STR-TPE-001"]},
+            planning_horizon=HORIZON,
+            enforce_lease_admissibility=True,
+        )
+        exit_option = next(o for o in options["STR-TPE-001"] if o.action is NetworkAction.EXIT)
+        legacy = replace(
+            exit_option,
+            lease_admissibility=replace(exit_option.lease_admissibility, base_budget_cost=None),
+        )
+        with pytest.raises(ValueError, match="base_budget_cost"):
+            strip_lease_admissibility_from_options({"STR-TPE-001": (legacy,)})
+        # A rejected evaluation never changed the cost, so it strips without a base:
+        # MOVE has no destination lease here and is refused UNMEASURED.
+        rejected = next(o for o in options["STR-TPE-001"] if o.action is NetworkAction.MOVE)
+        assert rejected.lease_admissibility.adjusted_budget_cost is None
+        stripped = strip_lease_admissibility_from_options(
+            {
+                "STR-TPE-001": (
+                    replace(
+                        rejected,
+                        lease_admissibility=replace(
+                            rejected.lease_admissibility, base_budget_cost=None
+                        ),
+                    ),
+                )
+            }
+        )
+        assert stripped["STR-TPE-001"][0].budget_cost == 50_000.0
+        assert stripped["STR-TPE-001"][0].lease_admissibility is None
+
+    def test_r7_dataset_simulated_flag_survives_typed_json_and_sql_paths(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """R7: a dataset declared SIMULATED can never read back as authoritative evidence."""
+        from modules.netplan import LeaseDataset, parse_lease_dataset
+
+        raw = json.loads(PILOT_LEASE_DATASET_PATH.read_text(encoding="utf-8"))
+        real_looking_store = {
+            **raw["existing_stores"][0],
+            "source_system": "MANUAL_VERIFIED_EXPORT",
+            "is_simulated": False,
+        }
+        real_looking_site = {
+            **raw["candidate_sites"][0],
+            "source_feed_id": "PARTNER_FEED_EXPANSION",
+            "is_simulated": False,
+        }
+        store_row = StoreLeaseContract.from_mapping(real_looking_store)
+        site_row = CandidateSiteLeaseTerms.from_mapping(real_looking_site)
+        assert not store_row.effective_is_simulated
+        assert not site_row.effective_is_simulated
+
+        # 1. Typed dataset: the dataset flag is carried onto every row.
+        typed = LeaseDataset(
+            existing_stores=(store_row,),
+            candidate_sites=(site_row,),
+            dataset_id="R7-TYPED",
+            is_simulated=True,
+        )
+        assert all(row.effective_is_simulated for row in typed.existing_stores)
+        assert all(row.effective_is_simulated for row in typed.candidate_sites)
+
+        # 2. JSON: an explicit row false inside a simulated dataset is a conflict -> refused.
+        conflicting = {
+            "metadata": {"dataset_id": "R7-JSON", "is_simulated": True},
+            "existing_stores": [real_looking_store],
+            "candidate_sites": [],
+        }
+        with pytest.raises(ValueError, match="cannot carry authoritative rows"):
+            parse_lease_dataset(conflicting)
+        conflict_path = tmp_path / "r7_conflict.json"
+        conflict_path.write_text(json.dumps(conflicting), encoding="utf-8")
+        with pytest.raises(ValueError, match="cannot carry authoritative rows"):
+            load_lease_dataset(conflict_path)
+        # JSON rows that omit the flag inherit the dataset flag.
+        inherited = parse_lease_dataset(
+            {
+                "metadata": {"dataset_id": "R7-JSON", "is_simulated": True},
+                "existing_stores": [
+                    {k: v for k, v in real_looking_store.items() if k != "is_simulated"}
+                ],
+                "candidate_sites": [
+                    {k: v for k, v in real_looking_site.items() if k != "is_simulated"}
+                ],
+            }
+        )
+        assert inherited.existing_stores[0].effective_is_simulated
+        assert inherited.candidate_sites[0].effective_is_simulated
+
+        # 3. SQL readback through the production service path, then solve metadata.
+        engine = SqliteEngine(tmp_path / "r7_sql.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        service = NetPlanService(repository=repo, runtime_mode="dev")
+        tenant_id = "tenant-r7"
+        with pytest.raises(ValueError, match="cannot carry authoritative rows"):
+            service.load_lease_dataset(tenant_id, conflict_path)
+        assert repo.list_store_leases(tenant_id) == []
+
+        service.load_lease_dataset(tenant_id, typed)
+        persisted_store = repo.get_store_lease(tenant_id, "STR-TPE-001")
+        persisted_site = repo.get_candidate_lease_terms(tenant_id, "CND-TPE-NORTH-01")
+        assert persisted_store is not None and persisted_store.effective_is_simulated
+        assert persisted_site is not None and persisted_site.effective_is_simulated
+
+        cpsat_service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            runtime_mode="production",
+        )
+        for label, svc in (("mip", service), ("cpsat", cpsat_service)):
+            scenario = svc.create_scenario(
+                tenant_id=tenant_id,
+                scenario_name=f"R7 {label}",
+                planning_horizon=HORIZON,
+                constraints=NetPlanConstraints(
+                    max_budget=2_000_000.0, enforce_lease_admissibility=True
+                ),
+                existing_stores=(self._tpe_store(),),
+                candidate_sites=(self._north_site(),),
+                correlation_id=f"corr-r7-{label}",
+            )
+            solve = svc.solve(scenario.scenario_id)
+            lease_meta = solve.execution_metadata["lease_admissibility"]
+            assert lease_meta["simulated_data_only"] is True, label
+            assert lease_meta["data_provenance"] == "SIMULATED_ONLY", label
+            assert "SIMULATED" in lease_meta["validation_notice"], label
+        engine.close()
+
+    def test_r7_provenance_without_lease_records_is_not_authoritative(self) -> None:
+        """No lease rows at all must not be labelled AUTHORITATIVE evidence."""
+        from modules.netplan.application.production import _build_lease_provenance_metadata
+
+        options = build_scenario_options(
+            existing_stores=(self._tpe_store(),),
+            store_leases={},
+            candidate_leases={},
+            planning_horizon=HORIZON,
+            enforce_lease_admissibility=True,
+        )
+        meta = _build_lease_provenance_metadata(
+            _scenario(
+                options,
+                NetPlanConstraints(max_budget=1.0, enforce_lease_admissibility=True),
+            )
+        )
+        assert meta is not None
+        assert meta["simulated_data_only"] is False
+        assert meta["data_provenance"] == "NO_LEASE_RECORDS"
+
+    def test_r8_lease_crud_and_ingestion_refuse_cross_tenant_scope(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """R8: a repository bound to tenant A cannot read or write tenant B lease rows."""
+        from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+        from shared.infrastructure.persistence.repositories import TenantScopeRequiredError
+
+        engine = SqliteEngine(tmp_path / "r8_scope.sqlite3")
+        base_store = SqliteDocumentStore(engine)
+        repo_a = DurableNetPlanRepository(TenantScopedDocumentStore(base_store, "tenant-A"))
+        unscoped = DurableNetPlanRepository(base_store)
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        contract = dataset.stores_by_id["STR-TPE-001"]
+        terms = dataset.candidates_by_id["CND-TPE-NORTH-01"]
+
+        cross_calls = (
+            lambda: repo_a.save_store_lease("tenant-B", contract),
+            lambda: repo_a.get_store_lease("tenant-B", "STR-TPE-001"),
+            lambda: repo_a.list_store_leases("tenant-B"),
+            lambda: repo_a.save_candidate_lease_terms("tenant-B", terms),
+            lambda: repo_a.get_candidate_lease_terms("tenant-B", "CND-TPE-NORTH-01"),
+            lambda: repo_a.list_candidate_lease_terms("tenant-B"),
+        )
+        for call in cross_calls:
+            with pytest.raises(PermissionError, match="TENANT_SCOPE_DENIED"):
+                call()
+
+        service_a = NetPlanService(repository=repo_a, runtime_mode="dev")
+        with pytest.raises(PermissionError, match="TENANT_SCOPE_DENIED"):
+            service_a.load_lease_dataset("tenant-B", PILOT_LEASE_DATASET_PATH)
+        assert unscoped.list_store_leases("tenant-B") == []
+        assert unscoped.list_candidate_lease_terms("tenant-B") == []
+        assert unscoped.list_store_leases("tenant-A") == []
+
+        # A blank tenant is never a wildcard, scoped or not.
+        for repo in (repo_a, unscoped):
+            with pytest.raises(TenantScopeRequiredError):
+                repo.list_store_leases("  ")
+            with pytest.raises(TenantScopeRequiredError):
+                repo.save_candidate_lease_terms("", terms)
+
+        # The bound tenant itself still works end to end.
+        service_a.load_lease_dataset("tenant-A", PILOT_LEASE_DATASET_PATH)
+        assert len(repo_a.list_store_leases("tenant-A")) == len(dataset.existing_stores)
+        assert len(repo_a.list_candidate_lease_terms("tenant-A")) == len(dataset.candidate_sites)
+        assert repo_a.get_store_lease("tenant-A", "STR-TPE-001") == contract
+        assert unscoped.list_store_leases("tenant-B") == []
+        engine.close()
+
+    def test_r9_move_checks_handover_window_not_source_exit_against_available_to(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """R9: available_to bounds destination handover; source exit is bounded only by overlap."""
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        source = dataset.stores_by_id["STR-TPE-001"]
+        north = dataset.candidates_by_id["CND-TPE-NORTH-01"]
+        checker = LeaseAdmissibilityChecker()
+
+        # Reviewer repro: available_to=2026-11-30 < source exit 2026-12-30; handover 11-15, overlap 45.
+        short_listing = replace(north, available_to=date(2026, 11, 30))
+        move = checker.evaluate_move(
+            source,
+            short_listing,
+            evaluation_date=EVAL_DATE,
+            horizon_end=HORIZON_END,
+            base_move_cost=50_000.0,
+        )
+        assert move.is_admissible, move.reason
+        assert move.overlap_window_days == 45
+        assert "handover=2026-11-15" in move.reason
+        assert "exit=2026-12-30" in move.reason
+
+        # Counterfactual: listing withdrawn before evaluation date -> refused on the destination window.
+        withdrawn = replace(
+            north,
+            available_from=date(2026, 9, 1),
+            available_to=date(2026, 9, 30),
+        )
+        refused = checker.evaluate_move(
+            source, withdrawn, evaluation_date=EVAL_DATE, horizon_end=HORIZON_END
+        )
+        assert not refused.is_admissible
+        assert refused.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+        assert "available_to" in refused.reason
+
+        # Handover cannot precede the evaluation date: available_from 09-01 hands over on 10-01,
+        # so overlap is 90 days (not 120) and fits a 100-day cap.
+        early = replace(north, available_from=date(2026, 9, 1), available_to=None)
+        early_eval = checker.evaluate_move(
+            source,
+            early,
+            evaluation_date=EVAL_DATE,
+            horizon_end=HORIZON_END,
+            max_overlap_days=100,
+        )
+        assert early_eval.is_admissible, early_eval.reason
+        assert early_eval.overlap_window_days == 90
+
+        # Dual solver, production service path (load -> create -> MIP and CP-SAT).
+        engine = SqliteEngine(tmp_path / "r9_move.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        tenant_id = "tenant-r9"
+        mip_service = NetPlanService(repository=repo, runtime_mode="dev")
+        cpsat_service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            runtime_mode="production",
+        )
+        from modules.netplan import LeaseDataset
+
+        mip_service.load_lease_dataset(
+            tenant_id,
+            LeaseDataset(
+                existing_stores=dataset.existing_stores,
+                candidate_sites=tuple(
+                    short_listing if site.candidate_site_id == "CND-TPE-NORTH-01" else site
+                    for site in dataset.candidate_sites
+                ),
+                dataset_id="R9-SHORT-LISTING",
+                is_simulated=True,
+            ),
+        )
+        constraints = NetPlanConstraints(
+            max_budget=2_000_000.0,
+            min_action_counts={NetworkAction.MOVE: 1},
+            enforce_lease_admissibility=True,
+        )
+        results = []
+        for label, svc in (("mip", mip_service), ("cpsat", cpsat_service)):
+            scenario = svc.create_scenario(
+                tenant_id=tenant_id,
+                scenario_name=f"R9 {label}",
+                planning_horizon=HORIZON,
+                constraints=constraints,
+                existing_stores=(self._tpe_store(),),
+                correlation_id=f"corr-r9-{label}",
+            )
+            solve = svc.solve(scenario.scenario_id)
+            assert solve.result.solver_status == STATUS_OPTIMAL, label
+            selected = {(a.entity_id, a.action) for a in solve.result.selected_actions}
+            assert ("STR-TPE-001", NetworkAction.MOVE) in selected, label
+            results.append(solve.result)
+        assert results[0].budget_usage == pytest.approx(results[1].budget_usage, abs=0.01)
+        # 50000 base + 240000 penalty + 150000 restoration + 405000 deposit; overlap within grace.
+        assert results[0].budget_usage == pytest.approx(845_000.0, abs=0.01)
+        engine.close()
+
+    @pytest.mark.parametrize("engine_kind", ["mip", "cpsat"])
+    def test_r10_operator_plan_rows_disclose_simulated_lease_data(
+        self, engine_kind: str, tmp_path: Path
+    ) -> None:
+        """R10: the Operator projection carries SIMULATED-only disclosure on every plan row."""
+        from modules.avm.domain.valuation import ValuationCase, ValuationInput
+        from modules.avm.infrastructure.repositories import InMemoryAVMRepository
+        from modules.opsboard.application.network_rebalance import NetworkRebalanceService
+
+        tenant_id = "tenant-test"
+        engine = SqliteEngine(tmp_path / f"r10_{engine_kind}.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        executor = NetPlanProductionExecutor() if engine_kind == "cpsat" else None
+        runtime_mode = "production" if engine_kind == "cpsat" else None
+        planning = NetPlanService(
+            repository=repo, production_executor=executor, runtime_mode=runtime_mode or "dev"
+        )
+        planning.load_lease_dataset(tenant_id, PILOT_LEASE_DATASET_PATH)
+        planning.create_scenario(
+            tenant_id=tenant_id,
+            scenario_name="R10 lease plan",
+            planning_horizon=HORIZON,
+            constraints=NetPlanConstraints(
+                max_budget=2_000_000.0, enforce_lease_admissibility=True
+            ),
+            existing_stores=(self._tpe_store(move_destination_site_id=None),),
+            correlation_id="corr-r10",
+        )
+        avm_repo = InMemoryAVMRepository()
+        avm_repo.save_case(
+            ValuationCase.create(
+                ValuationInput(
+                    store_id="STR-TPE-001",
+                    gm_ttm=100_000.0,
+                    forecast_gm_next_12m=120_000.0,
+                    asset_book_value=500_000.0,
+                    equipment_fair_value=300_000.0,
+                ),
+                created_by="test-op",
+                correlation_id="corr-r10-avm",
+            )
+        )
+        service = NetworkRebalanceService(
+            avm_repository=avm_repo,
+            netplan_repository=repo,
+            netplan_production_executor=executor,
+            runtime_mode=runtime_mode,
+            tenant_id=tenant_id,
+            require_canonical=True,
+        )
+        service._store("STR-TPE-001")["status"] = "avmready"
+        response = service.solve_netplan(
+            store_id="STR-TPE-001",
+            actor_role_id="expansionManager",
+            actor_name="Test Operator",
+            idempotency_key=None,
+            correlation_id="corr-r10-solve",
+        )
+        rows = response["store"]["netPlanScenarios"]
+        assert len(rows) >= 2, "expected the system recommendation and at least one alternative"
+        for row in rows:
+            disclosure = row["leaseDataProvenance"]
+            assert disclosure["simulatedDataOnly"] is True, row["id"]
+            assert disclosure["dataProvenance"] == "SIMULATED_ONLY"
+            assert "SIMULATED" in disclosure["validationNotice"]
+            assert "not real-data or live validation" in disclosure["validationNotice"]
+            assert "SNAP-SIM-LEASE-20261201-01" in disclosure["evidenceSnapshotIds"]
+            assert "LEASE" in row["modelledConstraintClasses"]
+        engine.close()
+
+    def test_r10_operator_plan_rows_without_lease_constraint_carry_no_disclosure(self) -> None:
+        from modules.opsboard.application.network_rebalance import _lease_data_disclosure
+
+        assert _lease_data_disclosure({}) is None
+        assert _lease_data_disclosure(None) is None
+        assert _lease_data_disclosure({"mode": "production_oss"}) is None

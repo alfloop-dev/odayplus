@@ -664,12 +664,19 @@ def _strip_lease_from_option(option: ActionOption) -> ActionOption:
     prior = option.lease_admissibility
     if prior is None:
         return option
-    base_cost = option.budget_cost
-    if prior.adjusted_budget_cost is not None:
-        if prior.lease_cost_delta is not None:
-            base_cost = max(0.0, round(option.budget_cost - prior.lease_cost_delta, 2))
-        elif prior.action is NetworkAction.EXIT:
-            base_cost = 0.0
+    if prior.base_budget_cost is not None:
+        base_cost = prior.base_budget_cost
+    elif prior.adjusted_budget_cost is None:
+        # A rejected evaluation never changed the option cost.
+        base_cost = option.budget_cost
+    else:
+        # The pre-lease cost was not recorded with this evaluation. A delta
+        # cannot reconstruct a cost the lease replaced (EXIT), and guessing 0.0
+        # would erase a known value, so refuse instead of inventing one.
+        raise ValueError(
+            f"cannot restore pre-lease budget cost for {option.entity_id}:"
+            f"{option.action.value}; lease evaluation lacks base_budget_cost"
+        )
     prior_snaps = {
         part.strip()
         for part in prior.evidence_snapshot_id.split("+")
@@ -757,7 +764,9 @@ def apply_lease_admissibility_to_options(
                                 else opt.budget_cost
                             ),
                             source_snapshot_ids=site_snapshots,
-                            lease_admissibility=open_eval,
+                            lease_admissibility=replace(
+                                open_eval, base_budget_cost=opt.budget_cost
+                            ),
                         )
                     )
                 else:
@@ -780,6 +789,7 @@ def apply_lease_admissibility_to_options(
                             else False
                         ),
                         lease_cost_delta=0.0,
+                        base_budget_cost=opt.budget_cost,
                     )
                     updated_opts.append(
                         replace(
@@ -865,7 +875,9 @@ def apply_lease_admissibility_to_options(
                         else opt.budget_cost
                     ),
                     source_snapshot_ids=snapshots,
-                    lease_admissibility=lease_eval,
+                    lease_admissibility=replace(
+                        lease_eval, base_budget_cost=opt.budget_cost
+                    ),
                 )
             )
         evaluated[entity_id] = tuple(updated_store_opts)

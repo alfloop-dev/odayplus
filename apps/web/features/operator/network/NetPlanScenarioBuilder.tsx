@@ -33,6 +33,10 @@ export function NetPlanActionOptionsView({ optionsByEntity }: { optionsByEntity:
           {sourced ? ` · 期望毛利 ${option.expected_gross_margin} · 成本 ${option.budget_cost} · 風險 ${option.risk_score} · 產能 ${option.capacity_delta}`
             : " · 期望毛利／成本／風險／產能：未提供來源，數值尚未核實（不代表 0 或預設值）"}
           <span>{option.notes.join("；")}</span>
+          {option.lease_admissibility ? <span data-testid={`option-lease-${entity}-${option.action}`}>
+            {` · 租約：${option.lease_admissibility.status}`}
+            {option.lease_admissibility.is_simulated ? "（模擬資料 SIMULATED，非真實資料或 live 驗證）" : ""}
+          </span> : null}
           <small>來源：{sourced ? option.source_snapshot_ids.join(", ") : "未提供來源識別"}</small></li>;
       })}
     </ul></div>)}

@@ -2210,6 +2210,22 @@ class DurableNetPlanRepository:
     def get_outcome(self, scenario_id: str) -> NetPlanOutcomeRecord | None:
         return self._store.get(self._OUTCOMES, scenario_id)
 
+    def _lease_tenant(self, tenant_id: str) -> str:
+        """Resolve the tenant for a lease read/write and enforce the bound scope.
+
+        The lease tables are queried directly on the engine rather than through
+        the (partitioned) document store, so a repository built on a
+        ``TenantScopedDocumentStore`` must refuse any other tenant explicitly.
+        Lease rows are business data: a blank tenant is never a wildcard.
+        """
+        request = str(tenant_id or "").strip()
+        if not request:
+            raise TenantScopeRequiredError("tenant_id is required for lease records")
+        bound = getattr(self._store, "tenant_id", None)
+        if bound is not None:
+            _assert_tenant_scope(bound, request)
+        return request
+
     def _lease_tables(self) -> tuple[str, str]:
         if getattr(self._store.engine, "dialect", None) == "postgresql":
             return "core.store_leases", "expansion.candidate_site_lease_terms"
@@ -2289,6 +2305,7 @@ class DurableNetPlanRepository:
         self, tenant_id: str, contract: StoreLeaseContract
     ) -> StoreLeaseContract:
         store_table, _ = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
         now = datetime.now(UTC).isoformat()
         self._store.engine.execute(
             f"INSERT INTO {store_table} ("  # nosec B608 -- table name from fixed dialect pair
@@ -2346,6 +2363,7 @@ class DurableNetPlanRepository:
         self, tenant_id: str, store_id: str
     ) -> StoreLeaseContract | None:
         store_table, _ = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
         row = self._store.engine.query_one(
             f"SELECT * FROM {store_table} WHERE tenant_id = ? AND store_id = ?",  # nosec B608
             (tenant_id, store_id),
@@ -2354,6 +2372,7 @@ class DurableNetPlanRepository:
 
     def list_store_leases(self, tenant_id: str) -> list[StoreLeaseContract]:
         store_table, _ = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
         rows = self._store.engine.query(
             f"SELECT * FROM {store_table} WHERE tenant_id = ? ORDER BY store_id ASC",  # nosec B608
             (tenant_id,),
@@ -2364,6 +2383,7 @@ class DurableNetPlanRepository:
         self, tenant_id: str, terms: CandidateSiteLeaseTerms
     ) -> CandidateSiteLeaseTerms:
         _, candidate_table = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
         now = datetime.now(UTC).isoformat()
         self._store.engine.execute(
             f"INSERT INTO {candidate_table} ("  # nosec B608 -- table name from fixed dialect pair
@@ -2410,6 +2430,7 @@ class DurableNetPlanRepository:
         self, tenant_id: str, candidate_site_id: str
     ) -> CandidateSiteLeaseTerms | None:
         _, candidate_table = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
         row = self._store.engine.query_one(
             f"SELECT * FROM {candidate_table} "  # nosec B608
             "WHERE tenant_id = ? AND candidate_site_id = ?",
@@ -2421,6 +2442,7 @@ class DurableNetPlanRepository:
         self, tenant_id: str
     ) -> list[CandidateSiteLeaseTerms]:
         _, candidate_table = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
         rows = self._store.engine.query(
             f"SELECT * FROM {candidate_table} "  # nosec B608
             "WHERE tenant_id = ? ORDER BY candidate_site_id ASC",

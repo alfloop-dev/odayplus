@@ -407,6 +407,18 @@ export type NetPlanDiagnostic = {
   suggested_action: string;
 };
 
+/**
+ * Lease data provenance of a lease-constrained NetPlan solve (ODP-FR-NET-002).
+ * `simulatedDataOnly` means the lease hard constraints were validated on
+ * SIMULATED pilot data only -- never real-data or live validation.
+ */
+export type NetPlanLeaseDataProvenance = {
+  simulatedDataOnly: boolean;
+  dataProvenance: string;
+  validationNotice: string;
+  evidenceSnapshotIds: string[];
+};
+
 export type NetPlanScenarioDetail = {
   id?: string;
   name: string;
@@ -422,6 +434,7 @@ export type NetPlanScenarioDetail = {
   isStale?: boolean;
   isInfeasible?: boolean;
   diagnostics?: NetPlanDiagnostic[];
+  leaseDataProvenance?: NetPlanLeaseDataProvenance | null;
   rationale?: string;
   modelVersion?: string;
   snapshotId?: string;

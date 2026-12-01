@@ -65,9 +65,18 @@ class LeaseAdmissibilityResult:
     evidence_snapshot_id: str
     is_simulated: bool = False
     lease_cost_delta: float | None = None
+    # Option budget cost before this lease evaluation was applied. Recorded by
+    # the option builder so disabling/re-evaluating lease admissibility restores
+    # the exact pre-lease cost; EXIT replaces the option cost with the measured
+    # lease exit cost, so the original cannot be recovered from the delta.
+    base_budget_cost: float | None = None
 
     def __post_init__(self) -> None:
         _require_bool(self.fail_closed_triggered, field_name="fail_closed_triggered")
+        if self.base_budget_cost is not None and self.base_budget_cost < 0.0:
+            raise ValueError(
+                f"base_budget_cost must be >= 0.0, got {self.base_budget_cost}"
+            )
         _require_bool(self.is_simulated, field_name="is_simulated")
         if self.adjusted_budget_cost is not None and self.adjusted_budget_cost < 0.0:
             raise ValueError(
@@ -104,6 +113,10 @@ class LeaseAdmissibilityResult:
         delta = None if delta_raw is None else float(delta_raw)
         if delta is not None and delta < 0.0:
             raise ValueError(f"lease_cost_delta must be >= 0.0, got {delta}")
+        base_raw = data.get("base_budget_cost")
+        base = None if base_raw is None else float(base_raw)
+        if base is not None and base < 0.0:
+            raise ValueError(f"base_budget_cost must be >= 0.0, got {base}")
         overlap_raw = data.get("overlap_window_days")
         overlap = None if overlap_raw is None else int(overlap_raw)
         if overlap is not None and overlap < 0:
@@ -123,6 +136,7 @@ class LeaseAdmissibilityResult:
                 data.get("is_simulated", False), field_name="is_simulated"
             ),
             lease_cost_delta=delta,
+            base_budget_cost=base,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -139,6 +153,8 @@ class LeaseAdmissibilityResult:
         }
         if self.lease_cost_delta is not None:
             payload["lease_cost_delta"] = self.lease_cost_delta
+        if self.base_budget_cost is not None:
+            payload["base_budget_cost"] = self.base_budget_cost
         return payload
 
 

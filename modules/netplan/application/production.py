@@ -567,7 +567,28 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
     )
 
 
+_NO_LEASE_RECORD_EVIDENCE = frozenset(
+    {
+        "missing-store-lease-contract",
+        "missing-candidate-lease-terms",
+        "missing-source",
+        "missing-dest",
+        "no-lease-commitment-defer",
+    }
+)
+
+LEASE_SIMULATED_VALIDATION_NOTICE = (
+    "Validated on SIMULATED pilot lease data only; not real-data or live validation."
+)
+
+
 def _build_lease_provenance_metadata(scenario: NetPlanScenario) -> dict[str, Any] | None:
+    """Lease data provenance for a lease-constrained solve.
+
+    Shared by the MIP service path and the CP-SAT production executor so both
+    record the same disclosure, and read by the Operator projection so the
+    console shows it next to every plan row.
+    """
     if not scenario.constraints.lease_constraint_active:
         return None
     lease_results = [
@@ -578,21 +599,36 @@ def _build_lease_provenance_metadata(scenario: NetPlanScenario) -> dict[str, Any
     ]
     simulated = any(result.is_simulated for result in lease_results)
     snapshot_ids = sorted({result.evidence_snapshot_id for result in lease_results})
+    record_backed = any(
+        part.strip() not in _NO_LEASE_RECORD_EVIDENCE
+        for result in lease_results
+        for part in result.evidence_snapshot_id.split("+")
+        if part.strip()
+    )
+    if simulated:
+        provenance = "SIMULATED_ONLY"
+        notice = LEASE_SIMULATED_VALIDATION_NOTICE
+    elif not record_backed:
+        provenance = "NO_LEASE_RECORDS"
+        notice = (
+            "No lease records were found for this scenario; every lease-dependent "
+            "action was refused fail-closed."
+        )
+    else:
+        provenance = "AUTHORITATIVE"
+        notice = "Evaluated against non-simulated lease contract records."
     return {
         "enforced": True,
         "max_lease_overlap_days": scenario.constraints.max_lease_overlap_days,
         "simulated_data_only": simulated,
-        "data_provenance": "SIMULATED_ONLY" if simulated else "AUTHORITATIVE",
-        "validation_notice": (
-            "Validated on SIMULATED pilot lease data only; not real-data or live validation."
-            if simulated
-            else "Evaluated against non-simulated lease contract records."
-        ),
+        "data_provenance": provenance,
+        "validation_notice": notice,
         "evidence_snapshot_ids": snapshot_ids,
     }
 
 
 __all__ = [
+    "LEASE_SIMULATED_VALIDATION_NOTICE",
     "NetPlanProductionExecution",
     "NetPlanProductionExecutionError",
     "NetPlanProductionExecutor",
