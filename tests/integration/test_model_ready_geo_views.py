@@ -2752,7 +2752,7 @@ def test_postgresql_forecast_full_reread_recovers_only_preprojection_failure(
 
         # Same successful EOF but resumed after a checkpoint (including zero
         # new rows) is not a full reread. Nor is a read overlapping the failure,
-        # an inverted run interval, or an unrelated source/date/backfill key.
+        # an inverted run interval, or an unrelated source/extraction window.
         for assignment in (
             "resumed_from = 'failed-chunk-last-order'",
             "resumed_from = 'failed-chunk-last-order', processed_count = 0, valid_loaded = 0",
@@ -2760,8 +2760,11 @@ def test_postgresql_forecast_full_reread_recovers_only_preprojection_failure(
             f"started_at = '{failure_start.isoformat()}'",
             f"started_at = '{(reread_end + timedelta(seconds=1)).isoformat()}'",
             "source_kind = 'trade'",
-            f"partition_key = '{(day + timedelta(days=1)).isoformat()}'",
-            f"partition_key = '{day.isoformat()}__{(day + timedelta(days=1)).isoformat()}'",
+            (f"partition_key = '{(day + timedelta(days=1)).isoformat()}', "
+             f"window_start = '{_at(day + timedelta(days=1), 0).isoformat()}', "
+             f"window_end = '{_at(day + timedelta(days=2), 0).isoformat()}'"),
+            (f"partition_key = '{day.isoformat()}__{(day + timedelta(days=1)).isoformat()}', "
+             f"window_start = '{_at(day, 12).isoformat()}'"),
             "partition_complete = FALSE",
         ):
             with connection.transaction(force_rollback=True):
