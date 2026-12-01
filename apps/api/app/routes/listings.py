@@ -23,6 +23,7 @@ from modules.listing.application.intake_assignment_commands import (
     authorize_initial_assignment,
     change_assignment,
     list_assignment_transfer_targets,
+    list_initial_assignment_targets,
 )
 from modules.listing.application.intake_completion import IntakeWorkIncomplete
 from modules.listing.application.intake_correction_lineage import apply_field, correction_values
@@ -512,6 +513,14 @@ else:
     class AssignmentTransferTargetPage(BaseModel):
         assignment_id: UuidString
         assignment_version: int
+        items: list[AssignmentTransferTarget]
+
+    class InitialAssignmentTargetPage(BaseModel):
+        intake_id: UuidString
+        intake_version: int = Field(ge=1, strict=True)
+        assignment_id: UuidString
+        assignment_version: int = Field(ge=1, strict=True)
+        due_at: DateTimeString
         items: list[AssignmentTransferTarget]
 
     class AssignmentTransferRequest(BaseModel):
@@ -1906,13 +1915,19 @@ else:
                 raise HTTPException(409, "SCORE_JOB_AUTHORITY_UNAVAILABLE")
             return job, None
 
-        def score_job_parent(request: Request, job: dict[str, Any], tenant_id: str):
+        def score_job_parent(request: Request, job: dict[str, Any], tenant_id: str, state: Any = None):
             if job.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
-            intake = V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(
-                job.get("intake_id", "")
-            )
-            promotion = active.promotions.get(job.get("promotion_decision_id"))
+            if state is None:
+                intake = V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(
+                    job.get("intake_id", "")
+                )
+                promotion = active.promotions.get(job.get("promotion_decision_id"))
+            else:
+                # A native job is bound only through the same locked normalized
+                # SQL parent and decision; retained documents are never read.
+                intake = state.intakes.get(job.get("intake_id"))
+                promotion = state.promotions.get(job.get("promotion_decision_id"))
             if (intake is None or not isinstance(promotion, dict)
                     or intake.get("intake_id") != job.get("intake_id")
                     or (intake.get("scope") or {}).get("tenant_id") != tenant_id
@@ -1972,16 +1987,16 @@ else:
             except AssistedIntakePersistenceConflict as exc:
                 raise HTTPException(409, "VERSION_CONFLICT: Assisted Intake state changed in another replica") from exc
 
-        def linked_intake(value: dict[str, Any]) -> dict[str, Any] | None:
+        def linked_intake(value: dict[str, Any], store: Any = None) -> dict[str, Any] | None:
             intake_id = value.get("intake_id")
-            return active.intakes.get(intake_id) if intake_id else None
+            return (active if store is None else store).intakes.get(intake_id) if intake_id else None
 
-        def require_workflow_resource_scope(principal: Principal, value: dict[str, Any]) -> None:
+        def require_workflow_resource_scope(principal: Principal, value: dict[str, Any], store: Any = None) -> None:
             # Authorize against the authoritative linked Intake, not a less
             # specific child envelope. A dangling or foreign link cannot grant
             # access from the child's own tenant metadata.
             if value.get("intake_id"):
-                intake = linked_intake(value)
+                intake = linked_intake(value, store)
                 if intake is None:
                     raise HTTPException(403, "SCOPE_DENIED")
                 if intake.get("scope", {}).get("tenant_id") != principal.tenant_id:
@@ -2011,6 +2026,205 @@ else:
                     raise IntakeWorkflowUnavailable("SLA registry is unavailable")
                 workflow_policy.authorize_sla_actor(schedule_from_record(value), scope, actor_id)
                 if scope != original_scope:
+                    raise IntakeWorkflowUnavailable("Provider changed the authorized SLA scope")
+            except PermissionError as exc:
+                raise HTTPException(403, "ROLE_DENIED") from exc
+            except Exception as exc:
+                raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+
+        def workflow_roles(request: Request, principal: Principal) -> tuple[bool, bool, bool]:
+            """Return (manager, staff, steward) from the existing role grants."""
+            operator_role_id = get_operator_role_id(request)
+            is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
+                "expansion-manager", "expansionManager", "site-reviewer", "siteReviewer", "executive"
+            )
+            is_staff = (principal.has_role(Role.EXPANSION_USER) or operator_role_id in (
+                "expansion-staff", "expansionStaff", "expansion-user", "expansion_user"
+            )) and not is_manager
+            is_steward = principal.has_role(Role.DATA_OWNER) or operator_role_id in ("data-steward", "dataSteward")
+            return is_manager, is_staff, is_steward
+
+        def workflow_role(is_manager: bool, is_steward: bool) -> PrincipalRole:
+            if is_manager:
+                return PrincipalRole.EXPANSION_MANAGER
+            return PrincipalRole.DATA_STEWARD if is_steward else PrincipalRole.EXPANSION_STAFF
+
+        def run_assignment_command(store: Any, working: dict[str, Any], policy: Any, *,
+                                   permission_denial: str, **command: Any) -> dict[str, Any]:
+            """Map the shared Assignment command outcome for legacy and native stores."""
+            try:
+                return change_assignment(store, working, policy, **command)
+            except PermissionError as exc:
+                raise HTTPException(403, permission_denial) from exc
+            except IntakeWorkIncomplete as exc:
+                raise HTTPException(409, "WORK_INCOMPLETE") from exc
+            except DomainValidationError as exc:
+                raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
+            except (IntakeWorkflowUnavailable, KeyError, AttributeError) as exc:
+                raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+            except ValueError as exc:
+                raise HTTPException(422, "VALIDATION_FAILED") from exc
+
+        def run_sla_command(store: Any, working: dict[str, Any], policy: Any, *, permission_denial: str,
+                            state_denial: str, **command: Any) -> dict[str, Any]:
+            """Map the shared SLA command outcome for legacy and native stores."""
+            try:
+                return change_sla(store, working, policy, **command)
+            except PermissionError as exc:
+                raise HTTPException(403, permission_denial) from exc
+            except DomainValidationError as exc:
+                raise HTTPException(409, state_denial) from exc
+            except Exception as exc:
+                raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+
+        def native_workflow_owner(request: Request, tenant_id: str, **resource: str) -> tuple[Any, str] | None:
+            """Find an actual native workflow row; None keeps the retained legacy path.
+
+            Only reached after the retained document collection has no such
+            resource. A found native resource never falls back to legacy.
+            """
+            engine = getattr(active, "_engine", None)
+            bundle = getattr(request.app.state, "persistence_bundle", None)
+            factory = getattr(bundle, "canonical_intakes", None)
+            if getattr(engine, "dialect", None) != "postgresql" or bundle is None or not callable(factory):
+                return None
+            if getattr(bundle, "assisted_intake_store", None) is not active or getattr(bundle, "engine", None) is not engine:
+                raise HTTPException(503, "CANONICAL_INTAKE_STORAGE_UNAVAILABLE")
+            try:
+                repo = factory()
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(503, "CANONICAL_INTAKE_STORAGE_UNAVAILABLE") from exc
+            from apps.api.app.routes.canonical_match_cases import _http_errors
+            with _http_errors():
+                if "promotion_decision_id" in resource:
+                    # A recorded normalized SQL decision names its own parent;
+                    # the shared native unit then reloads and scopes that Intake.
+                    owner = repo.promotion_owner(tenant_id, **resource)
+                    intake_id = None if owner is None else owner["intake_id"]
+                else:
+                    intake_id = repo.workflow_owner(tenant_id, **resource)
+            return None if intake_id is None else (repo, intake_id)
+
+        @contextmanager
+        def native_workflow_unit(request: Request, tenant_id: str, repo: Any, intake_id: str):
+            """Hold the original native Graph root around the shared command and receipt."""
+            from apps.api.app.routes.canonical_match_cases import (
+                _check_canonical_principal,
+                _http_errors,
+            )
+
+            principal = get_principal(request)
+            with _http_errors():
+                _check_canonical_principal(request, principal)
+                with repo.graph.transaction(tenant_id):
+                    active.refresh(tenant_id)
+                    state = repo.workflow_command_state(tenant_id, intake_id)
+                    native_intake = state.intakes[intake_id]
+                    if native_intake["scope"]["tenant_id"] != tenant_id:
+                        raise HTTPException(403, "TENANT_SCOPE_DENIED")
+                    require_intake_scope(principal, native_intake)
+                    state.workflow_policy = repo.workflow_policy
+                    yield principal, state
+
+        def native_workflow_command(request: Request, tenant_id: str, repo: Any, state: Any, principal: Principal, *,
+                                    key: str, body: Any, operation_id: str, resource_id: str,
+                                    receipt_model: Any, command: Callable[[datetime], tuple[dict[str, Any], str]],
+                                    ) -> tuple[dict[str, Any], int, bool]:
+            """Run one native command through the original replay receipt and flush."""
+
+            def make() -> tuple[dict[str, Any], int]:
+                at = repo.workflow_clock(tenant_id)
+                updated, reason = command(at)
+                repo.persist_workflow_command(state, actor=principal.subject_id, reason=reason,
+                                              idempotency_key=key, at=at)
+                return receipt_model(**updated).model_dump(), 200
+
+            return replay(key, body, tenant_id, principal.subject_id, operation_id, make, resource_id=resource_id)
+
+        def native_intake_owner(request: Request, tenant_id: str, intake_id: str | None) -> tuple[Any, str] | None:
+            """Retained Intake records keep their path; otherwise only a recorded native row selects native."""
+            if not intake_id or V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(intake_id) is not None:
+                return None
+            return native_workflow_owner(request, tenant_id, intake_id=intake_id)
+
+        def authorize_native_intake(request: Request, principal: Principal, state: Any, intake_id: str,
+                                    action: str, **checks: Any) -> dict[str, Any]:
+            """Apply the original Intake action matrix to the locked native parent."""
+            native_intake = state.intakes[intake_id]
+            authorize_intake_action(
+                principal, action, resource=intake_auth_resource(native_intake),
+                operator_role_id=get_operator_role_id(request), audit_log=active_audit_log,
+                correlation_id=request.headers.get("x-correlation-id"), **checks,
+            )
+            return native_intake
+
+        def native_promotion_receipt(response: Response, value: dict[str, Any] | None,
+                                     tenant_id: str) -> PromotionDecisionReceipt:
+            """Present one native decision only with its committed canonical audit evidence."""
+            if value is None:
+                raise HTTPException(404, "promotion decision not found")
+            if value.get("tenant_id") != tenant_id:
+                raise HTTPException(403, "TENANT_SCOPE_DENIED")
+            if not value.get("audit_event_id") or not value.get("correlation_id"):
+                raise HTTPException(503, "PROMOTION_AUDIT_EVIDENCE_UNAVAILABLE")
+            response.headers["ETag"] = f'W/"{value["version"]}"'
+            return PromotionDecisionReceipt(**value)
+
+        def raise_promotion_request_error(exc: Exception) -> None:
+            """Map one PromotionService request denial for retained and native owners."""
+            exc_str = str(exc)
+            code_val = str(getattr(exc, "code", ""))
+            if "DEPENDENCY_CONFLICT" in code_val or "DUPLICATE" in exc_str or "DEPENDENCY" in exc_str:
+                raise HTTPException(409, "DUPLICATE_CANDIDATE") from exc
+            if "WORKFLOW_STATE_DENIED" in code_val or "WORKFLOW_STATE" in exc_str:
+                raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
+            if "SOURCE_POLICY_DENIED" in code_val or "SOURCE_POLICY_DENIED" in exc_str:
+                raise HTTPException(422, f"SOURCE_POLICY_DENIED: {exc}") from exc
+            raise HTTPException(422, exc_str) from exc
+
+        def raise_promotion_review_error(exc: Exception) -> None:
+            """Map one PromotionService review denial; unknown failures are re-raised by the caller."""
+            _raise_score_delivery_http_error(exc)
+            if "SELF_REVIEW_DENIED" in str(exc):
+                raise HTTPException(403, "SELF_REVIEW_DENIED") from exc
+            if "DUPLICATE_CANDIDATE" in str(exc) or "DEPENDENCY_CONFLICT" in str(exc):
+                raise HTTPException(409, "DUPLICATE_CANDIDATE") from exc
+            if "WORKFLOW_STATE_DENIED" in str(exc):
+                raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
+            if isinstance(exc, (DomainValidationError, ValueError)):
+                raise HTTPException(422, str(exc)) from exc
+
+        def review_score_queue_hook(request: Request) -> Callable[[], None] | None:
+            """Resolve the explicit CI-only queue fault probe; it never manufactures a receipt."""
+            test_fault = request.headers.get("x-odp-test-fault")
+            if not test_fault:
+                return None
+            if os.getenv("CI") != "1":
+                raise HTTPException(403, "TEST_CONTROL_DENIED")
+            if test_fault != "score-failure":
+                raise HTTPException(422, "UNKNOWN_TEST_FAULT")
+
+            def fail_score_queue() -> None:
+                raise RuntimeError("ODP_TEST_SCORE_FAILURE")
+
+            return fail_score_queue
+
+        def native_assignment_authority(state: Any, assignment: dict[str, Any], principal: Principal) -> None:
+            try:
+                authorize_assignment_read(state, assignment, state.workflow_policy, principal.subject_id)
+            except PermissionError as exc:
+                raise HTTPException(403, "ROLE_DENIED") from exc
+            except Exception as exc:
+                raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+
+        def native_sla_authority(state: Any, sla: dict[str, Any], principal: Principal) -> None:
+            scope = state.intakes[sla["intake_id"]]["scope"]
+            authorized = copy.deepcopy(scope)
+            try:
+                if state.workflow_policy is None:
+                    raise IntakeWorkflowUnavailable("SLA registry is unavailable")
+                state.workflow_policy.authorize_sla_actor(schedule_from_record(sla), authorized, principal.subject_id)
+                if authorized != scope:
                     raise IntakeWorkflowUnavailable("Provider changed the authorized SLA scope")
             except PermissionError as exc:
                 raise HTTPException(403, "ROLE_DENIED") from exc
@@ -2156,14 +2370,17 @@ else:
                 raise
             return result, code, False
 
-        def require_version(if_match: str | None, current: int = 1) -> None:
+        def if_match_version(if_match: str | None) -> int:
+            """Parse the one accepted weak If-Match form into its expected version."""
             if if_match is None:
                 raise HTTPException(428, "If-Match is required")
             import re
             if not re.match(r'^W/"[1-9][0-9]*"$', if_match):
                 raise HTTPException(400, "invalid If-Match format")
-            supplied = if_match.strip('W/"')
-            if supplied != str(current):
+            return int(if_match.strip('W/"'))
+
+        def require_version(if_match: str | None, current: int = 1) -> None:
+            if if_match_version(if_match) != current:
                 raise HTTPException(409, f"version conflict; current version is {current}")
 
         def validate_idempotency_key(key: str | None) -> None:
@@ -2508,60 +2725,14 @@ else:
             actor_id = principal.subject_id
 
             def make() -> tuple[dict[str, Any], int]:
-                intake_id, job_id = str(uuid4()), str(uuid4())
-                correlation_id_str = str(uuid4())
-                ts = now()
-
-                value = {
-                    "intake_id": intake_id,
-                    "state": "SUBMITTED",
-                    "intake_method": "URL",
-                    "scope": body.scope.model_dump(),
-                    "submitted_at": ts,
-                    "updated_at": ts,
-                    "version": 1,
-                    "job_id": job_id,
-                    "correlation_id": correlation_id_str,
-                    "submitted_by": actor_id,
-                    "original_url": body.original_url,
-                    "canonical_url": body.original_url,
-                    "policy_state": "POLICY_UNKNOWN",
-                    "processing_history": [
-                        {
-                            "transition_id": str(uuid4()),
-                            "from_state": None,
-                            "to_state": "SUBMITTED",
-                            "occurred_at": ts,
-                            "actor": actor_id,
-                            "version_after": 1,
-                        }
-                    ],
-                    "fields": [],
-                    "audit": [],
-                }
-                active.intakes[intake_id] = value
-                initialize_workflow(value)
-
-                active.jobs[job_id] = {
-                    "job_id": job_id,
-                    "status": "QUEUED",
-                    "checkpoint": "RETRIEVING",
-                    "attempt": 0,
-                    "version": 1,
-                    "correlation_id": correlation_id_str,
-                    "intake_id": intake_id,
-                    "tenant_id": tenant_id,
-                }
-
-                receipt_val = {
-                    "intake_id": intake_id,
-                    "state": "SUBMITTED",
-                    "version": 1,
-                    "job_id": job_id,
-                    "correlation_id": correlation_id_str,
-                    "submitted_at": ts,
-                }
-                return receipt_val, 202
+                # Keep both original replay lookups and their current-target
+                # authorization. Only the fresh branch is retired; raising here
+                # also prevents replay() from saving a new legacy receipt.
+                raise HTTPException(
+                    422,
+                    "LEGACY_URL_CREATE_RETIRED: use POST /api/v1/canonical-intakes "
+                    "with an explicit reason and scope",
+                )
 
             def authorize_replay(receipt: dict[str, Any]) -> None:
                 # A retained receipt is an outcome, not a retained access grant.
@@ -3165,6 +3336,40 @@ else:
             response.headers["ETag"] = f'W/"{val["version"]}"'
             return CorrectionReceipt(**val)
 
+        @router.get(
+            "/intakes/{intake_id}/assignment/targets",
+            operation_id="listInitialAssignmentTargets",
+            response_model=InitialAssignmentTargetPage,
+            responses=api_error_responses(403, 404, 409, 422, 503),
+        )
+        def get_initial_assignment_targets(
+            intake_id: UuidString,
+            request: Request,
+            response: Response,
+            tenant_id: str = Depends(require_actor),
+        ) -> InitialAssignmentTargetPage:
+            # This finite read belongs to the native initial-assignment consumer.
+            # It neither selects a purpose nor borrows transfer/legacy authority.
+            native = native_workflow_owner(request, tenant_id, intake_id=intake_id)
+            if native is None:
+                raise HTTPException(404, "intake not found")
+            repo, _ = native
+            with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE, Role.DATA_OWNER):
+                    raise HTTPException(403, "ROLE_DENIED")
+                try:
+                    result = list_initial_assignment_targets(
+                        state, intake_id, state.workflow_policy, principal.subject_id,
+                    )
+                except PermissionError as exc:
+                    raise HTTPException(403, "ASSIGNMENT_SCOPE_DENIED") from exc
+                except DomainValidationError as exc:
+                    raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
+                except Exception as exc:
+                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+            response.headers["Cache-Control"] = "no-store"
+            return InitialAssignmentTargetPage(**result)
+
         @router.put(
             "/intakes/{intake_id}/assignment",
             operation_id="assignIntake",
@@ -3195,9 +3400,62 @@ else:
         ) -> AssignmentReceipt:
             active.refresh(tenant_id)
             validate_idempotency_key(key)
+            target = body.model_dump()
+
+            def authorize_assign(store: Any, policy: Any, bound: list[dict[str, Any]], actor_id: str) -> None:
+                if len(bound) != 1:
+                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                # A stored receipt retains its outcome, never revoked actor, target
+                # or policy authority. State/version checks remain fresh-only.
+                try:
+                    authorize_initial_assignment(store, bound[0], policy, actor_id=actor_id, target=target)
+                except PermissionError as exc:
+                    raise HTTPException(403, "ASSIGNMENT_SCOPE_DENIED") from exc
+                except Exception as exc:
+                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+
+            def assign_command(store: Any, policy: Any, principal: Principal, is_manager: bool,
+                               current_time: datetime) -> dict[str, Any]:
+                actor_id = principal.subject_id
+                working_intake = store.intakes[intake_id]
+                require_intake_scope(principal, working_intake)
+                require_version(if_match, working_intake["version"])
+                assignments = [value for value in store.assignments.values()
+                               if value.get("intake_id") == intake_id]
+                if len(assignments) != 1:
+                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                working = assignments[0]
+                if working.get("status") not in {"UNASSIGNED", "COMPLETED"}:
+                    raise HTTPException(409, "OWNER_CONFLICT")
+                return run_assignment_command(
+                    store, working, policy, permission_denial="ASSIGNMENT_SCOPE_DENIED", action="assign",
+                    actor_id=actor_id,
+                    role=PrincipalRole.EXPANSION_MANAGER if is_manager else PrincipalRole.DATA_STEWARD,
+                    reason=body.reason,
+                    correlation_id=request.headers.get("x-correlation-id") or str(uuid4()),
+                    current_time=current_time, target=target,
+                )
+
             current = active.intakes.get(intake_id)
             if current is None:
-                raise HTTPException(404, "intake not found")
+                native = native_workflow_owner(request, tenant_id, intake_id=intake_id)
+                if native is None:
+                    raise HTTPException(404, "intake not found")
+                repo, _ = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE)
+                    if not (is_manager or principal.has_role(Role.DATA_OWNER)):
+                        raise HTTPException(403, "ROLE_DENIED")
+                    authorize_assign(state, state.workflow_policy, list(state.assignments.values()),
+                                     principal.subject_id)
+                    val, code, _ = native_workflow_command(
+                        request, tenant_id, repo, state, principal, key=key, body=target,
+                        operation_id="assignIntake", resource_id=intake_id, receipt_model=AssignmentReceipt,
+                        command=lambda at: (assign_command(state, state.workflow_policy, principal, is_manager, at),
+                                           body.reason))
+                response.status_code = code
+                response.headers["ETag"] = f'W/"{val["version"]}"'
+                return AssignmentReceipt(**val)
             if current.get("scope", {}).get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
@@ -3209,50 +3467,11 @@ else:
             if not (is_manager or is_steward):
                 raise HTTPException(403, "ROLE_DENIED")
             actor_id = principal.subject_id
-            target = body.model_dump()
-            bound = [value for value in active.assignments.values()
-                     if value.get("intake_id") == intake_id]
-            if len(bound) != 1:
-                raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
-            # A stored receipt retains its outcome, never revoked actor, target
-            # or policy authority. State/version checks remain fresh-only.
-            try:
-                authorize_initial_assignment(
-                    active, bound[0], workflow_policy, actor_id=actor_id, target=target,
-                )
-            except PermissionError as exc:
-                raise HTTPException(403, "ASSIGNMENT_SCOPE_DENIED") from exc
-            except Exception as exc:
-                raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+            authorize_assign(active, workflow_policy, [value for value in active.assignments.values()
+                                                       if value.get("intake_id") == intake_id], actor_id)
 
             def make() -> tuple[dict[str, Any], int]:
-                working_intake = active.intakes[intake_id]
-                require_intake_scope(principal, working_intake)
-                require_version(if_match, working_intake["version"])
-                assignments = [value for value in active.assignments.values()
-                               if value.get("intake_id") == intake_id]
-                if len(assignments) != 1:
-                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
-                working = assignments[0]
-                if working.get("status") not in {"UNASSIGNED", "COMPLETED"}:
-                    raise HTTPException(409, "OWNER_CONFLICT")
-                try:
-                    value = change_assignment(
-                        active, working, workflow_policy, action="assign", actor_id=actor_id,
-                        role=PrincipalRole.EXPANSION_MANAGER if is_manager else PrincipalRole.DATA_STEWARD,
-                        reason=body.reason,
-                        correlation_id=request.headers.get("x-correlation-id") or str(uuid4()),
-                        current_time=datetime.now(UTC), target=target,
-                    )
-                except PermissionError as exc:
-                    raise HTTPException(403, "ASSIGNMENT_SCOPE_DENIED") from exc
-                except DomainValidationError as exc:
-                    raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                except (IntakeWorkflowUnavailable, KeyError, AttributeError) as exc:
-                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
-                except ValueError as exc:
-                    raise HTTPException(422, "VALIDATION_FAILED") from exc
-                return value, 200
+                return assign_command(active, workflow_policy, principal, is_manager, datetime.now(UTC)), 200
 
             val, code, was_replayed = replay(
                 key,
@@ -3301,7 +3520,10 @@ else:
                 raise HTTPException(404, "job not found")
             if not initial.get("intake_id"):
                 raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
-            with promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")):
+            native = native_intake_owner(request, tenant_id, initial["intake_id"])
+            unit = (native_workflow_unit(request, tenant_id, *native) if native is not None
+                    else promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")))
+            with unit as native_context:
                 validate_idempotency_key(key)
                 job, score_repository = lookup_job(request, job_id, tenant_id)
                 if job is None:
@@ -3309,26 +3531,37 @@ else:
 
                 if job.get("tenant_id") != tenant_id:
                     raise HTTPException(403, "TENANT_SCOPE_DENIED")
-                principal = get_principal(request)
+                if native_context is not None:
+                    # Native score work is retried only through the same locked
+                    # normalized SQL parent/decision and the original score owner.
+                    principal, state = native_context
+                    if score_repository is None or job.get("intake_id") != initial["intake_id"]:
+                        raise HTTPException(409, "SCORE_JOB_BINDING_CONFLICT")
+                    intake = score_job_parent(request, job, tenant_id, state)
+                    if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
+                        raise HTTPException(403, "ROLE_DENIED")
+                else:
+                    principal = get_principal(request)
                 actor_id = principal.subject_id
 
                 intake_id = job.get("intake_id")
-                intake = (
-                    V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(intake_id)
-                    if intake_id
-                    else None
-                )
-                if intake is None:
-                    raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
-                intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
-                if intake_tenant != tenant_id:
-                    raise HTTPException(403, "TENANT_SCOPE_DENIED")
-                if score_repository is not None:
-                    intake = score_job_parent(request, job, tenant_id)
-                    # This is a candidate business job. Steward parser/matcher
-                    # authority does not independently authorize score replay.
-                    if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
-                        raise HTTPException(403, "ROLE_DENIED")
+                if native_context is None:
+                    intake = (
+                        V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(intake_id)
+                        if intake_id
+                        else None
+                    )
+                    if intake is None:
+                        raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
+                    intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
+                    if intake_tenant != tenant_id:
+                        raise HTTPException(403, "TENANT_SCOPE_DENIED")
+                    if score_repository is not None:
+                        intake = score_job_parent(request, job, tenant_id)
+                        # This is a candidate business job. Steward parser/matcher
+                        # authority does not independently authorize score replay.
+                        if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
+                            raise HTTPException(403, "ROLE_DENIED")
                 operator_role_id = get_operator_role_id(request)
                 correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
@@ -3421,6 +3654,18 @@ else:
                 raise HTTPException(404, "job not found")
             if not initial.get("intake_id"):
                 raise HTTPException(409, "DEPENDENCY_CONFLICT: job has no linked intake")
+            native = native_intake_owner(request, tenant_id, initial["intake_id"])
+            if native is not None:
+                with native_workflow_unit(request, tenant_id, *native) as (principal, state):
+                    job, score_repository = lookup_job(request, job_id, tenant_id)
+                    if job is None:
+                        raise HTTPException(404, "job not found")
+                    if score_repository is None or job.get("intake_id") != initial["intake_id"]:
+                        raise HTTPException(409, "SCORE_JOB_BINDING_CONFLICT")
+                    intake = score_job_parent(request, job, tenant_id, state)
+                    authorize_native_intake(request, principal, state, intake["intake_id"], "view")
+                response.headers["ETag"] = f'W/"{job["version"]}"'
+                return JobReceipt(**_job_receipt_payload(job))
             with promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")):
                 job, score_repository = lookup_job(request, job_id, tenant_id)
                 if job is None:
@@ -3597,6 +3842,33 @@ else:
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> PromotionDecisionReceipt:
             active.refresh(tenant_id)
+            native = native_intake_owner(request, tenant_id, intake_id)
+            if native is not None:
+                # Actual normalized SQL ownership: the single PromotionService
+                # runs inside the original native Graph UoW with its canonical
+                # audit, outbox and replay receipt. No document fallback.
+                repo, _ = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    authorize_native_intake(request, principal, state, intake_id, "promote",
+                                            risk_acknowledged=body.risk_acknowledged, risk_summary=body.reason)
+                    validate_idempotency_key(key)
+                    expected_version = if_match_version(if_match)
+                    try:
+                        val, was_replayed = repo.request_promotion(
+                            tenant_id, principal.subject_id, intake_id=intake_id,
+                            expected_intake_version=expected_version,
+                            target_format_code=body.target_format_code, reason=body.reason,
+                            gate_snapshot_sha256=body.gate_snapshot_sha256, idempotency_key=key,
+                            correlation_id=request.headers.get("x-correlation-id"),
+                            actor_role=PrincipalRole.EXPANSION_STAFF,
+                            request_digest=fingerprint(body.model_dump()), return_replay_status=True,
+                        )
+                    except DomainValidationError as exc:
+                        raise_promotion_request_error(exc)
+                        raise
+                response.status_code = 202
+                response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
+                return native_promotion_receipt(response, val, tenant_id)
             with promotion_unit(tenant_id, intake_id):
                 intake_repository = V1IntakeRepositoryAdapter(active, request.app.state)
                 current = intake_repository.get_listing_intake(intake_id)
@@ -3665,15 +3937,7 @@ else:
                             context=proposer_context,
                         )
                     except Exception as exc:
-                        exc_str = str(exc)
-                        code_val = str(getattr(exc, "code", ""))
-                        if "DEPENDENCY_CONFLICT" in code_val or "DUPLICATE" in exc_str or "DEPENDENCY" in exc_str:
-                            raise HTTPException(409, "DUPLICATE_CANDIDATE") from exc
-                        if "WORKFLOW_STATE_DENIED" in code_val or "WORKFLOW_STATE" in exc_str:
-                            raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                        if "SOURCE_POLICY_DENIED" in code_val or "SOURCE_POLICY_DENIED" in exc_str:
-                            raise HTTPException(422, f"SOURCE_POLICY_DENIED: {exc}") from exc
-                        raise HTTPException(422, str(exc)) from exc
+                        raise_promotion_request_error(exc)
 
                     current["version"] += 1
                     if "auditEvents" in current:
@@ -3740,7 +4004,15 @@ else:
             intake_repository = V1IntakeRepositoryAdapter(active, request.app.state)
             intake = intake_repository.get_listing_intake(intake_id)
             if intake is None:
-                raise HTTPException(404, "intake not found")
+                native = native_workflow_owner(request, tenant_id, intake_id=intake_id)
+                if native is None:
+                    raise HTTPException(404, "intake not found")
+                repo, _ = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    authorize_native_intake(request, principal, state, intake_id, "view")
+                    return native_promotion_receipt(
+                        response, repo.get_promotion_for_intake(tenant_id, intake_id), tenant_id,
+                    )
             intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
             if intake_tenant != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
@@ -3786,7 +4058,15 @@ else:
             active.refresh(tenant_id)
             val = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
             if val is None:
-                raise HTTPException(404, "promotion decision not found")
+                native = native_workflow_owner(request, tenant_id, promotion_decision_id=promotion_decision_id)
+                if native is None:
+                    raise HTTPException(404, "promotion decision not found")
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    authorize_native_intake(request, principal, state, intake_id, "view")
+                    return native_promotion_receipt(
+                        response, repo.get_promotion(tenant_id, promotion_decision_id), tenant_id,
+                    )
 
             if val.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
@@ -4426,9 +4706,40 @@ else:
         ) -> AssignmentReceipt:
             active.refresh(tenant_id)
             validate_idempotency_key(key)
+
+            def claim_command(store: Any, policy: Any, principal: Principal, working: dict[str, Any],
+                               current_time: datetime) -> dict[str, Any]:
+                require_workflow_resource_scope(principal, working, store)
+                require_version(if_match, working["version"])
+                is_manager, _, is_steward = workflow_roles(request, principal)
+                return run_assignment_command(
+                    store, working, policy, permission_denial="OWNERSHIP_REQUIRED", action="claim",
+                    actor_id=principal.subject_id, role=workflow_role(is_manager, is_steward),
+                    reason=body.reason, correlation_id=request.headers.get("x-correlation-id") or str(uuid4()),
+                    current_time=current_time,
+                )
+
             current = active.assignments.get(assignment_id)
             if current is None:
-                raise HTTPException(404, "assignment not found")
+                native = native_workflow_owner(request, tenant_id, assignment_id=assignment_id)
+                if native is None:
+                    raise HTTPException(404, "assignment not found")
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    if not any(workflow_roles(request, principal)):
+                        raise HTTPException(403, "ROLE_DENIED")
+                    working = state.assignments.get(assignment_id)
+                    if working is None:
+                        raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                    native_assignment_authority(state, working, principal)
+                    val, code, was_replayed = native_workflow_command(
+                        request, tenant_id, repo, state, principal, key=key, body=body.model_dump(),
+                        operation_id="claimAssignment", resource_id=assignment_id, receipt_model=AssignmentReceipt,
+                        command=lambda at: (claim_command(state, state.workflow_policy, principal, working, at),
+                                            body.reason))
+                response.status_code = 200 if was_replayed else code
+                response.headers["ETag"] = f'W/"{val["version"]}"'
+                return AssignmentReceipt(**val)
             assignment_tenant = current.get("tenant_id")
             if not assignment_tenant:
                 intake = active.intakes.get(current.get("intake_id", ""))
@@ -4438,45 +4749,17 @@ else:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
             principal = get_principal(request)
-            operator_role_id = get_operator_role_id(request)
             actor_id = principal.subject_id
             require_workflow_resource_scope(principal, current)
 
-            is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
-                "expansion-manager", "expansionManager", "site-reviewer", "siteReviewer", "executive"
-            )
-            is_staff = (principal.has_role(Role.EXPANSION_USER) or operator_role_id in (
-                "expansion-staff", "expansionStaff", "expansion-user", "expansion_user"
-            )) and not is_manager
-            is_steward = principal.has_role(Role.DATA_OWNER) or operator_role_id in ("data-steward", "dataSteward")
-
-            if not (is_manager or is_staff or is_steward):
+            if not any(workflow_roles(request, principal)):
                 raise HTTPException(403, "ROLE_DENIED")
 
             require_assignment_registry_authority(current, actor_id)
 
             def make() -> tuple[dict[str, Any], int]:
                 working = active.assignments[assignment_id]
-                require_workflow_resource_scope(principal, working)
-                require_version(if_match, working["version"])
-                try:
-                    updated = change_assignment(
-                        active, working, workflow_policy, action="claim", actor_id=actor_id,
-                        role=PrincipalRole.EXPANSION_MANAGER if is_manager else (PrincipalRole.DATA_STEWARD if is_steward else PrincipalRole.EXPANSION_STAFF),
-                        reason=body.reason, correlation_id=request.headers.get("x-correlation-id") or str(uuid4()),
-                        current_time=datetime.now(UTC),
-                    )
-                except PermissionError as exc:
-                    raise HTTPException(403, "OWNERSHIP_REQUIRED") from exc
-                except IntakeWorkIncomplete as exc:
-                    raise HTTPException(409, "WORK_INCOMPLETE") from exc
-                except DomainValidationError as exc:
-                    raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                except (IntakeWorkflowUnavailable, KeyError, AttributeError) as exc:
-                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
-                except ValueError as exc:
-                    raise HTTPException(422, "VALIDATION_FAILED") from exc
-                return updated, 200
+                return claim_command(active, workflow_policy, principal, working, datetime.now(UTC)), 200
 
             val, code, was_replayed = replay(
                 key,
@@ -4504,21 +4787,33 @@ else:
             tenant_id: str = Depends(require_actor),
         ) -> AssignmentTransferTargetPage:
             active.refresh(tenant_id)
+
+            def transfer_targets(store: Any, policy: Any, current: dict[str, Any]) -> dict[str, Any]:
+                try:
+                    return list_assignment_transfer_targets(store, current, policy, principal.subject_id)
+                except PermissionError as exc:
+                    raise HTTPException(403, "OWNERSHIP_REQUIRED") from exc
+                except Exception as exc:
+                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+
             current = active.assignments.get(assignment_id)
             if current is None:
-                raise HTTPException(404, "assignment not found")
+                native = native_workflow_owner(request, tenant_id, assignment_id=assignment_id)
+                if native is None:
+                    raise HTTPException(404, "assignment not found")
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    working = state.assignments.get(assignment_id)
+                    if working is None:
+                        raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                    result = transfer_targets(state, state.workflow_policy, working)
+                response.headers["Cache-Control"] = "no-store"
+                return AssignmentTransferTargetPage(**result)
             if current.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
             require_workflow_resource_scope(principal, current)
-            try:
-                result = list_assignment_transfer_targets(
-                    active, current, workflow_policy, principal.subject_id,
-                )
-            except PermissionError as exc:
-                raise HTTPException(403, "OWNERSHIP_REQUIRED") from exc
-            except Exception as exc:
-                raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+            result = transfer_targets(active, workflow_policy, current)
             response.headers["Cache-Control"] = "no-store"
             return AssignmentTransferTargetPage(**result)
 
@@ -4547,9 +4842,43 @@ else:
         ) -> AssignmentReceipt:
             active.refresh(tenant_id)
             validate_idempotency_key(key)
+
+            def transfer_command(store: Any, policy: Any, principal: Principal, working: dict[str, Any],
+                               current_time: datetime) -> dict[str, Any]:
+                require_workflow_resource_scope(principal, working, store)
+                require_version(if_match, working["version"])
+                is_manager, _, is_steward = workflow_roles(request, principal)
+                return run_assignment_command(
+                    store, working, policy, permission_denial="OWNERSHIP_REQUIRED", action="transfer",
+                    actor_id=principal.subject_id, role=workflow_role(is_manager, is_steward),
+                    reason=body.reason, correlation_id=request.headers.get("x-correlation-id") or str(uuid4()),
+                    current_time=current_time,
+                    target={"owner_subject_id": body.target_owner_subject_id, "owner_role": body.target_owner_role,
+                        "handoff_note": body.handoff_note,
+                        "due_at": datetime.fromisoformat(body.due_at.replace("Z", "+00:00")) if body.due_at else None},
+                )
+
             current = active.assignments.get(assignment_id)
             if current is None:
-                raise HTTPException(404, "assignment not found")
+                native = native_workflow_owner(request, tenant_id, assignment_id=assignment_id)
+                if native is None:
+                    raise HTTPException(404, "assignment not found")
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    if not any(workflow_roles(request, principal)):
+                        raise HTTPException(403, "ROLE_DENIED")
+                    working = state.assignments.get(assignment_id)
+                    if working is None:
+                        raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                    native_assignment_authority(state, working, principal)
+                    val, code, was_replayed = native_workflow_command(
+                        request, tenant_id, repo, state, principal, key=key, body=body.model_dump(),
+                        operation_id="transferAssignment", resource_id=assignment_id, receipt_model=AssignmentReceipt,
+                        command=lambda at: (transfer_command(state, state.workflow_policy, principal, working, at),
+                                            body.reason))
+                response.status_code = 200 if was_replayed else code
+                response.headers["ETag"] = f'W/"{val["version"]}"'
+                return AssignmentReceipt(**val)
             assignment_tenant = current.get("tenant_id")
             if not assignment_tenant:
                 intake = active.intakes.get(current.get("intake_id", ""))
@@ -4559,47 +4888,17 @@ else:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
             principal = get_principal(request)
-            operator_role_id = get_operator_role_id(request)
             actor_id = principal.subject_id
             require_workflow_resource_scope(principal, current)
 
-            is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
-                "expansion-manager", "expansionManager", "site-reviewer", "siteReviewer", "executive"
-            )
-            is_staff = (principal.has_role(Role.EXPANSION_USER) or operator_role_id in (
-                "expansion-staff", "expansionStaff", "expansion-user", "expansion_user"
-            )) and not is_manager
-            is_steward = principal.has_role(Role.DATA_OWNER) or operator_role_id in ("data-steward", "dataSteward")
-
-            if not (is_manager or is_staff or is_steward):
+            if not any(workflow_roles(request, principal)):
                 raise HTTPException(403, "ROLE_DENIED")
 
             require_assignment_registry_authority(current, actor_id)
 
             def make() -> tuple[dict[str, Any], int]:
                 working = active.assignments[assignment_id]
-                require_workflow_resource_scope(principal, working)
-                require_version(if_match, working["version"])
-                try:
-                    updated = change_assignment(
-                        active, working, workflow_policy, action="transfer", actor_id=actor_id,
-                        role=PrincipalRole.EXPANSION_MANAGER if is_manager else (PrincipalRole.DATA_STEWARD if is_steward else PrincipalRole.EXPANSION_STAFF),
-                        reason=body.reason, correlation_id=request.headers.get("x-correlation-id") or str(uuid4()),
-                        current_time=datetime.now(UTC), target={"owner_subject_id": body.target_owner_subject_id, "owner_role": body.target_owner_role,
-                                    "handoff_note": body.handoff_note,
-                                    "due_at": datetime.fromisoformat(body.due_at.replace("Z", "+00:00")) if body.due_at else None},
-                    )
-                except PermissionError as exc:
-                    raise HTTPException(403, "OWNERSHIP_REQUIRED") from exc
-                except IntakeWorkIncomplete as exc:
-                    raise HTTPException(409, "WORK_INCOMPLETE") from exc
-                except DomainValidationError as exc:
-                    raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                except (IntakeWorkflowUnavailable, KeyError, AttributeError) as exc:
-                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
-                except ValueError as exc:
-                    raise HTTPException(422, "VALIDATION_FAILED") from exc
-                return updated, 200
+                return transfer_command(active, workflow_policy, principal, working, datetime.now(UTC)), 200
 
             val, code, was_replayed = replay(
                 key,
@@ -4639,9 +4938,40 @@ else:
         ) -> AssignmentReceipt:
             active.refresh(tenant_id)
             validate_idempotency_key(key)
+
+            def complete_command(store: Any, policy: Any, principal: Principal, working: dict[str, Any],
+                               current_time: datetime) -> dict[str, Any]:
+                require_workflow_resource_scope(principal, working, store)
+                require_version(if_match, working["version"])
+                is_manager, _, is_steward = workflow_roles(request, principal)
+                return run_assignment_command(
+                    store, working, policy, permission_denial="OWNERSHIP_REQUIRED", action="complete",
+                    actor_id=principal.subject_id, role=workflow_role(is_manager, is_steward),
+                    reason=body.reason, correlation_id=request.headers.get("x-correlation-id") or str(uuid4()),
+                    current_time=current_time,
+                )
+
             current = active.assignments.get(assignment_id)
             if current is None:
-                raise HTTPException(404, "assignment not found")
+                native = native_workflow_owner(request, tenant_id, assignment_id=assignment_id)
+                if native is None:
+                    raise HTTPException(404, "assignment not found")
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    if not any(workflow_roles(request, principal)):
+                        raise HTTPException(403, "ROLE_DENIED")
+                    working = state.assignments.get(assignment_id)
+                    if working is None:
+                        raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                    native_assignment_authority(state, working, principal)
+                    val, code, was_replayed = native_workflow_command(
+                        request, tenant_id, repo, state, principal, key=key, body=body.model_dump(),
+                        operation_id="completeAssignment", resource_id=assignment_id, receipt_model=AssignmentReceipt,
+                        command=lambda at: (complete_command(state, state.workflow_policy, principal, working, at),
+                                            body.reason))
+                response.status_code = 200 if was_replayed else code
+                response.headers["ETag"] = f'W/"{val["version"]}"'
+                return AssignmentReceipt(**val)
             assignment_tenant = current.get("tenant_id")
             if not assignment_tenant:
                 intake = active.intakes.get(current.get("intake_id", ""))
@@ -4651,45 +4981,17 @@ else:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
             principal = get_principal(request)
-            operator_role_id = get_operator_role_id(request)
             actor_id = principal.subject_id
             require_workflow_resource_scope(principal, current)
 
-            is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
-                "expansion-manager", "expansionManager", "site-reviewer", "siteReviewer", "executive"
-            )
-            is_staff = (principal.has_role(Role.EXPANSION_USER) or operator_role_id in (
-                "expansion-staff", "expansionStaff", "expansion-user", "expansion_user"
-            )) and not is_manager
-            is_steward = principal.has_role(Role.DATA_OWNER) or operator_role_id in ("data-steward", "dataSteward")
-
-            if not (is_manager or is_staff or is_steward):
+            if not any(workflow_roles(request, principal)):
                 raise HTTPException(403, "ROLE_DENIED")
 
             require_assignment_registry_authority(current, actor_id)
 
             def make() -> tuple[dict[str, Any], int]:
                 working = active.assignments[assignment_id]
-                require_workflow_resource_scope(principal, working)
-                require_version(if_match, working["version"])
-                try:
-                    updated = change_assignment(
-                        active, working, workflow_policy, action="complete", actor_id=actor_id,
-                        role=PrincipalRole.EXPANSION_MANAGER if is_manager else (PrincipalRole.DATA_STEWARD if is_steward else PrincipalRole.EXPANSION_STAFF),
-                        reason=body.reason, correlation_id=request.headers.get("x-correlation-id") or str(uuid4()),
-                        current_time=datetime.now(UTC),
-                    )
-                except PermissionError as exc:
-                    raise HTTPException(403, "OWNERSHIP_REQUIRED") from exc
-                except IntakeWorkIncomplete as exc:
-                    raise HTTPException(409, "WORK_INCOMPLETE") from exc
-                except DomainValidationError as exc:
-                    raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                except (IntakeWorkflowUnavailable, KeyError, AttributeError) as exc:
-                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
-                except ValueError as exc:
-                    raise HTTPException(422, "VALIDATION_FAILED") from exc
-                return updated, 200
+                return complete_command(active, workflow_policy, principal, working, datetime.now(UTC)), 200
 
             val, code, was_replayed = replay(
                 key,
@@ -4729,45 +5031,58 @@ else:
         ) -> SlaReceipt:
             active.refresh(tenant_id)
             validate_idempotency_key(key)
+            correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
+
+            def pause_command(store: Any, policy: Any, principal: Principal, working: dict[str, Any],
+                               current_time: datetime) -> dict[str, Any]:
+                if working.get("state") not in {"ON_TRACK", "DUE_SOON", "OVERDUE"}:
+                    raise HTTPException(409, "SLA_PAUSE_DENIED")
+                require_version(if_match, working["version"])
+                parent = linked_intake(working, store)
+                is_manager, _, _ = workflow_roles(request, principal)
+                return run_sla_command(
+                    store, working, policy, permission_denial="SLA_PAUSE_DENIED", state_denial="SLA_PAUSE_DENIED",
+                    scope=parent["scope"] if parent is not None else working["scope"], actor_id=principal.subject_id,
+                    role=PrincipalRole.EXPANSION_MANAGER if is_manager else PrincipalRole.DATA_STEWARD,
+                    reason=body.reason, correlation_id=correlation_id or str(uuid4()),
+                    current_time=current_time,
+                    expected_resume_at=datetime.fromisoformat(body.expected_resume_at.replace("Z", "+00:00")),
+                )
+
             current = active.slas.get(sla_instance_id)
             if current is None:
-                raise HTTPException(404, "SLA instance not found")
+                native = native_workflow_owner(request, tenant_id, sla_instance_id=sla_instance_id)
+                if native is None:
+                    raise HTTPException(404, "SLA instance not found")
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    is_manager, _, is_steward = workflow_roles(request, principal)
+                    if not (is_manager or is_steward):
+                        raise HTTPException(403, "ROLE_DENIED")
+                    working = state.slas.get(sla_instance_id)
+                    if working is None:
+                        raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                    native_sla_authority(state, working, principal)
+                    val, code, was_replayed = native_workflow_command(
+                        request, tenant_id, repo, state, principal, key=key, body=body.model_dump(),
+                        operation_id="pauseSla", resource_id=sla_instance_id, receipt_model=SlaReceipt,
+                        command=lambda at: (pause_command(state, state.workflow_policy, principal, working, at),
+                                            body.reason))
+                response.status_code = 200 if was_replayed else code
+                response.headers["ETag"] = f'W/"{val["version"]}"'
+                return SlaReceipt(**val)
             if current.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
             require_workflow_resource_scope(principal, current)
-            operator_role_id = get_operator_role_id(request)
-            correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
-            is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
-                "expansion-manager", "expansionManager", "site-reviewer", "siteReviewer", "executive"
-            )
-            is_steward = principal.has_role(Role.DATA_OWNER) or operator_role_id in ("data-steward", "dataSteward")
+            is_manager, _, is_steward = workflow_roles(request, principal)
             if not (is_manager or is_steward):
                 raise HTTPException(403, "ROLE_DENIED")
 
             actor_id = principal.subject_id
 
             def make() -> tuple[dict[str, Any], int]:
-                if current.get("state") not in {"ON_TRACK", "DUE_SOON", "OVERDUE"}:
-                    raise HTTPException(409, "SLA_PAUSE_DENIED")
-                require_version(if_match, current["version"])
-                parent = linked_intake(current)
-                scope = parent["scope"] if parent is not None else current["scope"]
-                try:
-                    updated = change_sla(
-                        active, current, workflow_policy, scope=scope, actor_id=actor_id,
-                        role=PrincipalRole.EXPANSION_MANAGER if is_manager else PrincipalRole.DATA_STEWARD,
-                        reason=body.reason, correlation_id=correlation_id or str(uuid4()),
-                        current_time=datetime.now(UTC),
-                        expected_resume_at=datetime.fromisoformat(body.expected_resume_at.replace("Z", "+00:00")),
-                    )
-                except PermissionError as exc:
-                    raise HTTPException(403, "SLA_PAUSE_DENIED") from exc
-                except DomainValidationError as exc:
-                    raise HTTPException(409, "SLA_PAUSE_DENIED") from exc
-                except Exception as exc:
-                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
-                return updated, 200
+                return pause_command(active, workflow_policy, principal, current, datetime.now(UTC)), 200
 
             require_sla_registry_authority(current, actor_id)
             val, code, was_replayed = replay(
@@ -4808,44 +5123,57 @@ else:
         ) -> SlaReceipt:
             active.refresh(tenant_id)
             validate_idempotency_key(key)
+            correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
+
+            def resume_command(store: Any, policy: Any, principal: Principal, working: dict[str, Any],
+                               current_time: datetime) -> dict[str, Any]:
+                if working.get("state") != "PAUSED":
+                    raise HTTPException(409, "WORKFLOW_STATE_DENIED")
+                require_version(if_match, working["version"])
+                parent = linked_intake(working, store)
+                is_manager, _, _ = workflow_roles(request, principal)
+                return run_sla_command(
+                    store, working, policy, permission_denial="ROLE_DENIED", state_denial="WORKFLOW_STATE_DENIED",
+                    scope=parent["scope"] if parent is not None else working["scope"], actor_id=principal.subject_id,
+                    role=PrincipalRole.EXPANSION_MANAGER if is_manager else PrincipalRole.DATA_STEWARD,
+                    reason=body.reason, correlation_id=correlation_id or str(uuid4()),
+                    current_time=current_time,
+                )
+
             current = active.slas.get(sla_instance_id)
             if current is None:
-                raise HTTPException(404, "SLA instance not found")
+                native = native_workflow_owner(request, tenant_id, sla_instance_id=sla_instance_id)
+                if native is None:
+                    raise HTTPException(404, "SLA instance not found")
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    is_manager, _, is_steward = workflow_roles(request, principal)
+                    if not (is_manager or is_steward):
+                        raise HTTPException(403, "ROLE_DENIED")
+                    working = state.slas.get(sla_instance_id)
+                    if working is None:
+                        raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                    native_sla_authority(state, working, principal)
+                    val, code, was_replayed = native_workflow_command(
+                        request, tenant_id, repo, state, principal, key=key, body=body.model_dump(),
+                        operation_id="resumeSla", resource_id=sla_instance_id, receipt_model=SlaReceipt,
+                        command=lambda at: (resume_command(state, state.workflow_policy, principal, working, at),
+                                            body.reason))
+                response.status_code = 200 if was_replayed else code
+                response.headers["ETag"] = f'W/"{val["version"]}"'
+                return SlaReceipt(**val)
             if current.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
             require_workflow_resource_scope(principal, current)
-            operator_role_id = get_operator_role_id(request)
-            correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
-            is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
-                "expansion-manager", "expansionManager", "site-reviewer", "siteReviewer", "executive"
-            )
-            is_steward = principal.has_role(Role.DATA_OWNER) or operator_role_id in ("data-steward", "dataSteward")
+            is_manager, _, is_steward = workflow_roles(request, principal)
             if not (is_manager or is_steward):
                 raise HTTPException(403, "ROLE_DENIED")
 
             actor_id = principal.subject_id
 
             def make() -> tuple[dict[str, Any], int]:
-                if current.get("state") != "PAUSED":
-                    raise HTTPException(409, "WORKFLOW_STATE_DENIED")
-                require_version(if_match, current["version"])
-                parent = linked_intake(current)
-                scope = parent["scope"] if parent is not None else current["scope"]
-                try:
-                    updated = change_sla(
-                        active, current, workflow_policy, scope=scope, actor_id=actor_id,
-                        role=PrincipalRole.EXPANSION_MANAGER if is_manager else PrincipalRole.DATA_STEWARD,
-                        reason=body.reason, correlation_id=correlation_id or str(uuid4()),
-                        current_time=datetime.now(UTC),
-                    )
-                except PermissionError as exc:
-                    raise HTTPException(403, "ROLE_DENIED") from exc
-                except DomainValidationError as exc:
-                    raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                except Exception as exc:
-                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
-                return updated, 200
+                return resume_command(active, workflow_policy, principal, current, datetime.now(UTC)), 200
 
             require_sla_registry_authority(current, actor_id)
             val, code, was_replayed = replay(
@@ -4860,6 +5188,142 @@ else:
             response.status_code = 200 if was_replayed else code
             response.headers["ETag"] = f'W/"{val["version"]}"'
             return SlaReceipt(**val)
+
+        def observe_workflow_receipt(
+            request: Request, response: Response, tenant_id: str, key: str, *, operation_id: str,
+            resource: dict[str, str], receipt_model: Any,
+            authorize: Callable[[Principal, Any], dict[str, Any]],
+        ) -> Any:
+            """Read one original native action receipt; never resend or rebuild it.
+
+            The six thin observers below share this server-fixed namespace read.
+            Current scope, role and registry authority are rechecked first; a
+            committed receipt must still name the current native resource.
+            """
+            from apps.api.app.routes.canonical_match_cases import (
+                NativeReceiptCommitted,
+                _receipt_observation,
+            )
+
+            native = native_workflow_owner(request, tenant_id, **resource)
+            if native is None:
+                raise HTTPException(404, "NATIVE_WORKFLOW_RESOURCE_NOT_FOUND")
+            repo, intake_id = native
+            resource_id = next(iter(resource.values()))
+            with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                bound = authorize(principal, state)
+                prior = active.read_command_replay(tenant_id, principal.subject_id, operation_id, key, resource_id)
+                observed = _receipt_observation(receipt_model, prior[1] if prior else None,
+                    prior[2] if prior else None, expected_status=200)
+                identity = "sla_instance_id" if receipt_model is SlaReceipt else "assignment_id"
+                if isinstance(observed, NativeReceiptCommitted) and getattr(observed.receipt, identity) != bound[identity]:
+                    raise HTTPException(503, "CANONICAL_INTAKE_STORAGE_UNAVAILABLE")
+            response.headers["Cache-Control"] = "no-store"
+            return observed
+
+        def receipt_assignment(request: Request, assignment_id: str | None, *, managers_only: bool):
+            def authorize(principal: Principal, state: Any) -> dict[str, Any]:
+                is_manager, is_staff, is_steward = workflow_roles(request, principal)
+                if not (is_manager or is_steward or (is_staff and not managers_only)):
+                    raise HTTPException(403, "ROLE_DENIED")
+                bound = list(state.assignments.values())
+                if len(bound) != 1 or (assignment_id is not None and bound[0]["assignment_id"] != assignment_id):
+                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                native_assignment_authority(state, bound[0], principal)
+                return bound[0]
+            return authorize
+
+        def receipt_sla(request: Request, sla_instance_id: str):
+            def authorize(principal: Principal, state: Any) -> dict[str, Any]:
+                is_manager, _, is_steward = workflow_roles(request, principal)
+                if not (is_manager or is_steward):
+                    raise HTTPException(403, "ROLE_DENIED")
+                working = state.slas.get(sla_instance_id)
+                if working is None:
+                    raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE")
+                native_sla_authority(state, working, principal)
+                return working
+            return authorize
+
+        from apps.api.app.routes.canonical_match_cases import (
+            _CANONICAL_PRINCIPAL_PRECONDITIONS,
+            NativeReceiptCommitted,
+            NativeReceiptNotObserved,
+        )
+
+        receipt_errors = api_error_responses(401, 403, 404, 422, 503)
+
+        @router.get(
+            "/intakes/{intake_id}/assignment/receipt",
+            operation_id="getAssignIntakeReceipt",
+            response_model=NativeReceiptCommitted[AssignmentReceipt] | NativeReceiptNotObserved,
+            responses=receipt_errors,
+            openapi_extra=_CANONICAL_PRINCIPAL_PRECONDITIONS,
+            description="Observe the stored native assignIntake receipt for this key; never resends the command.",
+        )
+        def get_assign_intake_receipt(
+            intake_id: UuidString,
+            request: Request,
+            response: Response,
+            tenant_id: str = Depends(require_actor),
+            key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
+        ):
+            return observe_workflow_receipt(
+                request, response, tenant_id, key, operation_id="assignIntake", resource={"intake_id": intake_id},
+                receipt_model=AssignmentReceipt, authorize=receipt_assignment(request, None, managers_only=True))
+
+        for action, operation_id in (("claim", "claimAssignment"), ("transfer", "transferAssignment"),
+                                     ("complete", "completeAssignment")):
+            def assignment_receipt_route(operation_id: str = operation_id):
+                def observe(
+                    assignment_id: UuidString,
+                    request: Request,
+                    response: Response,
+                    tenant_id: str = Depends(require_actor),
+                    key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
+                ):
+                    return observe_workflow_receipt(
+                        request, response, tenant_id, key, operation_id=operation_id,
+                        resource={"assignment_id": assignment_id}, receipt_model=AssignmentReceipt,
+                        authorize=receipt_assignment(request, assignment_id, managers_only=False))
+                return observe
+
+            router.add_api_route(
+                f"/assignments/{{assignment_id}}/actions/{action}/receipt",
+                assignment_receipt_route(),
+                methods=["GET"],
+                operation_id=f"get{operation_id[0].upper()}{operation_id[1:]}Receipt",
+                response_model=NativeReceiptCommitted[AssignmentReceipt] | NativeReceiptNotObserved,
+                responses=receipt_errors,
+                openapi_extra=_CANONICAL_PRINCIPAL_PRECONDITIONS,
+                description=f"Observe the stored native {operation_id} receipt for this key; never resends the command.",
+            )
+
+        for action, operation_id in (("pause", "pauseSla"), ("resume", "resumeSla")):
+            def sla_receipt_route(operation_id: str = operation_id):
+                def observe(
+                    sla_instance_id: UuidString,
+                    request: Request,
+                    response: Response,
+                    tenant_id: str = Depends(require_actor),
+                    key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
+                ):
+                    return observe_workflow_receipt(
+                        request, response, tenant_id, key, operation_id=operation_id,
+                        resource={"sla_instance_id": sla_instance_id}, receipt_model=SlaReceipt,
+                        authorize=receipt_sla(request, sla_instance_id))
+                return observe
+
+            router.add_api_route(
+                f"/sla-instances/{{sla_instance_id}}/actions/{action}/receipt",
+                sla_receipt_route(),
+                methods=["GET"],
+                operation_id=f"get{operation_id[0].upper()}{operation_id[1:]}Receipt",
+                response_model=NativeReceiptCommitted[SlaReceipt] | NativeReceiptNotObserved,
+                responses=receipt_errors,
+                openapi_extra=_CANONICAL_PRINCIPAL_PRECONDITIONS,
+                description=f"Observe the stored native {operation_id} receipt for this key; never resends the command.",
+            )
 
         @router.post(
             "/promotion-decisions/{promotion_decision_id}/actions/review",
@@ -4892,7 +5356,46 @@ else:
             active.refresh(tenant_id)
             initial = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
             if initial is None:
-                raise HTTPException(404, "promotion decision not found")
+                native = native_workflow_owner(request, tenant_id, promotion_decision_id=promotion_decision_id)
+                if native is None:
+                    raise HTTPException(404, "promotion decision not found")
+                # A recorded native decision is reviewed only by the native SQL
+                # owner: candidate/promotion CAS, canonical audit, outbox,
+                # first-score reservation and replay share one Graph UoW.
+                repo, intake_id = native
+                with native_workflow_unit(request, tenant_id, repo, intake_id) as (principal, state):
+                    validate_idempotency_key(key)
+                    if not workflow_roles(request, principal)[0]:
+                        raise HTTPException(403, "ROLE_DENIED")
+                    if not body.reason or not body.reason.strip():
+                        raise HTTPException(422, "RISK_ACKNOWLEDGEMENT_REQUIRED: risk summary is required")
+                    if not body.risk_acknowledged:
+                        raise HTTPException(422, "RISK_ACKNOWLEDGEMENT_REQUIRED: risk acknowledgement is required")
+                    expected_version = if_match_version(if_match)
+                    score_queue_hook = review_score_queue_hook(request)
+                    approve = body.decision == ReviewDecision.APPROVE
+                    try:
+                        val, was_replayed = repo.review_promotion(
+                            tenant_id, principal.subject_id, promotion_decision_id=promotion_decision_id,
+                            expected_version=expected_version, decision="APPROVE" if approve else "REJECT",
+                            reason=body.reason, risk_acknowledged=body.risk_acknowledged, idempotency_key=key,
+                            correlation_id=request.headers.get("x-correlation-id"),
+                            actor_role=PrincipalRole.EXPANSION_MANAGER,
+                            score_dispatcher=score_job_repository(request) if approve else None,
+                            score_queue_hook=score_queue_hook,
+                            request_digest=fingerprint(body.model_dump()), return_replay_status=True,
+                        )
+                    except DomainValidationError as exc:
+                        raise_promotion_review_error(exc)
+                        raise
+                    except HTTPException:
+                        raise
+                    except Exception as exc:
+                        _raise_score_delivery_http_error(exc)
+                        raise
+                response.status_code = 200
+                response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
+                return native_promotion_receipt(response, val, tenant_id)
             with promotion_unit(tenant_id, initial["intake_id"], promotion_decision_id):
                 validate_idempotency_key(key)
                 current = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
@@ -4946,20 +5449,7 @@ else:
                     )
 
                     repository = _repository(request)
-                    test_fault = request.headers.get("x-odp-test-fault")
-                    score_queue_hook = None
-                    if test_fault:
-                        import os
-
-                        if os.getenv("CI") != "1":
-                            raise HTTPException(403, "TEST_CONTROL_DENIED")
-                        if test_fault != "score-failure":
-                            raise HTTPException(422, "UNKNOWN_TEST_FAULT")
-
-                        def fail_score_queue() -> None:
-                            raise RuntimeError("ODP_TEST_SCORE_FAILURE")
-
-                        score_queue_hook = fail_score_queue
+                    score_queue_hook = review_score_queue_hook(request)
 
                     promo_service = PromotionService(
                         promotion_repository=V1PromotionRepositoryAdapter(active, request.app.state),
@@ -4999,15 +5489,7 @@ else:
                         audit_promotion(request, before_promotion, failed, actor_id)
                         return {"detail": str(exc)}, 422
                     except Exception as exc:
-                        _raise_score_delivery_http_error(exc)
-                        if "SELF_REVIEW_DENIED" in str(exc):
-                            raise HTTPException(403, "SELF_REVIEW_DENIED") from exc
-                        if "DUPLICATE_CANDIDATE" in str(exc) or "DEPENDENCY_CONFLICT" in str(exc):
-                            raise HTTPException(409, "DUPLICATE_CANDIDATE") from exc
-                        if "WORKFLOW_STATE_DENIED" in str(exc):
-                            raise HTTPException(409, "WORKFLOW_STATE_DENIED") from exc
-                        if isinstance(exc, (DomainValidationError, ValueError)):
-                            raise HTTPException(422, str(exc)) from exc
+                        raise_promotion_review_error(exc)
                         raise
 
                     updated["reviewer_subject_id"] = actor_id

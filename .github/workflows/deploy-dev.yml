@@ -54,10 +54,10 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: "Build artifacts, deploy an approved handoff, or automatically update dev from successful CI"
+        description: "Build artifacts, deploy an approved handoff, automatically update dev from successful CI, or (staging only) destroy a failed held or expired superseded verified ephemeral release for release_sha"
         required: true
         type: choice
-        options: [build, deploy, auto]
+        options: [build, deploy, auto, cleanup]
         default: build
       environment:
         description: "Release environment"
@@ -162,6 +162,9 @@ on:
 # Deploys of one environment stay mutually exclusive. The phase is part of the
 # key so a long build does not hold the deploy lane for an already-built
 # release; a build cannot mutate a running environment, only publish artifacts.
+# `cleanup` destroys a retained staging release, so it deliberately shares the
+# staging deploy lane: it can never interleave with a staging deploy that is
+# creating, verifying or holding a release.
 concurrency:
   group: runtime-release-${{ inputs.environment }}-${{ inputs.phase == 'build' && 'build' || 'deploy' }}
   cancel-in-progress: false
@@ -236,7 +239,9 @@ jobs:
           # Auto policy code comes from the workflow's own dev commit, never an
           # unchecked candidate supplied by a dispatcher. The next step proves
           # that candidate equals this trusted checkout before running Python.
-          ref: ${{ inputs.phase == 'auto' && github.sha || inputs.release_sha }}
+          # Cleanup also validates with the workflow's own commit: release_sha
+          # names an older retained release whose tree predates this phase.
+          ref: ${{ (inputs.phase == 'auto' || inputs.phase == 'cleanup') && github.sha || inputs.release_sha }}
           fetch-depth: 0
           sparse-checkout-cone-mode: false
           sparse-checkout: |
@@ -246,15 +251,19 @@ jobs:
             !**/test_listing_production_asset.py*
             !**/*\\*
             !**/*\\*/**
+            !/.orchestrator/test_supervisor.py
+            !/.orchestrator/test_supervisor.py/**
 
       - name: Assert exact release SHA is checked out
         env:
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          # Auto still compares the trusted checkout with inputs.release_sha;
+          # cleanup compares it with the workflow commit it checked out.
+          POLICY_SHA: ${{ inputs.phase == 'cleanup' && github.sha || inputs.release_sha }}
         run: |
           set -euo pipefail
           head_sha="$(git rev-parse HEAD)"
-          if [ "${head_sha}" != "${RELEASE_SHA}" ]; then
-            echo "Error: checked out HEAD (${head_sha}) does not match inputs.release_sha (${RELEASE_SHA})." >&2
+          if [ "${head_sha}" != "${POLICY_SHA}" ]; then
+            echo "Error: checked out HEAD (${head_sha}) does not match the phase policy commit (${POLICY_SHA})." >&2
             exit 1
           fi
 
@@ -272,6 +281,7 @@ jobs:
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: .orchestrator/test_supervisor.py
         run: |
           python3 -I - <<'PY'
           import os
@@ -284,6 +294,8 @@ jobs:
           import worktree_cleanliness as wc
 
           denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
           root = Path.cwd()
           compare = os.environ.get("PROTECTED_COMPARE_SHAS")
           endpoints = [] if compare is None else compare.split()
@@ -296,11 +308,11 @@ jobs:
           patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
           index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
           verdicts = [
-              wc.inspect_protected_git_metadata(root, "HEAD", (denied,), worktree_path=root, check_index=True),
-              *(wc.inspect_protected_git_metadata(root, sha, (denied,)) for sha in endpoints),
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
           ]
-          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True)
-          domains = [wc.protected_body_tree_entries(root, sha, (denied,)) for sha in endpoints]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
           failures = [
               label
               for label, failed in (
@@ -309,7 +321,7 @@ jobs:
                   )),
                   ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
                   ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
-                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,)))),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
                   ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
                   ("denied path in index", any(index)),
                   ("denied path materialized", os.path.lexists(denied)),
@@ -356,6 +368,17 @@ jobs:
           MANIFEST_RUN_ID_INPUT: ${{ inputs.manifest_run_id }}
           MANIFEST_DIGEST_INPUT: ${{ inputs.manifest_digest }}
           RELEASE_PROFILE_INPUT: ${{ inputs.release_profile }}
+          # The remaining inputs only matter to `cleanup`, which refuses any of
+          # them that is not at its declared default.
+          AUTO_CI_RUN_ID_INPUT: ${{ inputs.auto_ci_run_id }}
+          DATA_SNAPSHOT_ID_INPUT: ${{ inputs.data_snapshot_id }}
+          DATA_SNAPSHOT_URI_INPUT: ${{ inputs.data_snapshot_uri }}
+          DATA_SNAPSHOT_OBJECT_GENERATION_INPUT: ${{ inputs.data_snapshot_object_generation }}
+          DATA_SNAPSHOT_CONTENT_SHA_INPUT: ${{ inputs.data_snapshot_content_sha }}
+          DATA_SNAPSHOT_FILE_INPUT: ${{ inputs.data_snapshot_file }}
+          ROLLBACK_MANIFEST_INPUT: ${{ inputs.rollback_manifest }}
+          INITIAL_RELEASE_RECOVERY_INPUT: ${{ inputs.initial_release_recovery }}
+          EXTERNAL_SOURCES_ENABLED_INPUT: ${{ inputs.external_sources_enabled }}
         run: |
           set -euo pipefail
           if [ -n "${RELEASE_LEASE}" ]; then
@@ -376,6 +399,15 @@ jobs:
             --manifest-run-id "${MANIFEST_RUN_ID_INPUT}" \
             --manifest-digest "${MANIFEST_DIGEST_INPUT}" \
             --release-profile "${RELEASE_PROFILE_INPUT:-full}" \
+            --dispatch-input "auto_ci_run_id=${AUTO_CI_RUN_ID_INPUT}" \
+            --dispatch-input "data_snapshot_id=${DATA_SNAPSHOT_ID_INPUT}" \
+            --dispatch-input "data_snapshot_uri=${DATA_SNAPSHOT_URI_INPUT}" \
+            --dispatch-input "data_snapshot_object_generation=${DATA_SNAPSHOT_OBJECT_GENERATION_INPUT}" \
+            --dispatch-input "data_snapshot_content_sha=${DATA_SNAPSHOT_CONTENT_SHA_INPUT}" \
+            --dispatch-input "data_snapshot_file=${DATA_SNAPSHOT_FILE_INPUT}" \
+            --dispatch-input "rollback_manifest=${ROLLBACK_MANIFEST_INPUT}" \
+            --dispatch-input "initial_release_recovery=${INITIAL_RELEASE_RECOVERY_INPUT}" \
+            --dispatch-input "external_sources_enabled=${EXTERNAL_SOURCES_ENABLED_INPUT}" \
             --receipt "${RELEASE_RECEIPT_DIR}/release-phase-receipt.json"
 
       - name: Publish release phase receipt
@@ -460,6 +492,8 @@ jobs:
             !**/test_listing_production_asset.py*
             !**/*\\*
             !**/*\\*/**
+            !/.orchestrator/test_supervisor.py
+            !/.orchestrator/test_supervisor.py/**
 
       - name: Assert exact release SHA is checked out
         run: |
@@ -484,6 +518,7 @@ jobs:
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: .orchestrator/test_supervisor.py
         run: |
           python3 -I - <<'PY'
           import os
@@ -496,6 +531,8 @@ jobs:
           import worktree_cleanliness as wc
 
           denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
           root = Path.cwd()
           compare = os.environ.get("PROTECTED_COMPARE_SHAS")
           endpoints = [] if compare is None else compare.split()
@@ -508,11 +545,11 @@ jobs:
           patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
           index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
           verdicts = [
-              wc.inspect_protected_git_metadata(root, "HEAD", (denied,), worktree_path=root, check_index=True),
-              *(wc.inspect_protected_git_metadata(root, sha, (denied,)) for sha in endpoints),
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
           ]
-          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True)
-          domains = [wc.protected_body_tree_entries(root, sha, (denied,)) for sha in endpoints]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
           failures = [
               label
               for label, failed in (
@@ -521,7 +558,7 @@ jobs:
                   )),
                   ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
                   ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
-                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,)))),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
                   ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
                   ("denied path in index", any(index)),
                   ("denied path materialized", os.path.lexists(denied)),
@@ -746,8 +783,13 @@ jobs:
               local tagged="$2"
               local dockerfile="$3"
               echo "Building immutable ${name} image..."
+              # A single-platform manifest, not an OCI index: Cloud Run records
+              # the platform manifest digest on revisions and executions, so an
+              # index (buildx adds a provenance attestation by default on newer
+              # runners) breaks the immutable image binding checks.
               docker build \
                 --platform linux/amd64 \
+                --provenance=false \
                 --label "org.opencontainers.image.revision=${ODAY_RELEASE_SHA}" \
                 --label "com.oday-plus.data-binding=live" \
                 -t "${tagged}" \
@@ -961,6 +1003,8 @@ jobs:
             !**/test_listing_production_asset.py*
             !**/*\\*
             !**/*\\*/**
+            !/.orchestrator/test_supervisor.py
+            !/.orchestrator/test_supervisor.py/**
 
       - name: Assert the dispatch event SHA is checked out
         env:
@@ -991,6 +1035,7 @@ jobs:
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: .orchestrator/test_supervisor.py
           PROTECTED_COMPARE_SHAS: ${{ inputs.release_sha }} ${{ github.sha }}
         run: |
           python3 -I - <<'PY'
@@ -1004,6 +1049,8 @@ jobs:
           import worktree_cleanliness as wc
 
           denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
           root = Path.cwd()
           compare = os.environ.get("PROTECTED_COMPARE_SHAS")
           endpoints = [] if compare is None else compare.split()
@@ -1016,11 +1063,11 @@ jobs:
           patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
           index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
           verdicts = [
-              wc.inspect_protected_git_metadata(root, "HEAD", (denied,), worktree_path=root, check_index=True),
-              *(wc.inspect_protected_git_metadata(root, sha, (denied,)) for sha in endpoints),
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
           ]
-          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True)
-          domains = [wc.protected_body_tree_entries(root, sha, (denied,)) for sha in endpoints]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
           failures = [
               label
               for label, failed in (
@@ -1029,7 +1076,7 @@ jobs:
                   )),
                   ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
                   ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
-                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,)))),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
                   ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
                   ("denied path in index", any(index)),
                   ("denied path materialized", os.path.lexists(denied)),
@@ -1442,6 +1489,8 @@ jobs:
             !**/test_listing_production_asset.py*
             !**/*\\*
             !**/*\\*/**
+            !/.orchestrator/test_supervisor.py
+            !/.orchestrator/test_supervisor.py/**
       - name: Assert automatic admission checkout identity
         env:
           RELEASE_SHA: ${{ inputs.release_sha }}
@@ -1461,6 +1510,7 @@ jobs:
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: .orchestrator/test_supervisor.py
         run: |
           python3 -I - <<'PY'
           import os
@@ -1473,6 +1523,8 @@ jobs:
           import worktree_cleanliness as wc
 
           denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
           root = Path.cwd()
           compare = os.environ.get("PROTECTED_COMPARE_SHAS")
           endpoints = [] if compare is None else compare.split()
@@ -1485,11 +1537,11 @@ jobs:
           patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
           index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
           verdicts = [
-              wc.inspect_protected_git_metadata(root, "HEAD", (denied,), worktree_path=root, check_index=True),
-              *(wc.inspect_protected_git_metadata(root, sha, (denied,)) for sha in endpoints),
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
           ]
-          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True)
-          domains = [wc.protected_body_tree_entries(root, sha, (denied,)) for sha in endpoints]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
           failures = [
               label
               for label, failed in (
@@ -1498,7 +1550,7 @@ jobs:
                   )),
                   ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
                   ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
-                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,)))),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
                   ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
                   ("denied path in index", any(index)),
                   ("denied path materialized", os.path.lexists(denied)),
@@ -1628,6 +1680,10 @@ jobs:
       ODP_PROD_VPC_NETWORK: ${{ vars.ODP_PROD_VPC_NETWORK }}
       ODP_PROD_VPC_SUBNETWORK: ${{ vars.ODP_PROD_VPC_SUBNETWORK }}
       ODP_CLOUD_RUN_VPC_EGRESS: ${{ vars.ODP_CLOUD_RUN_VPC_EGRESS }}
+      # Service-level warm minimum for API and Web from the bound environment.
+      # Unset keeps dev at its default of 1; production refuses to deploy
+      # unless it is at least 2 (deploy_cloud_run_waji.sh).
+      ODP_CLOUD_RUN_MIN_INSTANCES: ${{ vars.ODP_CLOUD_RUN_MIN_INSTANCES }}
       ODP_WORKER_CRON: ${{ vars.ODP_WORKER_CRON }}
       ODP_SCHEDULER_CRON: ${{ vars.ODP_SCHEDULER_CRON }}
       ODP_SCHEDULER_TIME_ZONE: ${{ vars.ODP_SCHEDULER_TIME_ZONE }}
@@ -1696,6 +1752,8 @@ jobs:
       ODP_TENANT_ID: ${{ vars.ODP_TENANT_ID }}
       ODP_PROD_DEPLOY_URL: ${{ vars.ODP_PROD_DEPLOY_URL }}
       ODP_PROD_API_URL: ${{ vars.ODP_PROD_API_URL }}
+      ODP_PROD_API_INVOKER_GROUP: ${{ vars.ODP_PROD_API_INVOKER_GROUP }}
+      ODP_INTAKE_CURSOR_SIGNING_KEY_SECRET: ${{ vars.ODP_INTAKE_CURSOR_SIGNING_KEY_SECRET }}
       MANIFEST_DIGEST: ${{ needs.build.outputs.manifest_digest || needs.admission.outputs.manifest_digest }}
       PUBLIC_EGRESS_PROBE_REPORT: .odp_data/deployment/public-egress-probe.json
       API_IMAGE: ${{ needs.build.outputs.api_image || inputs.api_image }}
@@ -1729,6 +1787,8 @@ jobs:
             !**/test_listing_production_asset.py*
             !**/*\\*
             !**/*\\*/**
+            !/.orchestrator/test_supervisor.py
+            !/.orchestrator/test_supervisor.py/**
 
       - name: Assert exact release SHA is checked out
         run: |
@@ -1753,6 +1813,7 @@ jobs:
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: .orchestrator/test_supervisor.py
         run: |
           python3 -I - <<'PY'
           import os
@@ -1765,6 +1826,8 @@ jobs:
           import worktree_cleanliness as wc
 
           denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
           root = Path.cwd()
           compare = os.environ.get("PROTECTED_COMPARE_SHAS")
           endpoints = [] if compare is None else compare.split()
@@ -1777,11 +1840,11 @@ jobs:
           patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
           index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
           verdicts = [
-              wc.inspect_protected_git_metadata(root, "HEAD", (denied,), worktree_path=root, check_index=True),
-              *(wc.inspect_protected_git_metadata(root, sha, (denied,)) for sha in endpoints),
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
           ]
-          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True)
-          domains = [wc.protected_body_tree_entries(root, sha, (denied,)) for sha in endpoints]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
           failures = [
               label
               for label, failed in (
@@ -1790,7 +1853,7 @@ jobs:
                   )),
                   ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
                   ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
-                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,)))),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
                   ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
                   ("denied path in index", any(index)),
                   ("denied path materialized", os.path.lexists(denied)),
@@ -2023,7 +2086,8 @@ jobs:
       # are expand-only, never reversed by any rollback. A point to restore the
       # data to is therefore taken immediately before the deploy script, for
       # production only, and confirmed by reading it back: the on-demand backup
-      # this run created must be listed SUCCESSFUL, or nothing is migrated.
+      # this run created must be uniquely listed SUCCESSFUL for the requested
+      # instance, or nothing is migrated. A refusal does not undo backup creation.
       - name: Take pre-migration production Cloud SQL backup
         id: prod-sql-backup
         if: ${{ inputs.environment == 'production' }}
@@ -2070,11 +2134,12 @@ jobs:
               and str(mine[0].get("id") or "").strip()
               and mine[0].get("status") == "SUCCESSFUL"
               and mine[0].get("type") == "ON_DEMAND"
+              and isinstance(mine[0].get("instance"), str)
+              and mine[0]["instance"] == os.environ["SQL_INSTANCE"]
           ):
-              found = [(row.get("id"), row.get("status"), row.get("type")) for row in mine]
               sys.exit(
-                  f"Error: pre-migration backup {os.environ['BACKUP_DESCRIPTION']} "
-                  f"could not be confirmed SUCCESSFUL: {found}"
+                  "Error: pre-migration backup could not be confirmed as a unique "
+                  "SUCCESSFUL ON_DEMAND backup of the requested instance."
               )
           backup = mine[0]
           receipt = {
@@ -2083,7 +2148,7 @@ jobs:
               "release_sha": os.environ["ODAY_RELEASE_SHA"],
               "manifest_digest": os.environ["MANIFEST_DIGEST"],
               "cloud_sql_instance": os.environ["GCP_CLOUD_SQL_INSTANCE"],
-              "instance": os.environ["SQL_INSTANCE"],
+              "instance": backup["instance"],
               "backup_id": str(backup["id"]),
               "status": backup["status"],
               "type": backup["type"],
@@ -2242,11 +2307,12 @@ jobs:
         if: ${{ success() && inputs.environment == 'staging' }}
         run: |
           set -euo pipefail
-          for sidecar in "${STAGING_STATE_DIR}"/*.tfvars.json "${STAGING_STATE_DIR}"/*.inventory.json "${STAGING_STATE_DIR}"/*.lifecycle.json; do
-            [ -f "${sidecar}" ] || continue
-            gcloud storage cp "${sidecar}" "${STAGING_BUNDLE_URI}/$(basename "${sidecar}")"
-          done
-          gcloud storage cp "${STAGING_OUTPUTS_FILE}" "${STAGING_BUNDLE_URI}/staging-terraform-outputs.json"
+          python3 product_ops/deployment/staging_lifecycle.py persist-recovery \
+            --release-id "${STAGING_RELEASE_ID}" --state-dir "${STAGING_STATE_DIR}" \
+            --bundle-uri "${STAGING_BUNDLE_URI}" --outputs-file "${STAGING_OUTPUTS_FILE}" \
+            --candidate-sha "${ODAY_RELEASE_SHA}" --manifest-digest "${MANIFEST_DIGEST}" \
+            --run-attempt "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --receipt "${RELEASE_RECEIPT_DIR}/staging-recovery-create.json"
 
       - name: Execute ephemeral staging rehearsal verification
         if: ${{ inputs.environment == 'staging' }}
@@ -2277,6 +2343,9 @@ jobs:
           export ODP_STAGING_DEPLOY_URL="$(python3 -c 'import json, os; print(json.load(open(os.environ["STAGING_OUTPUTS_FILE"], encoding="utf-8"))["staging_web_uri"])')"
           export ODP_STAGING_API_URL="$(python3 -c 'import json, os; print(json.load(open(os.environ["STAGING_OUTPUTS_FILE"], encoding="utf-8"))["staging_api_uri"])')"
           export ODP_STAGING_SECRET_OWNER="$(python3 -c 'import json, os; print(json.load(open(os.environ["STAGING_OUTPUTS_FILE"], encoding="utf-8"))["staging_runtime_service_account"])')"
+          # Same release-scoped identity the rehearsal verification mints its
+          # tokens for; the WIF deployer cannot print an identity token itself.
+          export ODP_STAGING_OPERATOR_IDENTITY="${ODP_STAGING_SECRET_OWNER}"
           python3 delivery_toolchain/e2e/check_remote_staging_proof.py \
             --expected-sha "$ODAY_RELEASE_SHA" \
             --correlation-id "corr-staging-${GITHUB_RUN_ID}" \
@@ -2308,13 +2377,12 @@ jobs:
           if [ -z "${STAGING_BUNDLE_URI:-}" ] || [ -z "${STAGING_STATE_DIR:-}" ]; then
             exit 0
           fi
-          # The recovery bucket has a retention policy: the create step already
-          # wrote <release>.lifecycle.json there and it cannot be overwritten,
-          # so each run's hold state lands under its own object name.
-          for sidecar in "${STAGING_STATE_DIR}"/*.lifecycle.json; do
-            [ -f "${sidecar}" ] || continue
-            gcloud storage cp "${sidecar}" "${STAGING_BUNDLE_URI}/hold-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(basename "${sidecar}")"
-          done
+          python3 product_ops/deployment/staging_lifecycle.py persist-recovery \
+            --release-id "${STAGING_RELEASE_ID}" --state-dir "${STAGING_STATE_DIR}" \
+            --bundle-uri "${STAGING_BUNDLE_URI}" --candidate-sha "${ODAY_RELEASE_SHA}" \
+            --manifest-digest "${MANIFEST_DIGEST}" --run-attempt "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --create-receipt "${RELEASE_RECEIPT_DIR}/staging-recovery-create.json" \
+            --receipt "${RELEASE_RECEIPT_DIR}/staging-recovery-final.json"
 
       - name: Upload staging lifecycle receipts
         if: ${{ always() && inputs.environment == 'staging' }}
@@ -2325,6 +2393,8 @@ jobs:
             .odp_data/release/staging-lifecycle-create.json
             .odp_data/release/staging-rehearsal-receipt.json
             .odp_data/release/staging-lifecycle-hold.json
+            .odp_data/release/staging-recovery-create.json
+            .odp_data/release/staging-recovery-final.json
           if-no-files-found: ignore
 
       - name: Download the successfully deployed manifest
@@ -2432,6 +2502,8 @@ jobs:
             !**/test_listing_production_asset.py*
             !**/*\\*
             !**/*\\*/**
+            !/.orchestrator/test_supervisor.py
+            !/.orchestrator/test_supervisor.py/**
 
       - name: Assert exact release SHA is checked out
         run: |
@@ -2456,6 +2528,7 @@ jobs:
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: .orchestrator/test_supervisor.py
         run: |
           python3 -I - <<'PY'
           import os
@@ -2468,6 +2541,8 @@ jobs:
           import worktree_cleanliness as wc
 
           denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
           root = Path.cwd()
           compare = os.environ.get("PROTECTED_COMPARE_SHAS")
           endpoints = [] if compare is None else compare.split()
@@ -2480,11 +2555,11 @@ jobs:
           patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
           index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
           verdicts = [
-              wc.inspect_protected_git_metadata(root, "HEAD", (denied,), worktree_path=root, check_index=True),
-              *(wc.inspect_protected_git_metadata(root, sha, (denied,)) for sha in endpoints),
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
           ]
-          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True)
-          domains = [wc.protected_body_tree_entries(root, sha, (denied,)) for sha in endpoints]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
           failures = [
               label
               for label, failed in (
@@ -2493,7 +2568,7 @@ jobs:
                   )),
                   ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
                   ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
-                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,)))),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
                   ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
                   ("denied path in index", any(index)),
                   ("denied path materialized", os.path.lexists(denied)),
@@ -2658,5 +2733,669 @@ jobs:
           path: |
             .odp_data/release/staging-closeout-environment-receipt.json
             .odp_data/release/production-watch-window-receipt.json
+            .odp_data/release/staging-lifecycle-cleanup.json
+          if-no-files-found: ignore
+
+  # ODP-STAGING-RETAINED-CLEANUP-261117: a staging verification failure holds
+  # the release-scoped ephemeral staging for forensics (24h TTL label), but the
+  # only caller of `staging_lifecycle.py cleanup` above runs after a successful
+  # production deploy, so a held release whose verification failed was never
+  # destroyed. An operator dispatches `phase=cleanup environment=staging
+  # release_sha=<held SHA>`; the staging environment's required reviewers are
+  # the human gate, and the job runs the same label-verified, release-scoped
+  # Terraform destroy against the same remote state the closeout uses.
+  #
+  # It checks out release_sha so the destroy plans with the module and
+  # lifecycle code that created the state. Nothing is deleted unless the
+  # protected recovery bundle binds the release to release_sha, and that run's
+  # receipt proves a failed staging hold (including the legacy refused hold).
+  # A verified release with no hold receipt instead requires TTL expiry,
+  # successful create/rehearsal receipts and dispatch-ref registry supersession.
+  staging_retained_cleanup:
+    name: Destroy a failed held or expired superseded verified staging release
+    needs: [release_phase]
+    if: ${{ inputs.phase == 'cleanup' && inputs.environment == 'staging' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    env:
+      ODP_STAGING_TERRAFORM_STATE_BUCKET: ${{ vars.ODP_STAGING_TERRAFORM_STATE_BUCKET }}
+      ODP_STAGING_RECOVERY_BUNDLE_BUCKET: ${{ vars.ODP_STAGING_RECOVERY_BUNDLE_BUCKET }}
+      ODAY_RELEASE_SHA: ${{ inputs.release_sha }}
+      RELEASE_TASK_ID: ${{ inputs.task_id }}
+      ODP_DEPLOY_ENV: staging
+    steps:
+      # Below this Git, actions/checkout silently falls back to a REST archive
+      # that ignores the sparse deny, so the runner must refuse first.
+      - name: Require sparse-capable Git before checkout
+        run: |
+          set -euo pipefail
+          reported="$(git version)"
+          # The action parses one line only; extra output sends it to the archive.
+          test "$reported" = "${reported%%$'\n'*}"
+          version="$(printf '%s\n' "$reported" | sed -n 's/^git version \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+          test -n "$version"
+          test "$(printf '2.28\n%s\n' "$version" | sort -V | head -n1)" = 2.28
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_sha }}
+          fetch-depth: 0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !**/tests/sources
+            !**/tests/sources/**
+            !**/test_listing_production_asset.py*
+            !**/*\\*
+            !**/*\\*/**
+            !/.orchestrator/test_supervisor.py
+            !/.orchestrator/test_supervisor.py/**
+
+      - name: Assert exact release SHA is checked out
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          if [ "${head_sha}" != "${ODAY_RELEASE_SHA}" ]; then
+            echo "Error: checked out HEAD (${head_sha}) does not match ODAY_RELEASE_SHA (${ODAY_RELEASE_SHA})." >&2
+            exit 1
+          fi
+
+      # Git path, tree and index metadata only; no denied body is ever opened.
+      # Sparse checkout only stops materialization: rename detection could still
+      # lazily fetch a tracked body, so a tracked entry at HEAD or at a commit this
+      # job compares is refused here, before anything downstream can read it.
+      # The deny is the shared protected body domain of worktree_cleanliness: the
+      # root prefix stays refused when tracked, and every embedded copy of it (or
+      # of a named asset) stays tracked but skip-worktree, absent, and identical
+      # at both compared commits, proven from index flags and lstat alone.
+      # Host Git config is excluded because hosted runners ship a global LFS
+      # filter that is unrelated to this checkout and would always be refused.
+      - name: Prove protected path stayed out of checkout
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: .orchestrator/test_supervisor.py
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.append(".orchestrator")
+          import worktree_cleanliness as wc
+
+          denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
+          root = Path.cwd()
+          compare = os.environ.get("PROTECTED_COMPARE_SHAS")
+          endpoints = [] if compare is None else compare.split()
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+          patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
+          index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
+          verdicts = [
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
+          ]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
+          failures = [
+              label
+              for label, failed in (
+                  ("compared commits unresolved", compare is not None and (
+                      len(endpoints) != 2 or not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in endpoints)
+                  )),
+                  ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
+                  ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
+                  ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
+                  ("denied path in index", any(index)),
+                  ("denied path materialized", os.path.lexists(denied)),
+                  (f"protected body domain: {body}", body is not None),
+                  ("protected body domain unreadable at a compared commit", None in domains),
+                  ("protected body domain differs between compared commits", len(set(domains)) > 1),
+                  *((f"{verdict.reason}: {verdict.detail}", not verdict.ok) for verdict in verdicts),
+                  *(
+                      (f"denied path tracked at {verdict.detail}", wc._tree_entry(root, verdict.detail, denied) is not None)
+                      for verdict in verdicts
+                      if verdict.ok
+                  ),
+              )
+              if failed
+          ]
+          if failures:
+              raise SystemExit(f"Protected checkout denial failed: {failures}")
+          PY
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install locked project dependencies
+        run: uv sync --frozen
+
+      - name: 確認 staging retained cleanup 已綁定 staging environment 且變數齊備
+        env:
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          GCP_CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
+          ODP_STAGING_VPC_NETWORK: ${{ vars.ODP_STAGING_VPC_NETWORK }}
+          ODP_STAGING_VPC_SUBNETWORK: ${{ vars.ODP_STAGING_VPC_SUBNETWORK }}
+          ODP_STAGING_KMS_KEY_ID: ${{ vars.ODP_STAGING_KMS_KEY_ID }}
+          ODP_STAGING_DEPLOYER_SERVICE_ACCOUNT: ${{ vars.ODP_STAGING_DEPLOYER_SERVICE_ACCOUNT }}
+          ODP_STAGING_TERRAFORM_STATE_BUCKET: ${{ vars.ODP_STAGING_TERRAFORM_STATE_BUCKET }}
+          ODP_STAGING_RECOVERY_BUNDLE_BUCKET: ${{ vars.ODP_STAGING_RECOVERY_BUNDLE_BUCKET }}
+        run: |
+          set -euo pipefail
+          python3 delivery_toolchain/release/check_release_environment.py \
+            --scope staging \
+            --environment "staging" \
+            --github-environment "staging" \
+            --release-sha "${ODAY_RELEASE_SHA}" \
+            --task-id "${RELEASE_TASK_ID}" \
+            --receipt "${RELEASE_RECEIPT_DIR}/staging-retained-cleanup-environment-receipt.json"
+
+      - name: Authenticate to staging foundation (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK for staging retained cleanup
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Set up Terraform for staging retained cleanup
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Prepare release-scoped staging retained cleanup paths
+        run: |
+          set -euo pipefail
+          : "${ODP_STAGING_TERRAFORM_STATE_BUCKET:?ODP_STAGING_TERRAFORM_STATE_BUCKET is required for staging retained cleanup}"
+          : "${ODP_STAGING_RECOVERY_BUNDLE_BUCKET:?ODP_STAGING_RECOVERY_BUNDLE_BUCKET is required for staging retained cleanup}"
+          if [ "${ODP_STAGING_RECOVERY_BUNDLE_BUCKET}" = "${ODP_STAGING_TERRAFORM_STATE_BUCKET}" ]; then
+            echo "Error: ODP_STAGING_RECOVERY_BUNDLE_BUCKET cannot be identical to ODP_STAGING_TERRAFORM_STATE_BUCKET (state bucket separation violation)" >&2
+            exit 1
+          fi
+          staging_release_id="odp-${ODAY_RELEASE_SHA:0:12}"
+          staging_backend_prefix="oday-plus/ephemeral-staging/${staging_release_id}"
+          staging_state_dir="${GITHUB_WORKSPACE}/.odp_data/staging-lifecycle/state"
+          staging_bundle_uri="gs://${ODP_STAGING_RECOVERY_BUNDLE_BUCKET}/${staging_backend_prefix}/bundle"
+          mkdir -p "${staging_state_dir}"
+          {
+            echo "STAGING_RELEASE_ID=${staging_release_id}"
+            echo "STAGING_BACKEND_PREFIX=${staging_backend_prefix}"
+            echo "STAGING_STATE_DIR=${staging_state_dir}"
+            echo "STAGING_BUNDLE_URI=${staging_bundle_uri}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Read staging recovery bundle with staging identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          GCP_CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
+          ODP_STAGING_VPC_NETWORK: ${{ vars.ODP_STAGING_VPC_NETWORK }}
+          ODP_STAGING_VPC_SUBNETWORK: ${{ vars.ODP_STAGING_VPC_SUBNETWORK }}
+          ODP_STAGING_KMS_KEY_ID: ${{ vars.ODP_STAGING_KMS_KEY_ID }}
+          ODP_STAGING_DEPLOYER_SERVICE_ACCOUNT: ${{ vars.ODP_STAGING_DEPLOYER_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          if ls_out="$(gcloud storage ls "${STAGING_BUNDLE_URI}/*" 2>&1)"; then
+            gcloud storage cp "${STAGING_BUNDLE_URI}/*" "${STAGING_STATE_DIR}/"
+          elif printf '%s\n' "${ls_out}" | grep -q "matched no objects"; then
+            python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+
+          state_dir = Path(os.environ["STAGING_STATE_DIR"])
+          release_id = os.environ["STAGING_RELEASE_ID"]
+          release_sha = os.environ["ODAY_RELEASE_SHA"]
+          task_id = os.environ["RELEASE_TASK_ID"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          project_id = os.environ["GCP_PROJECT_ID"]
+          region = os.environ["GCP_REGION"]
+          sql_conn = os.environ["GCP_CLOUD_SQL_INSTANCE"]
+          vpc_net = os.environ["ODP_STAGING_VPC_NETWORK"]
+          vpc_subnet = os.environ["ODP_STAGING_VPC_SUBNETWORK"]
+          kms_key = os.environ["ODP_STAGING_KMS_KEY_ID"]
+          deployer_sa = os.environ["ODP_STAGING_DEPLOYER_SERVICE_ACCOUNT"]
+
+          def parse_utc(raw):
+              if not isinstance(raw, str) or "T" not in raw or "\n" in raw or "\r" in raw:
+                  raise ValueError("expiry must be a single-line ISO-8601 UTC timestamp")
+              parsed = datetime.fromisoformat(raw)
+              if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+                  raise ValueError("expiry must carry a zero UTC offset")
+              return parsed.astimezone(UTC)
+
+          try:
+              runs_raw = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/actions/workflows/deploy-dev.yml/runs?event=workflow_dispatch&per_page=100"],
+                  text=True,
+              )
+              runs = json.loads(runs_raw).get("workflow_runs") or []
+              expected_title = f"Runtime Release staging deploy {release_sha}"
+              failed_runs = [
+                  (int(r["id"]), int(r.get("run_attempt") or 1))
+                  for r in runs
+                  if isinstance(r, dict)
+                  and r.get("display_title") == expected_title
+                  and r.get("status") == "completed"
+                  and r.get("conclusion") == "failure"
+              ]
+              if not failed_runs:
+                  raise ValueError(f"no failed staging deploy run found for {release_sha}")
+              run_id, run_attempt = max(failed_runs)
+
+              reg_raw = subprocess.check_output(
+                  ["gh", "api", "-H", "Accept: application/vnd.github.raw+json",
+                   f"repos/{repo}/contents/docs/evidence/gates/RELEASE_GATE_REGISTRY.json?ref={ref_name}"],
+                  text=True,
+              )
+              reg = json.loads(reg_raw)
+              active_sha = ((reg.get("release") or {}) if isinstance(reg, dict) else {}).get("candidate_sha")
+              if not isinstance(active_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", active_sha):
+                  raise ValueError("dispatch-ref registry lacks an exact release.candidate_sha")
+              if active_sha == release_sha:
+                  raise ValueError("dispatch-ref registry still names the active staging candidate")
+
+              with tempfile.TemporaryDirectory() as tmp:
+                  tmp_path = Path(tmp)
+                  subprocess.run(
+                      ["gh", "run", "download", str(run_id), "-R", repo,
+                       "-n", "runtime-release-staging-lifecycle-receipts",
+                       "-n", "release-admission-receipt-staging",
+                       "-D", str(tmp_path)],
+                      check=True,
+                  )
+                  create_doc = json.loads((tmp_path / "runtime-release-staging-lifecycle-receipts/staging-lifecycle-create.json").read_text(encoding="utf-8"))
+                  hold_doc = json.loads((tmp_path / "runtime-release-staging-lifecycle-receipts/staging-lifecycle-hold.json").read_text(encoding="utf-8"))
+                  adm_doc = json.loads((tmp_path / "release-admission-receipt-staging/release-admission-receipt.json").read_text(encoding="utf-8"))
+
+              if (
+                  create_doc.get("action") != "create"
+                  or create_doc.get("success") is not True
+                  or create_doc.get("release_id") != release_id
+                  or create_doc.get("candidate_sha") != release_sha
+              ):
+                  raise ValueError("staging-lifecycle-create.json does not prove successful create for this release")
+              if (
+                  hold_doc.get("action") != "hold"
+                  or hold_doc.get("success") is not True
+                  or hold_doc.get("release_id") != release_id
+              ):
+                  raise ValueError("staging-lifecycle-hold.json does not prove a successful hold for this release")
+              meta = hold_doc.get("metadata") or {}
+              if meta.get("state_status") != "created" or meta.get("owner_task_id") != task_id:
+                  raise ValueError("hold receipt does not record a pre-verification 'created' hold for this task")
+              hold_resources = hold_doc.get("resources") or []
+              create_resources = create_doc.get("resources") or []
+              if not hold_resources or not create_resources:
+                  raise ValueError("create/hold receipts contain empty resource inventories")
+              now = datetime.now(UTC)
+              created_at = None
+              for row in hold_resources:
+                  if not isinstance(row, dict) or row.get("release_id") != release_id or row.get("status") != "retained_for_debugging":
+                      raise ValueError("hold receipt contains unexpected resource row")
+                  exp = parse_utc(row.get("expires_at"))
+                  if now < exp:
+                      raise ValueError(f"retained release has not yet expired ({row.get('expires_at')})")
+                  if created_at is None:
+                      created_at = row.get("created_at")
+              parse_utc(created_at)
+
+              manifest_digest = adm_doc.get("manifest_digest") or ""
+              if (
+                  adm_doc.get("admitted") is not True
+                  or adm_doc.get("target_environment") != "staging"
+                  or adm_doc.get("allowed_action") != "deploy"
+                  or adm_doc.get("release_id") != release_id
+                  or adm_doc.get("candidate_sha") != release_sha
+                  or adm_doc.get("task_id") != task_id
+                  or not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest)
+                  or manifest_digest.removeprefix("sha256:")[:16] != create_doc.get("manifest_digest_prefix")
+              ):
+                  raise ValueError("release-admission-receipt.json does not match create receipt")
+              images = adm_doc.get("component_images") or {}
+              for key in ("api", "web", "worker", "scheduler"):
+                  if not isinstance(images.get(key), str) or not re.search(r"@sha256:[0-9a-f]{64}$", images[key]):
+                      raise ValueError(f"missing immutable {key} image digest in admission receipt")
+              profile = adm_doc.get("release_profile")
+              if profile not in ("full", "core-ops"):
+                  raise ValueError(f"invalid release_profile {profile!r}")
+
+              suffix = re.sub(r"[^a-z0-9-]", "-", release_id.lower()).strip("-")
+              rhash = hashlib.sha256(release_id.encode("utf-8")).hexdigest()[:8]
+              stem = f"{suffix[:48]}-{rhash}"
+              first_labels = (create_resources[0].get("labels") or {}) if isinstance(create_resources[0], dict) else {}
+              if first_labels.get("release_id") != stem:
+                  raise ValueError(f"derived stem {stem!r} does not match resource label {first_labels.get('release_id')!r}")
+              sql_parts = sql_conn.split(":")
+              if len(sql_parts) != 3:
+                  raise ValueError("GCP_CLOUD_SQL_INSTANCE must be project:region:instance")
+
+              tfvars = {
+                  "project_id": project_id,
+                  "region": region,
+                  "release_id": release_id,
+                  "candidate_sha": release_sha,
+                  "manifest_digest": manifest_digest,
+                  "api_image": images["api"],
+                  "web_image": images["web"],
+                  "worker_image": images["worker"],
+                  "scheduler_image": images["scheduler"],
+                  "ttl_hours": int(meta.get("ttl_hours") or 24),
+                  "created_at": created_at,
+                  "owner_task_id": task_id,
+                  "release_profile": profile,
+                  "cloud_sql_instance_name": sql_parts[2],
+                  "cloud_sql_connection_name": sql_conn,
+                  "network_name": vpc_net,
+                  "subnetwork_name": vpc_subnet,
+                  "kms_key_id": kms_key,
+                  "deployer_service_account_email": deployer_sa,
+                  "tenant_id": first_labels.get("tenant") or None,
+                  "additional_labels": {},
+              }
+              (state_dir / f"{stem}.tfvars.json").write_text(json.dumps(tfvars, indent=2), encoding="utf-8")
+              (state_dir / f"{stem}.inventory.json").write_text(json.dumps(create_resources, indent=2), encoding="utf-8")
+              (state_dir / f"{stem}.lifecycle.json").write_text(
+                  json.dumps({"release_id": release_id, "status": "created", "identity": {"release_id": release_id, "candidate_sha": release_sha, "owner_task_id": task_id, "created_at": created_at}}, indent=2),
+                  encoding="utf-8",
+              )
+              (state_dir / "staging-terraform-outputs.json").write_text(
+                  json.dumps({"release_id": release_id, "staging_project_id": project_id}, indent=2),
+                  encoding="utf-8",
+              )
+              (state_dir / f"hold-{run_id}-{run_attempt}-{stem}.lifecycle.json").write_text(
+                  json.dumps({"release_id": release_id, "status": "held", "recovery_bundle_absent": True, "identity": {"release_id": release_id, "candidate_sha": release_sha, "owner_task_id": task_id, "created_at": created_at}}, indent=2),
+                  encoding="utf-8",
+              )
+              print(f"Reconstructed unpersisted pre-recovery hold bundle for {release_id} from failed run {run_id} attempt {run_attempt}")
+          except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+              raise SystemExit(f"Refusing cleanup of {release_id}: unpersisted hold reconstruction failed: {exc}")
+          PY
+          else
+            printf '%s\n' "${ls_out}" >&2
+            exit 1
+          fi
+          test -s "${STAGING_STATE_DIR}/staging-terraform-outputs.json"
+          inventory_file="$(printf '%s\n' "${STAGING_STATE_DIR}"/*.inventory.json)"
+          test -s "${inventory_file}"
+          tfvars_file="$(printf '%s\n' "${STAGING_STATE_DIR}"/*.tfvars.json)"
+          test -s "${tfvars_file}"
+
+      # The bundle is written only by the staging deploy job: the create-time
+      # tfvars/inventory/lifecycle sidecars, then -- on final persistence -- one
+      # `hold-<run>-<attempt>-<stem>.lifecycle.json` per attempt. A hold
+      # sidecar holds whatever lifecycle state that attempt left behind, so
+      # `status == "held"` is what proves `staging_lifecycle.py hold` succeeded.
+      # The state the hold retained is recorded only in that run's hold
+      # receipt, which the next steps fetch and check.
+      # One other shape is admitted: a `verified` sidecar. Before hold accepted
+      # a verified release, a run that failed after verification (staging deploy
+      # 44261935709) had its hold refused and left the verify-time state. A
+      # successful run leaves the same sidecar, so this shape proves nothing by
+      # itself: the receipt step requires that run's refused hold receipt, or,
+      # only when no hold receipt exists, expiry plus successful create/verify
+      # receipts and a superseding candidate in the dispatch ref's registry.
+      - name: Require a held failed staging release in the recovery bundle
+        id: retained-hold
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          state_dir = Path(os.environ["STAGING_STATE_DIR"])
+          release_id = os.environ["STAGING_RELEASE_ID"]
+          release_sha = os.environ["ODAY_RELEASE_SHA"]
+
+
+          def load(path):
+              try:
+                  value = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  return None
+              return value if isinstance(value, dict) else None
+
+
+          errors = []
+          if not re.fullmatch(r"[0-9a-f]{40}", release_sha) or release_id != f"odp-{release_sha[:12]}":
+              raise SystemExit(f"Refusing cleanup: release {release_id!r} is not derived from an exact release_sha")
+          tfvars_files = sorted(state_dir.glob("*.tfvars.json"))
+          if len(tfvars_files) != 1:
+              raise SystemExit(f"Refusing cleanup: expected one tfvars sidecar, found {len(tfvars_files)}")
+          stem = tfvars_files[0].name[: -len(".tfvars.json")]
+          tfvars = load(tfvars_files[0]) or {}
+          outputs = load(state_dir / "staging-terraform-outputs.json") or {}
+          created = load(state_dir / f"{stem}.lifecycle.json") or {}
+          if tfvars.get("release_id") != release_id:
+              errors.append("tfvars release_id does not match the release derived from release_sha")
+          if tfvars.get("candidate_sha") != release_sha:
+              errors.append("tfvars candidate_sha does not match release_sha")
+          if outputs.get("release_id") != release_id:
+              errors.append("terraform outputs release_id does not match the release")
+          if created.get("release_id") != release_id or (created.get("identity") or {}).get("candidate_sha") != release_sha:
+              errors.append("create-time lifecycle sidecar does not bind the release to release_sha")
+
+          hold_name = re.compile(r"hold-([1-9][0-9]*)-([1-9][0-9]*)-(.+)\.lifecycle\.json")
+          holds = []
+          for path in sorted(state_dir.glob("hold-*")):
+              match = hold_name.fullmatch(path.name)
+              if not match or match.group(3) != stem:
+                  errors.append(f"unexpected hold sidecar {path.name}")
+                  continue
+              holds.append((int(match.group(1)), int(match.group(2)), path))
+          if not holds:
+              errors.append("no hold sidecar: this release was never retained by a failed staging run")
+          else:
+              run_id, attempt, path = max(holds)
+              hold = load(path) or {}
+              identity = hold.get("identity") or {}
+              sidecar_status = hold.get("status")
+              if sidecar_status not in ("held", "verified"):
+                  errors.append(f"latest hold sidecar {path.name} has status {sidecar_status!r}, not 'held'")
+              if hold.get("release_id") != release_id or identity.get("release_id") != release_id:
+                  errors.append(f"latest hold sidecar {path.name} names a different release")
+              if sidecar_status == "verified":
+                  if identity.get("candidate_sha") != release_sha:
+                      errors.append(f"latest hold sidecar {path.name} does not bind the release to release_sha")
+              elif not tfvars.get("created_at") or identity.get("created_at") != tfvars.get("created_at"):
+                  errors.append(f"latest hold sidecar {path.name} does not match the release creation time")
+          if errors:
+              raise SystemExit("Refusing cleanup of " + release_id + ": " + "; ".join(errors))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"hold_run_id={run_id}\nhold_run_attempt={attempt}\n")
+              out.write(f"hold_owner_task_id={identity.get('owner_task_id', '')}\n")
+              out.write(f"hold_sidecar_status={sidecar_status}\n")
+              if hold.get("recovery_bundle_absent") is True:
+                  out.write("hold_recovery_bundle_absent=true\n")
+              if sidecar_status == "verified":
+                  # JSON keeps even malformed expiry values on one output line;
+                  # only the no-hold-receipt branch below needs a valid expiry.
+                  sidecar_outputs = hold.get("outputs")
+                  expiry = sidecar_outputs.get("expires_at") if isinstance(sidecar_outputs, dict) else None
+                  out.write(f"hold_expires_at_json={json.dumps(expiry)}\n")
+          print(f"{release_id} was left {sidecar_status} by run {run_id} attempt {attempt}")
+          PY
+
+      - name: Download the hold receipt of the run that retained the release
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-release-staging-lifecycle-receipts
+          run-id: ${{ steps.retained-hold.outputs.hold_run_id }}
+          github-token: ${{ github.token }}
+          path: .odp_data/staging-lifecycle/hold-run
+
+      - name: Require the hold receipt to record a failed verification
+        env:
+          HOLD_RECEIPT: .odp_data/staging-lifecycle/hold-run/staging-lifecycle-hold.json
+          HOLD_OWNER_TASK_ID: ${{ steps.retained-hold.outputs.hold_owner_task_id }}
+          HOLD_SIDECAR_STATUS: ${{ steps.retained-hold.outputs.hold_sidecar_status }}
+          HOLD_EXPIRES_AT_JSON: ${{ steps.retained-hold.outputs.hold_expires_at_json }}
+          HOLD_RECOVERY_BUNDLE_ABSENT: ${{ steps.retained-hold.outputs.hold_recovery_bundle_absent }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+
+          release_id = os.environ["STAGING_RELEASE_ID"]
+          hold_path = Path(os.environ["HOLD_RECEIPT"])
+          try:
+              with hold_path.open(encoding="utf-8") as handle:
+                  receipt = json.load(handle)
+          except FileNotFoundError as exc:
+              # Only an absent hold receipt permits this path. An existing but
+              # invalid/refused hold must still satisfy every original check.
+              if os.environ.get("HOLD_SIDECAR_STATUS") != "verified" or os.path.lexists(hold_path):
+                  raise SystemExit(f"Refusing cleanup of {release_id}: hold receipt unreadable: {exc}")
+              release_sha = os.environ["ODAY_RELEASE_SHA"]
+              try:
+                  expiry = json.loads(os.environ.get("HOLD_EXPIRES_AT_JSON") or "null")
+                  if not isinstance(expiry, str) or not re.fullmatch(
+                      r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)", expiry
+                  ):
+                      raise ValueError("sidecar outputs.expires_at must be a valid UTC timestamp")
+                  expires_at = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+                  if expires_at.utcoffset() != timedelta(0):
+                      raise ValueError("sidecar outputs.expires_at must be UTC")
+                  if datetime.now(UTC) < expires_at:
+                      raise ValueError("verified release has not expired")
+                  for name in ("staging-lifecycle-create.json", "staging-rehearsal-receipt.json"):
+                      proof = json.loads(hold_path.with_name(name).read_text(encoding="utf-8"))
+                      if (
+                          not isinstance(proof, dict)
+                          or proof.get("success") is not True
+                          or proof.get("release_id") != release_id
+                          or proof.get("candidate_sha") != release_sha
+                      ):
+                          raise ValueError(f"{name} does not prove successful create/verify of this candidate and release")
+                  # The checkout deliberately stays at the old release SHA for
+                  # Terraform. The active registry must instead come from the
+                  # workflow dispatch ref, never that stale checkout's tree.
+                  endpoint = (
+                      f"repos/{os.environ['GITHUB_REPOSITORY']}/contents/"
+                      "docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
+                      f"?ref={os.environ['GITHUB_REF_NAME']}"
+                  )
+                  response = subprocess.run(
+                      ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", endpoint],
+                      check=True, capture_output=True, text=True, timeout=60,
+                  )
+                  registry = json.loads(response.stdout)
+                  release = registry.get("release") if isinstance(registry, dict) else None
+                  active_sha = release.get("candidate_sha") if isinstance(release, dict) else None
+                  if not isinstance(active_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", active_sha):
+                      raise ValueError("dispatch-ref registry lacks an exact release.candidate_sha")
+                  if active_sha == release_sha:
+                      raise ValueError("dispatch-ref registry still names the active staging candidate")
+              except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                  raise SystemExit(f"Refusing cleanup of {release_id}: expired verified admission failed: {exc}")
+              print(f"{release_id} verified release expired at {expiry} and was superseded by {active_sha}")
+              raise SystemExit(0)
+          except (OSError, ValueError) as exc:
+              raise SystemExit(f"Refusing cleanup of {release_id}: hold receipt unreadable: {exc}")
+          receipt = receipt if isinstance(receipt, dict) else {}
+          metadata = receipt.get("metadata") or {}
+          resources = receipt.get("resources") or []
+          errors = []
+          sidecar_status = os.environ.get("HOLD_SIDECAR_STATUS", "")
+          state_status = metadata.get("state_status")
+          sidecar_owner = os.environ.get("HOLD_OWNER_TASK_ID", "")
+          receipt_owner = str(metadata.get("owner_task_id") or "")
+          # The hold step runs only when the staging run failed, so its receipt
+          # is what separates a retained release from a successful one.
+          if sidecar_status == "verified":
+              # Pre-fix shape: the run failed after verification and hold
+              # refused the verified state, for exactly that reason and no other.
+              refusal = (
+                  f"release {release_id!r} has lifecycle status 'verified'; "
+                  "expected one of ['created', 'held', 'verification_failed']"
+              )
+              if (
+                  receipt.get("action") != "hold"
+                  or receipt.get("success") is not False
+                  or receipt.get("errors") != [refusal]
+                  or state_status != "verified"
+              ):
+                  errors.append("hold receipt does not record a hold refused only because the release was verified")
+              # Verification lower-cases the owner task in the state it writes.
+              owner_matches = bool(sidecar_owner) and receipt_owner.lower() == sidecar_owner.lower()
+          else:
+              if receipt.get("action") != "hold" or receipt.get("success") is not True:
+                  errors.append("hold receipt does not record a successful hold")
+              if os.environ.get("HOLD_RECOVERY_BUNDLE_ABSENT") == "true":
+                  if state_status != "created":
+                      errors.append(f"unpersisted hold state was {state_status!r}, not 'created'")
+              elif state_status not in ("verification_failed", "verified"):
+                  errors.append(f"held state was {state_status!r}, not 'verification_failed' or 'verified'")
+              owner_matches = bool(sidecar_owner) and receipt_owner == sidecar_owner
+          if receipt.get("release_id") != release_id:
+              errors.append("hold receipt names a different release")
+          if not owner_matches:
+              errors.append("hold receipt owner task does not match the hold sidecar")
+          if not resources or any(
+              not isinstance(row, dict) or row.get("release_id") != release_id or row.get("status") != "retained_for_debugging"
+              for row in resources
+          ):
+              errors.append("hold receipt does not retain only this release's resources")
+          if errors:
+              raise SystemExit("Refusing cleanup of " + release_id + ": " + "; ".join(errors))
+          print(f"{release_id} hold receipt records a release retained by a failed staging run ({state_status})")
+          PY
+
+      - name: Cleanup held staging release after failed verification
+        run: |
+          set -euo pipefail
+          inventory_file="$(printf '%s\n' "${STAGING_STATE_DIR}"/*.inventory.json)"
+          test -s "${inventory_file}"
+          python3 product_ops/deployment/staging_lifecycle.py cleanup \
+            --release-id "${STAGING_RELEASE_ID}" \
+            --project-id "$(STAGING_STATE_DIR="${STAGING_STATE_DIR}" uv run --frozen python -c 'import json, os; print(json.load(open(os.path.join(os.environ["STAGING_STATE_DIR"], "staging-terraform-outputs.json"), encoding="utf-8"))["staging_project_id"])')" \
+            --state-dir "${STAGING_STATE_DIR}" \
+            --inventory-file "${inventory_file}" \
+            --terraform-backend-bucket "${ODP_STAGING_TERRAFORM_STATE_BUCKET}" \
+            --terraform-backend-prefix "${STAGING_BACKEND_PREFIX}" \
+            --receipt "${RELEASE_RECEIPT_DIR}/staging-lifecycle-cleanup.json"
+          test -s "${RELEASE_RECEIPT_DIR}/staging-lifecycle-cleanup.json"
+
+      - name: Upload staging retained cleanup receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-release-staging-retained-cleanup-receipts-${{ github.run_attempt }}
+          path: |
+            .odp_data/release/staging-retained-cleanup-environment-receipt.json
             .odp_data/release/staging-lifecycle-cleanup.json
           if-no-files-found: ignore

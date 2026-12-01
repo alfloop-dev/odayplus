@@ -454,6 +454,15 @@ def test_capture_and_restore_data_platform_pointer(tmp_path: Path) -> None:
 
 
 
+def test_cli_help_renders_switch_percentage(capsys: pytest.CaptureFixture[str]) -> None:
+    # Rendering help exercises argparse's format strings even on Python <3.14,
+    # where an invalid subcommand description doesn't fail until help is shown.
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--help"])
+    assert exit_info.value.code == 0
+    assert "blue→green 100% traffic switch" in " ".join(capsys.readouterr().out.split())
+
+
 @patch("product_ops.deployment.bluegreen_release.resolve_tagged_target")
 def test_cli_resolve_tag(mock_resolve: MagicMock) -> None:
     mock_resolve.return_value = OperationResult(success=True, operation="tag", message="ok")

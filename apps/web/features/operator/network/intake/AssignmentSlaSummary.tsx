@@ -19,6 +19,7 @@ type WorkflowHistoryItem = Partial<Record<"timestamp" | "occurredAt" | "action" 
 export interface AssignmentSlaSummaryProps {
   record: AssignmentSlaRecord;
   busy?: boolean;
+  onOpenAssign?: () => void;
   onClaim?: () => void;
   onOpenTransfer?: () => void;
   onOpenPause?: () => void;
@@ -95,6 +96,7 @@ export const SLA_STATE_MAP: Record<
 export function AssignmentSlaSummary({
   record,
   busy = false,
+  onOpenAssign,
   onClaim,
   onOpenTransfer,
   onOpenPause,
@@ -201,6 +203,11 @@ export function AssignmentSlaSummary({
 
       {/* Action Buttons */}
       <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "12px" }}>
+        {onOpenAssign && assignmentStatus === "UNASSIGNED" && record.ownerSubjectId == null && (
+          <button className={styles.primaryButton} data-testid="asg-btn-assign" disabled={busy}
+            onClick={onOpenAssign} type="button">首次指派 (Assign)</button>
+        )}
+
         {onClaim && (
           <button
             className={styles.primaryButton}

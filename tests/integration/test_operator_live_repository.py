@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException, Response
@@ -25,6 +26,7 @@ from modules.forecastops.domain.forecasting import Alert, AlertLevel
 from modules.listing.domain.models import ListingDedupKey
 from modules.opsboard.application.operator_live_repository import (
     OperatorLiveRepository,
+    OperatorSectionAvailability,
     OperatorTenantScopeRequiredError,
 )
 from modules.opsboard.application.operator_state import OperatorStateService
@@ -161,6 +163,115 @@ def test_live_repository_projects_persisted_rows_and_real_kpis() -> None:
     assert envelope["meta"]["recordCounts"]["successfulTransactionNet"] == 180.50
     assert envelope["meta"]["recordCounts"]["transactions"] == 1
     assert envelope["meta"]["source"] == "operator-shell-production"
+
+
+def test_green_in_band_alerts_never_reach_active_operator_views() -> None:
+    """GREEN is the persisted in-band outcome of every scoring run, not an alert."""
+    bundle = replace(_memory_bundle(), mode="postgresql")
+    bundle.store_repository.save_store(
+        Store(
+            store_id="store-live-1",
+            tenant_id="tenant-live-1",
+            brand_id="brand-live-1",
+            store_name="Live Store",
+            store_status="open",
+        )
+    )
+    bundle.forecastops_repository.save_alert(_alert())
+    bundle.forecastops_repository.save_alert(
+        replace(
+            _alert("alert-green-1"),
+            alert_level=AlertLevel.GREEN,
+            alert_reason_code="within_expected_band",
+        )
+    )
+    repository = OperatorLiveRepository(bundle)
+    service = OperatorStateService(
+        require_live_data=True,
+        persistence_mode="postgresql",
+        provider_mode="live",
+        live_repository=repository,
+    )
+
+    envelope = service.get_today(role_id="ops-lead", tenant_id="tenant-live-1")
+
+    assert [item["id"] for item in envelope["workQueue"]] == ["alert-live-1"]
+    assert [item["id"] for item in envelope["notifications"]] == [
+        "notification-alert-live-1"
+    ]
+    assert [item["id"] for item in envelope["today"]["riskRows"]] == [
+        "risk-alert-live-1"
+    ]
+    task_ids = [
+        record["taskId"]
+        for record in repository.load_state(tenant_id="tenant-live-1")[
+            "taskCenterRecords"
+        ]["records"]
+    ]
+    assert "forecastops.alert:alert-live-1" in task_ids
+    assert "forecastops.alert:alert-green-1" not in task_ids
+
+
+def test_risk_rows_follow_the_today_rail_contract_without_a_fabricated_score() -> None:
+    bundle = replace(_memory_bundle(), mode="postgresql")
+    bundle.store_repository.save_store(
+        Store(
+            store_id="store-live-1",
+            tenant_id="tenant-live-1",
+            brand_id="brand-live-1",
+            store_name="Live Store",
+            store_status="open",
+        )
+    )
+    bundle.forecastops_repository.save_alert(
+        replace(
+            _alert(),
+            alert_reason_code="sitescore_gap",
+            evidence_json={"sitescore_gap_ratio": -0.42},
+        )
+    )
+    service = OperatorStateService(
+        require_live_data=True,
+        persistence_mode="postgresql",
+        provider_mode="live",
+        live_repository=OperatorLiveRepository(bundle),
+    )
+
+    rows = service.get_today(role_id="ops-lead", tenant_id="tenant-live-1")["today"]["riskRows"]
+
+    assert rows == [
+        {
+            "id": "risk-alert-live-1",
+            "storeId": "store-live-1",
+            "label": "Live Store",
+            "score": None,
+            "signal": "ForecastOps 紅燈・營收較 SiteScore 基準 -42%",
+            "tone": "danger",
+        }
+    ]
+
+
+def test_risk_rows_label_interventions_by_store_and_fall_back_to_reason_and_id() -> None:
+    projector = OperatorLiveRepository(SimpleNamespace(mode="memory"))
+    available = OperatorSectionAvailability("available", "test", 1)
+    rows, availability = projector._project_risk_rows(
+        [{"store_id": "store-a", "store_name": "Store A"}],
+        [{"intervention_id": "int-1", "store_id": "store-a", "kind": "PRICING",
+          "status": "PENDING_APPROVAL"}],
+        [{"alert_id": "alert-y", "store_id": "store-unknown", "status": "open",
+          "alert_level": "yellow", "alert_reason_code": "data_quality_stale",
+          "evidence_json": {}}],
+        {"stores": available, "interventions": available, "forecastAlerts": available},
+    )
+    assert availability.state == "available"
+    by_id = {row["id"]: row for row in rows}
+    assert by_id["risk-alert-y"]["label"] == "store-unknown"
+    assert by_id["risk-alert-y"]["signal"] == "ForecastOps 黃燈・data_quality_stale"
+    assert by_id["risk-alert-y"]["tone"] == "warning"
+    assert by_id["risk-int-1"]["label"] == "Store A"
+    assert by_id["risk-int-1"]["signal"] == "PRICING intervention"
+    assert by_id["risk-int-1"]["tone"] == "warning"
+    assert all(row["score"] is None for row in rows)
 
 
 def test_live_repository_reads_rows_after_process_restart(tmp_path: Any) -> None:
@@ -634,6 +745,7 @@ def _operator_request(
 
 def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_completeness(
     tmp_path: Any,
+    monkeypatch: Any,
 ) -> None:
     db_path = tmp_path / "two_tenant_isolation.sqlite3"
     bundle = _durable_bundle(db_path)
@@ -800,6 +912,15 @@ def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_complete
         assert heatzone_store_a is not None
         heatzone_store_a.put(hz_result_a)
 
+        bundle.transaction_repository.save_transaction(
+            Transaction(
+                transaction_id="txn-tenant-a",
+                store_id="store-tenant-a",
+                net_amount=123.45,
+                transaction_status="succeeded",
+            )
+        )
+
         live_repo = OperatorLiveRepository(bundle)
 
         state_a = live_repo.load_state(
@@ -841,6 +962,33 @@ def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_complete
         assert sections_a_again["siteScoreDecisions"]["recordCount"] == 1
         assert sections_a_again["ingestionRuns"]["recordCount"] == 1
         assert sections_a_again["heatZones"]["recordCount"] == 1
+
+        # This role is allowed to read the tenant but its effective store set
+        # can resolve to empty. In that case transaction scope is also empty.
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        read_transactions = Mock(wraps=bundle.transaction_repository.list_transactions)
+        monkeypatch.setattr(bundle.transaction_repository, "list_transactions", read_transactions)
+        service = OperatorStateService(live_repository=live_repo)
+        guard = require_operator_permission(OPERATOR_CONSOLE_RESOURCE, Action.VIEW)
+        allowed = _operator_request(
+            subject_id="operator-ops-lead", roles=Role.OPERATIONS_MANAGER.value,
+            tenant_id="tenant-a", store_ids="store-tenant-a",
+        )
+        empty = _operator_request(
+            subject_id="operator-ops-lead", roles=Role.OPERATIONS_MANAGER.value,
+            tenant_id="tenant-a", store_ids="store-tenant-b",
+        )
+        guard(allowed)
+        guard(empty)
+        allowed_counts = service.get_today(**_live_operator_request_context(allowed))["meta"]["recordCounts"]
+        assert (allowed_counts["stores"], allowed_counts["transactions"]) == (1, 1)
+        assert allowed_counts["successfulTransactionNet"] == 123.45
+        empty_meta = service.get_today(**_live_operator_request_context(empty))["meta"]
+        empty_counts = empty_meta["recordCounts"]
+        assert (empty_counts["stores"], empty_counts["transactions"]) == (0, 0)
+        assert empty_counts["successfulTransactionNet"] == 0
+        assert empty_meta["sections"]["transactions"]["state"] == "available"
+        read_transactions.assert_called_once_with(tenant_id="tenant-a", store_ids=("store-tenant-a",))
     finally:
         bundle.engine.close()
 

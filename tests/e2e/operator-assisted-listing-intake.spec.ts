@@ -1,16 +1,16 @@
 import {
   expect,
   request as playwrightRequest,
-  test,
   type APIRequestContext,
+  type Browser,
   type Page,
   type TestInfo,
 } from "@playwright/test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { CanonicalIdentityReceipt, CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakeReceipt, MatchCaseReceipt } from "@oday-plus/openapi-client";
+import type { AssignmentReceipt, InitialAssignmentTargetPage, CanonicalIdentityReceipt, CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakeReceipt, MatchCaseReceipt } from "@oday-plus/openapi-client";
 
-import { createPgNavigationControl, openPgRadar, openPgScenario, PG_WEB, type PgScenario } from "./_intakeScorePg";
+import { test, createPgNavigationControl, loginNativeSession, nativeBrowserInput, openNativeIntakeList, openPgRadar, openPgScenario, PG_WEB, reloadPgIntake, submitNativeURL, type PgScenario } from "./_intakeScorePg";
 
 import {
   acquireOperatorBackendLock,
@@ -28,18 +28,9 @@ import {
  */
 
 const API_BASE_URL = process.env.ODP_API_BASE_URL ?? "http://127.0.0.1:8099";
-const PG_CASE = /^canonical (4:|5 and 6:|native:)/;
+const PG_CASE = /^(canonical (2:|3:|4:|5 and 6:|native:)|retained )/;
 // Explicit isolated fixture input; never a production default or catalog entry.
 const SYNTHETIC_TARGET_FORMAT = "synthetic-manual-format:Browser/v1";
-
-const URLS = {
-  clean: "https://www.synthetic.example/detail-77120345.html",
-  possible: "https://www.synthetic.example/detail-99310418.html",
-  timeout: "https://www.synthetic.example/detail-50000001.html",
-  assistedOnly: "https://www.591.com.tw/rent-detail-16244102.html",
-  blocked: "https://listing-aggregator.example/item/7731",
-  unknown: "https://unknown-house.example.tw/item/7731",
-};
 
 const MANAGER_HEADERS = {
   "x-roles": "expansion_user,site_reviewer",
@@ -61,17 +52,6 @@ test.beforeAll(async () => {
 test.afterAll(() => {
   releaseOperatorBackendLock();
 });
-
-async function loginNativeSession(page: Page, account: { username: string; password: string; actor_id: string }) {
-  await page.goto("/login?returnTo=" + encodeURIComponent("/operator?ws=network&tab=radar"));
-  await page.getByLabel("使用者帳號").fill(account.username);
-  await page.getByLabel("密碼", { exact: true }).fill(account.password);
-  await page.getByRole("button", { name: "登入", exact: true }).click();
-  await expect(page).toHaveURL(/\/operator\?/);
-  const session = await page.request.get("/auth/session");
-  expect(session.status()).toBe(200);
-  expect((await session.json()).subject).toBe(account.actor_id);
-}
 
 async function selectNativeIntake(page: Page, intakeId: string, refresh = false) {
   if (refresh) {
@@ -96,42 +76,34 @@ async function selectNativeIntake(page: Page, intakeId: string, refresh = false)
     return;
   }
   await openNativeIntakeList(page);
+  const reading = page.waitForResponse((response) => response.request().method() === "GET"
+    && new URL(response.url()).pathname === `/api/v1/canonical-intakes/${intakeId}`);
   await page.getByRole("button", { name: new RegExp(intakeId) }).click();
-}
-
-async function openNativeIntakeList(page: Page) {
-  const listing = () => page.waitForResponse((candidate) => candidate.request().method() === "GET"
-    && new URL(candidate.url()).pathname === "/api/v1/canonical-intakes");
-  const pending = listing();
-  await page.getByRole("button", { name: "選取收件／比對案件", exact: true }).click();
-  let response = await pending;
-  if (response.status() === 409) {
-    // Exercise the existing visible refresh after a real snapshot conflict;
-    // other failures remain failures and no command is automatically replayed.
-    await expect(page.getByTestId("canonical-intake-case-picker").getByRole("alert")).toBeVisible();
-    const reloaded = listing();
-    await page.getByRole("button", { name: "重新讀取", exact: true }).click();
-    response = await reloaded;
-  }
+  const response = await reading;
+  // Fail on the actual native read refusal (with its typed detail), rather
+  // than timing out looking for a confirmation action that cannot exist.
   expect(response.status(), await response.text()).toBe(200);
+  expect((await response.json()).intake_id).toBe(intakeId);
 }
 
 // One fault control for the original native command callers. Only the browser
 // response is lost: the ordinary BFF/API transaction must first really commit.
-async function recoverNativeCommandResponse<R extends { audit_event_id: string; correlation_id: string }>(page: Page,
+async function recoverNativeCommandResponse<R extends { audit_event_id: string; correlation_id?: string }>(page: Page,
   scope: { actor_id: string; tenant_id: string; intake_id: string }, commandPath: string,
   expectedStatus: 200 | 201 | 202, submit: () => Promise<unknown>,
   options: { storageFailure?: boolean; waitForReadyOnConflict?: boolean;
-    beforeReload?: (receipt: R, key: string) => Promise<void>; receiptPath?: string } = {}) {
+    beforeReload?: (receipt: R, key: string) => Promise<void>; receiptPath?: string; method?: "PUT" } = {}) {
+  const method = options.method ?? "POST";
+  if (method === "PUT") expect(commandPath).toMatch(/^\/api\/v1\/intakes\/[0-9a-f-]{36}\/assignment$/);
   let recordCommitted!: (result: { receipt: R; capturedKey: string }) => void;
   const committed = new Promise<{ receipt: R; capturedKey: string }>((resolve) => { recordCommitted = resolve; });
   const seenKeys: string[] = [];
   page.on("request", (request) => {
-    if (request.method() === "POST" && new URL(request.url()).pathname === commandPath)
+    if (request.method() === method && new URL(request.url()).pathname === commandPath)
       seenKeys.push(request.headers()["idempotency-key"]);
   });
   await page.route("**" + commandPath, async (route) => {
-    expect(route.request().method()).toBe("POST");
+    expect(route.request().method()).toBe(method);
     const headers = route.request().headers();
     const capturedKey = headers["idempotency-key"];
     expect(capturedKey).toBeTruthy();
@@ -225,7 +197,11 @@ async function recoverNativeCommandResponse<R extends { audit_event_id: string; 
   const status = page.getByRole("region", { name: "先前收件操作", exact: true }).getByRole("status");
   await expect(status).toContainText("原操作已收到回執");
   await expect(status).toContainText(receipt.audit_event_id);
-  await expect(status).toContainText(receipt.correlation_id);
+  if (receipt.correlation_id !== undefined) await expect(status).toContainText(receipt.correlation_id);
+  else {
+    // AssignmentReceipt has no correlation field; never invent one from the Intake.
+    expect(method).toBe("PUT"); await expect(status).toContainText("查詢編號 未提供");
+  }
   await expect(page.getByRole("button", { name: "重試原操作", exact: true })).toHaveCount(0);
   expect(seenKeys).toEqual([capturedKey]);
   return { actor_id: scope.actor_id, tenant_id: scope.tenant_id, command_path: commandPath,
@@ -236,22 +212,17 @@ async function recoverNativeCommandResponse<R extends { audit_event_id: string; 
     same_provider_receipt_before_reload: Boolean(options.beforeReload) };
 }
 
-// The existing Python SQL fixture owns this production-auth browser profile.
-// The ordinary 130-case product packet has no native scenario or credentials.
-if (process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE) {
-  test("canonical native: real password session confirms original parser fields and reads persisted result", async ({ page, request, browser }) => {
+// Both existing selections exercise the same original identity journey. The
+// fixed product packet composes it with its submission/replay case instead of
+// registering a 131st case; the separate native5 selection keeps its own case.
+async function confirmNativePersistedResult({ page, request, browser }: {
+  page: Page; request: APIRequestContext; browser: Browser;
+}) {
     test.setTimeout(180_000);
     page.setDefaultTimeout(30_000);
     const inputPath = process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE;
     expect(inputPath, "Owned native SQL preconditions are required").toBeTruthy();
-    const input = JSON.parse(readFileSync(inputPath!, "utf8")) as {
-      username: string; password: string; actor_id: string; tenant_id: string; intake_id: string;
-      match_case_id: string | null; api_url: string; manager_region_id: string | null; outside_intake_id: string;
-      context_property_ids: string[];
-      append_property_id: string | null; append_receipt_probe: boolean;
-      independent_reviewer: { username: string; password: string; actor_id: string } | null;
-      url_manual: { original_url: string; fields: { address: string; rent: number; areaPing: number } } | null;
-    };
+    const input = nativeBrowserInput();
     const spoof = { "x-subject-id": input.actor_id, "x-tenant-id": input.tenant_id, "x-roles": "site_reviewer,expansion_user" };
     expect((await request.get(`${input.api_url}/api/v1/canonical-intakes`, { headers: spoof })).status()).toBe(401);
     expect((await request.get("/api/v1/canonical-intakes", { headers: spoof })).status()).toBe(401);
@@ -266,6 +237,8 @@ if (process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE) {
       expect(ownRegion.status(), await ownRegion.text()).toBe(200);
       expect((await ownRegion.json()).scope.region_id).toBe(input.manager_region_id);
     }
+    let confirmationContext: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    try {
     const submissionRecoveries: Array<Awaited<ReturnType<typeof recoverNativeCommandResponse<CanonicalIntakeReceipt | CanonicalIntakeAssistedEntryRequestReceipt>>> & {
       variant: "url-submit" | "manual-entry"; intake_id: string; original_http_status: 201 | 202;
     }> = [];
@@ -290,6 +263,11 @@ if (process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE) {
         expect(actual.status(), await actual.text()).toBe(200);
         return (await actual.json()).processing_state;
       }, { timeout: 60_000 }).toBe("AWAITING_ASSISTED_ENTRY");
+      // A whole reload recovers only the exact receipt, not the lost form's
+      // navigation callback. Dismiss the restored add route with its existing
+      // control before selecting the committed Intake behind that modal.
+      await page.getByTestId("intake-add-dialog").getByRole("button", { name: "取消", exact: true }).click();
+      await expect(page.getByTestId("intake-add-dialog")).toHaveCount(0);
       await page.getByRole("button", { name: new RegExp(newIntakeId) }).click();
       await page.getByTestId("assisted-address").fill(input.url_manual.fields.address);
       await page.getByTestId("assisted-rent").fill(String(input.url_manual.fields.rent));
@@ -309,10 +287,35 @@ if (process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE) {
         const actual = await page.request.get(`/api/v1/canonical-intakes/${newIntakeId}`);
         expect(actual.status(), await actual.text()).toBe(200);
         return (await actual.json()).processing_state;
-      }, { timeout: 60_000 }).toBe("PARSING");
+      }, { timeout: 60_000 }).toBe("MATCHING");
+      // Keep this exact fresh Intake through the original parser, service
+      // matcher, human confirmation and independent executor. The pre-parsed
+      // fixture is context only, never a substitute for the new submission.
+      let freshCase: { intake_id: string; match_case_id: string; outcome: string } | undefined;
+      await expect.poll(async () => {
+        const matched = await page.request.get(`/api/v1/intakes/${newIntakeId}/match-case`);
+        expect([200, 404], await matched.text()).toContain(matched.status());
+        if (matched.status() === 200) freshCase = await matched.json();
+        return matched.status();
+      }, { timeout: 60_000 }).toBe(200);
+      expect(freshCase).toBeDefined();
+      expect(freshCase!.intake_id).toBe(newIntakeId);
+      expect(freshCase!.outcome).toBe("NEW");
+      expect(freshCase!.match_case_id).toMatch(/^[0-9a-f-]{36}$/);
+      expect(newIntakeId).not.toBe(input.intake_id);
+      input.intake_id = newIntakeId;
+      input.match_case_id = freshCase!.match_case_id;
       await page.getByRole("button", { name: "收起原操作回執", exact: true }).click();
-      await page.getByRole("button", { name: /返回收件匣/ }).click();
-      await page.getByRole("button", { name: new RegExp(input.intake_id) }).click();
+      // Material human proposals cannot be confirmed by their own author.
+      // Use a genuinely separate SQL manager and password session, retaining
+      // the same fresh Intake/case and every original server guard.
+      expect(input.independent_reviewer).toBeTruthy();
+      expect(input.independent_reviewer!.actor_id).not.toBe(input.actor_id);
+      confirmationContext = await browser.newContext({ baseURL: new URL(page.url()).origin, extraHTTPHeaders: {} });
+      page = await confirmationContext.newPage();
+      await loginNativeSession(page, input.independent_reviewer!);
+      input.actor_id = input.independent_reviewer!.actor_id;
+      await selectNativeIntake(page, input.intake_id);
     } else await selectNativeIntake(page, input.intake_id);
     const otherRecoveries: Array<Awaited<ReturnType<typeof recoverNativeCommandResponse<MatchCaseReceipt | CanonicalIdentityReceipt>>> & {
       operation: "createCanonicalMatchCase" | "reviewCanonicalIdentity"; resource_id: string; original_http_status: 200 | 201;
@@ -508,7 +511,14 @@ if (process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE) {
         ...proof, postCount: count(), post_keys_seen: sentKeys(),
       })),
     }), { mode: 0o600 });
-  });
+    } finally {
+      await confirmationContext?.close();
+    }
+}
+
+if (process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE && process.env.ODP_OPERATOR_PRODUCT_GATE !== "1") {
+  test("canonical native: real password session confirms original parser fields and reads persisted result",
+    confirmNativePersistedResult);
 }
 
 test.beforeEach(async ({}, info) => {
@@ -541,33 +551,6 @@ async function setOperatorSession(
       window.sessionStorage.setItem("oday.operator.tenant", tenantId);
     },
     { roleId: role, subjectId: subject, tenantId: tenant },
-  );
-}
-
-async function openRadar(
-  page: Page,
-  role = "expansion-manager",
-  subject = "qa-expansion-manager",
-) {
-  await page.goto("/operator?ws=network");
-  await setOperatorSession(page, role, subject);
-  await page.reload();
-  await page.getByTestId("network-tab-1").click();
-  await expect(page.getByTestId("intake-inbox-view")).toBeVisible({
-    timeout: 15_000,
-  });
-}
-
-async function submitUrl(page: Page, url: string) {
-  await page.getByTestId("intake-add-button").click();
-  await expect(page.getByTestId("intake-add-dialog")).toBeVisible();
-  await page.getByTestId("intake-url-input").fill(url);
-  await page.getByTestId("intake-submit-button").click();
-  await expect(page.getByTestId("intake-detail-dialog")).toBeVisible({
-    timeout: 15_000,
-  });
-  return (
-    (await page.getByTestId("intake-detail-id").textContent())?.trim() ?? ""
   );
 }
 
@@ -651,24 +634,223 @@ async function reopenIntakeAs(
   await expect(page.getByTestId("intake-detail-id")).toHaveText(intakeId);
 }
 
-test("canonical 1: exact URL duplicate is intercepted before retrieval", async ({
-  page,
-}) => {
-  await openRadar(page);
-  const firstId = await submitUrl(page, URLS.clean);
+test("canonical native: 1 exact submission replay keeps one durable Intake without retrieval", async ({ page, browser }) => {
+  const input = nativeBrowserInput();
+  await loginNativeSession(page, input);
+  await openNativeIntakeList(page);
+  await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+  const command = await submitNativeURL(page, input, input.fresh_urls.replay,
+    "明確核對同一正式送件識別的合法重播，不能以相同網址猜測回執。");
+  const replay = await page.request.post("/api/v1/canonical-intakes", {
+    headers: { "Idempotency-Key": command.key, "If-Actor-Match": input.actor_id, "If-Tenant-Match": input.tenant_id },
+    data: command.body,
+  });
+  expect(replay.status(), await replay.text()).toBe(201);
+  expect(replay.headers()["idempotency-replayed"]).toBe("true");
+  expect(await replay.json()).toEqual(command.receipt);
+  const conflict = await page.request.post("/api/v1/canonical-intakes", {
+    headers: { "Idempotency-Key": command.key, "If-Actor-Match": input.actor_id, "If-Tenant-Match": input.tenant_id },
+    data: { ...command.body, reason: "Different explicit intent cannot borrow the accepted key" },
+  });
+  expect(conflict.status(), await conflict.text()).toBe(409);
+  await page.reload();
+  await expect(page.getByTestId("intake-detail-id")).toHaveText(command.receipt.intake_id);
+  await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
+  // The original V1 SLA controls on this fresh native SQL workflow, through the
+  // real session, account-bound command owner and actual SQL registry policy.
+  const summary = page.getByTestId("assignment-sla-summary");
+  await expect(summary.getByTestId("asg-sla-status")).toContainText("正常 (On Track)");
+  await expect(summary.getByTestId("asg-btn-claim")).toHaveCount(0);
+  await summary.getByTestId("asg-btn-pause").click();
+  const resumeAt = new Date(Date.now() + 26 * 3_600_000);
+  const local = new Date(resumeAt.getTime() - resumeAt.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  await page.getByTestId("native-pause-reason").fill("Synthetic approved hold");
+  await page.getByTestId("native-pause-resume-at").fill(local);
+  const slaAction = (action: string) => (response: { url(): string; request(): { method(): string } }) =>
+    /\/api\/v1\/sla-instances\/[0-9a-f-]{36}\/actions\//.test(new URL(response.url()).pathname)
+    && new URL(response.url()).pathname.endsWith("/" + action) && response.request().method() === "POST";
+  const [paused] = await Promise.all([page.waitForResponse(slaAction("pause")), page.getByTestId("native-pause-submit").click()]);
+  expect(paused.status(), await paused.text()).toBe(200);
+  const pauseKey = paused.request().headers()["idempotency-key"];
+  expect(pauseKey).toMatch(/^canonical-workflow:/);
+  await expect(page.getByTestId("native-workflow-receipt")).toContainText("PAUSED");
+  await page.getByRole("button", { name: "重新讀取指派與 SLA" }).click();
+  await expect(summary.getByTestId("asg-sla-status")).toContainText("已暫停 (Paused)");
+  const [resumed] = await Promise.all([page.waitForResponse(slaAction("resume")), summary.getByTestId("asg-btn-resume").click()]);
+  expect(resumed.status(), await resumed.text()).toBe(200);
+  expect(resumed.request().headers()["idempotency-key"]).not.toBe(pauseKey);
+  await expect(page.getByTestId("native-workflow-receipt")).not.toContainText("PAUSED");
+  await page.reload();
+  await expect(page.getByTestId("intake-detail-id")).toHaveText(command.receipt.intake_id);
+  await expect(summary.getByTestId("asg-sla-status")).not.toContainText("已暫停");
+  const observed = await page.request.get(new URL(paused.url()).pathname + "/receipt", {
+    headers: { "Idempotency-Key": pauseKey, "If-Actor-Match": input.actor_id, "If-Tenant-Match": input.tenant_id } });
+  expect(observed.status(), await observed.text()).toBe(200);
+  expect((await observed.json()).receipt).toEqual(await paused.json());
+  // The same newly created ownerless native workflow now gets its FIRST owner
+  // through the actual inline directory/form. No HTTP preassignment or legacy
+  // transfer dialog may substitute this journey.
+  const intakeId = command.receipt.intake_id;
+  const beforeResponse = await page.request.get(`/api/v1/canonical-intakes/${intakeId}`);
+  expect(beforeResponse.status(), await beforeResponse.text()).toBe(200);
+  const before = await beforeResponse.json();
+  expect(before.workflow).toMatchObject({ assignment_status: "UNASSIGNED", owner_subject_id: null, owner_role: null });
+  expect(new Set([intakeId, before.workflow.assignment_id, before.workflow.sla_instance_id]).size).toBe(3);
+  const directoryResponse = page.waitForResponse((response) => response.request().method() === "GET"
+    && new URL(response.url()).pathname === `/api/v1/intakes/${intakeId}/assignment/targets`);
+  await summary.getByTestId("asg-btn-assign").click();
+  const directory = await directoryResponse;
+  expect(directory.status(), await directory.text()).toBe(200);
+  const targets = await directory.json() as InitialAssignmentTargetPage;
+  expect(targets).toMatchObject({ intake_id: intakeId, intake_version: before.version,
+    assignment_id: before.workflow.assignment_id, assignment_version: before.workflow.assignment_version, due_at: before.workflow.due_at });
+  expect(input.independent_reviewer).toBeTruthy();
+  const assignee = input.independent_reviewer!;
+  expect(assignee.actor_id).not.toBe(input.actor_id);
+  const target = targets.items.find((item) => item.subject_id === assignee.actor_id && item.owner_role === "site-reviewer");
+  expect(target, "Actual scoped SQL Registry must return the independently authenticated recipient").toBeDefined();
+  await expect(page.getByTestId("native-assign-submit")).toBeDisabled();
+  await page.getByTestId("native-assign-target").selectOption(JSON.stringify([target!.subject_id, target!.owner_role]));
+  await expect(page.getByTestId("native-assign-submit")).toBeDisabled();
+  const initialReason = "明確指派給另一位已核對範圍與角色的處理人員，沿用已記錄的政策期限。";
+  await page.getByTestId("native-assign-reason").fill(initialReason);
+  const revocations: { kind: string; key: string; status: number; directory_rechecked: boolean; workflow_unchanged: boolean }[] = [];
+  const controlDirectory = dirname(process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE!);
+  const controlAssignmentRole = async (phase: string) => {
+    const request = join(controlDirectory, "native-assignment-control.json");
+    writeFileSync(request + ".tmp", JSON.stringify(phase)); renameSync(request + ".tmp", request);
+    const ack = join(controlDirectory, "native-assignment-control-ack.json");
+    await expect.poll(() => existsSync(ack) ? JSON.parse(readFileSync(ack, "utf8")) : null).toBe(phase);
+  };
+  for (const kind of ["target", "actor"] as const) {
+    // The original form still holds the observed recipient and real versions.
+    // Revoke only after the bound browser transport has dispatched its PUT, so
+    // this proves the API's current SQL check, not merely a hidden UI action.
+    let directoryRechecked = false;
+    await page.route(`**/api/v1/intakes/${intakeId}/assignment`, async (route) => {
+      expect(route.request().method()).toBe("PUT");
+      await controlAssignmentRole(kind + "-revoked");
+      const currentDirectory = await page.request.get(`/api/v1/intakes/${intakeId}/assignment/targets`);
+      if (kind === "actor") expect(currentDirectory.status(), await currentDirectory.text()).toBe(403);
+      else {
+        expect(currentDirectory.status(), await currentDirectory.text()).toBe(200);
+        const current = await currentDirectory.json() as InitialAssignmentTargetPage;
+        expect(current.items.some((item) => item.subject_id === target!.subject_id && item.owner_role === target!.owner_role)).toBe(false);
+      }
+      directoryRechecked = true;
+      await route.continue();
+    });
+    let deniedKey = "";
+    let deniedStatus = 0;
+    try {
+      const [denied] = await Promise.all([page.waitForResponse((response) => response.request().method() === "PUT"
+        && new URL(response.url()).pathname === `/api/v1/intakes/${intakeId}/assignment`),
+      page.getByTestId("native-assign-submit").click()]);
+      deniedKey = denied.request().headers()["idempotency-key"]; deniedStatus = denied.status();
+      expect(deniedStatus, await denied.text()).toBe(403);
+      expect(denied.request().headers()["if-match"]).toBe(`W/"${targets.intake_version}"`);
+      await expect(page.getByTestId("native-assign-submit")).toBeEnabled();
+      await expect(page.getByTestId("native-workflow-receipt")).toHaveCount(0);
+    } finally {
+      await page.unroute(`**/api/v1/intakes/${intakeId}/assignment`);
+      await controlAssignmentRole(kind + "-restored");
+    }
+    const unchanged = await page.request.get(`/api/v1/canonical-intakes/${intakeId}`);
+    expect(unchanged.status(), await unchanged.text()).toBe(200);
+    const current = await unchanged.json();
+    expect(current.version).toBe(before.version); expect(current.workflow).toEqual(before.workflow);
+    revocations.push({ kind, key: deniedKey, status: deniedStatus, directory_rechecked: directoryRechecked, workflow_unchanged: true });
+    // Explicit rejection clears no successful receipt and permits another
+    // human attempt, unlike the uncertain lost-response control below.
+    await expect(page.getByTestId("native-assign-reason")).toHaveValue(initialReason);
+  }
+  expect(new Set(revocations.map((entry) => entry.key)).size).toBe(2);
+  const initialPut = page.waitForRequest((request) => request.method() === "PUT"
+    && new URL(request.url()).pathname === `/api/v1/intakes/${intakeId}/assignment`);
+  const assigned = await recoverNativeCommandResponse<AssignmentReceipt>(page,
+    { ...input, intake_id: intakeId }, `/api/v1/intakes/${intakeId}/assignment`, 200,
+    () => page.getByTestId("native-assign-submit").click(), { method: "PUT", beforeReload: async (receipt, key) => {
+      expect(receipt).toMatchObject({ assignment_id: targets.assignment_id, status: "ASSIGNED",
+        owner_subject_id: target!.subject_id, version: targets.assignment_version + 1 });
+      const references = await page.evaluate(() => Object.entries(sessionStorage)
+        .filter(([name]) => name.startsWith("oday.canonicalIntake.receipt.v1:")));
+      expect(references).toHaveLength(1);
+      expect(JSON.parse(references[0][1])).toEqual({ kind: "workflow", action: "assign", key, resourceId: intakeId,
+        expectedVersion: targets.intake_version, assignmentId: targets.assignment_id, assignmentVersion: targets.assignment_version });
+      expect(references[0][1]).not.toContain(initialReason); expect(references[0][1]).not.toContain(target!.subject_id);
+    } });
+  const put = await initialPut;
+  expect(put.headers()["if-match"]).toBe(`W/"${targets.intake_version}"`);
+  expect(put.postDataJSON()).toEqual({ owner_subject_id: target!.subject_id, owner_role: target!.owner_role,
+    due_at: targets.due_at, reason: initialReason });
+  const afterResponse = await page.request.get(`/api/v1/canonical-intakes/${intakeId}`);
+  expect(afterResponse.status(), await afterResponse.text()).toBe(200);
+  const after = await afterResponse.json();
+  expect(after.version).toBe(before.version);
+  expect(after.workflow).toMatchObject({ assignment_id: targets.assignment_id, assignment_version: assigned.receipt.version,
+    assignment_status: "ASSIGNED", owner_subject_id: target!.subject_id });
+  const deniedClaim = await page.request.post(`/api/v1/assignments/${targets.assignment_id}/actions/claim`, {
+    headers: { "Idempotency-Key": `synthetic-non-assignee:${crypto.randomUUID()}`, "If-Match": `W/"${assigned.receipt.version}"` },
+    data: { reason: "A manager cannot claim another assignee's work" } });
+  expect(deniedClaim.status(), await deniedClaim.text()).toBe(403);
+  const assigneeContext = await browser.newContext({ baseURL: new URL(page.url()).origin, extraHTTPHeaders: {} });
+  let claimReceipt!: AssignmentReceipt;
+  let claimKey!: string;
+  try {
+    const assigneePage = await assigneeContext.newPage();
+    await loginNativeSession(assigneePage, assignee);
+    await selectNativeIntake(assigneePage, intakeId);
+    await expect(assigneePage.getByTestId("asg-btn-assign")).toHaveCount(0);
+    const [claimed] = await Promise.all([assigneePage.waitForResponse((response) => response.request().method() === "POST"
+      && new URL(response.url()).pathname === `/api/v1/assignments/${targets.assignment_id}/actions/claim`),
+    assigneePage.getByTestId("asg-btn-claim").click()]);
+    expect(claimed.status(), await claimed.text()).toBe(200);
+    claimKey = claimed.request().headers()["idempotency-key"];
+    expect(claimed.request().headers()["if-match"]).toBe(`W/"${assigned.receipt.version}"`);
+    expect(claimed.request().headers()["if-actor-match"]).toBe(assignee.actor_id);
+    claimReceipt = await claimed.json() as AssignmentReceipt;
+    expect(claimReceipt).toMatchObject({ assignment_id: targets.assignment_id, owner_subject_id: assignee.actor_id,
+      status: "CLAIMED", version: assigned.receipt.version + 1 });
+    await assigneePage.reload();
+    await expect(assigneePage.getByTestId("assignment-sla-summary")).toContainText("CLAIMED");
+  } finally { await assigneeContext.close(); }
+  // Reopen through the original inbox, not the pre-command form or an inferred
+  // optimistic state; both real sessions must observe the persisted claim.
   await page.getByTestId("intake-return-button").click();
-
-  const secondId = await submitUrl(page, URLS.clean);
-  expect(secondId).toBe(firstId);
+  await page.getByRole("button", { name: new RegExp(intakeId) }).click();
+  await expect(summary).toContainText("CLAIMED");
+  writeFileSync(join(dirname(process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE!), "native-initial-assignment.json"), JSON.stringify({
+    intake_id: intakeId, actor_id: input.actor_id, assignee_id: assignee.actor_id, tenant_id: input.tenant_id,
+    initial: { intake_version: targets.intake_version, assignment_id: targets.assignment_id,
+      assignment_version: targets.assignment_version, due_at: targets.due_at },
+    owner_role: target!.owner_role, assign_key: assigned.key, assigned: assigned.receipt, claim_key: claimKey, claimed: claimReceipt,
+    revocations,
+    whole_page_reload: assigned.whole_page_reload, recovered_by_exact_GET: assigned.recovered_by_exact_GET,
+    assign_PUT_count: assigned.postCount(), non_assignee_claim_status: deniedClaim.status(), reopened_claimed: true,
+  }));
   await page.getByTestId("intake-return-button").click();
-  await expect(page.getByTestId(`intake-inbox-row-${firstId}`)).toHaveCount(1);
+  await expect(page.getByRole("button", { name: new RegExp(intakeId) })).toHaveCount(1);
+  if (process.env.ODP_OPERATOR_PRODUCT_GATE === "1") {
+    // A separate real session keeps replay's tab-local receipt state out of
+    // the identity fault/reload controls. It uses the same owned SQL scenario,
+    // not a retained fixture or an extra test/report producer.
+    const identityContext = await browser.newContext({ baseURL: new URL(page.url()).origin, extraHTTPHeaders: {} });
+    try {
+      await confirmNativePersistedResult({ page: await identityContext.newPage(),
+        request: identityContext.request, browser });
+    } finally {
+      await identityContext.close();
+    }
+  }
 });
 
-test("canonical 2: assisted-entry-only keeps URL and validates durable manual input", async ({
+test("canonical 2: retained assisted-entry-only keeps URL and validates durable manual input", async ({
   page,
 }) => {
-  await openRadar(page);
-  await submitUrl(page, URLS.assistedOnly);
+  const { api, scenario } = await openPgScenario(page, { retainedHistory: "assisted-entry-only" });
+  try {
+  // Explicit retained history, not proof of fresh source-policy admission.
+  expect(scenario.listing_id).toBeNull();
 
   await expect(page.getByTestId("intake-detail-stage")).toHaveText(
     "待人工補錄",
@@ -692,20 +874,38 @@ test("canonical 2: assisted-entry-only keeps URL and validates durable manual in
   );
 
   await page.getByTestId("assisted-risk-ack").check();
-  await page.getByTestId("assisted-save").click();
+  const [corrected] = await Promise.all([
+    page.waitForResponse((response) => new URL(response.url()).pathname ===
+      `/api/v1/operator/network-listings/intake/${scenario.intake_id}/correct` && response.request().method() === "POST"),
+    page.getByTestId("assisted-save").click(),
+  ]);
+  expect(corrected.status(), await corrected.text()).toBe(200);
+  expect(corrected.request().headers()["idempotency-key"]).toBeTruthy();
   await expect(page.getByTestId("intake-parsed-lineage")).toBeVisible({
     timeout: 15_000,
   });
   await expect(page.getByTestId("intake-timeline-audit-section")).toContainText(
     "人工補錄",
   );
+  const restored = await reloadPgIntake(page, scenario);
+  expect(restored).toMatchObject({ id: scenario.intake_id, version: 2 });
+  await expect(page.getByTestId("intake-parsed-lineage")).toContainText("新北市板橋區府中路 26 號 1F");
+  const read = await api.get(`/api/v1/operator/network-listings/intake/${scenario.intake_id}`, {
+    headers: { ...MANAGER_HEADERS, "x-tenant-id": scenario.tenant_id, "x-subject-id": scenario.proposer_id },
+  });
+  expect(read.status(), await read.text()).toBe(200);
+  expect(await read.json()).toMatchObject({ originalUrl: scenario.original_url, policy: "ASSISTED_ENTRY_ONLY",
+    capturedAt: null, rawSnapshot: null, parserVersion: null, version: 2,
+    parsedFields: { address: { correctedValue: "新北市板橋區府中路 26 號 1F" } } });
+  } finally { await api.dispose(); }
 });
 
-test("canonical 3: possible match requires explicit reason and risk acknowledgement", async ({
+test("canonical 3: retained possible match requires explicit reason and risk acknowledgement", async ({
   page,
 }) => {
-  await openRadar(page);
-  await submitUrl(page, URLS.possible);
+  const { api, scenario } = await openPgScenario(page, { retainedHistory: "possible-match" });
+  try {
+  expect(scenario.listing_id).toBeTruthy();
 
   await expect(page.getByTestId("intake-detail-stage")).toHaveText(
     "待人工覆核",
@@ -734,6 +934,16 @@ test("canonical 3: possible match requires explicit reason and risk acknowledgem
   await expect(page.getByTestId("intake-timeline-audit-section")).toContainText(
     "現場確認樓層",
   );
+  const restored = await reloadPgIntake(page, scenario);
+  expect(restored).toMatchObject({ id: scenario.intake_id, version: 2, stage: "READY" });
+  await expect(page.getByTestId("intake-detail-stage")).toHaveText("可決策");
+  const read = await api.get(`/api/v1/operator/network-listings/intake/${scenario.intake_id}`, {
+    headers: { ...MANAGER_HEADERS, "x-tenant-id": scenario.tenant_id, "x-subject-id": scenario.proposer_id },
+  });
+  expect(read.status(), await read.text()).toBe(200);
+  expect(await read.json()).toMatchObject({ id: scenario.intake_id, version: 2, stage: "READY",
+    matchResult: { outcome: "NEW" } });
+  } finally { await api.dispose(); }
 });
 
 
@@ -842,7 +1052,22 @@ test("canonical 4: independent reviewer completes promotion with durable Candida
     await expect(page.getByTestId("promotion-receipt-reviewer")).toContainText(scenario.reviewer_id);
     await expect(page.getByTestId("promotion-audit-event-id")).not.toHaveText("");
     await expect(page.getByTestId("promotion-correlation-id")).not.toHaveText("");
-    await page.reload();
+    // The Intake GET, promotion lookup and job GET are separate protected
+    // reads. A document load (or just the Intake response) proves none of
+    // the later hydration. Bind all three without retrying any refusal.
+    const [promotionRead, jobRead, restored] = await Promise.all([
+      page.waitForResponse((response) => response.request().method() === "GET"
+        && new URL(response.url()).pathname === `/api/v1/intakes/${scenario.intake_id}/promotion-decision`),
+      page.waitForResponse((response) => response.request().method() === "GET"
+        && new URL(response.url()).pathname === `/api/v1/jobs/${receipt.site_score_job_id}/receipt`),
+      reloadPgIntake(page, scenario),
+    ]);
+    expect(restored.id).toBe(scenario.intake_id);
+    expect(promotionRead.status(), await promotionRead.text()).toBe(200);
+    expect(await promotionRead.json()).toMatchObject({ promotion_decision_id: receipt.promotion_decision_id,
+      candidate_site_id: receipt.candidate_site_id, site_score_job_id: receipt.site_score_job_id, status: "COMPLETED" });
+    expect(jobRead.status(), await jobRead.text()).toBe(200);
+    expect(await jobRead.json()).toMatchObject({ job_id: receipt.site_score_job_id, status: "SUCCEEDED" });
     await expect(page.getByTestId("sitescore-job-id")).toHaveText(receipt.site_score_job_id);
     await expect(page.getByTestId("sitescore-job-state")).toContainText("SUCCEEDED");
     for (const [width, height] of [[1440, 1000], [1024, 900], [390, 844]]) {
@@ -980,29 +1205,70 @@ test("canonical 5 and 6: SCORE_FAILED retains Candidate and same-key replay queu
   } finally { await api.dispose(); }
 });
 
-test("source policy fails closed for blocked and unknown sources", async ({
-  page,
-}) => {
-  await openRadar(page);
-  for (const [url, policy] of [
-    [URLS.blocked, "來源封鎖"],
-    [URLS.unknown, "政策未知"],
-  ] as const) {
-    await submitUrl(page, url);
+test("canonical native: source policy fails closed for fresh blocked and unknown sources", async ({ page }) => {
+  const input = nativeBrowserInput();
+  await loginNativeSession(page, input);
+  await openNativeIntakeList(page);
+  for (const policy of ["SOURCE_BLOCKED", "POLICY_UNKNOWN"] as const) {
+    const source = input.policy_sources[policy];
+    await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+    await expect(page.getByTestId("intake-submit-button")).toBeDisabled();
+    await page.getByTestId("intake-url-input").fill(source.original_url);
+    await page.getByRole("combobox", { name: /^正式收件範圍/ })
+      .selectOption({ label: `沿用收件 ${input.intake_id} 的範圍` });
+    const reason = `明確核對 ${policy} 的真實來源政策拒絕；送件回執不代表已獲准擷取。`;
+    await page.getByLabel("送件原因", { exact: true }).fill(reason);
+    const [response] = await Promise.all([
+      page.waitForResponse((candidate) => candidate.request().method() === "POST"
+        && new URL(candidate.url()).pathname === "/api/v1/canonical-intakes"),
+      page.getByTestId("intake-submit-button").click(),
+    ]);
+    expect(response.status(), await response.text()).toBe(201);
+    const receipt = await response.json() as CanonicalIntakeReceipt;
+    expect(receipt).toMatchObject({ processing_state: "SUBMITTED", version: 1, intake_method: "URL" });
+    const body = response.request().postDataJSON();
+    expect(body).toEqual({ intake_method: "URL", original_url: source.original_url, scope: input.fresh_scope, reason });
+    const headers = await response.request().allHeaders();
+    expect(headers["if-actor-match"]).toBe(input.actor_id);
+    expect(headers["if-tenant-match"]).toBe(input.tenant_id);
+    expect(headers["idempotency-key"]).toBeTruthy();
+    await expect(page.getByTestId("intake-detail-id")).toHaveText(receipt.intake_id);
+    const path = `/api/v1/canonical-intakes/${receipt.intake_id}?include_source=true&include_history=true&include_evidence=true`;
+    let observed: any;
+    // Read-only observation of the actual registered workers, not a retry of
+    // submission, legacy-fresh refusal, retained quarantine or mocked policy.
+    await expect.poll(async () => {
+      const read = await page.request.get(path);
+      if (read.status() === 409) return "CONFLICT";
+      expect(read.status(), await read.text()).toBe(200);
+      observed = await read.json();
+      return observed.processing_state;
+    }, { timeout: 60_000 }).toBe("QUARANTINED");
+    expect(observed).toMatchObject({ intake_id: receipt.intake_id, version: 4, resolution: null,
+      submitter_subject_id: input.actor_id, correlation_id: receipt.correlation_id,
+      source_info: { source_id: source.source_id, recorded_policy_state: policy },
+      processing_evidence: { items: [], next_cursor: null } });
+    expect(observed.processing_history.items.map((item: any) => item.to_state)).toEqual([
+      "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "QUARANTINED",
+    ]);
+    await selectNativeIntake(page, receipt.intake_id, true);
     await expect(page.getByTestId("intake-detail-stage")).toHaveText("已隔離");
-    await expect(page.getByTestId("intake-detail-dialog")).toContainText(
-      policy,
-    );
-    await expect(page.getByTestId("decide-action-steward")).toBeVisible();
+    await expect(page.getByTestId("native-intake-evidence-panel")).toContainText(policy);
+    await expect(page.getByTestId("native-intake-stage-timeline")).toContainText("來源政策 → 已隔離");
+    // Native quarantine has no legacy steward/final-decision shortcut.
+    await expect(page.getByTestId("intake-detail-actions")).toHaveCount(0);
+    await expect(page.getByTestId("decide-action-create")).toHaveCount(0);
+    writeFileSync(join(dirname(process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE!), `native-policy-${policy}.json`),
+      JSON.stringify({ receipt, key: headers["idempotency-key"], body, observed }), { mode: 0o600 });
     await page.getByTestId("intake-return-button").click();
   }
 });
 
-test("retryable retrieval failure exposes code, correlation, recovery and preserved durable state", async ({
+test("retained retryable retrieval failure exposes code, correlation, recovery and preserved durable state", async ({
   page,
 }) => {
-  await openRadar(page);
-  await submitUrl(page, URLS.timeout);
+  const { api, scenario } = await openPgScenario(page, { retainedHistory: "retrieval-timeout" });
+  try {
   await expect(page.getByTestId("intake-detail-stage")).toHaveText("處理失敗");
   // Canonical Package 10 recovery surface (IntakeErrorRecovery).
   const failure = page.getByTestId("intake-error-recovery");
@@ -1015,12 +1281,29 @@ test("retryable retrieval failure exposes code, correlation, recovery and preser
     "UNAVAILABLE",
   );
   await expect(page.getByTestId("error-action-retry")).toBeVisible();
+  await page.getByTestId("error-toggle-preserved-input").click();
+  await expect(page.getByTestId("error-preserved-input-json")).toContainText(scenario.original_url);
+  const restored = await reloadPgIntake(page, scenario);
+  expect(restored).toMatchObject({ id: scenario.intake_id, version: 1, stage: "FAILED" });
+  await expect(page.getByTestId("error-code")).toHaveText("[ODP-INTAKE-RETRIEVAL-TIMEOUT]");
+  await expect(page.getByTestId("error-correlation-id")).not.toHaveText("UNAVAILABLE");
+  } finally { await api.dispose(); }
 });
 
-test("governance reviewer gets masked read-only intake while unrelated roles fail closed", async ({
+test("retained governance reviewer gets masked read-only intake while unrelated roles fail closed", async ({
   page,
 }) => {
-  await openRadar(page, "expansion-manager", "qa-role-seed-manager");
+  const { api, scenario } = await openPgScenario(page, { retainedHistory: "possible-match" });
+  try {
+  const intakeId = scenario.intake_id;
+  const before = await api.get(`/api/v1/operator/network-listings/intake/${intakeId}`, {
+    headers: { ...MANAGER_HEADERS, "x-tenant-id": scenario.tenant_id, "x-subject-id": scenario.proposer_id },
+  });
+  expect(before.status(), await before.text()).toBe(200);
+  const original = await before.json();
+  expect(original.heatZoneId).toBeNull();
+  await page.goto(`${PG_WEB}/operator?ws=network&tab=radar`);
+  await expect(page.getByTestId("intake-inbox-view")).toBeVisible({ timeout: 15_000 });
   // The inherited area must be visible. Clearing it explicitly includes
   // unassigned intakes, and that choice must survive detail and role reloads.
   await expect(page.getByTestId("intake-filter-heat-zone")).toHaveValue("HZ-01");
@@ -1034,27 +1317,21 @@ test("governance reviewer gets masked read-only intake while unrelated roles fai
   ]);
   expect(allAreas.status()).toBe(200);
   await expect.poll(() => new URL(page.url()).searchParams.get("heatZoneId")).toBe("");
-  const [created, intakeId] = await Promise.all([
-    page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/operator/network-listings/intake/submit"
-      && response.request().method() === "POST"),
-    submitUrl(page, URLS.possible),
-  ]);
-  expect(created.status()).toBe(200);
-  expect((await created.json()).heatZoneId).toBeNull();
-  await page.getByTestId("intake-return-button").click();
-  // Returning to the inbox rewrites the durable URL asynchronously; reloading
-  // before it settles restores the full-page detail view without the tab bar.
-  await expect(page.getByTestId("intake-inbox-view")).toBeVisible({
-    timeout: 15_000,
-  });
+  await expect(page.getByTestId(`intake-inbox-row-${intakeId}`)).toBeVisible();
 
-  await setOperatorSession(page, "pm-audit", "qa-governance-reviewer");
+  // Explicit synthetic authenticated headers and UI subject must change
+  // together. A persona label alone never grants governance read authority.
+  await page.setExtraHTTPHeaders({ "x-roles": "auditor", "x-operator-role": "pm-audit",
+    "x-subject-id": "qa-governance-reviewer", "x-tenant-id": scenario.tenant_id });
+  await setOperatorSession(page, "pm-audit", "qa-governance-reviewer", scenario.tenant_id);
   await page.reload();
   await page.getByTestId("network-tab-1").click();
   await expect(page.getByTestId("intake-read-only")).toBeVisible({
     timeout: 15_000,
   });
   await expect(page.getByTestId("intake-add-button")).toHaveCount(0);
+  await expect(page.getByTestId("intake-filter-heat-zone")).toHaveValue("");
+  expect(new URL(page.url()).searchParams.get("heatZoneId")).toBe("");
   // The durable intake deep link can restore the detail after a role switch.
   // Only open the row when that restoration did not already happen.
   if (!(await page.getByTestId("intake-detail-dialog").isVisible())) {
@@ -1087,13 +1364,15 @@ test("governance reviewer gets masked read-only intake while unrelated roles fai
           "x-operator-role": role,
           "x-roles": systemRole,
           "x-subject-id": `qa-${role}`,
-          "x-tenant-id": "tenant-a",
+          "x-tenant-id": scenario.tenant_id,
         },
       },
     );
     expect(denied.status()).toBe(403);
 
-    await setOperatorSession(page, role, `qa-${role}`);
+    await page.setExtraHTTPHeaders({ "x-operator-role": role, "x-roles": systemRole,
+      "x-subject-id": `qa-${role}`, "x-tenant-id": scenario.tenant_id });
+    await setOperatorSession(page, role, `qa-${role}`, scenario.tenant_id);
     const [bootstrap] = await Promise.all([
       page.waitForResponse((response) =>
         response.url().includes("/api/v1/operator/bootstrap") &&
@@ -1126,4 +1405,10 @@ test("governance reviewer gets masked read-only intake while unrelated roles fai
       page.off("request", recordRequest);
     }
   }
+  const after = await api.get(`/api/v1/operator/network-listings/intake/${intakeId}`, {
+    headers: { ...MANAGER_HEADERS, "x-tenant-id": scenario.tenant_id, "x-subject-id": scenario.proposer_id },
+  });
+  expect(after.status(), await after.text()).toBe(200);
+  expect(await after.json()).toEqual(original);
+  } finally { await api.dispose(); }
 });
