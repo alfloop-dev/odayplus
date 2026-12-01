@@ -419,7 +419,7 @@ class ODayWorker:
                     or latest_job.fence_token != job.fence_token
                 ):
                     self._record_stale_worker(job, JobFenceRejectedError("Job execution ownership changed"))
-                elif isinstance(exc, JobFenceRejectedError):
+                elif isinstance(exc, JobFenceRejectedError) and not canonical_transaction_owned_job:
                     self._record_stale_worker(job, exc)
                 elif heartbeat_failure is not None:
                     self._record_stale_worker(job, JobFenceRejectedError("NATIVE_PARSER_OUTCOME_UNRESOLVED")

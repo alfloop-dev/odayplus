@@ -40,7 +40,6 @@ from apps.worker.oday_worker.handlers import (
     batch_listing_intake_id,
     build_batch_listing_intake_service,
     build_default_registry,
-    inspect_batch_listing_intake_drain_readiness,
 )
 from apps.worker.oday_worker.main import ODayWorker
 from modules.opsboard.application.network_listings import InMemoryAssistedIntakeRepository
@@ -59,6 +58,7 @@ from shared.jobs.queue import (
     JobDeliveryState,
     JobRequest,
     JobStatus,
+    NonRetryableJobError,
 )
 from shared.jobs.registry import JobRegistry
 from tests.intake_workflow_fixture import SyntheticIntakeWorkflowPolicy
@@ -215,9 +215,12 @@ def test_1_atomic_all_success_commits_rows_audit_and_succeeded_together(
             reopened.engine.close()
 
 
-def test_1_audit_write_failure_rolls_back_business_rows_and_job_status(db_path: str) -> None:
-    """If existing audit fails inside the SQL unit, all business writes and SUCCEEDED roll back."""
-    bundle = _durable_bundle(db_path)
+@pytest.mark.parametrize("backend", ["memory", "durable"])
+def test_1_audit_write_failure_rolls_back_business_rows_and_job_status(
+    db_path: str, backend: str
+) -> None:
+    """If existing audit fails in durable or memory mode, business rows and SUCCEEDED never commit."""
+    bundle = _memory_bundle_with_intake_repo() if backend == "memory" else _durable_bundle(db_path)
     tenant_id = "tenant-audit-rollback"
     try:
         record, _ = bundle.job_queue.enqueue(
@@ -239,6 +242,11 @@ def test_1_audit_write_failure_rolls_back_business_rows_and_job_status(db_path: 
             registry=build_default_registry(),
             heartbeat_interval_seconds=60.0,
         )
+        repo = (
+            bundle.operator_intake_repository_for_tenant(tenant_id)
+            if backend == "durable"
+            else bundle.operator_intake_repository
+        )
         with patch.object(
             bundle.audit_log,
             "record",
@@ -246,26 +254,106 @@ def test_1_audit_write_failure_rolls_back_business_rows_and_job_status(db_path: 
         ):
             assert worker.run_once() is True
 
-        # Business rows and SUCCEEDED status must both have rolled back; worker queued retry
-        assert bundle.operator_intake_repository_for_tenant(tenant_id).list_intakes() == []
+        # Business rows, SUCCEEDED status, and SUCCEEDED receipt must NOT commit; worker queued retry
+        assert repo.list_intakes() == []
         retried = bundle.job_queue.get(record.job_id)
         assert retried is not None
         assert retried.status == JobStatus.QUEUED
         assert retried.delivery_state == JobDeliveryState.RETRYING
         assert retried.payload["_retry_count"] == 1
+        assert retried.payload.get("receipt") is None
+        assert not any(
+            evt.event_type == "batch.listing_intake.completed" and evt.job_id == record.job_id
+            for evt in bundle.audit_log.list_events(tenant_id=tenant_id)
+        )
 
         # Next attempt succeeds cleanly and commits rows + audit + SUCCEEDED together
         assert worker.run_once() is True
         settled = bundle.job_queue.get(record.job_id)
         assert settled is not None and settled.status == JobStatus.SUCCEEDED
         assert settled.delivery_state is None
-        assert len(bundle.operator_intake_repository_for_tenant(tenant_id).list_intakes()) == 2
-        assert any(
-            evt.event_type == "batch.listing_intake.completed" and evt.job_id == record.job_id
+        assert settled.payload["receipt"]["status"] == "SUCCEEDED"
+        assert settled.payload["receipt"]["summary"]["succeeded_count"] == 2
+        assert len(repo.list_intakes()) == 2
+        completion_events = [
+            evt
             for evt in bundle.audit_log.list_events(tenant_id=tenant_id)
-        )
+            if evt.event_type == "batch.listing_intake.completed" and evt.job_id == record.job_id
+        ]
+        assert len(completion_events) == 1
     finally:
-        bundle.engine.close()
+        if bundle.engine is not None:
+            bundle.engine.close()
+
+
+def test_1_memory_audit_permanent_rejection_and_fence_loss_never_leave_succeeded_or_rows() -> None:
+    """In memory mode, permanent audit rejection or commit-time fence loss leaks neither rows nor SUCCEEDED."""
+    bundle = _memory_bundle_with_intake_repo()
+    tenant_id = "tenant-mem-audit-guard"
+    worker = ODayWorker(
+        persistence=bundle,
+        registry=build_default_registry(),
+        heartbeat_interval_seconds=60.0,
+    )
+
+    # A. Permanent audit rejection -> FAILED/DEAD_LETTER, 0 rows, no SUCCEEDED receipt, 0 completion audit
+    perm_job, _ = bundle.job_queue.enqueue(
+        JobRequest(
+            job_type=BATCH_LISTING_INTAKE_JOB_TYPE,
+            payload={
+                "tenant_id": tenant_id,
+                "execution_mode": BATCH_LISTING_INTAKE_EXECUTION_MODE,
+                "items": [{"item_id": "m-1", "address_raw": "台北市松山區1號"}],
+            },
+        ),
+        correlation_id="corr-mem-audit-perm",
+    )
+    with patch.object(
+        bundle.audit_log,
+        "record",
+        side_effect=NonRetryableJobError("audit policy rejected"),
+    ):
+        assert worker.run_once() is True
+
+    perm_after = bundle.job_queue.get(perm_job.job_id)
+    assert perm_after is not None
+    assert perm_after.status == JobStatus.FAILED
+    assert perm_after.delivery_state == JobDeliveryState.DEAD_LETTER
+    assert perm_after.payload.get("receipt") is None
+    assert bundle.operator_intake_repository.list_intakes() == []
+    assert bundle.audit_log.list_events(tenant_id=tenant_id) == []
+
+    # B. Lease moves while audit_log.record runs -> update_status rejects fence, rolls back rows + audit
+    fence_job, _ = bundle.job_queue.enqueue(
+        JobRequest(
+            job_type=BATCH_LISTING_INTAKE_JOB_TYPE,
+            payload={
+                "tenant_id": tenant_id,
+                "execution_mode": BATCH_LISTING_INTAKE_EXECUTION_MODE,
+                "items": [{"item_id": "m-2", "address_raw": "台北市松山區2號"}],
+            },
+        ),
+        correlation_id="corr-mem-audit-fence",
+    )
+    real_record = bundle.audit_log.record
+
+    def record_while_cancelled(event):
+        recorded = real_record(event)
+        bundle.job_queue.update_status(fence_job.job_id, JobStatus.CANCELLED)
+        return recorded
+
+    with patch.object(bundle.audit_log, "record", side_effect=record_while_cancelled):
+        assert worker.run_once() is True
+
+    fence_after = bundle.job_queue.get(fence_job.job_id)
+    assert fence_after is not None
+    assert fence_after.status == JobStatus.CANCELLED
+    assert bundle.operator_intake_repository.list_intakes() == []
+    assert not any(
+        evt.event_type == "batch.listing_intake.completed" and evt.job_id == fence_job.job_id
+        for evt in bundle.audit_log.list_events(tenant_id=tenant_id)
+    )
+    assert bundle.audit_log.verify_chain().ok is True
 
 
 def test_1_same_mixed_batch_proves_durable_all_or_nothing_vs_sync_207_and_xlsx(
@@ -1108,13 +1196,24 @@ def test_5_historical_partial_preserved_and_pre_cutover_jobs_fenced_for_drain(
             payload={**pre_job.payload, "receipt": legacy_checkpoint},
         )
 
-        # Drain readiness MUST flag the pre-cutover queued job as blocking
-        before_drain = inspect_batch_listing_intake_drain_readiness(bundle)
-        assert before_drain["drain_ready"] is False
-        assert before_drain["deployment_requires_approved_drain_evidence"] is True
-        assert [j["job_id"] for j in before_drain["blocking_pre_cutover_jobs"]] == [pre_job.job_id]
-        assert before_drain["blocking_pre_cutover_jobs"][0]["landed_intake_ids"] == [pre_intake_id]
-        assert [j["job_id"] for j in before_drain["historical_partial_jobs"]] == [hist_job.job_id]
+        # Authorized API surfaces expose pre-cutover queued job & historical PARTIAL job before worker run
+        app = create_app(
+            job_queue=bundle.job_queue, audit_log=bundle.audit_log, persistence=bundle
+        )
+        client = TestClient(app)
+        auditor_headers = _auth_headers(tenant, role="auditor", subject="00000000-0000-0000-0000-000000000199")
+        other_tenant_headers = _auth_headers(
+            "00000000-0000-0000-0000-000000000002",
+            role="auditor",
+            subject="00000000-0000-0000-0000-000000000299",
+        )
+
+        pre_get_before = client.get(f"/api/v1/jobs/{pre_job.job_id}", headers=headers)
+        assert pre_get_before.status_code == 200
+        assert pre_get_before.json()["status"] == "queued"
+        assert pre_get_before.json()["payload"]["receipt"]["summary"]["succeeded_count"] == 1
+        assert pre_get_before.json()["payload"].get("execution_mode") is None
+        assert client.get(f"/api/v1/jobs/{pre_job.job_id}", headers=other_tenant_headers).status_code in (403, 404)
 
         # Worker claiming pre-cutover job MUST fence it without running legacy writer or touching history
         worker = ODayWorker(
@@ -1138,26 +1237,33 @@ def test_5_historical_partial_preserved_and_pre_cutover_jobs_fenced_for_drain(
         assert p1_after["parsedFields"]["address"]["correctedValue"] == "切換前人工更正地址99號"
         assert repo.get_intake(batch_listing_intake_id(tenant, pre_job.job_id, "p-2")) is None
 
-        # Durable drain audit event recorded
+        # Authorized tenant-scoped API readback surfaces parked pre-cutover job & drain audit event
+        pre_get_after = client.get(f"/api/v1/jobs/{pre_job.job_id}", headers=headers)
+        assert pre_get_after.status_code == 200
+        assert pre_get_after.json()["status"] == "failed"
+        assert pre_get_after.json()["delivery_state"] == "dead_letter"
+        assert pre_get_after.json()["payload"]["receipt"]["summary"]["succeeded_count"] == 1
+
+        audit_resp = client.get("/api/v1/audit/events", headers=auditor_headers)
+        assert audit_resp.status_code == 200, audit_resp.text
         drain_audits = [
             evt
-            for evt in bundle.audit_log.list_events(tenant_id=tenant)
-            if evt.event_type == "batch.legacy_cutover.drain_required" and evt.job_id == pre_job.job_id
+            for evt in audit_resp.json()["events"]
+            if evt["event_type"] == "batch.legacy_cutover.drain_required"
+            and evt["job_id"] == pre_job.job_id
         ]
         assert len(drain_audits) == 1
-        assert drain_audits[0].metadata["landed_intake_ids"] == [pre_intake_id]
+        assert drain_audits[0]["metadata"]["landed_intake_ids"] == [pre_intake_id]
+        assert drain_audits[0]["metadata"]["disposition"] == LEGACY_PRE_CUTOVER_DRAIN_CODE
 
-        # Drain readiness now has zero active blocking jobs, while surfacing parked & historical jobs
-        after_drain = inspect_batch_listing_intake_drain_readiness(bundle)
-        assert after_drain["drain_ready"] is True
-        assert [j["job_id"] for j in after_drain["parked_drain_required_jobs"]] == [pre_job.job_id]
-        assert [j["job_id"] for j in after_drain["historical_partial_jobs"]] == [hist_job.job_id]
+        # Cross-tenant auditor cannot observe this tenant's cutover drain audit events
+        other_audit_resp = client.get("/api/v1/audit/events", headers=other_tenant_headers)
+        assert other_audit_resp.status_code == 200
+        assert not any(
+            evt["job_id"] == pre_job.job_id for evt in other_audit_resp.json()["events"]
+        )
 
         # API reads historical PARTIAL receipt cleanly and blocks retry on both historical & pre-cutover jobs
-        app = create_app(
-            job_queue=bundle.job_queue, audit_log=bundle.audit_log, persistence=bundle
-        )
-        client = TestClient(app)
         hist_get = client.get(f"/api/v1/jobs/{hist_job.job_id}", headers=headers)
         assert hist_get.status_code == 200
         assert hist_get.json()["status"] == "partial"

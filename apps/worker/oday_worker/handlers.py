@@ -460,100 +460,6 @@ def _find_landed_batch_intakes(
     return landed
 
 
-def inspect_batch_listing_intake_drain_readiness(persistence: PersistenceBundle) -> dict[str, Any]:
-    """Read-only cutover drain inspection for ``batch-listing-intake`` jobs.
-
-    Reports any queued/running pre-cutover jobs, parked drain-required jobs,
-    and historical ``PARTIAL`` receipts without mutating or deleting data.
-    """
-    from shared.infrastructure.persistence.job_queue import DurableJobQueue
-
-    queue = persistence.job_queue
-    records: list[JobRecord] = []
-    if isinstance(queue, DurableJobQueue) and getattr(persistence, "engine", None) is not None:
-        rows = persistence.engine.query(
-            "SELECT * FROM durable_jobs WHERE job_type = ? ORDER BY created_at, job_id",
-            (BATCH_LISTING_INTAKE_JOB_TYPE,),
-        )
-        records = [DurableJobQueue._row_to_record(row) for row in rows]
-    elif hasattr(queue, "_jobs"):
-        records = [
-            rec
-            for rec in queue._jobs.values()
-            if rec.job_type == BATCH_LISTING_INTAKE_JOB_TYPE
-        ]
-
-    blocking_pre_cutover_jobs: list[dict[str, Any]] = []
-    parked_drain_required_jobs: list[dict[str, Any]] = []
-    historical_partial_jobs: list[dict[str, Any]] = []
-
-    for rec in records:
-        payload = rec.payload if isinstance(rec.payload, dict) else {}
-        tenant_id = str(payload.get("tenant_id") or "").strip()
-        raw_items = payload.get("items") if payload.get("items") is not None else payload.get("rows")
-        items = raw_items if isinstance(raw_items, list) else []
-        landed_ids = _find_landed_batch_intakes(
-            persistence, tenant_id=tenant_id, job_id=rec.job_id, items=items
-        )
-        has_legacy_cp = _has_legacy_batch_checkpoint(payload)
-        is_atomic_mode = payload.get("execution_mode") == BATCH_LISTING_INTAKE_EXECUTION_MODE
-
-        if rec.status == JobStatus.PARTIAL:
-            summary = (payload.get("receipt") or {}).get("summary") or payload.get("summary") or {}
-            historical_partial_jobs.append(
-                {
-                    "job_id": rec.job_id,
-                    "tenant_id": tenant_id,
-                    "status": rec.status.value,
-                    "succeeded_count": int(summary.get("succeeded_count", 0)),
-                    "failed_count": int(summary.get("failed_count", 0)),
-                    "landed_intake_ids": landed_ids,
-                }
-            )
-            continue
-
-        if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
-            if has_legacy_cp or landed_ids or not is_atomic_mode:
-                reasons: list[str] = []
-                if has_legacy_cp:
-                    reasons.append("legacy_checkpoint_present")
-                if landed_ids:
-                    reasons.append("landed_intakes_detected")
-                if not is_atomic_mode:
-                    reasons.append("missing_atomic_execution_mode")
-                blocking_pre_cutover_jobs.append(
-                    {
-                        "job_id": rec.job_id,
-                        "tenant_id": tenant_id,
-                        "status": rec.status.value,
-                        "reasons": reasons,
-                        "landed_intake_ids": landed_ids,
-                    }
-                )
-        elif rec.status == JobStatus.FAILED and (
-            str(rec.error_message or "").startswith(LEGACY_PRE_CUTOVER_DRAIN_CODE)
-            or has_legacy_cp
-            or bool(landed_ids)
-        ):
-            parked_drain_required_jobs.append(
-                {
-                    "job_id": rec.job_id,
-                    "tenant_id": tenant_id,
-                    "status": rec.status.value,
-                    "error_message": rec.error_message,
-                    "landed_intake_ids": landed_ids,
-                }
-            )
-
-    return {
-        "drain_ready": len(blocking_pre_cutover_jobs) == 0,
-        "blocking_pre_cutover_jobs": blocking_pre_cutover_jobs,
-        "parked_drain_required_jobs": parked_drain_required_jobs,
-        "historical_partial_jobs": historical_partial_jobs,
-        "deployment_requires_approved_drain_evidence": True,
-    }
-
-
 class _AtomicBatchFailureMixin:
     """Carry truthful rolled-back receipt details out of an aborted SQL transaction."""
 
@@ -1064,39 +970,74 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
         final_payload["receipt"] = receipt.to_dict()
         final_payload["summary"] = receipt_summary.to_dict()
 
+        completion_audit_event = AuditEvent(
+            event_type="batch.listing_intake.completed",
+            actor="worker",
+            action="complete",
+            resource="job/batch-listing-intake",
+            outcome="succeeded",
+            correlation_id=job.correlation_id,
+            job_id=job.job_id,
+            metadata={
+                "tenant_id": tenant_id,
+                "item_count": len(completed_items),
+                "succeeded_count": len(completed_items),
+                "attempt": attempt_num,
+                "execution_mode": BATCH_LISTING_INTAKE_EXECUTION_MODE,
+            },
+        )
+
         _, _, commit_guard = active_job_lease_state(job.job_id, job.fence_token)
         with commit_guard:
             commit_version = _verify_live_lease()
-            persistence.job_queue.update_status(
-                job.job_id,
-                JobStatus.SUCCEEDED,
-                payload=final_payload,
-                delivery_state=None,
-                expected_version=commit_version,
-                fence_token=job.fence_token,
-                expected_status=JobStatus.RUNNING,
-            )
-
-        _record_audit_in_transaction(
-            persistence,
-            tenant_id=tenant_id,
-            event=AuditEvent(
-                event_type="batch.listing_intake.completed",
-                actor="worker",
-                action="complete",
-                resource="job/batch-listing-intake",
-                outcome="succeeded",
-                correlation_id=job.correlation_id,
-                job_id=job.job_id,
-                metadata={
-                    "tenant_id": tenant_id,
-                    "item_count": len(completed_items),
-                    "succeeded_count": len(completed_items),
-                    "attempt": attempt_num,
-                    "execution_mode": BATCH_LISTING_INTAKE_EXECUTION_MODE,
-                },
-            ),
-        )
+            if engine is not None:
+                persistence.job_queue.update_status(
+                    job.job_id,
+                    JobStatus.SUCCEEDED,
+                    payload=final_payload,
+                    delivery_state=None,
+                    expected_version=commit_version,
+                    fence_token=job.fence_token,
+                    expected_status=JobStatus.RUNNING,
+                )
+                _record_audit_in_transaction(
+                    persistence,
+                    tenant_id=tenant_id,
+                    event=completion_audit_event,
+                )
+            else:
+                audit_log = getattr(persistence, "audit_log", None)
+                audit_events = (
+                    audit_log._events
+                    if hasattr(audit_log, "_events") and isinstance(audit_log._events, list)
+                    else None
+                )
+                before_audit_len = len(audit_events) if audit_events is not None else None
+                try:
+                    _record_audit_in_transaction(
+                        persistence,
+                        tenant_id=tenant_id,
+                        event=completion_audit_event,
+                    )
+                    commit_version = _verify_live_lease()
+                    persistence.job_queue.update_status(
+                        job.job_id,
+                        JobStatus.SUCCEEDED,
+                        payload=final_payload,
+                        delivery_state=None,
+                        expected_version=commit_version,
+                        fence_token=job.fence_token,
+                        expected_status=JobStatus.RUNNING,
+                    )
+                except BaseException:
+                    if (
+                        audit_events is not None
+                        and before_audit_len is not None
+                        and len(audit_events) > before_audit_len
+                        and audit_events[-1].event_id == completion_audit_event.event_id
+                    ):
+                        audit_events.pop()
+                    raise
 
 
 def handle_store_ops_materialize(job: JobRecord, persistence: PersistenceBundle) -> None:
@@ -1261,5 +1202,4 @@ __all__ = [
     "handle_external_fetch",
     "handle_forecast",
     "handle_store_ops_materialize",
-    "inspect_batch_listing_intake_drain_readiness",
 ]

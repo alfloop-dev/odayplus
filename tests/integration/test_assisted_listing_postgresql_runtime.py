@@ -919,7 +919,6 @@ def test_postgresql_batch_transient_retry_recovery_and_historical_partial_readba
         _default_batch_listing_item_executor,
         batch_listing_intake_id,
         build_batch_listing_intake_service,
-        inspect_batch_listing_intake_drain_readiness,
     )
     from apps.worker.oday_worker.main import ODayWorker
     from shared.jobs.queue import JobDeliveryState, JobRequest, JobStatus
@@ -1040,13 +1039,14 @@ def test_postgresql_batch_transient_retry_recovery_and_historical_partial_readba
             hist_get = client.get(f"/api/v1/jobs/{hist_rec.job_id}", headers=_headers(ACTOR_ID))
             assert hist_get.status_code == 200
             assert hist_get.json()["status"] == "partial"
+            assert hist_get.json()["payload"]["receipt"]["summary"]["succeeded_count"] == 1
             hist_retry = client.post(f"/api/v1/jobs/{hist_rec.job_id}/retries", headers=_headers(ACTOR_ID))
             assert hist_retry.status_code == 409
             assert hist_retry.json()["detail"]["code"] == "LEGACY_PARTIAL_DRAIN_REQUIRED"
 
-            drain = inspect_batch_listing_intake_drain_readiness(observer)
-            assert drain["drain_ready"] is True
-            assert [j["job_id"] for j in drain["historical_partial_jobs"]] == [hist_rec.job_id]
+            observed_hist = observer.job_queue.get(hist_rec.job_id)
+            assert observed_hist is not None and observed_hist.status == JobStatus.PARTIAL
+            assert observer.operator_intake_repository_for_tenant(TENANT_ID).get_intake(hp1_id) is not None
     finally:
         observer.engine.close()
         app.state.persistence_bundle.engine.close()

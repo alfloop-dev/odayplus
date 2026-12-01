@@ -8,9 +8,9 @@ Revised under ODP-SHARED001-DURABLE-ATOMIC-261201 (2026-12-01):
    historical PR #1285 / PR #1302 history and recording the 2026-12-01 revision.
 4. PARTIAL disposition carries complete handback metadata (HB-SHARED001-PARTIAL-001), H06 reference,
    and pre-cutover drain / non-production boundary disclosures.
-5. Atomic batch handler and drain readiness helper resolve and are registered in build_default_registry;
-   legacy per-item checkpoint writer (checkpoint_batch_item_result) is removed; historical PARTIAL
-   receipt derivation via derive_batch_status_and_summary remains intact.
+5. Atomic batch handler and pre-cutover drain guard resolve and are registered in build_default_registry;
+   legacy per-item checkpoint writer (checkpoint_batch_item_result) and unscoped scan helpers are absent;
+   historical PARTIAL receipt derivation via derive_batch_status_and_summary remains intact.
 6. Anti-counterfeiting assertions:
    - Refusal of nonexistent producer symbols.
    - Refusal of premature gate clearing (cannot mark VERIFIED or DECIDED without live production evidence / human sign-off).
@@ -28,9 +28,9 @@ import json
 
 from apps.worker.oday_worker.handlers import (
     BATCH_LISTING_INTAKE_JOB_TYPE,
+    LEGACY_PRE_CUTOVER_DRAIN_CODE,
     build_default_registry,
     handle_batch_listing_intake,
-    inspect_batch_listing_intake_drain_readiness,
 )
 from delivery_toolchain.governance.check_requirement_members import (
     MANIFEST_PATH,
@@ -138,22 +138,27 @@ def test_shared001_partial_disposition_state_and_handback_metadata() -> None:
 
 
 def test_shared001_atomic_handler_and_historical_partial_read_symbols() -> None:
-    # 1. Verify atomic batch handler, drain helper, and historical receipt derivation resolve
+    # 1. Verify atomic batch handler, pre-cutover drain constant, and historical receipt derivation resolve
     assert resolve(REPO_ROOT, "apps/worker/oday_worker/handlers.py::handle_batch_listing_intake") is None
     assert resolve(REPO_ROOT, "apps/worker/oday_worker/handlers.py::build_default_registry") is None
-    assert resolve(REPO_ROOT, "apps/worker/oday_worker/handlers.py::inspect_batch_listing_intake_drain_readiness") is None
+    assert resolve(REPO_ROOT, "apps/worker/oday_worker/handlers.py::LEGACY_PRE_CUTOVER_DRAIN_CODE") is None
     assert resolve(REPO_ROOT, "shared/jobs/receipts.py::derive_batch_status_and_summary") is None
 
-    # Legacy per-item checkpoint writer must not remain available to new work
+    # Legacy per-item checkpoint writer and unscoped test-only scan helper must not remain exposed
     legacy_writer_resolution = resolve(REPO_ROOT, "apps/worker/oday_worker/handlers.py::checkpoint_batch_item_result")
     assert legacy_writer_resolution is not None
     assert "defines no 'checkpoint_batch_item_result'" in legacy_writer_resolution
+    extra_scan_resolution = resolve(
+        REPO_ROOT, "apps/worker/oday_worker/handlers.py::inspect_batch_listing_intake_drain_readiness"
+    )
+    assert extra_scan_resolution is not None
+    assert "defines no 'inspect_batch_listing_intake_drain_readiness'" in extra_scan_resolution
 
     # 2. Verify handler registration in default runtime registry
     registry = build_default_registry()
     handler = registry.get(BATCH_LISTING_INTAKE_JOB_TYPE)
     assert handler is handle_batch_listing_intake
-    assert callable(inspect_batch_listing_intake_drain_readiness)
+    assert LEGACY_PRE_CUTOVER_DRAIN_CODE == "LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED"
 
     # 3. Verify derive_batch_status_and_summary still reads historical PARTIAL receipts accurately
     receipts = [
@@ -235,7 +240,9 @@ def test_shared001_governance_docs_record_20261201_atomic_revision_and_contracts
     assert "ODP-SHARED001-DURABLE-ATOMIC-261201" in content
     assert "#1285" in content and "#1302" in content
     assert "/api/v1/intake-batches" in content and "/api/v1/intake-batches/xlsx/commit" in content
-    assert "inspect_batch_listing_intake_drain_readiness" in content
+    assert "LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED" in content
+    assert "/api/v1/jobs/{job_id}" in content and "/api/v1/audit/events" in content
+    assert "inspect_batch_listing_intake_drain_readiness" not in content
 
     dispositions_doc = REPO_ROOT / "docs" / "governance" / "ODP_REQUIREMENT_DISPOSITIONS.md"
     disp_content = dispositions_doc.read_text(encoding="utf-8")

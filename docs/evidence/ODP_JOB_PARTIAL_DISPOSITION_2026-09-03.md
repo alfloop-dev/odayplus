@@ -299,7 +299,7 @@ rg -n --glob '*.py' --glob '*.ts' --glob '*.tsx' 'JobStatus\s*\.\s*PARTIAL' apps
 
 1. **歷史 `PARTIAL` 唯讀保留**：既已完成之歷史 `PARTIAL` 收據（含 `GET /api/v1/jobs/{job_id}` 與 `TenantScopedJobReceiptStore.get_durable_receipt`）及已落地業務資料完整保留、不改寫、不刪除；對歷史 `PARTIAL` 呼叫 `POST /api/v1/jobs/{job_id}/retries` 會以 `409 LEGACY_PARTIAL_DRAIN_REQUIRED` 拒絕，不走舊 writer。
 2. **切換前未完成／可能已逐列落地工作**：`handle_batch_listing_intake` 於寫入前檢查是否存在舊版非 atomic checkpoint 或已落地之 `batch_listing_intake_id` 列；若存在，記錄 `batch.legacy_cutover.drain_required` 稽核並以 `NonRetryableJobError`（`LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED`）停駐於 `FAILED`／`DEAD_LETTER`，不重做、不刪除、不篡改既有歷史資料。
-3. **可讀回之排空檢查與部署閘門**：`apps/worker/oday_worker/handlers.py::inspect_batch_listing_intake_drain_readiness` 提供唯讀排空檢視（列出阻擋中之 pre-cutover 佇列／執行中工作、已停駐之 `LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED` 工作與歷史 `PARTIAL` 工作及已落地 intake ID）。**正式部署前仍須人工核可線上排空證據**。
+3. **已授權之可讀回排空查核與部署閘門**：營運與稽核角色沿用既有租戶隔離授權介面查核切換前排空狀態——透過 `GET /api/v1/jobs/{job_id}` 與 `TenantScopedJobReceiptStore.get_durable_receipt` 讀回歷史 `PARTIAL` 與已停駐之 `LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED` 工作收據，並透過 `GET /api/v1/audit/events` 讀回 `batch.legacy_cutover.drain_required` 稽核事件（含 `landed_intake_ids` 與 `has_legacy_checkpoint`），不另設未授權全表掃描入口。**正式部署前仍須人工核可線上排空證據**。
 
 ### 7.4 當前實際證據與非 Production 邊界
 
