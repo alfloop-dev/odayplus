@@ -2817,39 +2817,17 @@ else:
                         })
                     else:
                         accepted += 1
-                        intake_id = str(uuid4())
-
-                        value = {
-                            "intake_id": intake_id,
-                            "state": "SUBMITTED",
-                            "intake_method": body.method.value.upper(),
-                            "scope": body.scope.model_dump(),
-                            "submitted_at": ts,
-                            "updated_at": ts,
-                            "version": 1,
-                            "submitted_by": actor_id,
-                            "original_url": row.original_url,
-                            "canonical_url": row.original_url,
-                            "policy_state": "ASSISTED_ENTRY_ONLY",
-                            "processing_history": [
-                                {
-                                    "transition_id": str(uuid4()),
-                                    "from_state": None,
-                                    "to_state": "SUBMITTED",
-                                    "occurred_at": ts,
-                                    "actor": actor_id,
-                                    "version_after": 1,
-                                }
-                            ],
-                            "fields": intake_fields({
+                        intake_id = write_bulk_intake(
+                            row={
                                 **row.model_dump(),
                                 "batch_id": body.batch_id,
                                 "row_index": index + 1,
-                            }),
-                            "audit": [],
-                        }
-                        active.intakes[intake_id] = value
-                        initialize_workflow(value)
+                            },
+                            scope=body.scope.model_dump(),
+                            method=body.method.value.upper(),
+                            actor_id=actor_id,
+                            submitted_at=ts,
+                        )
                         receipts.append({
                             "row_index": index + 1,
                             "status": "ACCEPTED",
@@ -2907,6 +2885,50 @@ else:
                     "effective": value,
                 })
             return fields
+
+        def write_bulk_intake(
+            *,
+            row: dict[str, Any],
+            scope: dict[str, Any],
+            method: str,
+            actor_id: str,
+            submitted_at: str,
+            correlation_id: str | None = None,
+        ) -> str:
+            """Write an authorized bulk row and initialize its workflow inside replay()."""
+            intake_id = str(uuid4())
+            original_url = row.get("original_url")
+            value = {
+                "intake_id": intake_id,
+                "state": "SUBMITTED",
+                "intake_method": method,
+                "scope": scope,
+                "submitted_at": submitted_at,
+                "updated_at": submitted_at,
+                "version": 1,
+                "submitted_by": actor_id,
+                "original_url": original_url,
+                "canonical_url": original_url,
+                # Submitted bulk values only authorize assisted entry.
+                "policy_state": "ASSISTED_ENTRY_ONLY",
+                "processing_history": [
+                    {
+                        "transition_id": str(uuid4()),
+                        "from_state": None,
+                        "to_state": "SUBMITTED",
+                        "occurred_at": submitted_at,
+                        "actor": actor_id,
+                        "version_after": 1,
+                    },
+                ],
+                "fields": intake_fields(row),
+                "audit": [],
+            }
+            if correlation_id is not None:
+                value["correlation_id"] = correlation_id
+            active.intakes[intake_id] = value
+            initialize_workflow(value)
+            return intake_id
 
         def require_xlsx_scope(scope_dict: dict[str, Any], tenant_id: str) -> None:
             # The preview cache and the commit idempotency cache are keyed by this
@@ -2996,52 +3018,18 @@ else:
                 ts = now()
 
                 def persist_validated_row(row: dict[str, Any]) -> str:
-                    """Write one validated row into intake state and return its id.
-
-                    The receipt reports these ids, so every id a client receives
-                    resolves through GET /intakes/{intake_id}.
-                    """
-                    intake_id = str(uuid4())
-                    row_correlation_id = str(uuid4())
-                    # Spreadsheet values do not authorize server retrieval.
-                    policy_state = "ASSISTED_ENTRY_ONLY"
-
-                    value = {
-                        "intake_id": intake_id,
-                        "state": "SUBMITTED",
-                        # Spreadsheet import is governed as a CSV-class bulk
-                        # submission; it authorizes under the same `submit_csv`
-                        # action as the existing batch path.
-                        "intake_method": "CSV",
-                        "scope": scope_dict,
-                        "submitted_at": ts,
-                        "updated_at": ts,
-                        "version": 1,
-                        "correlation_id": row_correlation_id,
-                        "submitted_by": actor_id,
-                        "original_url": row.get("original_url"),
-                        "canonical_url": row.get("original_url"),
-                        "policy_state": policy_state,
-                        "processing_history": [
-                            {
-                                "transition_id": str(uuid4()),
-                                "from_state": None,
-                                "to_state": "SUBMITTED",
-                                "occurred_at": ts,
-                                "actor": actor_id,
-                                "version_after": 1,
-                            }
-                        ],
-                        "fields": intake_fields({
+                    return write_bulk_intake(
+                        row={
                             **row,
                             "row_index": row["_submitted_row_index"],
                             "source_row_index": row["_row_index"],
-                        }),
-                        "audit": [],
-                    }
-                    active.intakes[intake_id] = value
-                    initialize_workflow(value)
-                    return intake_id
+                        },
+                        scope=scope_dict,
+                        method="CSV",
+                        actor_id=actor_id,
+                        submitted_at=ts,
+                        correlation_id=str(uuid4()),
+                    )
 
                 receipt = commit_xlsx_import(
                     rows=body.rows,
