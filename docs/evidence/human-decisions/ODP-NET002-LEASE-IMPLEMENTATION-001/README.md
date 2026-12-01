@@ -4,7 +4,7 @@
 - **Requirement**: `ODP-FR-NET-002` (Hard constraint class: `LEASE`)
 - **Decision Basis**: Decision D18 (`ODP_HUMAN_DECISIONS_EXECUTION_PLAN_2026-09-08.md`), Stage 32A handoff (`ODP-NET002-LEASE-CONTRACT-PREP-001`), and 2026-12-01 owner 蔡尚志 decision (transcribed by interactive Claude session; not the owner's formal signature) to proceed with clearly labeled **SIMULATED** pilot lease inputs while real H05 data is unavailable.
 - **Owner / Reviewer**: `Antigravity7` / `Codex`
-- **Base Branch / Base SHA**: `dev` (`d1bdf78c6`)
+- **Base Branch / Base SHA**: `dev` (`e81d48a9f`, merged from `origin/dev` over initial branch base `d1bdf78c6`)
 - **Related Artifacts**:
   - [Simulated Assumptions Table](SIMULATED_ASSUMPTIONS.md)
   - [Simulated Pilot Lease Dataset (5 Pilot Stores + 3 Candidate Sites)](pilot_simulated_leases.json)
@@ -50,15 +50,17 @@
 
 ## 2. Verification Receipts
 
-Executed on branch `task/ODP-NET002-LEASE-IMPLEMENTATION-001` (base `d1bdf78c6`) using the repository Python 3.12 environment (`UV_PROJECT_ENVIRONMENT="$PANTHEON_STATUS_ROOT/.venv"`):
+Executed on branch `task/ODP-NET002-LEASE-IMPLEMENTATION-001` (merged with `origin/dev` `e81d48a9f`) using the repository Python 3.12 environment (`UV_PROJECT_ENVIRONMENT="$PANTHEON_STATUS_ROOT/.venv"`):
 
 | # | Command | Scope | Exit Code | Notes |
 |---|---|---|---|---|
 | 1 | `git diff --check` | Working tree formatting/whitespace check | `0` | Clean |
 | 2 | `uv run --no-sync pytest tests/solver/test_lease_admissibility.py -q` | Declared verification suite (11 tests: 5 actions, `TC-LEASE-01`..`TC-LEASE-04` dual-solver MIP/CP-SAT parity, fail-closed guards, SQLite durable persistence, 5-store simulated pilot E2E, zero-code real-data swap, Alembic 0030 discovery) | `0` | `11 passed` (SIMULATED pilot data only) |
-| 3 | `uv run --no-sync pytest tests/solver/test_lease_admissibility.py tests/integration/test_net002_lease_disposition.py tests/integration/test_netplan_hard_constraints.py tests/integration/test_netplan_production_constraints.py modules/netplan/tests/test_netplan_production_execution.py -q` | NetPlan disposition + hard constraints + production CP-SAT regression | `0` | `44 passed` |
-| 4 | `uv run --no-sync pytest tests/contract/test_netplan_disclosure_transport.py tests/integration/test_netplan_constraint_disclosure_approval.py tests/integration/test_netplan_solver.py -q` | NetPlan solver + disclosure transport + approval regression | `0` | `153 passed` |
-| 5 | `uv run --no-sync ruff check ...` (all 13 touched Python files) | Lint & import hygiene | `0` | `All checks passed!` |
+| 3 | `uv run --no-sync pytest tests/ops/test_migration_backfill.py tests/integration/test_avm_deal_outcome.py tests/integration/test_forecastops_feedback.py -q` | Alembic `0030` manifest/head reachability & migration backfill regression | `0` | `43 passed` |
+| 4 | `uv run --no-sync pytest tests/solver/test_lease_admissibility.py tests/integration/test_net002_lease_disposition.py tests/integration/test_netplan_hard_constraints.py tests/integration/test_netplan_production_constraints.py modules/netplan/tests/test_netplan_production_execution.py -q` | NetPlan disposition + hard constraints + production CP-SAT regression | `0` | `44 passed` |
+| 5 | `uv run --no-sync pytest tests/contract/test_netplan_disclosure_transport.py tests/integration/test_netplan_constraint_disclosure_approval.py tests/integration/test_netplan_solver.py -q` | NetPlan solver + disclosure transport + approval regression | `0` | `153 passed` |
+| 6 | `python3 delivery_toolchain/governance/check_code_boundaries.py` | Code boundary inventory check | `0` | Passed for 1733 files |
+| 7 | `uv run --no-sync ruff check ...` (all touched Python files) | Lint & import hygiene | `0` | `All checks passed!` |
 
 ---
 
