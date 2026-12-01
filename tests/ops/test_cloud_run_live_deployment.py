@@ -9031,3 +9031,766 @@ def test_production_private_smoke_job_reuses_the_validator_and_binds_its_receipt
     ):
         with pytest.raises(ValueError, match="private smoke Job"):
             validator._private_smoke_report(mismatch, **expect)
+
+
+# --------------------------------------------------------------------------
+# ODP-CORE-OPS-DB-TARGET-BINDING-1783: production database_target binding
+# (#1783 driver contract sections 2-4). The management plane is a recording
+# fake; no test reaches a live cloud or reads a real secret.
+# --------------------------------------------------------------------------
+
+_DT_PROJECT = "odayplus-prod-20260826"
+_DT_PROJECT_NUMBER = "481516234200"
+_DT_REGION = "asia-east1"
+_DT_INSTANCE = "oday-prod-foundation-sql"
+_DT_CONNECTION = f"{_DT_PROJECT}:{_DT_REGION}:{_DT_INSTANCE}"
+_DT_CREATE_TIME = "2026-08-26T03:04:05.678Z"
+_DT_DATABASE = "oday_r1783"
+_DT_USER = "oday_r1783"
+_DT_SECRET = "oday-prod-database-url"
+_DT_VERSION = "7"
+_DT_PASSWORD = "Pw0rd-of-the-r1783-baseline-QzX81"
+_DT_READ_ONLY = frozenset(
+    {
+        ("projects", "describe"),
+        ("sql", "instances", "describe"),
+        ("sql", "databases", "describe"),
+        ("sql", "users", "list"),
+        ("secrets", "versions", "describe"),
+        ("secrets", "versions", "access"),
+        ("run", "services", "list"),
+        ("run", "jobs", "list"),
+    }
+)
+
+
+def _dt_dsn(
+    *,
+    user: str = _DT_USER,
+    password: str = _DT_PASSWORD,
+    database: str = _DT_DATABASE,
+    connection: str = _DT_CONNECTION,
+) -> str:
+    return f"postgresql://{user}:{password}@/{database}?host=/cloudsql/{connection}"
+
+
+def _dt_env(**overrides: str) -> dict[str, str]:
+    env = {
+        "GCP_PROJECT": _DT_PROJECT,
+        "GCP_REGION": _DT_REGION,
+        "GCP_CLOUD_SQL_INSTANCE": _DT_CONNECTION,
+        "ODAY_DATABASE_URL_SECRET": f"{_DT_SECRET}:{_DT_VERSION}",
+        "ODP_DATABASE_TARGET_DATABASE": _DT_DATABASE,
+        "ODP_DATABASE_TARGET_DB_USER": _DT_USER,
+        # The preserved pre-#1783 application user stays on the instance.
+        "ODP_DATABASE_TARGET_PERMITTED_DB_USERS": "oday",
+    }
+    env.update(overrides)
+    return env
+
+
+def _dt_service(name: str, *, attached: bool = True) -> dict[str, object]:
+    annotations = {"run.googleapis.com/cloudsql-instances": _DT_CONNECTION} if attached else {}
+    return {
+        "apiVersion": "serving.knative.dev/v1",
+        "kind": "Service",
+        "metadata": {"name": name, "namespace": _DT_PROJECT_NUMBER},
+        "spec": {"template": {"metadata": {"annotations": annotations}}},
+    }
+
+
+def _dt_job(name: str, *, attached: bool = True) -> dict[str, object]:
+    volumes = [{"name": "cloudsql", "cloudSqlInstance": {"instances": [_DT_CONNECTION]}}] if attached else []
+    return {
+        "name": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/jobs/{name}",
+        "template": {"template": {"volumes": volumes}},
+    }
+
+
+def _dt_responses(**overrides: object) -> dict[str, object]:
+    responses: dict[str, object] = {
+        "project": {"projectId": _DT_PROJECT, "projectNumber": _DT_PROJECT_NUMBER},
+        "instance": {
+            "name": _DT_INSTANCE,
+            "project": _DT_PROJECT,
+            "region": _DT_REGION,
+            "connectionName": _DT_CONNECTION,
+            "createTime": _DT_CREATE_TIME,
+            "state": "RUNNABLE",
+        },
+        "database": {"name": _DT_DATABASE, "instance": _DT_INSTANCE, "project": _DT_PROJECT},
+        "users": [
+            {"name": "postgres", "instance": _DT_INSTANCE, "project": _DT_PROJECT},
+            {"name": "oday", "instance": _DT_INSTANCE, "project": _DT_PROJECT},
+            {"name": _DT_USER, "instance": _DT_INSTANCE, "project": _DT_PROJECT},
+        ],
+        "secret_version": {
+            "name": f"projects/{_DT_PROJECT_NUMBER}/secrets/{_DT_SECRET}/versions/{_DT_VERSION}",
+            "state": "ENABLED",
+        },
+        "dsn": _dt_dsn(),
+        "services": [
+            _dt_service("oday-prod-api"),
+            _dt_service("oday-prod-web"),
+            _dt_service("unrelated-frontend", attached=False),
+        ],
+        "jobs": [
+            _dt_job("oday-prod-migrate-r-aaaaaaaaaaaa"),
+            _dt_job("oday-prod-worker"),
+            _dt_job("odp-smoke-smoke-a1", attached=False),
+        ],
+    }
+    responses.update(overrides)
+    return responses
+
+
+def _dt_label(args: tuple[str, ...]) -> str:
+    head2, head3 = tuple(args[:2]), tuple(args[:3])
+    if head2 == ("projects", "describe"):
+        return "project"
+    return {
+        ("sql", "instances", "describe"): "instance",
+        ("sql", "databases", "describe"): "database",
+        ("sql", "users", "list"): "users",
+        ("secrets", "versions", "describe"): "secret_version",
+        ("secrets", "versions", "access"): "dsn",
+        ("run", "services", "list"): "services",
+        ("run", "jobs", "list"): "jobs",
+    }[head3]
+
+
+class _FakeManagementPlane:
+    """Answers read-only gcloud calls from fixtures and records every call."""
+
+    def __init__(self, responses: dict[str, object]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[str, ...]] = []
+
+    def __call__(self, args: tuple[str, ...]) -> str:
+        self.calls.append(tuple(args))
+        value = self.responses[_dt_label(tuple(args))]
+        if isinstance(value, Exception):
+            raise value
+        return value if isinstance(value, str) else json.dumps(value)
+
+    def assert_read_only(self) -> None:
+        for call in self.calls:
+            assert tuple(call[:2]) in _DT_READ_ONLY or tuple(call[:3]) in _DT_READ_ONLY, call
+
+
+def _dt_checks(
+    *,
+    env: dict[str, str] | None = None,
+    responses: dict[str, object] | None = None,
+    **kwargs: object,
+) -> tuple[dict[str, object], dict[str, object], _FakeManagementPlane]:
+    plane = _FakeManagementPlane(responses or _dt_responses())
+    checks, report = validator.database_target_checks(
+        env=env or _dt_env(), readback=plane, **kwargs
+    )
+    plane.assert_read_only()
+    return {check.name: check for check in checks}, report, plane
+
+
+def _dt_expected_target(**overrides: str) -> dict[str, str]:
+    target = {
+        "schema": "odp.database_target.v1",
+        "project_id": _DT_PROJECT,
+        "project_number": _DT_PROJECT_NUMBER,
+        "region": _DT_REGION,
+        "instance": _DT_INSTANCE,
+        "connection_name": _DT_CONNECTION,
+        "instance_create_time": _DT_CREATE_TIME,
+        "database": _DT_DATABASE,
+        "db_user": _DT_USER,
+        "dsn_secret": f"projects/{_DT_PROJECT_NUMBER}/secrets/{_DT_SECRET}",
+        "dsn_secret_version": _DT_VERSION,
+    }
+    target.update(overrides)
+    return target
+
+
+def test_database_target_binds_the_read_back_identity_and_a_stable_digest() -> None:
+    by_name, report, plane = _dt_checks()
+
+    assert all(check.ok for check in by_name.values()), by_name
+    assert set(by_name) == {
+        "database-target:identity",
+        "database-target:session_bridge",
+        "database-target:cloud_run_writers",
+        "database-target:db_users",
+    }
+    target = _dt_expected_target()
+    assert report["database_target"] == target
+    canonical = json.dumps(target, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    assert report["database_target_digest"] == digest
+    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+    # Key order never changes the digest.
+    assert validator.database_target_digest(dict(reversed(list(target.items())))) == digest
+    built, built_digest = validator.build_database_target(_dt_env(), readback=_FakeManagementPlane(_dt_responses()))
+    assert (built, built_digest) == (target, digest)
+    assert report["cloud_run_writers"] == [
+        "jobs/oday-prod-migrate-r-aaaaaaaaaaaa",
+        "jobs/oday-prod-worker",
+        "services/oday-prod-api",
+        "services/oday-prod-web",
+    ]
+    # The DSN is read once, in memory; nothing else touches a payload.
+    assert [call[:3] for call in plane.calls].count(("secrets", "versions", "access")) == 1
+    assert ("sql", "databases", "describe", _DT_DATABASE) == plane.calls[2][:4]
+    assert _DT_PASSWORD not in json.dumps(report)
+    assert _dt_dsn() not in json.dumps(report)
+
+
+def test_database_target_digest_requirement_passes_and_refuses_a_mismatch() -> None:
+    _, report, _ = _dt_checks()
+    digest = report["database_target_digest"]
+
+    by_name, _, _ = _dt_checks(expected_digest=digest)
+    assert by_name["database-target:expected_digest"].ok is True
+
+    by_name, _, _ = _dt_checks(expected_digest="0" * 64)
+    check = by_name["database-target:expected_digest"]
+    assert check.ok is False
+    assert f"expected={'0' * 64} actual={digest}" in check.detail
+
+    by_name, _, plane = _dt_checks(expected_digest="not-a-digest")
+    assert [check.ok for check in by_name.values()] == [False]
+    assert plane.calls == []
+
+
+@pytest.mark.parametrize(
+    ("dsn", "fields"),
+    [
+        (_dt_dsn(database="oday"), "database"),
+        (_dt_dsn(user="oday"), "user"),
+        (_dt_dsn(connection=f"{_DT_PROJECT}:{_DT_REGION}:oday-prod-sql"), "host"),
+        (_dt_dsn(connection=f"other-project:{_DT_REGION}:{_DT_INSTANCE}"), "host"),
+        (_dt_dsn(password=""), "password"),
+        (_dt_dsn() + "&dbname=oday", "query"),
+        (_dt_dsn() + "&user=oday", "query"),
+        (_dt_dsn() + "&host=/cloudsql/x:y:z", "host"),
+        (f"postgresql://{_DT_USER}:{_DT_PASSWORD}@10.20.30.40:5432/{_DT_DATABASE}", "host,tcp_host"),
+        (_dt_dsn() + "\n", "whitespace"),
+        (" " + _dt_dsn(), "whitespace"),
+        ("mysql" + _dt_dsn()[len("postgresql"):], "scheme"),
+        (_dt_dsn() + "#frag", "fragment"),
+        (f"{_DT_PASSWORD}-not-a-uri", "host,password,scheme,user"),
+    ],
+)
+def test_database_target_session_bridge_refuses_a_dsn_for_another_target(
+    dsn: str, fields: str
+) -> None:
+    by_name, report, _ = _dt_checks(responses=_dt_responses(dsn=dsn))
+
+    check = by_name["database-target:session_bridge"]
+    assert check.ok is False
+    mismatched = check.detail.split("fields=", 1)[1].split(" ", 1)[0].split(",")
+    assert set(fields.split(",")) <= set(mismatched), check.detail
+    text = json.dumps([asdict(c) for c in by_name.values()]) + json.dumps(report)
+    assert _DT_PASSWORD not in text
+    assert dsn.strip() not in text
+
+
+@pytest.mark.parametrize(
+    ("responses", "fragment"),
+    [
+        # databases.get finds another database (or the old one) on the instance.
+        (_dt_responses(database={"name": "oday", "instance": _DT_INSTANCE, "project": _DT_PROJECT}), "Cloud SQL database"),
+        (_dt_responses(database={"name": _DT_DATABASE, "instance": "oday-prod-sql", "project": _DT_PROJECT}), "Cloud SQL database"),
+        # The target user is not on the instance.
+        (_dt_responses(users=[{"name": "postgres"}, {"name": "oday"}]), "Cloud SQL users"),
+        # instances.get reads back a different instance / connection / no createTime.
+        (
+            _dt_responses(instance={**_dt_responses()["instance"], "connectionName": f"{_DT_PROJECT}:{_DT_REGION}:oday-prod-sql"}),
+            "Cloud SQL instance",
+        ),
+        (
+            _dt_responses(instance={k: v for k, v in _dt_responses()["instance"].items() if k != "createTime"}),
+            "createTime",
+        ),
+        (_dt_responses(instance={**_dt_responses()["instance"], "createTime": "yesterday"}), "createTime"),
+        (_dt_responses(project={"projectId": _DT_PROJECT, "projectNumber": "0123"}), "project"),
+        # Secret Manager: disabled, destroyed, or the version is not the pinned number.
+        (_dt_responses(secret_version={**_dt_responses()["secret_version"], "state": "DISABLED"}), "state"),
+        (_dt_responses(secret_version={**_dt_responses()["secret_version"], "state": "DESTROYED"}), "state"),
+        (
+            _dt_responses(secret_version={"name": f"projects/{_DT_PROJECT_NUMBER}/secrets/{_DT_SECRET}/versions/8", "state": "ENABLED"}),
+            "name",
+        ),
+        (
+            _dt_responses(secret_version={"name": f"projects/999/secrets/{_DT_SECRET}/versions/{_DT_VERSION}", "state": "ENABLED"}),
+            "name",
+        ),
+        # Unreadable / stale readback: gcloud failed or returned non-JSON.
+        (
+            _dt_responses(instance=validator.DatabaseTargetError("database-target:readback", "gcloud sql instances describe failed with exit 1")),
+            "failed with exit 1",
+        ),
+        (_dt_responses(users="ERROR: (gcloud) not json"), "not JSON"),
+        (_dt_responses(database=["not", "an", "object"]), "not a JSON object"),
+    ],
+)
+def test_database_target_refuses_an_unbound_or_unreadable_identity(
+    responses: dict[str, object], fragment: str
+) -> None:
+    by_name, report, plane = _dt_checks(responses=responses)
+
+    assert not any(check.ok for check in by_name.values())
+    failure = by_name.get("database-target:readback") or by_name["database-target:identity"]
+    assert fragment in failure.detail
+    assert "database_target" not in report
+    # Nothing past the failed identity is read: no DSN payload is fetched.
+    assert ("secrets", "versions", "access") not in [call[:3] for call in plane.calls]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "fragment"),
+    [
+        ({"ODAY_DATABASE_URL_SECRET": f"{_DT_SECRET}:latest"}, "mutable latest/alias"),
+        ({"ODAY_DATABASE_URL_SECRET": f"{_DT_SECRET}:stable"}, "mutable latest/alias"),
+        ({"ODAY_DATABASE_URL_SECRET": f"{_DT_SECRET}:07"}, "canonical positive numeric version"),
+        ({"ODAY_DATABASE_URL_SECRET": _DT_SECRET}, "no version selected"),
+        ({"ODP_DATABASE_TARGET_DATABASE": ""}, "ODP_DATABASE_TARGET_DATABASE"),
+        ({"ODP_DATABASE_TARGET_DB_USER": "Bad-User"}, "ODP_DATABASE_TARGET_DB_USER"),
+        ({"ODP_DATABASE_TARGET_PERMITTED_DB_USERS": "oday,x y"}, "ODP_DATABASE_TARGET_PERMITTED_DB_USERS"),
+        ({"GCP_CLOUD_SQL_INSTANCE": f"other-project:{_DT_REGION}:{_DT_INSTANCE}"}, "GCP_CLOUD_SQL_INSTANCE"),
+        ({"GCP_CLOUD_SQL_INSTANCE": _DT_INSTANCE}, "GCP_CLOUD_SQL_INSTANCE"),
+    ],
+)
+def test_database_target_refuses_an_alias_version_or_unbound_config_before_any_read(
+    overrides: dict[str, str], fragment: str
+) -> None:
+    by_name, _, plane = _dt_checks(env=_dt_env(**overrides))
+
+    assert not any(check.ok for check in by_name.values())
+    assert fragment in by_name["database-target:config"].detail
+    assert plane.calls == []
+    for check in by_name.values():
+        assert f"{_DT_SECRET}:" not in check.detail
+
+
+def test_database_target_refuses_an_unexpected_cloud_run_consumer() -> None:
+    responses = _dt_responses(
+        services=[*_dt_responses()["services"], _dt_service("analytics-dashboard")],
+        jobs=[*_dt_responses()["jobs"], _dt_job("manual-sql-runner")],
+    )
+    by_name, report, _ = _dt_checks(responses=responses)
+
+    check = by_name["database-target:cloud_run_writers"]
+    assert check.ok is False
+    assert "jobs/manual-sql-runner" in check.detail
+    assert "services/analytics-dashboard" in check.detail
+    assert "jobs/manual-sql-runner" in report["cloud_run_writers"]
+    # A resource that only names the instance inside a comma-separated list
+    # still counts as attached.
+    listed = _dt_service("reporting")
+    listed["spec"]["template"]["metadata"]["annotations"][
+        "run.googleapis.com/cloudsql-instances"
+    ] = f"a:b:c, {_DT_CONNECTION}"
+    by_name, _, _ = _dt_checks(responses=_dt_responses(services=[listed]))
+    assert by_name["database-target:cloud_run_writers"].ok is False
+
+
+@pytest.mark.parametrize(
+    "users",
+    [
+        [{"name": "postgres"}, {"name": "oday"}, {"name": _DT_USER}, {"name": "analyst"}],
+        [{"name": "postgres"}, {"name": _DT_USER}, {"name": "cloudsqlsuperuser"}],
+        [{"name": "postgres"}, {"name": _DT_USER}, {"type": "BUILT_IN"}],
+    ],
+)
+def test_database_target_refuses_an_unexpected_db_user(users: list[dict[str, str]]) -> None:
+    by_name, _, _ = _dt_checks(responses=_dt_responses(users=users))
+
+    assert by_name["database-target:identity"].ok is True
+    check = by_name["database-target:db_users"]
+    assert check.ok is False
+    assert "unexpected instance DB users" in check.detail
+    assert validator.CLOUD_SQL_BUILT_IN_DB_USERS == frozenset({"postgres"})
+    # Without the permitted old user the preserved `oday` account is unexpected too.
+    by_name, _, _ = _dt_checks(env=_dt_env(ODP_DATABASE_TARGET_PERMITTED_DB_USERS=""))
+    assert "oday" in by_name["database-target:db_users"].detail
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("instance_create_time", "2026-07-01T00:00:00.000Z", "instance recreated (createTime differs)"),
+        ("dsn_secret_version", "6", "numeric secret version drift"),
+        ("database", "oday", None),
+    ],
+)
+def test_database_target_reread_refuses_drift_from_the_earlier_readback(
+    field: str, value: str, reason: str | None
+) -> None:
+    earlier = _dt_expected_target(**{field: value})
+    by_name, _, _ = _dt_checks(expected_target=earlier)
+
+    check = by_name["database-target:unchanged"]
+    assert check.ok is False
+    assert f"fields={field}" in check.detail
+    if reason:
+        assert reason in check.detail
+    by_name, _, _ = _dt_checks(expected_target=_dt_expected_target())
+    assert by_name["database-target:unchanged"].ok is True
+
+
+def test_database_target_recreated_instance_changes_the_digest() -> None:
+    _, report, _ = _dt_checks()
+    recreated = _dt_responses(instance={**_dt_responses()["instance"], "createTime": "2026-12-01T00:00:00Z"})
+    by_name, _, _ = _dt_checks(responses=recreated, expected_digest=report["database_target_digest"])
+
+    assert by_name["database-target:identity"].ok is True
+    assert by_name["database-target:expected_digest"].ok is False
+
+
+def _dt_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    responses: dict[str, object],
+) -> tuple[int, str, _FakeManagementPlane]:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    plane = _FakeManagementPlane(responses)
+    monkeypatch.setattr(validator, "_gcloud_readback", plane)
+    code = validator.main(argv)
+    output = capsys.readouterr()
+    plane.assert_read_only()
+    return code, output.out + output.err, plane
+
+
+@pytest.mark.parametrize("dsn_ok", [True, False])
+def test_production_preflight_cli_binds_the_target_and_never_prints_the_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    dsn_ok: bool,
+) -> None:
+    env = {**complete_env(), **_dt_env(), "ODP_DEPLOY_ENV": "production"}
+    dsn = _dt_dsn() if dsn_ok else _dt_dsn(database="oday")
+    report_path = tmp_path / "preflight.json"
+    code, output, _ = _dt_cli(
+        monkeypatch,
+        capsys,
+        ["preflight", "--environment", "production", "--release-sha", EXPECTED_SHA,
+         "--database-target", "--output", str(report_path)],
+        env=env,
+        responses=_dt_responses(dsn=dsn),
+    )
+
+    report_text = report_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    checks = {check["name"]: check for check in report["checks"]}
+    assert checks["database-target:session_bridge"]["ok"] is dsn_ok
+    assert report["database_target"]["database"] == _DT_DATABASE
+    for text in (report_text, output):
+        assert _DT_PASSWORD not in text
+        assert dsn not in text
+    if not dsn_ok:
+        assert code == 1
+        assert "fields=database" in output
+
+
+def test_database_target_cli_rereads_against_the_earlier_report(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.json"
+    code, _, _ = _dt_cli(
+        monkeypatch, capsys, ["database-target", "--output", str(first)],
+        env=_dt_env(), responses=_dt_responses(),
+    )
+    assert code == 0
+    digest = json.loads(first.read_text(encoding="utf-8"))["database_target_digest"]
+
+    second = tmp_path / "second.json"
+    code, _, _ = _dt_cli(
+        monkeypatch, capsys,
+        ["database-target", "--expected-database-target-report", str(first),
+         "--expected-database-target-digest", digest, "--output", str(second)],
+        env=_dt_env(), responses=_dt_responses(),
+    )
+    assert code == 0
+    assert json.loads(second.read_text(encoding="utf-8"))["database_target_digest"] == digest
+
+    drifted = _dt_responses(secret_version={"name": f"projects/{_DT_PROJECT_NUMBER}/secrets/{_DT_SECRET}/versions/8", "state": "ENABLED"})
+    code, output, _ = _dt_cli(
+        monkeypatch, capsys,
+        ["database-target", "--expected-database-target-report", str(first), "--output", str(second)],
+        env=_dt_env(ODAY_DATABASE_URL_SECRET=f"{_DT_SECRET}:8"), responses=drifted,
+    )
+    assert code == 1
+    assert "numeric secret version drift" in output
+
+    # A failed or tampered earlier report never becomes the reference.
+    tampered = json.loads(first.read_text(encoding="utf-8"))
+    tampered["database_target"]["database"] = "oday"
+    (tmp_path / "tampered.json").write_text(json.dumps(tampered), encoding="utf-8")
+    code, output, plane = _dt_cli(
+        monkeypatch, capsys,
+        ["database-target", "--expected-database-target-report", str(tmp_path / "tampered.json")],
+        env=_dt_env(), responses=_dt_responses(),
+    )
+    assert code == 1
+    assert "does not carry a verified database_target" in output
+    assert plane.calls == []
+
+
+def test_gcloud_readback_is_read_only_and_never_echoes_its_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    log = tmp_path / "gcloud.log"
+    gcloud = tmp_path / "gcloud"
+    gcloud.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{log}"\n'
+        f'echo "{_DT_PASSWORD}" >&2\n'
+        f'echo "{_DT_PASSWORD}"\n'
+        "exit 3\n",
+        encoding="utf-8",
+    )
+    gcloud.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+    with pytest.raises(validator.DatabaseTargetError) as raised:
+        validator._gcloud_readback(("sql", "instances", "describe", _DT_INSTANCE))
+    assert _DT_PASSWORD not in str(raised.value)
+    assert "failed with exit 3" in raised.value.detail
+    assert log.read_text(encoding="utf-8").split() == ["sql", "instances", "describe", _DT_INSTANCE, "--quiet"]
+
+
+# The deploy script: the same target check runs in the preflight, before the
+# migration executes and before the traffic switch; the runtime receives the
+# verified database/user, not a second configuration source.
+
+
+def test_deploy_script_rereads_the_database_target_before_migration_and_traffic_switch() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+
+    preflight = text.index("validate_cloud_run_live_deployment.py preflight")
+    assert '"${DATABASE_TARGET_ARGS[@]}"' in text[preflight : preflight + 300]
+    assert text.index("DATABASE_TARGET_ARGS=(--database-target)") < preflight
+    gate = text.index("run_migration_compatibility_gate() {")
+    body = text[gate : text.index("\n}\n", gate)]
+    assert body.index("verify_database_target before-migration") < body.index(
+        'execute_job "migration" "${MIGRATION_CANDIDATE_JOB}"'
+    )
+    switch = text.index("verify_database_target before-traffic-switch")
+    assert text.rindex("run_migration_compatibility_gate") < switch
+    assert switch < text.index('upsert_scheduler_trigger \\\n  "${SCHEDULER_SCHEDULE_NAME}"')
+    assert switch < text.index('promote_service_traffic "${API_SERVICE}"')
+    assert switch < text.index('promote_service_traffic "${WEB_SERVICE}"')
+    assert "validate_cloud_run_live_deployment.py database-target" in text
+    # The runtime values come from the verified preflight report only.
+    assert text.count("ODAY_EXPECTED_DATABASE") == 1
+    assert text.count("ODAY_EXPECTED_DB_USER") == 1
+    assert 'payload["ODAY_EXPECTED_DATABASE"] = target["database"]' in text
+    assert 'payload["ODAY_EXPECTED_DB_USER"] = target["db_user"]' in text
+    assert "${ODAY_EXPECTED_DATABASE" not in text
+    assert "${ODP_DATABASE_TARGET_DATABASE" not in text
+
+
+_DT_FAKE_GCLOUD = r'''
+import json, os, shutil, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["DT_GCLOUD_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(args) + "\n")
+responses = json.loads(Path(os.environ["DT_GCLOUD_RESPONSES"]).read_text(encoding="utf-8"))
+labels = {
+    ("projects", "describe"): "project",
+    ("sql", "instances", "describe"): "instance",
+    ("sql", "databases", "describe"): "database",
+    ("sql", "users", "list"): "users",
+    ("secrets", "versions", "describe"): "secret_version",
+    ("secrets", "versions", "access"): "dsn",
+    ("run", "services", "list"): "services",
+    ("run", "jobs", "list"): "jobs",
+}
+label = labels.get(tuple(args[:2])) or labels.get(tuple(args[:3]))
+if label is None:
+    # The first mutation-adjacent call: keep the runtime env files the script
+    # wrote so the test can read them after its cleanup trap.
+    capture = Path(os.environ["DT_CAPTURE"])
+    capture.mkdir(exist_ok=True)
+    for path in Path(os.environ["TMPDIR"]).glob("tmp.*"):
+        if path.is_file():
+            shutil.copy(path, capture / path.name)
+    print("DT_FAKE_GCLOUD_STOP " + " ".join(args[:3]), file=sys.stderr)
+    sys.exit(97)
+value = responses[label]
+sys.stdout.write(value if isinstance(value, str) else json.dumps(value))
+'''
+
+
+def _run_production_deploy_with_fake_cloud(
+    tmp_path: Path, responses: dict[str, object], **extra: str
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = tmp_path / "fake_gcloud.py"
+    script.write_text(_DT_FAKE_GCLOUD, encoding="utf-8")
+    (bin_dir / "gcloud").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+    (bin_dir / "uv").write_text(
+        "#!/bin/sh\n"
+        'if [ "${1:-}" = "run" ]; then\n'
+        "  shift\n"
+        "  while [ $# -gt 0 ]; do\n"
+        '    case "$1" in\n'
+        "      --frozen|--no-sync|python) shift ;;\n"
+        "      *) break ;;\n"
+        "    esac\n"
+        "  done\n"
+        "fi\n"
+        f'exec "{sys.executable}" "$@"\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "docker").write_text(
+        f'#!/bin/sh\necho "DOCKER_INVOKED $*" >> "{tmp_path / "docker.log"}"\nexit 97\n', encoding="utf-8"
+    )
+    for name in ("gcloud", "uv", "docker"):
+        (bin_dir / name).chmod(0o755)
+    responses_path = tmp_path / "responses.json"
+    responses_path.write_text(json.dumps(responses), encoding="utf-8")
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    log = tmp_path / "gcloud.log"
+    repo = f"{_DT_REGION}-docker.pkg.dev/{_DT_PROJECT}/oday-prod"
+    env = {
+        **complete_env(),
+        **_dt_env(),
+        **_production_origins(),
+        **_direct_vpc_sources_off_env(),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "TMPDIR": str(tmpdir),
+        "DT_GCLOUD_LOG": str(log),
+        "DT_GCLOUD_RESPONSES": str(responses_path),
+        "DT_CAPTURE": str(tmp_path / "capture"),
+        "ODP_DEPLOY_ENV": "production",
+        "GCP_AR_REPO": "oday-prod",
+        "API_SERVICE": "oday-prod-api",
+        "WEB_SERVICE": "oday-prod-web",
+        "MIGRATION_JOB": "oday-prod-migrate",
+        "WORKER_JOB": "oday-prod-worker",
+        "SCHEDULER_JOB": "oday-prod-scheduler",
+        "WORKER_SCHEDULE_NAME": "oday-prod-worker-trigger",
+        "SCHEDULER_SCHEDULE_NAME": "oday-prod-scheduler-trigger",
+        "ODP_CLOUD_SCHEDULER_SERVICE_ACCOUNT": "scheduler@example.test",
+        "ODP_OPERATOR_SMOKE_SERVICE_ACCOUNT": "smoke@example.test",
+        "ODP_WORKER_CRON": "*/5 * * * *",
+        "ODP_SCHEDULER_CRON": "0 * * * *",
+        "ODP_SCHEDULER_TIME_ZONE": "Asia/Taipei",
+        "ODP_AUDIT_WORM_SINK_URI": "gs://oday-prod-audit-worm/records",
+        "ODP_AUDIT_WORM_WRITER_SERVICE_ACCOUNT": "audit-writer@odayplus-prod-20260826.iam.gserviceaccount.com",
+        "ODP_AUDIT_WORM_RECOVERY_SERVICE_ACCOUNT": "audit-recovery@odayplus-prod-20260826.iam.gserviceaccount.com",
+        "ODP_DEPLOY_BY_DIGEST": "true",
+        "API_IMAGE": f"{repo}/api@sha256:{'1' * 64}",
+        "WEB_IMAGE": f"{repo}/web@sha256:{'2' * 64}",
+        "WORKER_IMAGE": f"{repo}/worker@sha256:{'3' * 64}",
+        "SCHEDULER_IMAGE": f"{repo}/scheduler@sha256:{'4' * 64}",
+        "PREFLIGHT_REPORT": str(tmp_path / "preflight.json"),
+        "JOB_REPORT_DIR": str(tmp_path / "job-reports"),
+        "DATABASE_TARGET_REPORT_DIR": str(tmp_path / "database-target"),
+    }
+    env.update(extra)
+    result = subprocess.run(
+        ["/bin/bash", str(DEPLOY_SCRIPT)],
+        cwd=ROOT,
+        env={**os.environ, **env},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    return result, calls, tmp_path
+
+
+def _dt_is_read_only(call: list[str]) -> bool:
+    return tuple(call[:2]) in _DT_READ_ONLY or tuple(call[:3]) in _DT_READ_ONLY
+
+
+@pytest.mark.parametrize(
+    ("responses", "extra", "failed_check"),
+    [
+        (_dt_responses(dsn=_dt_dsn(database="oday")), {}, "database-target:session_bridge"),
+        (_dt_responses(dsn=_dt_dsn(user="oday")), {}, "database-target:session_bridge"),
+        (_dt_responses(jobs=[_dt_job("manual-sql-runner")]), {}, "database-target:cloud_run_writers"),
+        (_dt_responses(users=[{"name": _DT_USER}, {"name": "analyst"}]), {}, "database-target:db_users"),
+        (_dt_responses(secret_version={"name": f"projects/{_DT_PROJECT_NUMBER}/secrets/{_DT_SECRET}/versions/{_DT_VERSION}", "state": "DISABLED"}), {}, "database-target:identity"),
+        (_dt_responses(), {"ODAY_DATABASE_URL_SECRET": f"{_DT_SECRET}:latest"}, "database-target:config"),
+        (_dt_responses(), {"ODP_EXPECTED_DATABASE_TARGET_DIGEST": "0" * 64}, "database-target:expected_digest"),
+    ],
+)
+def test_production_deploy_refuses_a_bad_database_target_before_any_mutation(
+    tmp_path: Path, responses: dict[str, object], extra: dict[str, str], failed_check: str
+) -> None:
+    result, calls, root = _run_production_deploy_with_fake_cloud(tmp_path, responses, **extra)
+
+    assert result.returncode == 1, result.stderr
+    report = json.loads((root / "preflight.json").read_text(encoding="utf-8"))
+    failed = {check["name"] for check in report["checks"] if not check["ok"]}
+    assert failed_check in failed, failed
+    # Mutation spy: only read-only management-plane calls, no build, backup,
+    # migration Job, service deploy or traffic change was attempted.
+    # (A refused configuration is caught before even the first readback.)
+    assert all(_dt_is_read_only(call) for call in calls), calls
+    assert bool(calls) is (failed_check != "database-target:config")
+    assert not (root / "docker.log").exists()
+    assert "DT_FAKE_GCLOUD_STOP" not in result.stderr
+    for text in (result.stdout, result.stderr, json.dumps(report)):
+        assert _DT_PASSWORD not in text
+
+
+def test_production_deploy_forwards_the_verified_target_to_the_runtime_env(tmp_path: Path) -> None:
+    _, report_probe, _ = _dt_checks()
+    result, calls, root = _run_production_deploy_with_fake_cloud(
+        tmp_path,
+        _dt_responses(),
+        ODP_EXPECTED_DATABASE_TARGET_DIGEST=report_probe["database_target_digest"],
+    )
+
+    # The fake stops the deploy at its first non-readback gcloud call.
+    assert result.returncode == 97, result.stderr
+    assert "DT_FAKE_GCLOUD_STOP" in result.stderr
+    report = json.loads((root / "preflight.json").read_text(encoding="utf-8"))
+    assert report["ok"] is True, [c for c in report["checks"] if not c["ok"]]
+    assert report["database_target_digest"] == report_probe["database_target_digest"]
+    assert all(_dt_is_read_only(call) for call in calls[:-1])
+    runtime_envs = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (root / "capture").glob("tmp.*")
+        if path.read_text(encoding="utf-8").startswith("{")
+    ]
+    api_env = [env for env in runtime_envs if "ODAY_RELEASE_SHA" in env]
+    assert len(api_env) == 1
+    assert api_env[0]["ODAY_EXPECTED_DATABASE"] == _DT_DATABASE
+    assert api_env[0]["ODAY_EXPECTED_DB_USER"] == _DT_USER
+    assert _DT_PASSWORD not in json.dumps(api_env[0])
+    assert _DT_PASSWORD not in result.stdout + result.stderr
+
+
+def test_non_production_deploy_projects_no_expected_database(tmp_path: Path) -> None:
+    result, calls, root = _run_production_deploy_with_fake_cloud(
+        tmp_path, _dt_responses(), ODP_DEPLOY_ENV="dev"
+    )
+
+    assert "DT_FAKE_GCLOUD_STOP" in result.stderr, result.stderr
+    # Dev keeps its existing preflight: no database_target readback at all.
+    assert not any(_dt_is_read_only(call) for call in calls)
+    report = json.loads((root / "preflight.json").read_text(encoding="utf-8"))
+    assert "database_target" not in report
+    runtime_envs = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (root / "capture").glob("tmp.*")
+        if path.read_text(encoding="utf-8").startswith("{")
+    ]
+    api_env = [env for env in runtime_envs if "ODAY_RELEASE_SHA" in env]
+    assert len(api_env) == 1
+    assert "ODAY_EXPECTED_DATABASE" not in api_env[0]
+    assert "ODAY_EXPECTED_DB_USER" not in api_env[0]
