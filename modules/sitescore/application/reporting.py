@@ -68,7 +68,11 @@ class SiteScoreReportService:
             )
         self.repository = repository or InMemorySiteScoreRepository()
         self.model_runtime = model_runtime
-        self.brand_transfer_resolver = brand_transfer_resolver
+        self.brand_transfer_resolver = (
+            brand_transfer_resolver
+            if brand_transfer_resolver is not None
+            else _default_brand_transfer_resolver(self.repository)
+        )
         self.require_production_model = (
             self.production_required or production_model_execution_required()
             if require_production_model is None
@@ -130,7 +134,10 @@ class SiteScoreReportService:
             )
             inference = runtime.infer(
                 service="sitescore",
-                rows=[to_sitescore_model_row(feature) for feature in feature_rows],
+                rows=[
+                    to_sitescore_model_row(feature, as_of=prediction_origin_time)
+                    for feature in feature_rows
+                ],
                 expected_feature_schema_version=SITESCORE_FEATURE_VERSION,
             )
             # The output transform is model evidence, not an optional hint. A
@@ -165,6 +172,7 @@ class SiteScoreReportService:
                 output_transform=metadata.get("output_transform"),
                 prediction_origin_time=prediction_origin_time,
                 scored_at=scored_at,
+                model_consumes_brand_transfer=_model_consumes_brand_transfer(metadata),
             )
         else:
             reports = score_sites(
@@ -189,7 +197,10 @@ class SiteScoreReportService:
                 if isinstance(raw, SiteScoreFeatureInput)
                 else SiteScoreFeatureInput.from_mapping(raw)
             )
-            if coerced.brand_transfer_state is None and coerced.target_brand_id and coerced.tenant_id:
+            # Always re-evaluate through the authoritative resolver against the
+            # requested as_of, tenant/target scope, and live brand classifications;
+            # never trust pre-filled caller brand-transfer fields.
+            if coerced.target_brand_id and coerced.tenant_id:
                 resolved, _ = self.brand_transfer_resolver.enrich_feature(
                     coerced,
                     target_brand_id=coerced.target_brand_id,
@@ -299,6 +310,36 @@ class SiteScoreReportService:
         return saved_reports
 
 
+def _default_brand_transfer_resolver(repository: Any) -> Any:
+    """Wire durable brand-transfer resolution from a SQL-backed SiteScore repository."""
+    engine = getattr(repository, "engine", None)
+    if engine is None:
+        return None
+    if not all(
+        callable(getattr(engine, attr, None)) for attr in ("query", "query_one", "execute")
+    ):
+        return None
+    from modules.sitescore.application.brand_transfer import BrandTransferFeatureResolver
+    from shared.infrastructure.persistence.brand_transfer import (
+        DurableBrandTransferObservationRepository,
+    )
+    from shared.infrastructure.persistence.repositories import DurableBrandRepository
+
+    return BrandTransferFeatureResolver(
+        DurableBrandTransferObservationRepository(engine),
+        DurableBrandRepository(engine),
+    )
+
+
+def _model_consumes_brand_transfer(metadata: Mapping[str, Any]) -> bool:
+    if metadata.get("consumes_brand_transfer") is True:
+        return True
+    feature_columns = metadata.get("feature_columns")
+    return isinstance(feature_columns, (list, tuple, set, frozenset)) and (
+        "brand_transfer_ratio" in feature_columns
+    )
+
+
 def _feature_mapping(
     feature: SiteScoreFeatureInput | Mapping[str, Any],
 ) -> Mapping[str, Any]:
@@ -316,12 +357,14 @@ def run_sitescore_reports(
     model_runtime: ProductionModelRuntime | None = None,
     require_production_model: bool | None = None,
     runtime_mode: str | None = None,
+    brand_transfer_resolver: Any = None,
 ) -> list[SiteScoreReport]:
     return SiteScoreReportService(
         repository=repository,
         model_runtime=model_runtime,
         require_production_model=require_production_model,
         runtime_mode=runtime_mode,
+        brand_transfer_resolver=brand_transfer_resolver,
     ).score_candidates(
         features,
         prediction_origin_time=prediction_origin_time,

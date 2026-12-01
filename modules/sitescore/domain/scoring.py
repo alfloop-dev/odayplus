@@ -14,10 +14,13 @@ from models.shared_ml.output_contracts import (
     sitescore_90d_sum_to_monthly,
 )
 from modules.sitescore.domain.brand_transfer import (
+    DEFAULT_MIN_SAMPLE_SIZE,
+    DEFAULT_STALENESS_THRESHOLD_DAYS,
     SIMULATED_VALIDATION_NOTICE,
     BrandTransferDataOrigin,
     BrandTransferEvaluation,
     BrandTransferState,
+    compute_transfer_confidence,
 )
 from shared.domain.models import MEASUREMENT_MEASURED, MEASUREMENT_UNMEASURED
 
@@ -47,6 +50,7 @@ BRAND_TRANSFER_MISSING_CONFIDENCE_FACTOR = 0.85
 BRAND_TRANSFER_STALE_CONFIDENCE_FACTOR = 0.78
 BRAND_TRANSFER_INSUFFICIENT_SAMPLE_CONFIDENCE_FACTOR = 0.80
 BRAND_TRANSFER_INVALID_CLASSIFICATION_CONFIDENCE_FACTOR = 0.75
+BRAND_TRANSFER_INVALID_DENOMINATOR_CONFIDENCE_FACTOR = 0.75
 BRAND_TRANSFER_POSITIVE_FACTOR_MIN_RATIO = 0.12
 
 
@@ -116,6 +120,9 @@ class SiteScoreFeatureInput:
     brand_transfer_state: str | None = None
     brand_transfer_freshness_days: int | None = None
     brand_transfer_sample_size: int | None = None
+    brand_transfer_staleness_threshold_days: int | None = None
+    brand_transfer_min_sample_size: int | None = None
+    brand_transfer_evaluated_at: datetime | None = None
     brand_transfer_source_references: tuple[str, ...] = ()
     brand_transfer_data_origin: str | None = None
     brand_transfer_simulated_notice: str | None = None
@@ -132,8 +139,13 @@ class SiteScoreFeatureInput:
         self, evaluation: BrandTransferEvaluation
     ) -> SiteScoreFeatureInput:
         """Return a copy enriched with an evaluated brand-transfer signal."""
+        # Replace any previously attached brand-transfer snapshot lineage so
+        # re-evaluation at a new as_of never retains stale snapshot references.
+        base_snapshots = tuple(
+            sid for sid in self.source_snapshot_ids if not sid.startswith("brand-transfer:")
+        )
         merged_snapshots = tuple(
-            dict.fromkeys((*self.source_snapshot_ids, *evaluation.source_snapshot_ids))
+            dict.fromkeys((*base_snapshots, *evaluation.source_snapshot_ids))
         )
         return replace(
             self,
@@ -143,6 +155,9 @@ class SiteScoreFeatureInput:
             brand_transfer_state=evaluation.state.value,
             brand_transfer_freshness_days=evaluation.freshness_days,
             brand_transfer_sample_size=evaluation.sample_size,
+            brand_transfer_staleness_threshold_days=evaluation.staleness_threshold_days,
+            brand_transfer_min_sample_size=evaluation.min_sample_size,
+            brand_transfer_evaluated_at=evaluation.evaluated_at,
             brand_transfer_source_references=evaluation.source_references,
             brand_transfer_data_origin=evaluation.data_origin,
             brand_transfer_simulated_notice=evaluation.simulated_notice,
@@ -246,6 +261,23 @@ class SiteScoreFeatureInput:
                 int(data["brand_transfer_sample_size"])
                 if data.get("brand_transfer_sample_size") is not None
                 and not isinstance(data.get("brand_transfer_sample_size"), bool)
+                else None
+            ),
+            brand_transfer_staleness_threshold_days=(
+                int(data["brand_transfer_staleness_threshold_days"])
+                if data.get("brand_transfer_staleness_threshold_days") is not None
+                and not isinstance(data.get("brand_transfer_staleness_threshold_days"), bool)
+                else None
+            ),
+            brand_transfer_min_sample_size=(
+                int(data["brand_transfer_min_sample_size"])
+                if data.get("brand_transfer_min_sample_size") is not None
+                and not isinstance(data.get("brand_transfer_min_sample_size"), bool)
+                else None
+            ),
+            brand_transfer_evaluated_at=(
+                _parse_datetime(data["brand_transfer_evaluated_at"])
+                if data.get("brand_transfer_evaluated_at")
                 else None
             ),
             brand_transfer_source_references=tuple(
@@ -449,6 +481,7 @@ def score_sites_from_model_predictions(
     output_transform: Mapping[str, Any] | None,
     prediction_origin_time: datetime | None = None,
     scored_at: datetime | None = None,
+    model_consumes_brand_transfer: bool = False,
 ) -> list[SiteScoreReport]:
     """Build SiteScore reports from executable model revenue predictions.
 
@@ -482,6 +515,7 @@ def score_sites_from_model_predictions(
             scored_at=scored_time,
             mature_revenue_prediction=prediction,
             model_version=model_version,
+            model_consumes_brand_transfer=model_consumes_brand_transfer,
         )
         for feature, prediction in zip(feature_rows, prediction_rows, strict=True)
     ]
@@ -508,7 +542,18 @@ class _ResolvedBrandTransfer:
     evaluated: bool = True
 
 
-def _resolve_brand_transfer(feature: SiteScoreFeatureInput) -> _ResolvedBrandTransfer:
+def _brand_transfer_revenue_multiplier(brand_transfer_ratio: float | None) -> float:
+    """Shared deterministic revenue multiplier for eligible brand-transfer ratios."""
+    if brand_transfer_ratio is not None and brand_transfer_ratio > 0.0:
+        return 1.0 + BRAND_TRANSFER_REVENUE_WEIGHT * brand_transfer_ratio
+    return 1.0
+
+
+def _resolve_brand_transfer(
+    feature: SiteScoreFeatureInput,
+    *,
+    as_of: datetime | None = None,
+) -> _ResolvedBrandTransfer:
     """Enforce fail-closed brand-transfer eligibility before scoring."""
     raw_ratio = _financial_number(feature.brand_transfer_ratio, maximum=1.0)
     raw_conf = _financial_number(feature.brand_transfer_confidence, maximum=1.0)
@@ -526,42 +571,29 @@ def _resolve_brand_transfer(feature: SiteScoreFeatureInput) -> _ResolvedBrandTra
         try:
             state = BrandTransferState(feature.brand_transfer_state)
         except ValueError:
-            state = BrandTransferState.MISSING
-        if state in {BrandTransferState.VALID, BrandTransferState.OBSERVED_ZERO}:
-            if raw_ratio is None:
-                return _ResolvedBrandTransfer(
-                    state=BrandTransferState.MISSING,
-                    effective_ratio=None,
-                    effective_confidence=None,
-                    data_origin=origin,
-                    simulated_notice=simulated_notice,
-                )
-            if raw_conf is None or raw_conf <= 0.0:
-                return _ResolvedBrandTransfer(
-                    state=BrandTransferState.INSUFFICIENT_SAMPLE,
-                    effective_ratio=None,
-                    effective_confidence=None,
-                    data_origin=origin,
-                    simulated_notice=simulated_notice,
-                )
-            normalized_state = (
-                BrandTransferState.OBSERVED_ZERO
-                if raw_ratio == 0.0
-                else BrandTransferState.VALID
-            )
             return _ResolvedBrandTransfer(
-                state=normalized_state,
-                effective_ratio=raw_ratio,
-                effective_confidence=raw_conf,
+                state=BrandTransferState.MISSING,
+                effective_ratio=None,
+                effective_confidence=None,
                 data_origin=origin,
                 simulated_notice=simulated_notice,
             )
+        if state not in {BrandTransferState.VALID, BrandTransferState.OBSERVED_ZERO}:
+            return _ResolvedBrandTransfer(
+                state=state,
+                effective_ratio=None,
+                effective_confidence=None,
+                data_origin=origin,
+                simulated_notice=simulated_notice,
+            )
+    elif raw_ratio is None:
         return _ResolvedBrandTransfer(
-            state=state,
+            state=BrandTransferState.MISSING,
             effective_ratio=None,
             effective_confidence=None,
             data_origin=origin,
             simulated_notice=simulated_notice,
+            evaluated=bool(feature.target_brand_id),
         )
 
     if raw_ratio is None:
@@ -571,8 +603,90 @@ def _resolve_brand_transfer(feature: SiteScoreFeatureInput) -> _ResolvedBrandTra
             effective_confidence=None,
             data_origin=origin,
             simulated_notice=simulated_notice,
-            evaluated=bool(feature.target_brand_id),
         )
+
+    # Reject unbound caller state that lacks tenant and target brand binding.
+    if not feature.tenant_id or not feature.target_brand_id:
+        return _ResolvedBrandTransfer(
+            state=BrandTransferState.MISSING,
+            effective_ratio=None,
+            effective_confidence=None,
+            data_origin=origin,
+            simulated_notice=simulated_notice,
+        )
+
+    effective_staleness = (
+        min(feature.brand_transfer_staleness_threshold_days, DEFAULT_STALENESS_THRESHOLD_DAYS)
+        if isinstance(feature.brand_transfer_staleness_threshold_days, int)
+        and not isinstance(feature.brand_transfer_staleness_threshold_days, bool)
+        and feature.brand_transfer_staleness_threshold_days >= 1
+        else DEFAULT_STALENESS_THRESHOLD_DAYS
+    )
+    effective_min_sample = (
+        max(feature.brand_transfer_min_sample_size, DEFAULT_MIN_SAMPLE_SIZE)
+        if isinstance(feature.brand_transfer_min_sample_size, int)
+        and not isinstance(feature.brand_transfer_min_sample_size, bool)
+        and feature.brand_transfer_min_sample_size >= 1
+        else DEFAULT_MIN_SAMPLE_SIZE
+    )
+
+    evaluated_at = feature.brand_transfer_evaluated_at
+    elapsed_days = 0
+    if evaluated_at is not None and as_of is not None:
+        eval_utc = (
+            evaluated_at.replace(tzinfo=UTC)
+            if evaluated_at.tzinfo is None
+            else evaluated_at.astimezone(UTC)
+        )
+        as_of_utc = as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC)
+        if as_of_utc < eval_utc:
+            return _ResolvedBrandTransfer(
+                state=BrandTransferState.MISSING,
+                effective_ratio=None,
+                effective_confidence=None,
+                data_origin=origin,
+                simulated_notice=simulated_notice,
+            )
+        elapsed_days = max(0, (as_of_utc.date() - eval_utc.date()).days)
+
+    freshness_days = feature.brand_transfer_freshness_days
+    if freshness_days is not None:
+        if (
+            isinstance(freshness_days, bool)
+            or not isinstance(freshness_days, int)
+            or freshness_days < 0
+        ):
+            return _ResolvedBrandTransfer(
+                state=BrandTransferState.MISSING,
+                effective_ratio=None,
+                effective_confidence=None,
+                data_origin=origin,
+                simulated_notice=simulated_notice,
+            )
+        if freshness_days + elapsed_days > effective_staleness:
+            return _ResolvedBrandTransfer(
+                state=BrandTransferState.STALE,
+                effective_ratio=None,
+                effective_confidence=None,
+                data_origin=origin,
+                simulated_notice=simulated_notice,
+            )
+
+    sample_size = feature.brand_transfer_sample_size
+    if sample_size is not None:
+        if (
+            isinstance(sample_size, bool)
+            or not isinstance(sample_size, int)
+            or sample_size < effective_min_sample
+        ):
+            return _ResolvedBrandTransfer(
+                state=BrandTransferState.INSUFFICIENT_SAMPLE,
+                effective_ratio=None,
+                effective_confidence=None,
+                data_origin=origin,
+                simulated_notice=simulated_notice,
+            )
+
     if raw_conf is None or raw_conf <= 0.0:
         return _ResolvedBrandTransfer(
             state=BrandTransferState.INSUFFICIENT_SAMPLE,
@@ -581,13 +695,39 @@ def _resolve_brand_transfer(feature: SiteScoreFeatureInput) -> _ResolvedBrandTra
             data_origin=origin,
             simulated_notice=simulated_notice,
         )
+
+    # Do not trust unbound caller payloads missing freshness, sample, or evaluation timestamp.
+    if freshness_days is None or sample_size is None or evaluated_at is None:
+        return _ResolvedBrandTransfer(
+            state=BrandTransferState.MISSING,
+            effective_ratio=None,
+            effective_confidence=None,
+            data_origin=origin,
+            simulated_notice=simulated_notice,
+        )
+
+    max_stat_conf = compute_transfer_confidence(
+        sample_size,
+        raw_ratio,
+        min_sample_size=effective_min_sample,
+    )
+    if max_stat_conf is None:
+        return _ResolvedBrandTransfer(
+            state=BrandTransferState.INSUFFICIENT_SAMPLE,
+            effective_ratio=None,
+            effective_confidence=None,
+            data_origin=origin,
+            simulated_notice=simulated_notice,
+        )
+    effective_conf = round(min(raw_conf, max_stat_conf), 4)
+
     normalized_state = (
         BrandTransferState.OBSERVED_ZERO if raw_ratio == 0.0 else BrandTransferState.VALID
     )
     return _ResolvedBrandTransfer(
         state=normalized_state,
         effective_ratio=raw_ratio,
-        effective_confidence=raw_conf,
+        effective_confidence=effective_conf,
         data_origin=origin,
         simulated_notice=simulated_notice,
     )
@@ -600,6 +740,7 @@ def _score_feature(
     scored_at: datetime,
     mature_revenue_prediction: RevenuePredictionBand | None = None,
     model_version: str = SITESCORE_MODEL_VERSION,
+    model_consumes_brand_transfer: bool = False,
 ) -> SiteScoreReport:
     feature_snapshot_time, snapshot_time_missing = _resolve_feature_snapshot_time(
         feature, fallback=prediction_origin_time
@@ -609,7 +750,7 @@ def _score_feature(
         if feature.heat_zone_score
         else feature.poi_demand_index
     )
-    brand_transfer = _resolve_brand_transfer(feature)
+    brand_transfer = _resolve_brand_transfer(feature, as_of=prediction_origin_time)
     measured_confidence = _confidence(feature, brand_transfer=brand_transfer)
     # Abstention arithmetic stays numeric so an unmeasured site still gets the
     # widest band and the lowest recommendation tier; only the *reported*
@@ -627,12 +768,20 @@ def _score_feature(
         spread = (1.0 - confidence) * 0.40 + 0.12
         horizons = {key: _interval(mature_p50 * ramp, spread) for key, ramp in HORIZON_RAMP.items()}
     else:
-        mature_p50 = max(0.0, float(mature_revenue_prediction.p50))
+        bt_multiplier = (
+            1.0
+            if model_consumes_brand_transfer
+            else _brand_transfer_revenue_multiplier(brand_transfer.effective_ratio)
+        )
+        adjusted_p10 = max(0.0, float(mature_revenue_prediction.p10) * bt_multiplier)
+        adjusted_p50 = max(0.0, float(mature_revenue_prediction.p50) * bt_multiplier)
+        adjusted_p90 = max(0.0, float(mature_revenue_prediction.p90) * bt_multiplier)
+        mature_p50 = adjusted_p50
         horizons = {
             key: Interval(
-                p10=round(max(0.0, mature_revenue_prediction.p10 * ramp), 2),
-                p50=round(max(0.0, mature_revenue_prediction.p50 * ramp), 2),
-                p90=round(max(0.0, mature_revenue_prediction.p90 * ramp), 2),
+                p10=round(adjusted_p10 * ramp, 2),
+                p50=round(adjusted_p50 * ramp, 2),
+                p90=round(adjusted_p90 * ramp, 2),
             )
             for key, ramp in HORIZON_RAMP.items()
         }
@@ -717,9 +866,7 @@ def _mature_revenue(
         base_revenue = feature.comparable_monthly_revenue_p50 * 0.6 + demand_revenue * 0.4
     else:
         base_revenue = demand_revenue
-    if brand_transfer_ratio is not None and brand_transfer_ratio > 0.0:
-        return base_revenue * (1.0 + BRAND_TRANSFER_REVENUE_WEIGHT * brand_transfer_ratio)
-    return base_revenue
+    return base_revenue * _brand_transfer_revenue_multiplier(brand_transfer_ratio)
 
 
 def _interval(p50: float, spread: float) -> Interval:
@@ -789,6 +936,8 @@ def _confidence(
             confidence *= BRAND_TRANSFER_INSUFFICIENT_SAMPLE_CONFIDENCE_FACTOR
         elif resolved_bt.state is BrandTransferState.INVALID_CLASSIFICATION:
             confidence *= BRAND_TRANSFER_INVALID_CLASSIFICATION_CONFIDENCE_FACTOR
+        elif resolved_bt.state is BrandTransferState.INVALID_DENOMINATOR:
+            confidence *= BRAND_TRANSFER_INVALID_DENOMINATOR_CONFIDENCE_FACTOR
         else:
             confidence *= BRAND_TRANSFER_MISSING_CONFIDENCE_FACTOR
     return _bounded(confidence)
@@ -877,6 +1026,8 @@ def _factors(
         negatives.append("insufficient_brand_transfer_sample")
     elif brand_transfer.state is BrandTransferState.INVALID_CLASSIFICATION:
         negatives.append("invalid_brand_transfer_classification")
+    elif brand_transfer.state is BrandTransferState.INVALID_DENOMINATOR:
+        negatives.append("incompatible_brand_transfer_denominator")
     return tuple(positives), tuple(negatives)
 
 
@@ -906,6 +1057,8 @@ def _warnings(
         warnings.append("insufficient_brand_transfer_sample")
     elif brand_transfer.state is BrandTransferState.INVALID_CLASSIFICATION:
         warnings.append("invalid_brand_transfer_classification")
+    elif brand_transfer.state is BrandTransferState.INVALID_DENOMINATOR:
+        warnings.append("incompatible_brand_transfer_denominator")
     if brand_transfer.simulated_notice:
         warnings.append("brand_transfer_simulated_input")
     if not feature.source_snapshot_ids:
@@ -970,6 +1123,8 @@ SITESCORE_FEATURE_MAX_AGE = timedelta(days=90)
 
 def to_sitescore_model_row(
     feature: SiteScoreFeatureInput | Mapping[str, Any],
+    *,
+    as_of: datetime | None = None,
 ) -> Mapping[str, Any]:
     value = _coerce_feature(feature)
 
@@ -1024,6 +1179,8 @@ def to_sitescore_model_row(
             f"SiteScore v2 feature snapshot is stale (snapshot_time={snap_time.isoformat()} exceeds max age {SITESCORE_FEATURE_MAX_AGE})"
         )
 
+    resolved_bt = _resolve_brand_transfer(value, as_of=as_of or snap_time)
+
     return {
         "tenant_id": value.tenant_id,
         "target_format_code": value.target_format_code,
@@ -1034,6 +1191,9 @@ def to_sitescore_model_row(
         "prior_90d_cell_net_revenue": value.prior_90d_cell_net_revenue,
         "prior_90d_cell_transaction_count": value.prior_90d_cell_transaction_count,
         "prior_90d_cell_store_count": value.prior_90d_cell_store_count,
+        "brand_transfer_state": resolved_bt.state.value,
+        "brand_transfer_ratio": resolved_bt.effective_ratio,
+        "brand_transfer_confidence": resolved_bt.effective_confidence,
         "feature_snapshot_time": snap_time,
         "view_version": SITESCORE_FEATURE_VERSION,
         "source_snapshot_ids": value.source_snapshot_ids,

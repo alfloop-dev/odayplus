@@ -136,6 +136,30 @@ class PersistenceBundle:
                 registry_repository=self.learninghub_repository, engine=self.engine)
         return SiteScoreExecutionService(ScoreExecutionJobRepository(self, model_admission=admission))
 
+    def brand_transfer_ingestion_service(self, *, policy: Any = None) -> Any:
+        """Compose the canonical brand-transfer ingestion service for this bundle."""
+        from modules.sitescore.application.brand_transfer import BrandTransferIngestionService
+
+        if self.brand_transfer_repository is None or self.brand_repository is None:
+            return None
+        return BrandTransferIngestionService(
+            self.brand_transfer_repository,
+            self.brand_repository,
+            policy=policy,
+        )
+
+    def brand_transfer_resolver(self, *, policy: Any = None) -> Any:
+        """Compose the canonical brand-transfer feature resolver for this bundle."""
+        from modules.sitescore.application.brand_transfer import BrandTransferFeatureResolver
+
+        if self.brand_transfer_repository is None:
+            return None
+        return BrandTransferFeatureResolver(
+            self.brand_transfer_repository,
+            self.brand_repository,
+            policy=policy,
+        )
+
     def network_review_resolver(self, *, hooks: Any = ()) -> Any:
         """Native aliases share the Operator review domain's durable owner."""
         from apps.api.app.routes.operator_modules.live_service import DurableTenantServiceResolver

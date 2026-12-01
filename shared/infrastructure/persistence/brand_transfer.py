@@ -8,6 +8,7 @@ keyed by ``observation_id``.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
@@ -23,17 +24,19 @@ class InMemoryBrandTransferObservationRepository:
     """In-memory repository preserving tenant-scoped query semantics."""
 
     _observations: dict[str, BrandTransferObservation] = field(default_factory=dict)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def save_observation(
         self, observation: BrandTransferObservation
     ) -> BrandTransferObservation:
-        existing = self._observations.get(observation.observation_id)
-        if existing is not None and existing.tenant_id != observation.tenant_id:
-            raise ValueError(
-                f"observation_id {observation.observation_id!r} belongs to another tenant"
-            )
-        self._observations[observation.observation_id] = observation
-        return observation
+        with self._lock:
+            existing = self._observations.get(observation.observation_id)
+            if existing is not None and existing.tenant_id != observation.tenant_id:
+                raise ValueError(
+                    f"observation_id {observation.observation_id!r} belongs to another tenant"
+                )
+            self._observations[observation.observation_id] = observation
+            return observation
 
     def get_observation(
         self, observation_id: str, *, tenant_id: str | None = None
@@ -73,11 +76,12 @@ class InMemoryBrandTransferObservationRepository:
         )
 
     def delete_observation(self, observation_id: str, *, tenant_id: str) -> bool:
-        obs = self._observations.get(observation_id)
-        if obs is None or obs.tenant_id != tenant_id:
-            return False
-        del self._observations[observation_id]
-        return True
+        with self._lock:
+            obs = self._observations.get(observation_id)
+            if obs is None or obs.tenant_id != tenant_id:
+                return False
+            del self._observations[observation_id]
+            return True
 
 
 class DurableBrandTransferObservationRepository:
@@ -86,18 +90,18 @@ class DurableBrandTransferObservationRepository:
     def __init__(self, engine: Any) -> None:
         self._engine = engine
 
+    @property
+    def engine(self) -> Any:
+        return self._engine
+
     def save_observation(
         self, observation: BrandTransferObservation
     ) -> BrandTransferObservation:
-        existing = self._engine.query_one(
-            "SELECT tenant_id FROM brand_transfer_observations WHERE observation_id = ?",
-            (observation.observation_id,),
-        )
-        if existing is not None and str(existing["tenant_id"]) != observation.tenant_id:
-            raise ValueError(
-                f"observation_id {observation.observation_id!r} belongs to another tenant"
-            )
-        self._engine.execute(
+        # Enforce tenant ownership atomically inside the single UPSERT statement.
+        # On a primary-key collision where the existing row belongs to another
+        # tenant, the conditional DO UPDATE predicate fails to match, leaving
+        # the existing tenant's row untouched and yielding rowcount == 0.
+        result = self._engine.execute(
             "INSERT INTO brand_transfer_observations ("
             "  observation_id, contract_version, tenant_id, "
             "  source_brand_id, target_brand_id, source_brand_type, target_brand_type, "
@@ -145,7 +149,8 @@ class DurableBrandTransferObservationRepository:
             "  ingested_at = excluded.ingested_at, "
             "  pipeline_run_id = excluded.pipeline_run_id, "
             "  data_origin = excluded.data_origin, "
-            "  updated_at = CURRENT_TIMESTAMP",
+            "  updated_at = CURRENT_TIMESTAMP "
+            "WHERE brand_transfer_observations.tenant_id = excluded.tenant_id",
             (
                 observation.observation_id,
                 observation.contract_version,
@@ -181,6 +186,10 @@ class DurableBrandTransferObservationRepository:
                 observation.data_origin,
             ),
         )
+        if int(getattr(result, "rowcount", 0)) != 1:
+            raise ValueError(
+                f"observation_id {observation.observation_id!r} belongs to another tenant"
+            )
         return observation
 
     def get_observation(

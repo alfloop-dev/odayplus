@@ -76,6 +76,7 @@ class BrandTransferState(StrEnum):
     STALE = "stale"
     INSUFFICIENT_SAMPLE = "insufficient_sample"
     INVALID_CLASSIFICATION = "invalid_classification"
+    INVALID_DENOMINATOR = "invalid_denominator"
 
 
 class BrandTransferDataOrigin(StrEnum):
@@ -112,6 +113,23 @@ class BrandTransferPolicy:
             raise ValueError("allowed_source_brand_types contains unsupported brand type")
         if not self.allowed_target_brand_types.issubset(VALID_BRAND_TYPES):
             raise ValueError("allowed_target_brand_types contains unsupported brand type")
+        if not isinstance(self.denominator_definition, str) or not self.denominator_definition.strip():
+            raise ValueError("denominator_definition must be a non-empty string")
+
+
+def is_compatible_denominator_definition(
+    denominator_definition: str,
+    *,
+    policy: BrandTransferPolicy | None = None,
+) -> bool:
+    """Return True iff an observation denominator matches the active policy."""
+    if not isinstance(denominator_definition, str) or not denominator_definition.strip():
+        return False
+    active_policy = policy or BrandTransferPolicy()
+    return (
+        denominator_definition.strip().lower()
+        == active_policy.denominator_definition.strip().lower()
+    )
 
 
 @dataclass(frozen=True)
@@ -624,6 +642,31 @@ def evaluate_brand_transfer_observation(
             evaluated_at=as_of_utc,
         )
 
+    # Statistical denominator policy check: ratios from incompatible denominators
+    # cannot be aggregated or consumed as active source-brand customer transfer.
+    if not is_compatible_denominator_definition(
+        observation.denominator_definition, policy=active_policy
+    ):
+        return BrandTransferEvaluation(
+            state=BrandTransferState.INVALID_DENOMINATOR,
+            is_scoring_eligible=False,
+            is_training_eligible=False,
+            transfer_ratio=None,
+            confidence=None,
+            data_quality_score=None,
+            freshness_days=(as_of_utc.date() - observation.observation_window_end).days,
+            staleness_threshold_days=effective_staleness,
+            sample_size=observation.sample_size,
+            min_sample_size=effective_min_sample,
+            exclusion_reason="incompatible_brand_transfer_denominator",
+            observation_ids=lineage_ids,
+            source_references=source_refs,
+            source_snapshot_ids=snapshot_ids,
+            data_origin=observation.data_origin,
+            simulated_notice=simulated_notice,
+            evaluated_at=as_of_utc,
+        )
+
     freshness_days = (as_of_utc.date() - observation.observation_window_end).days
     computed_dq = compute_data_quality_score(
         observation.sample_size,
@@ -810,6 +853,7 @@ def aggregate_brand_transfer_observations(
         # Surface the most informative failure state in deterministic priority order.
         for preferred in (
             BrandTransferState.INVALID_CLASSIFICATION,
+            BrandTransferState.INVALID_DENOMINATOR,
             BrandTransferState.STALE,
             BrandTransferState.INSUFFICIENT_SAMPLE,
             BrandTransferState.MISSING,
@@ -1043,5 +1087,6 @@ __all__ = [
     "compute_payload_sha256",
     "compute_transfer_confidence",
     "evaluate_brand_transfer_observation",
+    "is_compatible_denominator_definition",
     "load_brand_transfer_records_from_json",
 ]

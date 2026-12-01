@@ -26,6 +26,7 @@ from modules.sitescore.domain.brand_transfer import (
     compute_data_quality_score,
     compute_payload_sha256,
     compute_transfer_confidence,
+    is_compatible_denominator_definition,
     load_brand_transfer_records_from_json,
 )
 from modules.sitescore.domain.scoring import SiteScoreFeatureInput
@@ -113,8 +114,20 @@ class BrandTransferIngestionService:
                 )
             )
 
-        for obs in validated:
-            self.observation_repository.save_observation(obs)
+        engine = getattr(self.observation_repository, "engine", None)
+        tx = getattr(engine, "transaction", None)
+        try:
+            if callable(tx):
+                with tx():
+                    for obs in validated:
+                        self.observation_repository.save_observation(obs)
+            else:
+                for obs in validated:
+                    self.observation_repository.save_observation(obs)
+        except ValueError as exc:
+            raise BrandTransferIngestionError(
+                f"BRAND_TRANSFER_TENANT_CONFLICT: {exc}"
+            ) from exc
 
         origins = tuple(dict.fromkeys(obs.data_origin for obs in validated))
         simulated_notice = (
@@ -163,6 +176,17 @@ class BrandTransferIngestionService:
         if obs.observation_window_end > obs.ingested_at.astimezone(UTC).date():
             raise BrandTransferIngestionError(
                 f"BRAND_TRANSFER_FUTURE_OBSERVATION: {obs.observation_id}"
+            )
+
+        # Statistical denominator contract: reject incompatible definitions
+        # before persistence/aggregation.
+        if not is_compatible_denominator_definition(
+            obs.denominator_definition, policy=self.policy
+        ):
+            raise BrandTransferIngestionError(
+                "BRAND_TRANSFER_INCOMPATIBLE_DENOMINATOR: "
+                f"{obs.observation_id} ({obs.denominator_definition!r} != "
+                f"{self.policy.denominator_definition!r})"
             )
 
         # Trust boundary: verify both brands exist, belong to the same tenant,
