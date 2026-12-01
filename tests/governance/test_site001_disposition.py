@@ -116,10 +116,17 @@ def test_no_synthetic_wiring_in_sitescore_or_simulator() -> None:
     sitescore_text = sitescore_domain.read_text(encoding="utf-8")
     assert "brand_transfer" not in sitescore_text.lower() or "not implemented" in sitescore_text.lower()
 
-    # 2. site_economics simulator must not contain arbitrary unmodelled format conversion discounts
+    # 2. site_economics simulator must not contain arbitrary unmodelled format conversion discounts.
+    # Stage B (ODP-FORMAT-CONVERSION-IMPLEMENTATION-001) wires conversion economics only through the
+    # FormatConversionEvent contract, a mandatory explicit conversion ramp curve, and an unquantified
+    # flag for missing inputs (no zero substitution). The manifest disposition above stays
+    # BLOCKED_BY_EVIDENCE because that path is validated on simulated inputs only; WP-90 owns the flip.
     simulator_file = REPO_ROOT / "modules" / "site_economics" / "domain" / "simulator.py"
     simulator_text = simulator_file.read_text(encoding="utf-8")
-    assert "format_conversion" not in simulator_text.lower() or "conversion" not in simulator_text.lower()
+    if "conversion" in simulator_text.lower():
+        assert "from modules.site_economics.domain.format_conversion import FormatConversionEvent" in simulator_text
+        assert "CONVERSION_RAMP_SPEC_REQUIRED" in simulator_text
+        assert "UNQUANTIFIED_CONVERSION_INPUTS" in simulator_text
 
 
 def test_overall_governance_checker_passes_with_live_manifest() -> None:
