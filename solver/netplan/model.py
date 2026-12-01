@@ -27,6 +27,83 @@ class NetworkAction(StrEnum):
     EXIT = "EXIT"
 
 
+class LeaseAdmissibilityStatus(StrEnum):
+    FEASIBLE = "FEASIBLE"
+    INFEASIBLE_WINDOW = "INFEASIBLE_WINDOW"
+    INFEASIBLE_LANDLORD = "INFEASIBLE_LANDLORD"
+    PENALTY_REQUIRED = "PENALTY_REQUIRED"
+    UNMEASURED = "UNMEASURED"
+
+
+class LandlordConsentStatus(StrEnum):
+    APPROVED = "APPROVED"
+    PENDING = "PENDING"
+    REJECTED = "REJECTED"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class LeaseAdmissibilityResult:
+    """Outcome of evaluating lease feasibility for one network planning option."""
+
+    entity_id: str
+    action: NetworkAction
+    status: LeaseAdmissibilityStatus
+    fail_closed_triggered: bool
+    adjusted_budget_cost: float | None
+    overlap_window_days: int | None
+    reason: str
+    evidence_snapshot_id: str
+    is_simulated: bool = False
+
+    @property
+    def is_admissible(self) -> bool:
+        return (
+            not self.fail_closed_triggered
+            and self.status
+            in {
+                LeaseAdmissibilityStatus.FEASIBLE,
+                LeaseAdmissibilityStatus.PENALTY_REQUIRED,
+            }
+            and self.adjusted_budget_cost is not None
+        )
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> LeaseAdmissibilityResult:
+        adjusted_raw = data.get("adjusted_budget_cost")
+        adjusted = None if adjusted_raw is None else float(adjusted_raw)
+        if adjusted is not None and adjusted < 0.0:
+            raise ValueError(f"adjusted_budget_cost must be >= 0.0, got {adjusted}")
+        overlap_raw = data.get("overlap_window_days")
+        overlap = None if overlap_raw is None else int(overlap_raw)
+        if overlap is not None and overlap < 0:
+            raise ValueError(f"overlap_window_days must be >= 0, got {overlap}")
+        return cls(
+            entity_id=str(data["entity_id"]),
+            action=NetworkAction(str(data["action"]).upper()),
+            status=LeaseAdmissibilityStatus(str(data["status"]).upper()),
+            fail_closed_triggered=bool(data["fail_closed_triggered"]),
+            adjusted_budget_cost=adjusted,
+            overlap_window_days=overlap,
+            reason=str(data["reason"]),
+            evidence_snapshot_id=str(data["evidence_snapshot_id"]),
+            is_simulated=bool(data.get("is_simulated", False)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entity_id": self.entity_id,
+            "action": self.action.value,
+            "status": self.status.value,
+            "fail_closed_triggered": self.fail_closed_triggered,
+            "adjusted_budget_cost": self.adjusted_budget_cost,
+            "overlap_window_days": self.overlap_window_days,
+            "reason": self.reason,
+            "evidence_snapshot_id": self.evidence_snapshot_id,
+            "is_simulated": self.is_simulated,
+        }
+
+
 class ConstraintClass(StrEnum):
     """The hard-constraint classes a network plan must honour (ODP-FR-NET-002).
 
@@ -83,9 +160,25 @@ class ActionOption:
 
     source_snapshot_ids: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    # Evaluated lease admissibility outcome (ODP-FR-NET-002 / D18).
+    # ``None`` means lease admissibility was not evaluated for this option; when
+    # ``NetPlanConstraints.enforce_lease_admissibility`` is enabled, both
+    # solvers refuse options with ``None`` fail-closed rather than assuming
+    # admissibility.
+    lease_admissibility: LeaseAdmissibilityResult | None = None
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> ActionOption:
+        raw_lease = data.get("lease_admissibility")
+        parsed_lease = (
+            raw_lease
+            if isinstance(raw_lease, LeaseAdmissibilityResult)
+            else (
+                LeaseAdmissibilityResult.from_mapping(raw_lease)
+                if isinstance(raw_lease, Mapping)
+                else None
+            )
+        )
         return cls(
             entity_id=str(data["entity_id"]),
             action=NetworkAction(str(data["action"]).upper()),
@@ -101,10 +194,11 @@ class ActionOption:
             period_key=str(data.get("period_key", "")),
             source_snapshot_ids=tuple(str(v) for v in data.get("source_snapshot_ids", ())),
             notes=tuple(str(v) for v in data.get("notes", ())),
+            lease_admissibility=parsed_lease,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "entity_id": self.entity_id,
             "action": self.action.value,
             "expected_gross_margin": self.expected_gross_margin,
@@ -120,6 +214,9 @@ class ActionOption:
             "source_snapshot_ids": list(self.source_snapshot_ids),
             "notes": list(self.notes),
         }
+        if self.lease_admissibility is not None:
+            payload["lease_admissibility"] = self.lease_admissibility.to_dict()
+        return payload
 
 
 @dataclass(frozen=True)
@@ -146,18 +243,31 @@ class NetPlanConstraints:
     # the part of it that a count can carry honestly.
     max_open_per_dilution_zone: int | None = None
 
+    # Lease admissibility hard constraint (ODP-FR-NET-002 / D18). When enabled
+    # (or when ``max_lease_overlap_days`` is supplied), every option must carry
+    # a ``LeaseAdmissibilityResult``; options marked UNMEASURED, INFEASIBLE_WINDOW,
+    # or INFEASIBLE_LANDLORD (or exceeding ``max_lease_overlap_days``) are
+    # excluded by hard constraints in both MIP and CP-SAT solvers.
+    enforce_lease_admissibility: bool = False
+    max_lease_overlap_days: int | None = None
+
     policy_version: str = NETPLAN_POLICY_VERSION
+
+    @property
+    def lease_constraint_active(self) -> bool:
+        return bool(self.enforce_lease_admissibility or self.max_lease_overlap_days is not None)
 
     def modelled_classes(self) -> tuple[ConstraintClass, ...]:
         """Which of the eight classes this constraint set actually binds.
 
         Capital is always bound: ``max_budget`` is required. The rest appear
-        only when a cap was supplied for them. Lease and sequencing never
-        appear -- the model has no lease admissibility check and no time
-        dimension, so a plan from this solver has never been tested against
-        either, and saying so is the point of this method.
+        only when a cap or enforcement flag was supplied for them. Sequencing
+        never appears -- the model has no time dimension yet, so a plan from
+        this solver has never been tested against sequencing.
         """
         present = [ConstraintClass.CAPITAL]
+        if self.lease_constraint_active:
+            present.append(ConstraintClass.LEASE)
         if self.max_construction_days is not None:
             present.append(ConstraintClass.CONSTRUCTION)
         if self.max_equipment_units is not None:
@@ -189,11 +299,13 @@ class NetPlanConstraints:
             max_labour_headcount=_optional_float(data.get("max_labour_headcount")),
             min_coverage_delta=_optional_float(data.get("min_coverage_delta")),
             max_open_per_dilution_zone=_optional_int(data.get("max_open_per_dilution_zone")),
+            enforce_lease_admissibility=bool(data.get("enforce_lease_admissibility", False)),
+            max_lease_overlap_days=_optional_int(data.get("max_lease_overlap_days")),
             policy_version=str(data.get("policy_version", NETPLAN_POLICY_VERSION)),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "max_budget": self.max_budget,
             "min_expected_gross_margin": self.min_expected_gross_margin,
             "min_capacity_delta": self.min_capacity_delta,
@@ -209,6 +321,10 @@ class NetPlanConstraints:
             "modelled_constraint_classes": [c.value for c in self.modelled_classes()],
             "unmodelled_constraint_classes": [c.value for c in self.unmodelled_classes()],
         }
+        if self.enforce_lease_admissibility or self.max_lease_overlap_days is not None:
+            payload["enforce_lease_admissibility"] = self.enforce_lease_admissibility
+            payload["max_lease_overlap_days"] = self.max_lease_overlap_days
+        return payload
 
 
 @dataclass(frozen=True)
@@ -748,8 +864,12 @@ __all__ = [
     "GOVERNED_ENABLED",
     "NETPLAN_POLICY_VERSION",
     "ActionOption",
+    "ConstraintClass",
     "FixedManagementApprovalReceiptVerifier",
     "InfeasibilityDiagnosis",
+    "LandlordConsentStatus",
+    "LeaseAdmissibilityResult",
+    "LeaseAdmissibilityStatus",
     "ManagementApprovalExpectation",
     "ManagementApprovalReceipt",
     "ManagementApprovalReceiptVerifier",

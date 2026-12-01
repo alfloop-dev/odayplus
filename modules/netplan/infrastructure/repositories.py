@@ -12,6 +12,7 @@ from modules.netplan.domain.planning import (
     OutcomeRecord,
     ScenarioSolveRecord,
 )
+from solver.netplan import CandidateSiteLeaseTerms, StoreLeaseContract
 
 
 class ImmutableRecordError(RuntimeError):
@@ -28,6 +29,8 @@ class InMemoryNetPlanRepository:
     )
     _executions: dict[str, ExecutionRecord] = field(default_factory=dict)
     _outcomes: dict[str, OutcomeRecord] = field(default_factory=dict)
+    _store_leases: dict[tuple[str, str], StoreLeaseContract] = field(default_factory=dict)
+    _candidate_leases: dict[tuple[str, str], CandidateSiteLeaseTerms] = field(default_factory=dict)
 
     def save_scenario(self, scenario: NetPlanScenario) -> NetPlanScenario:
         self._scenarios[scenario.scenario_id] = scenario
@@ -113,6 +116,44 @@ class InMemoryNetPlanRepository:
 
     def get_outcome(self, scenario_id: str) -> OutcomeRecord | None:
         return self._outcomes.get(scenario_id)
+
+    def save_store_lease(
+        self, tenant_id: str, contract: StoreLeaseContract
+    ) -> StoreLeaseContract:
+        self._store_leases[(tenant_id, contract.store_id)] = contract
+        return contract
+
+    def get_store_lease(
+        self, tenant_id: str, store_id: str
+    ) -> StoreLeaseContract | None:
+        return self._store_leases.get((tenant_id, store_id))
+
+    def list_store_leases(self, tenant_id: str) -> list[StoreLeaseContract]:
+        return [
+            contract
+            for (stored_tenant, _store_id), contract in sorted(self._store_leases.items())
+            if stored_tenant == tenant_id
+        ]
+
+    def save_candidate_lease_terms(
+        self, tenant_id: str, terms: CandidateSiteLeaseTerms
+    ) -> CandidateSiteLeaseTerms:
+        self._candidate_leases[(tenant_id, terms.candidate_site_id)] = terms
+        return terms
+
+    def get_candidate_lease_terms(
+        self, tenant_id: str, candidate_site_id: str
+    ) -> CandidateSiteLeaseTerms | None:
+        return self._candidate_leases.get((tenant_id, candidate_site_id))
+
+    def list_candidate_lease_terms(
+        self, tenant_id: str
+    ) -> list[CandidateSiteLeaseTerms]:
+        return [
+            terms
+            for (stored_tenant, _site_id), terms in sorted(self._candidate_leases.items())
+            if stored_tenant == tenant_id
+        ]
 
 
 __all__ = ["ImmutableRecordError", "InMemoryNetPlanRepository"]

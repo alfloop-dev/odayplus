@@ -39,6 +39,7 @@ _SCHEMA_FILES = (
     "000024_avm_quality_score_nullable_sqlite.sql",
     "000026_canonical_measurement_nullable_sqlite.sql",
     "000031_durable_job_availability_sqlite.sql",
+    "000037_core_store_leases_sqlite.sql",
 )
 
 

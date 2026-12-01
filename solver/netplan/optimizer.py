@@ -22,6 +22,7 @@ from solver.netplan.model import (
     ActionOption,
     ConstraintClass,
     InfeasibilityDiagnosis,
+    LeaseAdmissibilityStatus,
     ManagementApprovalExpectation,
     ManagementApprovalReceiptVerifier,
     ManagementBaselineComparisonReceipt,
@@ -195,13 +196,67 @@ def _require_declared_resource(
         )
 
 
+def _require_lease_admissibility(
+    options_by_entity: dict[str, tuple[ActionOption, ...]],
+) -> None:
+    """Refuse a lease-constrained solve if any option lacks lease evaluation.
+
+    Missing (`None`) is fail-closed, never assumed admissible or zero-penalty.
+    """
+    missing = sorted(
+        f"{entity_id}:{option.action.value}"
+        for entity_id, options in options_by_entity.items()
+        for option in options
+        if option.lease_admissibility is None
+    )
+    if missing:
+        raise ValueError(
+            "enforce_lease_admissibility is set but "
+            f"{len(missing)} option(s) declare no lease_admissibility: "
+            f"{', '.join(missing[:5])}{' ...' if len(missing) > 5 else ''}"
+        )
+
+
+def _option_is_lease_admissible(
+    option: ActionOption,
+    constraints: NetPlanConstraints,
+) -> bool:
+    """Single source of truth for per-option lease admissibility in both solvers."""
+    if not constraints.lease_constraint_active:
+        return True
+    result = option.lease_admissibility
+    if result is None or not result.is_admissible:
+        return False
+    if (
+        constraints.max_lease_overlap_days is not None
+        and result.overlap_window_days is not None
+        and result.overlap_window_days > constraints.max_lease_overlap_days
+    ):
+        return False
+    return True
+
+
+def _effective_budget_cost(
+    option: ActionOption,
+    constraints: NetPlanConstraints,
+) -> float:
+    """Return the budget cost enforced by both MIP and CP-SAT solvers."""
+    if (
+        constraints.lease_constraint_active
+        and option.lease_admissibility is not None
+        and option.lease_admissibility.adjusted_budget_cost is not None
+    ):
+        return round(float(option.lease_admissibility.adjusted_budget_cost), 2)
+    return float(option.budget_cost)
+
+
 def _candidate_from_selected(
     selected: list[ActionOption],
     constraints: NetPlanConstraints,
     risk_penalty: float,
 ) -> NetworkPlanCandidate:
     expected_gm = sum(option.expected_gross_margin for option in selected)
-    budget = sum(option.budget_cost for option in selected)
+    budget = sum(_effective_budget_cost(option, constraints) for option in selected)
     average_risk = sum(option.risk_score for option in selected) / len(selected) if selected else 0.0
     capacity = sum(option.capacity_delta for option in selected)
     counts = Counter(option.action for option in selected)
@@ -237,6 +292,8 @@ def _solve_network_plan_impl(
     if alternative_limit < 0:
         raise ValueError("alternative_limit must be non-negative")
     _validate_option_domain(options_by_entity)
+    if constraints.lease_constraint_active:
+        _require_lease_admissibility(options_by_entity)
 
     # Handle empty/missing inputs
     if not options_by_entity or any(not options for options in options_by_entity.values()):
@@ -319,12 +376,19 @@ def _solve_network_plan_impl(
     # 2. Budget constraint
     solver.Add(
         sum(
-            x[entity_id][j] * option.budget_cost
+            x[entity_id][j] * _effective_budget_cost(option, constraints)
             for entity_id, options in options_by_entity.items()
             for j, option in enumerate(options)
         )
         <= constraints.max_budget
     )
+
+    # 2b. Lease admissibility hard constraints (ODP-FR-NET-002 / D18)
+    if constraints.lease_constraint_active:
+        for entity_id, options in options_by_entity.items():
+            for j, option in enumerate(options):
+                if not _option_is_lease_admissible(option, constraints):
+                    solver.Add(x[entity_id][j] == 0)
 
     # 3. Min expected gross margin
     if constraints.min_expected_gross_margin is not None:
@@ -588,28 +652,108 @@ def diagnose_infeasible(
         )
         return diagnostics
 
-    cheapest_by_entity = [
-        min(options, key=lambda option: option.budget_cost)
-        for options in options_by_entity.values()
-        if options
-    ]
-    min_budget = sum(option.budget_cost for option in cheapest_by_entity)
-    min_required_budget = _min_budget_with_required_action_counts(options_by_entity, constraints)
-    budget_floor = min_required_budget if min_required_budget is not None else min_budget
-    if budget_floor > constraints.max_budget:
-        diagnostics.append(
-            InfeasibilityDiagnosis(
-                violated_constraint="max_budget",
-                affected_stores=tuple(sorted(option.entity_id for option in cheapest_by_entity)),
-                required_relaxation=(
-                    f"increase budget by at least {round(budget_floor - constraints.max_budget, 4)}"
-                ),
-                business_impact="every complete action portfolio exceeds the budget ceiling",
-                suggested_action="raise scenario budget or allow lower-cost KEEP/EXIT actions",
+    admissible_by_entity = {
+        entity: tuple(
+            option
+            for option in options
+            if _option_is_lease_admissible(option, constraints)
+        )
+        for entity, options in options_by_entity.items()
+    }
+    if constraints.lease_constraint_active:
+        lease_blocked = tuple(
+            sorted(
+                entity
+                for entity, options in options_by_entity.items()
+                if options and not admissible_by_entity[entity]
             )
         )
+        if lease_blocked:
+            statuses = sorted(
+                {
+                    option.lease_admissibility.status.value
+                    for entity in lease_blocked
+                    for option in options_by_entity[entity]
+                    if option.lease_admissibility is not None
+                }
+            )
+            diagnostics.append(
+                InfeasibilityDiagnosis(
+                    violated_constraint="DIAG_LEASE_INADMISSIBLE",
+                    affected_stores=lease_blocked,
+                    required_relaxation=(
+                        "supply valid measured lease contract data or an admissible action "
+                        f"for blocked entities (statuses: {', '.join(statuses) or 'UNMEASURED'})"
+                    ),
+                    business_impact=(
+                        "lease hard-constraint admissibility rejected every option for one or more entities"
+                    ),
+                    suggested_action=(
+                        "verify store lease contracts, candidate signing/availability windows, "
+                        "or landlord consent before re-solving"
+                    ),
+                )
+            )
 
-    max_gm = _max_metric(options_by_entity, lambda option: option.expected_gross_margin)
+    eval_options_by_entity = (
+        admissible_by_entity if constraints.lease_constraint_active else options_by_entity
+    )
+
+    cheapest_by_entity = [
+        min(options, key=lambda option: _effective_budget_cost(option, constraints))
+        for options in eval_options_by_entity.values()
+        if options
+    ]
+    min_budget = sum(
+        _effective_budget_cost(option, constraints) for option in cheapest_by_entity
+    )
+    min_required_budget = _min_budget_with_required_action_counts(
+        eval_options_by_entity, constraints
+    )
+    budget_floor = min_required_budget if min_required_budget is not None else min_budget
+    if cheapest_by_entity and budget_floor > constraints.max_budget:
+        lease_penalty_triggered = constraints.lease_constraint_active and any(
+            option.lease_admissibility is not None
+            and (
+                option.lease_admissibility.status is LeaseAdmissibilityStatus.PENALTY_REQUIRED
+                or (option.lease_admissibility.adjusted_budget_cost or 0.0) > 0.0
+            )
+            for options in eval_options_by_entity.values()
+            for option in options
+        )
+        if lease_penalty_triggered:
+            diagnostics.append(
+                InfeasibilityDiagnosis(
+                    violated_constraint="DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY",
+                    affected_stores=tuple(sorted(option.entity_id for option in cheapest_by_entity)),
+                    required_relaxation=(
+                        f"increase budget by at least {round(budget_floor - constraints.max_budget, 4)} "
+                        "to cover measured lease penalties, restoration, or deposits"
+                    ),
+                    business_impact=(
+                        "measured lease termination penalties, restoration costs, or candidate deposits "
+                        "exceed the available budget ceiling"
+                    ),
+                    suggested_action=(
+                        "raise scenario max_budget, defer high-penalty EXIT/MOVE actions, "
+                        "or negotiate lower lease exit/deposit terms"
+                    ),
+                )
+            )
+        else:
+            diagnostics.append(
+                InfeasibilityDiagnosis(
+                    violated_constraint="max_budget",
+                    affected_stores=tuple(sorted(option.entity_id for option in cheapest_by_entity)),
+                    required_relaxation=(
+                        f"increase budget by at least {round(budget_floor - constraints.max_budget, 4)}"
+                    ),
+                    business_impact="every complete action portfolio exceeds the budget ceiling",
+                    suggested_action="raise scenario budget or allow lower-cost KEEP/EXIT actions",
+                )
+            )
+
+    max_gm = _max_metric(eval_options_by_entity, lambda option: option.expected_gross_margin)
     if constraints.min_expected_gross_margin is not None and max_gm < constraints.min_expected_gross_margin:
         diagnostics.append(
             InfeasibilityDiagnosis(
@@ -621,7 +765,7 @@ def diagnose_infeasible(
             )
         )
 
-    max_capacity = int(_max_metric(options_by_entity, lambda option: option.capacity_delta))
+    max_capacity = int(_max_metric(eval_options_by_entity, lambda option: option.capacity_delta))
     if constraints.min_capacity_delta is not None and max_capacity < constraints.min_capacity_delta:
         diagnostics.append(
             InfeasibilityDiagnosis(
@@ -633,7 +777,7 @@ def diagnose_infeasible(
             )
         )
 
-    min_risk = _min_metric(options_by_entity, lambda option: option.risk_score)
+    min_risk = _min_metric(eval_options_by_entity, lambda option: option.risk_score)
     if constraints.max_average_risk is not None and min_risk > constraints.max_average_risk:
         diagnostics.append(
             InfeasibilityDiagnosis(
@@ -646,7 +790,11 @@ def diagnose_infeasible(
         )
 
     for action, minimum in constraints.min_action_counts.items():
-        available = sum(1 for options in options_by_entity.values() if any(o.action is action for o in options))
+        available = sum(
+            1
+            for options in eval_options_by_entity.values()
+            if any(o.action is action for o in options)
+        )
         if available < minimum:
             diagnostics.append(
                 InfeasibilityDiagnosis(
@@ -659,7 +807,11 @@ def diagnose_infeasible(
             )
 
     for action, maximum in constraints.max_action_counts.items():
-        forced = sum(1 for options in options_by_entity.values() if options and all(o.action is action for o in options))
+        forced = sum(
+            1
+            for options in eval_options_by_entity.values()
+            if options and all(o.action is action for o in options)
+        )
         if forced > maximum:
             diagnostics.append(
                 InfeasibilityDiagnosis(
@@ -689,7 +841,7 @@ def _candidate(
     risk_penalty: float,
 ) -> NetworkPlanCandidate:
     expected_gm = sum(option.expected_gross_margin for option in selected)
-    budget = sum(option.budget_cost for option in selected)
+    budget = sum(_effective_budget_cost(option, constraints) for option in selected)
     average_risk = sum(option.risk_score for option in selected) / len(selected)
     capacity = sum(option.capacity_delta for option in selected)
     counts = Counter(option.action for option in selected)
@@ -716,6 +868,12 @@ def _candidate(
 
 
 def _is_feasible(candidate: NetworkPlanCandidate, constraints: NetPlanConstraints) -> bool:
+    if constraints.lease_constraint_active:
+        if any(
+            not _option_is_lease_admissible(action_option, constraints)
+            for action_option in candidate.actions
+        ):
+            return False
     if candidate.budget_usage > constraints.max_budget:
         return False
     if (
@@ -1264,6 +1422,10 @@ def compare_solver_against_management_baseline(
         for action, maximum in constraints.max_action_counts.items():
             if baseline_candidate.action_counts.get(action, 0) > maximum:
                 violations.append(f"max_action_counts.{action.value}")
+        if constraints.lease_constraint_active and any(
+            not _option_is_lease_admissible(opt, constraints) for opt in baseline_options
+        ):
+            violations.append("lease_admissibility")
 
         return receipt(
             baseline_feasible=False,
@@ -1312,12 +1474,14 @@ def _min_budget_with_required_action_counts(
 ) -> float | None:
     if not constraints.min_action_counts:
         return None
+    if any(not options for options in options_by_entity.values()):
+        return None
     entities = sorted(options_by_entity)
     best: float | None = None
     for selected in product(*(options_by_entity[entity] for entity in entities)):
         counts = Counter(option.action for option in selected)
         if all(counts.get(action, 0) >= minimum for action, minimum in constraints.min_action_counts.items()):
-            budget = sum(option.budget_cost for option in selected)
+            budget = sum(_effective_budget_cost(option, constraints) for option in selected)
             best = budget if best is None else min(best, budget)
     return best
 

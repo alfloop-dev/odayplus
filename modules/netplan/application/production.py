@@ -8,6 +8,7 @@ from typing import Any
 from modules.netplan.domain.planning import NetPlanScenario
 from solver.evolutionary.pareto import (
     EvolutionaryPortfolioOption,
+    EvolutionaryPortfolioResult,
     solve_portfolio_frontier,
 )
 from solver.netplan import (
@@ -21,7 +22,10 @@ from solver.netplan import (
 )
 from solver.netplan.optimizer import (
     _candidate_from_selected,
+    _effective_budget_cost,
+    _option_is_lease_admissible,
     _require_declared_resource,
+    _require_lease_admissibility,
     _require_open_options_declare_zone,
     diagnose_infeasible,
 )
@@ -129,30 +133,50 @@ class NetPlanProductionExecutor:
                 + "; ".join(item.message for item in robust.diagnostics)
             )
 
-        try:
-            frontier = solve_portfolio_frontier(
-                options=tuple(
-                    EvolutionaryPortfolioOption(
-                        option_id=f"{option.entity_id}:{option.action.value}",
-                        expected_gross_margin=option.expected_gross_margin,
-                        budget_cost=option.budget_cost,
-                        risk_score=option.risk_score,
-                    )
-                    for entity_id in sorted(scenario.options_by_entity)
-                    for option in scenario.options_by_entity[entity_id]
-                ),
-                max_budget=scenario.constraints.max_budget,
-                min_selected=len(scenario.options_by_entity),
-                max_selected=len(scenario.options_by_entity),
+        admissible_frontier_options = tuple(
+            EvolutionaryPortfolioOption(
+                option_id=f"{option.entity_id}:{option.action.value}",
+                expected_gross_margin=option.expected_gross_margin,
+                budget_cost=_effective_budget_cost(option, scenario.constraints),
+                risk_score=option.risk_score,
             )
-        except Exception as exc:
-            raise NetPlanProductionExecutionError(
-                "pymoo NSGA-II NetPlan frontier failed to execute"
-            ) from exc
+            for entity_id in sorted(scenario.options_by_entity)
+            for option in scenario.options_by_entity[entity_id]
+            if _option_is_lease_admissible(option, scenario.constraints)
+        )
+        has_entity_without_admissible = scenario.constraints.lease_constraint_active and any(
+            not any(
+                _option_is_lease_admissible(option, scenario.constraints)
+                for option in options
+            )
+            for options in scenario.options_by_entity.values()
+        )
+        if not admissible_frontier_options or has_entity_without_admissible:
+            frontier = EvolutionaryPortfolioResult(
+                status="infeasible",
+                candidates=(),
+                population_size=80,
+                generations=80,
+                seed=42,
+            )
+        else:
+            try:
+                frontier = solve_portfolio_frontier(
+                    options=admissible_frontier_options,
+                    max_budget=scenario.constraints.max_budget,
+                    min_selected=len(scenario.options_by_entity),
+                    max_selected=len(scenario.options_by_entity),
+                )
+            except Exception as exc:
+                raise NetPlanProductionExecutionError(
+                    "pymoo NSGA-II NetPlan frontier failed to execute"
+                ) from exc
         if frontier.status not in {"optimal_frontier", "infeasible"}:
             raise NetPlanProductionExecutionError(
                 f"pymoo NSGA-II returned unsupported status {frontier.status!r}"
             )
+
+        lease_metadata = _build_lease_provenance_metadata(scenario)
 
         metadata = {
             "mode": "production_oss",
@@ -160,6 +184,7 @@ class NetPlanProductionExecutor:
             "feature_version": scenario.feature_version,
             "policy_version": scenario.constraints.policy_version,
             "source_snapshot_ids": source_snapshot_ids,
+            **({"lease_admissibility": lease_metadata} if lease_metadata is not None else {}),
             "engines": {
                 "authoritative": {
                     "library": "ortools",
@@ -261,6 +286,8 @@ def _solve_ortools_cp_sat(
         not options for options in scenario.options_by_entity.values()
     ):
         return _infeasible_primary(scenario)
+    if scenario.constraints.lease_constraint_active:
+        _require_lease_admissibility(scenario.options_by_entity)
 
     money_scale = 100
     risk_scale = 1_000_000
@@ -272,6 +299,11 @@ def _solve_ortools_cp_sat(
     }
     for entity_id, options in scenario.options_by_entity.items():
         model.add(sum(variables[(entity_id, index)] for index in range(len(options))) == 1)
+    if scenario.constraints.lease_constraint_active:
+        for entity_id, options in scenario.options_by_entity.items():
+            for index, option in enumerate(options):
+                if not _option_is_lease_admissible(option, scenario.constraints):
+                    model.add(variables[(entity_id, index)] == 0)
     for signature in excluded_signatures or set():
         selected_variables = [
             variables[(entity_id, index)]
@@ -283,7 +315,8 @@ def _solve_ortools_cp_sat(
             model.add(sum(selected_variables) <= len(scenario.options_by_entity) - 1)
     model.add(
         sum(
-            variables[(entity_id, index)] * round(option.budget_cost * money_scale)
+            variables[(entity_id, index)]
+            * round(_effective_budget_cost(option, scenario.constraints) * money_scale)
             for entity_id, options in scenario.options_by_entity.items()
             for index, option in enumerate(options)
         )
@@ -419,7 +452,10 @@ def _solve_ortools_cp_sat(
         if solver.value(variables[(entity_id, index)])
     )
     expected = round(sum(option.expected_gross_margin for option in selected), 4)
-    budget = round(sum(option.budget_cost for option in selected), 4)
+    budget = round(
+        sum(_effective_budget_cost(option, scenario.constraints) for option in selected),
+        4,
+    )
     average_risk = round(
         sum(option.risk_score for option in selected) / len(selected),
         4,
@@ -495,9 +531,10 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
                     "upside": option.expected_gross_margin
                     * (1.0 + (1.0 - option.risk_score) * 0.1),
                 },
-                budget_cost=option.budget_cost,
+                budget_cost=_effective_budget_cost(option, scenario.constraints),
                 risk_score=option.risk_score,
                 capacity_delta=option.capacity_delta,
+                admissible=_option_is_lease_admissible(option, scenario.constraints),
             )
             for option in entity_options
         )
@@ -522,6 +559,31 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
         objective=RobustObjective.CVAR,
         downside_weight=0.5,
     )
+
+
+def _build_lease_provenance_metadata(scenario: NetPlanScenario) -> dict[str, Any] | None:
+    if not scenario.constraints.lease_constraint_active:
+        return None
+    lease_results = [
+        option.lease_admissibility
+        for options in scenario.options_by_entity.values()
+        for option in options
+        if option.lease_admissibility is not None
+    ]
+    simulated = any(result.is_simulated for result in lease_results)
+    snapshot_ids = sorted({result.evidence_snapshot_id for result in lease_results})
+    return {
+        "enforced": True,
+        "max_lease_overlap_days": scenario.constraints.max_lease_overlap_days,
+        "simulated_data_only": simulated,
+        "data_provenance": "SIMULATED_ONLY" if simulated else "AUTHORITATIVE",
+        "validation_notice": (
+            "Validated on SIMULATED pilot lease data only; not real-data or live validation."
+            if simulated
+            else "Evaluated against non-simulated lease contract records."
+        ),
+        "evidence_snapshot_ids": snapshot_ids,
+    }
 
 
 __all__ = [
