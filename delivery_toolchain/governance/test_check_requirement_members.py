@@ -1806,7 +1806,8 @@ class TestTheCheckedInManifestHolds:
     def test_the_repository_manifest_passes(self) -> None:
         """If this fails, either a member's implementation moved without the
         manifest following, or a disposition was recorded improperly."""
-        failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 9, 3))
+        # The INT-001 CDC waiver is dated 2026-12-01; earlier dates would see it as future-dated.
+        failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 1))
         assert not failures, "\n".join(f.describe() for f in failures)
 
     def test_every_seeded_requirement_from_the_verification_is_present(self) -> None:
@@ -1832,9 +1833,12 @@ class TestTheCheckedInManifestHolds:
         assert member_map["API"]["status"] == "satisfied"
         assert member_map["FILE"]["status"] == "satisfied"
         # The scoped adapter (PR #1340) delivered both in code; neither has a
-        # live receipt, so neither may be VERIFIED.
+        # live receipt, so neither may be VERIFIED. CDC carries the owner's
+        # 2026-12-01 time-bounded waiver; EVENT stays blocked on evidence.
         assert member_map["EVENT"]["status"] == "satisfied"
         assert member_map["EVENT"]["disposition"]["state"] == "BLOCKED_BY_EVIDENCE"
         assert member_map["CDC"]["status"] == "satisfied"
-        assert member_map["CDC"]["disposition"]["state"] == "BLOCKED_BY_EVIDENCE"
+        assert member_map["CDC"]["disposition"]["state"] == "DECIDED"
+        assert member_map["CDC"]["disposition"]["expiry"] == "2027-03-01"
+        assert not is_ai_decider(member_map["CDC"]["disposition"]["decider"])
 

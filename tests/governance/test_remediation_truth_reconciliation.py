@@ -10,6 +10,14 @@ approval issued on 2026-10-09 (#1446). Pin that receipt and the lawful engineeri
 transition instead of preserving the now-stale claim that no confirmation exists.
 The four implementation/live gaps above and all release gates stay independent.
 
+2026-12-01: the owner (蔡尚志) ruled CDC a time-bounded waiver (archived canonical
+task HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001, item 5, expiry 2027-03-01).
+``ODP-FR-INT-001::CDC`` is therefore accepted as ``DECIDED`` -- but only with the
+exact recorded ruling, with its 2026-10-03 ``BLOCKED_BY_EVIDENCE`` record kept
+verbatim in history, and with its live evidence list still named. The waiver
+does not verify live CDC, so ``VERIFIED`` is still refused; EVENT and every other
+member keep their original rule.
+
 Each correction can go wrong in two directions, and this module pins both:
 
 * **Back to stale.** A member flipped back to ``absent`` or to its old
@@ -57,6 +65,7 @@ from delivery_toolchain.governance.check_requirement_members import (
     resolve,
     validate_transition,
 )
+from delivery_toolchain.governance.check_requirement_members import main as check_main
 
 ZIP_PATH = REPO_ROOT / "oday_plus_batch_02_sa_documents.zip"
 # The commit the bytes were located at on 2026-10-03 (dev after PR #1395).
@@ -72,6 +81,22 @@ AVM001_ROW_PREFIX = (
     "| `ODP-FR-AVM-001` | 系統必須整合 GM_TTM、GM_FWD、折舊、資產、租約與正常化調整。"
 )
 HISTORICAL_OBSERVED_REF = "75d25f653aa12c21a3f9627f29af2ed4def73153"
+CDC_KEY = ("ODP-FR-INT-001", "CDC")
+# The last manifest carrying CDC's 2026-10-03 BLOCKED_BY_EVIDENCE record as the
+# live disposition (the frozen evidence base of ODP-INT001-CDC-WAIVER-261201).
+CDC_PRIOR_RECORD_REF = "206dca5b850487a4935b4476d3b4ddadcc87cf6f"
+# The 2026-12-01 ruling, written independently of the manifest.
+CDC_WAIVER = {
+    "formal_decision_ref": (
+        "docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md#int001-cdc-waiver-2026-12-01"
+    ),
+    "decider": "蔡尚志 (負責人 / Owner)",
+    "decision_date": "2026-12-01",
+    "risk_owner": "蔡尚志 (負責人 / Owner)",
+    "expiry": "2027-03-01",
+}
+CDC_DECISION_ANCHOR = '<a id="int001-cdc-waiver-2026-12-01"></a>'
+CDC_EVIDENCE_DOC = REPO_ROOT / "docs" / "evidence" / "ODP_INT001_CDC_DISPOSITION_2026-09-03.md"
 GOVERNANCE_DOC = REPO_ROOT / "docs" / "governance" / "ODP_REQUIREMENT_DISPOSITIONS.md"
 PROVENANCE_DOC = REPO_ROOT / "docs" / "evidence" / "ODP_SPEC_SOURCE_PROVENANCE_2026-09-03.md"
 ADJUST_APPROVAL_REF = "c0c8c8226acaab3cbe8bb76e79f01e5e6694abb3"
@@ -252,6 +277,60 @@ def _adjust_confirmation_violations(
     return problems
 
 
+@cache
+def _cdc_prior_blocked_record() -> dict[str, Any] | None:
+    raw = git_blob_at(CDC_PRIOR_RECORD_REF, str(MANIFEST_PATH.relative_to(REPO_ROOT)))
+    if raw is None:
+        return None
+    return _member(json.loads(raw), *CDC_KEY)["disposition"]
+
+
+def _cdc_waiver_violations(
+    disposition: dict[str, Any], prior: dict[str, Any] | None
+) -> list[str]:
+    """Accept CDC's DECIDED state only as the exact 2026-12-01 ruling over its kept history."""
+    where = f"{CDC_KEY[0]}::{CDC_KEY[1]}"
+    state = disposition.get("state")
+    if state == "BLOCKED_BY_EVIDENCE":
+        return [f"{where} lost its recorded 2026-12-01 DECIDED waiver"]
+    if state != "DECIDED":
+        return [
+            f"{where} disposition is {state!r}; code without a live receipt must stay "
+            "BLOCKED_BY_EVIDENCE or under its recorded 2026-12-01 DECIDED waiver"
+        ]
+    problems: list[str] = []
+    for field, expected in CDC_WAIVER.items():
+        if disposition.get(field) != expected:
+            problems.append(
+                f"{where} waiver {field} is {disposition.get(field)!r}, "
+                f"not the recorded 2026-12-01 ruling {expected!r}"
+            )
+    for field in ("scope", "reopen_trigger"):
+        if not str(disposition.get(field, "")).strip():
+            problems.append(f"{where} waiver names no {field}")
+    history = disposition.get("history") or []
+    tip = history[-1] if history else {}
+    if disposition.get("previous_state") != "BLOCKED_BY_EVIDENCE" or tip.get("state") != (
+        "BLOCKED_BY_EVIDENCE"
+    ):
+        problems.append(f"{where} waiver does not follow its BLOCKED_BY_EVIDENCE history")
+    if prior is None:
+        problems.append(f"{where} prior BLOCKED_BY_EVIDENCE record is unreadable at {CDC_PRIOR_RECORD_REF}")
+    else:
+        # The 2026-10-03 history entry absorbs the disposition it described, field for field.
+        prior_history = prior.get("history") or []
+        kept = {**(prior_history[-1] if prior_history else {}), **prior}
+        kept.pop("history")
+        for field, value in kept.items():
+            if tip.get(field) != value:
+                problems.append(f"{where} BLOCKED_BY_EVIDENCE history lost its {field} verbatim")
+        if history[:-1] != prior_history[:-1]:
+            problems.append(f"{where} rewrote its history before the BLOCKED_BY_EVIDENCE record")
+    if disposition.get("evidence_needed") != (prior or {}).get("evidence_needed"):
+        problems.append(f"{where} waiver dropped the live evidence still required for a live claim")
+    return problems
+
+
 def reconciliation_violations(
     manifest: dict[str, Any], read_blob: BlobReader = git_blob_at
 ) -> list[str]:
@@ -281,14 +360,17 @@ def reconciliation_violations(
             and disposition.get("previous_state") != expected["stale_state"]
         ):
             problems.append(f"{where} still carries its stale {state} disposition")
-        if state != "BLOCKED_BY_EVIDENCE":
-            problems.append(
-                f"{where} disposition is {state!r}; code without a live receipt must stay BLOCKED_BY_EVIDENCE"
-            )
+        if (requirement, name) == CDC_KEY:
+            problems.extend(_cdc_waiver_violations(disposition, _cdc_prior_blocked_record()))
+        else:
+            if state != "BLOCKED_BY_EVIDENCE":
+                problems.append(
+                    f"{where} disposition is {state!r}; code without a live receipt must stay BLOCKED_BY_EVIDENCE"
+                )
+            if any(str(disposition.get(f, "")).strip() for f in WAIVER_SIGNAL_FIELDS):
+                problems.append(f"{where} carries decision fields; nobody ruled on it")
         if not str(disposition.get("evidence_needed", "")).strip():
             problems.append(f"{where} names no remaining live evidence")
-        if any(str(disposition.get(f, "")).strip() for f in WAIVER_SIGNAL_FIELDS):
-            problems.append(f"{where} carries decision fields; nobody ruled on it")
         history = disposition.get("history") or []
         if expected["stale_state"] not in {h.get("state") for h in history}:
             problems.append(f"{where} history lost its {expected['stale_state']} entry")
@@ -429,8 +511,42 @@ def test_the_located_ref_is_the_independently_pinned_commit() -> None:
 
 
 def test_the_live_manifest_passes_the_governance_checker() -> None:
-    failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 10, 3))
+    # The CDC ruling is dated 2026-12-01; an earlier reference date would see it as future-dated.
+    failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 1))
     assert failures == [], "\n".join(f.describe() for f in failures)
+
+
+def test_the_checker_cli_passes_on_the_cdc_decision_date(capsys: pytest.CaptureFixture[str]) -> None:
+    assert check_main(["--reference-date", "2026-12-01"]) == 0
+    assert "Requirement member checks passed" in capsys.readouterr().out
+
+
+def test_the_checker_cli_refuses_the_expired_cdc_waiver(capsys: pytest.CaptureFixture[str]) -> None:
+    assert check_main(["--reference-date", "2027-03-02"]) == 1
+    failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2027, 3, 2))
+    assert [(f.requirement, f.member) for f in failures] == [CDC_KEY], [f.describe() for f in failures]
+    assert "waiver expired on 2027-03-01" in failures[0].problem
+    assert "waiver expired on 2027-03-01" in capsys.readouterr().err
+
+
+def test_the_cdc_waiver_is_the_recorded_ruling_over_its_kept_history() -> None:
+    disposition = _member(_load_manifest(), *CDC_KEY)["disposition"]
+    assert _cdc_waiver_violations(disposition, _cdc_prior_blocked_record()) == []
+    prior = _cdc_prior_blocked_record()
+    assert prior is not None and prior["state"] == "BLOCKED_BY_EVIDENCE"
+    assert resolve(REPO_ROOT, _member(_load_manifest(), *CDC_KEY)["evidence"]) is None
+    assert "#1340" in disposition["scope"]
+    evidence = CDC_EVIDENCE_DOC.read_text(encoding="utf-8")
+    assert CDC_DECISION_ANCHOR in evidence
+    ruling = evidence.split(CDC_DECISION_ANCHOR, 1)[1]
+    for fact in (
+        "HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001",
+        "2026-12-01T06:32:26Z",
+        "蔡尚志",
+        "`2027-03-01`",
+        "不宣稱 live CDC 已驗證",
+    ):
+        assert fact in ruling, fact
 
 
 @pytest.mark.parametrize("key", sorted(RECONCILED), ids=lambda k: f"{k[0]}::{k[1]}")
@@ -481,15 +597,23 @@ def test_the_strict_xfail_markers_on_the_depreciation_contract_are_gone() -> Non
 
 def test_the_docs_mirror_the_corrected_states() -> None:
     governance = GOVERNANCE_DOC.read_text(encoding="utf-8")
-    for heading in (
-        "#### 成員：`PREDICTION_DRIFT`",
-        "#### 成員：`EVENT`",
-        "#### 成員：`CDC`",
-        "#### 成員：`DEPRECIATION`",
+    for heading, state in (
+        ("#### 成員：`PREDICTION_DRIFT`", "BLOCKED_BY_EVIDENCE"),
+        ("#### 成員：`EVENT`", "BLOCKED_BY_EVIDENCE"),
+        ("#### 成員：`CDC`", "DECIDED"),
+        ("#### 成員：`DEPRECIATION`", "BLOCKED_BY_EVIDENCE"),
     ):
         section = governance.split(heading, 1)[1].split("#### ", 1)[0]
-        assert "- **處置狀態**：`BLOCKED_BY_EVIDENCE`" in section, heading
-        assert "`status: satisfied`" in section, heading
+        status_line = section.split("\n")[1]
+        assert status_line.startswith(f"- **處置狀態**：`{state}`"), heading
+        assert "`status: satisfied`" in status_line, heading
+
+    cdc = governance.split("#### 成員：`CDC`", 1)[1].split("#### ", 1)[0]
+    for value in CDC_WAIVER.values():
+        assert f"`{value}`" in cdc, value
+    # The superseded BLOCKED_BY_EVIDENCE record and the #1340 history stay readable.
+    assert "    - **處置狀態**：`BLOCKED_BY_EVIDENCE`" in cdc
+    assert "PR #1340" in cdc and "D20" in cdc and "H07" in cdc
 
     provenance = PROVENANCE_DOC.read_text(encoding="utf-8")
     assert SA06_SHA256 in provenance
@@ -567,6 +691,66 @@ def test_promoting_a_member_to_verified_without_a_live_receipt_is_refused(
     assert any(f"{key[0]}::{key[1]}" in p and "BLOCKED_BY_EVIDENCE" in p for p in problems), (
         problems
     )
+
+
+def test_reverting_cdc_to_its_blocked_record_drops_the_waiver_and_is_refused() -> None:
+    manifest = _load_manifest()
+    member = _member(manifest, *CDC_KEY)
+    prior = _cdc_prior_blocked_record()
+    assert prior is not None
+    member["disposition"] = copy.deepcopy(prior)
+    problems = reconciliation_violations(manifest)
+    assert any("lost its recorded 2026-12-01 DECIDED waiver" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("decider", "Claude2"),
+        ("decider", "Human/Ops (Architecture Board)"),
+        ("decision_date", "2026-11-30"),
+        ("risk_owner", "Data Platform Lead"),
+        ("expiry", "2027-09-01"),
+        ("formal_decision_ref", "docs/governance/ODP_REQUIREMENT_DISPOSITIONS.md"),
+    ],
+)
+def test_a_cdc_waiver_other_than_the_recorded_ruling_is_refused(field: str, value: str) -> None:
+    manifest = _load_manifest()
+    _member(manifest, *CDC_KEY)["disposition"][field] = value
+    problems = reconciliation_violations(manifest)
+    assert any(f"waiver {field} is {value!r}" in p for p in problems), problems
+
+
+def test_a_cdc_waiver_that_drops_its_blocked_history_is_refused() -> None:
+    manifest = _load_manifest()
+    _member(manifest, *CDC_KEY)["disposition"]["history"].pop()
+    problems = reconciliation_violations(manifest)
+    assert any("does not follow its BLOCKED_BY_EVIDENCE history" in p for p in problems), problems
+
+
+def test_a_cdc_waiver_that_rewrites_the_blocked_record_is_refused() -> None:
+    manifest = _load_manifest()
+    _member(manifest, *CDC_KEY)["disposition"]["history"][-1]["evidence_needed"] = "none"
+    problems = reconciliation_violations(manifest)
+    assert any("history lost its evidence_needed verbatim" in p for p in problems), problems
+
+
+def test_a_cdc_waiver_that_drops_the_live_evidence_list_is_refused() -> None:
+    manifest = _load_manifest()
+    _member(manifest, *CDC_KEY)["disposition"].pop("evidence_needed")
+    problems = reconciliation_violations(manifest)
+    assert any("dropped the live evidence still required" in p for p in problems), problems
+    assert any("CDC names no remaining live evidence" in p for p in problems), problems
+
+
+def test_event_cannot_borrow_the_cdc_waiver() -> None:
+    manifest = _load_manifest()
+    event = _member(manifest, "ODP-FR-INT-001", "EVENT")["disposition"]
+    cdc = _member(manifest, *CDC_KEY)["disposition"]
+    event.update({k: cdc[k] for k in ("state", *WAIVER_SIGNAL_FIELDS, "reopen_trigger")})
+    problems = reconciliation_violations(manifest)
+    assert any(p.startswith("ODP-FR-INT-001::EVENT disposition is 'DECIDED'") for p in problems), problems
+    assert any(p.startswith("ODP-FR-INT-001::EVENT carries decision fields") for p in problems), problems
 
 
 @pytest.mark.parametrize("key", sorted(PRESERVED_GAPS), ids=lambda k: f"{k[0]}::{k[1]}")

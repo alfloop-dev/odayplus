@@ -210,3 +210,21 @@ git diff --check HEAD^1 HEAD
 **執行結果**：
 `origin/dev`=`ee05af41b87d80bbc62be1b0f504523c9a3b1a0a` 已由 merge commit
 `ec867c65fb50b67dbf10f6eebe69772f04adf6b6` 合入 task branch；兩項命令均 exit code 0。
+
+---
+
+<a id="int001-cdc-waiver-2026-12-01"></a>
+
+## 7. 2026-12-01 負責人具名限期豁免 (Named Limited Waiver, `ODP-FR-INT-001::CDC`)
+
+本節是 2026-12-01 人類裁決的庫內轉錄，供 `formal_decision_ref` 解析；裁決權威不是本文件，而是下列 canonical 紀錄。§4 的移交封包與其後 2026-09-08 D20、2026-09-13 H07、PR #1340 的歷史均保留不改。
+
+- **權威紀錄 (Decision Record)**：Pantheon canonical task `HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001`（已封存，terminal `done`，`superseded_by` `ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001`），activity event `2026-12-01T06:32:26Z` 第 (5) 項：「INT-001 CDC: time-bounded waiver - sources are daily batch; CDC not applicable until a source needs sub-daily freshness.」該事件由 Claude 依負責人指示寫入，內容記為負責人蔡尚志之決定；本 task（`ODP-INT001-CDC-WAIVER-261201`）只寫回既有治理清冊，不新增或擴張裁決。
+- **裁決者 (Decider)**：蔡尚志（負責人 / Owner）
+- **裁決日期 (Decision Date)**：`2026-12-01`
+- **風險擁有者 (Risk Owner)**：蔡尚志（負責人 / Owner）
+- **有效期限 (Expiry)**：`2027-03-01`（2027-03-02 起 `check_requirement_members.py` 拒絕本豁免，成員須回到 `OPEN` 重新處置）
+- **適用範圍 (Scope)**：僅 `ODP-FR-INT-001::CDC` 的 live CDC 驗證。PR #1340 的 scoped adapter（`apps/data_platform/cdc.py::ScopedCdcAdapter`）維持已合併程式與 `satisfied` 符號證據，sensor 維持 `STOPPED`。不涵蓋 `EVENT` 或其他成員；不啟動 sensor、不改憑證、基礎設施或資料；**不宣稱 live CDC 已驗證**。
+- **重啟條件 (Reopen Trigger)**：任一來源需要日內（sub-daily）新鮮度、取得真實 live CDC 證據，或負責人修訂裁決；期滿亦自動失效。
+- **仍為必需的證據**：重啟並主張 CDC 實時運作（`VERIFIED`）時，2026-10-03 `BLOCKED_BY_EVIDENCE` 所列證據全數仍需具備——上游 replica set／oplog 窗讀回（`rs.status()` 或 `db.getReplicationInfo()`）、`odp_cdc_reader` 角色讀回、`cdc_checkpoints`／`cdc_staging_events` DDL 經 install 路徑於真實 PostgreSQL 執行，以及啟動 scoped sensor 後 `orders`／`device_log` 端到端延遲對 sub-10s 目標之實測。
+- **狀態轉移**：`BLOCKED_BY_EVIDENCE`（2026-10-03）→ `DECIDED`（2026-12-01）。原 `BLOCKED_BY_EVIDENCE` 處置欄位逐字保存在 manifest 該成員 `disposition.history` 的 2026-10-03 項。
