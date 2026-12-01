@@ -795,6 +795,8 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
     # work is process-local and may share its repository with other jobs and
     # tenants, so a rollback removes exactly these records and nothing else.
     created_intake_ids: list[str] = []
+    # Set once the in-memory SUCCEEDED transition has landed.
+    committed = [False]
 
     @contextmanager
     def _atomic_unit():
@@ -808,8 +810,11 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
         try:
             yield
         except BaseException:
-            for intake_id in created_intake_ids:
-                intake_records.pop(intake_id, None)
+            # After SUCCEEDED has landed only the post-commit audit publish can
+            # still raise; the committed rows stay with their terminal state.
+            if not committed[0]:
+                for intake_id in created_intake_ids:
+                    intake_records.pop(intake_id, None)
             raise
 
     with _atomic_unit():
@@ -1009,25 +1014,30 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     event=completion_audit_event,
                 )
             else:
-                # No SQL transaction: the in-memory queue's state lock is the
-                # commit boundary. While it is held no cancel, reclaim or other
-                # job's completion can run, so the completion audit is the
-                # chain tail exactly until the SUCCEEDED transition lands.
-                commit_section = getattr(persistence.job_queue, "commit_section", None)
-                if not callable(commit_section):
+                # No SQL transaction: the in-memory queue's state lock and the
+                # process-local audit log's commit section together are the
+                # commit boundary. While the queue lock is held no cancel,
+                # reclaim or other job's completion can run; while the audit
+                # section is held no other thread (an API request included)
+                # can append, so the completion audit stays the chain tail and
+                # is removed, unpublished, if the SUCCEEDED transition does not
+                # land. Its WORM write happens only once that transition has.
+                from contextlib import nullcontext
+
+                queue_commit_section = getattr(persistence.job_queue, "commit_section", None)
+                if not callable(queue_commit_section):
                     raise RuntimeError(
                         "In-memory batch listing intake requires the queue commit section"
                     )
                 audit_log = getattr(persistence, "audit_log", None)
-                audit_events = getattr(audit_log, "_events", None)
-                if audit_log is not None and not isinstance(audit_events, list):
+                audit_commit_section = getattr(audit_log, "commit_section", None)
+                if audit_log is not None and not callable(audit_commit_section):
                     raise RuntimeError(
                         "In-memory batch listing intake requires the process-local audit log"
                     )
-                with commit_section():
-                    commit_version = _verify_live_lease()
-                    before_audit_len = len(audit_events) if audit_events is not None else 0
-                    try:
+                with queue_commit_section():
+                    with audit_commit_section() if audit_log is not None else nullcontext():
+                        commit_version = _verify_live_lease()
                         _record_audit_in_transaction(
                             persistence,
                             tenant_id=tenant_id,
@@ -1043,14 +1053,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                             fence_token=job.fence_token,
                             expected_status=JobStatus.RUNNING,
                         )
-                    except BaseException:
-                        if (
-                            audit_events is not None
-                            and len(audit_events) == before_audit_len + 1
-                            and audit_events[-1] is completion_audit_event
-                        ):
-                            audit_events.pop()
-                        raise
+                        committed[0] = True
 
 
 def handle_store_ops_materialize(job: JobRecord, persistence: PersistenceBundle) -> None:

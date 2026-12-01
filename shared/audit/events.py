@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from threading import RLock
 from typing import Any
 from uuid import uuid4
 
@@ -71,22 +73,63 @@ class InMemoryAuditLog:
     def __init__(self, *, worm_sink: AuditWormSink | None = None) -> None:
         self._events: list[AuditEvent] = []
         self._worm_sink = worm_sink
+        # Serialises every chain read and append across threads (API requests
+        # and in-process workers share one log), so a caller holding
+        # ``commit_section`` owns the chain tail until it commits or aborts.
+        self._lock = RLock()
+        # Events recorded inside the active ``commit_section``. Only the lock
+        # holder can observe a non-None value.
+        self._staged: list[AuditEvent] | None = None
 
     def record(self, event: AuditEvent) -> AuditEvent:
-        previous_hash = (
-            self._events[-1].event_hash if self._events else CHAIN_GENESIS_HASH
-        )
-        sink_id = _event_sink_id(event, self._worm_sink)
-        attach_audit_event_integrity(
-            event,
-            sequence=len(self._events) + 1,
-            previous_hash=previous_hash or CHAIN_GENESIS_HASH,
-            sink_id=sink_id,
-        )
-        if self._worm_sink is not None:
-            self._worm_sink.write_audit_event(event)
-        self._events.append(event)
-        return event
+        with self._lock:
+            previous_hash = (
+                self._events[-1].event_hash if self._events else CHAIN_GENESIS_HASH
+            )
+            sink_id = _event_sink_id(event, self._worm_sink)
+            attach_audit_event_integrity(
+                event,
+                sequence=len(self._events) + 1,
+                previous_hash=previous_hash or CHAIN_GENESIS_HASH,
+                sink_id=sink_id,
+            )
+            if self._staged is not None:
+                self._staged.append(event)
+            elif self._worm_sink is not None:
+                self._worm_sink.write_audit_event(event)
+            self._events.append(event)
+            return event
+
+    @contextmanager
+    def commit_section(self) -> Iterator[None]:
+        """Hold the chain across a caller's commit; publish its events only on success.
+
+        This process-local log has no SQL transaction. A caller whose audit
+        must be indivisible from another in-process commit (for example a job's
+        terminal transition) records inside this section. Every other thread's
+        ``record``/``list_events`` waits, so the events recorded here stay the
+        chain tail until the body ends. If the body raises they are removed
+        and never reach the WORM sink; if it completes they are written to the
+        sink after the commit, matching the durable outbox's post-commit
+        delivery. A sink failure then propagates with the committed events kept
+        in the chain.
+        """
+        with self._lock:
+            if self._staged is not None:
+                raise RuntimeError("audit commit sections do not nest")
+            start = len(self._events)
+            staged: list[AuditEvent] = []
+            self._staged = staged
+            try:
+                yield
+            except BaseException:
+                del self._events[start:]
+                raise
+            finally:
+                self._staged = None
+            if self._worm_sink is not None:
+                for event in staged:
+                    self._worm_sink.write_audit_event(event)
 
     def list_events(
         self,
@@ -94,7 +137,8 @@ class InMemoryAuditLog:
         correlation_id: str | None = None,
         tenant_id: str | None = None,
     ) -> list[AuditEvent]:
-        events = list(self._events)
+        with self._lock:
+            events = list(self._events)
         if tenant_id is not None:
             events = [
                 event
@@ -108,7 +152,8 @@ class InMemoryAuditLog:
         return events
 
     def verify_chain(self) -> AuditChainVerification:
-        return verify_audit_chain(self._events)
+        with self._lock:
+            return verify_audit_chain(list(self._events))
 
     def replay(self, events: Iterable[AuditEvent]) -> list[AuditEvent]:
         """Append restored events in their original chain order.
@@ -119,8 +164,9 @@ class InMemoryAuditLog:
         """
 
         replayed: list[AuditEvent] = []
-        for event in sorted(events, key=_audit_event_replay_key):
-            replayed.append(self.record(event))
+        with self._lock:
+            for event in sorted(events, key=_audit_event_replay_key):
+                replayed.append(self.record(event))
         return replayed
 
     def append_verbatim(self, event: AuditEvent) -> AuditEvent:
@@ -143,7 +189,8 @@ class InMemoryAuditLog:
                 "append_verbatim requires an already-stamped event; "
                 "use record() for new events"
             )
-        self._events.append(event)
+        with self._lock:
+            self._events.append(event)
         return event
 
     def delete_event(self, event_id: str) -> None:

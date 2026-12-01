@@ -1168,6 +1168,106 @@ def test_4_memory_two_worker_commit_section_excludes_interleaving_after_audit() 
     assert bundle.audit_log.verify_chain().ok is True
 
 
+def test_4_memory_real_lease_expiry_after_completion_audit_publishes_nothing_and_keeps_api_audit(
+    tmp_path,
+) -> None:
+    """A real 45s lease expiry after the completion audit never leaves a success audit.
+
+    The formal ODayWorker.run_once runs on the memory bundle with a real local
+    WORM sink. Right after the completion audit is recorded, another thread
+    records an ordinary denied ``job.enqueue`` audit for another tenant through
+    the same real ``InMemoryAuditLog.record``, and the worker then sits past
+    its actual 45s lease. No clock, status or fence is changed. The worker must
+    reject the expired lease, roll back its rows, and leave neither the
+    completion audit in the chain nor its WORM object, while the API thread's
+    event lands after it with a valid chain. A later run reclaims the expired
+    lease and commits rows, SUCCEEDED and a published completion audit.
+    """
+    import threading
+    import time
+    from dataclasses import replace
+
+    from shared.audit import AuditEvent
+    from shared.audit.worm import LocalAppendOnlyWormSink
+
+    worm_sink = LocalAppendOnlyWormSink(tmp_path / "audit-worm")
+    bundle = replace(
+        _memory_bundle(worm_sink=worm_sink),
+        operator_intake_repository=InMemoryAssistedIntakeRepository(),
+    )
+    worker = ODayWorker(
+        persistence=bundle,
+        registry=build_default_registry(),
+        heartbeat_interval_seconds=60.0,
+    )
+    job, ids = _enqueue_memory_atomic_batch(bundle, "tenant-real-lease-expiry", "le")
+    real_record = bundle.audit_log.record
+    api_event = AuditEvent(
+        event_type="job.enqueue",
+        actor="system",
+        action="enqueue",
+        resource="job/synthetic-generic",
+        outcome="denied",
+        correlation_id="corr-other-tenant-denied",
+        metadata={"tenant_id": "tenant-other-api", "status_code": 404},
+    )
+    api_done = threading.Event()
+    api_failures: list[BaseException] = []
+
+    def api_request() -> None:
+        try:
+            real_record(api_event)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            api_failures.append(exc)
+        finally:
+            api_done.set()
+
+    completion_events: list[Any] = []
+    api_thread = threading.Thread(target=api_request)
+
+    def outlive_lease_after_completion_audit(event):
+        recorded = real_record(event)
+        if event.event_type == "batch.listing_intake.completed" and event.job_id == job.job_id:
+            completion_events.append(event)
+            api_thread.start()
+            # The independent API write waits for the commit section.
+            assert not api_done.wait(0.5)
+            lease_expires_at = bundle.job_queue.get(job.job_id).lease_expires_at
+            assert lease_expires_at is not None
+            while datetime.now(UTC) <= lease_expires_at:
+                time.sleep(0.25)
+        return recorded
+
+    with patch.object(bundle.audit_log, "record", side_effect=outlive_lease_after_completion_audit):
+        assert worker.run_once() is True
+    api_thread.join(10.0)
+    assert not api_thread.is_alive()
+    assert api_failures == []
+    assert len(completion_events) == 1
+
+    after = bundle.job_queue.get(job.job_id)
+    assert after.status == JobStatus.RUNNING
+    assert (after.payload.get("receipt") or {}).get("status") != "SUCCEEDED"
+    assert bundle.operator_intake_repository.list_intakes() == []
+    assert _completion_audits(bundle) == []
+    assert worm_sink.lookup_audit_event(completion_events[0]) is None
+    events = bundle.audit_log.list_events()
+    assert [evt.event_id for evt in events] == [api_event.event_id]
+    assert [evt.sequence for evt in events] == [1]
+    assert worm_sink.lookup_audit_event(api_event) is not None
+    assert bundle.audit_log.verify_chain().ok is True
+
+    # The original retry owner reclaims the expired lease and commits once.
+    assert worker.run_once() is True
+    final = bundle.job_queue.get(job.job_id)
+    assert final.status == JobStatus.SUCCEEDED
+    assert set(bundle.operator_intake_repository.intakes) == ids
+    completed = _completion_audits(bundle)
+    assert [evt.job_id for evt in completed] == [job.job_id]
+    assert worm_sink.lookup_audit_event(completed[0]) is not None
+    assert bundle.audit_log.verify_chain().ok is True
+
+
 def test_4_pure_version_loss_on_in_memory_queue_rolls_back_and_records_stale_worker() -> None:
     """External version bump (same fence token, same RUNNING status) triggers rollback."""
     bundle = _memory_bundle_with_intake_repo()
