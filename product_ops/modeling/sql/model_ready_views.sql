@@ -369,8 +369,9 @@ transaction_daily AS (
     HAVING count(*) FILTER (WHERE source_txn.contributes_revenue) > 0
 ),
 daily_partition_proof AS (
-    -- A daily key alone is not full-day coverage: require the actual UTC-day
-    -- bounds too. Separately account for overlapping work through the same
+    -- Actual UTC-day bounds establish full-day coverage, not the scheduling
+    -- label: the original backfill CLI uses start__end even for whole days.
+    -- Separately account for overlapping work through the same
     -- settlement proof, carrying a bounded overlapping EOF's actual clock.
     -- A fully accounted unrelated window only removes the global veto; it
     -- cannot replace missing day coverage or rewrite contributing clocks.
@@ -381,8 +382,7 @@ daily_partition_proof AS (
         greatest(min(proof.finished_at), max(overlap.finished_at)) AS finished_at
     FROM transaction_daily
     INNER JOIN authoritative_order_partitions AS proof
-        ON proof.partition_key = transaction_daily.date::text
-       AND proof.window_start = transaction_daily.date::timestamp AT TIME ZONE 'UTC'
+        ON proof.window_start = transaction_daily.date::timestamp AT TIME ZONE 'UTC'
        AND proof.window_end = (transaction_daily.date + 1)::timestamp AT TIME ZONE 'UTC'
     LEFT JOIN LATERAL (
         SELECT bool_and(settled.run_id IS NOT NULL) AS complete,

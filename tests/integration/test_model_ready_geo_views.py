@@ -1492,12 +1492,10 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
 
         # product_ops.data_platform.backfill._windows accepts sub-day timestamps
         # (e.g. 12:00..00:00, omitting a 09:00 order while loading a 15:00 order)
-        # yet emits a 'YYYY-MM-DD__YYYY-MM-DD' partition key, and ingestion_runs
-        # persists no window bounds. Neither a single-day nor a multi-day
-        # 'start__end' backfill run may satisfy full-day completeness for the
-        # target day or any of its 28 prior feature days, whether as the sole
-        # reconciled/EOF run that loaded the afternoon transaction or as a
-        # completion candidate after a partial/failed daily run.
+        # yet emits the same 'YYYY-MM-DD__YYYY-MM-DD' label as a full-day read.
+        # Its persisted afternoon bounds cannot prove full-day completeness for
+        # the target or any prior day. Backfills with absent bounds likewise
+        # cannot substitute for actual coverage, including after a partial run.
         recovery_eof_at = _at(FORECAST_TARGET_DAY + timedelta(days=4), 6)
         for day, run, reason in (
             (FORECAST_TARGET_DAY, target_run, "SOURCE_RUN_NOT_COMPLETE"),
@@ -1833,6 +1831,145 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
             assert late_row["feature_snapshot_time"] == prior_eof_at
 
         assert _forecast_rows(connection, tenant_id, store_id) == baseline
+
+
+@pytest.mark.parametrize("scope", ("target", "prior", "all"))
+@pytest.mark.parametrize("eof_rows", (None, 0, 1), ids=("unpaged", "empty-eof", "row-eof"))
+def test_postgresql_forecast_full_day_cli_backfills_prove_target_and_prior_days(
+    intake_blank_db, scope: str, eof_rows: int | None,
+) -> None:
+    """Use the original CLI windows with the installed SQL and original loader.
+
+    Only synthetic durable run/lineage states are seeded, not a source import.
+    No scheduled daily-key proof remains for the replaced days. Earlier clean
+    chunks stay partial; only their matching real EOF can admit the full day.
+    """
+    spec = MODEL_SPECS["forecastops"]
+    bounds = DataBounds(
+        _at(FORECAST_FIRST_DAY, 0), _at(FORECAST_TARGET_DAY + timedelta(days=1), 0), 10,
+    )
+    windows = _windows(bounds.start, bounds.end, partition_days=1, max_partitions=29)
+    assert len(windows) == 29
+    selected = [window for window in windows if scope == "all" or window.start.date() == (
+        FORECAST_TARGET_DAY if scope == "target" else FORECAST_PRIOR_DAY
+    )]
+    reason = "PRIOR_SOURCE_NOT_COMPLETE" if scope == "prior" else "SOURCE_RUN_NOT_COMPLETE"
+    eof_start = _at(FORECAST_TARGET_DAY + timedelta(days=3), 4)
+    eof_end = eof_start + timedelta(hours=1)
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, runs = _seed_forecast_history(connection)
+        client = _PsycopgInstallationClient(connection)
+        installed = ModelReadyViewInstaller(client).install()
+        digest = hashlib.sha256(MODEL_READY_SQL_PATH.read_bytes()).hexdigest()
+        assert installed["sql_sha256"] == installed["forecast"]["installer_sha256"] == digest
+        assert installed["forecast"]["view_version"] == spec.expected_view_version
+        source = PostgresModelReadySource(client)
+        baseline = source.load(spec, bounds)
+        before = _forecast_rows(connection, tenant_id, store_id)
+        for window in selected:
+            day = window.start.date()
+            assert window.partition_key == f"{day}__{day + timedelta(days=1)}"
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET partition_key = %s, "
+                "window_start = %s, window_end = %s, partition_complete = %s WHERE run_id = %s",
+                (window.partition_key, window.start, window.end, eof_rows is None, runs[day]),
+            )
+        if eof_rows is not None:
+            assert _forecast_target(connection, tenant_id, store_id) == (False, reason)
+            with pytest.raises(ModelReadyDataError, match="not trainable"):
+                source.load(spec, bounds)
+
+        snapshots = set(baseline.rows[0]["source_snapshot_ids"])
+        proof_runs = []
+        for window in selected:
+            day = window.start.date()
+            run = runs[day]
+            if eof_rows is not None:
+                cursor = f"forecast-cursor:{day}"
+                run = _insert_run(
+                    connection, name=f"full-day-cli-eof:{day}", source_kind="orders",
+                    partition_key=window.partition_key, window=window,
+                    resumed_from=cursor, final_cursor=f"full-day-cli-tail:{day}" if eof_rows else cursor,
+                    started_at=eof_start, finished_at=eof_end,
+                    processed_count=eof_rows, valid_loaded=eof_rows,
+                )
+                if eof_rows:
+                    name = f"full-day-cli-tail:{day}"
+                    txn = _insert_transaction(
+                        connection, tenant_id=tenant_id, store_id=store_id, name=name,
+                        event_time=_at(day, 11), amount=7, daily_runs={day: run},
+                    )
+                    connection.execute(
+                        "UPDATE core.transactions SET observation_time = %s, ingested_at = %s "
+                        "WHERE transaction_id = %s", (eof_start, eof_start, txn),
+                    )
+                    connection.execute(
+                        "UPDATE data_plane.canonical_lineage SET projected_at = %s "
+                        "WHERE canonical_id = %s", (eof_start, txn),
+                    )
+                    snapshots.add(str(_id(f"snapshot:{name}")))
+                assert connection.execute(
+                    "SELECT partition_complete FROM data_plane.ingestion_runs WHERE run_id = %s",
+                    (runs[day],),
+                ).fetchone() == (False,)
+            proof_runs.append(run)
+            assert connection.execute(
+                "SELECT count(*) FROM data_plane.ingestion_runs WHERE source_kind = 'orders' "
+                "AND partition_key = %s", (day.isoformat(),),
+            ).fetchone() == (0,)
+
+        loaded = source.load(spec, bounds)
+        expected_fingerprint = hashlib.sha256(
+            (f"{spec.relation}|{','.join(spec.required_columns)}|"
+             f"{bounds.start.isoformat()}|{bounds.end.isoformat()}|{bounds.max_rows}").encode()
+        ).hexdigest()
+        assert loaded.query_sha256 == baseline.query_sha256 == expected_fingerprint
+        assert loaded.bounds == bounds
+        assert loaded.relation == spec.relation
+        (row,) = loaded.rows
+        assert (row["tenant_id"], row["store_id"], row["date"]) == (
+            tenant_id, store_id, FORECAST_TARGET_DAY,
+        )
+        assert row["view_version"] == spec.expected_view_version
+        assert set(row["source_snapshot_ids"]) == snapshots
+        added = 7 if eof_rows else 0
+        assert row["daily_net_revenue"] == pytest.approx(
+            baseline.rows[0]["daily_net_revenue"] + (added if scope != "prior" else 0)
+        )
+        prior_days = sum(window.start.date() < FORECAST_TARGET_DAY for window in selected)
+        assert row["rolling_mean_28"] == pytest.approx(
+            baseline.rows[0]["rolling_mean_28"] + added * prior_days / 28
+        )
+        expected_clock = eof_end if eof_rows is not None else baseline.rows[0]["feature_snapshot_time"]
+        assert row["feature_snapshot_time"] == expected_clock
+        assert row["prediction_origin_time"] == expected_clock + timedelta(microseconds=1)
+        assert row["label_maturity_time"] == (
+            eof_end if eof_rows is not None and scope != "prior" else baseline.rows[0]["label_maturity_time"]
+        )
+        if eof_rows is not None:
+            assert expected_clock > before[FORECAST_TARGET_DAY]["feature_snapshot_time"]
+            assert all(
+                _forecast_rows(connection, tenant_id, store_id)[window.start.date()]["label_maturity_time"]
+                == eof_end for window in selected
+            )
+
+        # Keep the identical CLI label and (for paged work) the intact cursor
+        # chain. A fully settled sub-day extraction is still not day coverage.
+        window = selected[-1]
+        day = window.start.date()
+        scoped_runs = [runs[day], proof_runs[-1]]
+        for start, end in (
+            (_at(day, 12), window.end), (window.start, _at(day, 12)), (None, None),
+        ):
+            with connection.transaction(force_rollback=True):
+                connection.execute(
+                    "UPDATE data_plane.ingestion_runs SET window_start = %s, window_end = %s "
+                    "WHERE run_id = ANY(%s)", (start, end, scoped_runs),
+                )
+                assert _forecast_target(connection, tenant_id, store_id) == (False, reason)
+                with pytest.raises(ModelReadyDataError, match="not trainable"):
+                    source.load(spec, bounds)
 
 
 @pytest.mark.parametrize("day", (FORECAST_TARGET_DAY, FORECAST_PRIOR_DAY))

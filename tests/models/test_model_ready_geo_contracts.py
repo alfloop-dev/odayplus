@@ -130,16 +130,14 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'" in transaction_source
     assert "sum(source_txn.net_amount) FILTER (WHERE source_txn.contributes_revenue)" in body
     assert "HAVING count(*) FILTER (WHERE source_txn.contributes_revenue) > 0" in body
-    assert "proof.partition_key = transaction_daily.date::text" in body
     assert "proof.finished_at >= transaction_daily.source_run_finished_at" not in body
     assert "partition_proof.finished_at,\n" in body
     assert "AND prior_complete_day_count_28 = 28" in body
     assert "'PRIOR_SOURCE_NOT_COMPLETE'" in body
-    # Exact-key partition completion is not full-day coverage. Only the event
-    # date's exact ISO daily key can satisfy daily_partition_proof; backfills
-    # accept arbitrary sub-day windows and never substitute for that day.
+    # Full-day coverage comes from actual bounds, not lossy partition labels.
+    # Whole-day CLI backfills qualify; sub-day and unproven windows do not.
     daily_proof = body.split("daily_partition_proof AS (", 1)[1].split("mature_daily AS (", 1)[0]
-    assert "ON proof.partition_key = transaction_daily.date::text" in daily_proof
+    assert "proof.partition_key = transaction_daily.date::text" not in daily_proof
     assert "proof.window_start = transaction_daily.date::timestamp AT TIME ZONE 'UTC'" in daily_proof
     assert "proof.window_end = (transaction_daily.date + 1)::timestamp AT TIME ZONE 'UTC'" in daily_proof
     assert "split_part(completion.partition_key, '__'" not in body
