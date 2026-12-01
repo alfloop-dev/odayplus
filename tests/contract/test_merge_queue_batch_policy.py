@@ -440,6 +440,7 @@ def test_scenario_3_unrecognised_queue_ref_is_refused(tmp_path: Path) -> None:
         ("fork/odayplus", "task/ODP-CANONICAL-INTAKE-STORAGE-RETRY-TEST-261123", ""),
         ("alfloop-dev/odayplus", "task/ODP-STAGING-PASSWORD-JOURNEY-261121", ".orchestrator/test_supervisor.py"),
         ("alfloop-dev/odayplus", "task/ODP-CORE-OPS-PROD-IMPLEMENTATION-261121", ".orchestrator/test_supervisor.py"),
+        ("alfloop-dev/odayplus", "task/ODP-LISTINGS-BULK-SUBMISSION-WRITER-261201", ".orchestrator/test_supervisor.py"),
         ("alfloop-dev/odayplus", "task/ODP-OPERATOR-ERROR-DIAGNOSTICS-261123", ".orchestrator/test_supervisor.py"),
         ("fork/odayplus", "task/ODP-OPERATOR-ERROR-DIAGNOSTICS-261123", ""),
         ("alfloop-dev/odayplus", "task/ODP-FORECAST-SOURCE-COMPLETENESS-261024", ".orchestrator/test_supervisor.py"),
@@ -448,6 +449,7 @@ def test_scenario_3_unrecognised_queue_ref_is_refused(tmp_path: Path) -> None:
         ("alfloop-dev/odayplus", "task/ODP-STAGING-RECOVERY-NOCLOBBER-261123", ".orchestrator/test_supervisor.py"),
         ("alfloop-dev/odayplus", "task/ODP-OSS-POLICY-D01-AMENDMENT-261123", ".orchestrator/test_supervisor.py"),
         ("alfloop-dev/odayplus", "task/ODP-NPM-CROSS-SPAWN-AUDIT-261201", ".orchestrator/test_supervisor.py"),
+        ("alfloop-dev/odayplus", "task/ODP-MLFLOW-SECURITY-AUDIT-261201", ".orchestrator/test_supervisor.py"),
         ("fork/odayplus", "task/ODP-STAGING-PASSWORD-JOURNEY-261121", ""),
     ],
 )
