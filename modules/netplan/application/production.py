@@ -22,6 +22,7 @@ from solver.netplan import (
 )
 from solver.netplan.optimizer import (
     _candidate_from_selected,
+    _destination_site_option_groups,
     _effective_budget_cost,
     _option_is_lease_admissible,
     _require_declared_resource,
@@ -304,6 +305,10 @@ def _solve_ortools_cp_sat(
             for index, option in enumerate(options):
                 if not _option_is_lease_admissible(option, scenario.constraints):
                     model.add(variables[(entity_id, index)] == 0)
+    for _site_id, members in _destination_site_option_groups(
+        scenario.options_by_entity
+    ).items():
+        model.add(sum(variables[(entity_id, index)] for entity_id, index in members) <= 1)
     for signature in excluded_signatures or set():
         selected_variables = [
             variables[(entity_id, index)]
@@ -535,6 +540,7 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
                 risk_score=option.risk_score,
                 capacity_delta=option.capacity_delta,
                 admissible=_option_is_lease_admissible(option, scenario.constraints),
+                destination_site_id=option.destination_site_id,
             )
             for option in entity_options
         )

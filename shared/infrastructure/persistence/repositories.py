@@ -2220,6 +2220,15 @@ class DurableNetPlanRepository:
             return bool(value)
         return 1 if value else 0
 
+    def _from_sql_bool(self, value: Any, *, field_name: str) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        raise ValueError(
+            f"invalid persisted boolean for {field_name}: {value!r} ({type(value).__name__})"
+        )
+
     def _row_to_store_lease(self, row: Any) -> StoreLeaseContract:
         return StoreLeaseContract.from_mapping(
             {
@@ -2229,18 +2238,26 @@ class DurableNetPlanRepository:
                 "lease_expiry_date": row["lease_expiry_date"],
                 "monthly_rent": row["monthly_rent"],
                 "deposit_amount": row["deposit_amount"],
-                "break_clause_allowed": bool(row["break_clause_allowed"]),
+                "break_clause_allowed": self._from_sql_bool(
+                    row["break_clause_allowed"], field_name="break_clause_allowed"
+                ),
                 "break_notice_months": row["break_notice_months"],
                 "early_termination_penalty": row["early_termination_penalty"],
                 "restoration_cost_estimate": row["restoration_cost_estimate"],
-                "renewal_option_flag": bool(row["renewal_option_flag"]),
+                "renewal_option_flag": self._from_sql_bool(
+                    row["renewal_option_flag"], field_name="renewal_option_flag"
+                ),
                 "renewal_notice_deadline_days": row["renewal_notice_deadline_days"],
                 "rent_escalation_cap_rate": row["rent_escalation_cap_rate"],
                 "landlord_consent_status": row["landlord_consent_status"],
-                "alteration_permitted": bool(row["alteration_permitted"]),
+                "alteration_permitted": self._from_sql_bool(
+                    row["alteration_permitted"], field_name="alteration_permitted"
+                ),
                 "source_system": row["source_system"],
                 "source_snapshot_id": row["source_snapshot_id"],
-                "is_simulated": bool(row["is_simulated"]),
+                "is_simulated": self._from_sql_bool(
+                    row["is_simulated"], field_name="is_simulated"
+                ),
             }
         )
 
@@ -2256,10 +2273,15 @@ class DurableNetPlanRepository:
                 "expected_monthly_rent": row["expected_monthly_rent"],
                 "security_deposit": row["security_deposit"],
                 "fitout_grace_days": row["fitout_grace_days"],
-                "zoning_commercial_permitted": bool(row["zoning_commercial_permitted"]),
+                "zoning_commercial_permitted": self._from_sql_bool(
+                    row["zoning_commercial_permitted"],
+                    field_name="zoning_commercial_permitted",
+                ),
                 "source_feed_id": row["source_feed_id"],
                 "source_snapshot_id": row["source_snapshot_id"],
-                "is_simulated": bool(row["is_simulated"]),
+                "is_simulated": self._from_sql_bool(
+                    row["is_simulated"], field_name="is_simulated"
+                ),
             }
         )
 

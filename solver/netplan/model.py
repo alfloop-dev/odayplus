@@ -42,6 +42,15 @@ class LandlordConsentStatus(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+def _require_bool(value: Any, *, field_name: str) -> bool:
+    """Require an explicit JSON/Python boolean; never coerce non-empty strings like 'false' to True."""
+    if isinstance(value, bool):
+        return value
+    raise ValueError(
+        f"{field_name} must be a boolean, got {value!r} ({type(value).__name__})"
+    )
+
+
 @dataclass(frozen=True)
 class LeaseAdmissibilityResult:
     """Outcome of evaluating lease feasibility for one network planning option."""
@@ -55,6 +64,23 @@ class LeaseAdmissibilityResult:
     reason: str
     evidence_snapshot_id: str
     is_simulated: bool = False
+    lease_cost_delta: float | None = None
+
+    def __post_init__(self) -> None:
+        _require_bool(self.fail_closed_triggered, field_name="fail_closed_triggered")
+        _require_bool(self.is_simulated, field_name="is_simulated")
+        if self.adjusted_budget_cost is not None and self.adjusted_budget_cost < 0.0:
+            raise ValueError(
+                f"adjusted_budget_cost must be >= 0.0, got {self.adjusted_budget_cost}"
+            )
+        if self.lease_cost_delta is not None and self.lease_cost_delta < 0.0:
+            raise ValueError(
+                f"lease_cost_delta must be >= 0.0, got {self.lease_cost_delta}"
+            )
+        if self.overlap_window_days is not None and self.overlap_window_days < 0:
+            raise ValueError(
+                f"overlap_window_days must be >= 0, got {self.overlap_window_days}"
+            )
 
     @property
     def is_admissible(self) -> bool:
@@ -74,6 +100,10 @@ class LeaseAdmissibilityResult:
         adjusted = None if adjusted_raw is None else float(adjusted_raw)
         if adjusted is not None and adjusted < 0.0:
             raise ValueError(f"adjusted_budget_cost must be >= 0.0, got {adjusted}")
+        delta_raw = data.get("lease_cost_delta")
+        delta = None if delta_raw is None else float(delta_raw)
+        if delta is not None and delta < 0.0:
+            raise ValueError(f"lease_cost_delta must be >= 0.0, got {delta}")
         overlap_raw = data.get("overlap_window_days")
         overlap = None if overlap_raw is None else int(overlap_raw)
         if overlap is not None and overlap < 0:
@@ -82,16 +112,21 @@ class LeaseAdmissibilityResult:
             entity_id=str(data["entity_id"]),
             action=NetworkAction(str(data["action"]).upper()),
             status=LeaseAdmissibilityStatus(str(data["status"]).upper()),
-            fail_closed_triggered=bool(data["fail_closed_triggered"]),
+            fail_closed_triggered=_require_bool(
+                data["fail_closed_triggered"], field_name="fail_closed_triggered"
+            ),
             adjusted_budget_cost=adjusted,
             overlap_window_days=overlap,
             reason=str(data["reason"]),
             evidence_snapshot_id=str(data["evidence_snapshot_id"]),
-            is_simulated=bool(data.get("is_simulated", False)),
+            is_simulated=_require_bool(
+                data.get("is_simulated", False), field_name="is_simulated"
+            ),
+            lease_cost_delta=delta,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "entity_id": self.entity_id,
             "action": self.action.value,
             "status": self.status.value,
@@ -102,6 +137,9 @@ class LeaseAdmissibilityResult:
             "evidence_snapshot_id": self.evidence_snapshot_id,
             "is_simulated": self.is_simulated,
         }
+        if self.lease_cost_delta is not None:
+            payload["lease_cost_delta"] = self.lease_cost_delta
+        return payload
 
 
 class ConstraintClass(StrEnum):
@@ -160,6 +198,11 @@ class ActionOption:
 
     source_snapshot_ids: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    # Physical destination candidate site occupied by a MOVE action (or
+    # optionally overridden for OPEN). Preserved across option serialization so
+    # both MIP and CP-SAT solvers enforce single-occupancy mutual exclusion
+    # across candidate OPEN and store MOVE actions targeting the same site.
+    destination_site_id: str | None = None
     # Evaluated lease admissibility outcome (ODP-FR-NET-002 / D18).
     # ``None`` means lease admissibility was not evaluated for this option; when
     # ``NetPlanConstraints.enforce_lease_admissibility`` is enabled, both
@@ -169,6 +212,12 @@ class ActionOption:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> ActionOption:
+        raw_dest = data.get("destination_site_id")
+        destination_site_id = (
+            str(raw_dest).strip()
+            if raw_dest is not None and str(raw_dest).strip()
+            else None
+        )
         raw_lease = data.get("lease_admissibility")
         parsed_lease = (
             raw_lease
@@ -194,6 +243,7 @@ class ActionOption:
             period_key=str(data.get("period_key", "")),
             source_snapshot_ids=tuple(str(v) for v in data.get("source_snapshot_ids", ())),
             notes=tuple(str(v) for v in data.get("notes", ())),
+            destination_site_id=destination_site_id,
             lease_admissibility=parsed_lease,
         )
 
@@ -214,6 +264,8 @@ class ActionOption:
             "source_snapshot_ids": list(self.source_snapshot_ids),
             "notes": list(self.notes),
         }
+        if self.destination_site_id is not None:
+            payload["destination_site_id"] = self.destination_site_id
         if self.lease_admissibility is not None:
             payload["lease_admissibility"] = self.lease_admissibility.to_dict()
         return payload
@@ -299,7 +351,10 @@ class NetPlanConstraints:
             max_labour_headcount=_optional_float(data.get("max_labour_headcount")),
             min_coverage_delta=_optional_float(data.get("min_coverage_delta")),
             max_open_per_dilution_zone=_optional_int(data.get("max_open_per_dilution_zone")),
-            enforce_lease_admissibility=bool(data.get("enforce_lease_admissibility", False)),
+            enforce_lease_admissibility=_require_bool(
+                data.get("enforce_lease_admissibility", False),
+                field_name="enforce_lease_admissibility",
+            ),
             max_lease_overlap_days=_optional_int(data.get("max_lease_overlap_days")),
             policy_version=str(data.get("policy_version", NETPLAN_POLICY_VERSION)),
         )

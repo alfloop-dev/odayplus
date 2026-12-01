@@ -34,8 +34,11 @@ from modules.netplan.domain.planning import (
     NetPlanScenarioStatus,
     OutcomeRecord,
     ScenarioSolveRecord,
+    _is_candidate_entity,
+    apply_lease_admissibility_to_options,
     build_outcome_record,
     build_scenario_options,
+    strip_lease_admissibility_from_options,
 )
 from modules.netplan.infrastructure.repositories import InMemoryNetPlanRepository
 from shared.governance.decision_policy import (
@@ -340,6 +343,9 @@ class NetPlanService:
         constraints: NetPlanConstraints | Mapping[str, Any] | None = None,
         existing_stores: Sequence[ExistingStoreInput | Mapping[str, Any]] | None = None,
         candidate_sites: Sequence[CandidateSiteInput | Mapping[str, Any]] | None = None,
+        evaluation_date: date | None = None,
+        store_leases: Mapping[str, StoreLeaseContract] | None = None,
+        candidate_leases: Mapping[str, CandidateSiteLeaseTerms] | None = None,
     ) -> NetPlanScenario:
         from dataclasses import replace
 
@@ -366,52 +372,89 @@ class NetPlanService:
                 else NetPlanConstraints.from_mapping(constraints)
             )
         updated_horizon = planning_horizon or scenario.planning_horizon
-        updated_options = scenario.options_by_entity
-        if existing_stores is not None or candidate_sites is not None:
-            new_options: dict[str, tuple[ActionOption, ...]] = {}
-            lease_kwargs: dict[str, Any] = {}
-            if updated_constraints.lease_constraint_active:
-                resolved_stores, resolved_candidates = self._resolve_lease_inputs(
-                    scenario.tenant_id
+        entities_changed = existing_stores is not None or candidate_sites is not None
+        horizon_changed = updated_horizon != scenario.planning_horizon
+        lease_active_before = scenario.constraints.lease_constraint_active
+        lease_active_after = updated_constraints.lease_constraint_active
+        lease_config_changed = (
+            lease_active_before != lease_active_after
+            or updated_constraints.max_lease_overlap_days
+            != scenario.constraints.max_lease_overlap_days
+        )
+        lease_inputs_supplied = (
+            evaluation_date is not None
+            or store_leases is not None
+            or candidate_leases is not None
+        )
+
+        if entities_changed:
+            merged_options: dict[str, tuple[ActionOption, ...]] = {}
+            if existing_stores is not None:
+                merged_options.update(
+                    build_scenario_options(
+                        existing_stores=existing_stores,
+                        candidate_sites=(),
+                    )
                 )
-                lease_kwargs = {
-                    "store_leases": resolved_stores,
-                    "candidate_leases": resolved_candidates,
-                    "planning_horizon": updated_horizon,
-                    "enforce_lease_admissibility": True,
-                    "max_overlap_days": (
+            else:
+                for entity_id, opts in scenario.options_by_entity.items():
+                    if opts and not _is_candidate_entity(opts):
+                        merged_options[entity_id] = opts
+
+            if candidate_sites is not None:
+                merged_options.update(
+                    build_scenario_options(
+                        existing_stores=(),
+                        candidate_sites=candidate_sites,
+                    )
+                )
+            else:
+                for entity_id, opts in scenario.options_by_entity.items():
+                    if opts and _is_candidate_entity(opts):
+                        merged_options[entity_id] = opts
+        else:
+            merged_options = dict(scenario.options_by_entity)
+
+        if lease_active_after:
+            has_unevaluated = any(
+                option.lease_admissibility is None
+                for opts in merged_options.values()
+                for option in opts
+            )
+            if (
+                entities_changed
+                or horizon_changed
+                or lease_config_changed
+                or lease_inputs_supplied
+                or has_unevaluated
+            ):
+                resolved_stores, resolved_candidates = self._resolve_lease_inputs(
+                    scenario.tenant_id,
+                    store_leases=store_leases,
+                    candidate_leases=candidate_leases,
+                )
+                updated_options = apply_lease_admissibility_to_options(
+                    merged_options,
+                    store_leases=resolved_stores,
+                    candidate_leases=resolved_candidates,
+                    planning_horizon=updated_horizon,
+                    evaluation_date=evaluation_date,
+                    max_overlap_days=(
                         updated_constraints.max_lease_overlap_days
                         if updated_constraints.max_lease_overlap_days is not None
                         else DEFAULT_MAX_OVERLAP_DAYS
                     ),
-                }
-            if existing_stores is not None:
-                new_options.update(
-                    build_scenario_options(
-                        existing_stores=existing_stores,
-                        candidate_sites=(),
-                        **lease_kwargs,
-                    )
                 )
             else:
-                for entity_id, opts in scenario.options_by_entity.items():
-                    if opts and opts[0].action != NetworkAction.OPEN:
-                        new_options[entity_id] = opts
-
-            if candidate_sites is not None:
-                new_options.update(
-                    build_scenario_options(
-                        existing_stores=(),
-                        candidate_sites=candidate_sites,
-                        **lease_kwargs,
-                    )
-                )
-            else:
-                for entity_id, opts in scenario.options_by_entity.items():
-                    if opts and opts[0].action == NetworkAction.OPEN:
-                        new_options[entity_id] = opts
-
-            updated_options = new_options
+                updated_options = merged_options
+        elif lease_active_before or any(
+            option.lease_admissibility is not None
+            for opts in merged_options.values()
+            for option in opts
+        ):
+            updated_options = strip_lease_admissibility_from_options(merged_options)
+        else:
+            updated_options = merged_options
 
         updated = replace(
             scenario,

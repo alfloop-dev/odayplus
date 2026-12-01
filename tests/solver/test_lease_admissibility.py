@@ -15,17 +15,21 @@ Covers:
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from apps.api.oday_api.main import create_app
 from modules.netplan import (
     CandidateSiteInput,
     CandidateSiteLeaseTerms,
     ConstraintClass,
     ExistingStoreInput,
+    InMemoryNetPlanRepository,
     LandlordConsentStatus,
     LeaseAdmissibilityChecker,
     LeaseAdmissibilityStatus,
@@ -41,6 +45,7 @@ from modules.netplan import (
     load_lease_dataset,
     parse_planning_horizon,
 )
+from shared.auth import Role
 from shared.infrastructure.persistence import (
     DurableNetPlanRepository,
     SqliteDocumentStore,
@@ -53,6 +58,7 @@ from solver.netplan import (
     ActionOption,
     solve_network_plan,
 )
+from tests.integration._authz import auth_headers
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PILOT_LEASE_DATASET_PATH = (
@@ -831,3 +837,691 @@ class TestLeaseMigrationDiscovery:
         asset_paths = [asset.path for asset in step_0030.assets]
         assert any(p.endswith("0030_core_store_leases.py") for p in asset_paths)
         assert any(p.endswith("000037_core_store_leases.sql") for p in asset_paths)
+
+
+class TestReviewRegressionsR1ToR5:
+    """Targeted regressions and counterfactuals for review findings R1-R5."""
+
+    def test_r1_update_scenario_horizon_only_and_api_reevaluates_lease_admissibility(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """R1: updating planning_horizon alone (service & PUT API) re-evaluates all options."""
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        db_path = tmp_path / "r1_update_leases.sqlite3"
+        tenant_id = "tenant-r1"
+        engine = SqliteEngine(db_path)
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+
+        mip_service = NetPlanService(repository=repo, runtime_mode="dev")
+        cpsat_service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            runtime_mode="production",
+        )
+        mip_service.load_lease_dataset(tenant_id, PILOT_LEASE_DATASET_PATH)
+
+        cand = CandidateSiteInput(
+            candidate_site_id="CND-TPE-NORTH-01",
+            expected_gross_margin=300_000.0,
+            open_cost=150_000.0,
+            risk_score=0.2,
+            source_snapshot_ids=("cand-tpe-north-01",),
+        )
+        constraints = NetPlanConstraints(
+            max_budget=1_000_000.0,
+            min_action_counts={NetworkAction.OPEN: 1},
+            enforce_lease_admissibility=True,
+        )
+
+        # Direct fresh 2027Q1 baseline must be infeasible (signing_deadline 2026-10-31 expired)
+        direct_2027 = mip_service.create_scenario(
+            tenant_id=tenant_id,
+            scenario_name="Direct 2027Q1",
+            planning_horizon="2027Q1",
+            constraints=constraints,
+            candidate_sites=(cand,),
+            correlation_id="corr-r1-direct",
+        )
+        direct_solve = mip_service.solve(direct_2027.scenario_id)
+        assert direct_solve.result.solver_status == STATUS_INFEASIBLE
+
+        # Create in 2026Q4 -> optimal/OPEN, then update ONLY planning_horizon -> 2027Q1
+        for label, service in (("mip", mip_service), ("cpsat", cpsat_service)):
+            scenario = service.create_scenario(
+                tenant_id=tenant_id,
+                scenario_name=f"Update Horizon {label}",
+                planning_horizon="2026Q4",
+                constraints=constraints,
+                candidate_sites=(cand,),
+                correlation_id=f"corr-r1-{label}",
+            )
+            solve_q4 = service.solve(scenario.scenario_id)
+            assert solve_q4.result.solver_status == STATUS_OPTIMAL
+            assert solve_q4.result.selected_actions[0].action is NetworkAction.OPEN
+            assert solve_q4.result.budget_usage == 555_000.0
+
+            updated = service.update_scenario(
+                scenario.scenario_id,
+                planning_horizon="2027Q1",
+            )
+            open_opt = next(
+                o for o in updated.options_by_entity["CND-TPE-NORTH-01"] if o.action is NetworkAction.OPEN
+            )
+            assert open_opt.lease_admissibility is not None
+            assert open_opt.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+            assert "signing_deadline" in open_opt.lease_admissibility.reason
+            solve_q1 = service.solve(updated.scenario_id)
+            assert solve_q1.result.solver_status == STATUS_INFEASIBLE
+            assert solve_q1.result.infeasible is True
+
+            # Roundtrip back to 2026Q4: deposit must NOT be double-counted and snapshots stay clean
+            reverted = service.update_scenario(
+                scenario.scenario_id,
+                planning_horizon="2026Q4",
+            )
+            reverted_open = next(
+                o for o in reverted.options_by_entity["CND-TPE-NORTH-01"] if o.action is NetworkAction.OPEN
+            )
+            assert reverted_open.budget_cost == 555_000.0
+            assert reverted_open.source_snapshot_ids == (
+                "cand-tpe-north-01",
+                "SNAP-SIM-CAND-20261201-01",
+            )
+            solve_reverted = service.solve(reverted.scenario_id)
+            assert solve_reverted.result.solver_status == STATUS_OPTIMAL
+            assert solve_reverted.result.budget_usage == 555_000.0
+
+        # HTTP API regression: PUT /api/v1/netplan/scenarios/{id} changing only planning_horizon
+        client = TestClient(
+            create_app(netplan_repository=repo),
+            headers=auth_headers(Role.EXECUTIVE),
+        )
+
+        create_resp = client.post(
+            "/api/v1/netplan/scenarios",
+            json={
+                "tenant_id": tenant_id,
+                "scenario_name": "API Horizon Reeval",
+                "planning_horizon": "2026Q4",
+                "constraints": {
+                    "max_budget": 1_000_000.0,
+                    "min_action_counts": {"OPEN": 1},
+                    "enforce_lease_admissibility": True,
+                },
+                "candidate_sites": [
+                    {
+                        "candidate_site_id": "CND-TPE-NORTH-01",
+                        "expected_gross_margin": 300_000.0,
+                        "open_cost": 150_000.0,
+                        "risk_score": 0.2,
+                        "source_snapshot_ids": ["cand-tpe-north-01"],
+                    }
+                ],
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        api_scenario_id = create_resp.json()["scenario_id"]
+
+        solve_resp_q4 = client.post(f"/api/v1/netplan/scenarios/{api_scenario_id}/solve", json={})
+        assert solve_resp_q4.status_code == 200, solve_resp_q4.text
+        assert solve_resp_q4.json()["result"]["solver_status"] == STATUS_OPTIMAL
+
+        put_resp = client.put(
+            f"/api/v1/netplan/scenarios/{api_scenario_id}",
+            json={"planning_horizon": "2027Q1"},
+        )
+        assert put_resp.status_code == 200, put_resp.text
+        put_open = next(
+            opt
+            for opt in put_resp.json()["options_by_entity"]["CND-TPE-NORTH-01"]
+            if opt["action"] == "OPEN"
+        )
+        assert put_open["lease_admissibility"]["status"] == "INFEASIBLE_WINDOW"
+
+        solve_resp_q1 = client.post(f"/api/v1/netplan/scenarios/{api_scenario_id}/solve", json={})
+        assert solve_resp_q1.status_code == 200, solve_resp_q1.text
+        assert solve_resp_q1.json()["result"]["solver_status"] == STATUS_INFEASIBLE
+        assert solve_resp_q1.json()["result"]["infeasible"] is True
+
+        # R4 at HTTP API boundary: string "false" for enforce_lease_admissibility is rejected (422)
+        bad_bool_resp = client.put(
+            f"/api/v1/netplan/scenarios/{api_scenario_id}",
+            json={
+                "constraints": {
+                    "max_budget": 1_000_000.0,
+                    "enforce_lease_admissibility": "false",
+                }
+            },
+        )
+        assert bad_bool_resp.status_code == 422
+        engine.close()
+
+    def test_r1_update_scenario_partial_entity_and_enable_disable_transitions(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """R1: partial entity updates, disabled->enabled, overlap tightening, and enabled->disabled."""
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        repo = InMemoryNetPlanRepository()
+        service = NetPlanService(repository=repo, runtime_mode="dev")
+        tenant_id = "tenant-r1-partial"
+        service.load_lease_dataset(tenant_id, PILOT_LEASE_DATASET_PATH)
+
+        store = ExistingStoreInput(
+            store_id="STR-TPE-001",
+            baseline_gross_margin=300_000.0,
+            move_gross_margin_uplift=500_000.0,
+            move_cost=50_000.0,
+            move_destination_site_id="CND-TPE-NORTH-01",
+            source_snapshot_ids=("store-tpe-001",),
+        )
+        cand = CandidateSiteInput(
+            candidate_site_id="CND-TPE-NORTH-01",
+            expected_gross_margin=260_000.0,
+            open_cost=150_000.0,
+            risk_score=0.2,
+            source_snapshot_ids=("cand-tpe-north-01",),
+        )
+
+        # 1. Start with lease enforcement DISABLED
+        scenario = service.create_scenario(
+            tenant_id=tenant_id,
+            scenario_name="Enable Transition",
+            planning_horizon="2026Q4",
+            constraints=NetPlanConstraints(max_budget=2_000_000.0, enforce_lease_admissibility=False),
+            existing_stores=(store,),
+            candidate_sites=(cand,),
+            correlation_id="corr-r1-enable",
+        )
+        assert all(
+            opt.lease_admissibility is None
+            for opts in scenario.options_by_entity.values()
+            for opt in opts
+        )
+
+        # 2. Flip enforce_lease_admissibility False -> True without resupplying entities
+        enabled = service.update_scenario(
+            scenario.scenario_id,
+            constraints=NetPlanConstraints(
+                max_budget=2_000_000.0,
+                enforce_lease_admissibility=True,
+                max_lease_overlap_days=60,
+            ),
+        )
+        move_opt = next(o for o in enabled.options_by_entity["STR-TPE-001"] if o.action is NetworkAction.MOVE)
+        open_opt = next(o for o in enabled.options_by_entity["CND-TPE-NORTH-01"] if o.action is NetworkAction.OPEN)
+        assert move_opt.destination_site_id == "CND-TPE-NORTH-01"
+        assert move_opt.lease_admissibility is not None
+        assert move_opt.lease_admissibility.is_admissible
+        assert move_opt.budget_cost == 845_000.0
+        assert open_opt.lease_admissibility is not None
+        assert open_opt.lease_admissibility.is_admissible
+        assert open_opt.budget_cost == 555_000.0
+
+        # 3. Tighten ONLY max_lease_overlap_days (60 -> 30) -> retained MOVE (45d overlap) becomes infeasible
+        tightened = service.update_scenario(
+            scenario.scenario_id,
+            constraints=NetPlanConstraints(
+                max_budget=2_000_000.0,
+                enforce_lease_admissibility=True,
+                max_lease_overlap_days=30,
+            ),
+        )
+        tight_move = next(
+            o for o in tightened.options_by_entity["STR-TPE-001"] if o.action is NetworkAction.MOVE
+        )
+        assert tight_move.lease_admissibility is not None
+        assert tight_move.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+
+        # 4. Update ONLY existing_stores + planning_horizon="2027Q1" -> retained candidate MUST also re-evaluate
+        partial_store_update = service.update_scenario(
+            scenario.scenario_id,
+            planning_horizon="2027Q1",
+            existing_stores=(store,),
+        )
+        retained_open = next(
+            o
+            for o in partial_store_update.options_by_entity["CND-TPE-NORTH-01"]
+            if o.action is NetworkAction.OPEN
+        )
+        assert retained_open.lease_admissibility is not None
+        assert retained_open.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+
+        # 5. Update ONLY candidate_sites + planning_horizon="2026Q4" + overlap=60 -> retained store re-evaluates too
+        partial_cand_update = service.update_scenario(
+            scenario.scenario_id,
+            planning_horizon="2026Q4",
+            constraints=NetPlanConstraints(
+                max_budget=2_000_000.0,
+                enforce_lease_admissibility=True,
+                max_lease_overlap_days=60,
+            ),
+            candidate_sites=(cand,),
+        )
+        retained_move = next(
+            o for o in partial_cand_update.options_by_entity["STR-TPE-001"] if o.action is NetworkAction.MOVE
+        )
+        assert retained_move.lease_admissibility is not None
+        assert retained_move.lease_admissibility.is_admissible
+        assert retained_move.budget_cost == 845_000.0
+
+        # 6. Turn lease enforcement OFF -> lease_admissibility stripped and base budget restored
+        disabled = service.update_scenario(
+            scenario.scenario_id,
+            constraints=NetPlanConstraints(
+                max_budget=2_000_000.0,
+                enforce_lease_admissibility=False,
+            ),
+        )
+        disabled_move = next(
+            o for o in disabled.options_by_entity["STR-TPE-001"] if o.action is NetworkAction.MOVE
+        )
+        disabled_open = next(
+            o for o in disabled.options_by_entity["CND-TPE-NORTH-01"] if o.action is NetworkAction.OPEN
+        )
+        assert disabled_move.lease_admissibility is None
+        assert disabled_move.budget_cost == 50_000.0
+        assert disabled_open.lease_admissibility is None
+        assert disabled_open.budget_cost == 150_000.0
+
+    def test_r2_destination_site_mutual_exclusion_open_vs_move_and_multi_store_move(
+        self,
+    ) -> None:
+        """R2: neither MIP nor CP-SAT (nor alternatives/robust) may double-occupy a destination site."""
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        stores = dataset.stores_by_id
+        candidates = dataset.candidates_by_id
+
+        # 1. Exact Codex repro: STR-TPE-001 -> CND-TPE-NORTH-01 + CND-TPE-NORTH-01 OPEN, wide budget 2M
+        options_move_dominant = build_scenario_options(
+            existing_stores=(
+                ExistingStoreInput(
+                    store_id="STR-TPE-001",
+                    baseline_gross_margin=300_000.0,
+                    improve_gross_margin_uplift=100_000.0,
+                    improve_cost=150_000.0,
+                    move_gross_margin_uplift=700_000.0,  # MOVE clearly dominates IMPROVE + OPEN
+                    move_cost=50_000.0,
+                    move_destination_site_id="CND-TPE-NORTH-01",
+                    source_snapshot_ids=("snap-store-tpe-001",),
+                ),
+            ),
+            candidate_sites=(
+                CandidateSiteInput(
+                    candidate_site_id="CND-TPE-NORTH-01",
+                    expected_gross_margin=260_000.0,
+                    open_cost=150_000.0,
+                    risk_score=0.2,
+                    source_snapshot_ids=("snap-cand-tpe-north-01",),
+                ),
+            ),
+            store_leases={"STR-TPE-001": stores["STR-TPE-001"]},
+            candidate_leases={"CND-TPE-NORTH-01": candidates["CND-TPE-NORTH-01"]},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        wide_budget = NetPlanConstraints(
+            max_budget=2_000_000.0,
+            enforce_lease_admissibility=True,
+            max_lease_overlap_days=60,
+        )
+        mip, cpsat, meta = _solve_both(options_move_dominant, wide_budget, alternative_limit=5)
+        _assert_dual_solver_parity(mip, cpsat)
+        assert mip.solver_status == STATUS_OPTIMAL
+        selected_map = {a.entity_id: a.action for a in mip.selected_actions}
+        assert selected_map == {
+            "STR-TPE-001": NetworkAction.MOVE,
+            "CND-TPE-NORTH-01": NetworkAction.KEEP,
+        }
+        assert mip.budget_usage == 845_000.0
+
+        # Neither primary nor ANY alternative nor CVXPY robust may pick both OPEN and MOVE on same site
+        for result in (mip, cpsat):
+            for alt in result.alternatives:
+                alt_map = {a.entity_id: a.action for a in alt.actions}
+                assert not (
+                    alt_map.get("STR-TPE-001") is NetworkAction.MOVE
+                    and alt_map.get("CND-TPE-NORTH-01") is NetworkAction.OPEN
+                )
+        robust_ids = set(meta["engines"]["robust"]["selected_action_ids"])
+        assert not (
+            "STR-TPE-001:MOVE" in robust_ids and "CND-TPE-NORTH-01:OPEN" in robust_ids
+        )
+
+        # 2. Counterfactual: when OPEN + IMPROVE beats MOVE alone, both pick IMPROVE + OPEN (never both)
+        options_open_dominant = build_scenario_options(
+            existing_stores=(
+                ExistingStoreInput(
+                    store_id="STR-TPE-001",
+                    baseline_gross_margin=300_000.0,
+                    improve_gross_margin_uplift=200_000.0,
+                    improve_cost=150_000.0,
+                    move_gross_margin_uplift=250_000.0,
+                    move_cost=50_000.0,
+                    move_destination_site_id="CND-TPE-NORTH-01",
+                    source_snapshot_ids=("snap-store-tpe-001",),
+                ),
+            ),
+            candidate_sites=(
+                CandidateSiteInput(
+                    candidate_site_id="CND-TPE-NORTH-01",
+                    expected_gross_margin=400_000.0,
+                    open_cost=150_000.0,
+                    risk_score=0.2,
+                    source_snapshot_ids=("snap-cand-tpe-north-01",),
+                ),
+            ),
+            store_leases={"STR-TPE-001": stores["STR-TPE-001"]},
+            candidate_leases={"CND-TPE-NORTH-01": candidates["CND-TPE-NORTH-01"]},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        mip_open, cpsat_open, _ = _solve_both(options_open_dominant, wide_budget)
+        _assert_dual_solver_parity(mip_open, cpsat_open)
+        assert {a.entity_id: a.action for a in mip_open.selected_actions} == {
+            "STR-TPE-001": NetworkAction.IMPROVE,
+            "CND-TPE-NORTH-01": NetworkAction.OPEN,
+        }
+
+        # 3. Multi-store MOVE contention: two stores targeting the same site + candidate OPEN
+        multi_move_options = build_scenario_options(
+            existing_stores=(
+                ExistingStoreInput(
+                    store_id="STR-TPE-001",
+                    baseline_gross_margin=300_000.0,
+                    move_gross_margin_uplift=900_000.0,
+                    move_cost=50_000.0,
+                    move_destination_site_id="CND-TPE-NORTH-01",
+                    source_snapshot_ids=("snap-store-tpe-001",),
+                ),
+                ExistingStoreInput(
+                    store_id="STR-NTPC-004",
+                    baseline_gross_margin=300_000.0,
+                    move_gross_margin_uplift=600_000.0,
+                    move_cost=50_000.0,
+                    move_destination_site_id="CND-TPE-NORTH-01",
+                    source_snapshot_ids=("snap-store-ntpc-004",),
+                ),
+            ),
+            candidate_sites=(
+                CandidateSiteInput(
+                    candidate_site_id="CND-TPE-NORTH-01",
+                    expected_gross_margin=400_000.0,
+                    open_cost=150_000.0,
+                    risk_score=0.2,
+                    source_snapshot_ids=("snap-cand-tpe-north-01",),
+                ),
+            ),
+            store_leases={
+                "STR-TPE-001": stores["STR-TPE-001"],
+                "STR-NTPC-004": stores["STR-NTPC-004"],
+            },
+            candidate_leases={"CND-TPE-NORTH-01": candidates["CND-TPE-NORTH-01"]},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        very_wide_budget = NetPlanConstraints(
+            max_budget=3_000_000.0,
+            enforce_lease_admissibility=True,
+            max_lease_overlap_days=60,
+        )
+        mip_multi, cpsat_multi, _ = _solve_both(multi_move_options, very_wide_budget, alternative_limit=5)
+        _assert_dual_solver_parity(mip_multi, cpsat_multi)
+        assert mip_multi.solver_status == STATUS_OPTIMAL
+        occupants = [
+            a
+            for a in mip_multi.selected_actions
+            if (a.action is NetworkAction.OPEN and a.entity_id == "CND-TPE-NORTH-01")
+            or (a.action is NetworkAction.MOVE and a.destination_site_id == "CND-TPE-NORTH-01")
+        ]
+        assert len(occupants) == 1
+        assert occupants[0].entity_id == "STR-TPE-001"
+        assert occupants[0].action is NetworkAction.MOVE
+
+        # 4. Forced conflict (min OPEN=1 AND min MOVE=1 onto same single site) -> infeasible in both
+        conflict_constraints = NetPlanConstraints(
+            max_budget=2_000_000.0,
+            min_action_counts={NetworkAction.OPEN: 1, NetworkAction.MOVE: 1},
+            enforce_lease_admissibility=True,
+            max_lease_overlap_days=60,
+        )
+        mip_conf, cpsat_conf, _ = _solve_both(options_move_dominant, conflict_constraints)
+        _assert_dual_solver_parity(mip_conf, cpsat_conf)
+        assert mip_conf.solver_status == STATUS_INFEASIBLE
+        assert any(
+            d.violated_constraint == "destination_site_exclusivity"
+            for d in mip_conf.diagnostics
+        )
+
+    def test_r3_not_yet_effective_lease_start_date_rejected_across_all_actions(self) -> None:
+        """R3: contracts whose lease_start_date > evaluation_date are rejected as INFEASIBLE_WINDOW."""
+        checker = LeaseAdmissibilityChecker()
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        future_store = replace(
+            dataset.stores_by_id["STR-TPE-001"],
+            lease_start_date=date(2027, 1, 1),
+            lease_expiry_date=date(2029, 12, 31),
+        )
+        mid_horizon_store = replace(
+            dataset.stores_by_id["STR-TPE-001"],
+            lease_start_date=date(2026, 11, 15),
+            lease_expiry_date=date(2029, 12, 31),
+        )
+        dest = dataset.candidates_by_id["CND-TPE-NORTH-01"]
+
+        for store_case in (future_store, mid_horizon_store):
+            for action in (NetworkAction.KEEP, NetworkAction.IMPROVE, NetworkAction.EXIT):
+                res = checker.evaluate_existing_store(
+                    store_case,
+                    action,
+                    evaluation_date=EVAL_DATE,
+                    horizon_end=HORIZON_END,
+                    base_improve_cost=100_000.0,
+                )
+                assert not res.is_admissible
+                assert res.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+                assert res.fail_closed_triggered is True
+                assert res.adjusted_budget_cost is None
+
+            move_res = checker.evaluate_move(
+                store_case,
+                dest,
+                evaluation_date=EVAL_DATE,
+                horizon_end=HORIZON_END,
+                base_move_cost=50_000.0,
+            )
+            assert not move_res.is_admissible
+            assert move_res.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+            assert move_res.fail_closed_triggered is True
+
+        # Counterfactual: lease_start_date == evaluation_date is active and FEASIBLE
+        boundary_store = replace(
+            dataset.stores_by_id["STR-TPE-001"],
+            lease_start_date=EVAL_DATE,
+            lease_expiry_date=date(2029, 12, 31),
+        )
+        assert checker.evaluate_existing_store(
+            boundary_store,
+            NetworkAction.KEEP,
+            evaluation_date=EVAL_DATE,
+            horizon_end=HORIZON_END,
+        ).is_admissible
+        assert checker.evaluate_existing_store(
+            boundary_store,
+            NetworkAction.IMPROVE,
+            evaluation_date=EVAL_DATE,
+            horizon_end=HORIZON_END,
+            base_improve_cost=100_000.0,
+        ).is_admissible
+
+        # Dual-solver verification: future-start store has zero admissible actions -> INFEASIBLE
+        options = build_scenario_options(
+            existing_stores=(
+                ExistingStoreInput(
+                    store_id="STR-TPE-001",
+                    baseline_gross_margin=300_000.0,
+                    move_destination_site_id="CND-TPE-NORTH-01",
+                    source_snapshot_ids=("snap-store-tpe-001",),
+                ),
+            ),
+            store_leases={"STR-TPE-001": future_store},
+            candidate_leases={"CND-TPE-NORTH-01": dest},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        constraints = NetPlanConstraints(
+            max_budget=2_000_000.0,
+            enforce_lease_admissibility=True,
+        )
+        mip, cpsat, _ = _solve_both(options, constraints)
+        _assert_dual_solver_parity(mip, cpsat)
+        assert mip.solver_status == STATUS_INFEASIBLE
+        assert any(d.violated_constraint == "DIAG_LEASE_INADMISSIBLE" for d in mip.diagnostics)
+
+    def test_r4_boolean_string_inputs_rejected_fail_closed_in_ingestion(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """R4: string booleans like 'false' must never fail open to True via from_mapping or load_lease_dataset."""
+        raw_payload = json.loads(PILOT_LEASE_DATASET_PATH.read_text(encoding="utf-8"))
+
+        # 1. Candidate zoning_commercial_permitted="false" rejected via from_mapping
+        bad_candidate = dict(raw_payload["candidate_sites"][0])
+        bad_candidate["zoning_commercial_permitted"] = "false"
+        with pytest.raises(ValueError, match="zoning_commercial_permitted"):
+            CandidateSiteLeaseTerms.from_mapping(bad_candidate)
+
+        # 2. Store boolean flags rejected when given string/non-bool values
+        for flag_field in (
+            "break_clause_allowed",
+            "renewal_option_flag",
+            "alteration_permitted",
+            "is_simulated",
+        ):
+            for bad_value in ("false", "no", "0", 1, 0, None):
+                bad_store = dict(raw_payload["existing_stores"][0])
+                bad_store[flag_field] = bad_value
+                with pytest.raises(ValueError, match=flag_field):
+                    StoreLeaseContract.from_mapping(bad_store)
+
+        # 3. NetPlanConstraints.from_mapping rejects string boolean
+        with pytest.raises(ValueError, match="enforce_lease_admissibility"):
+            NetPlanConstraints.from_mapping(
+                {"max_budget": 100_000.0, "enforce_lease_admissibility": "false"}
+            )
+
+        # 4. Production ingestion path: load_lease_dataset & NetPlanService.load_lease_dataset reject fail-closed
+        bad_dataset = json.loads(PILOT_LEASE_DATASET_PATH.read_text(encoding="utf-8"))
+        bad_dataset["candidate_sites"][0]["zoning_commercial_permitted"] = "false"
+        bad_file = tmp_path / "bad_bool_leases.json"
+        bad_file.write_text(json.dumps(bad_dataset), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="zoning_commercial_permitted"):
+            load_lease_dataset(bad_file)
+
+        db_path = tmp_path / "r4_ingest.sqlite3"
+        engine = SqliteEngine(db_path)
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        service = NetPlanService(repository=repo, runtime_mode="dev")
+        with pytest.raises(ValueError, match="zoning_commercial_permitted"):
+            service.load_lease_dataset("tenant-r4", bad_file)
+        assert repo.list_store_leases("tenant-r4") == []
+        assert repo.list_candidate_lease_terms("tenant-r4") == []
+        engine.close()
+
+    def test_r5_budget_infeasibility_attributes_base_capex_vs_true_lease_surcharge(
+        self,
+    ) -> None:
+        """R5: zero-surcharge CapEx overrun reports max_budget; true lease surcharge reports lease penalty."""
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        zero_deposit_site = dataset.candidates_by_id["CND-TXG-CENTRAL-02"]
+        assert zero_deposit_site.security_deposit == 0.0
+
+        # 1. Exact Codex repro: zero-deposit candidate, open_cost=100, min OPEN=1, budget=50 -> max_budget
+        zero_surcharge_options = build_scenario_options(
+            candidate_sites=(
+                CandidateSiteInput(
+                    candidate_site_id="CND-TXG-CENTRAL-02",
+                    expected_gross_margin=500.0,
+                    open_cost=100.0,
+                    risk_score=0.1,
+                    source_snapshot_ids=("cand-txg-02",),
+                ),
+            ),
+            candidate_leases={"CND-TXG-CENTRAL-02": zero_deposit_site},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        constraints_50 = NetPlanConstraints(
+            max_budget=50.0,
+            min_action_counts={NetworkAction.OPEN: 1},
+            enforce_lease_admissibility=True,
+        )
+        mip_base, cpsat_base, _ = _solve_both(zero_surcharge_options, constraints_50)
+        _assert_dual_solver_parity(mip_base, cpsat_base)
+        assert mip_base.solver_status == STATUS_INFEASIBLE
+        diag_codes_base = [d.violated_constraint for d in mip_base.diagnostics]
+        assert "max_budget" in diag_codes_base
+        assert "DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY" not in diag_codes_base
+
+        # 2. Mixed portfolio with an unrelated high-penalty store EXIT still reports max_budget
+        mixed_options = build_scenario_options(
+            existing_stores=(
+                ExistingStoreInput(
+                    store_id="STR-NTPC-004",
+                    baseline_gross_margin=100.0,
+                    source_snapshot_ids=("store-ntpc-004",),
+                ),
+            ),
+            candidate_sites=(
+                CandidateSiteInput(
+                    candidate_site_id="CND-TXG-CENTRAL-02",
+                    expected_gross_margin=500.0,
+                    open_cost=100.0,
+                    risk_score=0.1,
+                    source_snapshot_ids=("cand-txg-02",),
+                ),
+            ),
+            store_leases={"STR-NTPC-004": dataset.stores_by_id["STR-NTPC-004"]},
+            candidate_leases={"CND-TXG-CENTRAL-02": zero_deposit_site},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        mip_mixed, cpsat_mixed, _ = _solve_both(mixed_options, constraints_50)
+        _assert_dual_solver_parity(mip_mixed, cpsat_mixed)
+        assert mip_mixed.solver_status == STATUS_INFEASIBLE
+        diag_codes_mixed = [d.violated_constraint for d in mip_mixed.diagnostics]
+        assert "max_budget" in diag_codes_mixed
+        assert "DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY" not in diag_codes_mixed
+
+        # 3. Counterfactual: base open_cost=40 (<= budget 50) + deposit=30 (total 70 > 50) -> lease penalty diag
+        deposit_site = replace(zero_deposit_site, security_deposit=30.0)
+        surcharge_options = build_scenario_options(
+            candidate_sites=(
+                CandidateSiteInput(
+                    candidate_site_id="CND-TXG-CENTRAL-02",
+                    expected_gross_margin=500.0,
+                    open_cost=40.0,
+                    risk_score=0.1,
+                    source_snapshot_ids=("cand-txg-02",),
+                ),
+            ),
+            candidate_leases={"CND-TXG-CENTRAL-02": deposit_site},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        mip_lease, cpsat_lease, _ = _solve_both(surcharge_options, constraints_50)
+        _assert_dual_solver_parity(mip_lease, cpsat_lease)
+        assert mip_lease.solver_status == STATUS_INFEASIBLE
+        diag_codes_lease = [d.violated_constraint for d in mip_lease.diagnostics]
+        assert "DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY" in diag_codes_lease
+        assert "max_budget" not in diag_codes_lease

@@ -34,6 +34,7 @@ from solver.netplan.model import (
     LeaseAdmissibilityResult,
     LeaseAdmissibilityStatus,
     NetworkAction,
+    _require_bool,
 )
 
 DEFAULT_MAX_OVERLAP_DAYS = 60
@@ -148,6 +149,10 @@ class StoreLeaseContract:
             raise ValueError("store_id must be non-empty")
         if not self.lease_contract_id.strip():
             raise ValueError("lease_contract_id must be non-empty")
+        _require_bool(self.break_clause_allowed, field_name="break_clause_allowed")
+        _require_bool(self.renewal_option_flag, field_name="renewal_option_flag")
+        _require_bool(self.alteration_permitted, field_name="alteration_permitted")
+        _require_bool(self.is_simulated, field_name="is_simulated")
         if self.lease_expiry_date < self.lease_start_date:
             raise ValueError(
                 f"lease_expiry_date ({self.lease_expiry_date}) must be >= "
@@ -184,7 +189,9 @@ class StoreLeaseContract:
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> StoreLeaseContract:
         source_system = str(data.get("source_system", "MANUAL_VERIFIED_EXPORT"))
-        explicit_sim = bool(data.get("is_simulated", False))
+        explicit_sim = _require_bool(
+            data.get("is_simulated", False), field_name="is_simulated"
+        )
         return cls(
             store_id=str(data["store_id"]),
             lease_contract_id=str(data["lease_contract_id"]),
@@ -196,7 +203,9 @@ class StoreLeaseContract:
             ),
             monthly_rent=float(data["monthly_rent"]),
             deposit_amount=float(data["deposit_amount"]),
-            break_clause_allowed=bool(data["break_clause_allowed"]),
+            break_clause_allowed=_require_bool(
+                data["break_clause_allowed"], field_name="break_clause_allowed"
+            ),
             break_notice_months=int(data["break_notice_months"]),
             early_termination_penalty=_optional_non_negative_float(
                 data.get("early_termination_penalty"),
@@ -206,7 +215,9 @@ class StoreLeaseContract:
                 data.get("restoration_cost_estimate"),
                 field_name="restoration_cost_estimate",
             ),
-            renewal_option_flag=bool(data["renewal_option_flag"]),
+            renewal_option_flag=_require_bool(
+                data["renewal_option_flag"], field_name="renewal_option_flag"
+            ),
             renewal_notice_deadline_days=_optional_non_negative_int(
                 data.get("renewal_notice_deadline_days"),
                 field_name="renewal_notice_deadline_days",
@@ -218,7 +229,9 @@ class StoreLeaseContract:
             landlord_consent_status=LandlordConsentStatus(
                 str(data["landlord_consent_status"]).upper()
             ),
-            alteration_permitted=bool(data["alteration_permitted"]),
+            alteration_permitted=_require_bool(
+                data["alteration_permitted"], field_name="alteration_permitted"
+            ),
             source_system=source_system,
             source_snapshot_id=str(data["source_snapshot_id"]),
             is_simulated=explicit_sim or source_system in SIMULATED_SOURCE_MARKERS,
@@ -270,6 +283,11 @@ class CandidateSiteLeaseTerms:
             raise ValueError("candidate_site_id must be non-empty")
         if not self.listing_id.strip():
             raise ValueError("listing_id must be non-empty")
+        _require_bool(
+            self.zoning_commercial_permitted,
+            field_name="zoning_commercial_permitted",
+        )
+        _require_bool(self.is_simulated, field_name="is_simulated")
         if (
             self.available_from is not None
             and self.available_to is not None
@@ -302,7 +320,9 @@ class CandidateSiteLeaseTerms:
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> CandidateSiteLeaseTerms:
         source_feed_id = str(data.get("source_feed_id", "PARTNER_FEED_EXPANSION"))
-        explicit_sim = bool(data.get("is_simulated", False))
+        explicit_sim = _require_bool(
+            data.get("is_simulated", False), field_name="is_simulated"
+        )
         return cls(
             candidate_site_id=str(data["candidate_site_id"]),
             listing_id=str(data["listing_id"]),
@@ -321,7 +341,10 @@ class CandidateSiteLeaseTerms:
                 data.get("security_deposit"), field_name="security_deposit"
             ),
             fitout_grace_days=int(data.get("fitout_grace_days", 0)),
-            zoning_commercial_permitted=bool(data["zoning_commercial_permitted"]),
+            zoning_commercial_permitted=_require_bool(
+                data["zoning_commercial_permitted"],
+                field_name="zoning_commercial_permitted",
+            ),
             source_feed_id=source_feed_id,
             source_snapshot_id=str(data["source_snapshot_id"]),
             is_simulated=explicit_sim or source_feed_id in SIMULATED_SOURCE_MARKERS,
@@ -382,8 +405,13 @@ class LeaseDataset:
 def parse_lease_dataset(payload: Mapping[str, Any]) -> LeaseDataset:
     """Parse a canonical lease dataset payload (real H05 export or simulated pilot)."""
     metadata = payload.get("metadata", {})
-    dataset_simulated = bool(
-        payload.get("is_simulated", metadata.get("is_simulated", False))
+    raw_dataset_simulated = (
+        payload["is_simulated"]
+        if "is_simulated" in payload
+        else metadata.get("is_simulated", False)
+    )
+    dataset_simulated = _require_bool(
+        raw_dataset_simulated, field_name="is_simulated"
     )
     dataset_id = str(
         payload.get("dataset_id", metadata.get("dataset_id", ""))
@@ -394,13 +422,25 @@ def parse_lease_dataset(payload: Mapping[str, Any]) -> LeaseDataset:
 
     stores = tuple(
         StoreLeaseContract.from_mapping(
-            {**dict(item), "is_simulated": bool(item.get("is_simulated", dataset_simulated))}
+            {
+                **dict(item),
+                "is_simulated": _require_bool(
+                    item.get("is_simulated", dataset_simulated),
+                    field_name="is_simulated",
+                ),
+            }
         )
         for item in raw_stores
     )
     candidates = tuple(
         CandidateSiteLeaseTerms.from_mapping(
-            {**dict(item), "is_simulated": bool(item.get("is_simulated", dataset_simulated))}
+            {
+                **dict(item),
+                "is_simulated": _require_bool(
+                    item.get("is_simulated", dataset_simulated),
+                    field_name="is_simulated",
+                ),
+            }
         )
         for item in raw_candidates
     )
@@ -471,6 +511,23 @@ class LeaseAdmissibilityChecker:
         snap = store.source_snapshot_id
         sim = store.effective_is_simulated
 
+        if store.lease_start_date > evaluation_date:
+            return LeaseAdmissibilityResult(
+                entity_id=resolved_id,
+                action=action,
+                status=LeaseAdmissibilityStatus.INFEASIBLE_WINDOW,
+                fail_closed_triggered=True,
+                adjusted_budget_cost=None,
+                overlap_window_days=None,
+                reason=(
+                    f"Lease contract is not yet in effect: lease_start_date "
+                    f"({store.lease_start_date.isoformat()}) is after evaluation_date "
+                    f"({evaluation_date.isoformat()})."
+                ),
+                evidence_snapshot_id=snap,
+                is_simulated=sim,
+            )
+
         if action is NetworkAction.KEEP:
             if horizon_end <= store.lease_expiry_date:
                 return LeaseAdmissibilityResult(
@@ -481,11 +538,13 @@ class LeaseAdmissibilityChecker:
                     adjusted_budget_cost=0.0,
                     overlap_window_days=None,
                     reason=(
-                        f"Lease valid through {store.lease_expiry_date.isoformat()}, "
-                        f"covering horizon end {horizon_end.isoformat()}."
+                        f"Lease valid from {store.lease_start_date.isoformat()} through "
+                        f"{store.lease_expiry_date.isoformat()}, covering horizon "
+                        f"{evaluation_date.isoformat()}..{horizon_end.isoformat()}."
                     ),
                     evidence_snapshot_id=snap,
                     is_simulated=sim,
+                    lease_cost_delta=0.0,
                 )
             if not store.renewal_option_flag:
                 return LeaseAdmissibilityResult(
@@ -567,6 +626,7 @@ class LeaseAdmissibilityChecker:
                 ),
                 evidence_snapshot_id=snap,
                 is_simulated=sim,
+                lease_cost_delta=0.0,
             )
 
         if action is NetworkAction.IMPROVE:
@@ -652,6 +712,7 @@ class LeaseAdmissibilityChecker:
                 reason="Alteration permitted and landlord consent APPROVED.",
                 evidence_snapshot_id=snap,
                 is_simulated=sim,
+                lease_cost_delta=0.0,
             )
 
         # NetworkAction.EXIT
@@ -740,6 +801,7 @@ class LeaseAdmissibilityChecker:
             ),
             evidence_snapshot_id=snap,
             is_simulated=sim,
+            lease_cost_delta=total_exit_cost,
         )
 
     def evaluate_candidate_site(
@@ -856,7 +918,8 @@ class LeaseAdmissibilityChecker:
                 is_simulated=sim,
             )
 
-        adjusted = round(float(base_open_cost) + site.security_deposit, 2)
+        deposit_surcharge = round(float(site.security_deposit), 2)
+        adjusted = round(float(base_open_cost) + deposit_surcharge, 2)
         return LeaseAdmissibilityResult(
             entity_id=site.candidate_site_id,
             action=NetworkAction.OPEN,
@@ -870,6 +933,7 @@ class LeaseAdmissibilityChecker:
             ),
             evidence_snapshot_id=snap,
             is_simulated=sim,
+            lease_cost_delta=deposit_surcharge,
         )
 
     def evaluate_move(
@@ -1010,14 +1074,14 @@ class LeaseAdmissibilityChecker:
         overlap_double_rent = round(
             uncovered_overlap_days * (source.monthly_rent / 30.0), 2
         )
-        adjusted_budget_cost = round(
-            float(base_move_cost)
-            + source.early_termination_penalty
+        lease_surcharge = round(
+            source.early_termination_penalty
             + source.restoration_cost_estimate
             + dest.security_deposit
             + overlap_double_rent,
             2,
         )
+        adjusted_budget_cost = round(float(base_move_cost) + lease_surcharge, 2)
         requires_penalty = (
             source.early_termination_penalty > 0.0
             or source.restoration_cost_estimate > 0.0
@@ -1045,6 +1109,7 @@ class LeaseAdmissibilityChecker:
             ),
             evidence_snapshot_id=combined_snap,
             is_simulated=combined_sim,
+            lease_cost_delta=lease_surcharge,
         )
 
 
