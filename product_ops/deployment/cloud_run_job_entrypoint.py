@@ -19,11 +19,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from apps.api.server import bootstrap_runtime, build_scheduler, build_worker
-from apps.cli.oday_cli.ops import OpsPlanError, build_migration_run
+from apps.cli.oday_cli.ops import build_migration_run, stage_commit_outcome
 from apps.scheduler.oday_scheduler.main import (
     SchedulerNativeIntakeHandoffError,
     SchedulerTenantConfigurationError,
 )
+from shared.infrastructure.persistence.postgresql import TransactionOutcome
 from shared.jobs.queue import JobRecord, JobStatus
 
 EXIT_FAILED = 1
@@ -165,16 +166,20 @@ def _database_urls(value: str) -> tuple[str, str]:
     raise ValueError("ODAY_DATABASE_URL must use postgres:// or postgresql://")
 
 
-def _verify_runtime_schema(database_url: str) -> None:
+def _verify_runtime_schema(database_url: str, outcome: TransactionOutcome) -> None:
     from shared.infrastructure.persistence.assisted_listing_intake import (
         validate_required_tables,
     )
     from shared.infrastructure.persistence.postgresql import PostgresEngine
 
-    # Bootstrap writes; PostgresEngine.apply_runtime_migration verifies the
-    # approved session target on its writing connection first.
-    engine = PostgresEngine(database_url, bootstrap=True, validate_schema=True)
+    # The same bootstrap-then-validate order as PostgresEngine(bootstrap=True,
+    # validate_schema=True), spelled out so ``outcome`` can tell whether the
+    # bootstrap committed before a later validation failed. The bootstrap
+    # verifies the approved session target on its writing connection first.
+    engine = PostgresEngine(database_url, bootstrap=False, validate_schema=False)
     try:
+        engine.apply_runtime_migration(outcome)
+        engine.validate_schema()
         validate_required_tables(engine)
     finally:
         engine.close()
@@ -222,6 +227,7 @@ _MIGRATION_STAGES = ("alembic_upgrade", "assisted_intake_upgrade")
 def run_migration() -> int:
     original_database_url = os.environ.get("ODAY_DATABASE_URL", "")
     stage = "configuration"
+    bootstrap_outcome = TransactionOutcome()
     try:
         sqlalchemy_url, psycopg_url = _database_urls(original_database_url)
         os.environ["ODAY_DATABASE_URL"] = sqlalchemy_url
@@ -234,23 +240,30 @@ def run_migration() -> int:
         )
         stage = "runtime_bootstrap"
         os.environ["ODAY_DATABASE_URL"] = psycopg_url
-        _verify_runtime_schema(psycopg_url)
-    except (OpsPlanError, OSError, RuntimeError, ValueError) as exc:
-        # Each stage commits on its own. A later failure leaves the earlier
-        # stages' writes in place; report them instead of implying a rollback.
+        _verify_runtime_schema(psycopg_url, bootstrap_outcome)
+    except Exception as exc:
+        # Each stage commits on its own, and a stage may fail after its own
+        # commit (readback/validation). Report what each transaction owner
+        # observed instead of implying a rollback. Driver errors (for example
+        # a failed commit) are not RuntimeError, so every failure is receipted.
         failed_stage = getattr(exc, "failed_stage", None) or stage
-        committed_stages = (
-            _MIGRATION_STAGES
-            if stage == "runtime_bootstrap"
-            else tuple(getattr(exc, "committed_stages", ()))
-        )
+        if stage == "runtime_bootstrap":
+            outcome = stage_commit_outcome(
+                _MIGRATION_STAGES, stage, bootstrap_outcome.state
+            )
+        else:
+            outcome = {
+                "committed_stages": tuple(getattr(exc, "committed_stages", ())),
+                "commit_unknown_stages": tuple(getattr(exc, "commit_unknown_stages", ())),
+            }
         _emit_receipt(
             "migration",
             "failed",
             error_class=type(exc).__name__,
             error="migration or runtime schema verification failed",
             failed_stage=failed_stage,
-            committed_stages=list(committed_stages),
+            committed_stages=list(outcome["committed_stages"]),
+            commit_unknown_stages=list(outcome["commit_unknown_stages"]),
         )
         return EXIT_FAILED
     finally:

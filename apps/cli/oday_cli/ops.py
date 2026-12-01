@@ -27,6 +27,7 @@ from shared.infrastructure.persistence.assisted_listing_intake import (
 )
 from shared.infrastructure.persistence.postgresql import (
     SessionTargetError,
+    TransactionOutcome,
     expected_session_target,
 )
 
@@ -38,8 +39,10 @@ DEFAULT_DBT_MODEL_DIR = Path("pipelines/dbt/models/model_ready")
 class OpsPlanError(ValueError):
     """A refused or failed operation.
 
-    ``committed_stages`` names migration stages that had already committed when
-    a later stage failed. Those writes are not rolled back by the failure.
+    ``committed_stages`` names migration stages whose transaction is known to
+    have committed, including the failed stage when it failed after its own
+    commit. ``commit_unknown_stages`` names stages whose commit cannot be
+    established. Neither is rolled back by the failure.
     """
 
     def __init__(
@@ -48,10 +51,12 @@ class OpsPlanError(ValueError):
         *,
         failed_stage: str | None = None,
         committed_stages: tuple[str, ...] = (),
+        commit_unknown_stages: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message)
         self.failed_stage = failed_stage
         self.committed_stages = committed_stages
+        self.commit_unknown_stages = commit_unknown_stages
 
 
 @dataclass(frozen=True)
@@ -156,6 +161,24 @@ def build_migration_plan(
     )
 
 
+def stage_commit_outcome(
+    committed_before: tuple[str, ...], stage: str, commit_outcome: str
+) -> dict[str, tuple[str, ...]]:
+    """Receipt fields for ``stage`` failing after ``committed_before`` committed.
+
+    ``commit_outcome`` is the ``TransactionOutcome`` state its transaction
+    owner observed.
+    """
+
+    return {
+        "committed_stages": committed_before
+        + ((stage,) if commit_outcome == TransactionOutcome.COMMITTED else ()),
+        "commit_unknown_stages": (
+            (stage,) if commit_outcome == TransactionOutcome.UNKNOWN else ()
+        ),
+    }
+
+
 def build_migration_run(
     *,
     environment: str,
@@ -206,20 +229,29 @@ def build_migration_run(
             ) from exc
         returncode = result.returncode
         if result.returncode != 0:
+            # Alembic owns its transaction in another process; its exit code
+            # does not tell a refusal before writing from a failed commit.
             raise OpsPlanError(
                 f"migration runner failed with exit code {result.returncode}",
                 failed_stage="alembic_upgrade",
+                commit_unknown_stages=("alembic_upgrade",),
             )
         if include_assisted_intake:
             try:
                 intake_result = apply_upgrade_to_database(
                     os.environ[database_url_env]
                 )
-            except AssistedIntakeSchemaError as exc:
+            except Exception as exc:
+                # Alembic has committed; any intake failure must say so.
                 raise OpsPlanError(
-                    str(exc),
+                    str(exc) if isinstance(exc, AssistedIntakeSchemaError)
+                    else "Assisted Intake upgrade failed",
                     failed_stage="assisted_intake_upgrade",
-                    committed_stages=("alembic_upgrade",),
+                    **stage_commit_outcome(
+                        ("alembic_upgrade",),
+                        "assisted_intake_upgrade",
+                        getattr(exc, "commit_outcome", TransactionOutcome.UNKNOWN),
+                    ),
                 ) from exc
             intake_manifest_sha256 = intake_result.manifest_sha256
             intake_steps = intake_result.steps

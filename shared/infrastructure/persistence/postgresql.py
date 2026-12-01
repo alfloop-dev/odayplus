@@ -200,6 +200,42 @@ def verify_session_target(connection: Any) -> None:
         )
 
 
+class TransactionOutcome:
+    """What a writing transaction is known to have done, for failure receipts.
+
+    ``not_committed`` until the body finishes; ``unknown`` while the commit is
+    in flight (a commit that raises may still have been applied by the
+    server); ``committed`` once it returned. A failure raised after the
+    transaction does not change it: those writes stay committed.
+    """
+
+    NOT_COMMITTED = "not_committed"
+    UNKNOWN = "unknown"
+    COMMITTED = "committed"
+
+    def __init__(self) -> None:
+        self.state = self.NOT_COMMITTED
+
+
+@contextmanager
+def writing_transaction(
+    connection: Any, outcome: TransactionOutcome | None = None
+) -> Iterator[Any]:
+    """Open the one transaction that writes on ``connection``.
+
+    The approved session target is checked as its first statement, and
+    ``outcome`` records whether it committed. ``connection`` is a psycopg
+    connection.
+    """
+
+    outcome = outcome if outcome is not None else TransactionOutcome()
+    with connection.transaction():
+        verify_session_target(connection)
+        yield connection
+        outcome.state = TransactionOutcome.UNKNOWN
+    outcome.state = TransactionOutcome.COMMITTED
+
+
 class _Cursor(Protocol):
     rowcount: int
 
@@ -475,14 +511,16 @@ class PostgresEngine:
                 raise RuntimeError(f"failed to allocate ordinal for {name!r}")
             return int(row["counter"])
 
-    def apply_runtime_migration(self) -> None:
-        """Apply the PostgreSQL-only runtime migration inside one transaction."""
+    def apply_runtime_migration(self, outcome: TransactionOutcome | None = None) -> None:
+        """Apply the PostgreSQL-only runtime migration inside one transaction.
+
+        ``outcome`` records whether that transaction committed.
+        """
 
         ddl = _MIGRATION_PATH.read_text(encoding="utf-8")
         fingerprint = "000008_postgresql_runtime_persistence:sha256:" + hashlib.sha256(ddl.encode("utf-8")).hexdigest()
         with self._pool.connection() as connection:
-            with connection.transaction():
-                verify_session_target(connection)
+            with writing_transaction(connection, outcome):
                 # CREATE IF NOT EXISTS does not serialize concurrent DDL.
                 # The transaction lock covers the entire runtime migration and
                 # releases automatically on commit, rollback or connection loss.
@@ -662,6 +700,8 @@ __all__ = [
     "PostgreSQLConfigurationError",
     "PostgreSQLSchemaError",
     "SessionTargetError",
+    "TransactionOutcome",
     "expected_session_target",
     "verify_session_target",
+    "writing_transaction",
 ]

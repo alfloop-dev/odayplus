@@ -30,7 +30,10 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from shared.infrastructure.persistence.postgresql import TransactionOutcome
 
 # repo_root/shared/infrastructure/persistence/assisted_listing_intake.py
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -673,7 +676,24 @@ def _without_transaction_control(sql: str) -> str:
 
 
 def apply_upgrade_to_database(database_url: str) -> MigrationApplyResult:
-    """Apply and validate the complete reviewed Assisted Intake schema stack."""
+    """Apply and validate the complete reviewed Assisted Intake schema stack.
+
+    A refusal carries ``commit_outcome``: whether the schema transaction had
+    committed. The readback runs after that commit, so its failure leaves the
+    schema written.
+    """
+
+    from shared.infrastructure.persistence.postgresql import TransactionOutcome
+
+    outcome = TransactionOutcome()
+    try:
+        return _apply_upgrade(database_url, outcome)
+    except AssistedIntakeSchemaError as exc:
+        exc.commit_outcome = outcome.state
+        raise
+
+
+def _apply_upgrade(database_url: str, outcome: TransactionOutcome) -> MigrationApplyResult:
 
     drift = contract_drift()
     if drift:
@@ -687,7 +707,7 @@ def apply_upgrade_to_database(database_url: str) -> MigrationApplyResult:
         raise AssistedIntakeSchemaError("Assisted Intake migration requires psycopg") from exc
     from shared.infrastructure.persistence.postgresql import (
         SessionTargetError,
-        verify_session_target,
+        writing_transaction,
     )
 
     steps = migration_steps()
@@ -701,8 +721,7 @@ def apply_upgrade_to_database(database_url: str) -> MigrationApplyResult:
             autocommit=True,
             row_factory=dict_row,
         ) as connection:
-            with connection.transaction():
-                verify_session_target(connection)
+            with writing_transaction(connection, outcome):
                 connection.execute(
                     "SELECT pg_advisory_xact_lock("
                     "hashtextextended('oday.assisted-intake-schema', 0))"
