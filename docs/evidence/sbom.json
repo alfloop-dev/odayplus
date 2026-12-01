@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:sha256-711049e2fcf604a43f7847064b7539d3",
+  "serialNumber": "urn:uuid:sha256-1cc73989491b4d985a44d435ba3887b2",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-01T12:55:42.872788+00:00",
+    "timestamp": "2026-12-01T15:00:07.449597+00:00",
     "tools": [
       {
         "vendor": "ODay Plus",
@@ -16,21 +16,21 @@
       "name": "oday-plus",
       "version": "0.1.0",
       "type": "application",
-      "purl": "pkg:generic/alfloop-dev/odayplus@206dca5b850487a4935b4476d3b4ddadcc87cf6f",
-      "bom-ref": "pkg:generic/alfloop-dev/odayplus@206dca5b850487a4935b4476d3b4ddadcc87cf6f"
+      "purl": "pkg:generic/alfloop-dev/odayplus@7a6284aaf12b38efdf3dd217b3f318d7d5063ec2",
+      "bom-ref": "pkg:generic/alfloop-dev/odayplus@7a6284aaf12b38efdf3dd217b3f318d7d5063ec2"
     },
     "properties": [
       {
         "name": "git-sha",
-        "value": "206dca5b850487a4935b4476d3b4ddadcc87cf6f"
+        "value": "7a6284aaf12b38efdf3dd217b3f318d7d5063ec2"
       },
       {
         "name": "sbom-hash",
-        "value": "711049e2fcf604a43f7847064b7539d33856d5d8b39e13277ced861e6c485f04"
+        "value": "1cc73989491b4d985a44d435ba3887b2ee3c835aae2344bdb7abd91be74c561f"
       },
       {
         "name": "sbom-content-digest",
-        "value": "sha256:9fde4145c08326d913885ba562366a378a14c18e22171c055f65b478a9a8c549"
+        "value": "sha256:10b4dc03b52f4d9de62aab743ce7e48a7b25e3b58d89cd9b9209270030c43ba2"
       },
       {
         "name": "container-base-images",
@@ -12058,10 +12058,10 @@
     },
     {
       "name": "mlflow",
-      "version": "3.17.2",
+      "version": "3.18.0",
       "type": "library",
-      "purl": "pkg:pypi/mlflow@3.17.2",
-      "bom-ref": "pkg:pypi/mlflow@3.17.2",
+      "purl": "pkg:pypi/mlflow@3.18.0",
+      "bom-ref": "pkg:pypi/mlflow@3.18.0",
       "scope": "required",
       "licenses": [
         {
@@ -12073,20 +12073,20 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "3fcdb58c683362763bf1cb124eea800b4e3253e16cb5e3adf5b5e562af1fdf2b"
+          "content": "04e912d5b154b417c5930ba47ef3dc2f74738fb3ba93e3d70499955ec8884540"
         },
         {
           "alg": "SHA256",
-          "content": "4e44c03791beb518d8b0a40b0982d958c2634d902f46d67d7907c82107f21fac"
+          "content": "be7d84ba0d0b12392f5b53260cdb3e6d7b7ef4b80c29da90a89b5a1f6db7102f"
         }
       ]
     },
     {
       "name": "mlflow-skinny",
-      "version": "3.17.2",
+      "version": "3.18.0",
       "type": "library",
-      "purl": "pkg:pypi/mlflow-skinny@3.17.2",
-      "bom-ref": "pkg:pypi/mlflow-skinny@3.17.2",
+      "purl": "pkg:pypi/mlflow-skinny@3.18.0",
+      "bom-ref": "pkg:pypi/mlflow-skinny@3.18.0",
       "scope": "required",
       "licenses": [
         {
@@ -12098,20 +12098,20 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "5f2a0812d019a8f517a58f1377922f75af4f42832be30c8f1441005b51288596"
+          "content": "2653292a390d399ee2dd49e81380a89b16265a05747eb5ea0e6c1b7987e398dd"
         },
         {
           "alg": "SHA256",
-          "content": "31be9190494212ccd94774170fd06f6fe04d209aae3923eefd16f9bf7830d63c"
+          "content": "93715e152061e0ecabcc9aa70330b296141a806de9da6b2c29cff8703b00608f"
         }
       ]
     },
     {
       "name": "mlflow-tracing",
-      "version": "3.17.2",
+      "version": "3.18.0",
       "type": "library",
-      "purl": "pkg:pypi/mlflow-tracing@3.17.2",
-      "bom-ref": "pkg:pypi/mlflow-tracing@3.17.2",
+      "purl": "pkg:pypi/mlflow-tracing@3.18.0",
+      "bom-ref": "pkg:pypi/mlflow-tracing@3.18.0",
       "scope": "required",
       "licenses": [
         {
@@ -12123,11 +12123,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "35da9f6cc450feae7173941d0d119391f6fe3a41973c0a28ae4a021e6e285c99"
+          "content": "1e8300b2718be455de2765ea1db293603636bc3fc38852f0ba25d61761616d27"
         },
         {
           "alg": "SHA256",
-          "content": "1502aa892144cbe93b0c2a706b9564011be92903bbb343d19038dcd322ae5e7c"
+          "content": "bd756183ee73ec5964a806e2f8cb87cc13689252a51cf09833b25cf9df110d42"
         }
       ]
     },
@@ -14941,6 +14941,34 @@
       ],
       "supplier": {
         "name": "Saurabh Kumar <me+github@saurabh-kumar.com>"
+      }
+    },
+    {
+      "name": "python-multipart",
+      "version": "0.0.34",
+      "type": "library",
+      "purl": "pkg:pypi/python-multipart@0.0.34",
+      "bom-ref": "pkg:pypi/python-multipart@0.0.34",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA256",
+          "content": "b998ae90ca6e1e363261ce2e0e230281b8af53867b757970abd69ee9edcd843a"
+        },
+        {
+          "alg": "SHA256",
+          "content": "ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91"
+        }
+      ],
+      "supplier": {
+        "name": "Andrew Dunham <andrew@du.nham.ca>"
       }
     },
     {
@@ -18617,7 +18645,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:generic/alfloop-dev/odayplus@206dca5b850487a4935b4476d3b4ddadcc87cf6f",
+      "ref": "pkg:generic/alfloop-dev/odayplus@7a6284aaf12b38efdf3dd217b3f318d7d5063ec2",
       "dependsOn": [
         "pkg:npm/@deck.gl/core@9.3.7",
         "pkg:npm/@deck.gl/layers@9.3.7",
@@ -18649,7 +18677,7 @@
         "pkg:pypi/jsonschema@4.26.0",
         "pkg:pypi/lifelines@0.30.3",
         "pkg:pypi/lightgbm@4.7.0",
-        "pkg:pypi/mlflow@3.17.2",
+        "pkg:pypi/mlflow@3.18.0",
         "pkg:pypi/mlforecast@1.1.0",
         "pkg:pypi/numpy@2.5.1",
         "pkg:pypi/openapi-spec-validator@0.9.0",
@@ -21472,7 +21500,7 @@
       ]
     },
     {
-      "ref": "pkg:pypi/mlflow@3.17.2",
+      "ref": "pkg:pypi/mlflow@3.18.0",
       "dependsOn": [
         "pkg:pypi/aiohttp@3.14.4",
         "pkg:pypi/alembic@1.18.5",
@@ -21484,8 +21512,8 @@
         "pkg:pypi/gunicorn@26.0.0",
         "pkg:pypi/huey@3.3.0",
         "pkg:pypi/matplotlib@3.11.1",
-        "pkg:pypi/mlflow-skinny@3.17.2",
-        "pkg:pypi/mlflow-tracing@3.17.2",
+        "pkg:pypi/mlflow-skinny@3.18.0",
+        "pkg:pypi/mlflow-tracing@3.18.0",
         "pkg:pypi/numpy@2.5.1",
         "pkg:pypi/pandas@2.3.3",
         "pkg:pypi/pyarrow@24.0.0",
@@ -21497,7 +21525,7 @@
       ]
     },
     {
-      "ref": "pkg:pypi/mlflow-skinny@3.17.2",
+      "ref": "pkg:pypi/mlflow-skinny@3.18.0",
       "dependsOn": [
         "pkg:pypi/anyio@4.14.2",
         "pkg:pypi/cachetools@7.1.6",
@@ -21514,6 +21542,7 @@
         "pkg:pypi/protobuf@6.33.6",
         "pkg:pypi/pydantic@2.13.4",
         "pkg:pypi/python-dotenv@1.2.2",
+        "pkg:pypi/python-multipart@0.0.34",
         "pkg:pypi/pyyaml@6.0.3",
         "pkg:pypi/requests@2.34.2",
         "pkg:pypi/sqlparse@0.6.0",
@@ -21523,7 +21552,7 @@
       ]
     },
     {
-      "ref": "pkg:pypi/mlflow-tracing@3.17.2",
+      "ref": "pkg:pypi/mlflow-tracing@3.18.0",
       "dependsOn": [
         "pkg:pypi/cachetools@7.1.6",
         "pkg:pypi/databricks-sdk@0.122.0",
@@ -21575,7 +21604,7 @@
         "pkg:pypi/httpx@0.28.1",
         "pkg:pypi/lifelines@0.30.3",
         "pkg:pypi/lightgbm@4.7.0",
-        "pkg:pypi/mlflow@3.17.2",
+        "pkg:pypi/mlflow@3.18.0",
         "pkg:pypi/mlforecast@1.1.0",
         "pkg:pypi/numpy@2.5.1",
         "pkg:pypi/optuna@4.9.0",
