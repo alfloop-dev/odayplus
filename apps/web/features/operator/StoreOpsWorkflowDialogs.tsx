@@ -337,10 +337,15 @@ function WorkflowPanel({ activeDialog, callbacks, issue, onClose, onStorageFailu
       <div ref={panelRef} aria-labelledby={`store-ops-workflow-${activeDialog}-title`}
         className={frameClass} data-workflow={activeDialog} role="dialog" aria-modal="true" aria-busy={pending}>
         <header className={styles.header} role="presentation">
-          <div className={styles.headerTitle}>
-            <h2 id={`store-ops-workflow-${activeDialog}-title`}>{meta.title}</h2>
+          <div className={styles.headerTitle} style={{ flex: 1, flexWrap: "nowrap" }}>
+            <h2 id={`store-ops-workflow-${activeDialog}-title`} style={{ flex: "none", whiteSpace: "nowrap" }}>{meta.title}</h2>
             {!scopeChanged && dialogSubtitle ? (
-              <span className={styles.eyebrow} data-issue-id={issue.id} title={issue.id}>
+              <span
+                className={styles.eyebrow}
+                data-issue-id={issue.id}
+                style={{ fontSize: "11px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                title={issue.id}
+              >
                 {dialogSubtitle}
               </span>
             ) : null}

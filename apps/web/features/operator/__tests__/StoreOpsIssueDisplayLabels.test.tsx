@@ -146,6 +146,11 @@ describe("Store Ops issue display labels and SLA formatting", () => {
     const subtitle = within(dialog).getByText("台南市東區門市 · 預測營收低於選址預期");
     expect(subtitle).toHaveAttribute("data-issue-id", RAW_MATERIALIZED_ID);
     expect(subtitle).toHaveAttribute("title", RAW_MATERIALIZED_ID);
+    expect(subtitle).toHaveStyle({
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    });
   });
 
   it("defaults triage notes empty instead of issue.summary and restores saved draft notes", () => {
