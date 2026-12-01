@@ -180,7 +180,11 @@ def web_routes(**overrides: Any) -> dict[str, Any]:
         ),
         "anon GET /auth/session": denied,
         "anon GET /api/v1/operator/bootstrap": denied,
-        "GET /auth/session [session]": base.response(200, {"subject": USERNAME, "expiresAt": 1}),
+        # apps/web/src/app/auth/session/route.ts returns the account UUID.
+        "GET /auth/session [session]": base.response(200, {"subject": ADMIN_ACCOUNT_ID, "expiresAt": 1}),
+        "GET /api/v1/auth/principal [session]": base.response(200, {
+            "account_id": ADMIN_ACCOUNT_ID, "tenant_id": ADMIN_TENANT_ID, "roles": ["platform_admin"],
+        }),
         "GET /api/v1/operator/users [session]": base.response(200, admin_users()),
         "POST /api/v1/operator/users [session]": save_user_route,
         "GET /api/v1/operator/users/audit-trail [session]": base.response(200, admin_audit_trail()),
@@ -304,9 +308,9 @@ class AdminWeb(base.FakeHttp):
                     if callable(route):
                         return route(kwargs.get("body"), headers)
                     return deepcopy(route)
-                return base.response(200, {"subject": USERNAME, "expiresAt": 1})
+                return base.response(200, {"subject": ADMIN_ACCOUNT_ID, "expiresAt": 1})
             if has_fresh_session:
-                return base.response(200, {"subject": USERNAME, "expiresAt": 1})
+                return base.response(200, {"subject": ADMIN_ACCOUNT_ID, "expiresAt": 1})
             if "anon GET /auth/session" in self.routes:
                 route = self.routes["anon GET /auth/session"]
                 if callable(route):
@@ -401,6 +405,31 @@ def run_dev_admin(
 
 def blockers(report: dict[str, Any]) -> dict[str, str]:
     return {b["check"]: b["dependency"] for b in report["blockers"]}
+
+
+@pytest.mark.parametrize("phase", ["json", "html"])
+@pytest.mark.parametrize("wrong_subject", [USERNAME, "22222222-2222-4222-8222-222222222222", None])
+def test_session_actor_must_match_the_authoritative_account_in_each_login_path(
+    phase: str, wrong_subject: Any,
+) -> None:
+    reads = 0
+
+    def session_response(body: Any, headers: dict[str, str]) -> Any:
+        nonlocal reads
+        reads += 1
+        rejected_read = 1 if phase == "json" else 2
+        subject = wrong_subject if reads == rejected_read else ADMIN_ACCOUNT_ID
+        return base.response(200, {"subject": subject, "expiresAt": 1})
+
+    routes = web_routes(**{"GET /auth/session [session]": session_response})
+    checks, report, _ = run_dev_admin(web=AdminWeb(routes))
+
+    assert report["ok"] is False
+    name = "session:session_resolves_account" if phase == "json" else "session:html_form_session_resolves_account"
+    assert blockers(report)[name] == "session"
+    if phase == "html":
+        assert next(c for c in checks if c.name == "session:session_resolves_account").ok is True
+        assert reads == 2
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +820,126 @@ def test_a_bound_registry_serving_versions_still_blocks_dev_admin(
     assert blockers(report)["models:registry_refused"] == dependency
 
 
+def unpromoted_dev_version(version: str) -> dict[str, Any]:
+    """A candidate the dev trainer registered (stage=dev) and nobody promoted."""
+
+    return {
+        "model_name": "forecast_revenue_interval",
+        "version": version,
+        "model_id": f"forecast_revenue_interval-{version}",
+        "artifact_uri": f"gs://odp-dev-artifacts/dev-model-releases/forecast/{version}",
+        "dataset_snapshot_id": "ds_dev_seed",
+        "stage": "dev",
+        "aliases": [],
+        "approved_by": None,
+        "approved_at": None,
+        "created_at": "2026-11-14T04:54:09+00:00",
+    }
+
+
+def unpromoted_dev_listing() -> dict[str, Any]:
+    return {"count": 2, "items": [unpromoted_dev_version("3"), unpromoted_dev_version("4")]}
+
+
+def bound_registry_serving(listing: dict[str, Any]) -> dict[str, Any]:
+    return api_routes(
+        **{
+            "anon GET /readiness": base.response(200, bound_registry_readiness()),
+            "GET /api/v1/learninghub/models": base.response(200, listing),
+        }
+    )
+
+
+def test_a_bound_dev_registry_with_only_unpromoted_dev_versions_passes_dev_admin() -> None:
+    """Dev may hold trained candidates that were registered but never promoted."""
+
+    _, report, _ = run_dev_admin(api=bound_registry_serving(unpromoted_dev_listing()))
+
+    assert "models:registry_refused" not in blockers(report)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda item: item.update(stage="production"), id="production-stage"),
+        pytest.param(lambda item: item.update(stage="shadow"), id="shadow-stage"),
+        pytest.param(lambda item: item.pop("stage"), id="missing-stage"),
+        pytest.param(lambda item: item.update(aliases=["production"]), id="production-alias"),
+        pytest.param(lambda item: item.update(aliases=["challenger"]), id="any-alias"),
+        pytest.param(lambda item: item.pop("aliases"), id="missing-aliases"),
+        pytest.param(lambda item: item.update(approved_by="release-officer"), id="approver"),
+        pytest.param(
+            lambda item: item.update(approved_at="2026-11-14T05:00:00+00:00"), id="approval-time"
+        ),
+    ],
+)
+def test_a_promoted_or_unclear_dev_version_still_blocks_dev_admin(mutate: Any) -> None:
+    listing = unpromoted_dev_listing()
+    mutate(listing["items"][1])
+
+    _, report, _ = run_dev_admin(api=bound_registry_serving(listing))
+
+    assert blockers(report)["models:registry_refused"] == "mlflow"
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        pytest.param({"count": 3, "items": unpromoted_dev_listing()["items"]}, id="count-mismatch"),
+        pytest.param({"items": unpromoted_dev_listing()["items"]}, id="missing-count"),
+        pytest.param({"count": 1, "items": ["forecast_revenue_interval-3"]}, id="non-object-item"),
+    ],
+)
+def test_a_malformed_dev_listing_still_blocks_dev_admin(listing: dict[str, Any]) -> None:
+    _, report, _ = run_dev_admin(api=bound_registry_serving(listing))
+
+    assert blockers(report)["models:registry_refused"] == "mlflow"
+
+
+def test_unpromoted_dev_versions_from_an_unbound_registry_still_block_dev_admin() -> None:
+    api = api_routes(
+        **{"GET /api/v1/learninghub/models": base.response(200, unpromoted_dev_listing())}
+    )
+
+    _, report, _ = run_dev_admin(api=api)
+
+    assert blockers(report)["models:registry_refused"] == "mlflow"
+
+
+@pytest.mark.parametrize("deployment", ["staging", "production"])
+def test_unpromoted_dev_versions_block_outside_dev(deployment: str) -> None:
+    readiness = missing_model_readiness("core-ops")
+    readiness["details"]["deploymentMode"] = deployment
+    readiness["details"]["models"]["learninghubRegistryBound"] = True
+    api = core_ops_api(
+        deployment,
+        **{
+            "anon GET /readiness": base.response(200, readiness),
+            "GET /api/v1/learninghub/models": base.response(200, unpromoted_dev_listing()),
+        },
+    )
+
+    _, report = base.run_gate(api, cfg=core_ops_config(deployment), web_http=core_ops_web(deployment))
+
+    assert blockers(report)["models:registry_refused"] == "mlflow"
+
+
+def test_unpromoted_dev_versions_pass_core_ops_on_dev() -> None:
+    readiness = missing_model_readiness("core-ops")
+    readiness["details"]["models"]["learninghubRegistryBound"] = True
+    api = core_ops_api(
+        "dev",
+        **{
+            "anon GET /readiness": base.response(200, readiness),
+            "GET /api/v1/learninghub/models": base.response(200, unpromoted_dev_listing()),
+        },
+    )
+
+    _, report = base.run_gate(api, cfg=core_ops_config("dev"))
+
+    assert "models:registry_refused" not in blockers(report)
+
+
 # ---------------------------------------------------------------------------
 # Administration negatives -- each breaks exactly one fact of the journey
 # ---------------------------------------------------------------------------
@@ -911,7 +1060,7 @@ def test_a_role_outside_the_account_grants_that_is_served_blocks() -> None:
 
 def test_a_session_that_survives_logout_blocks() -> None:
     routes = web_routes(
-        **{"GET /auth/session [session]": base.response(200, {"subject": USERNAME, "expiresAt": 1})}
+        **{"GET /auth/session [session]": base.response(200, {"subject": ADMIN_ACCOUNT_ID, "expiresAt": 1})}
     )
     _, report, _ = run_dev_admin(web=AdminWeb(routes, revoke_on_logout=False))
 
@@ -1678,6 +1827,145 @@ def test_invited_pure_admin_requires_cookie_to_verified_principal_binding(field:
     assert blockers(report)["admin:invitation_principal_bound"] == "auth"
 
 
+# ---------------------------------------------------------------------------
+# /auth/session subject is the authoritative account UUID, never the username
+# ---------------------------------------------------------------------------
+
+OTHER_ACCOUNT_ID = "9d4e2f71-6a3b-4c58-9e07-2b1f4c6d8a90"
+WRONG_SESSION_SUBJECTS = [
+    pytest.param({"subject": USERNAME, "expiresAt": 1}, id="username"),
+    pytest.param({"subject": OTHER_ACCOUNT_ID, "expiresAt": 1}, id="other-account-uuid"),
+    pytest.param({"subject": "", "expiresAt": 1}, id="empty"),
+    pytest.param({"expiresAt": 1}, id="missing"),
+]
+
+
+def with_session(routes: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    routes["GET /auth/session [session]"] = base.response(200, payload)
+    return routes
+
+
+@pytest.mark.parametrize("payload", WRONG_SESSION_SUBJECTS)
+def test_bootstrap_admin_session_must_name_the_account_uuid(payload: dict[str, Any]) -> None:
+    _, report, _ = run_dev_admin(web=AdminWeb(with_session(web_routes(), payload)))
+    found = blockers(report)
+    assert report["ok"] is False
+    assert found["session:session_resolves_account"] == "session"
+    assert found["session:html_form_session_resolves_account"] == "session"
+
+
+@pytest.mark.parametrize("payload", WRONG_SESSION_SUBJECTS)
+def test_read_admin_session_must_name_the_principal_account_uuid(payload: dict[str, Any]) -> None:
+    routes = with_session(read_admin_routes(["platform_admin", "auditor"]), payload)
+    _, report, _ = run_dev_admin(web=AdminWeb(routes))
+    found = blockers(report)
+    assert found["session:session_resolves_account"] == "session"
+    assert found["admin:read_principal_bound"] == "auth"
+
+
+@pytest.mark.parametrize("payload", WRONG_SESSION_SUBJECTS)
+def test_invited_admin_session_must_name_the_principal_account_uuid(payload: dict[str, Any]) -> None:
+    user, events, principal = invited_admin_inputs()
+    _, report, _ = run_dev_admin(web=AdminWeb(with_session(web_routes(**{
+        "GET /api/v1/operator/users [session]": base.response(200, {"users": [user], "count": 1}),
+        "GET /api/v1/operator/users/audit-trail [session]": base.response(200, {"events": events}),
+        "GET /api/v1/auth/principal [session]": base.response(200, principal),
+    }), payload)))
+    found = blockers(report)
+    assert found["session:session_resolves_account"] == "session"
+    assert found["admin:invitation_principal_bound"] == "auth"
+
+
+WRONG_PRINCIPALS = [
+    pytest.param(base.response(200, {"account_id": OTHER_ACCOUNT_ID, "tenant_id": ADMIN_TENANT_ID,
+                                     "roles": ["platform_admin"]}), id="other-account-uuid"),
+    pytest.param(base.response(200, {"account_id": USERNAME, "tenant_id": ADMIN_TENANT_ID,
+                                     "roles": ["platform_admin"]}), id="username"),
+    pytest.param(base.response(200, {"tenant_id": ADMIN_TENANT_ID, "roles": ["platform_admin"]}),
+                 id="missing-account"),
+    pytest.param(base.response(401, {"detail": "Authentication required"}), id="unauthenticated"),
+    pytest.param(DB_DOWN, id="unavailable"),
+    pytest.param(base.response(0, error="connection reset"), id="transport-failure"),
+]
+
+
+@pytest.mark.parametrize("principal", WRONG_PRINCIPALS)
+def test_bootstrap_admin_session_must_match_the_principal_account_uuid(principal: Any) -> None:
+    routes = web_routes(**{"GET /api/v1/auth/principal [session]": principal})
+    _, report, web = run_dev_admin(web=AdminWeb(routes))
+    assert report["ok"] is False
+    assert report["dev_admin"]["account_mode"] == "pure-admin"
+    assert blockers(report) == {"session:session_resolves_account": "session"}
+    assert web.calls.count("GET /api/v1/auth/principal [session]") == 1
+
+
+@pytest.mark.parametrize("principal", WRONG_PRINCIPALS)
+def test_read_admin_session_must_match_the_principal_account_uuid(principal: Any) -> None:
+    routes = read_admin_routes(["platform_admin", "auditor"])
+    routes["GET /api/v1/auth/principal [session]"] = principal
+    _, report, web = run_dev_admin(web=AdminWeb(routes))
+    found = blockers(report)
+    assert found["session:session_resolves_account"] == "session"
+    assert found["admin:read_principal_bound"] == "auth"
+    assert web.calls.count("GET /api/v1/auth/principal [session]") == 1
+
+
+@pytest.mark.parametrize("principal", WRONG_PRINCIPALS)
+def test_invited_admin_session_must_match_the_principal_account_uuid(principal: Any) -> None:
+    user, events, _ = invited_admin_inputs()
+    _, report, web = run_dev_admin(web=AdminWeb(web_routes(**{
+        "GET /api/v1/operator/users [session]": base.response(200, {"users": [user], "count": 1}),
+        "GET /api/v1/operator/users/audit-trail [session]": base.response(200, {"events": events}),
+        "GET /api/v1/auth/principal [session]": principal,
+    })))
+    found = blockers(report)
+    assert found["session:session_resolves_account"] == "session"
+    assert found["admin:invitation_principal_bound"] == "auth"
+    assert web.calls.count("GET /api/v1/auth/principal [session]") == 1
+
+
+@pytest.mark.parametrize("field,value,absent", [
+    ("tenant_id", gate.FOREIGN_TENANT_PROBE_ID, False),
+    ("tenant_id", None, False), ("tenant_id", None, True),
+    ("roles", None, False), ("roles", None, True), ("roles", [], False),
+    ("roles", ["platform_admin", "auditor"], False),
+    ("roles", ["platform_admin", "platform_admin"], False),
+    ("roles", "platform_admin", False), ("roles", {"platform_admin": True}, False),
+])
+def test_bootstrap_principal_requires_the_same_tenant_and_exact_pure_roles(
+    field: str, value: Any, absent: bool,
+) -> None:
+    routes = web_routes()
+    principal = routes["GET /api/v1/auth/principal [session]"].payload
+    if absent:
+        principal.pop(field)
+    else:
+        principal[field] = value
+    checks, report, web = run_dev_admin(web=RecordingAdminWeb(routes))
+    assert report["ok"] is False
+    assert blockers(report) == {"admin:bootstrap_principal_bound": "auth"}
+    assert next(check for check in checks if check.name == "session:session_resolves_account").ok
+    assert web.calls.count("GET /api/v1/auth/principal [session]") == 1
+    assert web.post_bodies == []  # Refuse before the tenant mutation probe.
+
+
+def test_html_form_session_must_name_the_account_uuid() -> None:
+    served = iter([ADMIN_ACCOUNT_ID, USERNAME])
+    routes = web_routes(**{"GET /auth/session [session]": lambda body, headers: base.response(
+        200, {"subject": next(served), "expiresAt": 1})})
+    _, report, _ = run_dev_admin(web=AdminWeb(routes))
+    assert blockers(report) == {"session:html_form_session_resolves_account": "session"}
+
+
+def test_a_non_uuid_identity_subject_never_binds_the_session() -> None:
+    users = admin_users()
+    users["users"][0]["subject_id"] = USERNAME
+    _, report, _ = run_dev_admin(web=AdminWeb(with_session(web_routes(**{
+        "GET /api/v1/operator/users [session]": base.response(200, users),
+    }), {"subject": USERNAME, "expiresAt": 1})))
+    assert blockers(report)["session:session_resolves_account"] == "session"
+
+
 def credential_bundle_input() -> dict[str, Any]:
     from delivery_toolchain.release.provision_dev_smoke import AUTHORIZATION_ID, TENANT_ID
     return {"schema_version": 1, "authorization_id": AUTHORIZATION_ID,
@@ -1852,13 +2140,30 @@ def core_ops_api(deployment: str = "dev", **overrides: Any) -> dict[str, Any]:
     return api_routes(**{"anon GET /readiness": base.response(200, readiness), **overrides})
 
 
+def staging_admin_account() -> dict[str, Any]:
+    """The release-scoped bootstrap administrator staging signs in as
+    (ODP-EPHEMERAL-STAGING-ROLLOUT-001): no ODP_DEV_ADMIN_* input."""
+    return {
+        "bootstrap_admin_username": USERNAME,
+        "bootstrap_admin_password": PASSWORD,
+        "dev_admin_initial_password": INITIAL_PASSWORD,
+        "dev_admin_denied_role": DENIED_ROLE,
+    }
+
+
 def core_ops_config(deployment: str = "dev", **overrides: Any) -> Any:
+    account = staging_admin_account() if deployment == "staging" else {}
     return base.disabled_config(
-        release_profile="core-ops", expected_deployment=deployment, **overrides
+        **{"release_profile": "core-ops", "expected_deployment": deployment, **account, **overrides}
     )
 
 
-@pytest.mark.parametrize("deployment", ["dev", "staging", "production"])
+def core_ops_web(deployment: str) -> Any:
+    """Staging always runs the password journey; elsewhere core-ops does not."""
+    return AdminWeb(web_routes(), is_fresh=True) if deployment == "staging" else base.passing_web_http()
+
+
+@pytest.mark.parametrize("deployment", ["dev", "production"])
 def test_core_ops_passes_with_missing_models_refused_in_every_environment(
     deployment: str,
 ) -> None:
@@ -1878,7 +2183,8 @@ def test_core_ops_passes_with_missing_models_refused_in_every_environment(
     # The full model assertions are replaced, never silently passed ...
     assert "runtime:model_bindings" not in names
     assert not any(name.startswith("models:forecastops:") for name in names)
-    # ... and the dev-only administration journey is not a core-ops prerequisite.
+    # ... and outside staging the administration journey is not a core-ops
+    # prerequisite (staging always proves it: test_staging_proves_password_...).
     assert not any(
         name.startswith(("session:", "admin:", "config:dev_admin")) for name in names
     )
@@ -1889,6 +2195,70 @@ def test_core_ops_passes_with_missing_models_refused_in_every_environment(
         "full_product_acceptance_claimed": False,
     }
     assert report["full_acceptance"]["status"] == "NOT_ADMITTED"
+
+
+@pytest.mark.parametrize("profile", ["core-ops", "full"])
+def test_staging_proves_password_sign_in_with_its_release_scoped_admin(profile: str) -> None:
+    """Google user OAuth is off on staging (D15): every staging run proves the
+    Web password journey dev runs, first-login rotation included, as the
+    release's bootstrap administrator."""
+    readiness = missing_model_readiness(profile)
+    readiness["details"]["deploymentMode"] = "staging"
+    api = api_routes(**{"anon GET /readiness": base.response(200, readiness)})
+    web = AdminWeb(web_routes(), is_fresh=True)
+    cfg = core_ops_config("staging", release_profile=profile)
+    assert cfg.password_journey and not cfg.dev_admin
+
+    checks, report = base.run_gate(api, cfg=cfg, web_http=web)
+
+    names = {check.name for check in checks}
+    assert {
+        "config:dev_admin_account",
+        "session:invalid_credentials_refused",
+        "session:must_change_enforced",
+        "session:first_login_password_rotated",
+        "session:password_login",
+        "session:session_resolves_account",
+        "admin:bootstrap_audited",
+        "admin:bootstrap_principal_bound",
+        "session:cross_tenant_denied",
+        "admin:business_shell_denied",
+        "session:wrong_role_denied",
+        "session:logout",
+        "session:revoked_session_refused",
+        "session:html_form_password_login",
+        "session:html_form_revoked_session_refused",
+    } <= names
+    assert web.password_rotated
+    if profile == "core-ops":
+        assert report["ok"] is True, report["blockers"]
+    else:
+        # full keeps its model assertions; the session journey passed anyway.
+        assert "runtime:model_bindings" in blockers(report)
+        assert not any(name.startswith(("session:", "admin:")) for name in blockers(report))
+    for secret in (PASSWORD, INITIAL_PASSWORD):
+        assert secret not in json.dumps(report)
+
+
+@pytest.mark.parametrize("profile", ["core-ops", "full"])
+@pytest.mark.parametrize(
+    "missing", ["bootstrap_admin_username", "bootstrap_admin_password", "dev_admin_denied_role"]
+)
+def test_staging_without_its_password_account_is_refused_before_any_request(
+    profile: str, missing: str
+) -> None:
+    _, report = gate.evaluate_gate(
+        core_ops_config("staging", release_profile=profile, **{missing: ""}),
+        http=NoRequests(),
+        worker_driver=base.FakeWorkerDriver(),
+        correlation_id=base.CORRELATION_ID,
+        now=base.NOW,
+        web_http=NoRequests(),
+    )
+
+    check = "config:dev_admin_denied_role" if missing == "dev_admin_denied_role" else "config:dev_admin_account"
+    assert blockers(report)[check] == "config"
+    assert report["ok"] is False
 
 
 def test_core_ops_needs_no_dev_admin_inputs() -> None:
@@ -1987,7 +2357,7 @@ def test_a_manufactured_model_state_blocks_core_ops(mutate, check: str) -> None:
     readiness = api["anon GET /readiness"].payload
     mutate(readiness["details"]["models"])
 
-    _, report = base.run_gate(api, cfg=core_ops_config("staging"))
+    _, report = base.run_gate(api, cfg=core_ops_config("staging"), web_http=core_ops_web("staging"))
 
     assert blockers(report)[check] == "mlflow"
 

@@ -106,7 +106,7 @@ ACCOUNTS: dict[str, frozenset[str]] = {
     "franchisee.owner": frozenset({"franchisee"}),
     "ops.regional": frozenset({"operations_manager"}),
     # intake
-    "intake.staff": frozenset({"expansion_user"}),
+    "intake.manager": frozenset({"site_reviewer", "expansion_user"}),
     "pricing.analyst": frozenset({"pricing_manager"}),
 }
 
@@ -125,7 +125,7 @@ ACTORS: dict[str, dict[str, str]] = {
     },
     "governance": {"primary": "governance.lead", "denied": "growth.marketer"},
     "franchise": {"primary": "franchisee.owner", "denied": "ops.regional"},
-    "intake": {"primary": "intake.staff", "denied": "pricing.analyst"},
+    "intake": {"primary": "intake.manager", "denied": "pricing.analyst"},
 }
 
 
@@ -168,6 +168,8 @@ class BusinessWeb:
         self.non_durable: set[str] = set()
         self.drop_audit: set[str] = set()
         self.policy_open = False
+        self.policy_pending_reads = 0
+        self.policy_bodies: list[dict[str, Any]] = []
         self._event = 0
 
         self.issue = {
@@ -242,6 +244,43 @@ class BusinessWeb:
             "auditEvents": [],
             "matchResult": {"targetListingId": "L-2024"},
         }
+        # OFFLINE metadata only: shaped like the existing native DTOs. This
+        # does not execute a worker, create a SQL graph or qualify live policy.
+        self.policy_submission = {
+            key: str(uuid5(NAMESPACE_DNS, "offline-policy-" + key)) for key in (
+                "intake_id", "transition_id", "audit_event_id", "outbox_event_id", "correlation_id")}
+        self.policy_submission.update(processing_state="SUBMITTED", intake_method="URL", version=1, submitted_at=NOW)
+        states = ["SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "QUARANTINED"]
+        transitions = [{
+            "transition_id": self.policy_submission["transition_id"] if index == 1 else str(uuid5(NAMESPACE_DNS, f"offline-policy-transition-{index}")),
+            "sequence_no": index, "from_state": states[index - 2] if index > 1 else None,
+            "to_state": state, "actor_subject_id": account_id(ACTORS["intake"]["primary"]) if index == 1 else None,
+            "service_principal": "native-intake-source-policy" if index > 1 else None,
+            "permission": "intake.quarantine" if index == 4 else "intake.create",
+            "reason_code": "SOURCE_BLOCKED" if index == 4 else None,
+            "expected_version": index - 1 if index > 1 else None, "resulting_version": index,
+            "job_id": str(uuid5(NAMESPACE_DNS, f"offline-policy-job-{index}")) if index > 1 else None,
+            "source_policy_version": 7 if index == 4 else None,
+            "parser_release_id": None, "source_snapshot_id": None, "match_case_id": None,
+            "correlation_id": self.policy_submission["correlation_id"], "causation_id": None, "occurred_at": NOW,
+        } for index, state in enumerate(states, 1)]
+        self.policy_intake = {
+            "intake_id": self.policy_submission["intake_id"], "tenant_id": TENANT,
+            "submitter_subject_id": account_id(ACTORS["intake"]["primary"]),
+            "intake_method": "URL", "processing_state": "QUARANTINED", "version": 4,
+            "submitted_at": NOW, "correlation_id": self.policy_submission["correlation_id"],
+            "scope": {axis: None for axis in ("brand_id", "region_id", "assigned_area_id", "heat_zone_id")},
+            "resolution": None, "workflow": None,
+            "source_info": {"source_id": "blocked-portal", "recorded_policy_state": "SOURCE_BLOCKED",
+                "last_transition_at": NOW, "completed_at": None,
+                "url_fields": [{"field_path": field, "classification": "CONFIDENTIAL", "effective":
+                    "https://blocked-portal.example.invalid/listing-8812", "masked": False, "mask_reason_code": None}
+                    for field in ("originalUrl", "canonicalUrl")]},
+            "processing_history": {"intake_id": self.policy_submission["intake_id"], "intake_version": 4,
+                "through_sequence": 4, "items": transitions, "next_cursor": None, "previous_cursor": None},
+            "processing_evidence": {"intake_id": self.policy_submission["intake_id"], "intake_version": 4,
+                "through_at": NOW, "observed_at": NOW, "items": [], "next_cursor": None, "previous_cursor": None},
+        }
         self._routes()
 
     # -- plumbing -----------------------------------------------------------
@@ -308,7 +347,8 @@ class BusinessWeb:
                 )
             return Resp(401, {"ok": False, "error": "invalid_credentials"})
         if bare == "/auth/session":
-            return Resp(200, {"subject": actor}) if actor else Resp(401, {})
+            # The real route returns the server-side account UUID, not the username.
+            return Resp(200, {"subject": account_id(actor)}) if actor else Resp(401, {})
         if not actor:
             return Resp(401, {"error": {"code": "unauthenticated"}})
         if method in MUTATING and not headers.get("idempotency-key"):
@@ -633,13 +673,18 @@ class BusinessWeb:
                 "reject",
             } or not ctx.body.get("reason"):
                 return Resp(422, {})
-            if ctx.headers.get("x-operator-role") != "expansion-staff":
+            if ctx.headers.get("x-operator-role") != "expansion-manager":
                 return Resp(403, {})
-            refused = self.denied(ctx, "intake", {"expansion_user"})
+            refused = self.denied(ctx, "intake", {"site_reviewer"})
             if refused:
                 return refused
+            if "if-match" not in ctx.headers:
+                return Resp(428, {"detail": "PRECONDITION_REQUIRED"})
+            if ctx.headers["if-match"] != f'W/"{self.intake["version"]}"':
+                return Resp(409, {"detail": "VERSION_CONFLICT"})
             action = ctx.body["action"]
             if "intake" not in self.non_durable:
+                self.intake["version"] += 1
                 self.intake["stage"] = {"quarantine": "QUARANTINED", "reject": "FAILED"}.get(action, "READY")
                 if action == "create":
                     target_id = "L-2030"
@@ -663,32 +708,34 @@ class BusinessWeb:
                 )
             return Resp(200, self.intake)
 
-        def submit_intake(ctx: Ctx) -> Resp:
-            refused = self.denied(ctx, "intake", {"expansion_user"})
+        def submit_native_intake(ctx: Ctx) -> Resp:
+            refused = self.denied(ctx, "intake", {"site_reviewer", "expansion_user"})
             if refused:
                 return refused
-            if self.policy_open:
-                return Resp(
-                    200,
-                    {
-                        "id": "LI-7001",
-                        "stage": "PENDING_REVIEW",
-                        "policy": "SOURCE_BLOCKED",
-                        "rawSnapshot": {"html": "<listing/>"},
-                    },
-                )
-            return Resp(422, {"error": {"code": "SOURCE_BLOCKED"}})
+            assert "if-match" not in ctx.headers  # collection admission has no resource version
+            self.policy_bodies.append(deepcopy(ctx.body))
+            return Resp(201, self.policy_submission)
 
-        def search_intake(ctx: Ctx) -> Resp:
-            return Resp(200, {"items": []})
+        def read_native_intake(ctx: Ctx) -> Resp:
+            assert ctx.query == {"include_source": "true", "include_history": "true", "include_evidence": "true"}
+            if ctx.match.group(1) != self.policy_submission["intake_id"]:
+                return Resp(404, {})
+            row = deepcopy(self.policy_intake)
+            if self.policy_pending_reads:
+                self.policy_pending_reads -= 1
+                row["processing_state"] = "CHECKING_SOURCE_POLICY"
+            if self.policy_open:
+                # A source-policy label alone cannot erase actual retrieval.
+                row["processing_evidence"]["items"] = [{"kind": "SNAPSHOT"}]
+            return Resp(200, row)
 
         self.route(
             "GET",
             rf"{v1}/operator/network-listings",
             lambda ctx: Resp(200, {"listings": self.listings}),
         )
-        self.route("GET", rf"{v1}/operator/network-listings/intake", search_intake)
-        self.route("POST", rf"{v1}/operator/network-listings/intake/submit", submit_intake)
+        self.route("POST", rf"{v1}/canonical-intakes", submit_native_intake)
+        self.route("GET", rf"{v1}/canonical-intakes/([^/]+)", read_native_intake)
         self.route("GET", rf"{v1}/operator/network-listings/intake/([^/]+)", read_intake)
         self.route("POST", rf"{v1}/operator/network-listings/intake/([^/]+)/decide", decide_intake)
 
@@ -835,7 +882,12 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
         },
         "policy_probe": {
             "source_ref": "https://blocked-portal.example.invalid/listing-8812",
-            "body": {"url": "https://blocked-portal.example.invalid/listing-8812"},
+            "source_id": "blocked-portal",
+            "body": {
+                "intake_method": "URL", "original_url": "https://blocked-portal.example.invalid/listing-8812",
+                "reason": "Offline authorized blocked-source policy probe",
+                "scope": {"brand_id": None, "region_id": None, "assigned_area_id": None, "heat_zone_id": None},
+            },
         },
     }
     return scopes
@@ -958,13 +1010,13 @@ def test_all_six_journeys_pass_and_seal_a_verifiable_receipt() -> None:
     assert web.issue["status"] == "triaged"
     assert web.scenario["status"] == "approved"
     assert web.intake["stage"] == "READY"
-    assert web.intake["version"] == 3
+    assert web.intake["version"] == 4
     assert web.intake["matchResult"]["targetListingId"] == "L-2030"
     assert len(web.store["reports"]) == 1
 
 
 def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
-    receipt, _, _ = run()
+    receipt, web, _ = run()
 
     assert receipt["source_sha"] == SHA
     assert receipt["release"]["manifest_digest"] == DIGEST
@@ -993,7 +1045,12 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
         "wrong_role_denied": True,
         "policy_rejected": True,
     }
-    assert intake["policy_outcome"]["mode"] == "refused"
+    assert intake["policy_outcome"]["mode"] == "quarantined"
+    assert intake["policy_outcome"]["submission"]["processing_state"] == "SUBMITTED"
+    assert intake["policy_outcome"]["processing_state"] == "QUARANTINED"
+    assert not web.writes_to("/network-listings/intake/submit")
+    assert len(web.writes_to("/canonical-intakes")) == 1
+    assert intake["requests"]["worker_or_provider_triggers"] == 1
 
 
 def test_receipt_carries_no_password_cookie_or_token() -> None:
@@ -1246,6 +1303,23 @@ def test_platform_admin_is_never_promoted_into_a_business_role() -> None:
     _zero_writes(receipt, web, "governance")
 
 
+@pytest.mark.parametrize("wrong_subject", ["franchisee.owner", "22222222-2222-4222-8222-222222222222", None])
+def test_business_session_requires_the_scope_authorized_account_id(wrong_subject: Any) -> None:
+    class WrongSessionWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            response = super().request(method, path, **kwargs)
+            if path == "/auth/session" and response.status == 200:
+                response.payload["subject"] = wrong_subject
+            return response
+
+    receipt, web, _ = run(WrongSessionWeb(), selection=["franchise"])
+
+    assert blockers(receipt, "franchise") == {
+        "session:primary_resolves_account": "business-credential",
+    }
+    _zero_writes(receipt, web, "franchise")
+
+
 def test_wrong_password_blocks_on_business_credential() -> None:
     env = credential_env()
     env["ODP_LIVE_JOURNEY_FRANCHISE_PASSWORD"] = "wrong-password-value"
@@ -1256,6 +1330,30 @@ def test_wrong_password_blocks_on_business_credential() -> None:
     }
     assert "wrong-password-value" not in json.dumps(receipt)
     _zero_writes(receipt, web, "franchise")
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        pytest.param(ACTORS["operations"]["primary"], id="username"),
+        pytest.param(account_id("ops.analyst"), id="other-account-uuid"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_session_that_does_not_name_the_actor_account_uuid_blocks(subject: str) -> None:
+    web = BusinessWeb()
+    request = web.request
+
+    def served(method: str, path: str, **kwargs: Any) -> Resp:
+        response = request(method, path, **kwargs)
+        return Resp(200, {"subject": subject}) if path == "/auth/session" else response
+
+    web.request = served  # type: ignore[method-assign]
+    receipt, web, _ = run(web, selection=["operations"])
+    assert blockers(receipt, "operations") == {
+        "session:primary_resolves_account": "business-credential"
+    }
+    _zero_writes(receipt, web, "operations")
 
 
 def test_missing_model_provenance_blocks_expansion_on_model() -> None:
@@ -1390,42 +1488,136 @@ def test_policy_blocked_source_accepted_with_retrieval_fails_intake() -> None:
     assert blockers(receipt, "intake") == {"policy:blocked_source_rejected": "policy"}
 
 
-def test_durable_quarantine_without_retrieval_satisfies_the_policy_probe() -> None:
+@pytest.mark.parametrize("policy", ["SOURCE_BLOCKED", "POLICY_UNKNOWN"])
+def test_durable_quarantine_without_retrieval_satisfies_the_policy_probe(policy: str) -> None:
+    from apps.api.app.routes.canonical_intakes import CanonicalIntakeDetail, CanonicalIntakeReceipt
+
     web = BusinessWeb()
-    quarantined = {
-        "id": "LI-7001",
-        "stage": "QUARANTINED",
-        "policy": "SOURCE_BLOCKED",
-        "rawSnapshot": None,
-        "snapshotId": None,
-        "parsedFields": {},
-    }
+    web.policy_intake["source_info"]["recorded_policy_state"] = policy
+    web.policy_pending_reads = 2
+    scope = scope_document()
+    authored = scope["journeys"]["intake"]["writes"]["policy_probe"]["body"]
+    authored["scope"]["brand_id"] = "00000000-0000-0000-0000-000000000099"
+    authored["reason"] = "Explicit offline author reason, not a principal default"
+    web.policy_intake["scope"] = deepcopy(authored["scope"])
+    receipt, _, _ = run(web, selection=["intake"], scope=scope)
+    entry = receipt["journeys"]["intake"]
+    assert entry["status"] == "PASSED", blockers(receipt, "intake")
+    assert entry["policy_outcome"]["mode"] == "quarantined"
+    assert entry["policy_outcome"]["policy"] == policy
+    assert web.policy_bodies == [authored]
+    assert len([call for call in web.calls if call[0] == "GET" and "/canonical-intakes/" in call[1]]) == 3
+    assert not web.writes_to("/network-listings/intake/submit")
+    # Reuse the real DTOs; the offline double cannot invent legacy READY or
+    # omit required native metadata while claiming to exercise this caller.
+    CanonicalIntakeReceipt.model_validate(web.policy_submission)
+    CanonicalIntakeDetail.model_validate(web.policy_intake)
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["intake"], entry) == []
+    assert authored["reason"] not in json.dumps(entry)
+    assert authored["original_url"] not in json.dumps(entry)
 
-    def submit(ctx: Ctx) -> Resp:
-        return Resp(200, quarantined)
 
-    def read(ctx: Ctx) -> Resp:
-        if ctx.match.group(1) == "LI-7001":
-            return Resp(200, quarantined)
-        if ctx.match.group(1) == web.intake["id"]:
-            return Resp(200, web.intake)
-        return Resp(404, {})
+@pytest.mark.parametrize("fault", ["legacy_body", "reason", "scope", "axis", "scope_uuid", "source", "source_ref"])
+def test_policy_probe_requires_explicit_native_authorization_before_any_write(fault: str) -> None:
+    scope = scope_document()
+    probe = scope["journeys"]["intake"]["writes"]["policy_probe"]
+    if fault == "legacy_body":
+        probe["body"] = {"url": probe["source_ref"]}
+    elif fault in {"reason", "scope"}:
+        probe["body"].pop(fault)
+    elif fault == "axis":
+        probe["body"]["scope"].pop("brand_id")
+    elif fault == "scope_uuid":
+        probe["body"]["scope"]["heat_zone_id"] = "HZ-01"
+    elif fault == "source":
+        probe.pop("source_id")
+    else:
+        probe["source_ref"] = "https://another.example.invalid/not-authorized"
+    receipt, web, _ = run(scope=scope, selection=["intake"])
+    assert receipt["journeys"]["intake"]["status"] == "BLOCKED"
+    _zero_writes(receipt, web, "intake")
 
-    web.handlers = [
-        (
-            m,
-            p,
-            submit
-            if p.pattern.endswith("intake/submit")
-            else read
-            if m == "GET" and p.pattern.endswith("intake/([^/]+)")
-            else h,
-        )
-        for m, p, h in web.handlers
-    ]
+
+@pytest.mark.parametrize("status", [200, 400, 401, 403, 409, 422])
+def test_generic_or_legacy_fresh_refusal_is_not_source_policy_proof(status: int) -> None:
+    web = BusinessWeb()
+    web.handlers = [(method, pattern,
+        (lambda ctx: Resp(status, {"error": {"code": "SOURCE_BLOCKED"}}))
+        if method == "POST" and pattern.pattern.endswith("/canonical-intakes") else handler)
+        for method, pattern, handler in web.handlers]
     receipt, _, _ = run(web, selection=["intake"])
-    assert receipt["journeys"]["intake"]["status"] == "PASSED", blockers(receipt, "intake")
-    assert receipt["journeys"]["intake"]["policy_outcome"]["mode"] == "quarantined"
+    assert receipt["journeys"]["intake"]["status"] == "FAILED"
+    assert blockers(receipt, "intake") == {"policy:blocked_source_rejected": "policy"}
+    assert not any(call[0] == "GET" and "/canonical-intakes/" in call[1] for call in web.calls)
+
+
+@pytest.mark.parametrize("path,value", [
+    ("processing_state", "READY"), ("processing_state", "AWAITING_ASSISTED_ENTRY"),
+    ("tenant_id", FOREIGN_TENANT), ("submitter_subject_id", account_id("pricing.analyst")),
+    ("scope.brand_id", "00000000-0000-0000-0000-000000000099"),
+    ("source_info.recorded_policy_state", "APPROVED_RETRIEVAL"),
+    ("source_info.source_id", "unscoped-source"), ("resolution", {"listing_id": "unexpected"}),
+    ("processing_evidence", None), ("processing_evidence.intake_version", 3),
+    ("processing_evidence.next_cursor", "more"), ("processing_history.previous_cursor", "earlier"),
+    ("processing_history.items.2.to_state", "RETRIEVING"),
+    ("processing_history.items.0.sequence_no", True),
+    ("processing_history.items.3.source_policy_version", None),
+    ("processing_history.items.3.source_snapshot_id", "00000000-0000-0000-0000-000000000099"),
+    ("source_info.url_fields", None), ("source_info.url_fields.0.masked", True),
+    ("source_info.url_fields.0.effective", "https://another.example.invalid/not-submitted"),
+])
+def test_native_policy_readback_requires_current_bound_no_retrieval_proof(path: str, value: Any) -> None:
+    web = BusinessWeb()
+    target = web.policy_intake
+    parts = path.split(".")
+    for part in parts[:-1]:
+        target = target[int(part)] if isinstance(target, list) else target[part]
+    target[int(parts[-1]) if isinstance(target, list) else parts[-1]] = value
+    receipt, _, _ = run(web, selection=["intake"])
+    assert receipt["journeys"]["intake"]["status"] == "FAILED"
+    assert blockers(receipt, "intake") == {"policy:blocked_source_rejected": "policy"}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("processing_state", "READY"), ("processing_state", "QUEUED"), ("processing_state", "APPROVED"),
+    ("intake_method", "MANUAL"), ("version", True), ("version", 2),
+    ("audit_event_id", None), ("outbox_event_id", "legacy-event"), ("transition_id", None),
+])
+def test_policy_probe_requires_real_submitted_receipt_before_polling(key: str, value: Any) -> None:
+    web = BusinessWeb()
+    web.policy_submission[key] = value
+    receipt, _, _ = run(web, selection=["intake"])
+    assert receipt["journeys"]["intake"]["status"] == "FAILED"
+    assert blockers(receipt, "intake") == {"policy:blocked_source_rejected": "policy"}
+    assert len(web.policy_bodies) == 1
+    assert not any(call[0] == "GET" and "/canonical-intakes/" in call[1] for call in web.calls)
+
+
+def test_native_policy_worker_wait_is_bounded_without_resubmitting() -> None:
+    web = BusinessWeb()
+    web.policy_pending_reads = 1000
+    receipt, _, _ = run(web, selection=["intake"])
+    assert receipt["journeys"]["intake"]["status"] == "FAILED"
+    assert len(web.policy_bodies) == 1
+    assert len([call for call in web.calls if call[0] == "GET" and "/canonical-intakes/" in call[1]]) == 13
+
+
+@pytest.mark.parametrize("path,value", [
+    ("status", 200), ("durable", False), ("submission.processing_state", "READY"),
+    ("submission.audit_event_id", None), ("record_id", "old-legacy-id"), ("tenant_id", FOREIGN_TENANT),
+    ("source_id", "different-source"), ("scope", {}), ("original_url_digest", "sha256:" + "0" * 64),
+    ("policy", "APPROVED_RETRIEVAL"), ("evidence_count", 1), ("evidence", {}),
+    ("history.previous_cursor", "earlier"), ("transitions.2.to_state", "RETRIEVING"),
+    ("transitions.0.sequence_no", True), ("transitions.3.source_policy_version", None),
+])
+def test_resealed_receipt_cannot_replace_native_policy_proof_with_boolean(path: str, value: Any) -> None:
+    receipt, _, _ = run()
+    target = receipt["journeys"]["intake"]["policy_outcome"]
+    parts = path.split(".")
+    for part in parts[:-1]:
+        target = target[int(part)] if isinstance(target, list) else target[part]
+    target[int(parts[-1]) if isinstance(target, list) else parts[-1]] = value
+    assert "business_journey:intake" in failing_checks(reseal(receipt))
 
 
 # ---------------------------------------------------------------------------
@@ -1768,7 +1960,6 @@ def test_every_journey_path_is_routed_by_the_deployed_api(monkeypatch: pytest.Mo
             steps.append(("GET", spec.job.path))
         if spec.policy is not None:
             steps.append((spec.policy.submit.method, spec.policy.submit.path))
-            steps.append((spec.policy.absence.method, spec.policy.absence.path))
             steps.append(("GET", spec.policy.readback_path))
     missing = [f"{method} {path}" for method, path in steps if not routed(method, path)]
     assert missing == []
@@ -1988,14 +2179,24 @@ def test_ready_intake_creates_tenant_bound_listing_surviving_repository_restart(
         }, "auditEvents": [],
         "matchResult": {"targetListingId": "L-2024"},
     })
-    service = NetworkListingService(bundle.listing_repository, repository, tenant_id=TENANT)
+    from modules.listing.application.intake_authorization import authorize_intake_action
+    from shared.auth import Principal, Role, Scope
+
+    principal = Principal(account_id("intake.manager"), frozenset({Role.SITE_REVIEWER, Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
+
+    def authorize_existing(record):
+        authorize_intake_action(principal, "decide", resource=record,
+            operator_role_id="expansion-manager", risk_summary="Offline fixture, no retrieval", risk_acknowledged=True)
+
+    service = NetworkListingService(bundle.listing_repository, repository, seed_fixtures=False, tenant_id=TENANT)
     before = service.get_intake("OFFLINE-DURABLE-INTAKE")
     prior_ids = {row["id"] for row in service.snapshot(tenant_id=TENANT)["listings"]}
     result = service.decide_intake(
         intake_id=before["id"], action="create", reason="Offline durable creation test",
         risk_summary="Offline fixture, no retrieval", risk_acknowledged=True,
-        actor_role_id="expansionManager", actor_name="offline-only",
+        actor_role_id="site_reviewer", actor_name=principal.subject_id,
         idempotency_key="offline-create", correlation_id="offline-create-corr",
+        if_match=f'W/"{before["version"]}"', authorize_existing=authorize_existing,
     )
     assert result["stage"] == before["stage"] == "READY"
     assert before["version"] == 3
@@ -2021,6 +2222,120 @@ def test_receipt_without_fresh_solve_capture_is_refused_without_exception() -> N
     receipt, _, _ = run()
     receipt["journeys"]["expansion"].pop("captured")
     assert "business_journey:expansion" in failing_checks(reseal(receipt))
+
+
+@pytest.mark.parametrize("version", [None, True, False, 0, -1, "3", 3.5])
+def test_intake_missing_or_invalid_observed_version_sends_no_commands(version) -> None:
+    web = BusinessWeb()
+    web.intake["version"] = version
+    receipt, web, _ = run(web, selection=["intake"])
+    assert receipt["journeys"]["intake"]["status"] == "BLOCKED"
+    assert "read:read_intake:capture:intake_version" in blockers(receipt, "intake")
+    _zero_writes(receipt, web, "intake")
+
+
+def test_intake_staff_cannot_be_admitted_as_final_decision_actor() -> None:
+    web = BusinessWeb()
+    web.account_roles[ACTORS["intake"]["primary"]] = frozenset({"expansion_user"})
+    receipt, web, _ = run(web, selection=["intake"])
+    assert receipt["journeys"]["intake"]["status"] == "BLOCKED"
+    _zero_writes(receipt, web, "intake")
+
+
+@pytest.mark.parametrize("fault", ["capture", "before", "after", "staff"])
+def test_resealed_intake_receipt_requires_observed_version_and_final_role(fault: str) -> None:
+    receipt, _, _ = run()
+    entry = receipt["journeys"]["intake"]
+    if fault == "capture":
+        entry["captured"]["intake_version"] = True
+    elif fault == "staff":
+        entry["actor"]["verified_business_roles"]["primary"] = ["expansion_user"]
+    else:
+        entry[fault]["state"]["version"] = 99
+    assert "business_journey:intake" in failing_checks(reseal(receipt))
+
+
+@pytest.mark.parametrize("fault,expected", [("none", 200), ("missing", 428), ("stale", 409), ("staff", 422)])
+def test_runner_uses_actual_legacy_http_decision_version_and_role(fault: str, expected: int) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from apps.api.app.routes.operator_modules.network_listings import (
+        create_network_listings_sub_router,
+    )
+    from apps.api.oday_api.security.dependencies import (
+        build_engine,
+        require_operator_permission,
+        reset_bound_persistence,
+    )
+    from modules.opsboard.application.network_listings import (
+        InMemoryAssistedIntakeRepository,
+        NetworkListingService,
+    )
+    from shared.audit import InMemoryAuditLog
+    from shared.auth import Action
+
+    reset_bound_persistence()
+    repository = InMemoryAssistedIntakeRepository()
+    historical = deepcopy(BusinessWeb().intake)
+    historical.update(parsedFields={}, owner=account_id("intake.manager"), submitter=account_id("intake.manager"))
+    repository.save_intake(historical)
+    service = NetworkListingService(intake_repository=repository, seed_fixtures=False, tenant_id=TENANT)
+    audit = InMemoryAuditLog()
+    engine = build_engine(audit_log=audit)
+    app = FastAPI()
+    app.include_router(create_network_listings_sub_router(service, audit_log=audit,
+        require_view_permission_fn=require_operator_permission("listing", Action.VIEW, engine=engine),
+        require_write_permission_fn=require_operator_permission("listing", Action.UPDATE, engine=engine)), prefix="/api/v1/operator")
+    client = TestClient(app)
+    observed: list[tuple[str | None, int]] = []
+
+    class RealLegacyWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            base = "/api/v1/operator/network-listings/intake/"
+            if path.startswith(base) and path != base + "submit":
+                headers = dict(kwargs["headers"])
+                actor = headers["cookie"].split("odp_session=sess-", 1)[1]
+                self.calls.append((method, path, actor))
+                headers.update({"x-subject-id": account_id(actor), "x-tenant-id": TENANT,
+                    "x-roles": ",".join(ACCOUNTS[actor])})
+                if method == "POST" and actor == ACTORS["intake"]["primary"]:
+                    assert headers["if-match"] == f'W/"{historical["version"]}"'
+                    if fault == "missing":
+                        headers.pop("if-match")
+                    elif fault == "stale":
+                        headers["if-match"] = 'W/"2"'
+                    elif fault == "staff":
+                        headers["x-roles"], headers["x-operator-role"] = "expansion_user", "expansion-staff"
+                result = client.request(method, path, headers=headers, json=kwargs.get("body"))
+                self.audit.extend(event.to_dict() for event in audit.list_events())
+                if method == "POST" and actor == ACTORS["intake"]["primary"]:
+                    observed.append((headers.get("if-match"), result.status_code))
+                return Resp(result.status_code, result.json())
+            if method == "POST" and path == "/api/v1/canonical-intakes":
+                assert "if-match" not in kwargs["headers"]
+            return super().request(method, path, **kwargs)
+
+    scope = scope_document()
+    scope["journeys"]["intake"]["writes"]["decide"].update(action="quarantine",
+        body={"action": "quarantine", "reason": "Offline historical intake decision",
+            "riskSummary": "Offline no retrieval", "riskAcknowledged": True})
+    before = deepcopy((repository.intakes, repository.idempotency))
+    try:
+        receipt, _, _ = run(web=RealLegacyWeb(), scope=scope, selection=["intake"])
+        entry = receipt["journeys"]["intake"]
+        assert observed == [(None if fault == "missing" else 'W/"2"' if fault == "stale" else 'W/"3"', expected)]
+        if fault == "none":
+            assert entry["status"] == "PASSED", entry["blockers"]
+            assert entry["captured"]["intake_version"] == 3
+            assert service.get_intake(historical["id"])["version"] == 4
+            assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["intake"], entry) == []
+        else:
+            assert entry["status"] == "FAILED"
+            assert (repository.intakes, repository.idempotency) == before
+    finally:
+        client.close()
+        reset_bound_persistence()
 
 
 # Review R1-R8: offline regressions, never live acceptance.
@@ -2985,6 +3300,8 @@ def _run_original_final_deploy_gate(
     import os
     import subprocess
 
+    from tests.ops.test_bluegreen_release import offline_scheduler_resume_context
+
     source = (ROOT / "product_ops/deployment/deploy_cloud_run_waji.sh").read_text()
     caller = source.index("run_locked_python delivery_toolchain/e2e/check_live_e2e_gate.py")
     branch = source.rindex('if [ -n "${ODP_DEV_SMOKE_FOREGROUND_FD:-}" ]; then', 0, caller)
@@ -3085,11 +3402,11 @@ raise SystemExit(code)
     # committed-state condition are the exact original shipped Bash function.
     harness = r'''
 set -euo pipefail
+source "$OFFLINE_RELEASE_OWNER"
 DEPLOYMENT_COMMITTED=false
 ROLLBACK_ARMED=true
-SCHEDULER_ROLLBACK_ARMED=false
+SCHEDULER_ROLLBACK_ARMED=true
 release_recovery_mode() { printf 'rollback'; }
-rollback_release_traffic() { printf 'rollback\n' >> "$TEST_EVENTS"; }
 cleanup() { printf 'cleanup committed=%s\n' "$DEPLOYMENT_COMMITTED" >> "$TEST_EVENTS"; }
 run_locked_python() { "$TEST_PYTHON" -B "$TEST_GATE_DRIVER" "$@"; }
 '''
@@ -3123,6 +3440,15 @@ run_locked_python() { "$TEST_PYTHON" -B "$TEST_GATE_DRIVER" "$@"; }
         "API_TRAFFIC_SNAPSHOT": "offline-api-before.json",
         "WEB_TRAFFIC_SNAPSHOT": "offline-web-before.json",
     }
+    # Only the external cloud tools are doubled. Resume and rollback execute
+    # the shipped owner against real jobs-smoke reports and stateful readbacks.
+    environment.update(offline_scheduler_resume_context(
+        tmp_path / "release-tools", project="offline-project", region="offline-region", release_sha=SHA,
+        worker_job="offline-worker", scheduler_job="offline-scheduler",
+        worker_trigger="offline-worker-schedule", scheduler_trigger="offline-scheduler-schedule",
+    ))
+    environment["OFFLINE_ROLLBACK_SERVICE"] = environment["API_SERVICE"]
+    environment["OFFLINE_ROLLBACK_EVENTS"] = str(events)
     if profile is not None:
         environment["ODP_RELEASE_PROFILE"] = profile
     if receipt_case != "missing-env":
@@ -3131,8 +3457,17 @@ run_locked_python() { "$TEST_PYTHON" -B "$TEST_GATE_DRIVER" "$@"; }
         ["bash", "-c", harness], cwd=ROOT, env=environment,
         capture_output=True, text=True, check=False, timeout=60,
     )
+    cloud = json.loads(Path(environment["RELEASE_CLOUD_STATE"]).read_text())
+    observations = json.loads(observed.read_text())
+    observations["offline_scheduler_targets"] = {
+        name: {"state": value["state"], "uri": value["httpTarget"]["uri"]}
+        for name, value in cloud["triggers"].items()
+    }
+    observations["offline_service_traffic"] = {
+        name: value["status"]["traffic"] for name, value in cloud["services"].items()
+    }
     return (
-        result, json.loads(output.read_text()), json.loads(observed.read_text()),
+        result, json.loads(output.read_text()), observations,
         events.read_text().splitlines(),
     )
 
@@ -3184,6 +3519,17 @@ def test_original_deploy_caller_requires_full_verdict_before_commit(
         ["commit reached", "cleanup committed=true"] if passes
         else ["rollback", "cleanup committed=false"]
     )
+    targets = observed["offline_scheduler_targets"]
+    assert targets["offline-worker-schedule"]["state"] == "ENABLED"
+    assert targets["offline-scheduler-schedule"]["state"] == "PAUSED"
+    for kind in ("worker", "scheduler"):
+        job = f"offline-{kind}" if passes else f"{kind}-old"
+        assert targets[f"offline-{kind}-schedule"]["uri"].endswith(f"/jobs/{job}:run")
+    for kind in ("api", "web"):
+        service = f"offline-{kind}"
+        assert observed["offline_service_traffic"][service] == [
+            {"revisionName": service + ("-new" if passes else "-old"), "percent": 100}
+        ]
     record_property("original_deploy_full_acceptance_caller", json.dumps({
         **observed, "receipt_case": receipt_case, "offline_regression_only": True,
         "runtime_ok": report["ok"], "full_status": full_status, "events": events,

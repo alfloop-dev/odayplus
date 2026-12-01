@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -77,6 +78,12 @@ def test_preflight_does_not_require_unselected_listing_partner_config() -> None:
     assert "config:ODP_LISTING_PROVIDER_FEED_URL" not in by_name
     assert "config:ODP_LISTING_PROVIDER_AUTH_STATUS" not in by_name
     assert "secret-reference:ODP_LISTING_PROVIDER_API_KEY_SECRET" not in by_name
+
+
+def test_preflight_rejects_invalid_first_create_scheduler_state() -> None:
+    env = {**complete_env(), "ODP_NEW_SCHEDULER_STATE": "enabled"}
+    checks = validator.preflight_checks(env=env, expected_environment="dev", expected_sha=EXPECTED_SHA, root=ROOT)
+    assert next(check for check in checks if check.name == "config:ODP_NEW_SCHEDULER_STATE").ok is False
 
 
 def test_preflight_requires_listing_config_when_listing_is_selected() -> None:
@@ -359,6 +366,10 @@ def _production_origins(**overrides: str) -> dict[str, str]:
     env = {
         "ODP_PROD_DEPLOY_URL": "https://console.oday-plus.example",
         "ODP_PROD_API_URL": "https://api.oday-plus.example",
+        "ODP_INTAKE_CURSOR_SIGNING_KEY_SECRET": "oday-prod-intake-cursor-signing-key:1",
+        # Bound with the origins in the production environment; production
+        # refuses to deploy below two warm instances.
+        "ODP_CLOUD_RUN_MIN_INSTANCES": "2",
     }
     env.update(overrides)
     return env
@@ -413,6 +424,18 @@ def test_a_production_deploy_with_https_origins_and_direct_vpc_enters_preflight(
     assert result.returncode == 97, result.stderr
     assert "PREFLIGHT_REACHED" in result.stderr
     assert "Cloud Run VPC binding mode: direct-vpc" in result.stdout
+
+
+@pytest.mark.parametrize("bad_reference", ["", "oday-prod-intake-cursor-signing-key:latest"])
+def test_production_requires_a_pinned_shared_cursor_key(tmp_path: Path, bad_reference: str) -> None:
+    result = _supported_forecast_gate(
+        tmp_path,
+        deploy_env="production",
+        extra_env={**_production_origins(ODP_INTAKE_CURSOR_SIGNING_KEY_SECRET=bad_reference), **_direct_vpc_sources_off_env()},
+    )
+    assert result.returncode == 1
+    assert "production requires ODP_INTAKE_CURSOR_SIGNING_KEY_SECRET" in result.stderr
+    assert "PREFLIGHT_REACHED" not in result.stderr
 
 
 def test_a_dev_deploy_does_not_require_the_production_origins(tmp_path: Path) -> None:
@@ -809,6 +832,239 @@ def test_preflight_rejects_missing_config_memory_and_live_provider_mode() -> Non
     assert by_name["runtime:external_provider_mode_off"].ok is False
 
 
+DATABASE_SECRET_CHECK = "secret-reference:ODAY_DATABASE_URL_SECRET"
+DATABASE_SECRET_PIN_DETAILS = frozenset(
+    {
+        "missing or placeholder",
+        "production requires <secret>:<numeric version>; no version selected (value redacted)",
+        "production requires a supported Secret Manager secret name (value redacted)",
+        "production refuses a mutable latest/alias version selector (value redacted)",
+        "production requires a canonical positive numeric version (value redacted)",
+    }
+)
+
+
+def _database_secret_check(reference: str, environment: str) -> object:
+    env = {**complete_env(), "ODP_DEPLOY_ENV": environment, "ODAY_DATABASE_URL_SECRET": reference}
+    checks = validator.preflight_checks(
+        env=env,
+        expected_environment=environment,
+        expected_sha=EXPECTED_SHA,
+        root=ROOT,
+    )
+    matching = [check for check in checks if check.name == DATABASE_SECRET_CHECK]
+    assert len(matching) == 1
+    return matching[0]
+
+
+@pytest.mark.parametrize("environment", ["production", "prod"])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "oday-database-url:1",
+        "oday_database_url:42",
+        "projects/123456789/secrets/oday-database-url:7",
+        "projects/odayplus-prod-1/secrets/oday-database-url:3",
+        f"oday-database-url:{2**63 - 1}",
+        "d:1",
+        "a" * 255 + ":1",
+    ],
+)
+def test_production_preflight_accepts_a_pinned_numeric_database_secret_version(
+    environment: str, reference: str
+) -> None:
+    check = _database_secret_check(reference, environment)
+
+    assert check.ok is True
+    assert check.detail == "configured immutable numeric version (value redacted)"
+    assert reference not in check.name + check.detail
+
+
+@pytest.mark.parametrize("environment", ["production", "prod"])
+@pytest.mark.parametrize(
+    ("reference", "detail"),
+    [
+        ("", "missing or placeholder"),
+        ("changeme", "missing or placeholder"),
+        ("oday-database-url:latest", "production refuses a mutable latest/alias version selector (value redacted)"),
+        ("oday-database-url:stable", "production refuses a mutable latest/alias version selector (value redacted)"),
+        ("projects/123456789/secrets/oday-db:current", "production refuses a mutable latest/alias version selector (value redacted)"),
+        ("oday-database-url:LATEST", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:new", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url", "production requires <secret>:<numeric version>; no version selected (value redacted)"),
+        ("oday-database-url:", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:0", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:007", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:-3", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:+3", "production requires a canonical positive numeric version (value redacted)"),
+        (f"oday-database-url:{2**63}", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:" + "9" * 5000, "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:3 ", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:3\n", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:3;id", "production requires a canonical positive numeric version (value redacted)"),
+        ("oday-database-url:3$(id)", "production requires a canonical positive numeric version (value redacted)"),
+        (" oday-database-url:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        (":3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("oday database url:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("oday.database.url:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("a" * 256 + ":1", "production requires a supported Secret Manager secret name (value redacted)"),
+        (
+            "oday-database-url:3,ODP_AUTH_PRINCIPAL_MAP=other-secret:1",
+            "production requires a supported Secret Manager secret name (value redacted)",
+        ),
+        ("oday-database-url:2:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        # A resource-path version is not gcloud's `--set-secrets` `<secret>:<version>` grammar.
+        (
+            "projects/123456789/secrets/oday-db/versions/3",
+            "production requires <secret>:<numeric version>; no version selected (value redacted)",
+        ),
+        ("projects/123456789/secrets/oday-db/versions/3:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("projects/Prod_Project/secrets/oday-db:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        ("projects/0123/secrets/oday-db:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        (f"projects/{2**63}/secrets/oday-db:3", "production requires a supported Secret Manager secret name (value redacted)"),
+        (
+            "postgresql://oday_user:s3cr3t-pass@10.20.30.40:5432/oday",
+            "production requires a supported Secret Manager secret name (value redacted)",
+        ),
+        (
+            "postgresql+psycopg://oday_user:s3cr3t-pass@db.internal/oday?sslmode=require",
+            "production requires a supported Secret Manager secret name (value redacted)",
+        ),
+    ],
+)
+def test_production_preflight_refuses_a_drifting_or_malformed_database_secret_reference(
+    environment: str, reference: str, detail: str
+) -> None:
+    check = _database_secret_check(reference, environment)
+
+    assert check.ok is False
+    assert check.detail == detail
+    assert check.detail in DATABASE_SECRET_PIN_DETAILS
+    if reference.strip():
+        assert reference not in check.name + check.detail
+    assert "s3cr3t" not in check.detail
+    assert "oday_user" not in check.detail
+
+
+@pytest.mark.parametrize("environment", ["dev", "staging"])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "secret-name-0:latest",
+        "oday-database-url:stable",
+        "oday-database-url",
+        "oday-database-url:3",
+    ],
+)
+def test_non_production_preflight_keeps_accepting_configured_database_secret_references(
+    environment: str, reference: str
+) -> None:
+    check = _database_secret_check(reference, environment)
+
+    assert check.ok is True
+    assert check.detail == "configured (value redacted)"
+
+
+def test_production_pin_leaves_other_secret_references_and_job_selectors_unchanged() -> None:
+    env = {
+        **complete_env(),
+        "ODP_DEPLOY_ENV": "production",
+        "ODAY_DATABASE_URL_SECRET": "oday-database-url:5",
+    }
+    checks = validator.preflight_checks(
+        env=env,
+        expected_environment="production",
+        expected_sha=EXPECTED_SHA,
+        root=ROOT,
+    )
+    by_name = {check.name: check for check in checks}
+
+    for name in validator.REQUIRED_SECRET_REFERENCES:
+        assert by_name[f"secret-reference:{name}"].ok is True
+        if name != "ODAY_DATABASE_URL_SECRET":
+            assert env[name].endswith(":latest")
+            assert by_name[f"secret-reference:{name}"].detail == "configured (value redacted)"
+    # Job-description selectors keep the documented latest/alias semantics.
+    assert validator._usable_secret_version("latest") is True
+    assert validator._usable_secret_version("stable") is True
+    assert validator._usable_secret_version("5") is True
+
+
+@pytest.mark.parametrize(
+    ("reference", "expected_ok"),
+    [
+        ("oday-database-url:latest", False),
+        ("postgresql://oday_user:s3cr3t-pass@10.20.30.40:5432/oday", False),
+        ("oday-database-url:5", True),
+    ],
+)
+def test_production_preflight_cli_report_never_echoes_the_database_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    reference: str,
+    expected_ok: bool,
+) -> None:
+    env = {**complete_env(), "ODP_DEPLOY_ENV": "production", "ODAY_DATABASE_URL_SECRET": reference}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    report_path = tmp_path / "cloud-run-preflight.json"
+
+    exit_code = validator.main(
+        [
+            "preflight",
+            "--environment",
+            "production",
+            "--release-sha",
+            EXPECTED_SHA,
+            "--output",
+            str(report_path),
+        ]
+    )
+
+    report_text = report_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    output = capsys.readouterr()
+    database_check = next(
+        check for check in report["checks"] if check["name"] == DATABASE_SECRET_CHECK
+    )
+    assert database_check["ok"] is expected_ok
+    if not expected_ok:
+        assert exit_code == 1
+        assert report["ok"] is False
+        assert f"- {DATABASE_SECRET_CHECK}: {database_check['detail']}" in output.out
+    for text in (report_text, output.out, output.err):
+        assert reference not in text
+        assert "s3cr3t" not in text
+
+
+def test_production_database_pin_runs_before_backup_build_and_every_binding() -> None:
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    preflight = script.index("validate_cloud_run_live_deployment.py preflight")
+
+    assert preflight < script.index("docker build")
+    assert preflight < script.index('gcloud run jobs deploy "${MIGRATION_CANDIDATE_JOB}"')
+    assert preflight < script.index('gcloud run deploy "${API_SERVICE}"')
+    assert preflight < script.index("--set-secrets=")
+    # Every consumer reads the operator's reference verbatim through the two
+    # binding strings; the preflight validates the value they will receive.
+    assert re.findall(r"[^\n]*\$\{ODAY_DATABASE_URL_SECRET\}[^\n]*", script) == [
+        'API_SECRET_BINDINGS="ODAY_DATABASE_URL=${ODAY_DATABASE_URL_SECRET}"',
+        'WEB_SECRET_BINDINGS="ODAY_DATABASE_URL=${ODAY_DATABASE_URL_SECRET}"',
+    ]
+    assert script.count("ODAY_DATABASE_URL_SECRET") == 2
+    assert preflight < script.index("API_SECRET_BINDINGS=")
+    assert preflight < script.index("WEB_SECRET_BINDINGS=")
+
+    workflow = (ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8")
+    step = workflow.index("- name: Run the live runtime preflight")
+    step_body = workflow[step : workflow.index("- name:", step + 1)]
+    assert "if: ${{ inputs.environment != 'staging' }}" in step_body
+    assert '--environment "${ODP_DEPLOY_ENV}"' in step_body
+    assert step < workflow.index("- name: Take pre-migration production Cloud SQL backup")
+    assert step < workflow.index("- name: Deploy Cloud Run by immutable digest")
+
+
 class DeterministicRuntimeHandler(BaseHTTPRequestHandler):
     release_sha = EXPECTED_SHA
     data_mode = "live"
@@ -820,6 +1076,7 @@ class DeterministicRuntimeHandler(BaseHTTPRequestHandler):
     failed_provider_id = ""
     probe_age_seconds = 0
     operator_section_meta: dict[str, object] = {}
+    operator_tenant_meta: dict[str, object] = {"tenantId": "tenant-live"}
 
     @classmethod
     def _operator_origin(cls) -> dict[str, object]:
@@ -929,6 +1186,7 @@ class DeterministicRuntimeHandler(BaseHTTPRequestHandler):
                                 else "OPERATOR_LIVE_REPOSITORY_UNAVAILABLE"
                             ),
                         },
+                        **self.operator_tenant_meta,
                         **self.operator_section_meta,
                     },
                     "today": {"queue": []},
@@ -968,7 +1226,7 @@ def start_server() -> tuple[ThreadingHTTPServer, str]:
     return server, f"http://{host}:{port}"
 
 
-def run_smoke(url: str):
+def run_smoke(url: str, *, operator_tenant: object = "tenant-live"):
     return validator.smoke_checks(
         api_url=url,
         web_url=url,
@@ -976,7 +1234,7 @@ def run_smoke(url: str):
         bearer_token="smoke-token",
         operator_role="ops-lead",
         operator_subject="smoke-operator",
-        operator_tenant="tenant-live",
+        operator_tenant=operator_tenant,
         correlation_id="corr-cloud-run-test",
         timeout=2,
     )
@@ -2409,12 +2667,18 @@ def test_smoke_cli_report_masks_quoted_and_boundary_secrets_in_operator_sections
     DeterministicRuntimeHandler.operator_section_meta = _quoted_credential_operator_sections()
     server, url = start_server()
     report_path = tmp_path / "cloud-run-smoke.json"
+    runtime_env_path = tmp_path / "api-env.json"
+    runtime_env_path.write_text(
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": "tenant-live"}), encoding="utf-8"
+    )
     try:
         result = subprocess.run(
             [
                 sys.executable,
                 str(VALIDATOR_PATH),
                 "smoke",
+                "--runtime-env-file",
+                str(runtime_env_path),
                 "--api-url",
                 url,
                 "--web-url",
@@ -2477,6 +2741,7 @@ def test_deterministic_smoke_live_operator_bootstrap_report_is_unchanged() -> No
         "data_mode",
         "data_source",
         "origin_kind",
+        "tenant_scope",
     }
     by_name = {check.name: check for check in checks}
     assert by_name["smoke:/api/v1/operator/bootstrap:provenance"].detail == (
@@ -2566,7 +2831,8 @@ def test_deploy_script_preflights_before_build_and_uses_secret_references() -> N
     assert 'gcloud run jobs deploy "${SCHEDULER_CANDIDATE_JOB}"' in text
     assert 'execute_job "worker" "${WORKER_CANDIDATE_JOB}"' in text
     assert 'execute_job "scheduler" "${SCHEDULER_CANDIDATE_JOB}"' in text
-    assert "gcloud scheduler jobs" in text
+    assert 'source product_ops/deployment/cloud_run_release_traffic.sh' in text
+    assert "gcloud scheduler jobs" in TRAFFIC_SHELL_HELPER.read_text(encoding="utf-8")
     assert "jobs-smoke" in text
     assert "validate_cloud_run_live_deployment.py smoke" in text
     assert "validate_cloud_run_live_deployment.py compatibility-smoke" in text
@@ -2585,6 +2851,13 @@ def test_deploy_script_preflights_before_build_and_uses_secret_references() -> N
     web_cut = text.index('promote_service_traffic "${WEB_SERVICE}"')
     committed = text.index("DEPLOYMENT_COMMITTED=true")
     assert migration_gate < candidate_smoke < api_cut < web_cut < committed
+    assert text.index('pause_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"') < text.index(
+        'execute_job "scheduler" "${SCHEDULER_CANDIDATE_JOB}"'
+    )
+    assert text.index('--output "${LIVE_E2E_REPORT}"') < text.index(
+        'resume_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"'
+    ) < committed
+    assert "upsert_scheduler_trigger()" not in text
     assert '--set-secrets="${API_SECRET_BINDINGS}"' in text
     assert '--set-secrets="${WEB_SECRET_BINDINGS}"' in text
     assert "ODAY_DATABASE_URL=${ODAY_DATABASE_URL_SECRET}" in text
@@ -3050,7 +3323,7 @@ fi
     calls = gcloud_log.read_text(encoding="utf-8").splitlines()
     assert any("update-traffic api-service" in call for call in calls)
     assert any("update-traffic web-service" in call for call in calls)
-    assert all("--to-revisions=service-old-a=80,service-old-b=20" in call for call in calls)
+    assert all("--to-revisions=service-old-a=80,service-old-b=20" in call for call in calls if "update-traffic" in call)
 
 
 def test_bootstrap_rollback_deletes_service_that_was_previously_absent(
@@ -3069,7 +3342,10 @@ def test_bootstrap_rollback_deletes_service_that_was_previously_absent(
     fake_gcloud.write_text(
         """#!/usr/bin/env bash
 printf '%s\n' "$*" >>"${GCLOUD_LOG}"
-if [ "${1:-} ${2:-} ${3:-}" = "run services list" ]; then
+if [ "${1:-} ${2:-} ${3:-}" = "run services delete" ]; then
+  touch "${GCLOUD_LOG}.deleted"
+fi
+if [ "${1:-} ${2:-} ${3:-}" = "run services list" ] && [ ! -e "${GCLOUD_LOG}.deleted" ]; then
   printf '%s\n' "api-service"
 fi
 """,
@@ -3104,6 +3380,37 @@ fi
     assert all("update-traffic" not in call for call in calls)
 
 
+def _scheduler_restore_spy(
+    tmp_path: Path, snapshot: Path, *, fail_readback: bool = False,
+) -> tuple[dict[str, str], Path, Path]:
+    from tests.ops.test_bluegreen_release import FAKE_RELEASE_GCLOUD
+    payload = json.loads(snapshot.read_text())
+    trigger = payload["name"].rsplit("/", 1)[-1]
+    state_path = tmp_path / "scheduler-state.json"
+    state_path.write_text(json.dumps({
+        "triggers": {trigger: payload}, "jobs": {}, "executions": {},
+        "control": {"fail_describe_purpose": "verify_scheduler_snapshot"} if fail_readback else {},
+    }))
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_gcloud = fake_bin / "gcloud"
+    fake_gcloud.write_text(f"#!{sys.executable}\n" + FAKE_RELEASE_GCLOUD.split("\n", 1)[1])
+    fake_gcloud.chmod(0o755)
+    log = tmp_path / "gcloud.log"
+    return {
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "RELEASE_CLOUD_STATE": str(state_path), "RELEASE_CLOUD_LOG": str(log),
+        "ODP_TEST_GCLOUD_BIN": str(fake_gcloud),
+    }, state_path, log
+
+
+_SCHEDULER_RESTORE_SPY = r'''
+gcloud() {
+  ODP_TEST_GCLOUD_PURPOSE="${FUNCNAME[*]}" "$ODP_TEST_GCLOUD_BIN" "$@"
+}
+'''
+
+
 def test_scheduler_trigger_restore_uses_recorded_target_and_schedule(
     tmp_path: Path,
 ) -> None:
@@ -3111,10 +3418,12 @@ def test_scheduler_trigger_restore_uses_recorded_target_and_schedule(
     snapshot.write_text(
         json.dumps(
             {
+                "name": "projects/test-project/locations/test-region/jobs/worker-trigger",
                 "schedule": "17 * * * *",
                 "timeZone": "Asia/Taipei",
+                "state": "PAUSED",
                 "httpTarget": {
-                    "uri": "https://run.googleapis.com/v2/projects/p/locations/r/jobs/old-job:run",
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/old-job:run",
                     "oauthToken": {
                         "serviceAccountEmail": "scheduler@example.test",
                         "scope": "https://www.googleapis.com/auth/cloud-platform",
@@ -3124,29 +3433,18 @@ def test_scheduler_trigger_restore_uses_recorded_target_and_schedule(
         ),
         encoding="utf-8",
     )
-    gcloud_log = tmp_path / "gcloud.log"
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_gcloud = fake_bin / "gcloud"
-    fake_gcloud.write_text(
-        '#!/usr/bin/env bash\n'
-        'printf \'%s\\n\' "$*" >>"${GCLOUD_LOG}"\n'
-        'if [[ "$*" == *"scheduler jobs describe"* && "$*" == *"--format=json"* ]]; then\n'
-        f'  cat "{snapshot}"\n'
-        'fi\n',
-        encoding="utf-8",
-    )
-    fake_gcloud.chmod(0o755)
+    cloud_env, state_path, gcloud_log = _scheduler_restore_spy(tmp_path, snapshot)
     command = (
         f'source "{TRAFFIC_SHELL_HELPER}"\n'
-        f'restore_scheduler_trigger "worker-trigger" "{snapshot}"\n'
+        + _SCHEDULER_RESTORE_SPY
+        + f'restore_scheduler_trigger "worker-trigger" "{snapshot}"\n'
     )
     result = subprocess.run(
         ["bash", "-c", command],
         cwd=ROOT,
         env={
             **os.environ,
-            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            **cloud_env,
             "GCLOUD_LOG": str(gcloud_log),
             "GCP_PROJECT": "test-project",
             "GCP_REGION": "test-region",
@@ -3158,10 +3456,13 @@ def test_scheduler_trigger_restore_uses_recorded_target_and_schedule(
     )
 
     assert result.returncode == 0, result.stderr
-    call = gcloud_log.read_text(encoding="utf-8")
+    call = "\n".join(" ".join(json.loads(line)) for line in gcloud_log.read_text(encoding="utf-8").splitlines())
     assert "scheduler jobs update http worker-trigger" in call
     assert "--schedule=17 * * * *" in call
     assert "/jobs/old-job:run" in call
+    actual = json.loads(state_path.read_text())["triggers"]["worker-trigger"]
+    assert actual["schedule"] == "17 * * * *" and actual["timeZone"] == "Asia/Taipei"
+    assert actual["httpTarget"]["uri"].endswith("/jobs/old-job:run")
 
 
 def test_scheduler_trigger_restore_supports_oidc_token(tmp_path: Path) -> None:
@@ -3169,11 +3470,12 @@ def test_scheduler_trigger_restore_supports_oidc_token(tmp_path: Path) -> None:
     snapshot.write_text(
         json.dumps(
             {
+                "name": "projects/test-project/locations/test-region/jobs/worker-trigger",
                 "schedule": "0 * * * *",
                 "timeZone": "Asia/Taipei",
                 "state": "ENABLED",
                 "httpTarget": {
-                    "uri": "https://run.googleapis.com/v2/projects/p/locations/r/jobs/worker-job:run",
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/worker-job:run",
                     "httpMethod": "POST",
                     "headers": {
                         "Content-Type": "application/json",
@@ -3182,7 +3484,7 @@ def test_scheduler_trigger_restore_supports_oidc_token(tmp_path: Path) -> None:
                     "body": "e30=",
                     "oidcToken": {
                         "serviceAccountEmail": "scheduler-sa@example.test",
-                        "audience": "https://run.googleapis.com/v2/projects/p/locations/r/jobs/worker-job:run",
+                        "audience": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/worker-job:run",
                     },
                 },
                 "retryConfig": {
@@ -3201,11 +3503,23 @@ def test_scheduler_trigger_restore_supports_oidc_token(tmp_path: Path) -> None:
     fake_bin.mkdir()
     fake_gcloud = fake_bin / "gcloud"
     fake_gcloud.write_text(
-        '#!/usr/bin/env bash\n'
-        'printf \'%s\\n\' "$*" >>"${GCLOUD_LOG}"\n'
-        'if [[ "$*" == *"scheduler jobs describe"* && "$*" == *"--format=json"* ]]; then\n'
-        f'  cat "{snapshot}"\n'
-        'fi\n',
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >>"${{GCLOUD_LOG}}"
+if [[ "$*" == *"scheduler jobs list"* ]]; then
+  echo "projects/test-project/locations/test-region/jobs/worker-trigger"
+fi
+if [[ "$*" == *"scheduler jobs pause"* ]]; then touch "${{GCLOUD_LOG}}.paused"; fi
+if [[ "$*" == *"scheduler jobs resume"* ]]; then rm -f "${{GCLOUD_LOG}}.paused"; fi
+if [[ "$*" == *"scheduler jobs describe"* && "$*" == *"--format=json"* ]]; then
+  python3 - "{snapshot}" "${{GCLOUD_LOG}}.paused" <<'PY'
+import json, os, sys
+payload = json.load(open(sys.argv[1]))
+if os.path.exists(sys.argv[2]):
+    payload["state"] = "PAUSED"
+print(json.dumps(payload))
+PY
+fi
+""",
         encoding="utf-8",
     )
     fake_gcloud.chmod(0o755)
@@ -3232,7 +3546,7 @@ def test_scheduler_trigger_restore_supports_oidc_token(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     call = gcloud_log.read_text(encoding="utf-8")
     assert "--oidc-service-account-email=scheduler-sa@example.test" in call
-    assert "--oidc-token-audience=https://run.googleapis.com/v2/projects/p/locations/r/jobs/worker-job:run" in call
+    assert "--oidc-token-audience=https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/worker-job:run" in call
     assert "--max-retry-attempts=3" in call
     assert "--min-backoff=10s" in call
     assert "--max-backoff=600s" in call
@@ -3242,7 +3556,78 @@ def test_scheduler_trigger_restore_supports_oidc_token(tmp_path: Path) -> None:
         "--update-headers=Content-Type=application/json,User-Agent=Google-Cloud-Scheduler"
         in call
     )
-    assert "--headers=Content-Type=application/json" not in call
+    assert all("--headers=" not in line for line in call.splitlines() if "scheduler jobs update" in line)
+
+
+@pytest.mark.parametrize(
+    ("listed", "admitted"),
+    [
+        ("worker-trigger", True),
+        ("projects/test-project/locations/test-region/jobs/worker-trigger", True),
+        ("worker-trigger\nworker-trigger-old", False),
+        ("other-trigger", False),
+    ],
+)
+def test_scheduler_trigger_capture_accepts_one_exact_job_name(
+    tmp_path: Path, listed: str, admitted: bool
+) -> None:
+    """gcloud prints the job ID for value(name); only one exact match is admitted."""
+    snapshot = tmp_path / "scheduler.json"
+    snapshot.write_text(
+        json.dumps(
+            {
+                "name": "projects/test-project/locations/test-region/jobs/worker-trigger",
+                "schedule": "0 * * * *",
+                "timeZone": "Asia/Taipei",
+                "state": "ENABLED",
+                "httpTarget": {
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/worker-job:run",
+                    "httpMethod": "POST",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    listing = tmp_path / "listing.txt"
+    listing.write_text(listed + "\n", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_gcloud = fake_bin / "gcloud"
+    fake_gcloud.write_text(
+        f"""#!/usr/bin/env bash
+if [[ "$*" == *"scheduler jobs list"* ]]; then cat "{listing}"; fi
+if [[ "$*" == *"scheduler jobs describe"* ]]; then cat "{snapshot}"; fi
+""",
+        encoding="utf-8",
+    )
+    fake_gcloud.chmod(0o755)
+    output = tmp_path / "captured.json"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{TRAFFIC_SHELL_HELPER}"\n'
+            f'capture_scheduler_trigger "worker-trigger" "{output}" identity-only\n',
+        ],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "GCP_PROJECT": "test-project",
+            "GCP_REGION": "test-region",
+            "ODP_SCHEDULER_HELPER": str(SCHEDULER_HELPER_PATH),
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    if admitted:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(output.read_text(encoding="utf-8"))["name"].endswith("/jobs/worker-trigger")
+    else:
+        assert result.returncode != 0
+        assert "ambiguous scheduler lookup for worker-trigger" in result.stderr
 
 
 def test_scheduler_trigger_restore_handles_paused_state(tmp_path: Path) -> None:
@@ -3250,11 +3635,12 @@ def test_scheduler_trigger_restore_handles_paused_state(tmp_path: Path) -> None:
     snapshot.write_text(
         json.dumps(
             {
+                "name": "projects/test-project/locations/test-region/jobs/paused-trigger",
                 "schedule": "0 12 * * *",
                 "timeZone": "UTC",
                 "state": "PAUSED",
                 "httpTarget": {
-                    "uri": "https://run.googleapis.com/v2/projects/p/locations/r/jobs/scheduler-job:run",
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/scheduler-job:run",
                     "oidcToken": {
                         "serviceAccountEmail": "scheduler-sa@example.test",
                     },
@@ -3263,29 +3649,25 @@ def test_scheduler_trigger_restore_handles_paused_state(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    gcloud_log = tmp_path / "gcloud.log"
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_gcloud = fake_bin / "gcloud"
-    fake_gcloud.write_text(
-        '#!/usr/bin/env bash\n'
-        'printf \'%s\\n\' "$*" >>"${GCLOUD_LOG}"\n'
-        'if [[ "$*" == *"scheduler jobs describe"* && "$*" == *"--format=json"* ]]; then\n'
-        f'  cat "{snapshot}"\n'
-        'fi\n',
-        encoding="utf-8",
+    cloud_env, state_path, gcloud_log = _scheduler_restore_spy(tmp_path, snapshot)
+    cloud = json.loads(state_path.read_text())
+    current = cloud["triggers"]["paused-trigger"]
+    current.update(schedule="5 * * * *", timeZone="Asia/Taipei")
+    current["httpTarget"]["uri"] = (
+        "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/candidate-job:run"
     )
-    fake_gcloud.chmod(0o755)
+    state_path.write_text(json.dumps(cloud))
     command = (
         f'source "{TRAFFIC_SHELL_HELPER}"\n'
-        f'restore_scheduler_trigger "paused-trigger" "{snapshot}"\n'
+        + _SCHEDULER_RESTORE_SPY
+        + f'restore_scheduler_trigger "paused-trigger" "{snapshot}"\n'
     )
     result = subprocess.run(
         ["bash", "-c", command],
         cwd=ROOT,
         env={
             **os.environ,
-            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            **cloud_env,
             "GCLOUD_LOG": str(gcloud_log),
             "GCP_PROJECT": "test-project",
             "GCP_REGION": "test-region",
@@ -3297,13 +3679,19 @@ def test_scheduler_trigger_restore_handles_paused_state(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    call = gcloud_log.read_text(encoding="utf-8")
-    assert "scheduler jobs pause paused-trigger" in call
+    call = "\n".join(" ".join(json.loads(line)) for line in gcloud_log.read_text(encoding="utf-8").splitlines())
+    assert "scheduler jobs update http paused-trigger" in call
+    assert "--schedule=0 12 * * *" in call and "--time-zone=UTC" in call
+    assert "scheduler jobs resume paused-trigger" not in call
+    actual = json.loads(state_path.read_text())["triggers"]["paused-trigger"]
+    assert actual["state"] == "PAUSED"
+    assert actual["schedule"] == "0 12 * * *" and actual["timeZone"] == "UTC"
+    assert actual["httpTarget"]["uri"].endswith("/jobs/scheduler-job:run")
 
 
 def test_scheduler_trigger_restore_deletes_absent_pre_deploy_trigger(tmp_path: Path) -> None:
     snapshot = tmp_path / "scheduler.json"
-    snapshot.write_text('{"exists": false}\n', encoding="utf-8")
+    snapshot.write_text('{"exists": false, "name": "projects/test-project/locations/test-region/jobs/absent-trigger"}\n', encoding="utf-8")
     gcloud_log = tmp_path / "gcloud.log"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -3335,7 +3723,9 @@ def test_scheduler_trigger_restore_deletes_absent_pre_deploy_trigger(tmp_path: P
 
     assert result.returncode == 0, result.stderr
     call = gcloud_log.read_text(encoding="utf-8")
-    assert "scheduler jobs delete absent-trigger" in call
+    # Already absent is a verified no-op, not a swallowed delete failure.
+    assert "scheduler jobs list" in call
+    assert "scheduler jobs delete absent-trigger" not in call
 
 
 def test_scheduler_trigger_restore_partial_failure_continues_and_reports_diagnostics(
@@ -3345,10 +3735,12 @@ def test_scheduler_trigger_restore_partial_failure_continues_and_reports_diagnos
     snap1.write_text(
         json.dumps(
             {
+                "name": "projects/test-project/locations/test-region/jobs/trigger1",
                 "schedule": "0 * * * *",
                 "timeZone": "UTC",
+                "state": "PAUSED",
                 "httpTarget": {
-                    "uri": "https://example.test/1",
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/job1:run",
                     "oidcToken": {"serviceAccountEmail": "sa1@example.test"},
                 },
             }
@@ -3359,10 +3751,12 @@ def test_scheduler_trigger_restore_partial_failure_continues_and_reports_diagnos
     snap2.write_text(
         json.dumps(
             {
+                "name": "projects/test-project/locations/test-region/jobs/trigger2",
                 "schedule": "0 * * * *",
                 "timeZone": "UTC",
+                "state": "PAUSED",
                 "httpTarget": {
-                    "uri": "https://example.test/2",
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/job2:run",
                     "oidcToken": {"serviceAccountEmail": "sa2@example.test"},
                 },
             }
@@ -3426,40 +3820,30 @@ def test_scheduler_trigger_restore_fails_closed_when_readback_describe_fails(
     snapshot.write_text(
         json.dumps(
             {
+                "name": "projects/test-project/locations/test-region/jobs/worker-trigger",
                 "schedule": "0 * * * *",
                 "timeZone": "Asia/Taipei",
+                "state": "PAUSED",
                 "httpTarget": {
-                    "uri": "https://example.test/job:run",
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/job:run",
                     "oidcToken": {"serviceAccountEmail": "sa@example.test"},
                 },
             }
         ),
         encoding="utf-8",
     )
-    gcloud_log = tmp_path / "gcloud.log"
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_gcloud = fake_bin / "gcloud"
-    fake_gcloud.write_text(
-        '#!/usr/bin/env bash\n'
-        'if [[ "$*" == *"scheduler jobs describe"* && "$*" == *"--format=json"* ]]; then\n'
-        '  echo "gcloud describe error" >&2\n'
-        '  exit 1\n'
-        'fi\n'
-        'printf \'%s\\n\' "$*" >>"${GCLOUD_LOG}"\n',
-        encoding="utf-8",
-    )
-    fake_gcloud.chmod(0o755)
+    cloud_env, state_path, gcloud_log = _scheduler_restore_spy(tmp_path, snapshot, fail_readback=True)
     command = (
         f'source "{TRAFFIC_SHELL_HELPER}"\n'
-        f'restore_scheduler_trigger "worker-trigger" "{snapshot}"\n'
+        + _SCHEDULER_RESTORE_SPY
+        + f'restore_scheduler_trigger "worker-trigger" "{snapshot}"\n'
     )
     result = subprocess.run(
         ["bash", "-c", command],
         cwd=ROOT,
         env={
             **os.environ,
-            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            **cloud_env,
             "GCLOUD_LOG": str(gcloud_log),
             "GCP_PROJECT": "test-project",
             "GCP_REGION": "test-region",
@@ -3472,6 +3856,7 @@ def test_scheduler_trigger_restore_fails_closed_when_readback_describe_fails(
 
     assert result.returncode != 0
     assert "Error: failed to capture or validate readback snapshot for Cloud Scheduler trigger 'worker-trigger'." in result.stderr
+    assert json.loads(state_path.read_text())["triggers"]["worker-trigger"]["state"] == "PAUSED"
 
 
 def test_scheduler_trigger_restore_fails_closed_when_readback_drift_detected(
@@ -3481,10 +3866,12 @@ def test_scheduler_trigger_restore_fails_closed_when_readback_drift_detected(
     snapshot.write_text(
         json.dumps(
             {
+                "name": "projects/test-project/locations/test-region/jobs/worker-trigger",
                 "schedule": "0 * * * *",
                 "timeZone": "Asia/Taipei",
+                "state": "PAUSED",
                 "httpTarget": {
-                    "uri": "https://example.test/job:run",
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/job:run",
                     "oidcToken": {"serviceAccountEmail": "sa@example.test"},
                 },
             }
@@ -3495,10 +3882,12 @@ def test_scheduler_trigger_restore_fails_closed_when_readback_drift_detected(
     drifted_snapshot.write_text(
         json.dumps(
             {
+                "name": "projects/test-project/locations/test-region/jobs/worker-trigger",
                 "schedule": "0 * * * *",
                 "timeZone": "UTC",  # drifted timeZone
+                "state": "PAUSED",
                 "httpTarget": {
-                    "uri": "https://example.test/job:run",
+                    "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/job:run",
                     "oidcToken": {"serviceAccountEmail": "sa@example.test"},
                 },
             }
@@ -3603,6 +3992,25 @@ def test_scheduler_trigger_compare_verifies_redacted_equality_and_detects_drift(
     assert helper.compare_snapshots(before, after_drift) is False
 
 
+def test_scheduler_describe_omitted_zero_and_default_fields_equal_explicit_defaults() -> None:
+    from product_ops.deployment.cloud_scheduler_trigger import compare_snapshots
+    observed = {
+        "name": "projects/p/locations/r/jobs/worker-trigger", "schedule": "17 * * * *",
+        "timeZone": "Asia/Taipei", "state": "PAUSED",
+        "httpTarget": {"uri": "https://run.googleapis.com/v2/projects/p/locations/r/jobs/worker:run",
+                       "body": "e30=", "httpMethod": "POST", "headers": {"Content-Type": "application/json"},
+                       "oauthToken": {"serviceAccountEmail": "scheduler@example.test"}},
+        "retryConfig": {"minBackoffDuration": "5s", "maxBackoffDuration": "3600s", "maxDoublings": 5},
+    }
+    explicit = json.loads(json.dumps(observed))
+    explicit["retryConfig"].update(retryCount=0, maxRetryDuration="0s")
+    explicit.update(attemptDeadline="180s", description="")
+    assert compare_snapshots(explicit, observed)
+    assert compare_snapshots(observed, explicit)
+    explicit["retryConfig"]["retryCount"] = 1
+    assert not compare_snapshots(explicit, observed)
+
+
 def test_web_image_carries_release_and_live_binding_metadata() -> None:
     dockerfile = (ROOT / "infra/docker/web.Dockerfile").read_text(encoding="utf-8")
 
@@ -3639,6 +4047,7 @@ def test_docker_python_runtime_images_install_from_frozen_uv_lock() -> None:
         "worker": ROOT / "infra/docker/worker.Dockerfile",
         "scheduler": ROOT / "infra/docker/scheduler.Dockerfile",
     }
+    lightgbm_locked = '\nname = "lightgbm"\n' in (ROOT / "uv.lock").read_text(encoding="utf-8")
 
     # Verify canonical three live Python Dockerfiles exist
     for role, path in live_dockerfiles.items():
@@ -3688,6 +4097,13 @@ def test_docker_python_runtime_images_install_from_frozen_uv_lock() -> None:
         assert '"psycopg[binary,pool]>=' not in content, (
             f"{role}.Dockerfile must not hand-pin psycopg; uv.lock is authority"
         )
+
+        # LightGBM wheels need the OpenMP runtime the slim base lacks; dev deploy
+        # 44028045679 crashed loading a promoted model without it.
+        if lightgbm_locked:
+            assert "apt-get install -y --no-install-recommends libgomp1" in content, (
+                f"{role}.Dockerfile must install libgomp1 because uv.lock locks lightgbm"
+            )
 
     # No parallel requirements files maintained in infra/docker
     docker_dir = ROOT / "infra/docker"
@@ -5591,6 +6007,40 @@ def test_job_smoke_supports_migration_worker_and_scheduler_schemas(kind: str) ->
     )
 
 
+@pytest.mark.parametrize("kind", ["migration", "worker", "scheduler"])
+@pytest.mark.parametrize("dialect", ["knative", "v2"])
+def test_job_smoke_binds_exact_job_execution_and_immutable_image(kind: str, dialect: str) -> None:
+    name = f"oday-{kind}"
+    image = f"registry/{kind}@sha256:" + "b" * 64
+    execution = _succeeded_execution(name + "-execution")
+    if dialect == "knative":
+        job = _knative_job(kind=kind, name=name)
+        job["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]["image"] = image
+        execution["metadata"]["labels"] = {"run.googleapis.com/job": name}
+        execution["spec"] = {"template": {"spec": {"containers": [{"image": image}]}}}
+    else:
+        job = _v2_job(kind=kind)
+        job["template"]["template"]["containers"][0]["image"] = image
+        execution["job"] = f"projects/oday/locations/asia-east1/jobs/{name}"
+        execution["template"] = {"containers": [{"image": image}]}
+    checks, report = validator.cloud_run_job_checks(
+        kind=kind, job_description=job, execution=execution,
+        expected_sha=RUN_30376737123_SHA, expected_image=image,
+        expected_job=f"projects/oday/locations/asia-east1/jobs/{name}",
+    )
+    assert all(check.ok for check in checks), _failed_names(checks)
+    assert report["job_image"] == report["execution_image"] == image
+    assert report["execution_name"] == name + "-execution"
+    execution["status"]["failedCount"] = 1
+    checks, _ = validator.cloud_run_job_checks(
+        kind=kind, job_description=job, execution=execution,
+        expected_sha=RUN_30376737123_SHA, expected_image=image,
+        expected_job=f"projects/oday/locations/asia-east1/jobs/{name}",
+    )
+    assert f"jobs-smoke:{kind}:execution" in _failed_names(checks)
+    assert f"jobs-smoke:{kind}:immutable_binding" in _failed_names(checks)
+
+
 def test_job_smoke_rejects_failed_execution_and_missing_provider_secrets() -> None:
     job = {
         "metadata": {"name": "scheduler-job", "labels": {}},
@@ -5978,12 +6428,14 @@ def test_deploy_script_captures_job_proof_without_describe_latest() -> None:
         "    product_ops/deployment/validate_cloud_run_live_deployment.py "
         "resolve-latest-execution \\\n"
     ) in text
-    # One resolver implementation, shared by every execution readback there is:
-    # the success proof, the failure forensics, and the sources-off egress
-    # probe. The count that matters is the number of resolver bodies, not the
-    # number of callers, so pin that directly.
+    # Success, forensics, egress and the production private checks use the
+    # same resolver. The production Job must resolve its own execution.
     assert text.count("gcloud run jobs executions list") == 1
-    assert text.count("capture_latest_execution ") == 3
+    assert text.count("capture_latest_execution ") == 4
+    assert 'execution="$(capture_latest_execution "${job}"' in text
+    assert text.index('run_private_release_smoke smoke "${SMOKE_REPORT}"') < text.index(
+        'promote_service_traffic "${API_SERVICE}"'
+    )
     assert (
         'capture_latest_execution "${job}" "${JOB_REPORT_DIR}/${kind}-execution.json" || true'
     ) in text
@@ -6878,7 +7330,13 @@ def test_cli_fails_closed_without_the_api_transport_token(
         str(report_path),
     ]
     if command == "smoke":
-        argv.extend(["--expected-sha", EXPECTED_SHA])
+        runtime_env_path = tmp_path / "api-env.json"
+        runtime_env_path.write_text(
+            json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": "tenant-live"}), encoding="utf-8"
+        )
+        argv.extend(
+            ["--expected-sha", EXPECTED_SHA, "--runtime-env-file", str(runtime_env_path)]
+        )
     environment = {**os.environ, "ODP_OPERATOR_SMOKE_BEARER_TOKEN": "operator-app-token"}
     environment.pop("ODP_API_INVOKER_TOKEN", None)
 
@@ -7435,12 +7893,18 @@ def _smoke_cli_env() -> dict[str, str]:
 def test_smoke_cli_defaults_to_the_bounded_startup_retry_contract(tmp_path: Path) -> None:
     server, url = start_server()
     report_path = tmp_path / "cloud-run-smoke.json"
+    runtime_env_path = tmp_path / "api-env.json"
+    runtime_env_path.write_text(
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": "tenant-live"}), encoding="utf-8"
+    )
     try:
         result = subprocess.run(
             [
                 sys.executable,
                 str(VALIDATOR_PATH),
                 "smoke",
+                "--runtime-env-file",
+                str(runtime_env_path),
                 "--api-url",
                 url,
                 "--web-url",
@@ -7492,11 +7956,17 @@ def test_smoke_cli_fails_closed_on_an_unbounded_retry_policy(
     tmp_path: Path, flag: str, value: str
 ) -> None:
     report_path = tmp_path / "cloud-run-smoke.json"
+    runtime_env_path = tmp_path / "api-env.json"
+    runtime_env_path.write_text(
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": "tenant-live"}), encoding="utf-8"
+    )
     result = subprocess.run(
         [
             sys.executable,
             str(VALIDATOR_PATH),
             "smoke",
+            "--runtime-env-file",
+            str(runtime_env_path),
             "--api-url",
             "http://127.0.0.1:1",
             "--web-url",
@@ -8006,12 +8476,18 @@ def test_compatibility_redacts_a_token_quoted_by_a_transport_exception() -> None
 def test_smoke_cli_redacts_a_token_quoted_by_a_transport_exception(tmp_path: Path) -> None:
     server, url = start_server()
     report_path = tmp_path / "cloud-run-smoke.json"
+    runtime_env_path = tmp_path / "api-env.json"
+    runtime_env_path.write_text(
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": "tenant-live"}), encoding="utf-8"
+    )
     try:
         result = subprocess.run(
             [
                 sys.executable,
                 str(VALIDATOR_PATH),
                 "smoke",
+                "--runtime-env-file",
+                str(runtime_env_path),
                 "--api-url",
                 url,
                 "--web-url",
@@ -8088,3 +8564,470 @@ def test_smoke_redacts_known_tokens_in_payload_keys_and_exception_diagnostics(
     assert all(
         "<redacted>" in attempt["error"] for attempt in report["health_probe"]["attempts"]
     )
+
+
+@pytest.mark.parametrize("diagnostic", (
+    '{"password": "synthetic-credential"}',
+    "{'api_key': 'synthetic-credential'}",
+    "driver (password=synthetic-credential)",
+    "[token=synthetic-credential]",
+))
+def test_operator_diagnostic_mask_preserves_closing_delimiters_when_repeated(diagnostic: str) -> None:
+    first = validator._bounded_diagnostic(diagnostic, 512, [])
+    second = validator._bounded_diagnostic(first, 512, [])
+    assert "synthetic-credential" not in first
+    assert "<redacted>" in first
+    assert first.endswith(diagnostic[-1])
+    assert second == first
+
+
+@pytest.mark.parametrize(("diagnostic", "expected"), (
+    ("postgresql://<redacted>:synthetic-still-raw@db.internal/odp",
+     "postgresql://<redacted>@db.internal/odp"),
+    ("password=<redacted>:synthetic-still-raw", "password=<redacted>"),
+    ("password=[REDACTED]:synthetic-still-raw", "password=<redacted>"),
+))
+def test_operator_diagnostic_masks_mixed_redacted_and_raw_credentials(
+    diagnostic: str, expected: str,
+) -> None:
+    assert validator._bounded_diagnostic(diagnostic, 512, []) == expected
+
+
+def test_smoke_report_is_compatible_with_existing_generic_receipt_redaction() -> None:
+    # Component-composition contract, not a new runtime publication connection.
+    from delivery_toolchain.release.release_receipts import build_receipt
+    DeterministicRuntimeHandler.data_mode = "degraded"
+    DeterministicRuntimeHandler.operator_origin_kind = "degraded"
+    DeterministicRuntimeHandler.operator_section_meta = _quoted_credential_operator_sections()
+    server, url = start_server()
+    try:
+        checks, report = validator.smoke_checks(
+            api_url=url, web_url=url, expected_sha=EXPECTED_SHA,
+            bearer_token=SMOKE_BEARER, api_invoker_token=SMOKE_API_INVOKER,
+            operator_role="ops-lead", operator_subject="smoke-operator",
+            operator_tenant="tenant-live", correlation_id="corr-composed-receipt", timeout=2,
+        )
+    finally:
+        server.shutdown()
+        DeterministicRuntimeHandler.data_mode = "live"
+        DeterministicRuntimeHandler.operator_origin_kind = "authoritative"
+        DeterministicRuntimeHandler.operator_section_meta = {}
+    report["checks"] = [asdict(check) for check in checks]
+    report["checks"].append({"name": "secret:ODP_API_INVOKER_TOKEN", "ok": True, "detail": "configured"})
+    wrapped = build_receipt(
+        receipt_id="ODP-SMOKE-DIAGNOSTICS", receipt_kind="verification",
+        release_id="odp-20260824-001", manifest_ref="docs/evidence/gates/RELEASE_MANIFEST.json",
+        manifest_digest="sha256:" + "b" * 64, release_sha=EXPECTED_SHA,
+        environment="staging", stage="staging-verified", result="fail", recorded_by="Codex",
+        artifacts=[".odp_data/deployment/cloud-run-smoke.json"], details=report,
+    )
+    assert wrapped["details"] == report
+    for leaked in _quoted_credential_leaks():
+        assert leaked not in json.dumps(wrapped)
+
+
+# The tenant verdict belongs to the existing authenticated bootstrap response.
+# These fixtures are synthetic; no principal/token/tenant is queried separately.
+@pytest.mark.parametrize(
+    ("expected_tenant", "tenant_meta", "expected_present", "actual_present", "matches"),
+    [
+        ("tenant-live", {"tenantId": "tenant-live"}, True, True, True),
+        (" \ttenant-live\r\n", {"tenantId": "\r tenant-live\t "}, True, True, True),
+        ("tenant-live", {"tenantId": "tenant-other"}, True, True, False),
+        ("tenant-live", {}, True, False, False),
+        ("tenant-live", {"tenantId": None}, True, False, False),
+        ("tenant-live", {"tenantId": ""}, True, False, False),
+        ("tenant-live", {"tenantId": " \t\r\n"}, True, False, False),
+        ("tenant-live", {"tenantId": 42}, True, False, False),
+        ("tenant-live", {"tenantId": True}, True, False, False),
+        ("tenant-live", {"tenantId": ["tenant-live"]}, True, False, False),
+        ("tenant-live", {"tenantId": {"value": "tenant-live"}}, True, False, False),
+        ("", {"tenantId": "tenant-live"}, False, True, False),
+        (" \t\n", {"tenantId": "tenant-live"}, False, True, False),
+        (None, {"tenantId": "tenant-live"}, False, True, False),
+        (42, {"tenantId": "tenant-live"}, False, True, False),
+        # The namespace hashes text. UUID equivalence must not replace equality.
+        (
+            "aabbccdd-1234-4567-89ab-aabbccddeeff",
+            {"tenantId": "AABBCCDD-1234-4567-89AB-AABBCCDDEEFF"},
+            True, True, False,
+        ),
+        (
+            "aabbccdd-1234-4567-89ab-aabbccddeeff",
+            {"tenantId": "aabbccdd1234456789abaabbccddeeff"},
+            True, True, False,
+        ),
+    ],
+    ids=[
+        "same-text", "trim-only", "foreign-tenant", "missing", "null", "empty",
+        "whitespace", "number", "boolean", "list", "object", "expected-empty",
+        "expected-whitespace", "expected-null", "expected-number", "uuid-case",
+        "uuid-format",
+    ],
+)
+def test_smoke_tenant_scope_uses_the_same_bootstrap_response_without_exposing_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    expected_tenant: object,
+    tenant_meta: dict[str, object],
+    expected_present: bool,
+    actual_present: bool,
+    matches: bool,
+) -> None:
+    monkeypatch.setattr(DeterministicRuntimeHandler, "operator_tenant_meta", tenant_meta)
+    requests: list[tuple[str, dict[str, str]]] = []
+    original_get = DeterministicRuntimeHandler.do_GET
+
+    def record_request(self) -> None:
+        requests.append((self.path, {key.lower(): value for key, value in self.headers.items()}))
+        original_get(self)
+
+    monkeypatch.setattr(DeterministicRuntimeHandler, "do_GET", record_request)
+    server, url = start_server()
+    try:
+        checks, report = run_smoke(url, operator_tenant=expected_tenant)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    by_name = {check.name: check for check in checks}
+    tenant_check = by_name["smoke:/api/v1/operator/bootstrap:tenant_scope"]
+    assert tenant_check.ok is matches
+    assert report["operator_bootstrap"]["tenant_scope"] == {
+        "expected_tenant_present": expected_present,
+        "actual_tenant_present": actual_present,
+        "matches_deployment": matches,
+        "source": "bootstrap.meta.tenantId",
+    }
+    assert all(
+        check.ok for check in checks
+        if check.name != "smoke:/api/v1/operator/bootstrap:tenant_scope"
+    )
+    assert [path for path, _ in requests] == [*SMOKE_API_PATHS, "/operator"]
+    assert report["operator_bootstrap_probe"]["attempt_count"] == 1
+    for _, headers in requests:
+        assert not {
+            "x-operator-subject", "x-operator-tenant", "x-subject-id", "x-tenant-id",
+        } & headers.keys()
+    serialized = json.dumps(report) + json.dumps([asdict(check) for check in checks])
+    for raw in (expected_tenant, tenant_meta.get("tenantId")):
+        if isinstance(raw, str) and raw.strip():
+            assert raw.strip() not in serialized
+
+
+def test_smoke_tenant_scope_detail_does_not_change_with_identifier_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two different mismatches must report the same fixed, non-identifying detail.
+    details: list[str] = []
+    server, url = start_server()
+    try:
+        for expected, actual in (("expected-one", "actual-one"), ("expected-two", "actual-two")):
+            monkeypatch.setattr(
+                DeterministicRuntimeHandler, "operator_tenant_meta", {"tenantId": actual}
+            )
+            checks, _ = run_smoke(url, operator_tenant=expected)
+            tenant_check = next(
+                check for check in checks
+                if check.name == "smoke:/api/v1/operator/bootstrap:tenant_scope"
+            )
+            assert tenant_check.ok is False
+            details.append(tenant_check.detail)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert details[0] == details[1]
+    assert details[0]
+
+
+@pytest.mark.parametrize(
+    ("runtime_tenant", "expected_match"),
+    [("tenant-live", True), (" \ttenant-live\n", True), ("tenant-other", False)],
+    ids=["canonical", "canonical-trim", "canonical-mismatch"],
+)
+def test_smoke_cli_uses_only_the_runtime_file_canonical_tenant(
+    tmp_path: Path, runtime_tenant: str, expected_match: bool,
+) -> None:
+    runtime_env_path = tmp_path / "api-env.json"
+    runtime_env_path.write_text(
+        json.dumps({
+            "ODP_SCHEDULED_INGESTION_TENANT_ID": runtime_tenant,
+            "ODP_TENANT_ID": "tenant-live",
+            "ODP_OPERATOR_SMOKE_TENANT": "tenant-live",
+        }),
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "cloud-run-smoke.json"
+    server, url = start_server()
+    try:
+        result = subprocess.run(
+            [
+                sys.executable, str(VALIDATOR_PATH), "smoke",
+                "--runtime-env-file", str(runtime_env_path),
+                "--api-url", url, "--web-url", url,
+                "--expected-sha", EXPECTED_SHA, "--output", str(report_path),
+            ],
+            cwd=ROOT,
+            env={
+                **_smoke_cli_env(),
+                "ODP_SCHEDULED_INGESTION_TENANT_ID": "process-env-conflict",
+                "ODP_TENANT_ID": "process-alias-conflict",
+                "ODP_OPERATOR_SMOKE_TENANT": "process-smoke-conflict",
+                "ODP_OPERATOR_SMOKE_SUBJECT": "compatibility-subject-not-authority",
+            },
+            check=False, capture_output=True, text=True,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.returncode == (0 if expected_match else 1), result.stdout + result.stderr
+    text = report_path.read_text(encoding="utf-8")
+    report = json.loads(text)
+    assert report["ok"] is expected_match
+    assert report["operator_bootstrap"]["tenant_scope"] == {
+        "expected_tenant_present": True,
+        "actual_tenant_present": True,
+        "matches_deployment": expected_match,
+        "source": "bootstrap.meta.tenantId",
+    }
+    failed = [check["name"] for check in report["checks"] if not check["ok"]]
+    assert failed == ([] if expected_match else ["smoke:/api/v1/operator/bootstrap:tenant_scope"])
+    assert report["probe_retry_policy"]["attempts"] == validator.SMOKE_PROBE_ATTEMPTS
+    assert report["probe_retry_policy"]["deadline_scope"] == "shared_by_api_probes"
+    assert report["operator_bootstrap_probe"]["attempt_count"] == 1
+    for forbidden in (
+        "tenant-live", "tenant-other", "process-env-conflict", "process-alias-conflict",
+        "process-smoke-conflict", "compatibility-subject-not-authority",
+    ):
+        assert forbidden not in text + result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "runtime_text",
+    [
+        None,
+        "{not-json-do-not-echo-runtime-input",
+        json.dumps(["do-not-echo-root-list"]),
+        json.dumps("do-not-echo-root-string"),
+        json.dumps({}),
+        json.dumps({"ODP_TENANT_ID": "tenant-live", "ODP_OPERATOR_SMOKE_TENANT": "tenant-live"}),
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": None}),
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": ""}),
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": " \t\n"}),
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": 4242424242}),
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": True}),
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": ["do-not-echo-list-value"]}),
+        json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": {"tenant": "do-not-echo-object-value"}}),
+    ],
+    ids=[
+        "file-missing", "bad-json", "root-list", "root-string", "canonical-missing",
+        "alias-only", "null", "empty", "whitespace", "number", "boolean", "list", "object",
+    ],
+)
+def test_smoke_cli_rejects_invalid_runtime_tenant_without_fallback_or_value_disclosure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime_text: str | None,
+) -> None:
+    runtime_env_path = tmp_path / "runtime-input-do-not-echo.json"
+    if runtime_text is not None:
+        runtime_env_path.write_text(runtime_text, encoding="utf-8")
+    report_path = tmp_path / "cloud-run-smoke.json"
+    requests: list[str] = []
+    original_get = DeterministicRuntimeHandler.do_GET
+
+    def record_request(self) -> None:
+        requests.append(self.path)
+        original_get(self)
+
+    monkeypatch.setattr(DeterministicRuntimeHandler, "do_GET", record_request)
+    server, url = start_server()
+    try:
+        result = subprocess.run(
+            [
+                sys.executable, str(VALIDATOR_PATH), "smoke",
+                "--runtime-env-file", str(runtime_env_path),
+                "--api-url", url, "--web-url", url,
+                "--expected-sha", EXPECTED_SHA, "--output", str(report_path),
+            ],
+            cwd=ROOT,
+            env={
+                **_smoke_cli_env(),
+                "ODP_SCHEDULED_INGESTION_TENANT_ID": "tenant-live",
+                "ODP_TENANT_ID": "tenant-live",
+                "ODP_OPERATOR_SMOKE_TENANT": "tenant-live",
+            },
+            check=False, capture_output=True, text=True,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.returncode == 1, result.stdout + result.stderr
+    text = report_path.read_text(encoding="utf-8")
+    report = json.loads(text)
+    assert report["ok"] is False
+    assert [(check["name"], check["ok"]) for check in report["checks"]] == [
+        ("smoke:runtime_tenant", False)
+    ]
+    assert requests == []
+    assert report["secret_values_redacted"] is True
+    serialized = text + result.stdout + result.stderr
+    for forbidden in (
+        "tenant-live", "not-json-do-not-echo-runtime-input", "do-not-echo-root-list",
+        "do-not-echo-root-string", "4242424242", "do-not-echo-list-value",
+        "do-not-echo-object-value", str(runtime_env_path),
+    ):
+        assert forbidden not in serialized
+
+
+def test_smoke_cli_requires_the_runtime_env_file_argument(tmp_path: Path) -> None:
+    report_path = tmp_path / "cloud-run-smoke.json"
+    result = subprocess.run(
+        [
+            sys.executable, str(VALIDATOR_PATH), "smoke",
+            "--api-url", "http://127.0.0.1:1", "--web-url", "http://127.0.0.1:1",
+            "--expected-sha", EXPECTED_SHA, "--output", str(report_path),
+        ],
+        cwd=ROOT,
+        env={
+            **_smoke_cli_env(),
+            "ODP_SCHEDULED_INGESTION_TENANT_ID": "do-not-fallback-to-process-tenant",
+            "ODP_OPERATOR_SMOKE_TENANT": "do-not-fallback-to-legacy-tenant",
+        },
+        check=False, capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert "--runtime-env-file" in result.stderr
+    assert not report_path.exists()
+    assert "do-not-fallback-to-process-tenant" not in result.stdout + result.stderr
+    assert "do-not-fallback-to-legacy-tenant" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("smoke_state", ["unset", "empty", "active"])
+@pytest.mark.parametrize("deploy_status", [0, 17])
+def test_deployment_exit_cleans_up_optional_private_smoke_state(
+    tmp_path: Path, smoke_state: str, deploy_status: int,
+) -> None:
+    script = (ROOT / "product_ops/deployment/deploy_cloud_run_waji.sh").read_text()
+    start = script.index("cleanup() {")
+    end = script.index("trap handle_deployment_exit EXIT", start)
+    actual_cleanup = script[start : end + len("trap handle_deployment_exit EXIT")]
+    files = {
+        name: tmp_path / name
+        for name in (
+            "API_ENV_FILE", "WEB_ENV_FILE", "API_TRAFFIC_SNAPSHOT", "WEB_TRAFFIC_SNAPSHOT",
+            "API_CANDIDATE_DESCRIPTION", "WEB_CANDIDATE_DESCRIPTION",
+            "SCHEDULER_TRIGGER_SNAPSHOT", "WORKER_TRIGGER_SNAPSHOT",
+        )
+    }
+    for path in files.values():
+        path.touch()
+    scratch = tmp_path / "private-smoke"
+    scratch.mkdir()
+    (scratch / "env.json").write_text("private smoke input")
+    state = "unset ACTIVE_PRIVATE_SMOKE_JOB PRIVATE_SMOKE_SCRATCH"
+    if smoke_state == "empty":
+        state += '\nACTIVE_PRIVATE_SMOKE_JOB=""\nPRIVATE_SMOKE_SCRATCH=""'
+    elif smoke_state == "active":
+        state += '\nACTIVE_PRIVATE_SMOKE_JOB=private-smoke-job\nPRIVATE_SMOKE_SCRATCH="$TEST_SCRATCH"'
+    harness = r'''set -euo pipefail
+release_recovery_mode() { printf 'rollback'; }
+rollback_release_traffic() { printf 'rollback\n'; }
+delete_candidate_job() { printf 'delete:%s\n' "$1"; }
+'''
+    result = subprocess.run(
+        ["bash", "-c", harness + state + "\n" + actual_cleanup + '\nexit "$TEST_STATUS"'],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+        env={
+            "PATH": os.defpath, "ROLLBACK_ARMED": "true", "DEPLOYMENT_COMMITTED": "false",
+            "SCHEDULER_ROLLBACK_ARMED": "false", "API_SERVICE": "api", "WEB_SERVICE": "web",
+            "TEST_STATUS": str(deploy_status), "TEST_SCRATCH": str(scratch),
+            **{name: str(path) for name, path in files.items()},
+        },
+    )
+    assert result.returncode == deploy_status, result.stderr
+    assert result.stdout.splitlines() == (
+        (["rollback"] if deploy_status else [])
+        + (["delete:private-smoke-job"] if smoke_state == "active" else [])
+    )
+    assert "unbound variable" not in result.stderr
+    assert all(not path.exists() for path in files.values())
+    assert scratch.exists() is (smoke_state != "active")
+
+
+def test_production_private_smoke_job_reuses_the_validator_and_binds_its_receipt(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:
+    api = "https://candidate---api-hash-uc.a.run.app"
+    web = "https://candidate---web-hash-uc.a.run.app"
+    api_audience = "https://api-1234.asia-east1.run.app"
+    web_audience = "https://web-1234.asia-east1.run.app"
+    app_audience = "https://api.oday-plus.com.tw"
+    job, execution = "odp-smoke-current", "odp-smoke-current-abcd"
+    digest, correlation = "sha256:" + "b" * 64, "corr-candidate"
+    for name, value in {
+        "ODAY_RELEASE_SHA": EXPECTED_SHA, "ODP_RELEASE_MANIFEST_DIGEST": digest,
+        "ODP_AUTH_AUDIENCES": app_audience + ",https://unused.example",
+        "ODP_OPERATOR_SMOKE_SUBJECT": "smoke-subject",
+        "ODP_OPERATOR_SMOKE_BEARER_TOKEN": "a-sensitive-runner-token",
+    }.items():
+        monkeypatch.setenv(name, value)
+    runtime_env, job_input = tmp_path / "runtime.json", tmp_path / "job.json"
+    runtime_env.write_text(json.dumps({
+        "ODP_SCHEDULED_INGESTION_TENANT_ID": "tenant-prod",
+        "ODAY_DATABASE_URL": "a-sensitive-runtime-value",
+    }))
+    assert validator.main([
+        "private-smoke-input", "--output", str(job_input), "--runtime-env-file", str(runtime_env),
+        "--api-audience", api_audience, "--web-audience", web_audience, "--",
+        "smoke", "--api-url", api, "--web-url", web,
+        "--expected-sha", EXPECTED_SHA, "--correlation-id", correlation,
+    ]) == 0
+    assert "a-sensitive-" not in job_input.read_text()
+    for name, value in json.loads(job_input.read_text()).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("CLOUD_RUN_JOB", job)
+    monkeypatch.setenv("CLOUD_RUN_EXECUTION", execution)
+    minted = []
+    tokens = ["private-api-token", "private-web-token", "private-app-token"]
+
+    def mint(audience: str) -> str:
+        minted.append(audience)
+        return tokens[len(minted) - 1]
+
+    def transport(command, *, env, check):
+        assert command[-2:] == [api, web]
+        assert "wait_for_private_api_invoker" in command[2]
+        assert "wait_for_private_candidate_invoker" in command[2]
+        assert env["ODP_API_INVOKER_TOKEN"] == tokens[0]
+        return SimpleNamespace(returncode=0)
+
+    def smoke(**kwargs):
+        assert (kwargs["api_url"], kwargs["web_url"]) == (api, web)
+        assert kwargs["operator_tenant"] == "tenant-prod"
+        assert kwargs["operator_subject"] == "smoke-subject"
+        assert (kwargs["api_invoker_token"], kwargs["web_invoker_token"], kwargs["bearer_token"]) == tuple(tokens)
+        return [validator.CheckResult(True, "smoke:test", "passed")], {
+            "expected_sha": kwargs["expected_sha"], "correlation_id": kwargs["correlation_id"],
+            "secret_values_redacted": True,
+        }
+
+    monkeypatch.setattr(validator, "_cloud_run_job_identity_token", mint)
+    monkeypatch.setattr(validator.subprocess, "run", transport)
+    monkeypatch.setattr(validator, "smoke_checks", smoke)
+    assert validator.main(["private-smoke-job"]) == 0
+    assert minted == [api_audience, web_audience, app_audience]
+    stdout = capsys.readouterr().out
+    assert not any(token in stdout for token in tokens)
+    receipt = json.loads(stdout.splitlines()[-1])
+    expect = {
+        "job": job, "execution": execution, "release_sha": EXPECTED_SHA,
+        "manifest_digest": digest, "phase": "smoke", "correlation_id": correlation,
+    }
+    assert validator._private_smoke_report([{"jsonPayload": receipt}], **expect)["ok"] is True
+    assert validator._private_smoke_report([], **expect) is None
+    for mismatch in (
+        [{"jsonPayload": {**receipt, "execution": "another-execution"}}],
+        [{"jsonPayload": {**receipt, "manifest_digest": "sha256:" + "c" * 64}}],
+        [{"jsonPayload": {**receipt, "report": {**receipt["report"], "ok": False}}}],
+        [{"jsonPayload": receipt}, {"jsonPayload": receipt}],
+    ):
+        with pytest.raises(ValueError, match="private smoke Job"):
+            validator._private_smoke_report(mismatch, **expect)

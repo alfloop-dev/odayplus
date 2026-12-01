@@ -19,8 +19,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from apps.api.server import bootstrap_runtime, build_scheduler, build_worker
-from apps.cli.oday_cli.ops import OpsPlanError, build_migration_run
-from apps.scheduler.oday_scheduler.main import SchedulerTenantConfigurationError
+from apps.cli.oday_cli.ops import build_migration_run, stage_commit_outcome
+from apps.scheduler.oday_scheduler.main import (
+    SchedulerNativeIntakeHandoffError,
+    SchedulerTenantConfigurationError,
+)
+from shared.infrastructure.persistence.postgresql import TransactionOutcome
 from shared.jobs.queue import JobRecord, JobStatus
 
 EXIT_FAILED = 1
@@ -162,14 +166,20 @@ def _database_urls(value: str) -> tuple[str, str]:
     raise ValueError("ODAY_DATABASE_URL must use postgres:// or postgresql://")
 
 
-def _verify_runtime_schema(database_url: str) -> None:
+def _verify_runtime_schema(database_url: str, outcome: TransactionOutcome) -> None:
     from shared.infrastructure.persistence.assisted_listing_intake import (
         validate_required_tables,
     )
     from shared.infrastructure.persistence.postgresql import PostgresEngine
 
-    engine = PostgresEngine(database_url, bootstrap=True, validate_schema=True)
+    # The same bootstrap-then-validate order as PostgresEngine(bootstrap=True,
+    # validate_schema=True), spelled out so ``outcome`` can tell whether the
+    # bootstrap committed before a later validation failed. The bootstrap
+    # verifies the approved session target on its writing connection first.
+    engine = PostgresEngine(database_url, bootstrap=False, validate_schema=False)
     try:
+        engine.apply_runtime_migration(outcome)
+        engine.validate_schema()
         validate_required_tables(engine)
     finally:
         engine.close()
@@ -211,25 +221,49 @@ class TrackingJobQueue:
         return getattr(self._delegate, name)
 
 
+_MIGRATION_STAGES = ("alembic_upgrade", "assisted_intake_upgrade")
+
+
 def run_migration() -> int:
     original_database_url = os.environ.get("ODAY_DATABASE_URL", "")
+    stage = "configuration"
+    bootstrap_outcome = TransactionOutcome()
     try:
         sqlalchemy_url, psycopg_url = _database_urls(original_database_url)
         os.environ["ODAY_DATABASE_URL"] = sqlalchemy_url
+        stage = "migration"
         receipt = build_migration_run(
             environment=os.environ.get("ODP_DEPLOY_ENV", ""),
             target_revision="head",
             dry_run=False,
             include_assisted_intake=True,
         )
+        stage = "runtime_bootstrap"
         os.environ["ODAY_DATABASE_URL"] = psycopg_url
-        _verify_runtime_schema(psycopg_url)
-    except (OpsPlanError, OSError, RuntimeError, ValueError) as exc:
+        _verify_runtime_schema(psycopg_url, bootstrap_outcome)
+    except Exception as exc:
+        # Each stage commits on its own, and a stage may fail after its own
+        # commit (readback/validation). Report what each transaction owner
+        # observed instead of implying a rollback. Driver errors (for example
+        # a failed commit) are not RuntimeError, so every failure is receipted.
+        failed_stage = getattr(exc, "failed_stage", None) or stage
+        if stage == "runtime_bootstrap":
+            outcome = stage_commit_outcome(
+                _MIGRATION_STAGES, stage, bootstrap_outcome.state
+            )
+        else:
+            outcome = {
+                "committed_stages": tuple(getattr(exc, "committed_stages", ())),
+                "commit_unknown_stages": tuple(getattr(exc, "commit_unknown_stages", ())),
+            }
         _emit_receipt(
             "migration",
             "failed",
             error_class=type(exc).__name__,
             error="migration or runtime schema verification failed",
+            failed_stage=failed_stage,
+            committed_stages=list(outcome["committed_stages"]),
+            commit_unknown_stages=list(outcome["commit_unknown_stages"]),
         )
         return EXIT_FAILED
     finally:
@@ -265,8 +299,11 @@ def run_scheduler() -> int:
     tracking_queue = TrackingJobQueue(bundle.job_queue)
     scheduler = build_scheduler(replace(bundle, job_queue=tracking_queue))
     before = tracking_queue.count_active_jobs()
+    native_failure = False
     try:
         scheduler.run_once()
+    except SchedulerNativeIntakeHandoffError:
+        native_failure = True
     except SchedulerTenantConfigurationError as exc:
         _emit_receipt(
             "scheduler",
@@ -279,6 +316,13 @@ def run_scheduler() -> int:
         )
         return EXIT_FAILED
     after = tracking_queue.count_active_jobs()
+    native = scheduler.last_native_handoff
+
+    if native_failure:
+        _emit_receipt("scheduler", "failed", reason=SchedulerNativeIntakeHandoffError.code,
+            error_class="SchedulerNativeIntakeHandoffError", native_intake=native,
+            active_jobs_before=before, active_jobs_after=after, jobs_enqueued=len(tracking_queue.enqueued))
+        return EXIT_FAILED
 
     if tracking_queue.enqueue_errors:
         exc = tracking_queue.enqueue_errors[-1]
@@ -289,18 +333,20 @@ def run_scheduler() -> int:
             error_class=type(exc).__name__,
             active_jobs_before=before,
             active_jobs_after=after,
+            native_intake=native,
         )
         return EXIT_FAILED
 
     if not tracking_queue.enqueued:
-        if not scheduler.recurring_job_types():
+        if native.get("configured") or not scheduler.recurring_job_types():
             _emit_receipt(
                 "scheduler",
                 "succeeded",
-                reason="external_fetch_decommissioned",
+                reason="native_intake_handoff" if native.get("configured") else "external_fetch_decommissioned",
                 active_jobs_before=before,
                 active_jobs_after=after,
                 jobs_enqueued=0,
+                native_intake=native,
             )
             return 0
         _emit_receipt(
@@ -340,6 +386,8 @@ def run_scheduler() -> int:
         created=created,
         active_jobs_before=before,
         active_jobs_after=after,
+        jobs_enqueued=len(tracking_queue.enqueued),
+        native_intake=native,
     )
     return 0
 

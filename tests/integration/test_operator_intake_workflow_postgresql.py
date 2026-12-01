@@ -1,5 +1,7 @@
 """Prove the production operator factory writes one durable V1 workflow owner."""
 
+import hashlib
+import json
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -15,6 +17,10 @@ from modules.opsboard.application import network_listings
 from modules.opsboard.application.operator_live_repository import OperatorLiveRepository
 from shared.auth import Role
 from shared.infrastructure.persistence.assisted_listing_intake import apply_upgrade_to_database
+from shared.infrastructure.persistence.operator_intake_workflow import (
+    OperatorIntakeWorkflowRepository,
+)
+from shared.jobs.queue import JobRequest
 from tests.intake_registry_fixture import (
     AT,
     MANAGER,
@@ -96,7 +102,184 @@ def _snapshot(bundle):
     store.refresh(TENANT)
     return deepcopy(tuple(getattr(store, field) for field in (
         "intakes", "assignments", "slas", "workflow_audits", "workflow_outbox", "replays",
+        "corrections", "decisions",
     )))
+
+
+@pytest.mark.parametrize("method", ["MANUAL", "CSV", "APPROVED_FEED"])
+def test_batch_declared_rows_survive_new_postgresql_owner_without_source_approval(
+    bridge_database, monkeypatch, method,
+):
+    db = bridge_database
+    batch_id = str(uuid4())
+    body = {
+        "batch_id": batch_id, "method": method, "scope": {"tenant_id": TENANT},
+        "rows": [
+            {"address_raw": "Synthetic zero row", "rent_amount": 0, "area_ping": 0,
+             "currency": "USD", "floor": "1F", "source_id": "submitted.feed.claim",
+             "source_listing_id": "submitted-listing-zero"},
+            {"address_raw": ""},
+            {"address_raw": "Synthetic nullable row", "rent_amount": None,
+             "area_ping": None, "currency": "EUR", "floor": None,
+             "source_id": "submitted.manual.claim", "source_listing_id": None},
+            {"address_raw": "Synthetic existing defaults"},
+        ],
+    }
+    headers = _headers(key=f"synthetic-retained-batch-{method.lower()}")
+    bundle = _bundle(db, monkeypatch)
+    try:
+        submitted = _client(bundle).post("/api/v1/intake-batches", json=body, headers=headers)
+        assert submitted.status_code == 207, submitted.text
+        receipt = submitted.json()
+        assert (receipt["accepted_count"], receipt["rejected_count"]) == (3, 1)
+        retained_ids = [row["intake_id"] for row in receipt["rows"] if row["status"] == "ACCEPTED"]
+        committed = _snapshot(bundle)
+    finally:
+        bundle.engine.close()
+
+    replica = _bundle(db, monkeypatch)
+    try:
+        client = _client(replica)
+        expected_rows = [
+            {"row_index": 1, "address_raw": "Synthetic zero row", "rent_amount": 0,
+             "area_ping": 0, "currency": "USD", "floor": "1F",
+             "source_id": "submitted.feed.claim", "source_listing_id": "submitted-listing-zero"},
+            {"row_index": 3, "address_raw": "Synthetic nullable row", "rent_amount": None,
+             "area_ping": None, "currency": "EUR", "floor": None,
+             "source_id": "submitted.manual.claim", "source_listing_id": None},
+            {"row_index": 4, "address_raw": "Synthetic existing defaults", "rent_amount": None,
+             "area_ping": None, "currency": "TWD", "floor": None,
+             "source_id": "manual.operator", "source_listing_id": None},
+        ]
+        for intake_id, expected in zip(retained_ids, expected_rows, strict=True):
+            response = client.get(f"/api/v1/intakes/{intake_id}", headers=headers)
+            assert response.status_code == 200, response.text
+            detail = response.json()
+            fields = {field["field_path"]: field for field in detail["fields"]}
+            expected = {**expected, "batch_id": batch_id}
+            assert expected.keys() <= fields.keys()
+            for name, value in expected.items():
+                assert fields[name]["effective"] == value
+                assert fields[name]["parsed"] == value
+                assert fields[name]["classification"] == "INTERNAL"
+            assert detail["original_url"] is None and detail["canonical_url"] is None
+            assert detail["state"] == "SUBMITTED"
+            assert detail["policy_state"] == "ASSISTED_ENTRY_ONLY"
+            assert detail["source_id"] is None and detail["source_snapshot_id"] is None
+            assert detail["parser_run_id"] is None and detail["match_case_id"] is None
+            assert detail["assignment_id"] and detail["sla_instance_id"]
+            assert client.get(f"/api/v1/intakes/{intake_id}", headers=_headers(tenant=str(uuid4()))).status_code == 404
+        assert _snapshot(replica) == committed
+        replay = client.post("/api/v1/intake-batches", json=body, headers=headers)
+        assert replay.status_code == 207 and replay.json() == receipt
+        assert _snapshot(replica) == committed
+        changed = deepcopy(body)
+        changed["rows"][0]["currency"] = "JPY"
+        assert client.post("/api/v1/intake-batches", json=changed, headers=headers).status_code == 409
+        assert _snapshot(replica) == committed
+    finally:
+        replica.engine.close()
+
+
+@pytest.mark.parametrize("supplied_batch_id", [True, False])
+def test_xlsx_row_claim_and_submitted_position_survive_new_postgresql_owner(
+    bridge_database, monkeypatch, supplied_batch_id,
+):
+    db = bridge_database
+    batch_id = str(uuid4())
+    body = {"batch_id": batch_id, "scope": {"tenant_id": TENANT}, "rows": [
+        {"address_raw": "Synthetic sheet zero", "rent_amount": 0, "area_ping": 0,
+         "currency": "USD", "source_id": "submitted.sheet.claim", "source_listing_id": "sheet-zero",
+         "_row_index": 11, "_submitted_row_index": 999},
+        {"address_raw": "", "_row_index": 17},
+        {"address_raw": "Synthetic sheet nullable", "rent_amount": None, "area_ping": None,
+         "currency": "EUR", "source_id": "submitted.sheet.claim", "source_listing_id": None,
+         "_row_index": 21, "_SUBMITTED_ROW_INDEX": 777},
+    ]}
+    if not supplied_batch_id:
+        del body["batch_id"]
+    headers = _headers(key="synthetic-retained-sheet-rows")
+    bundle = _bundle(db, monkeypatch)
+    try:
+        response = _client(bundle).post("/api/v1/intake-batches/xlsx/commit", json=body, headers=headers)
+        assert response.status_code == 202, response.text
+        receipt = response.json()
+        if supplied_batch_id:
+            assert receipt["batch_id"] == batch_id
+        else:
+            assert receipt["batch_id"].startswith("xlsx-commit-")
+            batch_id = receipt["batch_id"]
+        assert (receipt["accepted_count"], receipt["rejected_count"]) == (2, 1)
+        committed = _snapshot(bundle)
+    finally:
+        bundle.engine.close()
+    replica = _bundle(db, monkeypatch)
+    try:
+        client = _client(replica)
+        expected_rows = [
+            {"row_index": 1, "source_row_index": 11, "rent_amount": 0, "area_ping": 0,
+             "currency": "USD", "source_listing_id": "sheet-zero"},
+            {"row_index": 3, "source_row_index": 21, "rent_amount": None, "area_ping": None,
+             "currency": "EUR", "source_listing_id": None},
+        ]
+        for intake_id, expected in zip(receipt["intake_ids"], expected_rows, strict=True):
+            detail = client.get(f"/api/v1/intakes/{intake_id}", headers=headers).json()
+            fields = {field["field_path"]: field for field in detail["fields"]}
+            expected = {**expected, "source_id": "submitted.sheet.claim", "batch_id": batch_id}
+            assert expected.keys() <= fields.keys()
+            assert {name: fields[name]["effective"] for name in expected} == expected
+            assert detail["source_id"] is None and detail["policy_state"] == "ASSISTED_ENTRY_ONLY"
+        replay = client.post("/api/v1/intake-batches/xlsx/commit", json=body, headers=headers)
+        assert replay.status_code == 202 and replay.json() == receipt
+        assert _snapshot(replica) == committed
+    finally:
+        replica.engine.close()
+
+
+@pytest.mark.parametrize("field_path", ["batch_id", "row_index", "source_row_index"])
+def test_batch_provenance_cannot_be_corrected_but_ordinary_field_can(
+    bridge_database, monkeypatch, field_path,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(bundle)
+        submitted = client.post("/api/v1/intake-batches/xlsx/commit", json={
+            "batch_id": str(uuid4()), "scope": {"tenant_id": TENANT}, "rows": [{
+                "address_raw": "Synthetic provenance correction", "floor": "1F", "_row_index": 19,
+            }],
+        }, headers=_headers(key=f"synthetic-provenance-submit-{field_path}"))
+        assert submitted.status_code == 202, submitted.text
+        intake_id = submitted.json()["intake_ids"][0]
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        # Isolate the existing correction state, without claiming parser/source approval.
+        with store.transaction():
+            store.intakes[intake_id]["state"] = "NEEDS_REVIEW"
+            store.intakes[intake_id]["version"] += 1
+            store.flush()
+        before = _snapshot(bundle)
+        before_detail = client.get(f"/api/v1/intakes/{intake_id}", headers=_headers()).json()
+        rejected = client.post(f"/api/v1/intakes/{intake_id}/corrections", json={
+            "field_path": field_path, "corrected_value": "forged batch provenance",
+            "reason": "Synthetic provenance negative", "risk_acknowledged": True,
+        }, headers={**_headers(key=f"synthetic-provenance-reject-{field_path}"), "If-Match": 'W/"2"'})
+        assert rejected.status_code == 422, rejected.text
+        assert _snapshot(bundle) == before
+        assert "Idempotency-Replayed" not in rejected.headers
+        accepted = client.post(f"/api/v1/intakes/{intake_id}/corrections", json={
+            "field_path": "floor", "corrected_value": "2F",
+            "reason": "Synthetic ordinary correction", "risk_acknowledged": True,
+        }, headers={**_headers(key=f"synthetic-ordinary-after-{field_path}"), "If-Match": 'W/"2"'})
+        assert accepted.status_code == 201 and accepted.json()["status"] == "APPLIED", accepted.text
+        detail = client.get(f"/api/v1/intakes/{intake_id}", headers=_headers()).json()
+        fields = {field["field_path"]: field for field in detail["fields"]}
+        assert fields["floor"]["parsed"] == "1F" and fields["floor"]["effective"] == "2F"
+        assert fields[field_path] == next(
+            field for field in before_detail["fields"] if field["field_path"] == field_path
+        )
+        assert detail["source_id"] is None and detail["policy_state"] == "ASSISTED_ENTRY_ONLY"
+    finally:
+        bundle.engine.close()
 
 
 def _synthetic_approved_policy(monkeypatch):
@@ -128,17 +311,69 @@ def _claim_intake_job(bundle, job_id):
     raise AssertionError("Intake job was not claimable")
 
 
-def test_production_operator_submit_reads_and_transfers_same_canonical_workflow(bridge_database, monkeypatch):
+def _seed_historical_submission(
+    bundle, url, *, key="synthetic-operator-submit", linked_job=False, heat_zone_id=None,
+    tenant=TENANT, actor=MANAGER,
+):
+    """Prepare retained Operator data through its existing repository contract.
+
+    No HTTP/service fresh command or native READY result is used for setup.
+    The original bridge owns workflow initialization and the same physical SQL
+    transaction owns the retained row, optional job and actor-bound receipt.
+    """
+    repository = OperatorIntakeWorkflowRepository(
+        bundle.assisted_intake_store, bundle.operator_intake_repository_for_tenant(tenant),
+        tenant, bundle.assisted_intake_workflow_policy,
+    )
+    intake_id, correlation = str(uuid4()), str(uuid4())
+    at = AT.isoformat().replace("+00:00", "Z")
+    actor_key = hashlib.sha256(actor.encode()).hexdigest() + ":" + key
+    record = {
+        "id": intake_id, "tenantId": tenant, "intakeMethod": "URL",
+        "originalUrl": url, "canonicalUrl": url, "heatZoneId": heat_zone_id,
+        "submitter": actor, "submittedBy": actor, "owner": actor,
+        "submittedAt": at, "updatedAt": at, "lastObservedAt": None,
+        "stage": "SUBMITTED" if linked_job else "AWAITING_ASSISTED_ENTRY",
+        "version": 1, "sourceId": "synthetic.retained-source",
+        "policy": "APPROVED_RETRIEVAL" if linked_job else "ASSISTED_ENTRY_ONLY",
+        "correlationId": correlation, "idempotencyKey": key,
+        "parsedFields": {}, "matchResult": None, "auditEvents": [],
+    }
+    with repository.transaction():
+        if linked_job:
+            job, created = bundle.job_queue.enqueue(JobRequest(
+                job_type="assisted-listing-intake", payload={
+                    "intake_id": intake_id, "url": url, "tenant_id": tenant,
+                    "heat_zone_id": heat_zone_id, "actor_role_id": Role.SITE_REVIEWER.value,
+                    "actor_name": actor,
+                }, idempotency_key="intake-submit:" + hashlib.sha256(
+                    f"{tenant}:{actor_key}".encode()).hexdigest(),
+            ), correlation_id=correlation)
+            assert created
+            record["jobId"] = job.job_id
+        repository.save_intake(record)
+        repository.save_idempotency_record(network_listings.IntakeIdempotencyRecord(
+            action="submit_intake", key=actor_key, response=deepcopy(record),
+            actor_subject_id=actor, request_sha256=hashlib.sha256(json.dumps(
+                {"url": url.strip(), "heat_zone_id": heat_zone_id, "async_intake": False},
+                sort_keys=True, separators=(",", ":"), allow_nan=False,
+            ).encode()).hexdigest(),
+        ))
+    return record
+
+
+def test_retained_operator_replay_reads_and_transfers_same_canonical_workflow(bridge_database, monkeypatch):
     db = bridge_database
     bundle = _bundle(db, monkeypatch)
     try:
         client = _client(bundle)
         body = {"url": "https://rent.591.com.tw/bridge-real", "actorName": "spoof@example.invalid"}
         headers = _headers()
-        submitted = client.post(f"{BASE}/intake/submit", json=body, headers=headers)
-        assert submitted.status_code == 200, submitted.text
-        record = submitted.json()
-        iid = record["id"]
+        retained = _seed_historical_submission(bundle, body["url"])
+        iid = retained["id"]
+        read = client.get(f"{BASE}/intake/{iid}", headers=headers)
+        assert read.status_code == 200, read.text
+        record = read.json()
         assert str(UUID(iid)) == iid
         assert record["submittedBy"] == MANAGER
         assert record["submittedAt"] == "2026-10-09T08:30:00Z"
@@ -194,12 +429,61 @@ def test_production_operator_submit_reads_and_transfers_same_canonical_workflow(
         bundle.engine.close()
 
 
-@pytest.mark.parametrize("failure", ["policy", "outbox", "replay"])
-def test_operator_submission_rolls_back_workflow_replay_and_queue(bridge_database, monkeypatch, failure):
-    _synthetic_approved_policy(monkeypatch)
+@pytest.mark.parametrize("surface", ["operator", "v1"])
+def test_retired_fresh_url_leaves_no_legacy_or_native_sql_graph(bridge_database, monkeypatch, surface):
     bundle = _bundle(bridge_database, monkeypatch)
     try:
-        client = _client(bundle, policy=failure != "policy")
+        client = _client(bundle)
+        retained = _seed_historical_submission(bundle, "https://example.invalid/retired-url")
+        # A different key for an existing URL is fresh even when the row is
+        # already readable. No URL-duplicate lookup may turn it into a replay.
+        before = _snapshot(bundle)
+        repository = bundle.operator_intake_repository_for_tenant(TENANT)
+        legacy_before = deepcopy((repository.list_intakes(), repository.list_idempotency_records()))
+
+        def physical_state():
+            tables = ("intake.intakes", "intake.intake_stage_transitions", "intake.source_snapshots",
+                      "identity.match_cases", "expansion.listings", "workflow.jobs", "audit.audit_events",
+                      "workflow.outbox_events", "workflow.assignments", "workflow.assignment_transitions",
+                      "workflow.sla_instances", "workflow.sla_transitions", "workflow.sla_pause_intervals",
+                      "odp_runtime.durable_jobs")
+            with bridge_database.connect() as connection:
+                return {table: sorted(connection.execute("SELECT row_to_json(t) FROM " + table + " t").fetchall(),
+                                      key=lambda row: json.dumps(row, sort_keys=True, default=str))
+                        for table in tables}
+
+        sql_before = physical_state()
+
+        def no_enqueue(*_args, **_kwargs):
+            raise AssertionError("Retired fresh URL cannot enqueue a job")
+
+        monkeypatch.setattr(bundle.job_queue, "enqueue", no_enqueue)
+        path = f"{BASE}/intake/submit" if surface == "operator" else "/api/v1/intakes/url"
+        body = ({"url": retained["originalUrl"]} if surface == "operator" else {
+            "original_url": retained["originalUrl"], "scope": {"tenant_id": TENANT},
+        })
+        response = client.post(path, json=body, headers=_headers(key="synthetic-unrecorded-url"))
+        assert response.status_code == 422, response.text
+        assert response.json() == {"detail": (
+            "LEGACY_URL_CREATE_RETIRED: use POST /api/v1/canonical-intakes "
+            "with an explicit reason and scope"
+        )}
+        assert "Idempotency-Replayed" not in response.headers and "location" not in response.headers
+        assert _snapshot(bundle) == before
+        assert physical_state() == sql_before
+        assert (repository.list_intakes(), repository.list_idempotency_records()) == legacy_before
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("failure", ["policy", "outbox", "replay"])
+def test_retained_preparation_rolls_back_workflow_replay_and_queue(bridge_database, monkeypatch, failure):
+    from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflowUnavailable
+
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        if failure == "policy":
+            bundle = replace(bundle, assisted_intake_workflow_policy=None)
         before = _snapshot(bundle)
         enqueued = []
         original_enqueue = bundle.job_queue.enqueue
@@ -223,13 +507,13 @@ def test_operator_submission_rolls_back_workflow_replay_and_queue(bridge_databas
                 return original(collection, key, value, **kwargs)
 
             monkeypatch.setattr(bundle.assisted_intake_store._store, "put", fail)
-        body = {"url": "https://www.synthetic.example/detail-999.html"}
-        if failure == "policy":
-            response = client.post(f"{BASE}/intake/submit", json=body, headers=_headers())
-            assert response.status_code == 503, response.text
-        else:
-            with pytest.raises(RuntimeError, match="synthetic bridge persistence failure"):
-                client.post(f"{BASE}/intake/submit", json=body, headers=_headers())
+        # The fresh HTTP writer is gone. Preserve rollback proof at the
+        # original retained repository/physical-transaction seam instead of
+        # adding a test-only exception to that retired product boundary.
+        expected = IntakeWorkflowUnavailable if failure == "policy" else RuntimeError
+        message = "Intake workflow policy/calendar is unavailable" if failure == "policy" else "synthetic bridge persistence failure"
+        with pytest.raises(expected, match=message):
+            _seed_historical_submission(bundle, "https://www.synthetic.example/detail-999.html", linked_job=True)
         assert _snapshot(bundle) == before
         assert len(enqueued) == 1
         assert bundle.operator_intake_repository_for_tenant(TENANT).list_intakes() == []
@@ -247,10 +531,9 @@ def test_linked_job_retry_after_restart_is_atomic_and_idempotent(bridge_database
     bundle = _bundle(bridge_database, monkeypatch)
     try:
         client = _client(bundle)
-        submitted = client.post(f"{BASE}/intake/submit", json={"url": "https://example.invalid/approved-double"},
-                                headers=_headers())
-        assert submitted.status_code == 200, submitted.text
-        record = submitted.json()
+        record = _seed_historical_submission(
+            bundle, "https://example.invalid/approved-double", linked_job=True,
+        )
         iid, job_id = record["id"], record["jobId"]
         assert bundle.job_queue.get(job_id).payload["intake_id"] == iid
         store = bundle.assisted_intake_store
@@ -309,14 +592,13 @@ def test_production_worker_failure_is_visible_on_same_canonical_intake(bridge_da
     bundle = _bundle(bridge_database, monkeypatch)
     try:
         client = _client(bundle)
-        submitted = client.post(f"{BASE}/intake/submit", json={"url": "https://example.invalid/no-live-adapter"},
-                                headers=_headers())
-        assert submitted.status_code == 200, submitted.text
-        record = submitted.json()
+        record = _seed_historical_submission(
+            bundle, "https://example.invalid/no-live-adapter", linked_job=True,
+        )
         job = _claim_intake_job(bundle, record["jobId"])
         assert job is not None and job.job_id == record["jobId"]
-        # Synthetic authenticated submission above; production retrieval gate
-        # below. Production HTTP authentication is deliberately not weakened.
+        # Explicit retained work above; production retrieval gate below.
+        # Production HTTP authentication is deliberately not weakened.
         with monkeypatch.context() as production:
             production.setenv("ODP_PRODUCT_MODE", "production")
             production.setenv("EXTERNAL_PROVIDER_MODE", "live")
@@ -335,14 +617,16 @@ def test_production_worker_failure_is_visible_on_same_canonical_intake(bridge_da
         bundle.engine.close()
 
 
-def test_concurrent_submission_replays_one_workflow(bridge_database, monkeypatch):
+def test_concurrent_retained_submission_replays_one_workflow(bridge_database, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
     bundle = _bundle(bridge_database, monkeypatch)
     replica = _bundle(bridge_database, monkeypatch)
     try:
+        retained = _seed_historical_submission(bundle, "https://rent.591.com.tw/concurrent")
         clients = [_client(bundle), _client(replica)]
+        before = _snapshot(bundle)
         barrier = Barrier(2)
         headers = _headers()
 
@@ -355,7 +639,9 @@ def test_concurrent_submission_replays_one_workflow(bridge_database, monkeypatch
             results = list(pool.map(submit, range(2)))
         assert all(result.status_code == 200 for result in results), [r.text for r in results]
         assert results[0].json() == results[1].json()
+        assert results[0].json()["id"] == retained["id"]
         state = _snapshot(bundle)
+        assert state == before
         assert len(state[0]) == len(state[1]) == len(state[2]) == 1
         assert len(bundle.operator_intake_repository_for_tenant(TENANT).list_idempotency_records()) == 1
     finally:
@@ -367,10 +653,7 @@ def test_operator_correction_and_decision_versions_survive_replay(bridge_databas
     bundle = _bundle(bridge_database, monkeypatch)
     try:
         client = _client(bundle)
-        submitted = client.post(f"{BASE}/intake/submit", json={"url": "https://rent.591.com.tw/edits"},
-                                headers=_headers())
-        assert submitted.status_code == 200, submitted.text
-        initial = submitted.json()
+        initial = _seed_historical_submission(bundle, "https://rent.591.com.tw/edits")
         iid = initial["id"]
         correction_body = {"fields": {"floor": "2"}, "reason": "Synthetic correction",
                            "riskSummary": "Synthetic non-identity edit", "riskAcknowledged": True}
@@ -390,7 +673,16 @@ def test_operator_correction_and_decision_versions_survive_replay(bridge_databas
                 conn.execute("INSERT INTO identity.account_roles(account_id,role,granted_by) VALUES (%s,%s,%s)",
                              (APPROVER, role.value, "isolated-synthetic-test"))
         decision_headers = {**_headers(APPROVER, key="synthetic-bridge-decision"),
+                            "If-Match": f'W/"{corrected.json()["version"]}"',
                             "x-roles": "site_reviewer,expansion_user", "x-operator-role": "expansion-manager"}
+        before_stale = _snapshot(bundle)
+        stale = client.post(f"{BASE}/intake/{iid}/decide", json=decision_body, headers={
+            **decision_headers, "If-Match": f'W/"{initial["version"]}"',
+            "Idempotency-Key": "synthetic-bridge-stale-decision",
+        })
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["detail"] == "VERSION_CONFLICT"
+        assert _snapshot(bundle) == before_stale
         decided = client.post(f"{BASE}/intake/{iid}/decide", json=decision_body, headers=decision_headers)
         assert decided.status_code == 200, decided.text
         assert decided.json()["version"] == 3 and decided.json()["stage"] == "FAILED"
@@ -414,10 +706,7 @@ def test_parent_authorization_lock_serializes_v1_owner_change(bridge_database, m
     bundle = _bundle(bridge_database, monkeypatch)
     replica = _bundle(bridge_database, monkeypatch)
     try:
-        submitted = _client(bundle).post(f"{BASE}/intake/submit", json={"url": "https://rent.591.com.tw/locked"},
-                                         headers=_headers())
-        assert submitted.status_code == 200, submitted.text
-        record = submitted.json()
+        record = _seed_historical_submission(bundle, "https://rent.591.com.tw/locked")
         iid = record["id"]
         repo = OperatorIntakeWorkflowRepository(bundle.assisted_intake_store,
             bundle.operator_intake_repository_for_tenant(TENANT), TENANT, bundle.assisted_intake_workflow_policy)
@@ -469,10 +758,9 @@ def test_stale_worker_cannot_publish_after_job_fence_changes(bridge_database, mo
     bundle = _bundle(bridge_database, monkeypatch)
     try:
         client = _client(bundle)
-        submitted = client.post(f"{BASE}/intake/submit", json={"url": "https://example.invalid/fence-double"},
-                                headers=_headers())
-        assert submitted.status_code == 200, submitted.text
-        record = submitted.json()
+        record = _seed_historical_submission(
+            bundle, "https://example.invalid/fence-double", linked_job=True,
+        )
         job = _claim_intake_job(bundle, record["jobId"])
         before = _snapshot(bundle)
 
@@ -480,7 +768,10 @@ def test_stale_worker_cannot_publish_after_job_fence_changes(bridge_database, mo
             # Represent another claimant acquiring the lease while MATCHING
             # was computing. The Intake version itself has not changed.
             bundle.engine.execute("UPDATE durable_jobs SET fence_token=fence_token+1 WHERE job_id=?", (job.job_id,))
-            return SimpleNamespace(outcome="NEW", to_dict=lambda: {"outcome": "NEW"})
+            return assisted_intake.MatchResult(
+                outcome="NEW", confidence=1.0, target_listing_id=None,
+                signals=(), summary="Synthetic new listing after lease change",
+            )
 
         monkeypatch.setattr(assisted_intake, "match_listing", match)
         with pytest.raises(JobFenceRejectedError):

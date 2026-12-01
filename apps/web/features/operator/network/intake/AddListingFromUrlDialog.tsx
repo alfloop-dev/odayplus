@@ -4,6 +4,7 @@ import React, { useMemo, useRef, useState } from "react";
 import styles from "./intake.module.css";
 import { IntakeDialogShell } from "./IntakeDialogShell";
 import type { IntakeApiError } from "./intakeClient";
+import type { NativeIntakeScope } from "@oday-plus/openapi-client";
 
 // "Dialog 從網址新增物件" (UX-SCR-EXP-003A).
 //
@@ -24,36 +25,30 @@ const URL_HINT = "請確認網址格式（需為 http(s):// 開頭的完整物�
 
 export function AddListingFromUrlDialog({
   busy,
-  defaultHeatZoneId,
   error,
-  heatZoneOptions = { state: "loading", options: [] },
   onClose,
-  onOpenExisting,
   onSubmit,
   submitterLabel,
+  canonicalScopes,
+  locked = false,
+  errorContent,
 }: {
   busy: boolean;
-  defaultHeatZoneId?: string;
   error: IntakeApiError | null;
-  heatZoneOptions?: IntakeHeatZoneOptions;
   onClose: () => void;
-  onOpenExisting?: (intakeId: string) => void;
-  onSubmit: (input: { url: string; heatZoneId: string }) => void | Promise<void>;
+  onSubmit: (input: { url: string; reason: string; scope: NativeIntakeScope }) => void | Promise<void>;
   submitterLabel: string;
+  canonicalScopes: ReadonlyArray<{ label: string; scope: NativeIntakeScope }>;
+  locked?: boolean;
+  errorContent?: React.ReactNode;
 }) {
   const [url, setUrl] = useState("");
-  const [heatZoneId, setHeatZoneId] = useState(defaultHeatZoneId ?? "");
   const [localError, setLocalError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [reason, setReason] = useState("");
+  const [scopeIndex, setScopeIndex] = useState("");
   const submitLock = useRef(false);
 
-  // Only the current authenticated Network read supplies selectable zones.
-  // A stale/default ID is not a usable option after a failed or empty read.
-  const availableZones = heatZoneOptions.state === "ready" ? heatZoneOptions.options : [];
-  const selectedZone = availableZones.some((zone) => zone.id === heatZoneId) ? heatZoneId : "";
-  const zoneNote = heatZoneOptions.state === "loading" ? "區域選項載入中，可不指定區域送件。"
-    : heatZoneOptions.state === "error" ? "區域選項暫時無法取得，可不指定區域送件。"
-      : availableZones.length === 0 ? "目前沒有可選區域，可不指定區域送件。" : null;
   const trimmed = url.trim();
   const looksValid = useMemo(() => isHttpUrl(trimmed), [trimmed]);
 
@@ -70,11 +65,15 @@ export function AddListingFromUrlDialog({
       setLocalError(URL_HINT);
       return;
     }
+    if (reason.trim().length < 3 || !canonicalScopes[Number(scopeIndex)] || scopeIndex === "") {
+      setLocalError("請選取正式收件範圍，並填寫至少三字的送件原因。");
+      return;
+    }
     setLocalError(null);
     submitLock.current = true;
     setSubmitting(true);
     try {
-      await onSubmit({ url: trimmed, heatZoneId: selectedZone });
+      await onSubmit({ url: trimmed, reason: reason.trim(), scope: canonicalScopes[Number(scopeIndex)].scope });
     } finally {
       submitLock.current = false;
       setSubmitting(false);
@@ -82,22 +81,20 @@ export function AddListingFromUrlDialog({
   }
 
   const shownError = localError ?? error?.summary ?? null;
-  const isExactDuplicate = error?.code === "ODP-INTAKE-CONFLICT" || (error?.summary ?? "").includes("已存在");
-  const existingIntakeId = isExactDuplicate
-    ? /\b(IN-[A-Za-z0-9-]+)\b/.exec(error?.summary ?? "")?.[1] ?? null
-    : null;
 
   return (
     <IntakeDialogShell
       ariaLabel="從網址新增物件"
       onClose={onClose}
+      dismissible={!busy && !submitting}
+      stacked
       screenLabel="Dialog 從網址新增物件"
       testId="intake-add-dialog"
     >
       <div className={styles.dialogHead}>
         <span className={styles.dialogTitle}>從網址新增物件</span>
         <span className={styles.screenBadge}>UX-SCR-EXP-003A</span>
-        <button aria-label="關閉" className={styles.dialogClose} onClick={onClose} type="button">
+        <button aria-label="關閉" disabled={busy || submitting} className={styles.dialogClose} onClick={onClose} type="button">
           ×
         </button>
       </div>
@@ -112,6 +109,7 @@ export function AddListingFromUrlDialog({
             data-autofocus
             data-testid="intake-url-input"
             id="intake-url"
+            disabled={busy || submitting || locked}
             onChange={(event) => setUrl(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter") void handleSubmit();
@@ -143,24 +141,10 @@ export function AddListingFromUrlDialog({
 
         <div className={styles.grid2}>
           <div>
-            <label className={styles.fieldLabel} htmlFor="intake-area">
-              HeatZone／指定區域（選填）
-            </label>
-            <select
-              className={styles.select}
-              aria-describedby={zoneNote ? "intake-area-note" : undefined}
-              data-testid="intake-area-select"
-              disabled={heatZoneOptions.state !== "ready" || availableZones.length === 0}
-              id="intake-area"
-              onChange={(event) => setHeatZoneId(event.target.value)}
-              value={selectedZone}
-            >
-              <option value="">未指定</option>
-              {availableZones.map((option) => (
-                <option key={option.id} value={option.id}>{option.label}</option>
-              ))}
-            </select>
-            {zoneNote ? <small className={styles.metaValue} data-testid="intake-area-note" id="intake-area-note" role="status">{zoneNote}</small> : null}
+            <label className={styles.fieldLabel}>正式收件範圍<select className={styles.select}
+              disabled={busy || submitting || locked} value={scopeIndex} onChange={(event) => setScopeIndex(event.target.value)}>
+              <option value="">請明確選取範圍</option>{canonicalScopes.map((option, index) => <option key={index} value={index}>{option.label}</option>)}
+            </select></label>
           </div>
           <div>
             <span className={styles.fieldLabel}>送件人</span>
@@ -170,28 +154,15 @@ export function AddListingFromUrlDialog({
           </div>
         </div>
 
+        <label className={styles.fieldLabel}>送件原因<textarea className={styles.textarea}
+          disabled={busy || submitting || locked} maxLength={4000} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
+
         <div className={styles.noteBox} data-testid="intake-process-note">
-          送出後：識別檢查（相同 URL 直接指向既有紀錄）→ 來源政策判定 →
-          已核准來源才擷取解析 → 與既有物件比對。疑似重複不會自動合併；追蹤參數會正規化，
+          提交回執僅表示已收件，後續處理以重新讀取為準。來源政策由伺服器判定，
+          已核准來源才擷取解析並與既有物件比對。疑似重複不會自動合併；追蹤參數會正規化，
           原始 URL 保留為證據。你可以先離開，稍後從收件佇列回到此紀錄。
           系統僅進行使用者提交之單頁擷取或已核准推送，絕不進行定期爬取或要求提供 credentials。
         </div>
-
-        {isExactDuplicate ? (
-          <div className={styles.warnNote} data-testid="intake-exact-duplicate-intercept" role="alert">
-            ⚡ 識別檢查攔截：此網址已被收錄。系統已提供短路徑可直接導向既有物件紀錄。
-            {existingIntakeId && onOpenExisting ? (
-              <button
-                className={styles.secondaryButton}
-                data-testid="intake-open-existing"
-                onClick={() => onOpenExisting(existingIntakeId)}
-                type="button"
-              >
-                開啟既有收件 {existingIntakeId}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
 
         {shownError ? (
           <div className={styles.errorPanel} data-testid="intake-add-error" role="alert">
@@ -208,10 +179,11 @@ export function AddListingFromUrlDialog({
             ) : null}
           </div>
         ) : null}
+        {errorContent}
       </div>
 
       <div className={styles.dialogFooter}>
-        <button className={styles.secondaryButton} onClick={onClose} type="button">
+        <button className={styles.secondaryButton} disabled={busy || submitting} onClick={onClose} type="button">
           取消
         </button>
         <button
@@ -221,7 +193,7 @@ export function AddListingFromUrlDialog({
           onClick={() => void handleSubmit()}
           type="button"
         >
-          {busy || submitting ? "送出中…（防止重複送出）" : "送出 URL"}
+          {busy || submitting ? "送出中…（防止重複送出）" : locked ? "重試同一請求" : "送出 URL"}
         </button>
       </div>
     </IntakeDialogShell>

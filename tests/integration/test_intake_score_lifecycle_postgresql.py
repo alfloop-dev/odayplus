@@ -14,11 +14,14 @@ from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
+from apps.api.oday_api.main import create_app
 from models.shared_ml.production_runtime import ProductionModelInputError
 from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+from shared.infrastructure.persistence.assisted_listing_intake import _STATE_COLLECTIONS
 from shared.jobs.queue import JobDeliveryState, JobFenceRejectedError, JobRequest, JobStatus
-from tests.intake_registry_fixture import TENANT
+from tests.intake_registry_fixture import OWNER, TENANT
 from tests.integration.test_intake_registry_calendar_postgresql import _bundle
 from tests.integration.test_intake_score_delivery_postgresql import (
     _approved_score,
@@ -32,6 +35,10 @@ from tests.integration.test_intake_score_delivery_postgresql import (
 )
 from tests.integration.test_intake_score_delivery_postgresql import (
     explicit_local_signing_key as explicit_local_signing_key,
+)
+from tests.integration.test_operator_intake_workflow_postgresql import (
+    _headers,
+    _snapshot,
 )
 from tests.integration.test_operator_intake_workflow_postgresql import (
     bridge_database as bridge_database,
@@ -75,6 +82,91 @@ def _claim_all_other_jobs(bundle, score_job_id):
         assert job.job_type in {"canonical-audit-delivery", "synthetic-other-ready"}
         claimed.append(job)
     raise AssertionError("Synthetic fixture unexpectedly produced unbounded other jobs")
+
+
+def test_generic_intake_score_job_read_masks_inputs_and_refuses_unversioned_retry(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        versioned = _promotion_client(bundle)
+        _, _, receipt = _approved_score(bridge_database, bundle, versioned)
+        job_id = receipt["site_score_job_id"]
+        client = TestClient(create_app(persistence=bundle))
+        canonical = versioned.get(f"/api/v1/jobs/{job_id}/receipt", headers=_reviewer_headers())
+        assert canonical.status_code == 200, canonical.text
+        expected = {key: value for key, value in canonical.json().items() if value is not None}
+        before, physical, delivery = _snapshot(bundle), _physical(bridge_database, job_id), bundle.job_queue.get(job_id).to_dict()
+        assert physical["payload"]["admission"], "Use a real queued admission graph, not an empty masking fixture"
+        token = delivery["payload"]["attempt_token"]
+        for prefix in ("/jobs", "/api/v1/jobs"):
+            response = client.get(f"{prefix}/{job_id}", headers=_reviewer_headers())
+            assert response.status_code == 200, response.text
+            assert response.json() == expected
+            assert set(response.json()) == {"job_id", "status", "checkpoint", "attempt", "version", "correlation_id"}
+            assert token not in response.text
+            # This generic command must not bypass the existing versioned
+            # checkpoint command's actor/version/fence/retry-budget contract.
+            retry = client.post(f"{prefix}/{job_id}/retries", headers=_reviewer_headers())
+            assert retry.status_code == 400, retry.text
+            assert retry.json()["detail"]["code"] == "JOB_TYPE_NOT_SUPPORTED"
+        for headers, expected_status in (
+            ({}, 401),
+            (_headers(OWNER), 403),
+            ({**_reviewer_headers(), "x-region-ids": "synthetic-other-region"}, 403),
+            (_headers(tenant=str(uuid4())), 404),
+        ):
+            for prefix in ("/jobs", "/api/v1/jobs"):
+                for method, path in ((client.get, f"{prefix}/{job_id}"), (client.post, f"{prefix}/{job_id}/retries")):
+                    denied = method(path, headers=headers)
+                    assert denied.status_code == expected_status, denied.text
+                    assert token not in denied.text
+        assert _snapshot(bundle) == before
+        assert _physical(bridge_database, job_id) == physical
+        assert bundle.job_queue.get(job_id).to_dict() == delivery
+        _assert_no_result(bundle, receipt["candidate_site_id"])
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("binding", ["intake_tenant", "promotion_tenant", "promotion_intake", "promotion_candidate", "promotion_job"])
+def test_generic_intake_score_job_refuses_broken_canonical_parents(bridge_database, monkeypatch, binding):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        _, _, receipt = _approved_score(bridge_database, bundle, _promotion_client(bundle))
+        job_id = receipt["site_score_job_id"]
+        client = TestClient(create_app(persistence=bundle))
+        assert client.get(f"/api/v1/jobs/{job_id}", headers=_reviewer_headers()).status_code == 200
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        collection = "intakes" if binding == "intake_tenant" else "promotions"
+        parent_id = receipt["intake_id" if collection == "intakes" else "promotion_decision_id"]
+        corrupted = deepcopy(getattr(store, collection)[parent_id])
+        if binding == "intake_tenant":
+            corrupted["scope"]["tenant_id"] = str(uuid4())
+        else:
+            field = {"promotion_tenant": "tenant_id", "promotion_intake": "intake_id",
+                     "promotion_candidate": "candidate_site_id", "promotion_job": "site_score_job_id"}[binding]
+            corrupted[field] = str(uuid4())
+        # Inject persisted corruption below the normal write boundary. A normal
+        # flush correctly rejects a cross-tenant receipt before job readers run;
+        # this test independently exercises their existing parent-binding guard.
+        with store.transaction():
+            store._store.put(
+                _STATE_COLLECTIONS[collection], f"{TENANT}:{parent_id}",
+                store._wrap(TENANT, parent_id, corrupted),
+            )
+        store.refresh(TENANT)
+        before, physical, delivery = _snapshot(bundle), _physical(bridge_database, job_id), bundle.job_queue.get(job_id).to_dict()
+        for prefix in ("/jobs", "/api/v1/jobs"):
+            for method, path in ((client.get, f"{prefix}/{job_id}"), (client.post, f"{prefix}/{job_id}/retries")):
+                response = method(path, headers=_reviewer_headers())
+                assert response.status_code == 403, response.text
+                assert "SITESCORE_PARENT_BINDING_DENIED" in response.text
+        assert _snapshot(bundle) == before
+        assert _physical(bridge_database, job_id) == physical
+        assert bundle.job_queue.get(job_id).to_dict() == delivery
+        _assert_no_result(bundle, receipt["candidate_site_id"])
+    finally:
+        bundle.engine.close()
 
 
 def test_worker_acceptance_is_committed_before_inference_finishes(bridge_database, monkeypatch):
@@ -835,4 +927,204 @@ def test_metadata_lock_wait_past_lease_cannot_publish_score(bridge_database, mon
         assert _promotion(bundle, receipt["promotion_decision_id"])["status"] == "COMPLETED"
     finally:
         finish_inference.set()
+        bundle.engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Native SQL Score Acceptance, Fault Rollback & Lifecycle Tests (Synthetic)
+# ---------------------------------------------------------------------------
+
+
+def test_native_sql_worker_acceptance_commits_before_inference_finishes(intake_db, tmp_path):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from tests.integration.test_intake_score_delivery_postgresql import _approve_native_score
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _claim_native_score_job,
+        _native_bundle,
+    )
+
+    entered, release = Event(), Event()
+
+    class BlockingRuntime(RecordingRuntime):
+        def infer(self, **kwargs):
+            entered.set()
+            assert release.wait(30), "Synthetic model barrier must release"
+            return super().infer(**kwargs)
+
+    worm_dir = tmp_path / "synthetic-native-lifecycle-accept"
+    bundle = _native_bundle(intake_db, worm_dir)
+    observer = None
+    try:
+        _, receipt = _approve_native_score(intake_db, bundle)
+        job_id = receipt["site_score_job_id"]
+        promo_id = receipt["promotion_decision_id"]
+        candidate_id = receipt["candidate_site_id"]
+        assert bundle.canonical_intakes().get_promotion(TENANT, promo_id)["status"] == "SCORE_QUEUED"
+        claimed = _claim_native_score_job(bundle, job_id)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(handle_intake_score, claimed, bundle, model_runtime=BlockingRuntime())
+            try:
+                assert entered.wait(30), "Worker never entered external inference"
+                observer = _native_bundle(intake_db, worm_dir)
+                promo = observer.canonical_intakes().get_promotion(TENANT, promo_id)
+                assert promo["status"] == "COMPLETED"
+                running = _physical(intake_db, job_id)
+                assert running["status"] == "RUNNING"
+                acceptance = running["payload"]["worker_acceptance"]
+                assert acceptance["promotion_decision_id"] == promo_id
+                assert acceptance["promotion_version"] == promo["version"]
+                assert acceptance["audit_event_id"] == promo["audit_event_id"]
+                assert observer._scoped_repository("sitescore_repository", TENANT).history(candidate_id) == []
+            finally:
+                release.set()
+                future.result(timeout=30)
+        assert _physical(intake_db, job_id)["status"] == "SUCCEEDED"
+    finally:
+        release.set()
+        if observer is not None:
+            observer.engine.close()
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("fault", ["completion_outbox", "acceptance_audit"])
+def test_native_sql_acceptance_write_fault_rolls_back_checkpoint(intake_db, tmp_path, monkeypatch, fault):
+    from modules.listing.application.intake_score_delivery import IntakeScoreJobRepository
+    from tests.integration.test_intake_score_delivery_postgresql import _approve_native_score
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _claim_native_score_job,
+        _native_bundle,
+    )
+
+    worm_dir = tmp_path / f"synthetic-native-accept-fault-{fault}"
+    bundle = _native_bundle(intake_db, worm_dir)
+    try:
+        _, receipt = _approve_native_score(intake_db, bundle)
+        job_id = receipt["site_score_job_id"]
+        promo_id = receipt["promotion_decision_id"]
+        claimed = _claim_native_score_job(bundle, job_id)
+        jobs = IntakeScoreJobRepository(bundle)
+        before_job = _physical(intake_db, job_id)
+        before_promo = bundle.canonical_intakes().get_promotion(TENANT, promo_id)
+
+        graph = jobs._native_graph()
+        monkeypatch.setattr(jobs, "_native_graph", lambda: graph)
+        if fault == "completion_outbox":
+            orig_outbox = graph._outbox
+
+            def fail_outbox(event):
+                orig_outbox(event)
+                if event.event_type == "candidate.promotion_completed":
+                    raise RuntimeError("Synthetic native acceptance outbox fault")
+
+            monkeypatch.setattr(graph, "_outbox", fail_outbox)
+        else:
+            orig_audit = graph.audit_sink.persist
+
+            def fail_audit(event, scope):
+                res = orig_audit(event, scope)
+                if event.get("action") == "candidate.promotion_completed":
+                    raise RuntimeError("Synthetic native acceptance audit fault")
+                return res
+
+            monkeypatch.setattr(graph.audit_sink, "persist", fail_audit)
+
+        with pytest.raises(RuntimeError, match="Synthetic native acceptance"):
+            jobs.begin_attempt(claimed)
+        assert _physical(intake_db, job_id) == before_job
+        assert bundle.canonical_intakes().get_promotion(TENANT, promo_id) == before_promo
+    finally:
+        bundle.engine.close()
+
+
+def test_native_sql_transient_retry_and_dead_letter_preserve_completed_promotion(intake_db, tmp_path):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from tests.integration.test_intake_score_delivery_postgresql import _approve_native_score
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _claim_native_score_job,
+        _native_bundle,
+    )
+
+    class TimeoutRuntime(RecordingRuntime):
+        def infer(self, **kwargs):
+            self.calls.append(kwargs)
+            raise TimeoutError("Synthetic native transient timeout")
+
+    bundle = _native_bundle(intake_db, tmp_path / "synthetic-native-deadletter")
+    try:
+        _, receipt = _approve_native_score(intake_db, bundle)
+        job_id = receipt["site_score_job_id"]
+        promo_id = receipt["promotion_decision_id"]
+        runtime = TimeoutRuntime()
+        accepted_promo = None
+        for index in range(5):
+            if index:
+                _make_retry_due(intake_db, job_id)
+            handle_intake_score(_claim_native_score_job(bundle, job_id), bundle, model_runtime=runtime)
+            row = _physical(intake_db, job_id)
+            assert row["attempt"] == index + 1
+            promo = bundle.canonical_intakes().get_promotion(TENANT, promo_id)
+            assert promo["status"] == "COMPLETED"
+            if accepted_promo is None:
+                accepted_promo = deepcopy(promo)
+            assert promo == accepted_promo
+            if index < 4:
+                assert row["status"] == "RETRYING"
+        assert len(runtime.calls) == 5
+        assert row["status"] == "DEAD_LETTER" and row["dead_lettered_at"] is not None
+        delivery = bundle.job_queue.get(job_id)
+        assert delivery.status == JobStatus.FAILED and delivery.delivery_state == JobDeliveryState.DEAD_LETTER
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            assert conn.execute(
+                "SELECT count(*) FROM workflow.outbox_events WHERE tenant_id=%s AND event_type='job.dead_lettered'",
+                (TENANT,),
+            ).fetchone()[0] == 1
+            assert conn.execute(
+                "SELECT count(*) FROM workflow.outbox_events WHERE tenant_id=%s AND event_type='candidate.promotion_completed'",
+                (TENANT,),
+            ).fetchone()[0] == 1
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("binding", ["missing", "promotion_version", "unrelated_audit", "accepted_at_future"])
+def test_native_sql_corrupted_acceptance_rejected_before_result_persistence(intake_db, tmp_path, binding):
+    from modules.listing.application.intake_score_delivery import IntakeScoreJobRepository
+    from tests.integration.test_intake_score_delivery_postgresql import _approve_native_score
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _claim_native_score_job,
+        _native_bundle,
+    )
+
+    bundle = _native_bundle(intake_db, tmp_path / f"synthetic-native-corrupt-{binding}")
+    try:
+        _, receipt = _approve_native_score(intake_db, bundle)
+        job_id = receipt["site_score_job_id"]
+        claimed = _claim_native_score_job(bundle, job_id)
+        jobs = IntakeScoreJobRepository(bundle)
+        attempt = jobs.begin_attempt(claimed)
+        assert attempt is not None
+        current = _physical(intake_db, job_id)
+        payload = deepcopy(current["payload"])
+        if binding == "missing":
+            del payload["worker_acceptance"]
+        elif binding == "promotion_version":
+            payload["worker_acceptance"]["promotion_version"] += 1
+        elif binding == "unrelated_audit":
+            payload["worker_acceptance"]["audit_event_id"] = receipt["audit_event_id"]
+        else:
+            payload["worker_acceptance"]["accepted_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+        with intake_db.connect() as conn:
+            conn.execute(
+                "UPDATE workflow.jobs SET payload=%s::jsonb WHERE job_id=%s",
+                (json.dumps(payload), job_id),
+            )
+        with pytest.raises(JobFenceRejectedError):
+            jobs.commit_success(
+                claimed,
+                attempt,
+                lambda: (_ for _ in ()).throw(AssertionError("Corrupted native acceptance reached persistence")),
+            )
+        assert bundle._scoped_repository("sitescore_repository", TENANT).history(receipt["candidate_site_id"]) == []
+    finally:
         bundle.engine.close()

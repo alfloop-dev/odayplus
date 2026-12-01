@@ -50,6 +50,7 @@ JOB_ENVIRONMENT_BINDINGS = {
     "admission": (DEPLOY_ENVIRONMENT, "admission"),
     "deploy": (DEPLOY_ENVIRONMENT, "deploy"),
     "staging_closeout": ("staging", "staging"),
+    "staging_retained_cleanup": ("staging", "staging"),
 }
 
 # The one job that must stay unbound: binding it would put a deploy approval in
@@ -565,7 +566,7 @@ def test_the_excluded_dumps_are_the_files_the_deploy_script_actually_writes(
 # is what stops E from carrying anything but evidence.
 ADMISSION_EVENT_SHA_EXPRESSION = "${{ github.sha }}"
 CANDIDATE_SHA_EXPRESSION = "${{ inputs.release_sha }}"
-POLICY_SHA_EXPRESSION = "${{ inputs.phase == 'auto' && github.sha || inputs.release_sha }}"
+POLICY_SHA_EXPRESSION = "${{ (inputs.phase == 'auto' || inputs.phase == 'cleanup') && github.sha || inputs.release_sha }}"
 
 
 def test_all_checkout_steps_bind_to_an_exact_commit_expression() -> None:
@@ -610,7 +611,9 @@ def test_admission_checks_out_the_dispatch_event_sha_and_proves_it() -> None:
     jobs = _release_jobs()
     steps = _job_steps(jobs["admission"])
 
-    checkout = steps[0]
+    # Only the checkout boundary's Git preflight may precede the checkout.
+    checkout = steps[1]
+    assert steps[0].get("name") == "Require sparse-capable Git before checkout"
     assert str(checkout.get("uses", "")).startswith("actions/checkout@")
     assert checkout["with"]["ref"] == ADMISSION_EVENT_SHA_EXPRESSION
     assert checkout["with"]["fetch-depth"] == 0, (
@@ -1009,7 +1012,7 @@ def test_staging_uses_release_scoped_remote_backend_and_persists_recovery_sideca
     assert "${STAGING_BACKEND_PREFIX}" in create_run
     assert "${RUNNER_TEMP}" not in create_run
     persist = next(step for step in deploy_steps if step.get("name") == "Persist staging recovery bundle to protected recovery storage")
-    assert "gcloud storage cp" in str(persist["run"])
+    assert "staging_lifecycle.py persist-recovery" in str(persist["run"])
     assert "STAGING_BUNDLE_URI" in str(persist["run"])
 
     closeout = parsed["jobs"]["staging_closeout"]
@@ -1019,6 +1022,54 @@ def test_staging_uses_release_scoped_remote_backend_and_persists_recovery_sideca
     assert "verify_watch_window_receipt" in closeout_run
     assert "ODP_PRODUCTION_WATCH_CLOSEOUT_URI" in closeout_run
     assert "MANIFEST_DIGEST" in closeout_run
+
+
+def test_every_staging_lifecycle_job_installs_the_ci_pinned_terraform_first() -> None:
+    """staging_lifecycle.py shells out to `terraform`; hosted runners do not ship it.
+
+    Runtime Release run 41387164145 died on `FileNotFoundError: 'terraform'`
+    in the staging create step because no job installed it. Every job that
+    invokes the lifecycle must install the same Terraform that ci.yml tests
+    the module with, before the first invocation, under the same gate, with
+    the wrapper off because the lifecycle parses `terraform output -json`.
+    """
+    jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    ci_jobs = yaml.safe_load((WORKFLOW_DIR / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    ci_pins = [
+        str(step.get("with", {}).get("terraform_version", ""))
+        for job in ci_jobs.values()
+        for step in _job_steps(job)
+        if str(step.get("uses", "")).startswith("hashicorp/setup-terraform")
+    ]
+    assert len(ci_pins) == 1 and ci_pins[0]
+
+    lifecycle_jobs = {
+        job_id: job
+        for job_id, job in jobs.items()
+        if any("staging_lifecycle.py" in str(step.get("run", "")) for step in _job_steps(job))
+    }
+    assert set(lifecycle_jobs) == {"deploy", "staging_closeout", "staging_retained_cleanup"}
+
+    for job_id, job in lifecycle_jobs.items():
+        steps = _job_steps(job)
+        setups = [
+            index
+            for index, step in enumerate(steps)
+            if str(step.get("uses", "")).startswith("hashicorp/setup-terraform")
+        ]
+        assert len(setups) == 1, f"{job_id} must install terraform exactly once"
+        setup = steps[setups[0]]
+        assert str(setup["with"]["terraform_version"]) == ci_pins[0]
+        assert setup["with"]["terraform_wrapper"] is False
+        first_lifecycle = next(
+            index for index, step in enumerate(steps) if "staging_lifecycle.py" in str(step.get("run", ""))
+        )
+        assert setups[0] < first_lifecycle, f"{job_id} invokes the lifecycle before terraform exists"
+        lifecycle_gate = steps[first_lifecycle].get("if")
+        if lifecycle_gate == "${{ inputs.environment == 'staging' }}":
+            assert setup.get("if") == lifecycle_gate
+        else:
+            assert setup.get("if") is None
 
 
 def test_staging_recovery_bundle_storage_boundary_contract() -> None:
@@ -1045,13 +1096,23 @@ def test_staging_recovery_bundle_storage_boundary_contract() -> None:
         step for step in deploy_steps if step.get("name") == "Persist staging recovery bundle to protected recovery storage"
     )
     assert persist_create.get("if") == "${{ success() && inputs.environment == 'staging' }}"
-    assert 'gcloud storage cp "${STAGING_OUTPUTS_FILE}" "${STAGING_BUNDLE_URI}/staging-terraform-outputs.json"' in str(persist_create["run"])
+    assert '--outputs-file "${STAGING_OUTPUTS_FILE}"' in str(persist_create["run"])
+    assert '--receipt "${RELEASE_RECEIPT_DIR}/staging-recovery-create.json"' in str(persist_create["run"])
 
     persist_hold = next(
         step for step in deploy_steps if step.get("name") == "Persist staging hold state to protected recovery storage"
     )
     assert persist_hold.get("if") == "${{ always() && inputs.environment == 'staging' }}"
-    assert 'gcloud storage cp "${sidecar}" "${STAGING_BUNDLE_URI}/$(basename "${sidecar}")"' in str(persist_hold["run"])
+    # The recovery bucket's retention policy forbids overwriting the
+    # create-time sidecar, so each run's hold state gets its own object name.
+    assert "staging_lifecycle.py persist-recovery" in str(persist_hold["run"])
+    assert '--run-attempt "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"' in str(persist_hold["run"])
+    assert '--create-receipt "${RELEASE_RECEIPT_DIR}/staging-recovery-create.json"' in str(persist_hold["run"])
+    assert '--receipt "${RELEASE_RECEIPT_DIR}/staging-recovery-final.json"' in str(persist_hold["run"])
+    for step in (persist_create, persist_hold):
+        assert '--candidate-sha "${ODAY_RELEASE_SHA}"' in str(step["run"])
+        assert '--manifest-digest "${MANIFEST_DIGEST}"' in str(step["run"])
+        assert '--run-attempt "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"' in str(step["run"])
 
     # 3. closeout job environment exports and path preparation checks
     closeout_job = parsed["jobs"]["staging_closeout"]
@@ -1177,7 +1238,13 @@ def test_build_once_job_exists_and_precedes_deploy() -> None:
         f"inputs.{name} == ''" in build_if
         for name in ("api_image", "web_image", "worker_image", "scheduler_image")
     )
-    assert "gcloud artifacts docker images describe" in "\n".join(build_runs)
+    build_text = "\n".join(build_runs)
+    assert "source product_ops/deployment/cloud_run_release_traffic.sh" in build_text
+    assert "resolve_image_digest()" not in build_text
+    assert "resolve_image_digest" in build_text
+    assert "gcloud artifacts docker images describe" in (
+        ROOT / "product_ops/deployment/cloud_run_release_traffic.sh"
+    ).read_text(encoding="utf-8")
     assert "GITHUB_OUTPUT" in "\n".join(build_runs)
     assert set(jobs["build"]["outputs"]) == {
         "api_image",
@@ -1328,10 +1395,19 @@ def test_deploy_script_production_refuses_the_tag_build_path(
         "ODP_AUTH_MODE": "local",
         "ODP_PROD_DEPLOY_URL": "https://web.example.test",
         "ODP_PROD_API_URL": "https://api.example.test",
+        "ODP_INTAKE_CURSOR_SIGNING_KEY_SECRET": "oday-prod-intake-cursor-signing-key:1",
+        # Production refuses to deploy below two warm instances.
+        "ODP_CLOUD_RUN_MIN_INSTANCES": "2",
         "GCP_PROJECT": "project-under-test",
         "GCP_REGION": "asia-east1",
         "GCP_AR_REPO": "runtime",
     }
+    if deploy_environment in {"prod", "production"}:
+        env.update(
+            ODP_PROD_VPC_NETWORK="oday-prod-vpc",
+            ODP_PROD_VPC_SUBNETWORK="oday-prod-asia-east1",
+            ODP_CLOUD_RUN_VPC_EGRESS="all-traffic",
+        )
     for name in ("API_IMAGE", "WEB_IMAGE", "WORKER_IMAGE", "SCHEDULER_IMAGE"):
         # The environment's own registry: production refuses any other one.
         image = f"asia-east1-docker.pkg.dev/project-under-test/runtime/{name.lower()}"
@@ -1373,6 +1449,7 @@ def test_deploy_script_applies_optional_vpc_network_args_to_every_cloud_run_targ
     script = _deploy_script_text()
     network_args = '"${CLOUD_RUN_NETWORK_ARGS[@]}"'
     targets = (
+        'gcloud run jobs create "${job}"',
         'gcloud run jobs deploy "${MIGRATION_CANDIDATE_JOB}"',
         'gcloud run deploy "${API_SERVICE}"',
         'gcloud run jobs deploy "${SCHEDULER_CANDIDATE_JOB}"',
@@ -1491,8 +1568,35 @@ def test_deploy_job_passes_the_production_live_e2e_origins_from_the_bound_enviro
     assert deploy_env["ODP_DEPLOY_ENV"] == "${{ inputs.environment }}"
     assert deploy_env["ODP_PROD_DEPLOY_URL"] == "${{ vars.ODP_PROD_DEPLOY_URL }}"
     assert deploy_env["ODP_PROD_API_URL"] == "${{ vars.ODP_PROD_API_URL }}"
+    assert deploy_env["ODP_PROD_API_INVOKER_GROUP"] == "${{ vars.ODP_PROD_API_INVOKER_GROUP }}"
+    assert deploy_env["ODP_INTAKE_CURSOR_SIGNING_KEY_SECRET"] == "${{ vars.ODP_INTAKE_CURSOR_SIGNING_KEY_SECRET }}"
     for name in ("ODP_DEV_DEPLOY_URL", "ODP_STAGING_DEPLOY_URL", "ODP_STAGING_API_URL"):
         assert name not in deploy_env, f"{name} must not be a fallback origin for the deploy script"
+
+
+def test_deploy_job_passes_the_warm_minimum_from_the_bound_environment() -> None:
+    """Production owns its Cloud Run services in the deploy path (owner decision
+    2026-11-20), so the warm minimum must reach the deploy script from the bound
+    environment, and the script must refuse production below two."""
+    parsed = yaml.safe_load((WORKFLOW_DIR / "deploy-dev.yml").read_text(encoding="utf-8"))
+    deploy_job = parsed["jobs"]["deploy"]
+    assert deploy_job["environment"]["name"] == "${{ inputs.environment }}"
+    assert deploy_job["env"]["ODP_CLOUD_RUN_MIN_INSTANCES"] == "${{ vars.ODP_CLOUD_RUN_MIN_INSTANCES }}"
+    deploy_step = _named_step(deploy_job, "Deploy Cloud Run by immutable digest")
+    assert deploy_step["run"] == "./product_ops/deployment/deploy_cloud_run_waji.sh"
+    assert "ODP_CLOUD_RUN_MIN_INSTANCES" not in deploy_step.get("env", {}), "one source: the job env"
+
+    script = _deploy_script_text()
+    guard = script.index("production requires ODP_CLOUD_RUN_MIN_INSTANCES of at least 2")
+    block = script[script.rindex("case \"${ODP_DEPLOY_ENV}\" in", 0, guard) : guard]
+    assert "prod|production)" in block
+    assert '[ -z "${CLOUD_RUN_MIN_INSTANCES}" ]' in block
+    assert "-lt 2" in block
+    # The dev default of one warm instance is unchanged.
+    assert (
+        'if [ -z "${CLOUD_RUN_MIN_INSTANCES}" ] && [ "${ODP_DEPLOY_ENV}" = "dev" ]; then\n'
+        "  CLOUD_RUN_MIN_INSTANCES=1\n"
+    ) in script
 
 
 def test_sources_off_probe_persists_and_validates_the_runtime_receipt() -> None:
@@ -1541,6 +1645,8 @@ case "$1 $2 $3" in
     exit 0 ;;
   "run services describe")
     cat "${FAKE_DESCRIBE_DIR}/$4.json"; exit 0 ;;
+  "scheduler jobs list")
+    exit 0 ;;
   "sql backups create")
     [ -n "${FAKE_BACKUP_CREATE_FAIL:-}" ] && { echo "operation failed" >&2; exit 1; }
     for arg in "$@"; do
@@ -1548,6 +1654,7 @@ case "$1 $2 $3" in
     done
     exit 0 ;;
   "sql backups list")
+    [ -n "${FAKE_BACKUP_LIST_FAIL:-}" ] && { echo "listing failed" >&2; exit 1; }
     python3 - <<'PY'
 import json, os
 description = open(os.environ["FAKE_DESCRIPTION_FILE"]).read() if os.path.exists(os.environ["FAKE_DESCRIPTION_FILE"]) else ""
@@ -1556,11 +1663,20 @@ if description:
     rows.append({
         "id": "1729760000000",
         "status": os.environ.get("FAKE_BACKUP_STATUS", "SUCCESSFUL"),
-        "type": "ON_DEMAND",
+        "type": os.environ.get("FAKE_BACKUP_TYPE", "ON_DEMAND"),
+        "instance": json.loads(os.environ.get("FAKE_BACKUP_INSTANCE_JSON", '"oday-prod-sql"')),
         "description": description,
         "windowStartTime": "2026-10-24T00:00:00Z",
         "endTime": "2026-10-24T00:01:00Z",
+        "selfLink": "https://private-provider-row-never-publish.invalid/backup",
     })
+    if os.environ.get("FAKE_BACKUP_INSTANCE_MISSING"):
+        del rows[-1]["instance"]
+    if os.environ.get("FAKE_BACKUP_ID_MISSING"):
+        del rows[-1]["id"]
+    if os.environ.get("FAKE_BACKUP_DUPLICATE"):
+        contradictory = dict(rows[-1], instance="private-contradictory-instance-never-publish")
+        rows.insert(1 if os.environ["FAKE_BACKUP_DUPLICATE"] == "first" else len(rows), contradictory)
 print(json.dumps(rows))
 PY
     exit 0 ;;
@@ -1629,6 +1745,8 @@ def fake_cloud(tmp_path: Path) -> dict[str, object]:
         "GCP_CLOUD_SQL_INSTANCE": "oday-prod:asia-east1:oday-prod-sql",
         "API_SERVICE": "odp-api",
         "WEB_SERVICE": "odp-web",
+        "WORKER_SCHEDULE_NAME": "worker-trigger",
+        "SCHEDULER_SCHEDULE_NAME": "scheduler-trigger",
     }
     return {"env": env, "tmp": tmp_path, "receipts": receipts, "describe_dir": describe_dir}
 
@@ -1808,24 +1926,54 @@ def test_backup_step_records_the_confirmed_backup_id(fake_cloud: dict[str, objec
     receipt = json.loads(
         (fake_cloud["receipts"] / "production-predeploy-cloud-sql-backup.json").read_text(encoding="utf-8")  # type: ignore[operator]
     )
-    assert receipt["backup_id"] == "1729760000000"
-    assert receipt["status"] == "SUCCESSFUL"
-    assert receipt["type"] == "ON_DEMAND"
-    assert receipt["release_sha"] == PROD_RELEASE_SHA
-    assert receipt["instance"] == "oday-prod-sql"
-    assert receipt["description"] == f"odp-predeploy-{PROD_RELEASE_SHA[:12]}-run-4242-1"
-    create = next(call for call in _gcloud_calls(fake_cloud) if call.startswith("sql backups create"))
-    assert "--instance=oday-prod-sql" in create
-    assert "--project=oday-prod" in create
+    assert receipt == {
+        "kind": "production-predeploy-cloud-sql-backup",
+        "environment": "production",
+        "release_sha": PROD_RELEASE_SHA,
+        "manifest_digest": env["MANIFEST_DIGEST"],
+        "cloud_sql_instance": "oday-prod:asia-east1:oday-prod-sql",
+        "instance": "oday-prod-sql",
+        "backup_id": "1729760000000",
+        "status": "SUCCESSFUL",
+        "type": "ON_DEMAND",
+        "description": f"odp-predeploy-{PROD_RELEASE_SHA[:12]}-run-4242-1",
+        "window_start_time": "2026-10-24T00:00:00Z",
+        "end_time": "2026-10-24T00:01:00Z",
+        "github_run_id": "4242",
+        "github_run_attempt": "1",
+    }
+    assert _gcloud_calls(fake_cloud) == [
+        "sql backups create --instance=oday-prod-sql --project=oday-prod "
+        f"--description={receipt['description']} --quiet",
+        "sql backups list --instance=oday-prod-sql --project=oday-prod --format=json",
+    ]
+    assert "private-provider-row-never-publish" not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(
     "override",
     [
         pytest.param({"FAKE_BACKUP_CREATE_FAIL": "1"}, id="create-fails"),
+        pytest.param({"FAKE_BACKUP_LIST_FAIL": "1"}, id="list-fails"),
         pytest.param({"FAKE_BACKUP_STATUS": "FAILED"}, id="backup-not-successful"),
         pytest.param({"FAKE_BACKUP_STATUS": "RUNNING"}, id="backup-not-finished"),
+        pytest.param({"FAKE_BACKUP_TYPE": "AUTOMATED"}, id="not-on-demand"),
+        pytest.param({"FAKE_BACKUP_ID_MISSING": "1"}, id="missing-backup-id"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '"private-wrong-instance-never-publish"'}, id="wrong-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_MISSING": "1"}, id="missing-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '""'}, id="empty-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '" oday-prod-sql "'}, id="untrimmed-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '"ODAY-PROD-SQL"'}, id="case-sensitive-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '"oday-prod:asia-east1:oday-prod-sql"'}, id="full-binding-not-name"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": "null"}, id="null-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": "true"}, id="boolean-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": "123"}, id="numeric-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '["oday-prod-sql"]'}, id="array-instance"),
+        pytest.param({"FAKE_BACKUP_INSTANCE_JSON": '{"name": "oday-prod-sql"}'}, id="object-instance"),
+        pytest.param({"FAKE_BACKUP_DUPLICATE": "first"}, id="contradictory-duplicate-first"),
+        pytest.param({"FAKE_BACKUP_DUPLICATE": "last"}, id="contradictory-duplicate-last"),
         pytest.param({"GCP_CLOUD_SQL_INSTANCE": "other-project:asia-east1:oday-prod-sql"}, id="foreign-instance"),
+        pytest.param({"GCP_CLOUD_SQL_INSTANCE": "oday-prod:other-region:oday-prod-sql"}, id="foreign-region"),
         pytest.param({"GCP_CLOUD_SQL_INSTANCE": "oday-prod-sql"}, id="bare-instance-name"),
         pytest.param({"GCP_CLOUD_SQL_INSTANCE": ""}, id="unbound-instance"),
     ],
@@ -1841,8 +1989,23 @@ def test_backup_step_fails_closed_without_a_confirmed_backup(
     assert result.returncode != 0
     assert "backup_id" not in _outputs(fake_cloud)
     assert not (fake_cloud["receipts"] / "production-predeploy-cloud-sql-backup.json").exists()  # type: ignore[operator]
+    summary = Path(env["GITHUB_STEP_SUMMARY"])
+    assert not summary.exists() or not summary.read_text(encoding="utf-8")
+    for private in (
+        "private-provider-row-never-publish",
+        "private-wrong-instance-never-publish",
+        "private-contradictory-instance-never-publish",
+    ):
+        assert private not in result.stdout + result.stderr
+    calls = _gcloud_calls(fake_cloud)
     if "GCP_CLOUD_SQL_INSTANCE" in override:
-        assert _gcloud_calls(fake_cloud) == []
+        assert calls == []
+    else:
+        # Refusing the readback does not undo the already-requested backup.
+        assert len(calls) == (1 if "FAKE_BACKUP_CREATE_FAIL" in override else 2)
+        assert calls[0].startswith("sql backups create --instance=oday-prod-sql --project=oday-prod ")
+        if len(calls) == 2:
+            assert calls[1] == "sql backups list --instance=oday-prod-sql --project=oday-prod --format=json"
 
 
 def test_staging_closeout_defers_cleanup_until_a_watch_receipt_exists() -> None:
@@ -1920,6 +2083,913 @@ def test_staging_closeout_present_but_invalid_watch_receipt_fails(fake_cloud: di
     assert "verified" not in _outputs(fake_cloud)
 
 
+def test_staging_closeout_accepts_valid_real_metrics_watch_receipt_without_provider_secret(
+    fake_cloud: dict[str, object],
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.observability.watch_window import record_deployment_watch_window_status
+
+    tmp = fake_cloud["tmp"]  # type: ignore[assignment]
+    api_digest = "sha256:" + "1" * 64
+    web_digest = "sha256:" + "2" * 64
+    manifest = tmp / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "release_id": "odp-" + PROD_RELEASE_SHA[:12],
+                "candidate_sha": PROD_RELEASE_SHA,
+                "manifest_digest": "sha256:" + "a" * 64,
+                "components": {
+                    "api": {"image": f"asia-east1-docker.pkg.dev/oday-prod/r/api@{api_digest}"},
+                    "web": {"image": f"asia-east1-docker.pkg.dev/oday-prod/r/web@{web_digest}"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    end_dt = datetime(2026, 11, 27, 6, 30, 0, tzinfo=UTC)
+    start_dt = end_dt - timedelta(minutes=30)
+    pts = [start_dt + timedelta(seconds=30), end_dt - timedelta(seconds=30)]
+
+    def fake_gcp_transport(method: str, url: str, params=None, payload=None, headers=None):
+        pr = params or {}
+        if url.endswith("/services/oday-prod-api"):
+            return 200, {"trafficStatuses": [{"revision": "oday-prod-api-00001-a", "percent": 100}]}
+        if url.endswith("/services/oday-prod-web"):
+            return 200, {"trafficStatuses": [{"revision": "oday-prod-web-00001-b", "percent": 100}]}
+        if url.endswith("/revisions/oday-prod-api-00001-a"):
+            return 200, {"containers": [{"image": f"asia-east1-docker.pkg.dev/oday-prod/r/api@{api_digest}"}]}
+        if url.endswith("/revisions/oday-prod-web-00001-b"):
+            return 200, {"containers": [{"image": f"asia-east1-docker.pkg.dev/oday-prod/r/web@{web_digest}"}]}
+        flt = str(pr.get("filter") or "")
+        svc = "oday-prod-api" if "oday-prod-api" in flt else "oday-prod-web"
+        rev = "oday-prod-api-00001-a" if svc == "oday-prod-api" else "oday-prod-web-00001-b"
+        if "request_count" in flt:
+            return 200, {
+                "timeSeries": [
+                    {
+                        "metric": {"type": "run.googleapis.com/request_count", "labels": {"response_code_class": "2xx"}},
+                        "resource": {
+                            "type": "cloud_run_revision",
+                            "labels": {"project_id": "oday-prod", "location": "asia-east1", "service_name": svc, "revision_name": rev},
+                        },
+                        "points": [{"interval": {"endTime": ts.isoformat()}, "value": {"int64Value": "50"}} for ts in pts],
+                    }
+                ]
+            }
+        return 200, {
+            "timeSeries": [
+                {
+                    "metric": {"type": "run.googleapis.com/request_latencies", "labels": {}},
+                    "resource": {
+                        "type": "cloud_run_revision",
+                        "labels": {"project_id": "oday-prod", "location": "asia-east1", "service_name": svc, "revision_name": rev},
+                    },
+                    "points": [
+                        {
+                            "interval": {"endTime": ts.isoformat()},
+                            "value": {
+                                "distributionValue": {
+                                    "count": "50",
+                                    "bucketOptions": {"explicitBuckets": {"bounds": [100.0, 500.0, 5000.0]}},
+                                    "bucketCounts": ["10", "40", "0", "0"],
+                                }
+                            },
+                        }
+                        for ts in pts
+                    ],
+                }
+            ]
+        }
+
+    receipt = tmp / "stored-valid-receipt.json"
+    record_deployment_watch_window_status(
+        release_sha=PROD_RELEASE_SHA,
+        start_time=start_dt,
+        end_time=end_dt,
+        gcp_project="oday-prod",
+        gcp_region="asia-east1",
+        api_service="oday-prod-api",
+        web_service="oday-prod-web",
+        manifest_path=manifest,
+        receipt_path=receipt,
+        query_transport=fake_gcp_transport,
+    )
+
+    env = dict(fake_cloud["env"])  # type: ignore[arg-type]
+    env.pop("MONITORING_PROVIDER_SECRET", None)
+    env.pop("ONCALL_PROVIDER_SECRET", None)
+    env.update(
+        ODP_PRODUCTION_WATCH_CLOSEOUT_URI="gs://watch/receipt.json",
+        STAGING_WATCH_RECEIPT=str(tmp / "watch.json"),
+        STAGING_RELEASE_ID="odp-" + PROD_RELEASE_SHA[:12],
+        FAKE_WATCH_RECEIPT=str(receipt),
+    )
+
+    result = _run_step(_release_jobs()["staging_closeout"], WATCH_STEP, env)
+
+    assert result.returncode == 0, result.stderr
+    assert _outputs(fake_cloud)["verified"] == "true"
+
+
+# --------------------------------------------------------------------------
+# ODP-STAGING-RETAINED-CLEANUP-261117: operator cleanup of a held staging release
+#
+# A failed staging verification holds the release-scoped staging for forensics,
+# and the only other cleanup caller runs after a production deploy. The
+# `cleanup` phase destroys one held release through the same lifecycle command,
+# under the staging environment's reviewers, and only when the protected
+# recovery bundle and the hold receipt prove it was retained after a failed
+# verification.
+# --------------------------------------------------------------------------
+
+RETAINED_CLEANUP_JOB = "staging_retained_cleanup"
+RETAINED_HOLD_STEP = "Require a held failed staging release in the recovery bundle"
+RETAINED_RECEIPT_STEP = "Require the hold receipt to record a failed verification"
+RETAINED_CLEANUP_STEP = "Cleanup held staging release after failed verification"
+RETAINED_SHA = "60cf786952c78e498372fa1ffb58d2c40860708c"
+RETAINED_RELEASE_ID = "odp-" + RETAINED_SHA[:12]
+RETAINED_STEM = RETAINED_RELEASE_ID + "-d1182418"
+
+
+class _Inputs:
+    def __init__(self, **values: str) -> None:
+        self.__dict__.update(values)
+
+    def __getattr__(self, name: str) -> str:  # undeclared/empty dispatch inputs
+        return ""
+
+
+class _Need:
+    def __init__(self, result: str) -> None:
+        self.result = result
+        self.outputs = _Inputs(proceed="true")
+
+
+def _jobs_that_run(phase: str, environment: str) -> list[str]:
+    """Evaluate every job `if:` the way Actions would for one dispatch.
+
+    `release_phase` is assumed to admit the inputs, so this isolates what the
+    job conditions alone allow; a refusal there only removes more jobs.
+    """
+
+    inputs = _Inputs(phase=phase, environment=environment)
+    results: dict[str, str] = {}
+    for job_id, job in _release_jobs().items():
+        needs = _needs(job)
+        condition = str(job.get("if", "success()")).strip()
+        if condition.startswith("${{"):
+            condition = condition[3:-2]
+        if "always()" not in condition and any(results[need] != "success" for need in needs):
+            results[job_id] = "skipped"
+            continue
+        expression = (
+            condition.replace("&&", " and ").replace("||", " or ")
+            .replace("always()", "True").replace("success()", "True")
+        )
+        namespace = {
+            "inputs": inputs,
+            "needs": _Inputs(**{need: _Need(results[need]) for need in needs}),
+        }
+        results[job_id] = "success" if eval(expression, {}, namespace) else "skipped"  # noqa: S307
+    return [job_id for job_id, result in results.items() if result == "success"]
+
+
+def test_the_cleanup_phase_runs_only_the_retained_cleanup_job_and_only_for_staging() -> None:
+    assert _jobs_that_run("cleanup", "staging") == ["release_phase", RETAINED_CLEANUP_JOB]
+    assert _jobs_that_run("cleanup", "dev") == ["release_phase"]
+    assert _jobs_that_run("cleanup", "production") == ["release_phase"]
+    # And no other phase reaches it.
+    assert RETAINED_CLEANUP_JOB not in _jobs_that_run("build", "staging")
+    assert RETAINED_CLEANUP_JOB not in _jobs_that_run("deploy", "staging")
+    assert RETAINED_CLEANUP_JOB not in _jobs_that_run("deploy", "production")
+    assert RETAINED_CLEANUP_JOB not in _jobs_that_run("auto", "dev")
+    # The evaluator itself still sees the existing lanes.
+    assert _jobs_that_run("deploy", "production") == [
+        "release_phase", "admission", "deploy", "staging_closeout",
+    ]
+
+
+def test_cleanup_shares_the_staging_deploy_concurrency_lane() -> None:
+    workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    assert workflow["concurrency"]["group"] == (
+        "runtime-release-${{ inputs.environment }}-${{ inputs.phase == 'build' && 'build' || 'deploy' }}"
+    )
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+
+
+def test_the_phase_gate_sees_every_input_cleanup_must_keep_at_its_default() -> None:
+    from delivery_toolchain.release.check_release_phase import CLEANUP_INPUT_DEFAULTS
+
+    workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    inputs = workflow.get("on", workflow.get(True))["workflow_dispatch"]["inputs"]
+    # Everything a cleanup dispatch may not set is either a dedicated gate
+    # argument or one of the defaults it checks; a new input must join one.
+    dedicated = {
+        "phase", "environment", "release_sha", "task_id", "release_lease",
+        "manifest_run_id", "manifest_digest", "release_profile",
+        "api_image", "web_image", "worker_image", "scheduler_image",
+    }
+    assert set(inputs) == dedicated | set(CLEANUP_INPUT_DEFAULTS)
+    for name, default in CLEANUP_INPUT_DEFAULTS.items():
+        assert str(inputs[name]["default"]).lower() == default
+
+    step = _named_step(_release_jobs()["release_phase"], "Validate phase and artifact handoff preconditions")
+    for name in CLEANUP_INPUT_DEFAULTS:
+        variable = f"{name.upper()}_INPUT"
+        assert step["env"][variable] == "${{ inputs." + name + " }}"
+        assert f'--dispatch-input "{name}=${{{variable}}}"' in step["run"]
+
+
+def test_retained_cleanup_binds_staging_authority_and_reuses_the_closeout_cleanup() -> None:
+    jobs = _release_jobs()
+    job = jobs[RETAINED_CLEANUP_JOB]
+    closeout = jobs["staging_closeout"]
+
+    assert job["environment"] == {"name": "staging"}
+    assert job["needs"] == ["release_phase"]
+    assert job["env"]["ODAY_RELEASE_SHA"] == CANDIDATE_SHA_EXPRESSION
+    checkout = next(step for step in _job_steps(job) if str(step.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["ref"] == CANDIDATE_SHA_EXPRESSION, (
+        "the destroy must plan with the module version that created the state"
+    )
+    auth = next(step for step in _job_steps(job) if str(step.get("uses", "")).startswith("google-github-actions/auth@"))
+    closeout_auth = next(
+        step for step in _job_steps(closeout) if str(step.get("uses", "")).startswith("google-github-actions/auth@")
+    )
+    assert auth["with"] == closeout_auth["with"]
+    assert auth["with"]["workload_identity_provider"] == "${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}"
+
+    # Same release-scoped paths and bucket separation as the closeout.
+    prepare = str(_named_step(job, "Prepare release-scoped staging retained cleanup paths")["run"])
+    for line in (
+        'staging_release_id="odp-${ODAY_RELEASE_SHA:0:12}"',
+        'staging_backend_prefix="oday-plus/ephemeral-staging/${staging_release_id}"',
+        'staging_bundle_uri="gs://${ODP_STAGING_RECOVERY_BUNDLE_BUCKET}/${staging_backend_prefix}/bundle"',
+        '"${ODP_STAGING_RECOVERY_BUNDLE_BUCKET}" = "${ODP_STAGING_TERRAFORM_STATE_BUCKET}"',
+    ):
+        assert line in prepare
+
+    # The destroy is the closeout's existing command, byte for byte.
+    cleanup = _named_step(job, RETAINED_CLEANUP_STEP)
+    assert cleanup["run"] == _named_step(closeout, CLOSEOUT_CLEANUP_STEP)["run"]
+    assert "staging_lifecycle.py cleanup" in cleanup["run"]
+    assert "--dry-run" not in cleanup["run"] and "--allow-empty" not in cleanup["run"]
+    lifecycle_steps = [step for step in _job_steps(job) if "staging_lifecycle.py" in str(step.get("run", ""))]
+    assert lifecycle_steps == [cleanup]
+    assert "gcloud" not in cleanup["run"], "deletion goes through the lifecycle, never gcloud"
+
+    order = [
+        _step_index(job, "Read staging recovery bundle with staging identity"),
+        _step_index(job, RETAINED_HOLD_STEP),
+        _step_index(job, "Download the hold receipt of the run that retained the release"),
+        _step_index(job, RETAINED_RECEIPT_STEP),
+        _step_index(job, RETAINED_CLEANUP_STEP),
+    ]
+    assert order == sorted(order)
+    for name in (RETAINED_HOLD_STEP, RETAINED_RECEIPT_STEP, RETAINED_CLEANUP_STEP):
+        step = _named_step(job, name)
+        assert "if" not in step and "continue-on-error" not in step
+
+    download = _named_step(job, "Download the hold receipt of the run that retained the release")
+    assert download["with"]["name"] == "runtime-release-staging-lifecycle-receipts"
+    assert download["with"]["run-id"] == "${{ steps.retained-hold.outputs.hold_run_id }}"
+    assert _named_step(job, RETAINED_HOLD_STEP)["id"] == "retained-hold"
+    # The receipt it reads is the one the staging deploy's hold step writes.
+    deploy_upload = _named_step(jobs["deploy"], "Upload staging lifecycle receipts")
+    assert deploy_upload["with"]["name"] == download["with"]["name"]
+    assert ".odp_data/release/staging-lifecycle-hold.json" in deploy_upload["with"]["path"]
+    receipt_step = _named_step(job, RETAINED_RECEIPT_STEP)
+    assert receipt_step["env"]["HOLD_RECEIPT"] == (
+        download["with"]["path"] + "/staging-lifecycle-hold.json"
+    )
+
+    upload = _named_step(job, "Upload staging retained cleanup receipts")
+    assert upload["if"] == "always()"
+    assert ".odp_data/release/staging-lifecycle-cleanup.json" in upload["with"]["path"]
+
+
+def _retained_bundle(fake: dict[str, object], *, hold: dict | None = None, **tfvars_overrides: str) -> Path:
+    state_dir = fake["tmp"] / "state"  # type: ignore[operator]
+    state_dir.mkdir()
+    tfvars = {
+        "release_id": RETAINED_RELEASE_ID,
+        "candidate_sha": RETAINED_SHA,
+        "created_at": "2026-11-15T09:32:33Z",
+        "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001",
+    }
+    tfvars.update(tfvars_overrides)
+    files = {
+        f"{RETAINED_STEM}.tfvars.json": tfvars,
+        f"{RETAINED_STEM}.inventory.json": [{"raw_release_id": RETAINED_RELEASE_ID}],
+        f"{RETAINED_STEM}.lifecycle.json": {
+            "release_id": RETAINED_RELEASE_ID,
+            "status": "created",
+            "identity": {"release_id": RETAINED_RELEASE_ID, "candidate_sha": RETAINED_SHA},
+        },
+        "staging-terraform-outputs.json": {"release_id": RETAINED_RELEASE_ID, "staging_project_id": "odp-staging"},
+    }
+    if hold is not None:
+        files[f"hold-43699516874-1-{RETAINED_STEM}.lifecycle.json"] = hold
+    for name, value in files.items():
+        (state_dir / name).write_text(json.dumps(value), encoding="utf-8")
+    return state_dir
+
+
+def _held(**overrides: object) -> dict:
+    hold = {
+        "release_id": RETAINED_RELEASE_ID,
+        "status": "held",
+        "identity": {
+            "release_id": RETAINED_RELEASE_ID,
+            "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001",
+            "created_at": "2026-11-15T09:32:33Z",
+        },
+    }
+    hold.update(overrides)
+    return hold
+
+
+def _retained_env(fake: dict[str, object], state_dir: Path) -> dict[str, str]:
+    env = dict(fake["env"])  # type: ignore[arg-type]
+    env.update(
+        STAGING_STATE_DIR=str(state_dir),
+        STAGING_RELEASE_ID=RETAINED_RELEASE_ID,
+        ODAY_RELEASE_SHA=RETAINED_SHA,
+    )
+    return env
+
+
+def test_retained_cleanup_admits_a_bundle_held_by_a_failed_run(fake_cloud: dict[str, object]) -> None:
+    state_dir = _retained_bundle(fake_cloud, hold=_held())
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_HOLD_STEP, _retained_env(fake_cloud, state_dir))
+
+    assert result.returncode == 0, result.stderr
+    assert _outputs(fake_cloud) == {
+        "hold_run_id": "43699516874",
+        "hold_run_attempt": "1",
+        "hold_owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001",
+        "hold_sidecar_status": "held",
+    }
+
+
+def _verified_sidecar(**identity: str) -> dict:
+    """The verify-time state the always() persist copies when hold was refused."""
+
+    return {
+        "release_id": RETAINED_RELEASE_ID,
+        "status": "verified",
+        "identity": {
+            "release_id": RETAINED_RELEASE_ID,
+            "candidate_sha": RETAINED_SHA,
+            "owner_task_id": "odp-ephemeral-staging-rollout-001",
+            **identity,
+        },
+    }
+
+
+def test_retained_cleanup_admits_the_verified_state_a_refused_hold_left(fake_cloud: dict[str, object]) -> None:
+    """Staging deploy 44261935709: failed after verify, hold refused 'verified'."""
+
+    state_dir = _retained_bundle(fake_cloud, hold=_verified_sidecar())
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_HOLD_STEP, _retained_env(fake_cloud, state_dir))
+
+    assert result.returncode == 0, result.stderr
+    assert _outputs(fake_cloud) == {
+        "hold_run_id": "43699516874",
+        "hold_run_attempt": "1",
+        "hold_owner_task_id": "odp-ephemeral-staging-rollout-001",
+        "hold_sidecar_status": "verified",
+        "hold_expires_at_json": "null",
+    }
+
+
+@pytest.mark.parametrize(
+    ("hold", "tfvars", "reason"),
+    [
+        (None, {}, "no hold sidecar"),
+        # The always() hold persist copies whatever state the run left.
+        (_verified_sidecar(candidate_sha="b" * 40), {}, "does not bind the release to release_sha"),
+        (_held(status="created"), {}, "not 'held'"),
+        (_held(status="verification_failed"), {}, "not 'held'"),
+        (_held(release_id="odp-000000000000"), {}, "names a different release"),
+        (_held(identity={"release_id": RETAINED_RELEASE_ID, "created_at": "2026-11-16T00:00:00Z"}), {}, "creation time"),
+        (_held(), {"candidate_sha": "b" * 40}, "candidate_sha does not match"),
+        (_held(), {"release_id": "odp-bbbbbbbbbbbb"}, "tfvars release_id"),
+    ],
+)
+def test_retained_cleanup_refuses_without_a_held_bundle_for_this_release(
+    fake_cloud: dict[str, object], hold: dict | None, tfvars: dict, reason: str
+) -> None:
+    state_dir = _retained_bundle(fake_cloud, hold=hold, **tfvars)
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_HOLD_STEP, _retained_env(fake_cloud, state_dir))
+
+    assert result.returncode != 0
+    assert "Refusing cleanup" in result.stderr and reason in result.stderr
+    assert "hold_run_id" not in _outputs(fake_cloud)
+
+
+def test_retained_cleanup_refuses_a_hold_sidecar_of_another_release_stem(fake_cloud: dict[str, object]) -> None:
+    state_dir = _retained_bundle(fake_cloud, hold=_held())
+    (state_dir / "hold-43699516875-1-odp-bbbbbbbbbbbb-00000000.lifecycle.json").write_text(
+        json.dumps(_held()), encoding="utf-8"
+    )
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_HOLD_STEP, _retained_env(fake_cloud, state_dir))
+    assert result.returncode != 0
+    assert "unexpected hold sidecar" in result.stderr
+
+
+def _hold_receipt(fake: dict[str, object], **overrides: object) -> Path:
+    receipt = {
+        "action": "hold",
+        "release_id": RETAINED_RELEASE_ID,
+        "success": True,
+        "resources": [{"release_id": RETAINED_RELEASE_ID, "status": "retained_for_debugging"}],
+        "metadata": {"state_status": "verification_failed", "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001"},
+    }
+    receipt.update(overrides)
+    path = fake["tmp"] / "staging-lifecycle-hold.json"  # type: ignore[operator]
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    return path
+
+
+def _receipt_env(
+    fake: dict[str, object],
+    receipt: Path,
+    *,
+    sidecar_status: str = "held",
+    owner: str = "ODP-EPHEMERAL-STAGING-ROLLOUT-001",
+) -> dict[str, str]:
+    env = dict(fake["env"])  # type: ignore[arg-type]
+    env.update(
+        STAGING_RELEASE_ID=RETAINED_RELEASE_ID,
+        HOLD_RECEIPT=str(receipt),
+        HOLD_OWNER_TASK_ID=owner,
+        HOLD_SIDECAR_STATUS=sidecar_status,
+    )
+    return env
+
+
+_VERIFIED_HOLD_REFUSAL = (
+    f"release '{RETAINED_RELEASE_ID}' has lifecycle status 'verified'; "
+    "expected one of ['created', 'held', 'verification_failed']"
+)
+_VERIFIED_METADATA = {"state_status": "verified", "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001"}
+
+
+def test_retained_cleanup_admits_a_hold_of_a_release_that_failed_after_verification(
+    fake_cloud: dict[str, object],
+) -> None:
+    result = _run_step(
+        _release_jobs()[RETAINED_CLEANUP_JOB],
+        RETAINED_RECEIPT_STEP,
+        _receipt_env(fake_cloud, _hold_receipt(fake_cloud, metadata=_VERIFIED_METADATA)),
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _refused_hold_env(fake: dict[str, object], **overrides: object) -> dict[str, str]:
+    receipt = {"success": False, "errors": [_VERIFIED_HOLD_REFUSAL], "metadata": _VERIFIED_METADATA}
+    receipt.update(overrides)
+    return _receipt_env(
+        fake,
+        _hold_receipt(fake, **receipt),
+        sidecar_status="verified",
+        owner="odp-ephemeral-staging-rollout-001",
+    )
+
+
+def test_retained_cleanup_admits_the_refused_hold_of_a_verified_release(fake_cloud: dict[str, object]) -> None:
+    """The receipt staging deploy 44261935709 left: hold refused only for the verified status."""
+
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, _refused_hold_env(fake_cloud))
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        # A hold that succeeded would have left a `held` sidecar, not `verified`.
+        ({"success": True, "errors": []}, "refused only because the release was verified"),
+        ({"errors": [_VERIFIED_HOLD_REFUSAL, "Invalid project_id format: 'x'"]}, "refused only because"),
+        ({"errors": ["hold requires a non-empty verified release ownership inventory"]}, "refused only because"),
+        (
+            {"metadata": {"state_status": "verification_failed", "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001"}},
+            "refused only because",
+        ),
+        ({"metadata": {"state_status": "verified", "owner_task_id": "OTHER-TASK"}}, "owner task"),
+        ({"release_id": "odp-bbbbbbbbbbbb"}, "different release"),
+        ({"resources": []}, "only this release"),
+    ],
+)
+def test_retained_cleanup_refuses_a_verified_sidecar_without_that_refused_hold(
+    fake_cloud: dict[str, object], overrides: dict, reason: str
+) -> None:
+    result = _run_step(
+        _release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, _refused_hold_env(fake_cloud, **overrides)
+    )
+    assert result.returncode != 0
+    assert "Refusing cleanup" in result.stderr and reason in result.stderr
+
+
+def test_retained_cleanup_admits_a_hold_receipt_of_a_failed_verification(fake_cloud: dict[str, object]) -> None:
+    result = _run_step(
+        _release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, _receipt_env(fake_cloud, _hold_receipt(fake_cloud))
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"metadata": {"state_status": "created", "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001"}}, "not 'verification_failed'"),
+        ({"metadata": {"state_status": "held", "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001"}}, "not 'verification_failed'"),
+        ({"success": False}, "successful hold"),
+        ({"release_id": "odp-bbbbbbbbbbbb"}, "different release"),
+        ({"metadata": {"state_status": "verification_failed", "owner_task_id": "OTHER-TASK"}}, "owner task"),
+        ({"resources": []}, "only this release"),
+    ],
+)
+def test_retained_cleanup_refuses_a_hold_receipt_without_a_failed_verification(
+    fake_cloud: dict[str, object], overrides: dict, reason: str
+) -> None:
+    result = _run_step(
+        _release_jobs()[RETAINED_CLEANUP_JOB],
+        RETAINED_RECEIPT_STEP,
+        _receipt_env(fake_cloud, _hold_receipt(fake_cloud, **overrides)),
+    )
+    assert result.returncode != 0
+    assert "Refusing cleanup" in result.stderr and reason in result.stderr
+
+
+def test_retained_cleanup_refuses_when_the_hold_receipt_is_missing(fake_cloud: dict[str, object]) -> None:
+    result = _run_step(
+        _release_jobs()[RETAINED_CLEANUP_JOB],
+        RETAINED_RECEIPT_STEP,
+        _receipt_env(fake_cloud, fake_cloud["tmp"] / "absent.json"),  # type: ignore[operator]
+    )
+    assert result.returncode != 0
+    assert "hold receipt unreadable" in result.stderr
+
+
+@pytest.fixture
+def expired_verified(fake_cloud: dict[str, object]) -> dict[str, str]:
+    """Execute the bundle gate and hand its actual expiry output to the receipt gate."""
+
+    sidecar = _verified_sidecar()
+    sidecar["outputs"] = {"expires_at": "2000-01-01T00:00:00Z"}
+    state_dir = _retained_bundle(fake_cloud, hold=sidecar)
+    result = _run_step(
+        _release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_HOLD_STEP,
+        _retained_env(fake_cloud, state_dir),
+    )
+    assert result.returncode == 0, result.stderr
+    tmp = fake_cloud["tmp"]
+    hold_path = tmp / "staging-lifecycle-hold.json"
+    proof = {"success": True, "release_id": RETAINED_RELEASE_ID, "candidate_sha": RETAINED_SHA}
+    for name in ("staging-lifecycle-create.json", "staging-rehearsal-receipt.json"):
+        (tmp / name).write_text(json.dumps(proof), encoding="utf-8")
+    registry = tmp / "dispatch-registry.json"
+    registry.write_text(json.dumps({"release": {"candidate_sha": "b" * 40}}), encoding="utf-8")
+    gh = tmp / "bin/gh"
+    gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "pathlib.Path(os.environ['FAKE_GH_LOG']).write_text(json.dumps(sys.argv[1:]))\n"
+        "print(pathlib.Path(os.environ['FAKE_REGISTRY']).read_text())\n"
+        "sys.exit(int(os.environ.get('FAKE_GH_RETURN_CODE', '0')))\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = _receipt_env(fake_cloud, hold_path, sidecar_status="verified")
+    env.update(
+        HOLD_EXPIRES_AT_JSON=_outputs(fake_cloud)["hold_expires_at_json"],
+        ODAY_RELEASE_SHA=RETAINED_SHA,
+        GITHUB_REPOSITORY="example/odayplus",
+        GITHUB_REF_NAME="task/dispatch-policy",
+        FAKE_REGISTRY=str(registry),
+        FAKE_GH_LOG=str(tmp / "gh.log"),
+    )
+    return env
+
+
+@pytest.mark.parametrize("expiry", ["2000-01-01T00:00:00Z", "2000-01-01T00:00:00.123+00:00"])
+def test_retained_cleanup_admits_expired_superseded_verified_without_a_hold(
+    expired_verified: dict[str, str], expiry: str,
+) -> None:
+    expired_verified["HOLD_EXPIRES_AT_JSON"] = json.dumps(expiry)
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, expired_verified)
+    assert result.returncode == 0, result.stderr
+    assert "expired at" in result.stdout and "superseded by" in result.stdout
+    assert json.loads(Path(expired_verified["FAKE_GH_LOG"]).read_text()) == [
+        "api", "-H", "Accept: application/vnd.github.raw+json",
+        "repos/example/odayplus/contents/docs/evidence/gates/RELEASE_GATE_REGISTRY.json?ref=task/dispatch-policy",
+    ]
+    step = _named_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP)
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert step["env"]["HOLD_EXPIRES_AT_JSON"] == "${{ steps.retained-hold.outputs.hold_expires_at_json }}"
+
+
+@pytest.mark.parametrize(
+    "expiry",
+    [
+        "2999-01-01T00:00:00Z",  # not yet expired
+        None, "", 123, {},
+        "2000-01-01T00:00:00",  # naive timestamps are not UTC proof
+        "2000-01-01T00:00:00+01:00",
+        "2000-02-30T00:00:00Z",  # shape alone does not prove a valid date
+        "not-a-date", "2000-01-01T00:00:00Z\nextra-output=true",
+    ],
+)
+def test_retained_cleanup_refuses_unexpired_or_invalid_verified_expiry(
+    expired_verified: dict[str, str], expiry: object,
+) -> None:
+    expired_verified["HOLD_EXPIRES_AT_JSON"] = json.dumps(expiry)
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, expired_verified)
+    assert result.returncode != 0
+    assert "expired verified admission failed" in result.stderr
+    assert not Path(expired_verified["FAKE_GH_LOG"]).exists()
+
+
+@pytest.mark.parametrize("name", ["staging-lifecycle-create.json", "staging-rehearsal-receipt.json"])
+@pytest.mark.parametrize(
+    "defect",
+    ["missing", "malformed", "not-an-object", "unsuccessful", "numeric-success", "wrong-release", "wrong-sha"],
+)
+def test_retained_cleanup_refuses_missing_or_invalid_successful_staging_receipts(
+    expired_verified: dict[str, str], name: str, defect: str,
+) -> None:
+    path = Path(expired_verified["HOLD_RECEIPT"]).with_name(name)
+    proof = json.loads(path.read_text())
+    if defect == "missing":
+        path.unlink()
+    elif defect == "malformed":
+        path.write_text("{broken")
+    else:
+        if defect == "not-an-object":
+            proof = []
+        elif defect == "unsuccessful":
+            proof["success"] = False
+        elif defect == "numeric-success":
+            proof["success"] = 1
+        elif defect == "wrong-release":
+            proof["release_id"] = "odp-bbbbbbbbbbbb"
+        else:
+            proof["candidate_sha"] = "b" * 40
+        path.write_text(json.dumps(proof))
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, expired_verified)
+    assert result.returncode != 0
+    assert "expired verified admission failed" in result.stderr
+    assert not Path(expired_verified["FAKE_GH_LOG"]).exists()
+
+
+@pytest.mark.parametrize(
+    "registry",
+    [
+        {"release": {"candidate_sha": RETAINED_SHA}},  # active staging candidate
+        {}, {"release": {}}, {"release": []}, [], None,
+        {"release": {"candidate_sha": ""}},
+        {"release": {"candidate_sha": "not-a-sha"}},
+    ],
+)
+def test_retained_cleanup_refuses_active_or_unidentified_registry_candidate(
+    expired_verified: dict[str, str], registry: object,
+) -> None:
+    Path(expired_verified["FAKE_REGISTRY"]).write_text(json.dumps(registry))
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, expired_verified)
+    assert result.returncode != 0
+    assert "dispatch-ref registry" in result.stderr
+
+
+@pytest.mark.parametrize("defect", ["malformed", "api-error"])
+def test_retained_cleanup_refuses_unreadable_dispatch_registry(
+    expired_verified: dict[str, str], defect: str,
+) -> None:
+    if defect == "malformed":
+        Path(expired_verified["FAKE_REGISTRY"]).write_text("{broken")
+    else:
+        # Even a valid superseding response body must not override API failure.
+        expired_verified["FAKE_GH_RETURN_CODE"] = "1"
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, expired_verified)
+    assert result.returncode != 0
+    assert "expired verified admission failed" in result.stderr
+
+
+@pytest.mark.parametrize("defect", ["malformed", "invalid", "refused-hold"])
+def test_retained_cleanup_never_bypasses_a_present_hold_receipt_for_expiry(
+    expired_verified: dict[str, str], defect: str,
+) -> None:
+    path = Path(expired_verified["HOLD_RECEIPT"])
+    if defect == "malformed":
+        path.write_text("{broken")
+    elif defect == "invalid":
+        path.write_text("{}")
+    else:
+        path.write_text(json.dumps({
+            "action": "hold", "release_id": RETAINED_RELEASE_ID, "success": False,
+            "errors": [_VERIFIED_HOLD_REFUSAL], "metadata": _VERIFIED_METADATA,
+            "resources": [{"release_id": RETAINED_RELEASE_ID, "status": "retained_for_debugging"}],
+        }))
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, expired_verified)
+    assert result.returncode == (0 if defect == "refused-hold" else 1), result.stderr
+    assert not Path(expired_verified["FAKE_GH_LOG"]).exists()
+
+
+def test_retained_cleanup_admits_unpersisted_created_hold_only_when_flagged(
+    fake_cloud: dict[str, object],
+) -> None:
+    state_dir = _retained_bundle(fake_cloud, hold=_held(recovery_bundle_absent=True))
+    hold_res = _run_step(
+        _release_jobs()[RETAINED_CLEANUP_JOB],
+        RETAINED_HOLD_STEP,
+        _retained_env(fake_cloud, state_dir),
+    )
+    assert hold_res.returncode == 0, hold_res.stderr
+    assert _outputs(fake_cloud)["hold_recovery_bundle_absent"] == "true"
+
+    created_meta = {"state_status": "created", "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001"}
+    env = _receipt_env(fake_cloud, _hold_receipt(fake_cloud, metadata=created_meta))
+    env["HOLD_RECOVERY_BUNDLE_ABSENT"] = "true"
+    receipt_res = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, env)
+    assert receipt_res.returncode == 0, receipt_res.stderr
+
+    # With recovery_bundle_absent=true, non-'created' states must be refused.
+    bad_env = _receipt_env(fake_cloud, _hold_receipt(fake_cloud))
+    bad_env["HOLD_RECOVERY_BUNDLE_ABSENT"] = "true"
+    refused = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, bad_env)
+    assert refused.returncode != 0
+    assert "unpersisted hold state" in refused.stderr
+
+
+def test_retained_cleanup_reconstructs_unpersisted_bundle_from_failed_deploy_run(
+    fake_cloud: dict[str, object],
+) -> None:
+    """Staging deploy 45104336909 (e9ef7b5159b1): create+hold succeeded, GCS bundle upload failed."""
+    import hashlib
+
+    tmp: Path = fake_cloud["tmp"]  # type: ignore[assignment]
+    bin_dir = tmp / "unpersisted-bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = tmp / "unpersisted-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    artifacts_src = tmp / "unpersisted-artifacts"
+    (artifacts_src / "runtime-release-staging-lifecycle-receipts").mkdir(parents=True)
+    (artifacts_src / "release-admission-receipt-staging").mkdir(parents=True)
+
+    rhash = hashlib.sha256(RETAINED_RELEASE_ID.encode("utf-8")).hexdigest()[:8]
+    stem = f"{RETAINED_RELEASE_ID}-{rhash}"
+    manifest_digest = "sha256:" + "d" * 64
+    img_base = "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev"
+
+    def write_artifacts(*, expires_at: str = "2000-01-01T00:00:00Z", active_sha: str = "b" * 40) -> None:
+        (artifacts_src / "runs.json").write_text(
+            json.dumps({
+                "workflow_runs": [{
+                    "id": 45104336909,
+                    "run_attempt": 1,
+                    "display_title": f"Runtime Release staging deploy {RETAINED_SHA}",
+                    "status": "completed",
+                    "conclusion": "failure",
+                }]
+            }),
+            encoding="utf-8",
+        )
+        (artifacts_src / "registry.json").write_text(
+            json.dumps({"release": {"candidate_sha": active_sha}}), encoding="utf-8"
+        )
+        (artifacts_src / "runtime-release-staging-lifecycle-receipts/staging-lifecycle-create.json").write_text(
+            json.dumps({
+                "action": "create",
+                "release_id": RETAINED_RELEASE_ID,
+                "candidate_sha": RETAINED_SHA,
+                "manifest_digest_prefix": "d" * 16,
+                "success": True,
+                "resources": [{
+                    "id": "db-1",
+                    "type": "google_sql_database",
+                    "name": "stg_db",
+                    "created_at": "2000-01-01T00:00:00Z",
+                    "expires_at": expires_at,
+                    "labels": {"release_id": stem, "tenant": "tenant-123"},
+                }],
+            }),
+            encoding="utf-8",
+        )
+        (artifacts_src / "runtime-release-staging-lifecycle-receipts/staging-lifecycle-hold.json").write_text(
+            json.dumps({
+                "action": "hold",
+                "release_id": RETAINED_RELEASE_ID,
+                "success": True,
+                "metadata": {"state_status": "created", "owner_task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001", "ttl_hours": 24},
+                "resources": [{
+                    "id": "db-1",
+                    "release_id": RETAINED_RELEASE_ID,
+                    "status": "retained_for_debugging",
+                    "created_at": "2000-01-01T00:00:00Z",
+                    "expires_at": expires_at,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        (artifacts_src / "release-admission-receipt-staging/release-admission-receipt.json").write_text(
+            json.dumps({
+                "admitted": True,
+                "target_environment": "staging",
+                "allowed_action": "deploy",
+                "release_id": RETAINED_RELEASE_ID,
+                "candidate_sha": RETAINED_SHA,
+                "task_id": "ODP-EPHEMERAL-STAGING-ROLLOUT-001",
+                "manifest_digest": manifest_digest,
+                "release_profile": "core-ops",
+                "component_images": {
+                    key: f"{img_base}/oday-staging-{key}@sha256:" + "e" * 64
+                    for key in ("api", "web", "worker", "scheduler")
+                },
+            }),
+            encoding="utf-8",
+        )
+
+    gcloud_stub = bin_dir / "gcloud"
+    gcloud_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "echo 'CommandException: One or more URLs matched no objects.' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    gcloud_stub.chmod(0o755)
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, shutil, sys\n"
+        "src = pathlib.Path(os.environ['FAKE_UNPERSISTED_SRC'])\n"
+        "if sys.argv[1] == 'api':\n"
+        "    endpoint = sys.argv[-1]\n"
+        "    if 'runs?' in endpoint:\n"
+        "        print((src / 'runs.json').read_text())\n"
+        "    else:\n"
+        "        print((src / 'registry.json').read_text())\n"
+        "elif sys.argv[1:3] == ['run', 'download']:\n"
+        "    dest = pathlib.Path(sys.argv[sys.argv.index('-D') + 1])\n"
+        "    for sub in ('runtime-release-staging-lifecycle-receipts', 'release-admission-receipt-staging'):\n"
+        "        shutil.copytree(src / sub, dest / sub, dirs_exist_ok=True)\n",
+        encoding="utf-8",
+    )
+    gh_stub.chmod(0o755)
+
+    base_env = _retained_env(fake_cloud, state_dir)
+    base_env.update(
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        FAKE_UNPERSISTED_SRC=str(artifacts_src),
+        STAGING_BUNDLE_URI="gs://recovery-bucket/oday-plus/ephemeral-staging/odp-aaaaaaaaaaaa/bundle",
+        RELEASE_TASK_ID="ODP-EPHEMERAL-STAGING-ROLLOUT-001",
+        GITHUB_REPOSITORY="example/odayplus",
+        GITHUB_REF_NAME="dev",
+        GCP_PROJECT_ID="odayplus-runtime-20260825",
+        GCP_REGION="asia-east1",
+        GCP_CLOUD_SQL_INSTANCE="odayplus-runtime-20260825:asia-east1:oday-staging-foundation-sql",
+        ODP_STAGING_VPC_NETWORK="oday-staging-vpc",
+        ODP_STAGING_VPC_SUBNETWORK="oday-staging-subnet",
+        ODP_STAGING_KMS_KEY_ID="projects/odayplus-runtime-20260825/locations/asia-east1/keyRings/kr/cryptoKeys/k",
+        ODP_STAGING_DEPLOYER_SERVICE_ACCOUNT="github-deployer@odayplus-runtime-20260825.iam.gserviceaccount.com",
+    )
+
+    # Unexpired release is refused during bundle reconstruction.
+    write_artifacts(expires_at="2999-01-01T00:00:00Z")
+    unexpired = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], "Read staging recovery bundle with staging identity", base_env)
+    assert unexpired.returncode != 0
+    assert "has not yet expired" in unexpired.stderr
+
+    # Active registry candidate is refused during bundle reconstruction.
+    write_artifacts(active_sha=RETAINED_SHA)
+    active_refused = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], "Read staging recovery bundle with staging identity", base_env)
+    assert active_refused.returncode != 0
+    assert "active staging candidate" in active_refused.stderr
+
+    # Expired, superseded pre-persist hold reconstructs cleanly with admitted release_profile='core-ops'.
+    write_artifacts()
+    reconstructed = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], "Read staging recovery bundle with staging identity", base_env)
+    assert reconstructed.returncode == 0, reconstructed.stderr
+    tfvars = json.loads((state_dir / f"{stem}.tfvars.json").read_text(encoding="utf-8"))
+    assert tfvars["release_profile"] == "core-ops"
+    assert tfvars["manifest_digest"] == manifest_digest
+    hold_res = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_HOLD_STEP, base_env)
+    assert hold_res.returncode == 0, hold_res.stderr
+    assert _outputs(fake_cloud)["hold_run_id"] == "45104336909"
+    assert _outputs(fake_cloud)["hold_recovery_bundle_absent"] == "true"
+
+
+def test_retained_cleanup_never_uses_expiry_for_a_held_sidecar_without_a_hold_receipt(
+    expired_verified: dict[str, str],
+) -> None:
+    expired_verified["HOLD_SIDECAR_STATUS"] = "held"
+    result = _run_step(_release_jobs()[RETAINED_CLEANUP_JOB], RETAINED_RECEIPT_STEP, expired_verified)
+    assert result.returncode != 0
+    assert "hold receipt unreadable" in result.stderr
+    assert not Path(expired_verified["FAKE_GH_LOG"]).exists()
+
+
 # --------------------------------------------------------------------------
 # ODP-RELEASE-BUILD-PHASE-BOOTSTRAP-001: build-once and admission ordering
 #
@@ -1963,7 +3033,7 @@ def test_every_job_is_gated_on_the_fail_closed_phase_check() -> None:
 
     assert "release_phase" in jobs
     assert _needs(jobs["release_phase"]) == [], "the phase check must run first"
-    for job_id in ("build", "admission", "deploy"):
+    for job_id in ("build", "admission", "deploy", "staging_retained_cleanup"):
         assert "release_phase" in _needs(jobs[job_id]), f"{job_id} bypasses the phase check"
 
     check = _named_step(jobs["release_phase"], "Validate phase and artifact handoff preconditions")
@@ -1996,7 +3066,7 @@ def test_the_lease_input_is_optional_so_the_build_phase_can_run_without_one() ->
 
     phase = inputs["phase"]
     assert phase["type"] == "choice"
-    assert set(phase["options"]) == {"build", "deploy", "auto"}
+    assert set(phase["options"]) == {"build", "deploy", "auto", "cleanup"}
 
 
 def test_workflow_dispatch_declares_masked_snapshot_and_rollback_inputs() -> None:
@@ -2137,7 +3207,7 @@ def test_the_build_phase_signs_and_attests_every_published_image() -> None:
         jobs["build"], "Build, publish, sign, and attest immutable container images"
     )["run"]
 
-    assert 'sign_images.sh sign "${tagged}"' in run
+    assert 'sign_images.sh sign "${digest_ref}"' in run
     assert 'sign_images.sh attest "${digest_ref}" "${SBOM_PATH}"' in run
     helper = (ROOT / "delivery_toolchain/security/sign_images.sh").read_text(encoding="utf-8")
     assert 'cosign_with_oidc_retry sign --yes "${IMAGE}"' in helper
@@ -2566,6 +3636,7 @@ def test_first_release_and_dev_policy_keep_one_deploy_and_manual_lease_check() -
         "deploy",
         "release_phase",
         "staging_closeout",
+        "staging_retained_cleanup",
     ]
     assert len(list(WORKFLOW_DIR.glob("*deploy*.yml"))) == 1
 
@@ -2661,3 +3732,38 @@ def test_deploy_job_already_binds_the_private_api_transport_identities() -> None
         "${{ vars.ODP_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT }}"
     )
     assert "ODP_API_INVOKER_TOKEN" not in RELEASE_WORKFLOW.read_text(encoding="utf-8")
+
+
+def _docker_build_commands(text: str) -> list[str]:
+    """Every `docker build` invocation, joined across its continuation lines."""
+
+    commands = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if re.search(r"\bdocker build\b", line) and not line.lstrip().startswith("#"):
+            command = [line]
+            while command[-1].rstrip().endswith("\\") and index + len(command) < len(lines):
+                command.append(lines[index + len(command)])
+            commands.append(" ".join(part.strip().rstrip("\\") for part in command))
+    return commands
+
+
+def test_release_images_are_built_as_single_platform_manifests() -> None:
+    """Cloud Run records the platform manifest digest on revisions and executions.
+
+    On the ubuntu-26.04 runner image docker build pushes an OCI index with a
+    provenance attestation by default, so the built digest no longer equals the
+    digest of the running image and the immutable binding checks fail (dev deploy
+    44448038532). Every release image build must opt out explicitly.
+    """
+
+    sources = {
+        RELEASE_WORKFLOW.name: RELEASE_WORKFLOW.read_text(encoding="utf-8"),
+        DEPLOY_SCRIPT.name: _deploy_script_text(),
+    }
+    for name, text in sources.items():
+        commands = _docker_build_commands(text)
+        assert commands, f"{name} no longer builds images; update this contract"
+        for command in commands:
+            assert "--platform linux/amd64" in command, (name, command)
+            assert "--provenance=false" in command, (name, command)

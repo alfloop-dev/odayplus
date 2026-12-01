@@ -1412,21 +1412,20 @@ else:
                 from apps.api.app.routes.operator_modules.network_scoring import (
                     execution_http_error,
                 )
-                from modules.sitescore.application.score_delivery import ScoreExecutionJobRepository
-                from modules.sitescore.application.score_execution import SiteScoreExecutionService
                 principal = principal_from_headers(request.headers)
                 if not principal.authenticated:
                     raise HTTPException(status.HTTP_401_UNAUTHORIZED, "AUTHENTICATION_REQUIRED")
                 if not principal.tenant_id or job_tenant != principal.tenant_id:
                     raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
                 try:
-                    owner = ScoreExecutionJobRepository(bundle)
+                    service = bundle.score_execution_service(model_runtime=model_runtime)
+                    owner = service.repository
                     with bundle.engine.lock:
                         owner._tenant(principal.tenant_id)
                         row = owner._row(job.job_id, principal.tenant_id)
                         if row is None or not row["payload"].get("execution_request_id"):
                             raise HTTPException(404, "job not found")
-                        receipt = SiteScoreExecutionService(owner).get(row["payload"]["execution_request_id"], principal=principal)
+                        receipt = service.get(row["payload"]["execution_request_id"], principal=principal)
                         if receipt is None or receipt["jobId"] != job.job_id or receipt["candidateSiteId"] != row["payload"]["candidate_site_id"]:
                             raise HTTPException(404, "job not found")
                         return receipt
@@ -2171,11 +2170,6 @@ else:
             scoring_bindings: dict[str, Any] = {}
             production_composition_errors: list[str] = []
             try:
-                from modules.avm.application.production import avm_artifact_schema_from_environment
-                from modules.forecastops.domain import FORECASTOPS_FEATURE_VERSION
-                from modules.heatzone.domain import HEATZONE_FEATURE_VERSION
-                from modules.sitescore.domain import SITESCORE_FEATURE_VERSION
-
                 # Model aliases are read before the Learning Hub adapter exists.
                 # Configure the SDK's identity provider before that first read.
                 tracking_uri = os.getenv("MLFLOW_TRACKING_URI", "")
@@ -2198,12 +2192,7 @@ else:
                             production_composition_errors.append(f"{service}: {exc.code}: {exc}")
                 model_runtime = None
             if model_runtime is not None:
-                feature_schema_versions = {
-                    "avm": avm_artifact_schema_from_environment(),
-                    "forecastops": FORECASTOPS_FEATURE_VERSION,
-                    "heatzone": HEATZONE_FEATURE_VERSION,
-                    "sitescore": SITESCORE_FEATURE_VERSION,
-                }
+                feature_schema_versions = production_feature_schema_versions()
                 for service, feature_schema_version in feature_schema_versions.items():
                     if service in _governed_disabled:
                         # Governed-disabled services have no production alias by definition.
@@ -2697,6 +2686,10 @@ else:
                 netplan_production_executor=netplan_production_executor,
                 netplan_policy_repository=netplan_policy_repo,
                 netplan_approval_verifier=netplan_approval_verifier,
+                # Area materialization enters the original native NetPlan
+                # request owner with the same service configuration.
+                netplan_request_owner=native_netplan_owner,
+                netplan_runtime_mode=domain_runtime_mode,
                 evidence_store=evidence_store,
                 intake_repository=operator_intake_repository,
                 intake_workflow_store=assisted_intake_store,

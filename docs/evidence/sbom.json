@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:sha256-c5ec94d7b82d2f462bf2715af2a91a95",
+  "serialNumber": "urn:uuid:sha256-41d0e78af5caf8cea81dcc0f19dd74f9",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-10-24T08:14:52.039136+00:00",
+    "timestamp": "2026-11-20T08:21:52.604414+00:00",
     "tools": [
       {
         "vendor": "ODay Plus",
@@ -16,21 +16,21 @@
       "name": "oday-plus",
       "version": "0.1.0",
       "type": "application",
-      "purl": "pkg:generic/alfloop-dev/odayplus@efbdaf4365e12c2b5cff13f5a7c40bd40495c857",
-      "bom-ref": "pkg:generic/alfloop-dev/odayplus@efbdaf4365e12c2b5cff13f5a7c40bd40495c857"
+      "purl": "pkg:generic/alfloop-dev/odayplus@6fecf4d48687619841f8cd599adc1f89a5d80160",
+      "bom-ref": "pkg:generic/alfloop-dev/odayplus@6fecf4d48687619841f8cd599adc1f89a5d80160"
     },
     "properties": [
       {
         "name": "git-sha",
-        "value": "efbdaf4365e12c2b5cff13f5a7c40bd40495c857"
+        "value": "6fecf4d48687619841f8cd599adc1f89a5d80160"
       },
       {
         "name": "sbom-hash",
-        "value": "c5ec94d7b82d2f462bf2715af2a91a955d7661a5c0532b97d5ed9799a16aed1f"
+        "value": "41d0e78af5caf8cea81dcc0f19dd74f9d9ac7464aab0e724169aec8f06ee0b85"
       },
       {
         "name": "sbom-content-digest",
-        "value": "sha256:a56087db0c4df2903b1bb44816f92e014646e6cf7a457c3fa9d35a08feb6e71a"
+        "value": "sha256:33d61e3c45380331c20dd6c347b4ead5799ffa7e3e70437208b5c48f9afac518"
       },
       {
         "name": "container-base-images",
@@ -1623,7 +1623,10 @@
           "alg": "SHA-512",
           "content": "6J0vZqMZvRAJKtdWJdDGHEh1YJ2ZHG08/GOur8gCArYhO8ZkM//OXqtI2AAEz4jc2G+Wq4MfcePg8qNK5TZ4Kg=="
         }
-      ]
+      ],
+      "supplier": {
+        "name": "MapLibre"
+      }
     },
     {
       "name": "@maplibre/mlt",
@@ -1802,10 +1805,10 @@
     },
     {
       "name": "@next/env",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/env@15.5.28",
-      "bom-ref": "pkg:npm/@next/env@15.5.28",
+      "purl": "pkg:npm/@next/env@15.5.29",
+      "bom-ref": "pkg:npm/@next/env@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -1817,7 +1820,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "xxW5EBI8fMPuVTPBW7LL980IRbuDXlbkUAwp9DDhtb4Lnich3nJ13uYpvrX4VE74hWPf6AvHHAMmGCidcHjbfg=="
+          "content": "9SrTiTsgORa+KfhlXXAGC1eSs847E+d2MQTPUX+n7R5XA8g/B6ZitfL6GoYHNMLwG3Hzs1wjDH0/ME5WrGMqBQ=="
         }
       ],
       "supplier": {
@@ -1826,10 +1829,10 @@
     },
     {
       "name": "@next/eslint-plugin-next",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/eslint-plugin-next@15.5.28",
-      "bom-ref": "pkg:npm/@next/eslint-plugin-next@15.5.28",
+      "purl": "pkg:npm/@next/eslint-plugin-next@15.5.29",
+      "bom-ref": "pkg:npm/@next/eslint-plugin-next@15.5.29",
       "scope": "optional",
       "licenses": [
         {
@@ -1841,16 +1844,16 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "EsR/G+skBFfu8Z35P6V/yuu4IV8zkZXIssGOgIRD0ZXqB4CTEuEHQC1ySOQi31u4xjmgHVAdG1RT3QAasRmcZA=="
+          "content": "d3dH0WVbXr+W/3f/TMU6fl7vHJBuok7ugMCDPfRnHhCLl8ppAtFbfXgVHpnLrUirHN4vE5GkTMnId3Fmxv9UCQ=="
         }
       ]
     },
     {
       "name": "@next/swc-darwin-arm64",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/swc-darwin-arm64@15.5.28",
-      "bom-ref": "pkg:npm/@next/swc-darwin-arm64@15.5.28",
+      "purl": "pkg:npm/@next/swc-darwin-arm64@15.5.29",
+      "bom-ref": "pkg:npm/@next/swc-darwin-arm64@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -1862,16 +1865,16 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "dPoQYXcfSIqx5o+TOXVXO7kONK5qbtNRDeiTfII0bT3puGIT6VF5e0QwmxNZfEZ5Zety5f3m9P/p4xqwfiLlPg=="
+          "content": "vozRDuM23T0faRR0O3oN1eRqjEqUue4Eljhkb9f7urQgzmyzve7j3atzTv3Z1AnjQ9IeVY0X3aS1/an56TOiTg=="
         }
       ]
     },
     {
       "name": "@next/swc-darwin-x64",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/swc-darwin-x64@15.5.28",
-      "bom-ref": "pkg:npm/@next/swc-darwin-x64@15.5.28",
+      "purl": "pkg:npm/@next/swc-darwin-x64@15.5.29",
+      "bom-ref": "pkg:npm/@next/swc-darwin-x64@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -1883,16 +1886,16 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "RgCJ7buBivTH+6sddqaVm+/v8kwMHlFkobvdt3DfETutws5HrxnToMIWSN9X3MZ3aAi7BbKrGZZWUDQLEycXqw=="
+          "content": "FzrcEzMZVcp/SqFXCW5SXyPil10bB9l5wpTBapEs9ZMqke3W+hyC5mNAdAa1divn+4SZ7LD5BtK67XvK7SucWQ=="
         }
       ]
     },
     {
       "name": "@next/swc-linux-arm64-gnu",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/swc-linux-arm64-gnu@15.5.28",
-      "bom-ref": "pkg:npm/@next/swc-linux-arm64-gnu@15.5.28",
+      "purl": "pkg:npm/@next/swc-linux-arm64-gnu@15.5.29",
+      "bom-ref": "pkg:npm/@next/swc-linux-arm64-gnu@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -1904,16 +1907,16 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "OHXQe13olE59aKe++zHavGcJPh5SLHXi6Anret3BBeq1+qhSuOJDNAli/EDDfxs6UTqA4Qddo4uyYry2slyjiQ=="
+          "content": "FWbWE5P313Yy5062vgY9UspNz/t6Ve/s35X9v6YU7ilsbhqKGabPBPIWcMEPhyomeRdwfv19NAITkU2FFIhGwA=="
         }
       ]
     },
     {
       "name": "@next/swc-linux-arm64-musl",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/swc-linux-arm64-musl@15.5.28",
-      "bom-ref": "pkg:npm/@next/swc-linux-arm64-musl@15.5.28",
+      "purl": "pkg:npm/@next/swc-linux-arm64-musl@15.5.29",
+      "bom-ref": "pkg:npm/@next/swc-linux-arm64-musl@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -1925,16 +1928,16 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "nTB7bB6vfn4ezCJNYP43ukt2o8L3+WxKF/sTcTxepdXsJh3SM9RhlU7wrZYbH7L4HO5M87dqDTwm8587vAkCiw=="
+          "content": "xjTHrVisb9GeDSNFOwJI+4UJrKdwlpjz95q8sEvQh46yUp3+JikNcf26pode/HlHktSdJwcHx3iVMCjfPcnU+A=="
         }
       ]
     },
     {
       "name": "@next/swc-linux-x64-gnu",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/swc-linux-x64-gnu@15.5.28",
-      "bom-ref": "pkg:npm/@next/swc-linux-x64-gnu@15.5.28",
+      "purl": "pkg:npm/@next/swc-linux-x64-gnu@15.5.29",
+      "bom-ref": "pkg:npm/@next/swc-linux-x64-gnu@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -1946,16 +1949,16 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "WXCfVI32rW3xCusoUX1RpZKtyChWU2Zwe27JUDmM3KrXwcDNc9vV4zEq0GKFAURnuQ/Ouo/XqPvB0yh445XZCg=="
+          "content": "5WqW7kHscT02wyF8TlbYv9+zx3KhnQeZwk+FkTCr1r7TuvMrqqOZ3RDkdDKl3O0M0Er3VuQEzoEIrj8VX5fjaw=="
         }
       ]
     },
     {
       "name": "@next/swc-linux-x64-musl",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/swc-linux-x64-musl@15.5.28",
-      "bom-ref": "pkg:npm/@next/swc-linux-x64-musl@15.5.28",
+      "purl": "pkg:npm/@next/swc-linux-x64-musl@15.5.29",
+      "bom-ref": "pkg:npm/@next/swc-linux-x64-musl@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -1967,16 +1970,16 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "Miq+NDb/HWsXuxseYxMM6fuEOQXgTziarkKIRpVKCn8W69cEfhQaQr+90pO+u4q2CbJR2wzXmUuCFyZaJs/Nng=="
+          "content": "I0QJ1Be9vtdq5FABhNcSbkELllA91WnhG+m4BjJHCn1bXAIL8AuDABIKIJ7Bz84T/sIkZP6TvOEWJcKckrX3yQ=="
         }
       ]
     },
     {
       "name": "@next/swc-win32-arm64-msvc",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/swc-win32-arm64-msvc@15.5.28",
-      "bom-ref": "pkg:npm/@next/swc-win32-arm64-msvc@15.5.28",
+      "purl": "pkg:npm/@next/swc-win32-arm64-msvc@15.5.29",
+      "bom-ref": "pkg:npm/@next/swc-win32-arm64-msvc@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -1988,16 +1991,16 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "5LR79lemgDlgxvG7MQJ+zHCkVcrUoQuO7CiIvq3I58vNW4goSOE2b+19Z6FujRWMouvni4gvudYFuFuNxolGWA=="
+          "content": "q4fQFWtR7nH7ZDhU8RIvwNW0S/nHImaZkoOSw7rOXFgoP51HTesm8/8P/w3ACjc9GxqytXj0LZZesykK3arFBw=="
         }
       ]
     },
     {
       "name": "@next/swc-win32-x64-msvc",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/@next/swc-win32-x64-msvc@15.5.28",
-      "bom-ref": "pkg:npm/@next/swc-win32-x64-msvc@15.5.28",
+      "purl": "pkg:npm/@next/swc-win32-x64-msvc@15.5.29",
+      "bom-ref": "pkg:npm/@next/swc-win32-x64-msvc@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -2009,7 +2012,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "GNipvXUYROSTf4PXEyH95FrWImIB5zdaK6uEOg0RP1/X2drnvoMwiBkJ0VWdzX7w3iiBm3y5g2TxkKDGVTOQcg=="
+          "content": "putWQ+CTEJunAPIPDPfb06Kc4emhYpdM5FoCDHSkC/ym7Dy2xOBMPgBjBbRkw2Hp5/550ACYxCmUtV4k4ui3Iw=="
         }
       ]
     },
@@ -6740,7 +6743,10 @@
           "alg": "SHA-512",
           "content": "vnS4AVwp1KHAF13i1vp1/2D5evWy3k5u/iW/B81QVsUZtV8cv2tU0b2VNFlqvh4kYwrFMDdjPCfAmfyJW9y14Q=="
         }
-      ]
+      ],
+      "supplier": {
+        "name": "Volodymyr Agafonkin"
+      }
     },
     {
       "name": "emoji-regex",
@@ -7080,10 +7086,10 @@
     },
     {
       "name": "eslint-config-next",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/eslint-config-next@15.5.28",
-      "bom-ref": "pkg:npm/eslint-config-next@15.5.28",
+      "purl": "pkg:npm/eslint-config-next@15.5.29",
+      "bom-ref": "pkg:npm/eslint-config-next@15.5.29",
       "scope": "optional",
       "licenses": [
         {
@@ -7095,7 +7101,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "FQkDceHNJVfMa2rKbBQKyVILq7nG/zd2TxKsjecJAIv/dOcqaZynK5shwQCt6qrZFFae/EukOFggSP0jtNSLAA=="
+          "content": "44lyVuWyyuYgLeuJvuHSMcvHsfC/JLae6C2xCdi6neWAxk94vKm5qGBFmTrGQavQ2JIL2Jrll16incpNlKOJbQ=="
         }
       ]
     },
@@ -12356,10 +12362,10 @@
     },
     {
       "name": "next",
-      "version": "15.5.28",
+      "version": "15.5.29",
       "type": "library",
-      "purl": "pkg:npm/next@15.5.28",
-      "bom-ref": "pkg:npm/next@15.5.28",
+      "purl": "pkg:npm/next@15.5.29",
+      "bom-ref": "pkg:npm/next@15.5.29",
       "scope": "required",
       "licenses": [
         {
@@ -12371,7 +12377,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "JjhLBBY1PNnuwPtcZ7t8yxVeJVYvD2Jyp633J+gRCNbzSt7N0E+xqCf6uQiff3+3qmUkwcF/ksfSsK1xsZ76Tw=="
+          "content": "93AMszTCdi9Az7fD5VzcWy46SHCdQF45+i53K0LpDc4dDXCwB9P1SxP1wBYZKW6dF3HJnz41jyEni1vmgCluiw=="
         }
       ]
     },
@@ -12783,10 +12789,10 @@
     },
     {
       "name": "opentelemetry-api",
-      "version": "1.45.1",
+      "version": "1.45.2",
       "type": "library",
-      "purl": "pkg:pypi/opentelemetry-api@1.45.1",
-      "bom-ref": "pkg:pypi/opentelemetry-api@1.45.1",
+      "purl": "pkg:pypi/opentelemetry-api@1.45.2",
+      "bom-ref": "pkg:pypi/opentelemetry-api@1.45.2",
       "scope": "required",
       "licenses": [
         {
@@ -12798,11 +12804,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "aa38ed19bcc084ba42782a73255b3582283eced7ad6dddbd6695189e69adfb75"
+          "content": "d7b0008e21e5fd61cbe7a7f34ca3b6905a78ab677d9bc395e299359c75cda6b4"
         },
         {
           "alg": "SHA256",
-          "content": "b31553efa588ae44bc306f863c785c5333a9ecc091248c6ee68b4b6c87fdedfb"
+          "content": "2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34"
         }
       ],
       "supplier": {
@@ -12839,10 +12845,10 @@
     },
     {
       "name": "opentelemetry-sdk",
-      "version": "1.45.1",
+      "version": "1.45.2",
       "type": "library",
-      "purl": "pkg:pypi/opentelemetry-sdk@1.45.1",
-      "bom-ref": "pkg:pypi/opentelemetry-sdk@1.45.1",
+      "purl": "pkg:pypi/opentelemetry-sdk@1.45.2",
+      "bom-ref": "pkg:pypi/opentelemetry-sdk@1.45.2",
       "scope": "required",
       "licenses": [
         {
@@ -12854,11 +12860,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "63d24a6ca645019a631e6a51999c73e93adcac1196ca640b8ae78a7cc4762bf3"
+          "content": "7eec4de13dd21ff3a1670dcb0e02079e692736f94d733dfdce5af461d884248d"
         },
         {
           "alg": "SHA256",
-          "content": "c604c11dc429810812348989115fa44bd558772a3d7442afc43d024f2c250ca4"
+          "content": "ff974ea70ee4f1d51e2ec152db37c2b626c7bf82bb3f7d86114fd8704e7199c6"
         }
       ],
       "supplier": {
@@ -12867,10 +12873,10 @@
     },
     {
       "name": "opentelemetry-semantic-conventions",
-      "version": "0.66b1",
+      "version": "0.66b2",
       "type": "library",
-      "purl": "pkg:pypi/opentelemetry-semantic-conventions@0.66b1",
-      "bom-ref": "pkg:pypi/opentelemetry-semantic-conventions@0.66b1",
+      "purl": "pkg:pypi/opentelemetry-semantic-conventions@0.66b2",
+      "bom-ref": "pkg:pypi/opentelemetry-semantic-conventions@0.66b2",
       "scope": "required",
       "licenses": [
         {
@@ -12882,11 +12888,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "497ca63bf383723411e8eaf60c8779e9877633c936bb641080adab59d0eb6ec8"
+          "content": "7da5f1a5dc4383eb66711d4d3d3e71824d9403ac1559fea021cc103c1a4c4976"
         },
         {
           "alg": "SHA256",
-          "content": "d4cddeb4315490b35213f55e2bdc9ac54bb1e4d318927475bed62b35545e581b"
+          "content": "4cbe61e5f9275d57ab31708446e7938ef4291ebbe6a7fca6f7a629c5acae87d8"
         }
       ],
       "supplier": {
@@ -13418,7 +13424,10 @@
           "alg": "SHA-512",
           "content": "mnvGdvOrIvJOBGUEdGkrVXjN8E/VkIJCkf2eS1DH2yv82ORUlLttmDt0rWY38yYZmVwciZwBUvHM20qxBZf40w=="
         }
-      ]
+      ],
+      "supplier": {
+        "name": "Konstantin Kaefer"
+      }
     },
     {
       "name": "pendulum",
@@ -14465,10 +14474,10 @@
     },
     {
       "name": "pyasn1",
-      "version": "0.6.4",
+      "version": "0.6.5",
       "type": "library",
-      "purl": "pkg:pypi/pyasn1@0.6.4",
-      "bom-ref": "pkg:pypi/pyasn1@0.6.4",
+      "purl": "pkg:pypi/pyasn1@0.6.5",
+      "bom-ref": "pkg:pypi/pyasn1@0.6.5",
       "scope": "required",
       "licenses": [
         {
@@ -14480,11 +14489,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "9c447d8431c947fe4c8febc4ed9e760bc29011a5b01e5c74b67025bd9fb8ce81"
+          "content": "6b11616a6bcf3a40e635f082bb232fa57b5e0dd7f517bd7ddd69ec3794508a47"
         },
         {
           "alg": "SHA256",
-          "content": "deda9277cfd454080ec40b207fb6df82206a3a2688735233cdcd8d3d565f088b"
+          "content": "4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587"
         }
       ],
       "supplier": {
@@ -14773,10 +14782,10 @@
     },
     {
       "name": "pypdf",
-      "version": "6.21.2",
+      "version": "6.21.4",
       "type": "library",
-      "purl": "pkg:pypi/pypdf@6.21.2",
-      "bom-ref": "pkg:pypi/pypdf@6.21.2",
+      "purl": "pkg:pypi/pypdf@6.21.4",
+      "bom-ref": "pkg:pypi/pypdf@6.21.4",
       "scope": "optional",
       "licenses": [
         {
@@ -14788,11 +14797,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "0a3e1c5c886a1be03646c16a04827cc166c2a0575c971b26a4bf89686551c2d4"
+          "content": "c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163"
         },
         {
           "alg": "SHA256",
-          "content": "1d44d1a3a200f25062adff0085b02040e4646431ac2ccac22e42679e91466084"
+          "content": "33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c"
         }
       ],
       "supplier": {
@@ -18608,7 +18617,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:generic/alfloop-dev/odayplus@efbdaf4365e12c2b5cff13f5a7c40bd40495c857",
+      "ref": "pkg:generic/alfloop-dev/odayplus@6fecf4d48687619841f8cd599adc1f89a5d80160",
       "dependsOn": [
         "pkg:npm/@deck.gl/core@9.3.7",
         "pkg:npm/@deck.gl/layers@9.3.7",
@@ -18618,7 +18627,7 @@
         "pkg:npm/argon2@0.45.1",
         "pkg:npm/h3-js@4.5.0",
         "pkg:npm/maplibre-gl@6.9.0",
-        "pkg:npm/next@15.5.28",
+        "pkg:npm/next@15.5.29",
         "pkg:npm/pg@8.23.0",
         "pkg:npm/react-dom@18.3.1",
         "pkg:npm/react@18.3.1",
@@ -18653,7 +18662,7 @@
         "pkg:pypi/pymoo@0.6.2",
         "pkg:pypi/pynacl@1.6.2",
         "pkg:pypi/pyomo@6.10.1",
-        "pkg:pypi/pypdf@6.21.2",
+        "pkg:pypi/pypdf@6.21.4",
         "pkg:pypi/pytest-xdist@3.8.0",
         "pkg:pypi/pytest@9.1.1",
         "pkg:pypi/pyyaml@6.0.3",
@@ -18695,7 +18704,7 @@
     {
       "ref": "pkg:npm/@types/node@20.14.10",
       "dependsOn": [
-        "pkg:npm/undici-types@8.3.0"
+        "pkg:npm/undici-types@5.26.5"
       ]
     },
     {
@@ -18773,7 +18782,7 @@
         "pkg:npm/@math.gl/polygon@4.1.0",
         "pkg:npm/@math.gl/web-mercator@4.1.0",
         "pkg:npm/@types/geojson@7946.0.16",
-        "pkg:npm/earcut@3.2.3"
+        "pkg:npm/earcut@2.2.4"
       ]
     },
     {
@@ -18805,7 +18814,7 @@
     {
       "ref": "pkg:npm/@eslint-community/eslint-utils@4.10.1",
       "dependsOn": [
-        "pkg:npm/eslint-visitor-keys@5.0.1"
+        "pkg:npm/eslint-visitor-keys@3.4.3"
       ]
     },
     {
@@ -18815,10 +18824,10 @@
         "pkg:npm/debug@4.4.3",
         "pkg:npm/espree@9.6.1",
         "pkg:npm/globals@13.24.0",
-        "pkg:npm/ignore@7.0.6",
+        "pkg:npm/ignore@5.3.2",
         "pkg:npm/import-fresh@3.3.1",
         "pkg:npm/js-yaml@4.3.2",
-        "pkg:npm/minimatch@10.2.5",
+        "pkg:npm/minimatch@3.1.5",
         "pkg:npm/strip-json-comments@3.1.1"
       ]
     },
@@ -18840,7 +18849,7 @@
       "dependsOn": [
         "pkg:npm/@humanwhocodes/object-schema@2.0.3",
         "pkg:npm/debug@4.4.3",
-        "pkg:npm/minimatch@10.2.5"
+        "pkg:npm/minimatch@3.1.5"
       ]
     },
     {
@@ -18852,7 +18861,7 @@
     {
       "ref": "pkg:npm/@img/sharp-wasm32@0.35.5",
       "dependsOn": [
-        "pkg:npm/@emnapi/runtime@1.11.1"
+        "pkg:npm/@emnapi/runtime@1.11.3"
       ]
     },
     {
@@ -18979,7 +18988,7 @@
       ]
     },
     {
-      "ref": "pkg:npm/@next/eslint-plugin-next@15.5.28",
+      "ref": "pkg:npm/@next/eslint-plugin-next@15.5.29",
       "dependsOn": [
         "pkg:npm/fast-glob@3.3.1"
       ]
@@ -19031,7 +19040,7 @@
         "pkg:npm/@babel/runtime@7.29.7",
         "pkg:npm/@types/aria-query@5.0.4",
         "pkg:npm/aria-query@5.3.0",
-        "pkg:npm/dom-accessibility-api@0.6.3",
+        "pkg:npm/dom-accessibility-api@0.5.16",
         "pkg:npm/lz-string@1.5.0",
         "pkg:npm/picocolors@1.1.1",
         "pkg:npm/pretty-format@27.5.1"
@@ -19076,7 +19085,7 @@
     {
       "ref": "pkg:npm/@types/pg@8.23.1",
       "dependsOn": [
-        "pkg:npm/@types/node@20.14.10",
+        "pkg:npm/@types/node@26.1.1",
         "pkg:npm/pg-protocol@1.16.0",
         "pkg:npm/pg-types@2.2.0"
       ]
@@ -19097,7 +19106,7 @@
     {
       "ref": "pkg:npm/@types/ws@8.18.1",
       "dependsOn": [
-        "pkg:npm/@types/node@20.14.10"
+        "pkg:npm/@types/node@26.1.1"
       ]
     },
     {
@@ -19157,7 +19166,7 @@
         "pkg:npm/@typescript-eslint/visitor-keys@8.65.0",
         "pkg:npm/debug@4.4.3",
         "pkg:npm/minimatch@10.2.5",
-        "pkg:npm/semver@6.3.1",
+        "pkg:npm/semver@7.8.5",
         "pkg:npm/tinyglobby@0.2.17",
         "pkg:npm/ts-api-utils@2.5.0"
       ]
@@ -19193,15 +19202,15 @@
     {
       "ref": "pkg:npm/@unrs/resolver-binding-wasm32-wasi@1.12.2",
       "dependsOn": [
-        "pkg:npm/@emnapi/core@1.11.1",
-        "pkg:npm/@emnapi/runtime@1.11.1",
+        "pkg:npm/@emnapi/core@1.10.0",
+        "pkg:npm/@emnapi/runtime@1.10.0",
         "pkg:npm/@napi-rs/wasm-runtime@1.1.6"
       ]
     },
     {
       "ref": "pkg:npm/@emnapi/core@1.10.0",
       "dependsOn": [
-        "pkg:npm/@emnapi/wasi-threads@1.2.2",
+        "pkg:npm/@emnapi/wasi-threads@1.2.1",
         "pkg:npm/tslib@2.8.1"
       ]
     },
@@ -19290,7 +19299,7 @@
     {
       "ref": "pkg:npm/apache-arrow@21.2.0",
       "dependsOn": [
-        "pkg:npm/@types/node@20.14.10",
+        "pkg:npm/@types/node@25.9.5",
         "pkg:npm/flatbuffers@25.9.23",
         "pkg:npm/json-with-bigint@3.5.10",
         "pkg:npm/tslib@2.8.1"
@@ -19299,7 +19308,7 @@
     {
       "ref": "pkg:npm/@types/node@25.9.5",
       "dependsOn": [
-        "pkg:npm/undici-types@8.3.0"
+        "pkg:npm/undici-types@7.24.6"
       ]
     },
     {
@@ -19415,7 +19424,7 @@
     {
       "ref": "pkg:npm/brace-expansion@1.1.21",
       "dependsOn": [
-        "pkg:npm/balanced-match@4.0.4",
+        "pkg:npm/balanced-match@1.0.2",
         "pkg:npm/concat-map@0.0.1"
       ]
     },
@@ -19428,7 +19437,7 @@
     {
       "ref": "pkg:npm/buffer-image-size@0.6.4",
       "dependsOn": [
-        "pkg:npm/@types/node@20.14.10"
+        "pkg:npm/@types/node@26.1.1"
       ]
     },
     {
@@ -19681,17 +19690,17 @@
         "pkg:npm/doctrine@3.0.0",
         "pkg:npm/escape-string-regexp@4.0.0",
         "pkg:npm/eslint-scope@7.2.2",
-        "pkg:npm/eslint-visitor-keys@5.0.1",
+        "pkg:npm/eslint-visitor-keys@3.4.3",
         "pkg:npm/espree@9.6.1",
         "pkg:npm/esquery@1.7.0",
         "pkg:npm/esutils@2.0.3",
         "pkg:npm/fast-deep-equal@3.1.3",
         "pkg:npm/file-entry-cache@6.0.1",
         "pkg:npm/find-up@5.0.0",
-        "pkg:npm/glob-parent@5.1.2",
+        "pkg:npm/glob-parent@6.0.2",
         "pkg:npm/globals@13.24.0",
         "pkg:npm/graphemer@1.4.0",
-        "pkg:npm/ignore@7.0.6",
+        "pkg:npm/ignore@5.3.2",
         "pkg:npm/imurmurhash@0.1.4",
         "pkg:npm/is-glob@4.0.3",
         "pkg:npm/is-path-inside@3.0.3",
@@ -19699,7 +19708,7 @@
         "pkg:npm/json-stable-stringify-without-jsonify@1.0.1",
         "pkg:npm/levn@0.4.1",
         "pkg:npm/lodash.merge@4.6.2",
-        "pkg:npm/minimatch@10.2.5",
+        "pkg:npm/minimatch@3.1.5",
         "pkg:npm/natural-compare@1.4.0",
         "pkg:npm/optionator@0.9.4",
         "pkg:npm/strip-ansi@6.0.1",
@@ -19707,9 +19716,9 @@
       ]
     },
     {
-      "ref": "pkg:npm/eslint-config-next@15.5.28",
+      "ref": "pkg:npm/eslint-config-next@15.5.29",
       "dependsOn": [
-        "pkg:npm/@next/eslint-plugin-next@15.5.28",
+        "pkg:npm/@next/eslint-plugin-next@15.5.29",
         "pkg:npm/@rushstack/eslint-patch@1.16.1",
         "pkg:npm/@typescript-eslint/eslint-plugin@8.65.0",
         "pkg:npm/@typescript-eslint/parser@8.65.0",
@@ -19724,7 +19733,7 @@
     {
       "ref": "pkg:npm/eslint-import-resolver-node@0.3.10",
       "dependsOn": [
-        "pkg:npm/debug@4.4.3",
+        "pkg:npm/debug@3.2.7",
         "pkg:npm/is-core-module@2.16.2",
         "pkg:npm/resolve@2.0.0-next.7"
       ]
@@ -19750,7 +19759,7 @@
     {
       "ref": "pkg:npm/eslint-module-utils@2.14.0",
       "dependsOn": [
-        "pkg:npm/debug@4.4.3"
+        "pkg:npm/debug@3.2.7"
       ]
     },
     {
@@ -19761,14 +19770,14 @@
         "pkg:npm/array.prototype.findlastindex@1.2.6",
         "pkg:npm/array.prototype.flat@1.3.3",
         "pkg:npm/array.prototype.flatmap@1.3.3",
-        "pkg:npm/debug@4.4.3",
-        "pkg:npm/doctrine@3.0.0",
+        "pkg:npm/debug@3.2.7",
+        "pkg:npm/doctrine@2.1.0",
         "pkg:npm/eslint-import-resolver-node@0.3.10",
         "pkg:npm/eslint-module-utils@2.14.0",
         "pkg:npm/hasown@2.0.4",
         "pkg:npm/is-core-module@2.16.2",
         "pkg:npm/is-glob@4.0.3",
-        "pkg:npm/minimatch@10.2.5",
+        "pkg:npm/minimatch@3.1.5",
         "pkg:npm/object.fromentries@2.0.8",
         "pkg:npm/object.groupby@1.0.3",
         "pkg:npm/object.values@1.2.1",
@@ -19786,7 +19795,7 @@
     {
       "ref": "pkg:npm/eslint-plugin-jsx-a11y@6.10.2",
       "dependsOn": [
-        "pkg:npm/aria-query@5.3.0",
+        "pkg:npm/aria-query@5.3.2",
         "pkg:npm/array-includes@3.1.9",
         "pkg:npm/array.prototype.flatmap@1.3.3",
         "pkg:npm/ast-types-flow@0.0.8",
@@ -19797,7 +19806,7 @@
         "pkg:npm/hasown@2.0.4",
         "pkg:npm/jsx-ast-utils@3.3.5",
         "pkg:npm/language-tags@1.0.9",
-        "pkg:npm/minimatch@10.2.5",
+        "pkg:npm/minimatch@3.1.5",
         "pkg:npm/object.fromentries@2.0.8",
         "pkg:npm/safe-regex-test@1.1.0",
         "pkg:npm/string.prototype.includes@2.0.1"
@@ -19810,12 +19819,12 @@
         "pkg:npm/array.prototype.findlast@1.2.5",
         "pkg:npm/array.prototype.flatmap@1.3.3",
         "pkg:npm/array.prototype.tosorted@1.1.4",
-        "pkg:npm/doctrine@3.0.0",
+        "pkg:npm/doctrine@2.1.0",
         "pkg:npm/es-iterator-helpers@1.4.0",
         "pkg:npm/estraverse@5.3.0",
         "pkg:npm/hasown@2.0.4",
         "pkg:npm/jsx-ast-utils@3.3.5",
-        "pkg:npm/minimatch@10.2.5",
+        "pkg:npm/minimatch@3.1.5",
         "pkg:npm/object.entries@1.1.9",
         "pkg:npm/object.fromentries@2.0.8",
         "pkg:npm/object.values@1.2.1",
@@ -19838,7 +19847,7 @@
       "dependsOn": [
         "pkg:npm/acorn-jsx@5.3.2",
         "pkg:npm/acorn@8.17.0",
-        "pkg:npm/eslint-visitor-keys@5.0.1"
+        "pkg:npm/eslint-visitor-keys@3.4.3"
       ]
     },
     {
@@ -19970,7 +19979,7 @@
         "pkg:npm/fs.realpath@1.0.0",
         "pkg:npm/inflight@1.0.6",
         "pkg:npm/inherits@2.0.4",
-        "pkg:npm/minimatch@10.2.5",
+        "pkg:npm/minimatch@3.1.5",
         "pkg:npm/once@1.4.0",
         "pkg:npm/path-is-absolute@1.0.1"
       ]
@@ -19997,7 +20006,7 @@
     {
       "ref": "pkg:npm/happy-dom@21.0.4",
       "dependsOn": [
-        "pkg:npm/@types/node@20.14.10",
+        "pkg:npm/@types/node@26.1.1",
         "pkg:npm/@types/whatwg-mimetype@3.0.2",
         "pkg:npm/@types/ws@8.18.1",
         "pkg:npm/buffer-image-size@0.6.4",
@@ -20086,7 +20095,7 @@
     {
       "ref": "pkg:npm/is-bun-module@2.0.0",
       "dependsOn": [
-        "pkg:npm/semver@6.3.1"
+        "pkg:npm/semver@7.8.5"
       ]
     },
     {
@@ -20279,13 +20288,13 @@
     {
       "ref": "pkg:npm/minimatch@3.1.5",
       "dependsOn": [
-        "pkg:npm/brace-expansion@5.0.12"
+        "pkg:npm/brace-expansion@1.1.21"
       ]
     },
     {
-      "ref": "pkg:npm/next@15.5.28",
+      "ref": "pkg:npm/next@15.5.29",
       "dependsOn": [
-        "pkg:npm/@next/env@15.5.28",
+        "pkg:npm/@next/env@15.5.29",
         "pkg:npm/@swc/helpers@0.5.15",
         "pkg:npm/caniuse-lite@1.0.30001806",
         "pkg:npm/postcss@8.5.28",
@@ -20441,8 +20450,8 @@
       "ref": "pkg:npm/pretty-format@27.5.1",
       "dependsOn": [
         "pkg:npm/ansi-regex@5.0.1",
-        "pkg:npm/ansi-styles@4.3.0",
-        "pkg:npm/react-is@16.13.1"
+        "pkg:npm/ansi-styles@5.2.0",
+        "pkg:npm/react-is@17.0.2"
       ]
     },
     {
@@ -20597,7 +20606,7 @@
       "dependsOn": [
         "pkg:npm/@img/colour@1.1.0",
         "pkg:npm/detect-libc@2.1.2",
-        "pkg:npm/semver@6.3.1"
+        "pkg:npm/semver@7.8.5"
       ]
     },
     {
@@ -20740,7 +20749,7 @@
       "ref": "pkg:npm/tinyglobby@0.2.17",
       "dependsOn": [
         "pkg:npm/fdir@6.5.0",
-        "pkg:npm/picomatch@2.3.2"
+        "pkg:npm/picomatch@4.0.5"
       ]
     },
     {
@@ -20830,7 +20839,7 @@
       "ref": "pkg:npm/vite@8.1.6",
       "dependsOn": [
         "pkg:npm/lightningcss@1.33.0",
-        "pkg:npm/picomatch@2.3.2",
+        "pkg:npm/picomatch@4.0.5",
         "pkg:npm/postcss@8.5.28",
         "pkg:npm/rolldown@1.1.5",
         "pkg:npm/tinyglobby@0.2.17"
@@ -20851,7 +20860,7 @@
         "pkg:npm/magic-string@0.30.21",
         "pkg:npm/obug@2.1.4",
         "pkg:npm/pathe@2.0.3",
-        "pkg:npm/picomatch@2.3.2",
+        "pkg:npm/picomatch@4.0.5",
         "pkg:npm/std-env@4.2.0",
         "pkg:npm/tinybench@2.9.0",
         "pkg:npm/tinyexec@1.2.4",
@@ -21498,9 +21507,9 @@
         "pkg:pypi/fastapi@0.138.1",
         "pkg:pypi/gitpython@3.2.1",
         "pkg:pypi/importlib-metadata@9.0.0",
-        "pkg:pypi/opentelemetry-api@1.45.1",
+        "pkg:pypi/opentelemetry-api@1.45.2",
         "pkg:pypi/opentelemetry-proto@1.44.0",
-        "pkg:pypi/opentelemetry-sdk@1.45.1",
+        "pkg:pypi/opentelemetry-sdk@1.45.2",
         "pkg:pypi/packaging@26.2",
         "pkg:pypi/protobuf@6.33.6",
         "pkg:pypi/pydantic@2.13.4",
@@ -21518,9 +21527,9 @@
       "dependsOn": [
         "pkg:pypi/cachetools@7.1.6",
         "pkg:pypi/databricks-sdk@0.122.0",
-        "pkg:pypi/opentelemetry-api@1.45.1",
+        "pkg:pypi/opentelemetry-api@1.45.2",
         "pkg:pypi/opentelemetry-proto@1.44.0",
-        "pkg:pypi/opentelemetry-sdk@1.45.1",
+        "pkg:pypi/opentelemetry-sdk@1.45.2",
         "pkg:pypi/packaging@26.2",
         "pkg:pypi/protobuf@6.33.6",
         "pkg:pypi/pydantic@2.13.4"
@@ -21610,7 +21619,7 @@
       ]
     },
     {
-      "ref": "pkg:pypi/opentelemetry-api@1.45.1",
+      "ref": "pkg:pypi/opentelemetry-api@1.45.2",
       "dependsOn": [
         "pkg:pypi/typing-extensions@4.15.0"
       ]
@@ -21622,17 +21631,17 @@
       ]
     },
     {
-      "ref": "pkg:pypi/opentelemetry-sdk@1.45.1",
+      "ref": "pkg:pypi/opentelemetry-sdk@1.45.2",
       "dependsOn": [
-        "pkg:pypi/opentelemetry-api@1.45.1",
-        "pkg:pypi/opentelemetry-semantic-conventions@0.66b1",
+        "pkg:pypi/opentelemetry-api@1.45.2",
+        "pkg:pypi/opentelemetry-semantic-conventions@0.66b2",
         "pkg:pypi/typing-extensions@4.15.0"
       ]
     },
     {
-      "ref": "pkg:pypi/opentelemetry-semantic-conventions@0.66b1",
+      "ref": "pkg:pypi/opentelemetry-semantic-conventions@0.66b2",
       "dependsOn": [
-        "pkg:pypi/opentelemetry-api@1.45.1",
+        "pkg:pypi/opentelemetry-api@1.45.2",
         "pkg:pypi/typing-extensions@4.15.0"
       ]
     },
@@ -21734,7 +21743,7 @@
     {
       "ref": "pkg:pypi/pyasn1-modules@0.4.2",
       "dependsOn": [
-        "pkg:pypi/pyasn1@0.6.4"
+        "pkg:pypi/pyasn1@0.6.5"
       ]
     },
     {

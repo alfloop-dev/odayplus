@@ -105,8 +105,9 @@ BOOTSTRAP_AUDIT_EVENT = "identity.account.bootstrap"
 # and adds a real password sign-in/session/sign-out journey through the Web.
 # ODP-CORE-OPS-RELEASE-PROFILE-001: ``core-ops`` ships core operations to dev,
 # staging and production ahead of trained models. It shares dev-admin's
-# "missing models must be truthfully refused" scope but not its dev-only
-# password journey or ODP_DEV_ADMIN_* inputs.
+# "missing models must be truthfully refused" scope but not its
+# ODP_DEV_ADMIN_* inputs. The password journey itself is run for dev-admin and
+# for every staging run (GateConfig.password_journey).
 RELEASE_PROFILE_FULL = "full"
 RELEASE_PROFILE_DEV_ADMIN = "dev-admin"
 RELEASE_PROFILE_CORE_OPS = "core-ops"
@@ -295,7 +296,8 @@ DEPENDENCY_ACTIONS: Mapping[str, str] = {
     ),
     "session": (
         "Repair the Web password sign-in path: the provisioned operator account "
-        "(ODP_DEV_ADMIN_USERNAME/ODP_DEV_ADMIN_PASSWORD), the durable Web "
+        "(ODP_DEV_ADMIN_USERNAME/ODP_DEV_ADMIN_PASSWORD on dev; the release's "
+        "admin bootstrap job and admin secrets on staging), the durable Web "
         "session store and login throttle in PostgreSQL, and the session "
         "secret/identity signing key shared by Web and API."
     ),
@@ -409,6 +411,19 @@ class GateConfig:
     @property
     def dev_admin(self) -> bool:
         return self.release_profile == RELEASE_PROFILE_DEV_ADMIN
+
+    @property
+    def password_journey(self) -> bool:
+        """Whether the release must prove the Web password sign-in journey.
+
+        dev-admin always does. Staging does for every admitted profile: Google
+        user OAuth is off there (D15), so password sign-in is its only human
+        sign-in (ODP-EPHEMERAL-STAGING-ROLLOUT-001). Staging signs in as its
+        release-scoped bootstrap administrator (``bootstrap_admin_*`` plus the
+        one-time secret in ``dev_admin_initial_password``), never a dev input.
+        """
+
+        return self.dev_admin or self.expected_deployment == "staging"
 
     @property
     def model_readiness_claimed(self) -> bool:
@@ -1014,7 +1029,7 @@ def _release_profile_config_checks(config: GateConfig) -> list[CheckResult]:
             ),
             "release-profile",
         )
-    if config.dev_admin:
+    if config.password_journey:
         resolved_username = config.dev_admin_username or config.bootstrap_admin_username
         resolved_password = config.dev_admin_password or config.bootstrap_admin_password
         _check(
@@ -1025,6 +1040,8 @@ def _release_profile_config_checks(config: GateConfig) -> list[CheckResult]:
                 "configured"
                 if resolved_username and resolved_password
                 else f"missing {DEV_ADMIN_USERNAME_ENV}/{DEV_ADMIN_PASSWORD_ENV}"
+                if config.dev_admin
+                else "missing the release-scoped password sign-in account"
             ),
             "config",
         )
@@ -1651,11 +1668,24 @@ def _check_model_lineage(
     )
 
 
+def _is_unpromoted_dev_version(item: Any) -> bool:
+    """A registered dev candidate that no approval or alias has touched."""
+
+    return (
+        isinstance(item, Mapping)
+        and item.get("stage") == "dev"
+        and item.get("aliases") == []
+        and item.get("approved_by") is None
+        and item.get("approved_at") is None
+    )
+
+
 def _check_model_registry_refused(
     response: HttpResponse,
     *,
     checks: list[CheckResult],
     registry_bound: bool = False,
+    allow_unpromoted_dev_versions: bool = False,
 ) -> None:
     """With production bindings unverified, the model registry must refuse.
 
@@ -1668,21 +1698,35 @@ def _check_model_registry_refused(
     When the runtime reports the remote registry as bound
     (``learninghubRegistryBound``) the reads do come from the approved
     registry, so an empty listing is the honest answer for "no verified
-    versions yet". Only an empty listing is accepted there: any served version
-    still blocks, because nothing has been verified for production.
+    versions yet". Outside dev only an empty listing is accepted there: any
+    served version still blocks, because nothing has been verified for
+    production.
+
+    ``allow_unpromoted_dev_versions`` is set only for a dev deployment. A dev
+    registry may then also hold trained candidates that were registered but
+    never promoted: every listed version must be at stage ``dev`` with no
+    alias and no approval. Any approved, aliased or later-stage version still
+    blocks, so nothing is ever presented as verified for production.
     """
 
     refused = (not response.failed) and response.status == 503
     expected = "503 while production bindings are unverified"
     if registry_bound and not refused:
         payload = _as_dict(response.payload)
-        refused = (
-            (not response.failed)
-            and response.status == 200
-            and payload.get("items") == []
-            and payload.get("count") == 0
-        )
+        items = payload.get("items")
+        served = (not response.failed) and response.status == 200 and isinstance(items, list)
+        refused = served and items == [] and payload.get("count") == 0
         expected = "503, or 200 with no model versions from the bound registry"
+        if allow_unpromoted_dev_versions:
+            refused = refused or (
+                served
+                and payload.get("count") == len(items)
+                and all(_is_unpromoted_dev_version(item) for item in items)
+            )
+            expected = (
+                "503, or 200 from the bound registry with no versions or only unpromoted "
+                "dev versions (stage=dev, no aliases, not approved)"
+            )
     _check(
         checks,
         refused,
@@ -1751,6 +1795,33 @@ def _payload_mentions(response: HttpResponse, code: str) -> bool:
     return code in json.dumps(response.payload, sort_keys=True)
 
 
+def _session_account_id(record: Mapping[str, Any]) -> str | None:
+    """The authoritative account UUID a Web session for ``record`` must carry."""
+    subject_id = record.get("subject_id")
+    return subject_id if _canonical_uuid(subject_id) == subject_id else None
+
+
+def _session_subject_is_account(session: HttpResponse, account_id: str | None) -> bool:
+    """/auth/session names the server-side account UUID, never the username
+    (apps/web/src/app/auth/session/route.ts); an unresolved account never binds."""
+    return (
+        not session.failed
+        and session.status == 200
+        and account_id is not None
+        and session.payload.get("subject") == account_id
+    )
+
+
+def _principal_is_account(principal: HttpResponse, account_id: str | None) -> bool:
+    """/api/v1/auth/principal names the same server-verified account UUID."""
+    return (
+        not principal.failed
+        and principal.status == 200
+        and account_id is not None
+        and principal.payload.get("account_id") == account_id
+    )
+
+
 def _check_dev_admin_session(
     *,
     web: HttpClient | None,
@@ -1769,12 +1840,15 @@ def _check_dev_admin_session(
     bearer, role, or tenant header is injected; the only identity the API sees
     is the one the Web session carries.
 
+    It runs whenever ``config.password_journey`` holds: the dev-admin profile,
+    and every staging release with its release-scoped bootstrap administrator.
+
     The supported operations exercised, in order:
 
     1. anonymous session/API reads are refused;
     2. a wrong password is refused without issuing a session;
     3. password sign-in (or initial secret sign-in + first-password rotation if fresh);
-    4. the session resolves to that account;
+    4. the session and /api/v1/auth/principal resolve to that account's UUID;
     5. GET /api/v1/operator/users is served from the identity schema, lists the
        active pure admin or explicitly read-enabled admin; the latter must bind
        to /auth/principal and an audited finite canonical read-role grant;
@@ -2020,23 +2094,14 @@ def _check_dev_admin_session(
         )
         return
 
-    # 4. The session resolves to the signed-in account.
+    # 4. Read the session and the API's verified principal for the same cookie;
+    #    both are bound below, once the identity user list has named the
+    #    account UUID the signed-in username resolves to.
     current = web.request(
         "GET", "/auth/session", authenticated=False, headers=session_headers(cookies)
     )
-    _check(
-        checks,
-        (not current.failed)
-        and current.status == 200
-        and current.payload.get("subject") == username,
-        "session:session_resolves_account",
-        (
-            f"status={current.status} subjectMatches="
-            f"{current.payload.get('subject') == username}"
-            if not current.failed
-            else current.error
-        ),
-        "session",
+    principal = web.request(
+        "GET", "/api/v1/auth/principal", authenticated=False, headers=session_headers(cookies)
     )
     operations.append("session_read")
 
@@ -2053,6 +2118,25 @@ def _check_dev_admin_session(
         or _as_dict(u.get("attributes")).get("username") == username
     ]
     own_record = own[0] if len(own) == 1 else {}
+    session_account = _session_account_id(own_record)
+    subject_matches = _session_subject_is_account(current, session_account)
+    principal_matches = _principal_is_account(principal, session_account)
+    # Every account mode (bootstrap, read-enabled, invited) binds the cookie to
+    # one account UUID that the session, the identity list and the API agree on.
+    session_bound = subject_matches and principal_matches
+    _check(
+        checks,
+        session_bound,
+        "session:session_resolves_account",
+        (
+            f"status={current.status} subjectMatches={subject_matches} "
+            f"accountResolved={session_account is not None} "
+            f"principalStatus={principal.status} principalAccountMatches={principal_matches}"
+            if not current.failed
+            else current.error
+        ),
+        "session",
+    )
     read_admin = (
         _read_admin_roles(own_record.get("roles"))
         and own_record.get("status") == "active"
@@ -2097,19 +2181,12 @@ def _check_dev_admin_session(
         if not matched:
             return
     if read_admin:
-        principal = web.request(
-            "GET", "/api/v1/auth/principal", authenticated=False, headers=session_headers(cookies)
-        )
         snapshot = _identity_snapshot(own_record)
         bound = (
-            not principal.failed and principal.status == 200 and snapshot is not None
-            and _canonical_uuid(snapshot["subject_id"]) is not None
-            and principal.payload.get("account_id") == snapshot["subject_id"]
+            session_bound and snapshot is not None
             and principal.payload.get("tenant_id") == snapshot["scope"]["tenant_id"]
             and _read_admin_roles(principal.payload.get("roles"))
             and sorted(principal.payload["roles"]) == snapshot["roles"]
-            and not current.failed and current.status == 200
-            and current.payload.get("subject") == snapshot["username"]
         )
         _check(checks, bound, "admin:read_principal_bound",
                f"status={principal.status} accountTenantRolesBound={bound}", "auth")
@@ -2171,15 +2248,10 @@ def _check_dev_admin_session(
             return
         # Even a pure invited administrator must bind the cookie's subject to
         # the API's server-verified account, tenant and exact finite role set.
-        principal = web.request(
-            "GET", "/api/v1/auth/principal", authenticated=False, headers=session_headers(cookies)
-        )
         bound = (
-            not principal.failed and principal.status == 200
-            and principal.payload.get("account_id") == own_record["subject_id"]
+            session_bound
             and principal.payload.get("tenant_id") == own_record["scope"]["tenant_id"]
             and principal.payload.get("roles") == ["platform_admin"]
-            and not current.failed and current.status == 200 and current.payload.get("subject") == username
         )
         _check(checks, bound, "admin:invitation_principal_bound",
                f"status={principal.status} accountTenantRolesBound={bound}", "auth")
@@ -2231,6 +2303,20 @@ def _check_dev_admin_session(
             "tenant-isolation",
         )
         return
+    if pure_admin and not invited and session_bound:
+        # The shared account binding does not establish tenant or grants.
+        # Keep the bootstrap principal inside the same authoritative scope;
+        # unknown own scope remains the existing no-probe refusal above.
+        bound = (
+            principal.payload.get("tenant_id") == own_tenant
+            and principal.payload.get("roles") == ["platform_admin"]
+        )
+        _check(
+            checks, bound, "admin:bootstrap_principal_bound",
+            f"status={principal.status} accountTenantRolesBound={bound}", "auth",
+        )
+        if not bound:
+            return
     foreign_tenant = _foreign_tenant_for(own_tenant)
     probe_scope = dict(own_snapshot["scope"])
     probe_scope["tenant_id"] = foreign_tenant
@@ -2483,11 +2569,11 @@ def _check_dev_admin_session(
         form_session = web.request(
             "GET", "/auth/session", authenticated=False, headers=session_headers(form_cookies)
         )
+        form_bound = _session_subject_is_account(form_session, session_account)
         _check(
-            checks, (not form_session.failed) and form_session.status == 200
-            and form_session.payload.get("subject") == username,
+            checks, form_bound,
             "session:html_form_session_resolves_account",
-            f"status={form_session.status} subjectMatches={form_session.payload.get('subject') == username}",
+            f"status={form_session.status} subjectMatches={form_bound}",
             "session",
         )
         form_page = web.request(
@@ -3089,6 +3175,7 @@ def evaluate_gate(
                 models_response,
                 checks=checks,
                 registry_bound=runtime_models.get("learninghubRegistryBound") is True,
+                allow_unpromoted_dev_versions=config.expected_deployment == "dev",
             )
         else:
             _check_model_lineage(models_response, checks=checks)
@@ -3114,7 +3201,7 @@ def evaluate_gate(
             provider=runtime_provider,
             checks=checks,
         )
-        if config.dev_admin:
+        if config.password_journey:
             _check_dev_admin_session(
                 web=web_http,
                 config=config,

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
@@ -16,10 +17,11 @@ import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 from psycopg.conninfo import conninfo_to_dict
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from apps.api.app.routes import listings
 from apps.api.app.routes.operator import create_operator_router
+from apps.api.oday_api.security.dependencies import bind_audit_log, bind_persistence
 from apps.worker.oday_worker.handlers import build_default_registry
 from apps.worker.oday_worker.main import ODayWorker
 from modules.listing.application.intake_score_delivery import INTAKE_SITESCORE_JOB_TYPE
@@ -30,9 +32,17 @@ from tests.support.intake_score_synthetic import (
     SCOPE,
     TENANT,
     BrowserModelRuntime,
+    RetainedBrowserHistory,
     prepare_database,
     ready_scenario,
 )
+
+
+class RetainedHistoryScenario(BaseModel):
+    # Closed fixture selection on the existing isolated control, not a product
+    # reset/seed API or a caller-supplied Intake/import payload.
+    model_config = ConfigDict(extra="forbid")
+    retained_history: RetainedBrowserHistory
 
 
 class Drain(BaseModel):
@@ -59,8 +69,12 @@ def create_app():
     if not database_url and os.environ.get("ODP_SCORE_BROWSER_DATABASE_URL_FILE"):
         database_url = Path(os.environ["ODP_SCORE_BROWSER_DATABASE_URL_FILE"]).read_text().strip()
     control_key = os.environ.get("ODP_SCORE_BROWSER_CONTROL_KEY", "")
+    database_info = conninfo_to_dict(database_url)
+    name = database_info.get("dbname", "")
+    native_owned = (re.fullmatch(r"oday_native_parser_p_[0-9a-f]{16}", name) is not None
+        and database_info.get("host") in {"127.0.0.1", "localhost"})
     if (os.environ.get("ODP_SCORE_BROWSER_MODE") != "isolated-synthetic"
-            or not conninfo_to_dict(database_url).get("dbname", "").startswith("odp_score_browser_")
+            or not (name.startswith("odp_score_browser_") or native_owned)
             or len(control_key) < 32 or os.environ.get("ODP_PRODUCT_MODE") != "poc"):
         raise RuntimeError("Explicit isolated synthetic browser configuration required")
     os.environ["ODAY_DATABASE_URL"] = database_url
@@ -72,6 +86,10 @@ def create_app():
     if initialized is None:
         prepare_database(database_url)
     bundle = build_persistence(mode="postgresql")
+    # Local JWTs resolve the actual SQL identity/session stores, just as in
+    # the normal API composition. Configured auth never trusts test personas.
+    bind_persistence(bundle)
+    bind_audit_log(bundle.audit_log)
     scenarios = {}
     observations = {}
     controls = Lock()
@@ -84,6 +102,7 @@ def create_app():
 
     app = FastAPI(lifespan=lifespan)
     app.state.persistence_bundle = bundle
+    app.state.audit_log = bundle.audit_log
     app.state.operator_intake_repository = bundle.operator_intake_repository
     app.state.job_queue = bundle.job_queue
     app.include_router(create_operator_router(
@@ -94,9 +113,12 @@ def create_app():
         avm_repository_for_tenant=lambda tenant: bundle._scoped_repository("avm_repository", tenant),
         netplan_repository_for_tenant=lambda tenant: bundle._scoped_repository("netplan_repository", tenant),
         priceops_repository_for_tenant=lambda tenant: bundle._scoped_repository("priceops_repository", tenant),
+        priceops_store_repository=bundle.store_repository,
+        priceops_brand_repository=bundle.brand_repository,
         intake_workflow_store=bundle.assisted_intake_store,
         intake_workflow_policy=bundle.assisted_intake_workflow_policy,
         model_runtime=read_runtime,
+        score_execution_service=bundle.score_execution_service(model_runtime=read_runtime),
         live_repository=OperatorLiveRepository(bundle), require_live_data=True,
         persistence_mode="postgresql", provider_mode="live", allow_test_reset=False,
     ), prefix="/api/v1")
@@ -129,7 +151,7 @@ def create_app():
         prediction_id = result.get("prediction_run_id") if result else None
         score_run_id = result.get("sitescore_run_id") if result else None
         candidates = [c for c in bundle.listing_repository_for_tenant(TENANT).list_candidates()
-                      if c.candidate_site.listing_id == case["listing_id"]]
+                      if case["listing_id"] and c.candidate_site.listing_id == case["listing_id"]]
         events = [e.event_type for e in bundle.outbox_repository.get_unpublished_events()
                   if e.payload.get("candidate_site_id") == candidate_id and candidate_id]
         audit_rows = bundle.engine.query(
@@ -167,7 +189,7 @@ def create_app():
                                        "infer_calls": read_runtime.infer_calls}}
 
     @app.post("/_synthetic/scenarios", dependencies=[Depends(control)])
-    def seed():
+    def seed(body: RetainedHistoryScenario | None = None):
         with controls:
             # A debugging/restart interval can exceed the real audit backlog
             # gate. Deliver pending evidence through the real audit worker;
@@ -180,7 +202,8 @@ def create_app():
                         break
             finally:
                 audit_bundle.engine.close()
-            case = ready_scenario(database_url, bundle, TestClient(app))
+            case = ready_scenario(database_url, bundle, TestClient(app),
+                                  retained_history=body.retained_history if body else None)
             scenarios[case["scenario_id"]] = case
             return state(case["scenario_id"])
 

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import { parseUrlState, serializeUrlState } from "./urlState";
+import { parseUrlState, serializeUrlState, intakePathSelection, buildInboxReturnHref, buildDurableDetailHref, intakeNavigationHash } from "./urlState";
 import { parseInboxUrlState, serializeInboxUrlState, toIntakeInboxQuery, type IntakeInboxFilterState } from "./inboxUrlState";
 import type {
   AssistedIntake,
@@ -11,6 +11,7 @@ import type {
   IntakeFieldValue,
   IntakeInboxPage,
   IntakeInboxQuery,
+  IntakeDecidePayload,
   JobReceipt,
   PromotionDecisionReceipt,
   SlaReceipt,
@@ -20,7 +21,7 @@ import { getOperatorRole } from "../../navigation";
 import styles from "./intake.module.css";
 import type { IntakeHeatZoneOptions } from "./AddListingFromUrlDialog";
 import { ListingInboxIntakeView } from "./ListingInboxIntakeView";
-import { IntakeDecisionDialog } from "./IntakeDecisionDialog";
+import { IntakeDecisionDialog, type IntakeDecisionDraft } from "./IntakeDecisionDialog";
 import { IntakeProcessingDetail } from "./IntakeProcessingDetail";
 import { IntakeFieldFixDialog } from "./IntakeFieldFixDialog";
 import type {
@@ -34,7 +35,6 @@ import {
   buildIntakeClient,
   intakeApi,
   missingClientError,
-  newIdempotencyKey,
   newIntakeActionIdempotencyKey,
   newCorrelationId,
   toIntakeApiError,
@@ -65,7 +65,7 @@ export function AssistedIntakeSection({
   initialDialog,
   initialSelectedId,
   selectedHeatZoneId,
-  heatZoneOptions,
+  canonicalIntakeAvailable = false,
   targetListings = [],
 }: {
   activeRoleId: OperatorRoleId;
@@ -74,6 +74,7 @@ export function AssistedIntakeSection({
   initialSelectedId?: string;
   selectedHeatZoneId?: string;
   heatZoneOptions?: IntakeHeatZoneOptions;
+  canonicalIntakeAvailable?: boolean;
   targetListings?: TargetListingData[];
 }) {
   const router = useRouter();
@@ -111,11 +112,7 @@ export function AssistedIntakeSection({
   }, [activeSubjectId]);
 
   const urlState = useMemo(() => parseUrlState(searchParams), [searchParams]);
-  const durableRouteSelectedId = useMemo(() => {
-    const match = /^\/intake\/([^/]+)$/.exec(pathname);
-    if (!match) return undefined;
-    try { return decodeURIComponent(match[1]); } catch { return null; }
-  }, [pathname]);
+  const durableRouteSelectedId = useMemo(() => intakePathSelection(pathname), [pathname]);
 
   const selectedId = durableRouteSelectedId !== undefined
     ? durableRouteSelectedId
@@ -182,8 +179,10 @@ export function AssistedIntakeSection({
     };
     const newParams = serializeUrlState(nextState, navigationParams.current);
     navigationParams.current = newParams;
-    const hash = window.location.hash.startsWith("#intake/") ? "" : window.location.hash;
-    router[historyMode](`${pathname}?${newParams.toString()}${hash}`, { scroll: false });
+    const hash = intakeNavigationHash(window.location.hash);
+    router[historyMode](nextState.intakeKind === "canonical"
+      ? buildInboxReturnHref(nextState, newParams, hash)
+      : `${pathname}?${newParams.toString()}${hash}`, { scroll: false });
   }, [selectedId, dialog, pathname, router, durableRouteSelectedId]);
   const updateInboxFilters = useCallback((next: IntakeInboxFilterState) => {
     const params = serializeInboxUrlState(next, navigationParams.current);
@@ -202,7 +201,10 @@ export function AssistedIntakeSection({
   // A list omission or failed direct GET must not discard this exact draft.
   const decisionScope = useMemo(() => ({
     client, activeRoleId, activeSubjectId, selectedId, decisionKind, dialog,
-    idempotencyKey: null as string | null,
+    command: null as {
+      idempotencyKey: string; correlationId: string; ifMatch: string;
+      payload: IntakeDecidePayload; record: AssistedIntake;
+    } | null,
   }), [client, activeRoleId, activeSubjectId, selectedId, decisionKind, dialog]);
   const currentDecisionScope = useRef<typeof decisionScope | null>(decisionScope);
   currentDecisionScope.current = decisionScope;
@@ -212,14 +214,21 @@ export function AssistedIntakeSection({
       if (currentDecisionScope.current === decisionScope) currentDecisionScope.current = null;
     };
   }, [decisionScope]);
-  const [decisionDraft, setDecisionDraft] = useState<{
-    scope: typeof decisionScope; reason: string; riskAcknowledged: boolean;
-  } | null>(null);
+  const [decisionDraft, setDecisionDraft] = useState<(IntakeDecisionDraft & {
+    scope: typeof decisionScope;
+  }) | null>(null);
   const [pendingDecision, setPendingDecision] = useState<typeof decisionScope | null>(null);
   const [decisionError, setDecisionError] = useState<{
     scope: typeof decisionScope; error: IntakeApiError;
   } | null>(null);
   const busy = otherCommandBusy || pendingDecision === decisionScope;
+  // Old add links and the Inbox button enter the same native URL form. There
+  // is no legacy writer fallback when the account-bound reader is unavailable.
+  useEffect(() => {
+    if (dialog !== "add" || urlState.intakeKind || !canonicalIntakeAvailable || !canPerform("submit", activeRoleId) || busy) return;
+    updateUrlState({ intakeKind: "canonical", canonicalCursor: "", selectedId: null,
+      dialog: "add", fixFieldKey: null, decisionKind: null, receiptId: null });
+  }, [dialog, urlState.intakeKind, canonicalIntakeAvailable, activeRoleId, busy, updateUrlState]);
   const currentDecisionDraft = decisionDraft?.scope === decisionScope
     ? decisionDraft : { reason: "", riskAcknowledged: false };
   const commandContext = JSON.stringify([selectedId, dialog, asgKind]);
@@ -232,12 +241,20 @@ export function AssistedIntakeSection({
   }>());
   const resourceCommandPending = useRef(false);
   const refreshGeneration = useRef(0);
-  // Every submit attempt reuses one key so a network retry cannot double-create.
-  const submitKeyRef = useRef<string | null>(null);
   const correctionKeyRef = useRef<string | null>(null);
   const assistedEntryKeyRef = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
+    // Keep the Inbox invoker mounted beneath native collection/add dialogs,
+    // but never resolve native navigation through the legacy list reader.
+    // Drop cached rows rather than exposing an old resource/context on return.
+    if (urlState.intakeKind) {
+      setRecords([]);
+      setPageData(undefined);
+      setLoadState("loading");
+      setLoadError(null);
+      return;
+    }
     // A role without listing:VIEW would get a guaranteed 403. That is a
     // permission state, not a failure, so don't issue the request at all.
     if (!canView(activeRoleId)) return;
@@ -252,6 +269,9 @@ export function AssistedIntakeSection({
     if (generation !== refreshGeneration.current || client !== activeClient.current) return;
     if (result.ok) {
       setRecords((current) => {
+        // Only the detail view retains an off-page selection. Command dialogs
+        // must resolve list omissions through the direct reader; the parent's
+        // decision scope retains the draft and same-key retry across unmounts.
         if (dialog !== "detail" || !selectedId) return result.value.items;
         if (result.value.items.some((item) => item.id === selectedId)) {
           return result.value.items;
@@ -274,6 +294,7 @@ export function AssistedIntakeSection({
     dialog,
     inboxQuery,
     selectedId,
+    urlState.intakeKind,
   ]);
 
   useEffect(() => {
@@ -431,7 +452,6 @@ export function AssistedIntakeSection({
     }
     updateUrlState({ dialog: null, selectedId, fixFieldKey: null, decisionKind: null, receiptId: null });
     setActionError(null);
-    submitKeyRef.current = null;
     correctionKeyRef.current = null;
     assistedEntryKeyRef.current = null;
   }
@@ -441,48 +461,21 @@ export function AssistedIntakeSection({
     setActionError(null);
   }
 
-  /** Merge a server response back into the queue; the server is authoritative. */
-  function applyRecord(record: AssistedIntake) {
+  /** Apply a receipt without replacing a newer observed version of this Intake. */
+  function applyRecord(record: AssistedIntake, source: "receipt" | "read") {
     if (client !== activeClient.current) return;
     setRecords((current) => {
       const index = current.findIndex((item) => item.id === record.id);
       if (index === -1) return [record, ...current];
+      const observedVersion = validResourceVersion(current[index].version);
+      const receiptVersion = validResourceVersion(record.version);
+      if (observedVersion !== null && (receiptVersion === null || receiptVersion < observedVersion
+        || (source === "receipt" && receiptVersion === observedVersion))) return current;
       const next = [...current];
       next[index] = record;
       return next;
     });
     updateUrlState({ selectedId: record.id });
-  }
-
-  async function handleSubmit({ url, heatZoneId }: { url: string; heatZoneId: string }) {
-    if (!client || busy) return;
-    setBusy(true);
-    setActionError(null);
-    if (!submitKeyRef.current) submitKeyRef.current = newIdempotencyKey(url);
-
-    const result = await intakeApi.submit(
-      client,
-      {
-        url,
-        heatZoneId: heatZoneId || null,
-      },
-      { idempotencyKey: submitKeyRef.current },
-    );
-    setBusy(false);
-
-    if (!result.ok) {
-      setActionError(result.error);
-      return;
-    }
-    submitKeyRef.current = null;
-    applyRecord(result.value);
-    updateUrlState({ dialog: "detail", selectedId: result.value.id });
-    setToast(
-      result.value.matchResult?.outcome === "EXACT_DUPLICATE"
-        ? `已於識別檢查攔截 — 此 URL 已存在（${result.value.matchResult.targetListingId ?? result.value.id}），未執行擷取`
-        : `收件 ${result.value.id} 已建立 — ${result.value.policyLabel}`,
-    );
-    void refresh();
   }
 
   async function handleFix({
@@ -520,7 +513,7 @@ export function AssistedIntakeSection({
       return;
     }
     correctionKeyRef.current = null;
-    applyRecord(result.value);
+    applyRecord(result.value, "receipt");
     updateUrlState({ dialog: "detail", fixFieldKey: null });
     setToast("已記錄人工修正（前後值已寫入 Audit）");
   }
@@ -558,7 +551,7 @@ export function AssistedIntakeSection({
       return;
     }
     assistedEntryKeyRef.current = null;
-    applyRecord(result.value);
+    applyRecord(result.value, "receipt");
     setToast("補錄完成 — 已進入比對");
     void refresh();
   }
@@ -575,21 +568,28 @@ export function AssistedIntakeSection({
     if (!client || !selected || !decisionKind || busy) return;
     const scope = decisionScope;
     if (currentDecisionScope.current !== scope || client !== activeClient.current) return;
+    if (!scope.command) {
+      const version = validResourceVersion(selected.version);
+      if (version === null) {
+        setDecisionError({ scope, error: unavailableResourceError("RESOURCE_VERSION_UNAVAILABLE", "Intake resource version") });
+        return;
+      }
+      scope.command = {
+        idempotencyKey: newIntakeActionIdempotencyKey(selected.id, `decide-${decisionKind}`),
+        correlationId: newCorrelationId(), ifMatch: `W/"${version}"`,
+        payload: { action: DECISION_API_ACTION[decisionKind as IntakeDecisionKind],
+          reason, riskSummary, riskAcknowledged },
+        record: structuredClone(selected),
+      };
+    }
+    const command = scope.command;
     setPendingDecision(scope);
     setDecisionError(null);
-    if (!scope.idempotencyKey) {
-      scope.idempotencyKey = newIntakeActionIdempotencyKey(selected.id, `decide-${decisionKind}`);
-    }
     const result = await intakeApi.decide(
       client,
-      selected.id,
-      {
-        action: DECISION_API_ACTION[decisionKind as IntakeDecisionKind],
-        reason,
-        riskSummary,
-        riskAcknowledged,
-      },
-      { idempotencyKey: scope.idempotencyKey },
+      command.record.id,
+      command.payload,
+      command,
     );
     // Abandoned principal/intent results cannot clear a newer dialog or draft.
     if (currentDecisionScope.current !== scope || client !== activeClient.current) return;
@@ -600,9 +600,9 @@ export function AssistedIntakeSection({
       setDecisionError({ scope, error: result.error });
       return;
     }
-    scope.idempotencyKey = null;
+    scope.command = null;
     setDecisionDraft(null);
-    applyRecord(result.value);
+    applyRecord(result.value, "receipt");
     updateUrlState({ dialog: "detail", decisionKind: null });
     setToast(`決策已寫入 — ${result.value.stage} · 已記錄於 Audit Trail`);
     void refresh();
@@ -619,7 +619,7 @@ export function AssistedIntakeSection({
       setActionError(result.error);
       return;
     }
-    applyRecord(result.value);
+    applyRecord(result.value, "receipt");
     setToast("已重試擷取 — 先前送件內容與人工修正已保留");
     void refresh();
   }
@@ -634,7 +634,7 @@ export function AssistedIntakeSection({
       setActionError(result.error);
       return;
     }
-    applyRecord(result.value);
+    applyRecord(result.value, "receipt");
     setToast(`收件 ${intakeId} 已直接重試；原始證據與修正紀錄保留`);
     void refresh();
   }
@@ -690,7 +690,7 @@ export function AssistedIntakeSection({
       setToast(input.successMessage);
       const getResult = await intakeApi.get(client, intakeId);
       if (!isCurrent()) return;
-      if (getResult.ok) applyRecord(getResult.value);
+      if (getResult.ok) applyRecord(getResult.value, "read");
       if (input.closeDialog) updateUrlState({ dialog: "detail" });
       void refresh();
     } catch (error: unknown) {
@@ -784,7 +784,7 @@ export function AssistedIntakeSection({
     );
     // The request consumed the intake's If-Match; refetch for the new version.
     const getResult = await intakeApi.get(client, selected.id);
-    if (getResult.ok) applyRecord(getResult.value);
+    if (getResult.ok) applyRecord(getResult.value, "read");
   }
 
   async function handleReviewPromotion(input: PromotionReviewInput) {
@@ -880,7 +880,7 @@ export function AssistedIntakeSection({
       const getResult = await intakeApi.get(client, selected.id);
       if (client !== activeClient.current || contextGeneration !== activeCommandContext.current.generation) return;
       if (getResult.ok) {
-        applyRecord(getResult.value);
+        applyRecord(getResult.value, "read");
         setActionError(null);
         // The worker advances promotion/job receipts independently of the
         // intake record. Refresh those authorities even if intake ID is stable.
@@ -967,15 +967,12 @@ export function AssistedIntakeSection({
     <>
       {!detailContextOpen ? <ListingInboxIntakeView
         activeRoleId={activeRoleId}
-        actionError={actionError}
         busy={busy}
         loadError={loadError}
         loadState={loadState}
-        addDialogRequested={dialog === "add"}
-        onAddDialogClosed={() => {
-          if (dialog === "add") updateUrlState({ dialog: null });
-        }}
-        onAddSubmit={handleSubmit}
+        onAddRequested={canonicalIntakeAvailable ? () => {
+          if (!busy) updateUrlState({ dialog: "add", selectedId: null }, "push");
+        } : undefined}
         onOpenDetail={openDetail}
         onRetryLoad={() => void refresh()}
         onRetryIntake={(intakeId) => void handleInboxRetry(intakeId)}
@@ -984,8 +981,11 @@ export function AssistedIntakeSection({
         pageData={pageData}
         records={records}
         selectedHeatZoneId={inboxQuery.selectedHeatZoneId}
-        heatZoneOptions={heatZoneOptions}
       /> : null}
+
+      {dialog === "add" && !canPerform("submit", activeRoleId) ? <p role="alert">
+        此角色無權新增正式收件，請確認登入與權限。
+      </p> : null}
 
       {/*
         The status/toast row is rendered after the detail layer: in a detail
@@ -1042,7 +1042,7 @@ export function AssistedIntakeSection({
             ...urlState,
             selectedId: selected.id,
             dialog: "detail",
-          }, searchParams)}
+          }, searchParams, typeof window === "undefined" ? "" : window.location.hash)}
           onAssistedEntrySave={handleAssistedEntry}
           onClose={closeDialog}
           onDecide={canDecide ? (kind) => {
@@ -1131,21 +1131,22 @@ export function AssistedIntakeSection({
           busy={busy}
           draft={currentDecisionDraft}
           error={decisionError?.scope === decisionScope ? decisionError.error : null}
+          hasPendingCommand={decisionScope.command !== null}
           kind={decisionKind}
           onDraftChange={(draft) => {
-            if (currentDecisionScope.current === decisionScope && client === activeClient.current) {
+            if (!decisionScope.command && currentDecisionScope.current === decisionScope && client === activeClient.current) {
               setDecisionDraft({ scope: decisionScope, ...draft });
             }
           }}
           onClose={() => {
-            decisionScope.idempotencyKey = null;
+            decisionScope.command = null;
             setDecisionDraft(null);
             setDecisionError(null);
             updateUrlState({ dialog: "detail", decisionKind: null });
             setActionError(null);
           }}
           onSubmit={handleDecide}
-          record={selected}
+          record={decisionScope.command?.record ?? selected}
         />
       ) : null}
 
@@ -1295,28 +1296,4 @@ function unavailableResourceError(code: string, authority: string): IntakeApiErr
  */
 export function validResourceVersion(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null;
-}
-
-export function buildInboxReturnHref(
-  state: IntakeUrlState,
-  existingParams?: URLSearchParams,
-): string {
-  const params = serializeUrlState(state, existingParams);
-  params.set("ws", "network");
-  params.set("tab", "radar");
-  return `/operator?${params.toString()}`;
-}
-
-export function buildDurableDetailHref(
-  intakeId: string,
-  state: IntakeUrlState,
-  existingParams?: URLSearchParams,
-): string {
-  const params = serializeUrlState(
-    { ...state, selectedId: intakeId, dialog: "detail" },
-    existingParams,
-  );
-  params.delete("ws");
-  params.delete("tab");
-  return `/intake/${encodeURIComponent(intakeId)}?${params.toString()}`;
 }

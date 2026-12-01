@@ -283,9 +283,17 @@ Gate 0–6 可以保留為證據分類，但 registry 必須額外記錄 `stage`
 1. 確認 API contract 對舊 Web backward compatible。
 2. API 從 blue 100% 原子切到 green 100%，立即跑 authenticated smoke。
 3. Web 從 blue 100% 原子切到 green 100%，立即跑 E2E。
-4. 將 worker、scheduler job target 更新為 green digest。
-5. 先 one-shot 驗證，再恢復內部 scheduler triggers。
+4. 透過既有 `cloud_run_release_traffic.sh` 將 worker、scheduler triggers 指向各自 release-scoped Job 的 `:run` URI；兩個 image 分別綁定完整 `@sha256`，HTTP body 為 `{}`。讀回實際 Job image、OAuth、headers、cron、timezone 及 PAUSED state。
+5. 先 one-shot 與 live gate 驗證，再依同 release / Job / image 的 jobs-smoke 回條及即時 Job、execution、trigger 讀回恢復原本 ENABLED 的排程；原本 PAUSED 的維持暫停。
 6. 開始 watch window（30 分鐘）；blue revisions 與舊 job definitions 暫不刪除。
+
+實際部署入口為 `deploy_cloud_run_waji.sh`；手動 `bluegreen_release.py switch` 與 `rollback` 呼叫相同 mutation owner。`capture-state` 必須於變更前提供 `--release-sha` 與 `--scheduler-jobs`，保存兩個 Scheduler snapshots、原本 state 及實際舊 Job image 綁定；snapshot 路徑相對於 `release-state.json`，可隨 artifact 一起下載。`switch` 必須分別提供 `--worker-trigger/--worker-job/--worker-image/--worker-cron` 與 scheduler 對應參數、`--time-zone`、`--service-account`、`--new-trigger-state`，完成後維持 PAUSED。再以相同 `--state-file`、API/Web service 與 `resume-schedulers --worker-receipt ... --scheduler-receipt ...` 恢復經驗證且原本允許啟用的排程。回條須由既有 `jobs-smoke` 以 `--expected-image`、`--expected-job` 產生；舊缺 image/execution binding 的回條拒絕啟用，必須重做 one-shot 取得回條。舊 `switch-digests`、`--green-job-digest`、`--blue-job-digest` 已移除。
+
+Recovery artifacts 保留可完整還原的必要 URI、auth reference、headers、body、排程設定及 identity/image binding；這些是受限恢復資料，不是已移除全部秘密的公開報告。無關 status、attempt 與 provider metadata 不保存；必要欄位若含既有秘密規則辨識出的實際敏感值，capture 會明確拒絕，不能遮掉後假稱仍可完整還原。舊版只有 traffic 的 state 不足以恢復排程，也不能以事後 capture 冒充發佈前 snapshot。
+
+相同回條的 resume 可安全重送：先重新驗證實際 Job、execution 及完整排程配置，若已到達該 trigger 明確允許的 desired state，直接視為完成；原本 PAUSED 的 trigger 遇到 ENABLED 仍拒絕並要求維持暫停。已開始但技術上未完成的發布仍以整批原 snapshot 補償，並同時保留原始失敗與補償失敗；SLO rollback 判斷仍由 Human/Ops 負責。
+
+首次建立的 trigger 預設保持 PAUSED；`ODP_NEW_SCHEDULER_STATE` 在既有 preflight、任何 runtime mutation 前驗證，部署必須明確設定 `ENABLED` 才會在驗證後啟用，手動 CLI 則以必填 `--new-trigger-state` 決定。Scheduler 的 state 是 output-only，且 [create http 沒有 create-paused 旗標](https://docs.cloud.google.com/sdk/gcloud/reference/scheduler/jobs/create/http)。共用 owner 先建立無 body 的 GET target、pause 並讀回 PAUSED，再安裝 POST target；依 [Cloud Run jobs.run 僅接受 POST 的契約](https://docs.cloud.google.com/run/docs/reference/rest/v1/namespaces.jobs/run)，初始 GET 不會執行 Job。這是依 API 契約的推論與 mock 流程驗證，尚未做雲端封包或 live 驗證。
 
 **營運觀察與 SLO 參數（PROD-OPS-05）**：
 
@@ -312,7 +320,7 @@ Gate 0–6 可以保留為證據分類，但 registry 必須額外記錄 `stage`
 
 1. 暫停 scheduler triggers。
 2. Web 與 API 流量切回 blue 100%。
-3. worker、scheduler target 回到 blue digest。
+3. worker、scheduler target 與 cron、timezone、OAuth、headers、retry、原本 PAUSED/ENABLED state 由發佈前 Scheduler snapshots 回復；讀回設定並驗證舊 Job image 未漂移。原本不存在的 trigger 刪除並讀回確認。
 4. data platform service selector與 snapshot pointer 回到上一個已核准版本。
 5. 驗證舊版仍可讀取 expand migration 後 schema。
 6. 執行 rollback smoke 與資料一致性檢查。
@@ -366,6 +374,86 @@ release 專屬的 namespace 供鑑識，到 TTL 後由 `staging_lifecycle.py cle
 沒有可回滾的既有版本時，deploy 失敗路徑必須照實這樣說明，不得宣稱正在還原流量
 ——那會描述一個從未存在過的版本。第二個 release 起，target 上已經有這個首次
 release，因此回到 §8.4 的一般路徑，綁定它作為 rollback target。
+
+#### 8.5.1 已准入但未切流：復原提案（NOT ENABLED）
+
+> **僅供獨立產品設計審查，未啟用；不是實作、staging 或 production 操作授權。**
+> 本提案不改上述現行規則。依 [canonical design §5.4–5.7](../design/ODP_CORE_OPS_RELEASE_PROFILE.md#54-規則已實作)，
+> production 曾消耗其他 manifest 的 lease，即使部署未開始，新的 initial-release
+> manifest 仍須被拒絕；沒有真實前版時保持 blocked，而不是虛構 rollback target。
+
+**事故依據與未知事項。** [#1783](https://github.com/alfloop-dev/odayplus/issues/1783)
+的 [run 46250084828 / attempt 1](https://github.com/alfloop-dev/odayplus/actions/runs/46250084828/job/141306491921)
+中，[admission receipt](https://github.com/alfloop-dev/odayplus/actions/runs/46250084828/artifacts/15305204707)
+記錄 candidate `9de70f949915706d1bad1bc25c24b681eeb902e9`、manifest
+`sha256:964d00090d8516b30d6329dcc5e0550cbab0342f9d32567b651003aa12ef0ccd`、
+`admitted=true`，lease 於 `2026-11-29T10:00:59.246854Z` 消耗。
+[當時的 absence receipt](https://github.com/alfloop-dev/odayplus/actions/runs/46250084828/artifacts/15305194765)
+在 `2026-11-29T10:00:37Z` 只觀察到 `odayplus-prod-20260826 / asia-east1` 的五個
+指定 target 不存在。其後 image promotion 成功，pre-switch capture 在 parser 建立時
+失敗，Cloud SQL backup 與 Deploy Cloud Run（含 migration／切流）跳過。
+這只證明該次 run 的步驟，不證明其他 run 或今天沒有既有服務。
+[復原決策交接](https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7265736933)
+未授權重送；[2026-11-30 查證紀錄](https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7269661446)
+說明 05:23Z inventory 因需互動式重新驗證而未取得，**當前狀態未知**。
+`/login` 404、候選 Job 不存在或舊 absence receipt 都不能推論沒有先前 serving revision。
+
+**未來才可評估的限縮情境。** 僅考慮「首次 production admission 已消耗，但在任何
+runtime 建立、migration 或切流前失敗，且沒有真實已服務前版」如何由同一發布流程
+前滾至修正版；不是把 consumed 改回 issued，也不是讓後續 release 重置 lineage。
+Release owner 必須先提出下列完整證據供 Human/Ops 與獨立產品 reviewer 判讀：
+
+1. 由經核准的唯讀身分取得可追溯、具 UTC 觀察時間／查詢起訖與有效期限的完整
+   production project/region inventory；核對實際 environment 配置，列出所有相關
+   API/Web services、revisions、traffic/tag routes、各 release 的 migration/worker/
+   scheduler Jobs、executions 與 Scheduler triggers/targets/state，不只查新候選名稱。
+   一併提供自失敗嘗試起至該觀察時點的 Actions deployment/run history、雲端 audit、
+   traffic 與 DB migration 執行／schema 歷史；保留查詢範圍、來源、完整性及權限限制。
+   當下資源為空不能排除曾部署後刪除或曾執行 migration。
+2. 正向核對未改寫的原 manifest、admission/absence/promotion artifacts 與 production
+   Supervisor store 原紀錄：task/release/lease ID、candidate SHA、manifest 與 component
+   digests、project/region、workflow event SHA（不冒充 candidate SHA）、run/attempt 及
+   時序全部相符。串起原 absence → admission/consumption → promotion → capture failure
+   → backup/deploy skipped，並以完整部署 lineage 排除更早已服務前版；不能僅以缺少成功回條推定。
+3. 證明此後沒有其他部署、手動變更、migration、流量／job 切換或衝突中的 deployment/
+   lease；以 Supervisor 與既有 production concurrency 協調，防止查證後至執行前的競態。
+   證據有效期限與執行前重新讀回要求須在工程設計審查中明訂；目前沒有可用的例外期限。
+
+任一證據缺失、過期、部分可見、無法分類、身分／時序不符或狀態未知，一律 **hold**，
+交 Human/Ops 決策，不以 404、刪資源或補寫 receipt 讓條件看似成立。
+若發現實際 runtime/migration 曾執行或其他部署，便不屬於此限縮提案，需另行事故評估。
+
+**人工停止點與既有 owner 接回點（依序，不可跳過）。**
+
+1. Human/Ops 確認證據與風險、獨立產品 reviewer 審查設計後，才可另派具 scope 的工程
+   任務；文件核准本身不准許實作。Release owner 必須沿唯一 reader
+   [`check_runtime_admission.py::initial_release_admission_errors`](../../delivery_toolchain/release/check_runtime_admission.py)
+   與 [`release_manifest.py::initial_release_lineage_errors`](../../delivery_toolchain/release/release_manifest.py)
+   設計受審的整合變更，保留來源／環境／digest、歷史分類、fresh readback 與 CAS 邊界；
+   原 consumed admission 永久保留，新舊 release 的證據關聯須可稽核，不重置歷史。
+   不另建 validator、override flag 或平行 deploy path。工程 PR 必須獨立審查並以
+   [既有 lineage 回歸](../../tests/release/test_first_release_staging_production.py)
+   證明一般第二次首次發布、未知歷史與衝突仍拒絕；本 task 不實作該例外。
+2. 工程變更通過且另案操作核准後，release owner 才能經唯一
+   [`Runtime Release`](../../.github/workflows/deploy-dev.yml) build 產生修正版 exact SHA
+   的新 sealed manifest。Human/Ops 核准該 SHA + digest 的 staging 動作、Supervisor
+   簽發新鮮 staging lease 並通過 GitHub environment review 後，才走既有 admission
+   與 `staging_lifecycle.py create/verify/hold`，隔離重演故障／復原並取得完整 gate receipts。
+   不得重跑舊 pinned candidate、在舊 admission 上換 source、改舊 manifest、代簽、
+   手寫回條、刪除歷史或用從未服務的 release 假扮 predecessor；原 staging 與證據保持不動。
+3. staging 演練通過後，Human/Ops 再另行核准同一新 exact SHA + manifest digest 的
+   production 動作，Supervisor 簽發新鮮 production lease，並重新經 GitHub environment
+   required review；舊 GO、舊 lease 或本提案都不能沿用為授權。重新確認 inventory/history 與
+   無衝突後，仍由既有 capture-state → backup → `deploy_cloud_run_waji.sh` → live gate
+   → 人工 watch/closeout owners 執行；未通過任一停止點，維持 blocked，不 dispatch。
+
+**不要混用三種路徑。** 同 manifest 重試只是不觸發「其他 manifest」lineage 拒絕，
+不是免除 fresh absence、其他 gates、新 lease 與 environment review，更不能用它注入
+新程式。確有已核准且可還原的 serving blue 時，走 §8.4 的真實 snapshot rollback，
+不套此提案；首次 release 已 `DEPLOYMENT_COMMITTED=true` 後的下線，依
+[core-ops runbook §6](../runbooks/core-ops.md#6-首次-release-已-commit-後的下線負責人決定-d2026-11-27)，
+也不是本例。本次只新增這段文件，不操作雲端、credentials、IAM、policy/config、
+resource/lease state、approvals 或 protected workflow，亦不宣稱新版已可 admission。
 
 ## 9. 第三方資料與 OSS 上線原則
 

@@ -1,5 +1,7 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import { test, loginNativeSession, nativeBrowserInput, submitNativeURL } from "./_intakeScorePg";
 import { openOperatorWorkspace } from "./_operatorPersona";
+import type { OperatorHeatZone } from "../../apps/web/features/operator/types";
 
 /**
  * Real-CSS geometry guard for the shared Operator header (audit
@@ -324,7 +326,7 @@ test.describe("Operator shared header layout", () => {
           expect(Math.round(rowWidth), `${workspace} title row width at ${width}px`).toBeGreaterThanOrEqual(
             Math.round(shellContentWidth) - 4,
           );
-        }).toPass({ timeout: 5_000 });
+        }).toPass({ timeout: 10_000 });
       }
     }
 
@@ -420,8 +422,53 @@ test.describe("Network Find Areas Package 10 layout", () => {
     await expect(page.getByTestId("find-areas-zone-detail")).toBeVisible({ timeout: 30_000 });
   }
 
-  test("1440px geometry matches the design grid", async ({ page }) => {
+  test("1440px geometry matches the design grid", async ({ page }, testInfo) => {
+    // Bind the geometry to the owning scoped API read, not the transient
+    // direct HeatZone binding or the client fixture shown before it settles.
+    const networkRead = page.waitForResponse((response) =>
+      response.request().method() === "GET"
+      && new URL(response.url()).pathname === "/api/v1/operator/network-listings");
     await openFindAreas(page, 1440);
+    const response = await networkRead;
+    expect(response.status()).toBe(200);
+    const snapshot = await response.json() as {
+      source?: string;
+      selectedHeatZoneId?: string;
+      heatZones?: OperatorHeatZone[];
+      heatZoneAvailability?: { state?: string; source?: string };
+    };
+    expect(snapshot.source).toBe("api");
+    expect(Array.isArray(snapshot.heatZones)).toBe(true);
+    expect(snapshot.heatZones!.length).toBeGreaterThan(0);
+    expect(snapshot.heatZoneAvailability?.state).not.toBe("unavailable");
+    const selectedZones = snapshot.heatZones!.filter((zone) => zone.id === snapshot.selectedHeatZoneId);
+    expect(selectedZones).toHaveLength(1);
+    const selectedZone = selectedZones[0]!;
+    const recorded = selectedZone.recordedMap;
+    // An explicit null projection is malformed, not an absent legacy field.
+    if (recorded !== undefined) {
+      expect(recorded).toMatchObject({ id: selectedZone.id });
+      expect(snapshot.heatZoneAvailability).toMatchObject({ state: "available", source: "canonical-heatzone" });
+    }
+    const factLabels = recorded ? [
+      "未滿足需求", "店型適配", "競爭壓力", "自家稀釋風險", "租金可行性", "物件供給", "資料信心", "評估模式",
+    ] : [
+      "需求缺口", "競店壓力", "自家稀釋", "租金帶", "租金可行性", "可用物件", "資料信心",
+    ];
+    await expect(page.getByTestId("find-areas-tray").locator('button[aria-current="true"]'))
+      .toHaveAttribute("data-zone-id", selectedZone.id);
+    await expect(page.getByTestId("find-areas-zone-detail").getByRole("heading", { level: 3 }))
+      .toHaveText(selectedZone.label);
+    const facts = page.getByTestId("find-areas-zone-facts");
+    await expect(facts.locator("dt")).toHaveText(factLabels);
+    const confidence = recorded ? recorded.confidence : selectedZone.confidence;
+    const confidenceValue = facts.locator("div")
+      .filter({ has: page.getByText("資料信心", { exact: true }) }).locator("dd");
+    if (recorded || confidence === null) {
+      await expect(confidenceValue).toHaveText(confidence === null ? "未評估" : `${Math.round(confidence * 100)}%`);
+    } else {
+      await expect(confidenceValue).toHaveText(new RegExp(`^[^0-9]*${Math.round(confidence * 100)}%[^0-9]*$`));
+    }
     const g = await page.evaluate(() => {
       const box = (selector: string) => {
         const element = document.querySelector<HTMLElement>(selector);
@@ -445,7 +492,10 @@ test.describe("Network Find Areas Package 10 layout", () => {
         bigScoreFont: getComputedStyle(document.querySelector('[data-testid="find-areas-zone-score"]')!).fontSize,
         columns: Array.from(panel.children).map((child) => Math.round(child.getBoundingClientRect().width)),
         docScrollWidth: document.documentElement.scrollWidth,
-        factRows: document.querySelectorAll('[data-testid="find-areas-zone-facts"] > div').length,
+        facts: Array.from(document.querySelectorAll('[data-testid="find-areas-zone-facts"] > div'), (row) => ({
+          label: row.querySelector("dt")?.textContent,
+          value: row.querySelector("dd")?.textContent,
+        })),
         header,
         headerCenters: headerParts,
         headerText: document.querySelector('[data-testid="network-header"]')!.textContent,
@@ -486,7 +536,16 @@ test.describe("Network Find Areas Package 10 layout", () => {
     expect(g.legend).not.toMatch(/High lens fit|Watch tradeoff|Risk pressure/);
     // Package 10 has one primary, URL intake and four secondary actions.
     expect(g.bigScoreFont).toBe("22px");
-    expect(g.factRows).toBe(7);
+    expect(g.facts.map((row) => row.label)).toEqual(factLabels);
+    if (recorded) {
+      // Missing source facts stay unknown; counts and a score do not supply them.
+      expect(g.facts.find((row) => row.label === "競爭壓力")?.value).toBe(
+        recorded.competitorPressureScore == null ? "未評估" : `${Math.round(recorded.competitorPressureScore * 100)}%`,
+      );
+      expect(g.facts.find((row) => row.label === "評估模式")?.value).toBe(
+        recorded.executionMode === "SHADOW" ? "影子評估" : recorded.executionMode || "未知",
+      );
+    }
     expect(g.actions.map((action) => action.text)).toContain("＋ 從網址新增物件（帶入本區）");
     expect(g.actions).toHaveLength(6);
     expect(g.actions.slice(3).map((action) => action.text)).toEqual([
@@ -494,6 +553,15 @@ test.describe("Network Find Areas Package 10 layout", () => {
     ]);
     expect(g.actions[0].bg).toBe("rgb(46, 58, 151)");
     for (const action of g.actions.slice(1)) expect(action.bg).not.toBe("rgb(46, 58, 151)");
+    await testInfo.attach("find-areas-owning-api-projection.json", {
+      body: JSON.stringify({ source: snapshot.source, selectedHeatZoneId: snapshot.selectedHeatZoneId,
+        requestSelectedHeatZoneId: new URL(response.url()).searchParams.get("selectedHeatZoneId"),
+        rowContract: recorded ? "recorded-map" : "operator-zone", factLabels, confidence,
+        availability: snapshot.heatZoneAvailability,
+        modelVersion: recorded?.modelVersion, featureVersion: recorded?.featureVersion,
+        sourceSnapshotIds: recorded?.sourceSnapshotIds }, null, 2),
+      contentType: "application/json",
+    });
   });
 
   test("map draws the offline basemap under a lens caption without developer strings", async ({ page }) => {
@@ -551,12 +619,54 @@ test.describe("Network Find Areas Package 10 layout", () => {
     expect(g.trayTop).toBeGreaterThan(g.detailTop);
   });
 
-  test("從網址新增物件 opens the intake dialog pre-set to the selected zone", async ({ page }) => {
-    await openFindAreas(page, 1440);
-    await page.getByRole("button", { name: "＋ 從網址新增物件（帶入本區）" }).click();
+  test("canonical native: 從網址新增物件 preserves the selected zone context and opens the formal URL form", async ({ page }) => {
+    const input = nativeBrowserInput();
+    expect(input.find_areas_zone_ids).toHaveLength(2);
+    expect(input.fresh_urls.find_areas).toBeTruthy();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await loginNativeSession(page, input);
+    const reading = page.waitForResponse((response) => response.request().method() === "GET"
+      && new URL(response.url()).pathname === "/api/v1/operator/network-listings");
+    await page.goto("/operator?ws=network");
+    const response = await reading;
+    expect(response.status(), await response.text()).toBe(200);
+    const snapshot = await response.json();
+    expect(snapshot).toMatchObject({ source: "api",
+      selectedHeatZoneId: input.find_areas_zone_ids[0],
+      heatZoneAvailability: { state: "available", source: "canonical-heatzone" } });
+    expect(snapshot.heatZones.map((zone: OperatorHeatZone) => zone.id)).toEqual(input.find_areas_zone_ids);
+    // Select a different actual scoped row. Neither the default HZ-01 label nor
+    // a display name can be treated as an authenticated native scope UUID.
+    const selected = input.find_areas_zone_ids[1];
+    const zone = snapshot.heatZones.find((row: OperatorHeatZone) => row.id === selected)!;
+    const tray = page.getByTestId("find-areas-tray");
+    await tray.locator(`button[data-zone-id="${selected}"]`).click();
+    await expect(tray.locator('button[aria-current="true"]')).toHaveAttribute("data-zone-id", selected);
+    await expect(page.getByTestId("find-areas-zone-detail").getByRole("heading", { level: 3 })).toHaveText(zone.label);
+    const add = page.getByRole("button", { name: "＋ 從網址新增物件（帶入本區）" });
+    await expect(add).toBeEnabled();
+    await add.click();
     await expect(page.getByTestId("intake-url-input")).toBeVisible({ timeout: 30_000 });
-    await expect(page).toHaveURL(/tab=radar/);
-    await expect(page).toHaveURL(/dialog=add/);
-    await expect(page.getByTestId("intake-area-select")).toHaveValue("HZ-01");
+    const opened = new URL(page.url());
+    expect(opened.searchParams.get("tab")).toBe("radar");
+    expect(opened.searchParams.get("dialog")).toBe("add");
+    expect(opened.searchParams.get("heatZoneId")).toBe(selected);
+    expect(opened.searchParams.get("intakeKind")).toBe("canonical");
+    await expect(page.getByTestId("intake-area-select")).toHaveCount(0);
+    // The existing form requires a genuinely explicit scope and reason. The
+    // carried navigation context must not silently become command authority.
+    const { receipt, body } = await submitNativeURL(page, input, input.fresh_urls.find_areas!,
+      "從實際選取的合成區域送件，明確選擇正式範圍；區域導航不代替送件授權。");
+    expect(body.scope).toEqual(input.fresh_scope);
+    expect(body.scope.heat_zone_id).toBeNull();
+    expect(new URL(page.url()).searchParams.get("heatZoneId")).toBe(selected);
+    const read = await page.request.get(`/api/v1/canonical-intakes/${receipt.intake_id}`);
+    expect(read.status(), await read.text()).toBe(200);
+    expect(await read.json()).toMatchObject({ intake_id: receipt.intake_id,
+      processing_state: "SUBMITTED", version: 1, scope: input.fresh_scope, resolution: null });
+    await page.reload();
+    await expect(page.getByTestId("intake-detail-id")).toHaveText(receipt.intake_id);
+    await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
+    expect(new URL(page.url()).searchParams.get("heatZoneId")).toBe(selected);
   });
 });

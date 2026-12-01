@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException, Response
@@ -25,6 +26,7 @@ from modules.forecastops.domain.forecasting import Alert, AlertLevel
 from modules.listing.domain.models import ListingDedupKey
 from modules.opsboard.application.operator_live_repository import (
     OperatorLiveRepository,
+    OperatorSectionAvailability,
     OperatorTenantScopeRequiredError,
 )
 from modules.opsboard.application.operator_state import OperatorStateService
@@ -163,6 +165,115 @@ def test_live_repository_projects_persisted_rows_and_real_kpis() -> None:
     assert envelope["meta"]["source"] == "operator-shell-production"
 
 
+def test_green_in_band_alerts_never_reach_active_operator_views() -> None:
+    """GREEN is the persisted in-band outcome of every scoring run, not an alert."""
+    bundle = replace(_memory_bundle(), mode="postgresql")
+    bundle.store_repository.save_store(
+        Store(
+            store_id="store-live-1",
+            tenant_id="tenant-live-1",
+            brand_id="brand-live-1",
+            store_name="Live Store",
+            store_status="open",
+        )
+    )
+    bundle.forecastops_repository.save_alert(_alert())
+    bundle.forecastops_repository.save_alert(
+        replace(
+            _alert("alert-green-1"),
+            alert_level=AlertLevel.GREEN,
+            alert_reason_code="within_expected_band",
+        )
+    )
+    repository = OperatorLiveRepository(bundle)
+    service = OperatorStateService(
+        require_live_data=True,
+        persistence_mode="postgresql",
+        provider_mode="live",
+        live_repository=repository,
+    )
+
+    envelope = service.get_today(role_id="ops-lead", tenant_id="tenant-live-1")
+
+    assert [item["id"] for item in envelope["workQueue"]] == ["alert-live-1"]
+    assert [item["id"] for item in envelope["notifications"]] == [
+        "notification-alert-live-1"
+    ]
+    assert [item["id"] for item in envelope["today"]["riskRows"]] == [
+        "risk-alert-live-1"
+    ]
+    task_ids = [
+        record["taskId"]
+        for record in repository.load_state(tenant_id="tenant-live-1")[
+            "taskCenterRecords"
+        ]["records"]
+    ]
+    assert "forecastops.alert:alert-live-1" in task_ids
+    assert "forecastops.alert:alert-green-1" not in task_ids
+
+
+def test_risk_rows_follow_the_today_rail_contract_without_a_fabricated_score() -> None:
+    bundle = replace(_memory_bundle(), mode="postgresql")
+    bundle.store_repository.save_store(
+        Store(
+            store_id="store-live-1",
+            tenant_id="tenant-live-1",
+            brand_id="brand-live-1",
+            store_name="Live Store",
+            store_status="open",
+        )
+    )
+    bundle.forecastops_repository.save_alert(
+        replace(
+            _alert(),
+            alert_reason_code="sitescore_gap",
+            evidence_json={"sitescore_gap_ratio": -0.42},
+        )
+    )
+    service = OperatorStateService(
+        require_live_data=True,
+        persistence_mode="postgresql",
+        provider_mode="live",
+        live_repository=OperatorLiveRepository(bundle),
+    )
+
+    rows = service.get_today(role_id="ops-lead", tenant_id="tenant-live-1")["today"]["riskRows"]
+
+    assert rows == [
+        {
+            "id": "risk-alert-live-1",
+            "storeId": "store-live-1",
+            "label": "Live Store",
+            "score": None,
+            "signal": "ForecastOps 紅燈・營收較 SiteScore 基準 -42%",
+            "tone": "danger",
+        }
+    ]
+
+
+def test_risk_rows_label_interventions_by_store_and_fall_back_to_reason_and_id() -> None:
+    projector = OperatorLiveRepository(SimpleNamespace(mode="memory"))
+    available = OperatorSectionAvailability("available", "test", 1)
+    rows, availability = projector._project_risk_rows(
+        [{"store_id": "store-a", "store_name": "Store A"}],
+        [{"intervention_id": "int-1", "store_id": "store-a", "kind": "PRICING",
+          "status": "PENDING_APPROVAL"}],
+        [{"alert_id": "alert-y", "store_id": "store-unknown", "status": "open",
+          "alert_level": "yellow", "alert_reason_code": "data_quality_stale",
+          "evidence_json": {}}],
+        {"stores": available, "interventions": available, "forecastAlerts": available},
+    )
+    assert availability.state == "available"
+    by_id = {row["id"]: row for row in rows}
+    assert by_id["risk-alert-y"]["label"] == "store-unknown"
+    assert by_id["risk-alert-y"]["signal"] == "ForecastOps 黃燈・data_quality_stale"
+    assert by_id["risk-alert-y"]["tone"] == "warning"
+    assert by_id["risk-int-1"]["label"] == "Store A"
+    assert by_id["risk-int-1"]["signal"] == "PRICING intervention"
+    assert by_id["risk-int-1"]["tone"] == "warning"
+    assert all(row["score"] is None for row in rows)
+
+
 def test_live_repository_reads_rows_after_process_restart(tmp_path: Any) -> None:
     db_path = tmp_path / "operator-live-restart.sqlite3"
     first = _durable_bundle(db_path)
@@ -289,6 +400,8 @@ def test_create_app_injects_live_repository_for_production_postgresql(
         DurableAssistedIntakeStore,
     )
     from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.job_queue import DurableJobQueue
+    from shared.infrastructure.persistence.outbox import DurableOutboxRepository
 
     engine = _ProductionStubEngine()
     bundle = replace(
@@ -296,6 +409,8 @@ def test_create_app_injects_live_repository_for_production_postgresql(
         mode="postgresql",
         engine=engine,
         audit_log=DurableAuditLog(engine),
+        job_queue=DurableJobQueue(engine),
+        outbox_repository=DurableOutboxRepository(engine),
         assisted_intake_store=DurableAssistedIntakeStore(SimpleNamespace(engine=engine)),
     )
     app = create_app(
@@ -331,6 +446,174 @@ def test_repository_probe_reports_real_dependency_failure() -> None:
     assert probe.errors == (
         "OperatorLiveRepositoryError: stores: ConnectionError: database unavailable",
     )
+
+
+@pytest.mark.parametrize("endpoint", ["bootstrap", "today"])
+@pytest.mark.parametrize(
+    ("failure", "section_name", "reason_code", "state"),
+    [
+        ("stores", "stores", "OPERATOR_STORES_UNAVAILABLE", "unavailable"),
+        ("tenant_factory", "listings", "OPERATOR_TENANT_LISTINGS_UNAVAILABLE", "unavailable"),
+        ("issues", "storeOpsIssues", "OPERATOR_STORE_OPS_ISSUES_UNAVAILABLE", "unavailable"),
+        ("jobs", "activeJobs", "OPERATOR_ACTIVE_JOBS_UNAVAILABLE", "unavailable"),
+        ("interventions", "interventions", "OPERATOR_INTERVENTIONS_PARTIAL", "degraded"),
+        ("forecast", "forecastAlerts", "OPERATOR_FORECAST_ALERTS_PARTIAL", "degraded"),
+    ],
+)
+def test_live_http_section_failures_keep_codes_without_exception_text(
+    tmp_path: Path,
+    monkeypatch: Any,
+    endpoint: str,
+    failure: str,
+    section_name: str,
+    reason_code: str,
+    state: str,
+) -> None:
+    # Deliberately include an opaque value that no credential pattern can identify.
+    opaque = "synthetic-unclassified-section-value-4721"
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise ConnectionError(f"database unavailable: password=synthetic-db-only; {opaque}")
+
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+    bundle = _durable_bundle(tmp_path / "public-section-error.sqlite3")
+    tenant = "tenant-public-error"
+    bundle.tenant_repository.save_tenant(Tenant(tenant_id=tenant, tenant_name="Public error test"))
+    bundle.brand_repository.save_brand(
+        Brand(brand_id="brand-public-error", tenant_id=tenant, brand_code="test", brand_name="Test")
+    )
+    bundle.address_location_repository.save_address(
+        AddressLocation(address_id="address-public-error", raw_address="Synthetic public error test")
+    )
+    bundle.store_repository.save_store(
+        Store(store_id="store-public-error", tenant_id=tenant, brand_id="brand-public-error",
+              address_id="address-public-error", store_name="Public error test", store_status="open")
+    )
+    if failure == "issues":
+        bundle = replace(bundle, store_ops_repository=SimpleNamespace(
+            tenant_id=tenant, is_live=True, get_state=fail,
+        ))
+    try:
+        repository = OperatorLiveRepository(bundle)
+        app = create_app(persistence=bundle, operator_live_repository=repository)
+        if failure == "stores":
+            monkeypatch.setattr(bundle.store_repository, "list_stores", fail)
+        elif failure == "tenant_factory":
+            monkeypatch.setattr(type(bundle), "listing_repository_for_tenant", fail)
+        elif failure == "jobs":
+            monkeypatch.setattr(bundle.job_queue, "count_active_jobs", fail)
+        elif failure == "interventions":
+            monkeypatch.setattr(bundle.intervention_repository, "list_by_store", fail)
+        elif failure == "forecast":
+            monkeypatch.setattr(bundle.forecastops_repository, "list_alerts_by_store", fail)
+        with TestClient(app) as client:
+            response = client.get(f"/api/v1/operator/{endpoint}", headers={
+                "x-subject-id": "operator-ops-lead", "x-roles": "operations_manager",
+                "x-operator-role": "ops-lead", "x-tenant-id": tenant,
+                "x-correlation-id": "corr-public-section-error",
+            })
+        if failure in {"stores", "interventions"}:
+            # The actual HTTP composition refuses unavailable pending-review
+            # owners before returning a partial envelope. Preserve that fence;
+            # check this section's public service projection separately.
+            assert response.status_code == 503, response.text
+            assert response.json()["detail"]["code"] == "OPERATOR_PENDING_OWNER_UNAVAILABLE"
+            meta = OperatorStateService(live_repository=repository).get_today(
+                role_id="ops-lead", tenant_id=tenant, correlation_id="corr-public-section-error",
+            )["meta"]
+        else:
+            assert response.status_code == 200, response.text
+            meta = response.json()["meta"]
+        assert opaque not in response.text
+        assert "synthetic-db-only" not in response.text
+        assert opaque not in str(meta)
+        assert "synthetic-db-only" not in str(meta)
+        assert meta["dataMode"] == "degraded"
+        assert meta["correlationId"] == "corr-public-section-error"
+        section = meta["sections"][section_name]
+        assert section == meta["liveReadiness"]["sections"][section_name]
+        assert section["state"] == state
+        assert section["reasonCode"] == reason_code
+        assert section["source"]
+        assert section["recordCount"] == (0 if state == "degraded" else None)
+        assert section["complete"] is False
+        assert section["available"] is (state == "degraded")
+        assert section["message"] == "Operator data is temporarily unavailable. Please try again later."
+    finally:
+        bundle.engine.close()
+
+
+def test_platform_health_probe_does_not_publish_raw_dependency_errors(monkeypatch: Any) -> None:
+    opaque = "synthetic-unclassified-probe-value-8891"
+
+    class BrokenEngine:
+        def query_one(self, _query: str) -> Any:
+            raise ConnectionError(opaque)
+
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+    repository = OperatorLiveRepository(SimpleNamespace(mode="postgresql", engine=BrokenEngine()))
+    with TestClient(create_app(operator_live_repository=repository)) as client:
+        response = client.get("/platform/health")
+
+    assert response.status_code == 200, response.text
+    probe = response.json()["modes"]["data"]["operatorRepositoryProbe"]
+    assert probe["ready"] is False
+    assert probe["repository"] == "OperatorLiveRepository"
+    assert probe["errors"] == ["Operator data is temporarily unavailable. Please try again later."]
+    assert opaque not in response.text
+    # Keep internal diagnostic information separate from public serialization.
+    assert repository.probe().errors == (f"ConnectionError: {opaque}",)
+
+
+def test_live_readiness_does_not_publish_raw_repository_failure() -> None:
+    opaque = "synthetic-unclassified-readiness-value-1248"
+
+    class BrokenRepository:
+        def load_state(self, **_kwargs: Any) -> Any:
+            raise ConnectionError(opaque)
+
+    service = OperatorStateService(live_repository=BrokenRepository())
+    with pytest.raises(RuntimeError, match=opaque):
+        service.get_today(tenant_id="tenant-public-error")
+    readiness = service.live_readiness
+    assert readiness["ready"] is False
+    assert readiness["reasonCode"] == "OPERATOR_LIVE_REPOSITORY_UNAVAILABLE"
+    assert readiness["error"] == "Operator data is temporarily unavailable. Please try again later."
+    assert opaque not in str(readiness)
+
+
+def test_live_dependency_explanations_survive_public_projection() -> None:
+    def fail(**_kwargs: Any) -> Any:
+        raise ConnectionError("synthetic-unclassified-dependency-value-1919")
+
+    repository = OperatorLiveRepository(replace(
+        _memory_bundle(), store_repository=SimpleNamespace(list_stores=fail),
+    ))
+    sections = repository.load_state(tenant_id="tenant-public-error")["_meta"]["sections"]
+    assert sections["stores"]["message"] == "Operator data is temporarily unavailable. Please try again later."
+    for name, label in [("transactions", "transactions"), ("interventions", "interventions"),
+                        ("forecastAlerts", "forecast alerts")]:
+        section = sections[name]
+        assert section["state"] == "unavailable"
+        assert section["recordCount"] is None
+        assert section["reasonCode"] == "OPERATOR_STORES_DEPENDENCY_UNAVAILABLE"
+        assert section["message"] == f"{label} require an available tenant-scoped store set"
+    assert "synthetic-unclassified-dependency-value-1919" not in str(sections)
+
+
+def test_live_readiness_keeps_static_configuration_explanations() -> None:
+    service = OperatorStateService(require_live_data=True)
+    with pytest.raises(RuntimeError, match="not configured"):
+        service.get_today(tenant_id="tenant-public-error")
+    assert service.live_readiness["error"] == "Operator live repository is not configured"
+
+    state = {"_meta": {"dataMode": "unavailable"}, "workQueue": [], "decisions": [],
+             "riskRows": [], "auditFeed": [], "notifications": [], "kpis": []}
+    repository = SimpleNamespace(data_origin={"kind": "unavailable"}, load_state=lambda **_: state)
+    service = OperatorStateService(live_repository=repository)
+    service.get_today(tenant_id="tenant-public-error")
+    assert service.live_readiness["ready"] is False
+    assert service.live_readiness["error"] == "all Operator read-model sections are unavailable"
 
 
 def test_live_repository_requires_tenant_scope() -> None:
@@ -462,6 +745,7 @@ def _operator_request(
 
 def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_completeness(
     tmp_path: Any,
+    monkeypatch: Any,
 ) -> None:
     db_path = tmp_path / "two_tenant_isolation.sqlite3"
     bundle = _durable_bundle(db_path)
@@ -628,6 +912,15 @@ def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_complete
         assert heatzone_store_a is not None
         heatzone_store_a.put(hz_result_a)
 
+        bundle.transaction_repository.save_transaction(
+            Transaction(
+                transaction_id="txn-tenant-a",
+                store_id="store-tenant-a",
+                net_amount=123.45,
+                transaction_status="succeeded",
+            )
+        )
+
         live_repo = OperatorLiveRepository(bundle)
 
         state_a = live_repo.load_state(
@@ -669,6 +962,33 @@ def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_complete
         assert sections_a_again["siteScoreDecisions"]["recordCount"] == 1
         assert sections_a_again["ingestionRuns"]["recordCount"] == 1
         assert sections_a_again["heatZones"]["recordCount"] == 1
+
+        # This role is allowed to read the tenant but its effective store set
+        # can resolve to empty. In that case transaction scope is also empty.
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        read_transactions = Mock(wraps=bundle.transaction_repository.list_transactions)
+        monkeypatch.setattr(bundle.transaction_repository, "list_transactions", read_transactions)
+        service = OperatorStateService(live_repository=live_repo)
+        guard = require_operator_permission(OPERATOR_CONSOLE_RESOURCE, Action.VIEW)
+        allowed = _operator_request(
+            subject_id="operator-ops-lead", roles=Role.OPERATIONS_MANAGER.value,
+            tenant_id="tenant-a", store_ids="store-tenant-a",
+        )
+        empty = _operator_request(
+            subject_id="operator-ops-lead", roles=Role.OPERATIONS_MANAGER.value,
+            tenant_id="tenant-a", store_ids="store-tenant-b",
+        )
+        guard(allowed)
+        guard(empty)
+        allowed_counts = service.get_today(**_live_operator_request_context(allowed))["meta"]["recordCounts"]
+        assert (allowed_counts["stores"], allowed_counts["transactions"]) == (1, 1)
+        assert allowed_counts["successfulTransactionNet"] == 123.45
+        empty_meta = service.get_today(**_live_operator_request_context(empty))["meta"]
+        empty_counts = empty_meta["recordCounts"]
+        assert (empty_counts["stores"], empty_counts["transactions"]) == (0, 0)
+        assert empty_counts["successfulTransactionNet"] == 0
+        assert empty_meta["sections"]["transactions"]["state"] == "available"
+        read_transactions.assert_called_once_with(tenant_id="tenant-a", store_ids=("store-tenant-a",))
     finally:
         bundle.engine.close()
 

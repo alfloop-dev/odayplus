@@ -1,9 +1,20 @@
 import os
+import sys
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
 from alembic.script import ScriptDirectory
 from sqlalchemy import Column, MetaData, String, Table, engine_from_config, inspect, pool, select
+from sqlalchemy.engine import make_url
+
+# ``alembic`` runs as its own process; make this repository's shared session
+# rule importable there exactly as it is to the migration entrypoint.
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+if (_REPOSITORY_ROOT / "shared" / "infrastructure").is_dir() and str(_REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPOSITORY_ROOT))
+
+from shared.infrastructure.persistence.postgresql import verify_session_target  # noqa: E402
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -65,8 +76,30 @@ def version_table_for(connection) -> tuple[str, str | None]:
 # ... etc.
 
 
+def _same_target(first: str, second: str) -> bool:
+    def normalized(value: str):
+        url = make_url(value)
+        return url.set(drivername=url.get_backend_name())
+
+    return normalized(first) == normalized(second)
+
+
 def database_url() -> str:
-    url = config.get_main_option("sqlalchemy.url") or os.environ.get("ODAY_DATABASE_URL")
+    """Return the one URL this migration may use.
+
+    The entrypoint verifies the session target it configured through
+    ``ODAY_DATABASE_URL``; an Alembic config naming a different database must
+    not silently take precedence over it.
+    """
+
+    configured = config.get_main_option("sqlalchemy.url")
+    environment = os.environ.get("ODAY_DATABASE_URL")
+    if configured and environment and not _same_target(configured, environment):
+        raise RuntimeError(
+            "Refusing two different migration database URLs; "
+            "set only one of ODAY_DATABASE_URL or sqlalchemy.url"
+        )
+    url = configured or environment
     if not url:
         raise RuntimeError("Set ODAY_DATABASE_URL or sqlalchemy.url before running migrations")
     # Alembic stores options in ConfigParser, where URL-encoded '%' characters
@@ -118,6 +151,9 @@ def run_migrations_online() -> None:
     # Inspection starts a transaction in SQLAlchemy 2. Own that transaction so
     # version writes and PostgreSQL DDL commit or roll back together.
     with connectable.begin() as connection:
+        # The approved target is checked on the connection Alembic writes with,
+        # before ledger inspection or any revision runs.
+        verify_session_target(connection)
         version_table, version_schema = version_table_for(connection)
         context.configure(
             connection=connection,

@@ -88,6 +88,7 @@ from common import (
     summarize_failure_reason,
     supervisor_lock_path,
     supervisor_pid_path,
+    terminate_supervisor_processes,
     utc_now,
     validate_destination_context_path,
     validate_source_doc_path,
@@ -134,6 +135,7 @@ from dispatch_policy import (
     review_is_independent,
     role_provider_block_reason,
     review_source_block_reason,
+    task_closeout_is_frozen,
     task_priority_rank,
     task_review_source_identity,
 )
@@ -214,6 +216,7 @@ _WORKSPACE_HELPER_FUNCTIONS = [
 "_worktree_task_id",
 "materialize_worker_context_files",
 "observe_worker_worktree_activity",
+    "launch_protection_refusal",
     "prepare_worker_workspace",
     "prune_orphan_worktrees",
     "_dead_owner_continuation_eligible",
@@ -275,6 +278,11 @@ _FAILURE_HELPER_FUNCTIONS = [
 "is_captured_orchestrator_record",
 "is_claude_provider",
 "is_claude_session_limit_banner",
+"is_pi_provider",
+"is_pi_usage_limit_banner",
+"is_provider_quota_banner",
+"zero_exit_run_may_report_quota_banner",
+"detect_zero_exit_provider_quota_banner",
 "is_cloud_run_quota_error",
 "is_human_gate_agent",
 "is_interrupted_failure_kind",
@@ -316,6 +324,9 @@ _FAILURE_HELPER_FUNCTIONS = [
 "retry_delay_seconds",
 "retry_due_workers",
 "schedule_queue_event_retry",
+"supersede_worker_without_execution_authority",
+"supersede_worker_without_queue_event",
+"worker_slot_left_logical_pool",
 "should_pause_dispatch_for_failure_kind",
 "sidecar_only_agent_names",
 "successful_worker_exit_outcome",
@@ -563,6 +574,9 @@ from runtime_state import (
     load_approval_state,
     load_event_queue,
     load_runtime_state,
+    _reset_queue_record_for_redispatch,
+    queue_event_holders,
+    queue_event_moved_from_worker,
     queue_event_record,
     replace_event_queue,
     save_runtime_state,
@@ -592,8 +606,19 @@ SESSION_ID_PATTERNS = [
     re.compile(r'"sessionId"\s*:\s*"([^"]+)"'),
 ]
 URL_PATTERN = re.compile(r"https://github\.com/[^\s)]+")
+# pi (`openai-codex` provider) usage-limit banner. pi prints this one line and
+# still exits 0, so it is only ever seen through the zero-exit quota scan in
+# `detect_zero_exit_provider_quota_banner`; listing it below as well keeps a
+# non-zero pi exit from hiding the same banner. Line-anchored on pi's own
+# "Codex error:" prefix so a quoted or grepped copy in task output does not
+# match.
+PI_USAGE_LIMIT_PATTERN = re.compile(
+    r"^codex\s+error:\s*the\s+usage\s+limit\s+has\s+been\s+reached\b",
+    re.IGNORECASE,
+)
 WORKER_FAILURE_PATTERNS = (
     re.compile(r"^Error when talking to gemini api\b", re.IGNORECASE),
+    PI_USAGE_LIMIT_PATTERN,
     re.compile(r'"error"\s*:\s*"rate_limit"', re.IGNORECASE),
     re.compile(r'"type"\s*:\s*"rate_limit_event"', re.IGNORECASE),
     re.compile(r'"error"\s*:\s*"authentication_failed"', re.IGNORECASE),
@@ -726,30 +751,6 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
         path.unlink(missing_ok=True)
 
 
-def iter_matching_supervisor_pids() -> list[int]:
-    current_repo_root = str(THIS_DIR.parent.resolve())
-    matches: list[int] = []
-    for proc_dir in Path("/proc").iterdir():
-        if not proc_dir.name.isdigit():
-            continue
-        pid = int(proc_dir.name)
-        cmdline_path = proc_dir / "cmdline"
-        try:
-            raw = cmdline_path.read_bytes()
-        except OSError:
-            continue
-        if not raw:
-            continue
-        parts = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
-        try:
-            proc_cwd = str((proc_dir / "cwd").resolve())
-        except OSError:
-            proc_cwd = ""
-        if cmdline_is_supervisor_process(parts) and proc_cwd == current_repo_root:
-            matches.append(pid)
-    return sorted(matches)
-
-
 def terminate_other_supervisors(config: dict[str, Any]) -> None:
     """Terminate every other matching supervisor process except this one.
 
@@ -760,28 +761,7 @@ def terminate_other_supervisors(config: dict[str, Any]) -> None:
     later-started supervisor with a smaller PID coexist with an earlier one.
     """
     current_pid = os.getpid()
-    terminated: list[int] = []
-    for pid in iter_matching_supervisor_pids():
-        if pid == current_pid:
-            continue
-        if not pid_is_alive(pid):
-            continue
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            continue
-        deadline = time.time() + 2.0
-        while time.time() < deadline and pid_is_alive(pid):
-            time.sleep(0.1)
-        if pid_is_alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-            deadline = time.time() + 1.0
-            while time.time() < deadline and pid_is_alive(pid):
-                time.sleep(0.05)
-        terminated.append(pid)
+    terminated = terminate_supervisor_processes(THIS_DIR.parent.resolve(), exclude_pid=current_pid)
     for pid in terminated:
         write_activity_log(
             config,
@@ -2402,6 +2382,10 @@ def start_worker_for_request(
     dispatched_at = datetime.now(UTC)
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
+    # A replacement skips preparation and copies its parent's request, whose baseline
+    # says where the parent began; only its own marks what this run goes on to add.
+    if parent_run_id and request.metadata.get("workspace_mode") == "isolated_worktree":
+        worker_workspace.record_workspace_launch_head(state, request)
     result = adapter.deliver(request)
     if not result.ok:
         dispatch_wait = result.metadata.get(model_rotation.DISPATCH_WAIT_KEY) if isinstance(result.metadata, dict) else None
@@ -3067,9 +3051,19 @@ def update_from_log(config: dict[str, Any], worker: dict[str, Any]) -> None:
 # task failure. Matching requires agy's full signature (the "Individual quota
 # reached" phrase plus its upgrade/reset continuation) AND an antigravity
 # provider, so only the real provider banner is treated as a quota outage.
+#
+# agy also emits a second banner when its third-party (Claude/GPT) models run
+# out: "Third-party quota reached. Please switch to Gemini models or upgrade
+# your subscription to increase your limits. Resets in 150h16m1s." That one
+# used to fall through to the generic 429/RESOURCE_EXHAUSTED capacity markers,
+# so the exhausted pool was cooled only for the short probe window instead of
+# its stated reset, and an Opus dispatch was relaunched into the same banner
+# roughly every 6 minutes (ODP-NATIVE-PROMOTION-FIRSTSCORE-SQL-261123,
+# 2026-11-24).
 AGY_QUOTA_SIGNATURE_PATTERN = re.compile(
-    r"individual\s+quota\s+reached\b[\s.:,!-]*"
-    r"(?:please\s+upgrade\s+your\s+subscription|resets?\s+in\b|try\s+again\s+(?:in|after)\b)",
+    r"(?:individual|third[\s-]party)\s+quota\s+reached\b[\s.:,!-]*"
+    r"(?:please\s+(?:upgrade\s+your\s+subscription|switch\s+to\s+gemini\s+models?)"
+    r"|resets?\s+in\b|try\s+again\s+(?:in|after)\b)",
     re.IGNORECASE,
 )
 
@@ -3553,7 +3547,7 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
         return False
     active_statuses = active_worker_statuses(config)
     for event_id, record in queue_events.items():
-        workers = [worker for worker in state.get("workers", {}).values() if worker.get("queue_event_id") == event_id]
+        workers = queue_event_holders(state, event_id)
         if not workers:
             continue
         if any(worker.get("status") in active_statuses for worker in workers):
@@ -3567,22 +3561,6 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
                 record["error"] = latest.get("last_error")
             changed = True
     return changed
-
-
-def _reset_queue_record_for_redispatch(record: dict[str, Any], *, reason: str) -> None:
-    record["status"] = "queued"
-    record["requeued_at"] = utc_now()
-    record["requeue_reason"] = reason
-    for key in (
-        "processed_at",
-        "error",
-        "lease_owner",
-        "lease_acquired_at",
-        "lease_expires_at",
-        "lease_released_at",
-        "last_wait_reason",
-    ):
-        record.pop(key, None)
 
 
 def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> bool:
@@ -3682,7 +3660,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         if alive and not expired_lease and worker.get("last_heartbeat_at") and not worker_heartbeat_is_stale(config, worker, now):
             refresh_worker_lease(config, worker, now)
             counts["lease_refreshes"] += 1
-            if worker.get("queue_event_id"):
+            if worker.get("queue_event_id") and not queue_event_moved_from_worker(state, worker):
                 record = queue_event_record(state, worker["queue_event_id"])
                 record["lease_owner"] = worker.get("run_id")
                 record["lease_expires_at"] = queue_lease_expiry(config, now)
@@ -3774,7 +3752,12 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
             changed = True
             continue
 
-        if runner_succeeded:
+        # A provider CLI that printed its quota banner and still exited 0 (pi)
+        # is a quota failure, not a worker that ran and achieved nothing.
+        zero_exit_quota_reason = (
+            detect_zero_exit_provider_quota_banner(config, worker) if runner_succeeded else None
+        )
+        if runner_succeeded and not zero_exit_quota_reason:
             reason = NO_PROGRESS_WORKER_EXIT_REASON
             failure_count = record_task_failure_streak(
                 state,
@@ -3807,7 +3790,9 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 changed = True
                 continue
 
-        detected_reason = None if runner_succeeded else detect_worker_failure(worker)
+        detected_reason = zero_exit_quota_reason or (
+            None if runner_succeeded else detect_worker_failure(worker)
+        )
         if detected_reason:
             failure = classify_worker_failure(config, worker, detected_reason)
             failure_summary = summarize_failure_reason(
@@ -3906,9 +3891,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         if str(record.get("status") or "") not in {"started", "stalled"}:
             continue
         related_active = [
-            worker
-            for worker in workers.values()
-            if worker.get("queue_event_id") == event_id and worker.get("status") in active_statuses
+            worker for worker in queue_event_holders(state, event_id) if worker.get("status") in active_statuses
         ]
         if related_active:
             continue
@@ -4047,7 +4030,11 @@ def task_actor_assignment_block_reason(
     if not agent_can_take_task(config, name, task, role=role):
         return f"actor {name} is disabled or not eligible for this task"
     pool_reason = account_pool_dispatch_block_reason(config, name, runtime_state=state)
-    if pool_reason:
+    # A quota cooldown re-probes on its own schedule: it is momentary capacity,
+    # and dispatch-time failover (`reassign_unavailable_reviewers`) already
+    # routes around it. Reporting it here moved every open task's reviewer to
+    # the other pool each time the pools took turns cooling down.
+    if pool_reason and not pool_reason.partition(":")[0].endswith(" is cooldown"):
         return pool_reason
     provider = str(agent.get("provider") or normalized)
     return provider_runtime_config_block_reason(config, provider)
@@ -4145,13 +4132,19 @@ def repair_open_task_metadata(config: dict[str, Any], status: dict[str, Any]) ->
     return status_transition.repair_open_task_metadata(config, status)
 
 
-def repair_unsubmitted_review_tasks(config: dict[str, Any], status: dict[str, Any]) -> bool:
+def repair_unsubmitted_review_tasks(
+    config: dict[str, Any],
+    status: dict[str, Any],
+    state: dict[str, Any] | None = None,
+) -> bool:
     """Remove legacy false-review states before reviewer dispatch.
 
     Human data/approval gates return to blocked.  Executable tasks return to
     their owner so task_finalize can publish and atomically submit the PR.
+    ``state`` is the dispatch pass's runtime state; without it no busy task
+    can be told apart, so the merged merge_group publication return is skipped.
     """
-    return status_transition.repair_unsubmitted_review_tasks(config, status)
+    return status_transition.repair_unsubmitted_review_tasks(config, status, state)
 
 
 def normalize_task_assignment_integrity(
@@ -5302,6 +5295,169 @@ def queue_event_age_seconds(event: dict[str, Any]) -> float | None:
     return max(0.0, (datetime.now(UTC) - created_at.astimezone(UTC)).total_seconds())
 
 
+# Notifications nothing rebuilds. The ready dispatcher re-derives a dropped execution
+# dispatch from the board, but a dropped resume is simply never delivered.
+OWNER_NOTIFICATION_QUEUE_REASONS = frozenset({"github_retry"})
+
+
+def worker_dispatch_event(config: dict[str, Any], worker: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild the dispatch event envelope for a worker from its record and snapshot."""
+    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), dict) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), dict) else {}
+    raw_reason = worker.get("reason")
+    snapshot_reason = snapshot.get("reason")
+    worker_reason_str = str(raw_reason or "").strip()
+    snapshot_reason_str = str(snapshot_reason or "").strip()
+    if (
+        raw_reason is not None
+        and snapshot_reason is not None
+        and worker_reason_str != snapshot_reason_str
+        and (
+            worker_reason_str in OWNER_NOTIFICATION_QUEUE_REASONS
+            or snapshot_reason_str in OWNER_NOTIFICATION_QUEUE_REASONS
+        )
+    ):
+        reason = ""
+    else:
+        reason = snapshot_reason_str if snapshot_reason is not None else worker_reason_str
+    logical_id = worker_logical_dispatch_agent_id(config, worker)
+    target = str(metadata.get("target_display_name") or display_name_for(config, logical_id))
+    has_provider = "provider" in worker or "provider" in snapshot
+    raw_provider = worker.get("provider")
+    snapshot_provider = snapshot.get("provider")
+    if (
+        raw_provider is not None
+        and snapshot_provider is not None
+        and normalize_agent_id(str(raw_provider)) != normalize_agent_id(str(snapshot_provider))
+    ):
+        provider = "__conflicting_provider__"
+    elif has_provider:
+        provider = str((raw_provider if raw_provider is not None else snapshot_provider) or "")
+    else:
+        provider = ""
+    return {
+        "task_id": str(worker.get("task_id") or snapshot.get("task_id") or ""),
+        "reason": reason,
+        "target_agent": logical_id,
+        "target_display_name": target,
+        "provider": provider,
+        "metadata": metadata,
+    }
+
+
+def owner_notification_block_reason(
+    config: dict[str, Any],
+    event: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+) -> str | None:
+    """Why this board no longer supports waking the owner this notification names.
+
+    The caller supplies the board so the answer can be asked again at the final
+    launch boundary. Delivery only wakes the owner: no status moves here, so every
+    transition the owner then attempts still faces its own gate.
+    """
+    if str(event.get("reason") or "") not in OWNER_NOTIFICATION_QUEUE_REASONS:
+        return "event is not an owner notification."
+    task_id = str(event.get("task_id") or "")
+    task = task_map.get(task_id)
+    if not task:
+        return "task is not on the board."
+    settings = ready_dispatch_settings(config)
+    task_status = str(task.get("status") or "").lower()
+    owner_held_statuses = normalized_status_set(settings.get("owned_statuses"), ["in_progress", "todo"]) | {"blocked"}
+    if task_status not in owner_held_statuses:
+        return f"task status {task_status} is not held by its owner."
+    if task_is_human_gate(task):
+        return "task is behind a Human gate."
+    owner = str(task.get(config.get("schema", {}).get("assignee_field", "owner")) or "")
+    if task_status == "blocked":
+        # Both review-churn Human/Ops producers stay open until the sole consumer,
+        # consume_human_continuation_approvals, records its checkpoint and moves
+        # the task to todo.  Retained history, consumed permits and past
+        # owner-rotation checkpoints are not a gate; an unconsumed epoch or a
+        # pending (not yet consumed) approval record is.
+        #
+        # Threshold escalation records review_churn_escalated_at_count, which the
+        # consumer passes by advancing review_churn_reassigned_at_count.
+        try:
+            escalated_epoch = max(0, int(task.get("review_churn_escalated_at_count", 0) or 0))
+            consumed_checkpoint = max(0, int(task.get("review_churn_reassigned_at_count", 0) or 0))
+        except (TypeError, ValueError):
+            return "task is behind a Human gate."
+        if escalated_epoch > consumed_checkpoint or task.get("human_continuation_approval") is not None:
+            return "task is behind a Human gate."
+        # The no-viable-alternative fail-closed branch keeps the owner and records
+        # it as review_churn_previous_owner at review_churn_last_reassigned_at (a
+        # completed rotation always names a different previous owner).  The
+        # consumer cannot advance a count past it, so the epoch is open until its
+        # review_churn_continuation_consumed_at is not older than that block.
+        previous_owner = str(task.get("review_churn_previous_owner") or "")
+        if previous_owner and owner and normalize_agent_id(previous_owner) == normalize_agent_id(owner):
+            raw_blocked_at = task.get("review_churn_last_reassigned_at")
+            raw_consumed_at = task.get("review_churn_continuation_consumed_at")
+            blocked_at = _parse_iso_utc(str(raw_blocked_at)) if raw_blocked_at else None
+            consumed_at = _parse_iso_utc(str(raw_consumed_at)) if raw_consumed_at else None
+            if (
+                consumed_at is None
+                or (raw_blocked_at and blocked_at is None)
+                or (blocked_at is not None and consumed_at.astimezone(UTC) < blocked_at.astimezone(UTC))
+            ):
+                return "task is behind a Human gate."
+    if task.get("non_dispatchable"):
+        return "task is non_dispatchable."
+    if task_closeout_is_frozen(config, task):
+        return "task approval is frozen."
+    if not owner or is_human_gate_agent(owner):
+        return "task has no agent owner."
+    agent = agent_config_for(config, owner)
+    current_provider = str(agent.get("provider", owner))
+    if (
+        normalize_agent_id(str(event.get("target_agent") or "")) != agent["id"]
+        or str(event.get("target_display_name") or display_name_for(config, agent["id"])) != owner
+        or normalize_agent_id(str(event.get("provider") or "")) != normalize_agent_id(current_provider)
+    ):
+        return "notification no longer names the current owner."
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    dispatched = metadata.get("task") if isinstance(metadata.get("task"), dict) else {}
+    schema = config.get("schema") or {}
+    task_id_field = schema.get("task_id_field", "id")
+    if (task_id_field in dispatched or "id" in dispatched) and str(
+        dispatched.get(task_id_field) or dispatched.get("id") or ""
+    ) != task_id:
+        return "notification snapshot task id does not match."
+    for field in (schema.get("assignee_field", "owner"), schema.get("reviewer_field", "reviewer")):
+        if field in dispatched and normalize_agent_id(str(dispatched[field] or "")) != normalize_agent_id(
+            str(task.get(field) or "")
+        ):
+            return f"task {field} changed since this run was dispatched."
+    done_statuses = normalized_status_set(settings.get("dependency_done_statuses"), ["done"])
+    if not dependencies_satisfied(task, task_map, done_statuses):
+        return "dependency gate is not satisfied."
+    policy_reason = role_provider_block_reason(config, owner, role=ROLE_OWNER, task=task)
+    if policy_reason:
+        return f"role/provider policy no longer permits this dispatch: {policy_reason}"
+    if not agent_can_take_task(config, owner, task, role=ROLE_OWNER):
+        return f"{owner} may no longer take this task."
+    return None
+
+
+def queue_event_is_undelivered_owner_notification(
+    config: dict[str, Any],
+    event: dict[str, Any],
+    record: dict[str, Any],
+) -> bool:
+    """Whether a workerless event is a notification its current owner still has to get.
+
+    The loader writes the same queued record for every envelope in the file, so the
+    record only says nothing has started; the board decides whether the message
+    still means anything.
+    """
+    if str(record.get("status") or "queued").lower() not in {"queued", "pending"}:
+        return False
+    task_map = task_index_from_status(config, load_status(config))
+    return owner_notification_block_reason(config, event, task_map) is None
+
+
 def queue_event_is_orphaned(
     config: dict[str, Any],
     event: dict[str, Any],
@@ -5318,9 +5474,11 @@ def queue_event_is_orphaned(
         # reset tick so normal dispatch eligibility can decide its next step.
         return False
     age_seconds = queue_event_age_seconds(event)
-    if age_seconds is None:
+    if age_seconds is None or age_seconds <= orphaned_queue_event_grace_seconds(config):
         return False
-    return age_seconds > orphaned_queue_event_grace_seconds(config)
+    # The grace measures how long a worker may be missing, not how long a
+    # notification may wait for its first one.
+    return not queue_event_is_undelivered_owner_notification(config, event, record)
 
 
 def outstanding_delivery_indexes(config: dict[str, Any], state: dict[str, Any]) -> tuple[set[str], set[tuple[str, str]], set[str]]:
@@ -5356,13 +5514,11 @@ def outstanding_delivery_indexes(config: dict[str, Any], state: dict[str, Any]) 
 
 def finalize_queue_event_record(config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any], status: str, error: str | None = None) -> None:
     queue_event_id = worker.get("queue_event_id")
-    if not queue_event_id:
+    if not queue_event_id or queue_event_moved_from_worker(state, worker):
         return
     active_statuses = active_worker_statuses(config)
-    for item in state.get("workers", {}).values():
-        if item.get("run_id") == worker.get("run_id"):
-            continue
-        if item.get("queue_event_id") == queue_event_id and worker_counts_as_active_capacity(config, item, active_statuses):
+    for item in queue_event_holders(state, queue_event_id):
+        if item.get("run_id") != worker.get("run_id") and worker_counts_as_active_capacity(config, item, active_statuses):
             return
     record = queue_event_record(state, queue_event_id)
     record["status"] = status
@@ -5393,8 +5549,11 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
             continue
 
         record = queue_events.get(event_id, {})
+        # A run that lost the event still keeps it from being an orphan, but its
+        # status no longer decides the event.
         related_workers = [worker for worker in state.get("workers", {}).values() if worker.get("queue_event_id") == event_id]
-        has_active_worker = any(worker.get("status") in active_statuses for worker in related_workers)
+        holders = queue_event_holders(state, event_id)
+        has_active_worker = any(worker.get("status") in active_statuses for worker in holders)
         if queue_event_is_orphaned(config, event, record, related_workers):
             age_seconds = queue_event_age_seconds(event)
             write_activity_log(
@@ -5405,9 +5564,9 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
                     "target_agent": event.get("target_display_name") or event.get("target_agent"),
                     "queue_event_id": event_id,
                     "message": (
-                        f"Pruned orphaned queue event after {age_seconds:.1f}s without a live worker or queue record."
+                        f"Pruned orphaned queue event after {age_seconds:.1f}s without a live worker or a current notification."
                         if age_seconds is not None
-                        else "Pruned orphaned queue event without a live worker or queue record."
+                        else "Pruned orphaned queue event without a live worker or a current notification."
                     ),
                 },
             )
@@ -5424,13 +5583,11 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
             continue
 
         if (
-            not related_workers
+            not holders
             and record.get("status") in {"started", "manual_pending", "retry_backoff", "stalled"}
             and not model_rotation.has_dispatch_cooldown_wait(record)
         ):
-            record["status"] = "queued"
-            record.pop("processed_at", None)
-            record.pop("error", None)
+            _reset_queue_record_for_redispatch(record, reason="queue record had no worker holding it")
             changed = True
             kept.append(event)
             kept_ids.add(event_id)
@@ -5557,7 +5714,7 @@ def is_operator_emergency(config: dict[str, Any], state: dict[str, Any] | None, 
     return False
 
 
-def worker_worktree_is_clean(config: dict[str, Any], worker: dict[str, Any]) -> bool:
+def worker_worktree_is_clean(config: dict[str, Any], worker: dict[str, Any], task: dict[str, Any] | None) -> bool:
     workspace_path_str = str(worker.get("workspace_path") or "").strip()
     if not workspace_path_str:
         return True
@@ -5566,7 +5723,12 @@ def worker_worktree_is_clean(config: dict[str, Any], worker: dict[str, Any]) -> 
         return True
     try:
         from worktree_cleanliness import inspect_worktree
-        inspection = inspect_worktree(workspace_path)
+        protected = worker_workspace._worker_recorded_protected_paths(worker, task)
+        if worker_workspace._protected_commit_refusal(
+            workspace_path, "HEAD", protected, worktree_path=workspace_path, check_index=True
+        ):
+            return False
+        inspection = inspect_worktree(workspace_path, protected_paths=protected)
         return bool(inspection.handoff_clean)
     except Exception:
         return False
@@ -5622,7 +5784,7 @@ def worker_can_be_preempted(
         dispatch_reason in {REASON_REVIEW_READY, REASON_OWNED_FINALIZE}
         or task_status in {"review", "review_approved"}
     ):
-        return worker_worktree_is_clean(config, worker)
+        return worker_worktree_is_clean(config, worker, task)
 
     # Fail closed: healthy active execution workers (owned_ready, owned_in_progress,
     # helper_claim, todo, in_progress) or any other active workers are actively running
@@ -5635,6 +5797,24 @@ def worker_matches_current_assignment(
     worker: dict[str, Any],
     task_map: dict[str, dict[str, Any]],
 ) -> bool:
+    event = worker_dispatch_event(config, worker)
+    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), dict) else {}
+    has_explicit_reason = "reason" in worker or "reason" in snapshot or "delivery_mode" in snapshot
+    reason = event["reason"]
+    if reason in OWNER_NOTIFICATION_QUEUE_REASONS:
+        # The generic matcher rejects a blocked task, so a notification run is held
+        # here instead; it keeps the registered slot/pool binding it was launched on.
+        return (
+            not worker_slot_left_logical_pool(config, worker)
+            and owner_notification_block_reason(config, event, task_map) is None
+            and launch_protection_refusal(config, task_map.get(event["task_id"]) or {}, event["metadata"]) is None
+        )
+    if has_explicit_reason and not (
+        dispatch_reason_role(reason) is not None
+        or worker_is_discussion_planning(worker)
+        or worker_is_coordination_dispatch(worker)
+    ):
+        return False
     return dispatch_ops.worker_matches_current_assignment(config, worker, task_map)
 
 
@@ -5643,7 +5823,26 @@ def stale_dispatch_skip_message(
     event: dict[str, Any],
     task_map: dict[str, dict[str, Any]],
 ) -> str | None:
-    return dispatch_ops.stale_dispatch_skip_message(config, event, task_map)
+    reason = str(event.get("reason") or "")
+    if reason in OWNER_NOTIFICATION_QUEUE_REASONS:
+        block_reason = owner_notification_block_reason(config, event, task_map)
+        if block_reason:
+            return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {block_reason}"
+        return None
+    skip_message = dispatch_ops.stale_dispatch_skip_message(config, event, task_map)
+    if skip_message:
+        return skip_message
+    role = dispatch_reason_role(reason)
+    if role is not None:
+        task_id = str(event.get("task_id") or "")
+        task = task_map.get(task_id)
+        target_agent = str(event.get("target_display_name") or event.get("target_agent") or "")
+        if not agent_can_take_task(config, target_agent, task, role=role):
+            return (
+                f"Skipped stale queued wake event for {task_id or 'unknown task'}: "
+                f"{target_agent or 'Target agent'} may no longer take this task."
+            )
+    return None
 
 
 def ready_dispatch_signature(task: dict[str, Any], reason: str, task_map: dict[str, dict[str, Any]]) -> str:

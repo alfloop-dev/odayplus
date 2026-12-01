@@ -25,6 +25,11 @@ from shared.infrastructure.persistence.assisted_listing_intake import (
 from shared.infrastructure.persistence.assisted_listing_intake import (
     migration_steps as assisted_intake_migration_steps,
 )
+from shared.infrastructure.persistence.postgresql import (
+    SessionTargetError,
+    TransactionOutcome,
+    expected_session_target,
+)
 
 DEFAULT_MIGRATIONS_DIR = Path("infra/db/migrations/versions")
 DEFAULT_ALEMBIC_CONFIG = Path("infra/db/migrations/alembic.ini")
@@ -32,7 +37,26 @@ DEFAULT_DBT_MODEL_DIR = Path("pipelines/dbt/models/model_ready")
 
 
 class OpsPlanError(ValueError):
-    pass
+    """A refused or failed operation.
+
+    ``committed_stages`` names migration stages whose transaction is known to
+    have committed, including the failed stage when it failed after its own
+    commit. ``commit_unknown_stages`` names stages whose commit cannot be
+    established. Neither is rolled back by the failure.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed_stage: str | None = None,
+        committed_stages: tuple[str, ...] = (),
+        commit_unknown_stages: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.failed_stage = failed_stage
+        self.committed_stages = committed_stages
+        self.commit_unknown_stages = commit_unknown_stages
 
 
 @dataclass(frozen=True)
@@ -137,6 +161,24 @@ def build_migration_plan(
     )
 
 
+def stage_commit_outcome(
+    committed_before: tuple[str, ...], stage: str, commit_outcome: str
+) -> dict[str, tuple[str, ...]]:
+    """Receipt fields for ``stage`` failing after ``committed_before`` committed.
+
+    ``commit_outcome`` is the ``TransactionOutcome`` state its transaction
+    owner observed.
+    """
+
+    return {
+        "committed_stages": committed_before
+        + ((stage,) if commit_outcome == TransactionOutcome.COMMITTED else ()),
+        "commit_unknown_stages": (
+            (stage,) if commit_outcome == TransactionOutcome.UNKNOWN else ()
+        ),
+    }
+
+
 def build_migration_run(
     *,
     environment: str,
@@ -173,17 +215,44 @@ def build_migration_run(
     if not dry_run:
         if not os.environ.get(database_url_env):
             raise OpsPlanError(f"{database_url_env} must be set before executing migrations")
-        result = subprocess.run(command, check=False)
+        try:
+            # Every writing connection below re-checks the configured target;
+            # production must configure it before any of them is opened.
+            expected_session_target(environment)
+        except SessionTargetError as exc:
+            raise OpsPlanError(str(exc), failed_stage="session_target") from exc
+        try:
+            result = subprocess.run(command, check=False)
+        except OSError as exc:
+            raise OpsPlanError(
+                "migration runner could not start", failed_stage="alembic_upgrade"
+            ) from exc
         returncode = result.returncode
         if result.returncode != 0:
-            raise OpsPlanError(f"migration runner failed with exit code {result.returncode}")
+            # Alembic owns its transaction in another process; its exit code
+            # does not tell a refusal before writing from a failed commit.
+            raise OpsPlanError(
+                f"migration runner failed with exit code {result.returncode}",
+                failed_stage="alembic_upgrade",
+                commit_unknown_stages=("alembic_upgrade",),
+            )
         if include_assisted_intake:
             try:
                 intake_result = apply_upgrade_to_database(
                     os.environ[database_url_env]
                 )
-            except AssistedIntakeSchemaError as exc:
-                raise OpsPlanError(str(exc)) from exc
+            except Exception as exc:
+                # Alembic has committed; any intake failure must say so.
+                raise OpsPlanError(
+                    str(exc) if isinstance(exc, AssistedIntakeSchemaError)
+                    else "Assisted Intake upgrade failed",
+                    failed_stage="assisted_intake_upgrade",
+                    **stage_commit_outcome(
+                        ("alembic_upgrade",),
+                        "assisted_intake_upgrade",
+                        getattr(exc, "commit_outcome", TransactionOutcome.UNKNOWN),
+                    ),
+                ) from exc
             intake_manifest_sha256 = intake_result.manifest_sha256
             intake_steps = intake_result.steps
             intake_schema_status = "verified"

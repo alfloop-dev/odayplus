@@ -8,13 +8,21 @@ turning unavailable sections into plausible-looking zeroes.
 
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol
 
+from modules.forecastops.domain.forecasting import is_green_alert_level
 from modules.opsboard.application.today_metrics import build_today_metrics
+
+# Exception-derived public messages share stable wording. Static dependency
+# explanations and internal exception causes remain available for triage.
+OPERATOR_DATA_UNAVAILABLE_MESSAGE = (
+    "Operator data is temporarily unavailable. Please try again later."
+)
 
 
 class OperatorLiveRepositoryError(RuntimeError):
@@ -51,7 +59,7 @@ class OperatorRepositoryProbe:
             "checkedAt": self.checked_at,
             "repository": self.repository,
             "persistenceMode": self.persistence_mode,
-            "errors": list(self.errors),
+            "errors": [OPERATOR_DATA_UNAVAILABLE_MESSAGE for _ in self.errors],
         }
 
 
@@ -143,6 +151,37 @@ def _status(value: Any) -> str:
 
 def _roles(*role_ids: str) -> list[str]:
     return list(role_ids)
+
+
+def _is_surfaced_forecast_alert(alert: Any) -> bool:
+    """Whether a ForecastOps alert row belongs in the active operator views.
+
+    Closed alerts are done, and GREEN rows record an in-band forecast rather
+    than something to act on, so neither may reach the work queue, risk
+    snapshot or notifications.
+    """
+
+    if _status(_value(alert, "status")).lower() == "closed":
+        return False
+    return not is_green_alert_level(_status(_value(alert, "alert_level")))
+
+
+_FORECAST_LEVEL_LABELS = {"red": "紅燈", "orange": "橙燈", "yellow": "黃燈"}
+
+
+def _forecast_alert_signal(alert: Any, level: str) -> str:
+    """Readable risk-rail signal built only from the alert's own fields."""
+
+    parts = [f"ForecastOps {_FORECAST_LEVEL_LABELS.get(level, level or 'alert')}"]
+    evidence = _value(alert, "evidence_json") or {}
+    gap = evidence.get("sitescore_gap_ratio") if isinstance(evidence, dict) else None
+    if isinstance(gap, (int, float)) and not isinstance(gap, bool) and math.isfinite(gap):
+        parts.append(f"營收較 SiteScore 基準 {gap:+.0%}")
+    else:
+        reason = str(_value(alert, "alert_reason_code") or "").strip()
+        if reason:
+            parts.append(reason)
+    return "・".join(parts)
 
 
 _INTERVENTION_TERMINAL = {
@@ -298,11 +337,11 @@ class OperatorLiveRepository:
                     **kwargs,
                 )
             )
-        except OperatorLiveRepositoryError as exc:
+        except OperatorLiveRepositoryError:
             return [], self._unavailable(
                 source,
                 reason_code=f"OPERATOR_{section.upper()}_UNAVAILABLE",
-                message=str(exc),
+                message=OPERATOR_DATA_UNAVAILABLE_MESSAGE,
             )
         return records, self._available(source, records)
 
@@ -328,8 +367,8 @@ class OperatorLiveRepository:
                 repo = provider(tenant_id)
                 if repo is not None:
                     return repo, None
-            except Exception as exc:
-                return None, f"{type(exc).__name__}: {exc}"
+            except Exception:
+                return None, OPERATOR_DATA_UNAVAILABLE_MESSAGE
 
         repository = getattr(self._persistence, attribute, None)
         if repository is not None:
@@ -353,8 +392,8 @@ class OperatorLiveRepository:
                         scoped_store = TenantScopedDocumentStore(base_store, tenant_id)
                         scoped_repo = type(repository)(scoped_store)
                         return scoped_repo, None
-                    except Exception as exc:
-                        return None, f"Failed to scope {attribute} for tenant: {exc}"
+                    except Exception:
+                        return None, OPERATOR_DATA_UNAVAILABLE_MESSAGE
 
         return None, f"tenant-aware repository for {attribute} is not configured"
 
@@ -372,20 +411,23 @@ class OperatorLiveRepository:
         visible_store_ids = tuple(
             sorted(str(_value(store, "store_id")) for store in stores)
         )
-        if sections["stores"].available:
+        transactions = []
+        if not sections["stores"].available:
+            sections["transactions"] = self._unavailable(
+                "transaction_repository.list_transactions",
+                reason_code="OPERATOR_STORES_DEPENDENCY_UNAVAILABLE",
+                message="transactions require an available tenant-scoped store set",
+            )
+        elif not visible_store_ids:
+            # No transactions can belong to an empty authorized store set.
+            sections["transactions"] = self._available(sections["stores"].source, transactions)
+        else:
             transactions, sections["transactions"] = self._read_list(
                 "transactions",
                 self._persistence.transaction_repository,
                 "list_transactions",
                 tenant_id=scope.tenant_id,
                 store_ids=visible_store_ids,
-            )
-        else:
-            transactions = []
-            sections["transactions"] = self._unavailable(
-                "transaction_repository.list_transactions",
-                reason_code="OPERATOR_STORES_DEPENDENCY_UNAVAILABLE",
-                message="transactions require an available tenant-scoped store set",
             )
 
         interventions: list[Any] = []
@@ -422,7 +464,7 @@ class OperatorLiveRepository:
                     "intervention_repository.list_by_store",
                     interventions,
                     reason_code="OPERATOR_INTERVENTIONS_PARTIAL",
-                    message="; ".join(intervention_errors),
+                    message=OPERATOR_DATA_UNAVAILABLE_MESSAGE,
                 )
                 if intervention_errors
                 else self._available(
@@ -435,7 +477,7 @@ class OperatorLiveRepository:
                     "forecastops_repository.list_alerts_by_store",
                     alerts,
                     reason_code="OPERATOR_FORECAST_ALERTS_PARTIAL",
-                    message="; ".join(alert_errors),
+                    message=OPERATOR_DATA_UNAVAILABLE_MESSAGE,
                 )
                 if alert_errors
                 else self._available(
@@ -568,11 +610,11 @@ class OperatorLiveRepository:
                     deepcopy(issue) for issue in issue_rows
                     if issue["storeId"] in visible_store_ids
                 ]
-            except Exception as exc:
+            except Exception:
                 sections["storeOpsIssues"] = self._unavailable(
                     issue_source,
                     reason_code="OPERATOR_STORE_OPS_ISSUES_UNAVAILABLE",
-                    message=f"{type(exc).__name__}: {exc}",
+                    message=OPERATOR_DATA_UNAVAILABLE_MESSAGE,
                 )
             else:
                 sections["storeOpsIssues"] = self._available(issue_source, store_ops_issues)
@@ -607,12 +649,12 @@ class OperatorLiveRepository:
                     tenant_id=scope.tenant_id,
                 )
             )
-        except OperatorLiveRepositoryError as exc:
+        except OperatorLiveRepositoryError:
             active_jobs = 0
             sections["activeJobs"] = self._unavailable(
                 "job_queue.count_active_jobs",
                 reason_code="OPERATOR_ACTIVE_JOBS_UNAVAILABLE",
-                message=str(exc),
+                message=OPERATOR_DATA_UNAVAILABLE_MESSAGE,
             )
         else:
             sections["activeJobs"] = self._available(
@@ -896,10 +938,21 @@ class OperatorLiveRepository:
                 message="risk projection requires stores, interventions, and forecastAlerts sections to be available",
             )
 
+        # Rows follow the Today rail's ShellRiskRow contract: one store label,
+        # a readable signal and a tone. No store risk score is measured yet
+        # (Store Ops keeps riskScore unavailable), so score is None rather
+        # than a number the rail would plot as if it were real.
+        store_names = {
+            str(_value(store, "store_id")): str(_value(store, "store_name") or "").strip()
+            for store in stores
+        }
+
+        def store_label(store_id: str) -> str:
+            return store_names.get(store_id) or store_id
+
         rows: list[dict[str, Any]] = []
         for alert in alerts:
-            status = _status(_value(alert, "status")).lower()
-            if status == "closed":
+            if not _is_surfaced_forecast_alert(alert):
                 continue
             level = _status(_value(alert, "alert_level")).lower()
             alert_id = str(_value(alert, "alert_id"))
@@ -908,9 +961,10 @@ class OperatorLiveRepository:
                 {
                     "id": f"risk-{alert_id}",
                     "storeId": store_id,
-                    "label": str(_value(alert, "alert_reason_code", "Forecast Alert")),
-                    "severity": "danger" if level in {"critical", "red"} else "warning",
-                    "summary": f"Forecast alert for store {store_id}",
+                    "label": store_label(store_id),
+                    "score": None,
+                    "signal": _forecast_alert_signal(alert, level),
+                    "tone": "danger" if level in {"critical", "red"} else "warning",
                     "roles": _roles("ops-lead", "field-lead", "pm-audit"),
                 }
             )
@@ -925,9 +979,10 @@ class OperatorLiveRepository:
                 {
                     "id": f"risk-{intervention_id}",
                     "storeId": store_id,
-                    "label": f"{kind} intervention",
-                    "severity": "warning" if status == "PENDING_APPROVAL" else "info",
-                    "summary": str(_value(intervention, "expected_outcome", "")),
+                    "label": store_label(store_id),
+                    "score": None,
+                    "signal": f"{kind} intervention",
+                    "tone": "warning" if status == "PENDING_APPROVAL" else "info",
                     "roles": _roles(
                         "ops-lead",
                         "marketing-manager",
@@ -980,9 +1035,9 @@ class OperatorLiveRepository:
     def _alert_tasks(self, alerts: list[Any]) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for alert in alerts:
-            status = _status(_value(alert, "status")).lower()
-            if status == "closed":
+            if not _is_surfaced_forecast_alert(alert):
                 continue
+            status = _status(_value(alert, "status")).lower()
             level = _status(_value(alert, "alert_level")).lower()
             alert_id = str(_value(alert, "alert_id"))
             store_id = str(_value(alert, "store_id"))
@@ -1204,8 +1259,7 @@ class OperatorLiveRepository:
     ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for alert in alerts:
-            status = _status(_value(alert, "status")).lower()
-            if status == "closed":
+            if not _is_surfaced_forecast_alert(alert):
                 continue
             level = _status(_value(alert, "alert_level")).lower()
             alert_id = str(_value(alert, "alert_id"))
@@ -1303,6 +1357,7 @@ class OperatorLiveRepository:
 
 
 __all__ = [
+    "OPERATOR_DATA_UNAVAILABLE_MESSAGE",
     "OperatorLiveRepository",
     "OperatorLiveRepositoryError",
     "OperatorLiveRepositoryProtocol",

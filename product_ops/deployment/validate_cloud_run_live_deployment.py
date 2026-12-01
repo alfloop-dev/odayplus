@@ -18,10 +18,13 @@ import math
 import os
 import re
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
@@ -37,6 +40,8 @@ if str(ROOT) not in sys.path:
 # The auth-mode decision is shared with the running API boundary rather than
 # re-derived here; see shared/auth/mode.py for why the two must not drift
 # (ODP-WEB-LOCAL-AUTH-API-TRUST-001).
+from product_ops.deployment.cloud_scheduler_trigger import validate_trigger_state
+from product_ops.deployment.release_redaction import redact_text
 from shared.audit.gcs_identity import validate_audit_service_accounts
 from shared.audit.worm import is_gcs_worm_sink_uri
 from shared.auth.mode import (
@@ -107,8 +112,12 @@ OIDC_REQUIRED_PUBLIC_CONFIG = (
     "ODP_WEB_OIDC_ISSUER",
     "ODP_WEB_OIDC_CLIENT_ID",
 )
+# The Secret Manager reference `deploy_cloud_run_waji.sh` hands gcloud as
+# `ODAY_DATABASE_URL=${ODAY_DATABASE_URL_SECRET}` for migration, API, Web and
+# every Job. Production must pin it (see `_production_database_secret_pin_error`).
+DATABASE_SECRET_REFERENCE_ENV = "ODAY_DATABASE_URL_SECRET"
 REQUIRED_SECRET_REFERENCES = (
-    "ODAY_DATABASE_URL_SECRET",
+    DATABASE_SECRET_REFERENCE_ENV,
     "ODP_AUTH_PRINCIPAL_MAP_SECRET",
     # The same Secret Manager version is bound to API and Web. Web signs the
     # local access token while API verifies it through its local issuer/key
@@ -614,8 +623,8 @@ def observability_runtime_checks(root: Path = ROOT) -> list[CheckResult]:
         except RuntimeError:
             fail_closed_rejection = True
 
-        # Verify watch window recording fails closed when passed caller-supplied mock transport
-        start_time = datetime.now(UTC) - timedelta(minutes=20)
+        # Verify watch window recording fails closed on sub-governed window or mock transport to default path
+        start_time = datetime.now(UTC) - timedelta(minutes=35)
         end_time = datetime.now(UTC)
         watch_window_fail_closed = False
         try:
@@ -625,10 +634,14 @@ def observability_runtime_checks(root: Path = ROOT) -> list[CheckResult]:
                 start_time=start_time,
                 end_time=end_time,
                 gcp_project="alfaloop-data-project",
+                gcp_region="asia-east1",
+                api_service="oday-prod-api",
+                web_service="oday-prod-web",
+                manifest_path=root / "docs" / "evidence" / "gates" / "RELEASE_MANIFEST.json",
                 provider_route=monitoring_route,
                 query_transport=mock_provider_transport,
             )
-        except (ValueError, RuntimeError):
+        except (ValueError, RuntimeError, FileNotFoundError):
             watch_window_fail_closed = True
 
         watch_window_ok = watch_window_fail_closed
@@ -766,6 +779,8 @@ def _production_like_bundle(persistence_module: Any, engine: Any) -> Any:
     audit_module = importlib.import_module(
         "shared.infrastructure.persistence.audit_log"
     )
+    queue_module = importlib.import_module("shared.infrastructure.persistence.job_queue")
+    outbox_module = importlib.import_module("shared.infrastructure.persistence.outbox")
     # Offline composition only: construct the actual same-engine audit adapter
     # from declared schema metadata. No audit write or live readiness is proven.
     return replace(
@@ -773,6 +788,8 @@ def _production_like_bundle(persistence_module: Any, engine: Any) -> Any:
         mode="postgresql",
         engine=engine,
         audit_log=audit_module.DurableAuditLog(engine),
+        job_queue=queue_module.DurableJobQueue(engine),
+        outbox_repository=outbox_module.DurableOutboxRepository(engine),
         assisted_intake_store=intake_module.DurableAssistedIntakeStore(
             SimpleNamespace(engine=engine)
         ),
@@ -1405,6 +1422,14 @@ def preflight_checks(
 ) -> list[CheckResult]:
     checks: list[CheckResult] = []
 
+    try:
+        validate_trigger_state(env.get("ODP_NEW_SCHEDULER_STATE") or "PAUSED")
+        first_create_ok = True
+    except ValueError:
+        first_create_ok = False
+    checks.append(CheckResult(first_create_ok, "config:ODP_NEW_SCHEDULER_STATE",
+                              "explicit ENABLED or PAUSED" if first_create_ok else "expected ENABLED or PAUSED"))
+
     if expected_environment.strip().lower() in {"prod", "production"}:
         configured_gcs = is_gcs_worm_sink_uri(env.get("ODP_AUDIT_WORM_SINK_URI", "").strip())
         checks.append(CheckResult(
@@ -1437,7 +1462,18 @@ def preflight_checks(
             )
         )
 
+    production = expected_environment.strip().lower() in {"prod", "production"}
     for name in REQUIRED_SECRET_REFERENCES:
+        if production and name == DATABASE_SECRET_REFERENCE_ENV:
+            pin_error = _production_database_secret_pin_error(env.get(name, ""))
+            checks.append(
+                CheckResult(
+                    ok=pin_error is None,
+                    name=f"secret-reference:{name}",
+                    detail=pin_error or "configured immutable numeric version (value redacted)",
+                )
+            )
+            continue
         checks.append(
             CheckResult(
                 ok=_configured(env.get(name, "")),
@@ -2511,25 +2547,6 @@ def _redact_known_secrets(
     return _redact_secret_values(checks, spellings), _redact_secret_values(report, spellings)
 
 
-# Operator section messages are raw repository errors (``str(exc)``), so a DSN
-# or a ``password=`` fragment from a driver can ride along. The known-token
-# scrub at the end of ``smoke_checks`` cannot know those values; these patterns
-# mask what merely looks like a credential before the message is recorded. The
-# key may be bare (``password=x``) or quoted as in JSON / a dict repr
-# (``{"password": "x"}``, ``{'api_key': 'x'}``, ``{\"token\": \"x\"}``).
-_SUSPECTED_SECRET_PATTERNS = (
-    (re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#]*@"), rf"\1{REDACTED_SECRET}@"),
-    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"), rf"\1 {REDACTED_SECRET}"),
-    (
-        re.compile(
-            r"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|pwd|secret|token|api[_-]?key"
-            r"|access[_-]?key|private[_-]?key|credential)[A-Za-z0-9_-]*(?:\\?[\"'])?)"
-            r"(\s*[=:]\s*)"
-            r"(\\\"(?:(?!\\\").)*\\\"|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;&]+)"
-        ),
-        rf"\1\2{REDACTED_SECRET}",
-    ),
-)
 OPERATOR_SECTION_MESSAGE_MAX_CHARS = 240
 OPERATOR_SECTION_FIELD_MAX_CHARS = 120
 OPERATOR_SECTION_REPORT_LIMIT = 32
@@ -2545,9 +2562,7 @@ def _bounded_diagnostic(value: Any, limit: int, spellings: list[str]) -> str | N
 
     if value is None:
         return None
-    text = _redact_secret_values(str(value), spellings)
-    for pattern, replacement in _SUSPECTED_SECRET_PATTERNS:
-        text = pattern.sub(replacement, text)
+    text = redact_text(str(value), spellings, replacement=REDACTED_SECRET, diagnostic=True)
     return text if len(text) <= limit else f"{text[: limit - 3]}..."
 
 
@@ -2812,6 +2827,30 @@ def smoke_checks(
         }
         bootstrap_meta = bootstrap.get("meta")
         bootstrap_meta = bootstrap_meta if isinstance(bootstrap_meta, Mapping) else {}
+        # This is the verified tenant used by this very bootstrap read. Compare
+        # exact namespace text, trimming whitespace only; no identity headers or
+        # second request may substitute for the response's actual read scope.
+        expected_tenant = operator_tenant.strip() if isinstance(operator_tenant, str) else ""
+        actual_tenant = bootstrap_meta.get("tenantId")
+        actual_tenant = actual_tenant.strip() if isinstance(actual_tenant, str) else ""
+        tenant_matches = bool(expected_tenant and actual_tenant and expected_tenant == actual_tenant)
+        report["operator_bootstrap"]["tenant_scope"] = {
+            "expected_tenant_present": bool(expected_tenant),
+            "actual_tenant_present": bool(actual_tenant),
+            "matches_deployment": tenant_matches,
+            "source": "bootstrap.meta.tenantId",
+        }
+        checks.append(
+            CheckResult(
+                ok=tenant_matches,
+                name="smoke:/api/v1/operator/bootstrap:tenant_scope",
+                detail=(
+                    "bootstrap read tenant matches deployment tenant"
+                    if tenant_matches
+                    else "bootstrap read tenant is missing, invalid or differs from deployment tenant"
+                ),
+            )
+        )
         section_diagnostics = _operator_section_diagnostics(
             bootstrap_meta,
             _secret_spellings((bearer_token, web_invoker_token, api_invoker_token)),
@@ -3656,6 +3695,8 @@ def _iter_containers_key_paths(payload: Any, prefix: tuple[Any, ...] = ()) -> It
 
 def _authoritative_job_containers(
     job_description: Mapping[str, Any],
+    *,
+    execution: bool = False,
 ) -> tuple[_JobApiSchema, list[Mapping[str, Any]]]:
     """Return the dialect and task containers of a Job description, or fail closed.
 
@@ -3671,9 +3712,15 @@ def _authoritative_job_containers(
     the proof will accept.
     """
 
+    schemas = _JOB_API_SCHEMAS
+    if execution:
+        schemas = (
+            replace(schemas[0], container_path=("spec", "template", "spec", "containers")),
+            replace(schemas[1], container_path=("template", "containers")),
+        )
     present = [
         (schema, _resolve_path(job_description, schema.container_path))
-        for schema in _JOB_API_SCHEMAS
+        for schema in schemas
         if _resolve_path(job_description, schema.container_path) is not None
     ]
     if not present:
@@ -3992,6 +4039,35 @@ def _usable_secret_version(value: Any) -> bool:
     if value.lower() in _RESERVED_SECRET_VERSION_ALIASES:
         return False
     return _SECRET_VERSION_ALIAS_PATTERN.fullmatch(value) is not None
+
+
+def _production_database_secret_pin_error(value: str) -> str | None:
+    """Return why a production database reference is not pinned, or ``None``.
+
+    `deploy_cloud_run_waji.sh` passes the configured value verbatim to
+    `gcloud ... --set-secrets=ODAY_DATABASE_URL=<value>`, whose grammar is
+    `<secret>:<version>`. A `latest` or alias selector lets the secret behind the
+    migration and runtime drift between this preflight and every later
+    consumer, so production requires the secret-name grammar
+    `_usable_secret_name` already enforces for Job descriptions plus an explicit
+    canonical positive int64 version (`_usable_resource_number`). The value is
+    read exactly as the shell will pass it: nothing is stripped, rewritten or
+    resolved, and no detail echoes it. A pin fixes the reference only; it does
+    not prove which database the secret's payload connects to.
+    """
+
+    if not _configured(value):
+        return "missing or placeholder"
+    secret, separator, version = value.rpartition(":")
+    if not separator:
+        return "production requires <secret>:<numeric version>; no version selected (value redacted)"
+    if not _usable_secret_name(secret):
+        return "production requires a supported Secret Manager secret name (value redacted)"
+    if _usable_resource_number(version):
+        return None
+    if _usable_secret_version(version):
+        return "production refuses a mutable latest/alias version selector (value redacted)"
+    return "production requires a canonical positive numeric version (value redacted)"
 
 
 def _malformed_secret_selector_members(
@@ -4472,6 +4548,8 @@ def cloud_run_job_checks(
     job_description: Mapping[str, Any],
     execution: Mapping[str, Any],
     expected_sha: str,
+    expected_image: str | None = None,
+    expected_job: str | None = None,
     release_provider_ids: str | None = None,
     root: Path = ROOT,
 ) -> tuple[list[CheckResult], dict[str, Any]]:
@@ -4525,7 +4603,62 @@ def cloud_run_job_checks(
         ),
     }
     report.update(secret_report)
+    if expected_image is not None:
+        try:
+            binding = cloud_run_job_binding(
+                job_description, expected_job=expected_job or str(report["job_name"]),
+                expected_sha=expected_sha, expected_image=expected_image,
+                execution=execution,
+            )
+            report.update(binding)
+            checks.append(CheckResult(True, f"jobs-smoke:{kind}:immutable_binding", "job and completed execution bind the exact immutable image and release"))
+        except ValueError as exc:
+            checks.append(CheckResult(False, f"jobs-smoke:{kind}:immutable_binding", str(exc)))
     return checks, report
+
+
+def cloud_run_job_binding(
+    description: Mapping[str, Any], *, expected_job: str, expected_sha: str,
+    expected_image: str, execution: Mapping[str, Any] | None = None, record: bool = False,
+    expected_execution: str | None = None,
+) -> dict[str, str]:
+    """Bind fresh Job readback and, for jobs-smoke, its completed execution."""
+    metadata = description.get("metadata", {})
+    name = metadata.get("name") if isinstance(metadata, Mapping) else None
+    name = name or description.get("name")
+    allowed_names = {expected_job, expected_job.rsplit("/", 1)[-1]}
+    if name not in allowed_names:
+        raise ValueError("Cloud Run Job name does not match the intended job")
+    _, container = _authoritative_task_container(description)
+    labels = metadata.get("labels", {}) if isinstance(metadata, Mapping) else {}
+    labels = labels or description.get("labels", {})
+    if record:
+        expected_image = str(container.get("image", ""))
+        expected_sha = str(labels.get("oday-release-sha", "")) if isinstance(labels, Mapping) else ""
+    if not SHA_PATTERN.fullmatch(expected_sha) or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", expected_image):
+        raise ValueError("release SHA and exact immutable image are required")
+    if not isinstance(labels, Mapping) or labels.get("oday-release-sha") != expected_sha:
+        raise ValueError("Cloud Run Job release label does not match")
+    if container.get("image") != expected_image:
+        raise ValueError("Cloud Run Job immutable image does not match")
+    binding = {"job_name": str(name), "job_image": expected_image, "release_sha": expected_sha}
+    if execution is not None:
+        _, containers = _authoritative_job_containers(execution, execution=True)
+        if len(containers) != 1 or containers[0].get("image") != expected_image:
+            raise ValueError("Cloud Run execution immutable image does not match")
+        meta = execution.get("metadata", {})
+        execution_name = meta.get("name") if isinstance(meta, Mapping) else None
+        execution_name = execution_name or execution.get("name")
+        if not execution_name or (expected_execution is not None and execution_name not in
+                                  (expected_execution, expected_execution.rsplit("/", 1)[-1])):
+            raise ValueError("Cloud Run execution name does not match the verification receipt")
+        execution_job = meta.get("labels", {}).get("run.googleapis.com/job") if isinstance(meta, Mapping) else None
+        execution_job = execution_job or execution.get("job")
+        if execution_job not in allowed_names or not _execution_completed(execution):
+            raise ValueError("completed execution does not belong to the intended job")
+        binding["execution_job_name"] = str(execution_job)
+        binding["execution_image"] = expected_image
+    return binding
 
 
 def _finalize(
@@ -4561,9 +4694,174 @@ def _finalize(
     return 1
 
 
-def main() -> int:
+PRIVATE_SMOKE_RECEIPT_KIND = "private_release_smoke"
+
+
+def _cloud_run_job_identity_token(audience: str) -> str:
+    query = urllib.parse.urlencode({"audience": audience, "format": "full"})
+    request = urllib.request.Request(
+        f"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?{query}",
+        headers={"Metadata-Flavor": "Google"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    with opener.open(request, timeout=10) as response:  # noqa: S310 - fixed metadata endpoint
+        token = response.read(16384).decode("ascii").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+", token):
+        raise ValueError("metadata identity response was not a JWT")
+    return token
+
+
+def _write_private_smoke_input(args: argparse.Namespace) -> int:
+    try:
+        smoke_args = args.probe_args
+        if smoke_args and smoke_args[0] == "--":
+            smoke_args = smoke_args[1:]
+        if not smoke_args or smoke_args[0] not in {"smoke", "compatibility-smoke"}:
+            raise ValueError("invalid smoke phase")
+        payload = {
+            "api_audience": args.api_audience, "web_audience": args.web_audience,
+            "args": smoke_args,
+        }
+        environment = {name: os.environ[name] for name in ("ODAY_RELEASE_SHA", "ODP_RELEASE_MANIFEST_DIGEST")}
+        if smoke_args[0] == "smoke":
+            payload["tenant"] = _read_json_object(Path(args.runtime_env_file))["ODP_SCHEDULED_INGESTION_TENANT_ID"]
+            payload["app_audience"] = os.environ["ODP_AUTH_AUDIENCES"].split(",", 1)[0].strip()
+            if not payload["app_audience"]:
+                raise ValueError("production smoke requires an application token audience")
+            environment.update({
+                name: os.environ.get(name, "") for name in ("ODP_OPERATOR_SMOKE_ROLE", "ODP_OPERATOR_SMOKE_SUBJECT")
+            })
+        environment["ODP_PRIVATE_SMOKE_INPUT"] = json.dumps(payload)
+        _write_report(args.output, environment)
+    except (KeyError, OSError, TypeError, ValueError):
+        print("Private smoke Job input could not be built.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _run_private_release_smoke_job() -> int:
+    """Run the existing privacy and smoke checks with the Job's own credentials."""
+    web_token_env = "ODP_WEB_CANDIDATE_INVOKER_TOKEN"
+    operator_token_env = "ODP_OPERATOR_SMOKE_BEARER_TOKEN"
+    env = os.environ.copy()
+    prior_tokens = {key: env.get(key) for key in (API_INVOKER_TOKEN_ENV, web_token_env, operator_token_env)}
+    try:
+        payload = json.loads(env["ODP_PRIVATE_SMOKE_INPUT"])
+        args = payload["args"]
+        phase = args[0]
+        if phase not in {"smoke", "compatibility-smoke"}:
+            raise ValueError("unsupported private smoke phase")
+        options = dict(zip(args[1::2], args[2::2], strict=True))
+        api_url, web_url = options["--api-url"], options["--web-url"]
+        api_audience, web_audience = payload["api_audience"], payload["web_audience"]
+        # Tokens must only travel to Cloud Run. The URLs and stable audiences
+        # come from the deployer's service and tag readbacks.
+        if not all(
+            re.fullmatch(r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+run[.]app", origin)
+            for origin in (api_url, web_url, api_audience, web_audience or web_url)
+        ):
+            raise ValueError("invalid private smoke Cloud Run origin")
+        job, execution = env["CLOUD_RUN_JOB"], env["CLOUD_RUN_EXECUTION"]
+        release_sha, digest = env["ODAY_RELEASE_SHA"], env["ODP_RELEASE_MANIFEST_DIGEST"]
+        if not job or not execution or not SHA_PATTERN.fullmatch(release_sha) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError("missing private smoke execution binding")
+        env[API_INVOKER_TOKEN_ENV] = _cloud_run_job_identity_token(api_audience)
+        env[web_token_env] = _cloud_run_job_identity_token(web_audience) if web_audience else ""
+        env[operator_token_env] = _cloud_run_job_identity_token(payload["app_audience"]) if phase == "smoke" else ""
+        # Reuse the current transport guards. They check anonymous admission
+        # separately from the authenticated request and wait for IAM propagation.
+        transport = subprocess.run(
+            [
+                "bash", "-c",
+                'source "$1" && wait_for_private_api_invoker "$2" "$ODP_API_INVOKER_TOKEN"'
+                ' && { [ -z "$ODP_WEB_CANDIDATE_INVOKER_TOKEN" ] ||'
+                ' wait_for_private_candidate_invoker "$3" "$ODP_WEB_CANDIDATE_INVOKER_TOKEN"; }',
+                "release-smoke", str(ROOT / "product_ops/deployment/cloud_run_release_traffic.sh"),
+                api_url, web_url,
+            ],
+            env=env,
+            check=False,
+        )
+        if transport.returncode:
+            return 1
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            output = directory / "report.json"
+            invocation = [*args, "--output", str(output)]
+            if phase == "smoke":
+                runtime_env = directory / "runtime-tenant.json"
+                runtime_env.write_text(json.dumps({"ODP_SCHEDULED_INGESTION_TENANT_ID": payload["tenant"]}))
+                invocation.extend(("--runtime-env-file", str(runtime_env)))
+            for name in prior_tokens:
+                os.environ[name] = env[name]
+            if main(invocation):
+                return 1
+            receipt = {
+                "receipt_kind": PRIVATE_SMOKE_RECEIPT_KIND, "schema_version": 1,
+                "job": job, "execution": execution, "release_sha": release_sha,
+                "manifest_digest": digest, "phase": phase, "report": _read_json_object(output),
+            }
+            message = json.dumps(receipt, separators=(",", ":"))
+            if len(message.encode()) > 200_000:
+                raise ValueError("private smoke receipt exceeds logging size limit")
+            print(message, flush=True)
+        return 0
+    except (KeyError, OSError, TypeError, ValueError, IndexError):
+        print("Private smoke Job failed to establish its input, identity or receipt.", file=sys.stderr)
+        return 1
+    finally:
+        for key, value in prior_tokens.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _private_smoke_report(
+    entries: list[dict[str, Any]], *, job: str, execution: str, release_sha: str,
+    manifest_digest: str, phase: str, correlation_id: str,
+) -> dict[str, Any] | None:
+    receipts = [
+        payload for entry in entries
+        if isinstance(payload := entry.get("jsonPayload"), dict)
+        and payload.get("receipt_kind") == PRIVATE_SMOKE_RECEIPT_KIND
+    ]
+    if not receipts:
+        return None
+    expected = {
+        "schema_version": 1, "job": job, "execution": execution, "release_sha": release_sha,
+        "manifest_digest": manifest_digest, "phase": phase,
+    }
+    if len(receipts) != 1 or any(receipts[0].get(key) != value for key, value in expected.items()):
+        raise ValueError("ambiguous or mismatched private smoke Job receipt")
+    report = receipts[0].get("report")
+    if (
+        not isinstance(report, dict) or report.get("ok") is not True
+        or report.get("secret_values_redacted") is not True
+        or report.get("correlation_id") != correlation_id
+        or phase == "smoke" and report.get("expected_sha") != release_sha
+    ):
+        raise ValueError("private smoke Job did not supply the expected passing report")
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    private_input = subparsers.add_parser("private-smoke-input")
+    private_input.add_argument("--api-audience", required=True)
+    private_input.add_argument("--web-audience", default="")
+    private_input.add_argument("--runtime-env-file", default="")
+    private_input.add_argument("--output", type=Path, required=True)
+    private_input.add_argument("probe_args", nargs=argparse.REMAINDER)
+    subparsers.add_parser("private-smoke-job")
+
+    receipt = subparsers.add_parser("private-smoke-receipt")
+    for field in ("job", "execution", "release-sha", "manifest-digest", "phase", "correlation-id"):
+        receipt.add_argument(f"--{field}", required=True)
+    receipt.add_argument("--logs", type=Path, required=True)
+    receipt.add_argument("--output", type=Path, required=True)
 
     preflight = subparsers.add_parser("preflight")
     preflight.add_argument("--environment", required=True)
@@ -4575,6 +4873,7 @@ def main() -> int:
     smoke.add_argument("--api-url", required=True)
     smoke.add_argument("--web-url", required=True)
     smoke.add_argument("--expected-sha", required=True)
+    smoke.add_argument("--runtime-env-file", required=True, type=Path)
     smoke.add_argument("--correlation-id", default=f"corr-cloud-run-{int(time.time())}")
     smoke.add_argument("--timeout", type=float, default=15.0)
     smoke.add_argument("--smoke-retry-attempts", type=int, default=SMOKE_PROBE_ATTEMPTS)
@@ -4630,13 +4929,41 @@ def main() -> int:
     jobs_smoke.add_argument("--job-description", required=True, type=Path)
     jobs_smoke.add_argument("--execution", required=True, type=Path)
     jobs_smoke.add_argument("--expected-sha", required=True)
+    jobs_smoke.add_argument("--expected-image")
+    jobs_smoke.add_argument("--expected-job")
     jobs_smoke.add_argument("--output", type=Path)
+    job_binding = subparsers.add_parser("job-binding")
+    job_binding.add_argument("--job-description", required=True, type=Path)
+    job_binding.add_argument("--expected-sha", default="")
+    job_binding.add_argument("--expected-image", default="")
+    job_binding.add_argument("--expected-job", required=True)
+    job_binding.add_argument("--record", action="store_true")
+    job_binding.add_argument("--execution", type=Path)
+    job_binding.add_argument("--expected-execution")
 
     resolve_execution = subparsers.add_parser("resolve-latest-execution")
     resolve_execution.add_argument("--executions", required=True, type=Path)
     resolve_execution.add_argument("--job")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.command == "private-smoke-input":
+        return _write_private_smoke_input(args)
+    if args.command == "private-smoke-job":
+        return _run_private_release_smoke_job()
+    if args.command == "private-smoke-receipt":
+        try:
+            report = _private_smoke_report(
+                json.loads(args.logs.read_text(encoding="utf-8")), job=args.job,
+                execution=args.execution, release_sha=args.release_sha,
+                manifest_digest=args.manifest_digest, phase=args.phase, correlation_id=args.correlation_id,
+            )
+            if report is None:
+                return 3  # Retry only when Cloud Logging has not received the receipt.
+            _write_report(args.output, report)
+        except (OSError, TypeError, ValueError, AttributeError):
+            print("Private smoke Job receipt failed validation.", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "resolve-latest-execution":
         try:
             payload = json.loads(args.executions.read_text(encoding="utf-8"))
@@ -4695,6 +5022,19 @@ def main() -> int:
             label="Cloud Run bootstrap compatibility",
         )
 
+    if args.command == "job-binding":
+        try:
+            binding = cloud_run_job_binding(_read_json_object(args.job_description), expected_job=args.expected_job,
+                                           expected_sha=args.expected_sha, expected_image=args.expected_image, record=args.record,
+                                           execution=_read_json_object(args.execution) if args.execution else None,
+                                           expected_execution=args.expected_execution)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.record:
+            print(json.dumps(binding))
+        return 0
+
     if args.command == "jobs-smoke":
         try:
             job_description = _read_json_object(args.job_description)
@@ -4704,6 +5044,8 @@ def main() -> int:
                 job_description=job_description,
                 execution=execution,
                 expected_sha=args.expected_sha,
+                expected_image=args.expected_image,
+                expected_job=args.expected_job,
                 release_provider_ids=os.environ.get(PRODUCTION_PROVIDER_IDS_ENV),
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -4771,6 +5113,27 @@ def main() -> int:
                 output=args.output,
                 label="Cloud Run live deployment smoke",
             )
+        try:
+            # The deploy script already resolved aliases once and deployed this
+            # exact manifest to API/scheduler/worker. Do not resolve them again
+            # from process env or the historical smoke-tenant input.
+            runtime_tenant = _read_json_object(args.runtime_env_file).get(
+                "ODP_SCHEDULED_INGESTION_TENANT_ID"
+            )
+            if not isinstance(runtime_tenant, str) or not runtime_tenant.strip():
+                raise ValueError("invalid deployment tenant")
+            runtime_tenant = runtime_tenant.strip()
+        except (OSError, ValueError):
+            return _finalize(
+                checks=[CheckResult(
+                    False,
+                    "smoke:runtime_tenant",
+                    "runtime env file must contain a nonblank canonical deployment tenant",
+                )],
+                report={"secret_values_redacted": True},
+                output=args.output,
+                label="Cloud Run live deployment smoke",
+            )
         token = os.environ.get("ODP_OPERATOR_SMOKE_BEARER_TOKEN", "")
         api_invoker_token = os.environ.get(API_INVOKER_TOKEN_ENV, "")
         checks = []
@@ -4794,7 +5157,7 @@ def main() -> int:
                 bearer_token=token,
                 operator_role=os.environ.get("ODP_OPERATOR_SMOKE_ROLE", ""),
                 operator_subject=os.environ.get("ODP_OPERATOR_SMOKE_SUBJECT", ""),
-                operator_tenant=os.environ.get("ODP_OPERATOR_SMOKE_TENANT", ""),
+                operator_tenant=runtime_tenant,
                 correlation_id=args.correlation_id,
                 timeout=args.timeout,
                 web_invoker_token=os.environ.get("ODP_WEB_CANDIDATE_INVOKER_TOKEN", ""),
