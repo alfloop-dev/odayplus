@@ -126,42 +126,9 @@ class SqlFormatConversionRepository(FormatConversionRepository):
                     f"FORMAT_CONVERSION_STORE_NOT_FOUND: store '{event.store_id}' not found in tenant '{event.tenant_id}'"
                 )
 
-            # Rule 1 (Primary): deduplicate on event_id (always applied).
-            existing_row = self.engine.query_one(
-                f"SELECT * FROM {self._table} WHERE event_id = ?",  # nosec B608 -- table name is fixed internal constant
-                (event.event_id,),
-            )
-            if existing_row is not None:
-                existing = self._row_to_event(existing_row)
-                if existing.tenant_id != event.tenant_id:
-                    raise FormatConversionConflictError(
-                        f"FORMAT_CONVERSION_EVENT_ID_CONFLICT: event_id '{event.event_id}' belongs to another tenant"
-                    )
-                if existing.canonical_payload_json() != event.canonical_payload_json():
-                    raise FormatConversionConflictError(
-                        f"FORMAT_CONVERSION_EVENT_ID_CONFLICT: conflicting payload for event_id '{event.event_id}'"
-                    )
-                return FormatConversionWriteResult(
-                    event=existing, created=False, deduplicated_by="event_id"
-                )
-
-            # Rule 2 (Secondary): deduplicate on (tenant_id, idempotency_key) ONLY when
-            # idempotency_key is a valid non-null, non-empty string. Null/omitted keys
-            # NEVER participate in secondary deduplication.
-            if event.idempotency_key is not None:
-                sec_row = self.engine.query_one(
-                    f"SELECT * FROM {self._table} WHERE tenant_id = ? AND idempotency_key = ?",  # nosec B608 -- table name is fixed internal constant
-                    (event.tenant_id, event.idempotency_key),
-                )
-                if sec_row is not None:
-                    prior = self._row_to_event(sec_row)
-                    if prior.secondary_dedup_fingerprint() != event.secondary_dedup_fingerprint():
-                        raise FormatConversionConflictError(
-                            f"FORMAT_CONVERSION_IDEMPOTENCY_KEY_CONFLICT: conflicting payload for idempotency_key '{event.idempotency_key}'"
-                        )
-                    return FormatConversionWriteResult(
-                        event=prior, created=False, deduplicated_by="idempotency_key"
-                    )
+            existing = self._existing_write_result(event)
+            if existing is not None:
+                return existing
 
             metadata_encoded = (
                 json.dumps(event.metadata, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -169,7 +136,7 @@ class SqlFormatConversionRepository(FormatConversionRepository):
                 else None
             )
             metadata_placeholder = "CAST(? AS jsonb)" if self._is_pg else "?"
-            self.engine.execute(
+            inserted = self.engine.execute(
                 f"INSERT INTO {self._table} ("  # nosec B608 -- table name is fixed internal constant
                 "conversion_id, event_id, event_type, store_id, tenant_id, "
                 "from_format_code, to_format_code, conversion_start_date, conversion_completed_date, "
@@ -181,7 +148,7 @@ class SqlFormatConversionRepository(FormatConversionRepository):
                 ") VALUES ("
                 "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
                 f"{metadata_placeholder}"
-                ")",
+                ") ON CONFLICT DO NOTHING",
                 (
                     event.event_id,
                     event.event_id,
@@ -223,7 +190,62 @@ class SqlFormatConversionRepository(FormatConversionRepository):
                     metadata_encoded,
                 ),
             )
-            return FormatConversionWriteResult(event=event, created=True, deduplicated_by=None)
+            if int(getattr(inserted, "rowcount", 0)) > 0:
+                return FormatConversionWriteResult(event=event, created=True, deduplicated_by=None)
+
+            # A concurrent writer committed the same event_id or (tenant_id,
+            # idempotency_key) after the lookup above. The insert waited for it
+            # and did nothing; resolve against the committed row with the same
+            # identity and payload rules instead of surfacing a unique violation.
+            existing = self._existing_write_result(event)
+            if existing is not None:
+                return existing
+            raise FormatConversionConflictError(
+                f"FORMAT_CONVERSION_EVENT_ID_CONFLICT: event_id '{event.event_id}' "
+                "conflicted on insert without a resolvable committed event"
+            )
+
+    def _existing_write_result(
+        self, event: FormatConversionEvent
+    ) -> FormatConversionWriteResult | None:
+        """Resolve ``event`` against an already committed row, or ``None`` if absent."""
+        # Rule 1 (Primary): deduplicate on event_id (always applied).
+        existing_row = self.engine.query_one(
+            f"SELECT * FROM {self._table} WHERE event_id = ?",  # nosec B608 -- table name is fixed internal constant
+            (event.event_id,),
+        )
+        if existing_row is not None:
+            existing = self._row_to_event(existing_row)
+            if existing.tenant_id != event.tenant_id:
+                raise FormatConversionConflictError(
+                    f"FORMAT_CONVERSION_EVENT_ID_CONFLICT: event_id '{event.event_id}' belongs to another tenant"
+                )
+            if existing.canonical_payload_json() != event.canonical_payload_json():
+                raise FormatConversionConflictError(
+                    f"FORMAT_CONVERSION_EVENT_ID_CONFLICT: conflicting payload for event_id '{event.event_id}'"
+                )
+            return FormatConversionWriteResult(
+                event=existing, created=False, deduplicated_by="event_id"
+            )
+
+        # Rule 2 (Secondary): deduplicate on (tenant_id, idempotency_key) ONLY when
+        # idempotency_key is a valid non-null, non-empty string. Null/omitted keys
+        # NEVER participate in secondary deduplication.
+        if event.idempotency_key is not None:
+            sec_row = self.engine.query_one(
+                f"SELECT * FROM {self._table} WHERE tenant_id = ? AND idempotency_key = ?",  # nosec B608 -- table name is fixed internal constant
+                (event.tenant_id, event.idempotency_key),
+            )
+            if sec_row is not None:
+                prior = self._row_to_event(sec_row)
+                if prior.secondary_dedup_fingerprint() != event.secondary_dedup_fingerprint():
+                    raise FormatConversionConflictError(
+                        f"FORMAT_CONVERSION_IDEMPOTENCY_KEY_CONFLICT: conflicting payload for idempotency_key '{event.idempotency_key}'"
+                    )
+                return FormatConversionWriteResult(
+                    event=prior, created=False, deduplicated_by="idempotency_key"
+                )
+        return None
 
     def get_by_event_id(self, event_id: str, *, tenant_id: str) -> FormatConversionEvent | None:
         try:

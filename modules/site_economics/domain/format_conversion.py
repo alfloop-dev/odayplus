@@ -28,7 +28,8 @@ import math
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -140,6 +141,36 @@ def _optional_nonnegative_number(value: Any, field_name: str) -> float | None:
     if value is None:
         return None
     return _require_nonnegative_number(value, field_name)
+
+
+# Monetary columns are stored as NUMERIC(14, 2). Inputs with more precision or
+# magnitude than the column holds are rejected here instead of being rounded by
+# the database, so a stored amount always equals the submitted amount and a
+# replayed payload compares equal after the round trip.
+MONEY_DECIMAL_PLACES = 2
+MONEY_EXCLUSIVE_UPPER_BOUND = Decimal(10) ** 12
+
+
+def _require_money(value: Any, field_name: str) -> float:
+    amount = _require_nonnegative_number(value, field_name)
+    exact = Decimal(value) if type(value) is int else Decimal(repr(amount))
+    if exact.as_tuple().exponent < -MONEY_DECIMAL_PLACES:  # type: ignore[operator]
+        raise FormatConversionValidationError(
+            f"FORMAT_CONVERSION_INVALID_{field_name.upper()}: "
+            f"must have at most {MONEY_DECIMAL_PLACES} decimal places"
+        )
+    if exact >= MONEY_EXCLUSIVE_UPPER_BOUND:
+        raise FormatConversionValidationError(
+            f"FORMAT_CONVERSION_INVALID_{field_name.upper()}: "
+            f"must be less than {MONEY_EXCLUSIVE_UPPER_BOUND}"
+        )
+    return amount
+
+
+def _optional_money(value: Any, field_name: str) -> float | None:
+    if value is None:
+        return None
+    return _require_money(value, field_name)
 
 
 def _require_nonnegative_int(value: Any, field_name: str) -> int:
@@ -315,7 +346,7 @@ class FormatConversionEvent:
         object.__setattr__(
             self,
             "remodeling_capex",
-            _require_nonnegative_number(self.remodeling_capex, "remodeling_capex"),
+            _require_money(self.remodeling_capex, "remodeling_capex"),
         )
         object.__setattr__(
             self,
@@ -325,12 +356,12 @@ class FormatConversionEvent:
         object.__setattr__(
             self,
             "residual_value",
-            _optional_nonnegative_number(self.residual_value, "residual_value"),
+            _optional_money(self.residual_value, "residual_value"),
         )
         object.__setattr__(
             self,
             "disposal_cost",
-            _optional_nonnegative_number(self.disposal_cost, "disposal_cost"),
+            _optional_money(self.disposal_cost, "disposal_cost"),
         )
         object.__setattr__(
             self,
@@ -360,7 +391,7 @@ class FormatConversionEvent:
         object.__setattr__(
             self,
             "daily_baseline_revenue",
-            _optional_nonnegative_number(self.daily_baseline_revenue, "daily_baseline_revenue"),
+            _optional_money(self.daily_baseline_revenue, "daily_baseline_revenue"),
         )
         object.__setattr__(
             self,
@@ -420,10 +451,15 @@ class FormatConversionEvent:
         return False
 
     def canonical_payload_json(self) -> str:
-        """Deterministic JSON representation for exact replay equivalence checks."""
-        return json.dumps(
-            self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
+        """Deterministic JSON representation for exact replay equivalence checks.
+
+        ``recorded_at`` is compared as an instant (UTC), because a database
+        returns the stored timestamp in its session time zone rather than the
+        submitted offset.
+        """
+        payload = self.to_dict()
+        payload["recorded_at"] = self.recorded_at.astimezone(UTC).isoformat()
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     def secondary_dedup_fingerprint(self) -> dict[str, Any]:
         """Core business payload compared when collapsing by non-null idempotency_key."""

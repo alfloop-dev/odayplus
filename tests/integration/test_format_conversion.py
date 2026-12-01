@@ -13,6 +13,8 @@ Scope & disclaimer:
 from __future__ import annotations
 
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -58,6 +60,8 @@ from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.format_conversions import (
     SqlFormatConversionRepository,
 )
+from shared.infrastructure.persistence.postgresql import PostgresEngine
+from tests.integration.test_intake_registry_calendar_postgresql import _upgrade
 from tests.site_economics_fixtures import synthetic_g2_format, synthetic_g2_registry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -869,3 +873,259 @@ def test_postgres_and_alembic_migration_contracts() -> None:
     assert rev.down_revision == "0030"
     assert date(2026, 4, 1) <= date(2026, 5, 1)
     assert datetime(2026, 4, 1, tzinfo=UTC).tzinfo is not None
+
+
+# ---------------------------------------------------------------------------
+# Real PostgreSQL 16 regressions (SIMULATED engineering test only)
+#
+# These run the original PostgresEngine, SqlFormatConversionRepository and
+# FormatConversionService against an isolated PostgreSQL 16 database upgraded
+# through Alembic (0031 -> 000038). Inputs are the documented SIMULATED bundle
+# or synthetic payloads; nothing here is real H04 data or live validation.
+# ---------------------------------------------------------------------------
+
+
+def _pg_engine(database) -> PostgresEngine:
+    return PostgresEngine(
+        database.url(),
+        min_pool_size=1,
+        max_pool_size=2,
+        bootstrap=False,
+        validate_schema=False,
+    )
+
+
+@pytest.fixture
+def format_conversion_pg(intake_blank_db):
+    _upgrade(intake_blank_db, "head")
+    with intake_blank_db.connect(autocommit=True) as conn:
+        for tenant_id, tenant_name in (
+            (SIM_TENANT_ID, "Simulated Tenant Alpha"),
+            (OTHER_TENANT_ID, "Simulated Tenant Beta"),
+        ):
+            conn.execute(
+                "INSERT INTO core.tenants(tenant_id, tenant_name, status) VALUES (%s, %s, 'active')",
+                (tenant_id, tenant_name),
+            )
+        for brand_id, tenant_id, code in (
+            (SIM_BRAND_ID, SIM_TENANT_ID, "ODAY_SIM"),
+            (OTHER_BRAND_ID, OTHER_TENANT_ID, "ODAY_OTHER"),
+        ):
+            conn.execute(
+                "INSERT INTO core.brands(brand_id, tenant_id, brand_code, brand_name) "
+                "VALUES (%s, %s, %s, %s)",
+                (brand_id, tenant_id, code, code),
+            )
+        for store_id, tenant_id, brand_id in (
+            (STORE_A_ID, SIM_TENANT_ID, SIM_BRAND_ID),
+            (STORE_B_ID, SIM_TENANT_ID, SIM_BRAND_ID),
+            (STORE_C_ID, SIM_TENANT_ID, SIM_BRAND_ID),
+            (OTHER_STORE_ID, OTHER_TENANT_ID, OTHER_BRAND_ID),
+        ):
+            conn.execute(
+                "INSERT INTO core.stores(store_id, tenant_id, brand_id, store_name, store_status) "
+                "VALUES (%s, %s, %s, %s, 'open')",
+                (store_id, tenant_id, brand_id, f"Sim {store_id[-2:]}"),
+            )
+    engines = (_pg_engine(intake_blank_db), _pg_engine(intake_blank_db))
+    try:
+        yield intake_blank_db, engines
+    finally:
+        for engine in engines:
+            engine.close()
+
+
+def _pg_rows(database, sql: str, params: tuple = ()) -> list:
+    with database.connect(autocommit=True) as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def _race_on_committed_holder(database, engines, first_payload, second_payload, *, expect_block):
+    """Let a second independent connection start writing while the first is uncommitted.
+
+    The holder records ``first_payload`` inside an open transaction on engine 0.
+    The contender records ``second_payload`` on engine 1 (its own pool and
+    connection), so both observe "no existing event" before either commits.
+    When ``expect_block`` is set the holder commits only after the contender
+    is waiting on the shared unique key, reproducing the replay race.
+    """
+    holder = FormatConversionService(SqlFormatConversionRepository(engines[0]))
+    contender = FormatConversionService(SqlFormatConversionRepository(engines[1]))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with engines[0].transaction():
+            first = holder.ingest_event(first_payload)
+            future = pool.submit(contender.ingest_event, second_payload)
+            if expect_block:
+                deadline = time.monotonic() + 20.0
+                while True:
+                    waiting = _pg_rows(
+                        database,
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    )[0][0]
+                    if waiting:
+                        break
+                    assert not future.done(), "contender finished before blocking on the unique key"
+                    assert time.monotonic() < deadline, "contender never waited on the unique key"
+                    time.sleep(0.05)
+            else:
+                future.result(timeout=30)
+        return first, future
+
+
+@pytest.mark.requires_live_env
+def test_pg_concurrent_event_id_replay_converges_to_idempotent_receipt(format_conversion_pg):
+    database, engines = format_conversion_pg
+    payload = _make_event_dict(idempotency_key="pg-race-event-id")
+
+    first, contender = _race_on_committed_holder(
+        database, engines, payload, dict(payload), expect_block=True
+    )
+    second = contender.result(timeout=30)
+
+    assert first.created is True and first.deduplicated_by is None
+    assert second.created is False and second.deduplicated_by == "event_id"
+    assert second.event.canonical_payload_json() == first.event.canonical_payload_json()
+    assert _pg_rows(
+        database,
+        "SELECT count(*) FROM core.store_format_conversions WHERE event_id = %s",
+        (payload["event_id"],),
+    )[0][0] == 1
+
+
+@pytest.mark.requires_live_env
+def test_pg_concurrent_idempotency_key_replay_converges_within_tenant(format_conversion_pg):
+    database, engines = format_conversion_pg
+    first_payload = _make_event_dict(idempotency_key="pg-race-shared-key")
+    second_payload = dict(first_payload, event_id=str(uuid4()))
+
+    first, contender = _race_on_committed_holder(
+        database, engines, first_payload, second_payload, expect_block=True
+    )
+    second = contender.result(timeout=30)
+
+    assert first.created is True
+    assert second.created is False and second.deduplicated_by == "idempotency_key"
+    assert second.event.event_id == first_payload["event_id"]
+    assert _pg_rows(database, "SELECT count(*) FROM core.store_format_conversions")[0][0] == 1
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize(
+    ("label", "mutate"),
+    [
+        ("event_id_payload", lambda p: dict(p, remodeling_capex=9_999_999.0)),
+        (
+            "event_id_other_tenant",
+            lambda p: dict(p, tenant_id=OTHER_TENANT_ID, store_id=OTHER_STORE_ID),
+        ),
+        (
+            "idempotency_key_payload",
+            lambda p: dict(p, event_id=str(uuid4()), remodeling_capex=9_999_999.0),
+        ),
+    ],
+)
+def test_pg_concurrent_real_conflicts_are_still_rejected(format_conversion_pg, label, mutate):
+    database, engines = format_conversion_pg
+    payload = _make_event_dict(idempotency_key=f"pg-race-conflict-{label}")
+
+    first, contender = _race_on_committed_holder(
+        database, engines, payload, mutate(payload), expect_block=True
+    )
+
+    assert first.created is True
+    with pytest.raises(FormatConversionConflictError):
+        contender.result(timeout=30)
+    rows = _pg_rows(
+        database, "SELECT event_id::text, tenant_id::text FROM core.store_format_conversions"
+    )
+    assert rows == [(payload["event_id"], SIM_TENANT_ID)]
+
+
+@pytest.mark.requires_live_env
+def test_pg_concurrent_null_idempotency_keys_and_cross_tenant_keys_stay_distinct(
+    format_conversion_pg,
+):
+    database, engines = format_conversion_pg
+    first_payload = _make_event_dict(idempotency_key=None)
+    second_payload = _make_event_dict(include_idempotency_key=False)
+
+    first, contender = _race_on_committed_holder(
+        database, engines, first_payload, second_payload, expect_block=False
+    )
+    second = contender.result(timeout=30)
+    assert first.created is True and second.created is True
+
+    repo = SqlFormatConversionRepository(engines[0])
+    shared_key = "pg-tenant-scoped-key"
+    alpha = repo.record_event(
+        FormatConversionEvent.from_dict(_make_event_dict(idempotency_key=shared_key))
+    )
+    beta = repo.record_event(
+        FormatConversionEvent.from_dict(
+            _make_event_dict(
+                idempotency_key=shared_key,
+                tenant_id=OTHER_TENANT_ID,
+                store_id=OTHER_STORE_ID,
+            )
+        )
+    )
+    assert alpha.created is True and beta.created is True
+    assert _pg_rows(database, "SELECT count(*) FROM core.store_format_conversions")[0][0] == 4
+    assert _pg_rows(
+        database,
+        "SELECT count(*) FROM core.store_format_conversions WHERE idempotency_key IS NULL",
+    )[0][0] == 2
+
+
+@pytest.mark.requires_live_env
+def test_pg_money_precision_and_replay_comparison_survive_numeric_roundtrip(
+    format_conversion_pg,
+):
+    database, engines = format_conversion_pg
+    service = FormatConversionService(SqlFormatConversionRepository(engines[0]))
+
+    # NUMERIC(14,2) would silently round 1.005 to 1.01; the contract rejects it instead.
+    for field in ("remodeling_capex", "residual_value", "disposal_cost", "daily_baseline_revenue"):
+        for bad in (1.005, 0.001, 1_000_000_000_000.0):
+            with pytest.raises(FormatConversionValidationError, match=field.upper()):
+                service.ingest_event(_make_event_dict(**{field: bad}))
+    assert _pg_rows(database, "SELECT count(*) FROM core.store_format_conversions")[0][0] == 0
+
+    payload = _make_event_dict(
+        idempotency_key="pg-precision-replay",
+        remodeling_capex=1.01,
+        residual_value=0.1,
+        disposal_cost=999_999_999_999.99,
+        daily_baseline_revenue=12_345.7,
+        recorded_at="2026-03-15T16:00:00.123456+08:00",
+    )
+    assert service.ingest_event(payload).created is True
+    replay = service.ingest_event(payload)
+    assert replay.created is False and replay.deduplicated_by == "event_id"
+    stored = _pg_rows(
+        database,
+        "SELECT remodeling_capex::text, residual_value::text, disposal_cost::text "
+        "FROM core.store_format_conversions",
+    )
+    assert stored == [("1.01", "0.10", "999999999999.99")]
+
+    with pytest.raises(FormatConversionConflictError):
+        service.ingest_event(dict(payload, remodeling_capex=1.02))
+
+
+@pytest.mark.requires_live_env
+def test_pg_official_simulated_bundle_replays_idempotently(format_conversion_pg):
+    database, engines = format_conversion_pg
+    service = FormatConversionService(SqlFormatConversionRepository(engines[0]))
+
+    bundle, first = service.load_and_ingest_bundle(SIMULATED_BUNDLE_PATH)
+    assert bundle.data_provenance == "SIMULATED"
+    assert all(result.created for result in first)
+
+    restarted = FormatConversionService(SqlFormatConversionRepository(engines[1]))
+    _, replay = restarted.load_and_ingest_bundle(SIMULATED_BUNDLE_PATH)
+    assert [result.created for result in replay] == [False] * len(first)
+    assert _pg_rows(database, "SELECT count(*) FROM core.store_format_conversions")[0][0] == len(
+        first
+    )

@@ -67,13 +67,21 @@ Reference: `docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-00
   - [x] Test 3b (R7: distinct events with `null` / omitted `idempotency_key` preserved; shared non-null collapses within tenant; empty string rejected)
   - [x] Test 4 (Null financial/ramp fields flagged unquantified, no zero substitution or greenfield ramp fallback)
 
+
+### 2.1 Review round 2026-12-01 (Codex reopen of `dd91dad2180b`) — SIMULATED engineering test
+
+The reviewer reproduced two defects on isolated PostgreSQL 16. Both are fixed in the original storage entry, with no second write path:
+
+- **Concurrent replay**: two independent connections that both saw "event not found" ended as `['UniqueViolation', 'created']`. `SqlFormatConversionRepository.record_event` now inserts with `ON CONFLICT DO NOTHING` (the existing `job_queue` pattern). When the insert is a no-op, it resolves against the committed row through the same `event_id` / `(tenant_id, idempotency_key)` lookups and the canonical payload comparison used for sequential replays. Identical replays return the idempotent receipt. Real payload conflicts and cross-tenant `event_id` reuse still raise `FormatConversionConflictError`. Null or omitted keys still never collapse.
+- **Money precision**: `remodeling_capex=1.005` was accepted, PG `NUMERIC(14,2)` stored `1.01`, and replaying the original payload conflicted. The contract now rejects `remodeling_capex`, `residual_value`, `disposal_cost` and `daily_baseline_revenue` values with more than 2 decimal places or `>= 10^12`, so the stored amount always equals the submitted amount. Replay comparison also treats `recorded_at` as a UTC instant, because PG returns `timestamptz` in the session time zone (`+08:00` input reads back as `+00:00`).
+
 ---
 
 ## 3. Explicit Boundaries & Remaining Gaps (Unverified / Pending Human Ownership)
 
 1. **`modules/sitescore/` intentionally untouched**: Per `source-consumer-map.json`, SiteScore greenfield site selection does not consume brownfield conversion events pending a separate product decision; leaving `modules/sitescore/` untouched avoids conflating greenfield scoring with brownfield conversion and avoids contention with WP-30 (`BRAND_TRANSFER`).
 2. **Real H04 data not provided**: All end-to-end validation uses `SIMULATED` inputs from [SIMULATED_ASSUMPTIONS.md](SIMULATED_ASSUMPTIONS.md). Real ERP/Finance data replaces the JSON bundle through the exact same `load_conversion_bundle` / `FormatConversionService` path without code changes.
-3. **Live PostgreSQL & Production acceptance not run**: PostgreSQL DDL and Alembic revision `0031` are verified via static DDL assertions and Alembic `ScriptDirectory` / migration plan tests; live PostgreSQL execution and production rollout remain separate operational gates.
+3. **Production acceptance not run**: besides the static DDL and Alembic `ScriptDirectory` checks, the `test_pg_*` regressions in `tests/integration/test_format_conversion.py` run the original `PostgresEngine`, `SqlFormatConversionRepository` and `FormatConversionService` against an isolated, disposable PostgreSQL 16 database upgraded through Alembic (`0031` -> `000038`). That is an offline engineering test on SIMULATED inputs; no shared, staging or production database was used, and production rollout remains a separate operational gate.
 4. **Named Human Sign-offs pending**: Product Owner, ML Risk, Store Operations Lead, Finance / Real Estate Lead, and formal business acceptance remain open with the human owner.
 
 ---
