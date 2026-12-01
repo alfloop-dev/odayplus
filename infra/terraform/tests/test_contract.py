@@ -958,6 +958,203 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
         self.assertIn('account_id   = "oday-dev-smoke-operator"', output)
         self.assertIn('display_name = "ODay Dev Smoke Operator Service Account"', output)
         self.assertNotIn("production_deployer_sql_backup", output)
+        # The #1783 recovery baseline is unset by default: nothing of it is planned.
+        self.assertNotIn("baseline", output)
+
+    # --- #1783 recovery baseline (driver contract 7297226869 §1) ---
+
+    BASELINE = {"name": "oday_r1783", "user": "oday_r1783"}
+    BASELINE_ADDRESSES = {
+        "random_password.baseline_database[0]",
+        "google_sql_database.baseline[0]",
+        "google_sql_user.baseline[0]",
+        "google_secret_manager_secret_version.database_url_baseline[0]",
+    }
+    OLD_DATABASE_ADDRESSES = (
+        "random_password.database",
+        "google_sql_database.app",
+        "google_sql_user.app",
+        "google_secret_manager_secret.database_url",
+        "google_secret_manager_secret_version.database_url",
+    )
+
+    @staticmethod
+    def _planned_block(output: str, address: str) -> str:
+        match = re.search(
+            rf"^  # {re.escape(address)} will be created\n(.*?^    }}$)",
+            output,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert match is not None, f"{address} is not planned"
+        return match.group(1)
+
+    def test_recovery_baseline_is_additive_and_leaves_the_old_database_alone(self) -> None:
+        off_code, off = self._plan("prod_baseline_off", self._tfvars())
+        on_code, on = self._plan("prod_baseline_on", self._tfvars(baseline_database=self.BASELINE))
+        self.assertEqual(off_code, 0, off)
+        self.assertEqual(on_code, 0, on)
+        # Only when enabled, and only the four baseline objects are added.
+        self.assertFalse(self._created(off) & self.BASELINE_ADDRESSES)
+        self.assertNotIn("baseline", off)
+        self.assertEqual(self._created(on) - self._created(off), self.BASELINE_ADDRESSES)
+        self.assertEqual(self._created(off) - self._created(on), set())
+        # The old database, user, password and secret/version keep their
+        # addresses and plan exactly the same arguments either way.
+        for address in self.OLD_DATABASE_ADDRESSES:
+            with self.subTest(address=address):
+                self.assertEqual(self._planned_block(on, address), self._planned_block(off, address))
+        self.assertIn('name            = "oday"', self._planned_block(on, "google_sql_database.app"))
+        self.assertIn('name                    = "oday_app"', self._planned_block(on, "google_sql_user.app"))
+        # Nothing is destroyed, replaced or disabled.
+        for verb in ("will be destroyed", "must be replaced", "will be updated in-place"):
+            self.assertNotIn(verb, on)
+        # The new objects are on the production instance, and destroying any of
+        # them only abandons it.
+        database = self._planned_block(on, "google_sql_database.baseline[0]")
+        user = self._planned_block(on, "google_sql_user.baseline[0]")
+        version = self._planned_block(on, "google_secret_manager_secret_version.database_url_baseline[0]")
+        self.assertIn('name            = "oday_r1783"', database)
+        self.assertIn('instance        = "oday-prod-foundation-sql"', database)
+        self.assertIn('name                    = "oday_r1783"', user)
+        self.assertIn('instance                = "oday-prod-foundation-sql"', user)
+        for block in (database, user, version):
+            self.assertRegex(block, r'deletion_policy\s+= "ABANDON"')
+        self.assertRegex(version, r"enabled\s+= true")
+        self.assertRegex(on, r"(?m)^\s*\+\s+baseline_database_url_secret_ref\s+= \(known after apply\)$")
+        self.assertRegex(on, r'(?m)^\s*\+\s+baseline_database_name\s+= "oday_r1783"$')
+        # database_url_secret_ref keeps naming the earlier version.
+        self.assertRegex(on, r"(?m)^\s*\+\s+database_url_secret_ref\s+= \(known after apply\)$")
+
+    def test_recovery_baseline_is_refused_outside_production_and_over_the_old_names(self) -> None:
+        image = "asia-east1-docker.pkg.dev/oday-dev-123456/oday/{}@sha256:" + "1" * 64
+        non_prod = {
+            "project_id": "oday-dev-123456",
+            "release_profile": "full",
+            "api_image": image.format("api"),
+            "web_image": image.format("web"),
+            "release_sha": "1" * 40,
+            "baseline_database": self.BASELINE,
+        }
+        cases = {
+            "dev_baseline": (
+                {**non_prod, "environment": "dev"},
+                "baseline_database is the production #1783 recovery baseline",
+            ),
+            "staging_baseline": (
+                {**non_prod, "environment": "staging"},
+                "baseline_database is the production #1783 recovery baseline",
+            ),
+            "prod_baseline_old_database": (
+                self._tfvars(baseline_database={"name": "oday", "user": "oday_r1783"}),
+                "never database_name or database_user",
+            ),
+            "prod_baseline_old_user": (
+                self._tfvars(baseline_database={"name": "oday_r1783", "user": "oday_app"}),
+                "never database_name or database_user",
+            ),
+            "prod_baseline_bad_identifier": (
+                self._tfvars(baseline_database={"name": "oday-r1783", "user": "oday_r1783"}),
+                "must be valid PostgreSQL identifiers",
+            ),
+        }
+        for name, (tfvars, message) in cases.items():
+            with self.subTest(name=name):
+                code, output = self._plan(name, tfvars)
+                self.assertNotEqual(code, 0, output)
+                self.assertIn(message, " ".join(output.split()))
+
+
+class RecoveryBaselineStaticContractTests(unittest.TestCase):
+    """The #1783 baseline in database.tf, without a terraform binary.
+
+    The plan hides secret_data, so the DSN shape is checked on the declared
+    join() parts, and the old blocks are checked to stay uncounted (a count or
+    for_each would move their state address).
+    """
+
+    @staticmethod
+    def _resource(text: str, kind: str, name: str) -> str:
+        match = re.search(rf'^resource "{kind}" "{name}" \{{\n(.*?)^\}}$', text, re.MULTILINE | re.DOTALL)
+        assert match is not None, f"{kind}.{name} is not declared"
+        return match.group(1)
+
+    @staticmethod
+    def _dsn(block: str, values: dict[str, str]) -> str:
+        parts = re.search(r"secret_data = join\(\"\", \[\n(.*?)\n  \]\)", block, re.DOTALL)
+        assert parts is not None
+        rendered = []
+        for part in re.findall(r"^\s+(.+?),$", parts.group(1), re.MULTILINE):
+            rendered.append(part[1:-1] if part.startswith('"') else values[part])
+        return "".join(rendered)
+
+    def test_baseline_dsn_and_destroy_policy(self) -> None:
+        database = (ROOT / "database.tf").read_text(encoding="utf-8")
+        connection = "odayplus-prod-20260826:asia-east1:oday-prod-foundation-sql"
+        baseline = self._resource(database, "google_secret_manager_secret_version", "database_url_baseline")
+        dsn = self._dsn(
+            baseline,
+            {
+                "var.baseline_database.user": "oday_r1783",
+                "random_password.baseline_database[0].result": "P" * 48,
+                "var.baseline_database.name": "oday_r1783",
+                "module.runtime_foundation.cloud_sql_instance_connection_name": connection,
+            },
+        )
+        self.assertEqual(dsn, f"postgresql://oday_r1783:{'P' * 48}@/oday_r1783?host=/cloudsql/{connection}")
+        self.assertIn("secret = google_secret_manager_secret.database_url.id", baseline)
+        # Same shape as the earlier version, which keeps its own user and password.
+        old = self._resource(database, "google_secret_manager_secret_version", "database_url")
+        old_dsn = self._dsn(
+            old,
+            {
+                "var.database_user": "oday_app",
+                "random_password.database.result": "Q" * 48,
+                "var.database_name": "oday",
+                "module.runtime_foundation.cloud_sql_instance_connection_name": connection,
+            },
+        )
+        self.assertEqual(old_dsn, f"postgresql://oday_app:{'Q' * 48}@/oday?host=/cloudsql/{connection}")
+        for kind, name in (
+            ("google_sql_database", "baseline"),
+            ("google_sql_user", "baseline"),
+            ("google_secret_manager_secret_version", "database_url_baseline"),
+        ):
+            with self.subTest(resource=f"{kind}.{name}"):
+                block = self._resource(database, kind, name)
+                self.assertIn("count = local.baseline_database_enabled ? 1 : 0", block)
+                self.assertRegex(block, r'deletion_policy\s+= "ABANDON"')
+                self.assertNotIn("prevent_destroy = false", block)
+        for kind, name in (
+            ("random_password", "database"),
+            ("google_sql_database", "app"),
+            ("google_sql_user", "app"),
+            ("google_secret_manager_secret", "database_url"),
+            ("google_secret_manager_secret_version", "database_url"),
+        ):
+            with self.subTest(resource=f"{kind}.{name}"):
+                block = self._resource(database, kind, name)
+                for moved in ("count", "for_each", "baseline", "deletion_policy", "enabled"):
+                    self.assertNotRegex(block, rf"(?m)^\s+{moved}\b")
+                self.assertNotIn("baseline", block)
+        self.assertIn('default     = null', self._variable("baseline_database"))
+        outputs = (ROOT / "outputs.tf").read_text(encoding="utf-8")
+        self.assertIn(
+            'value       = "${google_secret_manager_secret.database_url.secret_id}:${google_secret_manager_secret_version.database_url.version}"',
+            outputs,
+        )
+        example = (ROOT / "env" / "prod.tfvars.example").read_text(encoding="utf-8")
+        self.assertRegex(example, r'baseline_database = \{\n  name = "oday_r1783"\n  user = "oday_r1783"\n\}')
+        for environment in ("dev", "staging"):
+            self.assertNotIn("baseline_database", (ROOT / "env" / f"{environment}.tfvars.example").read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _variable(name: str) -> str:
+        variables = (ROOT / "variables.tf").read_text(encoding="utf-8")
+        match = re.search(rf'^variable "{name}" \{{\n(.*?)^\}}$', variables, re.MULTILINE | re.DOTALL)
+        assert match is not None
+        return match.group(1)
+
+
 
 
 class ProductionAdoptionImportTests(unittest.TestCase):
