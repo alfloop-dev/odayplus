@@ -205,7 +205,8 @@ def test_the_acceptance_criteria_name_specs_that_exist() -> None:
 
 
 def test_the_live_manifest_passes_the_governance_checker() -> None:
-    failures, tally = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 9, 3))
+    # The INT-001 CDC waiver is dated 2026-12-01; earlier dates would see it as future-dated.
+    failures, tally = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 1))
     assert failures == [], "\n".join(f.describe() for f in failures)
     assert tally["dispositions"]["BLOCKED_BY_EVIDENCE"] >= 1
 
