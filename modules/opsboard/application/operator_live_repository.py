@@ -166,6 +166,29 @@ def _is_surfaced_forecast_alert(alert: Any) -> bool:
     return not is_green_alert_level(_status(_value(alert, "alert_level")))
 
 
+def _forecast_alert_issue_id(
+    alert: Any, store_ops_issues: list[dict[str, Any]] | None,
+) -> str | None:
+    """The one Store Ops issue materialized from this ForecastOps alert.
+
+    Use only issues already read through the same request's tenant/store
+    projection. The sourceRef join is the materializer's real identity
+    relation, never a guessed string prefix or the first visible issue.
+    """
+
+    alert_id = str(_value(alert, "alert_id"))
+    matches = [
+        issue for issue in (store_ops_issues or [])
+        if isinstance(issue, dict)
+        and isinstance(issue.get("id"), str) and issue["id"].strip()
+        and issue.get("storeId") == str(_value(alert, "store_id"))
+        and isinstance(issue.get("sourceRef"), dict)
+        and issue["sourceRef"].get("kind") == "forecastops.alert"
+        and issue["sourceRef"].get("id") == alert_id
+    ]
+    return matches[0]["id"] if len(matches) == 1 else None
+
+
 _FORECAST_LEVEL_LABELS = {"red": "紅燈", "orange": "橙燈", "yellow": "黃燈"}
 
 
@@ -738,7 +761,7 @@ class OperatorLiveRepository:
 
         queue = [
             *self._store_ops_tasks(sources["store_ops_issues"]),
-            *self._alert_tasks(alerts),
+            *self._alert_tasks(alerts, sources["store_ops_issues"]),
             *self._intervention_tasks(interventions),
             *self._listing_tasks(listings),
             *self._candidate_tasks(candidates),
@@ -1032,7 +1055,9 @@ class OperatorLiveRepository:
             )
         return rows
 
-    def _alert_tasks(self, alerts: list[Any]) -> list[dict[str, Any]]:
+    def _alert_tasks(
+        self, alerts: list[Any], store_ops_issues: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for alert in alerts:
             if not _is_surfaced_forecast_alert(alert):
@@ -1041,6 +1066,9 @@ class OperatorLiveRepository:
             level = _status(_value(alert, "alert_level")).lower()
             alert_id = str(_value(alert, "alert_id"))
             store_id = str(_value(alert, "store_id"))
+            # The Store workspace selects Store Ops issues, not raw alert IDs.
+            # Without exactly one materialized issue, open the workspace only.
+            issue_id = _forecast_alert_issue_id(alert, store_ops_issues)
             rows.append(
                 {
                     "id": alert_id,
@@ -1056,8 +1084,7 @@ class OperatorLiveRepository:
                     "tags": ["ForecastOps", level],
                     "target": {
                         "workspace": "store",
-                        "entityId": alert_id,
-                        "tab": "triage",
+                        **({"entityId": issue_id, "tab": "forecastOps"} if issue_id else {}),
                     },
                 }
             )
@@ -1263,19 +1290,7 @@ class OperatorLiveRepository:
                 continue
             level = _status(_value(alert, "alert_level")).lower()
             alert_id = str(_value(alert, "alert_id"))
-            # Use only issues already read through the same request's tenant/store
-            # projection. The sourceRef join is the materializer's real identity
-            # relation, never a guessed string prefix or the first visible issue.
-            matches = [
-                issue for issue in (store_ops_issues or [])
-                if isinstance(issue, dict)
-                and isinstance(issue.get("id"), str) and issue["id"].strip()
-                and issue.get("storeId") == str(_value(alert, "store_id"))
-                and isinstance(issue.get("sourceRef"), dict)
-                and issue["sourceRef"].get("kind") == "forecastops.alert"
-                and issue["sourceRef"].get("id") == alert_id
-            ]
-            issue_id = matches[0]["id"] if len(matches) == 1 else None
+            issue_id = _forecast_alert_issue_id(alert, store_ops_issues)
             rows.append(
                 {
                     "id": f"notification-{alert_id}",
