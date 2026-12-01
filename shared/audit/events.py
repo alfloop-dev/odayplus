@@ -102,17 +102,18 @@ class InMemoryAuditLog:
 
     @contextmanager
     def commit_section(self) -> Iterator[None]:
-        """Hold the chain across a caller's commit; publish its events only on success.
+        """Hold the chain across a caller's commit; roll back if body or sink fails.
 
         This process-local log has no SQL transaction. A caller whose audit
         must be indivisible from another in-process commit (for example a job's
         terminal transition) records inside this section. Every other thread's
         ``record``/``list_events`` waits, so the events recorded here stay the
         chain tail until the body ends. If the body raises they are removed
-        and never reach the WORM sink; if it completes they are written to the
-        sink after the commit, matching the durable outbox's post-commit
-        delivery. A sink failure then propagates with the committed events kept
-        in the chain.
+        and never reach the WORM sink; if it completes and a WORM sink is
+        configured, each staged event is written to the sink before the section
+        succeeds. If the sink fails before persisting an event, all unwritten
+        staged events are removed from the chain and the error propagates so
+        the enclosing commit boundary can roll back its state too.
         """
         with self._lock:
             if self._staged is not None:
@@ -128,8 +129,14 @@ class InMemoryAuditLog:
             finally:
                 self._staged = None
             if self._worm_sink is not None:
-                for event in staged:
-                    self._worm_sink.write_audit_event(event)
+                written = 0
+                try:
+                    for event in staged:
+                        self._worm_sink.write_audit_event(event)
+                        written += 1
+                except BaseException:
+                    del self._events[start + written :]
+                    raise
 
     def list_events(
         self,

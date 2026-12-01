@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import RLock
@@ -148,6 +149,28 @@ class JobRecord:
         }
 
 
+class _InMemoryQueueCommitScope:
+    """Per-section rollback handle for :meth:`InMemoryJobQueue.commit_section`."""
+
+    def __init__(self, jobs: dict[str, JobRecord]) -> None:
+        self._jobs = jobs
+        self._checkpoints: dict[str, tuple[bool, JobRecord | None]] = {}
+
+    def checkpoint(self, job_id: str) -> None:
+        if job_id not in self._checkpoints:
+            if job_id in self._jobs:
+                self._checkpoints[job_id] = (True, self._jobs[job_id])
+            else:
+                self._checkpoints[job_id] = (False, None)
+
+    def _rollback(self) -> None:
+        for job_id, (existed, record) in self._checkpoints.items():
+            if existed and record is not None:
+                self._jobs[job_id] = record
+            else:
+                self._jobs.pop(job_id, None)
+
+
 class InMemoryJobQueue:
     def __init__(self, *, flags: Any = None) -> None:
         self._flags = flags
@@ -156,13 +179,14 @@ class InMemoryJobQueue:
         self._reservation_lock = RLock()
 
     def count_active_jobs(self, *, tenant_id: str | None = None) -> int:
-        return sum(
-            1
-            for job in self._jobs.values()
-            if job.status in (JobStatus.QUEUED, JobStatus.RUNNING)
-            and not is_non_executable_receipt_job_type(job.job_type)
-            and (tenant_id is None or str(job.payload.get("tenant_id") or "") == tenant_id)
-        )
+        with self._reservation_lock:
+            return sum(
+                1
+                for job in self._jobs.values()
+                if job.status in (JobStatus.QUEUED, JobStatus.RUNNING)
+                and not is_non_executable_receipt_job_type(job.job_type)
+                and (tenant_id is None or str(job.payload.get("tenant_id") or "") == tenant_id)
+            )
 
     def enqueue(self, request: JobRequest, *, correlation_id: str) -> tuple[JobRecord, bool]:
         with self._reservation_lock:
@@ -188,16 +212,26 @@ class InMemoryJobQueue:
                 self._idempotency_index[request.idempotency_key] = record.job_id
             return record, True
 
-    def commit_section(self) -> AbstractContextManager[Any]:
+    @contextmanager
+    def commit_section(self) -> Iterator[_InMemoryQueueCommitScope]:
         """Hold this queue's state lock across a caller's dependent writes.
 
         The in-memory queue has no SQL transaction. A handler whose process-local
-        side effects (for example an audit record) must be indivisible from its
-        terminal transition holds this so a concurrent cancel, reclaim or another
-        job's completion cannot interleave between them. Reentrant for the
-        holding thread; every queue method takes the same lock.
+        side effects (for example an audit record and configured WORM write) must
+        be indivisible from its terminal transition holds this so a concurrent
+        cancel, reclaim or another job's completion cannot interleave between
+        them. Any job checkpointed via ``scope.checkpoint(job_id)`` is restored
+        if the section aborts before committing, so no other thread can observe
+        an uncommitted terminal transition. Reentrant for the holding thread;
+        every queue method takes the same lock.
         """
-        return self._reservation_lock
+        with self._reservation_lock:
+            scope = _InMemoryQueueCommitScope(self._jobs)
+            try:
+                yield scope
+            except BaseException:
+                scope._rollback()
+                raise
 
     def get(self, job_id: str) -> JobRecord | None:
         with self._reservation_lock:
@@ -207,111 +241,119 @@ class InMemoryJobQueue:
         import dataclasses
         from datetime import timedelta
 
-        now = datetime.now(UTC)
+        with self._reservation_lock:
+            now = datetime.now(UTC)
 
-        # Sort by creation time to act as a FIFO queue
-        for record in sorted(
-            self._jobs.values(),
-            key=lambda r: (r.job_type not in AUDIT_DELIVERY_JOB_TYPES, r.created_at, r.job_id),
-        ):
-            if is_non_executable_receipt_job_type(record.job_type):
-                continue
-            is_eligible = record.status == JobStatus.QUEUED or (
-                record.status == JobStatus.RUNNING
-                and record.leased_until is not None
-                and record.leased_until < now
-            )
-            if is_eligible:
-                try:
-                    check_job_feature_flag(record.job_type, record.payload, flags=self._flags)
-                except NonRetryableJobError as exc:
+            # Sort by creation time to act as a FIFO queue
+            for record in sorted(
+                self._jobs.values(),
+                key=lambda r: (r.job_type not in AUDIT_DELIVERY_JOB_TYPES, r.created_at, r.job_id),
+            ):
+                if is_non_executable_receipt_job_type(record.job_type):
+                    continue
+                is_eligible = record.status == JobStatus.QUEUED or (
+                    record.status == JobStatus.RUNNING
+                    and record.leased_until is not None
+                    and record.leased_until < now
+                )
+                if is_eligible:
+                    try:
+                        check_job_feature_flag(record.job_type, record.payload, flags=self._flags)
+                    except NonRetryableJobError as exc:
+                        new_record = dataclasses.replace(
+                            record,
+                            status=JobStatus.FAILED,
+                            leased_until=None,
+                            error_message=str(exc),
+                        )
+                        self._jobs[record.job_id] = new_record
+                        continue
+
+                    if record.attempts >= record.max_retries:
+
+                        # Move to DLQ (failed status)
+                        new_record = dataclasses.replace(
+                            record,
+                            status=JobStatus.FAILED,
+                            delivery_state=JobDeliveryState.DEAD_LETTER,
+                            leased_until=None,
+                        )
+                        self._jobs[record.job_id] = new_record
+                        continue
+
+                    leased_until = now + timedelta(seconds=lease_duration_seconds)
                     new_record = dataclasses.replace(
                         record,
-                        status=JobStatus.FAILED,
-                        leased_until=None,
-                        error_message=str(exc),
+                        status=JobStatus.RUNNING,
+                        delivery_state=record.delivery_state,
+                        attempts=record.attempts + 1,
+                        leased_until=leased_until,
                     )
                     self._jobs[record.job_id] = new_record
-                    continue
+                    return new_record
+            return None
 
-                if record.attempts >= record.max_retries:
+    def complete(self, job_id: str, lease_token: datetime | str | None = None) -> bool:
+        import dataclasses
 
-                    # Move to DLQ (failed status)
-                    new_record = dataclasses.replace(
+        with self._reservation_lock:
+            if job_id in self._jobs:
+                record = self._jobs[job_id]
+                if lease_token is not None:
+                    token_str = (
+                        lease_token.isoformat()
+                        if isinstance(lease_token, datetime)
+                        else str(lease_token)
+                    )
+                    current_token_str = (
+                        record.leased_until.isoformat() if record.leased_until else None
+                    )
+                    if record.status != JobStatus.RUNNING or current_token_str != token_str:
+                        return False
+                self._jobs[job_id] = dataclasses.replace(
+                    record, status=JobStatus.SUCCEEDED, delivery_state=None, leased_until=None
+                )
+                return True
+            return False
+
+    def fail(self, job_id: str, lease_token: datetime | str | None = None) -> bool:
+        import dataclasses
+
+        with self._reservation_lock:
+            if job_id in self._jobs:
+                record = self._jobs[job_id]
+                if lease_token is not None:
+                    token_str = (
+                        lease_token.isoformat()
+                        if isinstance(lease_token, datetime)
+                        else str(lease_token)
+                    )
+                    current_token_str = (
+                        record.leased_until.isoformat() if record.leased_until else None
+                    )
+                    if record.status != JobStatus.RUNNING or current_token_str != token_str:
+                        return False
+                if record.attempts < record.max_retries:
+                    self._jobs[job_id] = dataclasses.replace(
+                        record,
+                        status=JobStatus.QUEUED,
+                        delivery_state=JobDeliveryState.RETRYING,
+                        leased_until=None,
+                    )
+                else:
+                    self._jobs[job_id] = dataclasses.replace(
                         record,
                         status=JobStatus.FAILED,
                         delivery_state=JobDeliveryState.DEAD_LETTER,
                         leased_until=None,
                     )
-                    self._jobs[record.job_id] = new_record
-                    continue
-
-                leased_until = now + timedelta(seconds=lease_duration_seconds)
-                new_record = dataclasses.replace(
-                    record,
-                    status=JobStatus.RUNNING,
-                    delivery_state=record.delivery_state,
-                    attempts=record.attempts + 1,
-                    leased_until=leased_until,
-                )
-                self._jobs[record.job_id] = new_record
-                return new_record
-        return None
-
-    def complete(self, job_id: str, lease_token: datetime | str | None = None) -> bool:
-        import dataclasses
-
-        if job_id in self._jobs:
-            record = self._jobs[job_id]
-            if lease_token is not None:
-                token_str = (
-                    lease_token.isoformat()
-                    if isinstance(lease_token, datetime)
-                    else str(lease_token)
-                )
-                current_token_str = record.leased_until.isoformat() if record.leased_until else None
-                if record.status != JobStatus.RUNNING or current_token_str != token_str:
-                    return False
-            self._jobs[job_id] = dataclasses.replace(
-                record, status=JobStatus.SUCCEEDED, delivery_state=None, leased_until=None
-            )
-            return True
-        return False
-
-    def fail(self, job_id: str, lease_token: datetime | str | None = None) -> bool:
-        import dataclasses
-
-        if job_id in self._jobs:
-            record = self._jobs[job_id]
-            if lease_token is not None:
-                token_str = (
-                    lease_token.isoformat()
-                    if isinstance(lease_token, datetime)
-                    else str(lease_token)
-                )
-                current_token_str = record.leased_until.isoformat() if record.leased_until else None
-                if record.status != JobStatus.RUNNING or current_token_str != token_str:
-                    return False
-            if record.attempts < record.max_retries:
-                self._jobs[job_id] = dataclasses.replace(
-                    record,
-                    status=JobStatus.QUEUED,
-                    delivery_state=JobDeliveryState.RETRYING,
-                    leased_until=None,
-                )
-            else:
-                self._jobs[job_id] = dataclasses.replace(
-                    record,
-                    status=JobStatus.FAILED,
-                    delivery_state=JobDeliveryState.DEAD_LETTER,
-                    leased_until=None,
-                )
-            return True
-        return False
+                return True
+            return False
 
     def get_by_idempotency_key(self, idempotency_key: str) -> JobRecord | None:
-        job_id = self._idempotency_index.get(idempotency_key)
-        return self.get(job_id) if job_id else None
+        with self._reservation_lock:
+            job_id = self._idempotency_index.get(idempotency_key)
+            return self.get(job_id) if job_id else None
 
     def replay(
         self, job_id: str, *, expected_version: int | None = None, fence_token: int | None = None

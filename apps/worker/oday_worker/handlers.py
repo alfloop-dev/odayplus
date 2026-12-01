@@ -795,7 +795,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
     # work is process-local and may share its repository with other jobs and
     # tenants, so a rollback removes exactly these records and nothing else.
     created_intake_ids: list[str] = []
-    # Set once the in-memory SUCCEEDED transition has landed.
+    # Set once the in-memory SUCCEEDED transition and audit/WORM commit have all landed.
     committed = [False]
 
     @contextmanager
@@ -810,8 +810,6 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
         try:
             yield
         except BaseException:
-            # After SUCCEEDED has landed only the post-commit audit publish can
-            # still raise; the committed rows stay with their terminal state.
             if not committed[0]:
                 for intake_id in created_intake_ids:
                     intake_records.pop(intake_id, None)
@@ -1014,14 +1012,19 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     event=completion_audit_event,
                 )
             else:
-                # No SQL transaction: the in-memory queue's state lock and the
-                # process-local audit log's commit section together are the
-                # commit boundary. While the queue lock is held no cancel,
-                # reclaim or other job's completion can run; while the audit
-                # section is held no other thread (an API request included)
-                # can append, so the completion audit stays the chain tail and
-                # is removed, unpublished, if the SUCCEEDED transition does not
-                # land. Its WORM write happens only once that transition has.
+                # No SQL transaction: the in-memory queue's commit section and
+                # the process-local audit log's commit section together are the
+                # commit boundary. While the queue section is held no cancel,
+                # reclaim, read or other job's completion can interleave; while
+                # the audit section is held no other thread (an API request
+                # included) can append, so the completion audit stays the chain
+                # tail. If the lease expires, the SUCCEEDED CAS fails, or a
+                # configured WORM sink fails before persisting the completion
+                # audit, the audit section removes the unwritten event, the
+                # queue section rolls back the checkpointed job transition, and
+                # _atomic_unit removes this attempt's intakes so ODayWorker
+                # follows its normal retry/fence handling without publishing
+                # SUCCEEDED.
                 from contextlib import nullcontext
 
                 queue_commit_section = getattr(persistence.job_queue, "commit_section", None)
@@ -1035,7 +1038,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     raise RuntimeError(
                         "In-memory batch listing intake requires the process-local audit log"
                     )
-                with queue_commit_section():
+                with queue_commit_section() as queue_tx:
                     with audit_commit_section() if audit_log is not None else nullcontext():
                         commit_version = _verify_live_lease()
                         _record_audit_in_transaction(
@@ -1044,6 +1047,9 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                             event=completion_audit_event,
                         )
                         commit_version = _verify_live_lease()
+                        checkpoint = getattr(queue_tx, "checkpoint", None)
+                        if callable(checkpoint):
+                            checkpoint(job.job_id)
                         persistence.job_queue.update_status(
                             job.job_id,
                             JobStatus.SUCCEEDED,
@@ -1053,7 +1059,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                             fence_token=job.fence_token,
                             expected_status=JobStatus.RUNNING,
                         )
-                        committed[0] = True
+                    committed[0] = True
 
 
 def handle_store_ops_materialize(job: JobRecord, persistence: PersistenceBundle) -> None:

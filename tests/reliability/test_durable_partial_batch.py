@@ -1268,6 +1268,158 @@ def test_4_memory_real_lease_expiry_after_completion_audit_publishes_nothing_and
     assert bundle.audit_log.verify_chain().ok is True
 
 
+def test_4_memory_configured_worm_failure_rolls_back_and_retries_without_publishing_success(
+    tmp_path,
+) -> None:
+    """When configured WORM fails on memory completion, roll back job/rows/audit and retry.
+
+    Uses the existing ``_memory_bundle(worm_sink=...)`` factory, formal
+    ``ODayWorker.run_once``, real ``LocalAppendOnlyWormSink``, and two-item
+    batch. When the configured sink transiently rejects the completion audit
+    with ``AuditWormSinkError`` before persisting it, the attempt must not
+    publish ``SUCCEEDED``, must roll back only this job's intakes and the
+    uncommitted completion audit (preserving other tenants' data and concurrent
+    API audit events), and must enter the original ``QUEUED``/``RETRYING`` retry
+    path. Once the sink recovers, the next run commits rows, ``SUCCEEDED``,
+    chain entry and WORM object together. Repeated failures exhaust to
+    ``FAILED``/``DEAD_LETTER`` without leaking rows or audits.
+    """
+    import threading
+    from dataclasses import replace
+
+    from shared.audit import AuditEvent
+    from shared.audit.worm import AuditWormSinkError, LocalAppendOnlyWormSink
+
+    worm_sink = LocalAppendOnlyWormSink(tmp_path / "audit-worm")
+    bundle = replace(
+        _memory_bundle(worm_sink=worm_sink),
+        operator_intake_repository=InMemoryAssistedIntakeRepository(),
+    )
+    worker = ODayWorker(
+        persistence=bundle,
+        registry=build_default_registry(),
+        heartbeat_interval_seconds=60.0,
+    )
+
+    # Seed another tenant's already-committed batch so rollback scope stays per-job.
+    other_job, other_ids = _enqueue_memory_atomic_batch(bundle, "tenant-worm-other", "wo")
+    assert worker.run_once() is True
+    assert bundle.job_queue.get(other_job.job_id).status == JobStatus.SUCCEEDED
+    assert set(bundle.operator_intake_repository.intakes) == other_ids
+    other_completed = [
+        evt for evt in _completion_audits(bundle) if evt.job_id == other_job.job_id
+    ]
+    assert len(other_completed) == 1
+    assert worm_sink.lookup_audit_event(other_completed[0]) is not None
+
+    # A. Transient WORM failure on completion -> rollback & RETRYING, concurrent API audit intact.
+    job, ids = _enqueue_memory_atomic_batch(bundle, "tenant-worm-transient", "wt")
+    api_event = AuditEvent(
+        event_type="job.enqueue",
+        actor="system",
+        action="enqueue",
+        resource="job/synthetic-generic",
+        outcome="denied",
+        correlation_id="corr-worm-concurrent-api",
+        metadata={"tenant_id": "tenant-worm-api", "status_code": 404},
+    )
+    api_done = threading.Event()
+    api_failures: list[BaseException] = []
+    real_record = bundle.audit_log.record
+
+    def record_api_event() -> None:
+        try:
+            real_record(api_event)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            api_failures.append(exc)
+        finally:
+            api_done.set()
+
+    api_thread = threading.Thread(target=record_api_event)
+    failed_events: list[Any] = []
+    real_write = worm_sink.write_audit_event
+    fail_once = True
+
+    def fail_completion_once(event):
+        nonlocal fail_once
+        if (
+            fail_once
+            and event.event_type == "batch.listing_intake.completed"
+            and event.job_id == job.job_id
+        ):
+            fail_once = False
+            failed_events.append(event)
+            api_thread.start()
+            # Concurrent API audit must wait until the commit section rolls back.
+            assert not api_done.wait(0.2)
+            raise AuditWormSinkError("simulated transient WORM sink outage")
+        return real_write(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=fail_completion_once):
+        assert worker.run_once() is True
+    api_thread.join(10.0)
+    assert not api_thread.is_alive()
+    assert api_failures == []
+    assert len(failed_events) == 1
+
+    after_fail = bundle.job_queue.get(job.job_id)
+    assert after_fail is not None
+    assert after_fail.status == JobStatus.QUEUED
+    assert after_fail.delivery_state == JobDeliveryState.RETRYING
+    assert after_fail.payload["_retry_count"] == 1
+    assert after_fail.payload.get("receipt") is None
+    assert set(bundle.operator_intake_repository.intakes) == other_ids
+    assert not any(evt.job_id == job.job_id for evt in _completion_audits(bundle))
+    assert worm_sink.lookup_audit_event(failed_events[0]) is None
+    assert worm_sink.lookup_audit_event(api_event) is not None
+    assert api_event.sequence == 2
+    assert bundle.audit_log.verify_chain().ok is True
+
+    # Sink recovered: original retry owner re-executes and commits atomically.
+    assert worker.run_once() is True
+    settled = bundle.job_queue.get(job.job_id)
+    assert settled is not None
+    assert settled.status == JobStatus.SUCCEEDED
+    assert settled.delivery_state is None
+    assert settled.payload["receipt"]["status"] == "SUCCEEDED"
+    assert settled.payload["receipt"]["summary"]["succeeded_count"] == 2
+    assert set(bundle.operator_intake_repository.intakes) == other_ids | ids
+    job_completed = [evt for evt in _completion_audits(bundle) if evt.job_id == job.job_id]
+    assert len(job_completed) == 1
+    assert job_completed[0].sequence == 3
+    assert worm_sink.lookup_audit_event(job_completed[0]) is not None
+    assert bundle.audit_log.verify_chain().ok is True
+
+    # B. Persistent WORM failure exhausts retries to FAILED/DEAD_LETTER with 0 leaked rows/audits.
+    perm_job, perm_ids = _enqueue_memory_atomic_batch(bundle, "tenant-worm-exhaust", "we")
+    perm_failed_events: list[Any] = []
+
+    def always_fail_perm(event):
+        if (
+            event.event_type == "batch.listing_intake.completed"
+            and event.job_id == perm_job.job_id
+        ):
+            perm_failed_events.append(event)
+            raise AuditWormSinkError("simulated persistent WORM sink outage")
+        return real_write(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=always_fail_perm):
+        for _ in range(4):
+            assert worker.run_once() is True
+
+    dead = bundle.job_queue.get(perm_job.job_id)
+    assert dead is not None
+    assert dead.status == JobStatus.FAILED
+    assert dead.delivery_state == JobDeliveryState.DEAD_LETTER
+    assert dead.payload.get("receipt") is None
+    assert len(perm_failed_events) == 4
+    assert not (perm_ids & set(bundle.operator_intake_repository.intakes))
+    assert set(bundle.operator_intake_repository.intakes) == other_ids | ids
+    assert not any(evt.job_id == perm_job.job_id for evt in _completion_audits(bundle))
+    assert all(worm_sink.lookup_audit_event(evt) is None for evt in perm_failed_events)
+    assert bundle.audit_log.verify_chain().ok is True
+
+
 def test_4_pure_version_loss_on_in_memory_queue_rolls_back_and_records_stale_worker() -> None:
     """External version bump (same fence token, same RUNNING status) triggers rollback."""
     bundle = _memory_bundle_with_intake_repo()
