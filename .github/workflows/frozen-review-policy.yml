@@ -48,6 +48,7 @@ jobs:
               "task/ODP-STAGING-RECOVERY-NOCLOBBER-261123",
               "task/ODP-OSS-POLICY-D01-AMENDMENT-261123",
               "task/ODP-NPM-CROSS-SPAWN-AUDIT-261201",
+              "task/ODP-MLFLOW-SECURITY-AUDIT-261201",
           }
           event_name = os.environ["GITHUB_EVENT_NAME"]
           repository = os.environ["GITHUB_REPOSITORY"]
