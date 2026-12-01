@@ -7563,6 +7563,8 @@ class _FakeRestoreCloudSql:
                     "storageAutoResize": False,
                     "edition": "ENTERPRISE",
                     "deletionProtectionEnabled": False,
+                    "retainBackupsOnDelete": False,
+                    "backupConfiguration": {"enabled": False, "pointInTimeRecoveryEnabled": False},
                 },
             }
             for name in (source, target)
@@ -7631,7 +7633,7 @@ class _FakeRestoreCloudSql:
         checksum = hashlib.sha256(material.encode()).hexdigest()
         return f"{state['database']},{state['revision']},{marker_rows},{len(rows)},{checksum}"
 
-    def __call__(self, argv: Sequence[str], **_kwargs: Any) -> str:
+    def __call__(self, argv: Sequence[str], **kwargs: Any) -> str:
         argv = list(argv)
         self.calls.append(argv)
         if argv[0] == "iam":
@@ -7642,12 +7644,20 @@ class _FakeRestoreCloudSql:
         if argv[:2] == ["storage", "cat"]:
             role = "target" if "/target_readback-" in argv[2] else "source"
             self._fail(f"cat_{role}", argv)
-            return "" if role in self.blank_output_for else self.objects[argv[2]]
+            body = "" if role in self.blank_output_for else self.objects[argv[2]]
+            # The real helper's output modes: exact bytes, stripped, or none.
+            if kwargs.get("raw_output"):
+                return body
+            return body.strip() if kwargs.get("capture_output") else ""
         if argv[:2] == ["storage", "rm"]:
             return ""
         if argv[:3] == ["sql", "instances", "list"]:
             return "\n".join(self.listed)
         if argv[:3] == ["sql", "instances", "describe"]:
+            if argv[3] not in self.instances:
+                from product_ops.deployment.staging_lifecycle import GcloudExitError
+
+                raise GcloudExitError("gcloud sql instances describe failed with exit status 1", returncode=1)
             return json.dumps(self.instances[argv[3]])
         if argv[:3] == ["sql", "operations", "wait"]:
             return ""
@@ -7690,9 +7700,13 @@ class _FakeRestoreCloudSql:
             if role in self.blank_counts_for:
                 parts = csv_row.split(",")
                 csv_row = ",".join([parts[0], parts[1], "", "", parts[4]])
-            self.objects[argv[4]] = csv_row
+            # Cloud SQL CSV exports end every row with a newline.
+            self.objects[argv[4]] = csv_row + "\n"
             return self._operation(f"{role}_readback", "EXPORT", instance)
-        if argv[:3] in (["sql", "backups", "delete"], ["sql", "instances", "delete"]):
+        if argv[:3] == ["sql", "instances", "delete"]:
+            self.instances.pop(argv[3], None)
+            return ""
+        if argv[:3] == ["sql", "backups", "delete"]:
             return ""
         raise AssertionError(f"unexpected gcloud call {argv}")
 
@@ -7792,7 +7806,10 @@ class StagingRestoreRehearsalABTests(unittest.TestCase):
             self.assertFalse(readback["timed_out"])
             self.assertEqual(readback["timeout_seconds"], 600)
             self.assertEqual(readback["sql_sha256"], sql_sha)
-            self.assertRegex(readback["output_sha256"], r"^[0-9a-f]{64}$")
+            # The hash is of the exact stored object, trailing newline included.
+            stored = self.cloud.objects[readback["output_uri"]]
+            self.assertTrue(stored.endswith("\n"))
+            self.assertEqual(readback["output_sha256"], hashlib.sha256(stored.encode()).hexdigest())
             self.assertTrue(readback["started_at"].endswith("Z") and readback["ended_at"].endswith("Z"))
             self.assertEqual({key: readback["result"][key] for key in expected}, expected)
         # The restore came from A's on-demand backup into B, nothing else.
@@ -7804,8 +7821,8 @@ class StagingRestoreRehearsalABTests(unittest.TestCase):
             proof["cleanup"],
             [
                 {"kind": "sql_backup", "instance": self.source, "backup_id": proof["backup_id"]},
-                {"kind": "sql_instance", "name": self.source},
-                {"kind": "sql_instance", "name": self.target},
+                {"kind": "sql_instance", "name": self.source, "create_time": "2026-12-01T02:00:00.000Z"},
+                {"kind": "sql_instance", "name": self.target, "create_time": "2026-12-01T02:00:00.000Z"},
             ],
         )
         self.assertRegex(proof["binding_sha256"], r"^[0-9a-f]{64}$")
@@ -7949,6 +7966,13 @@ class StagingRestoreRehearsalABTests(unittest.TestCase):
             ("read replica", {"instanceType": "READ_REPLICA_INSTANCE"}, "replicas are not allowed"),
             ("protection", {"settings.deletionProtectionEnabled": True}, "deletion protection"),
             ("final backup", {"settings.finalBackupConfig": {"enabled": True, "retentionDays": 30}}, "final backup"),
+            ("retained backups", {"settings.retainBackupsOnDelete": True}, "retainBackupsOnDelete"),
+            ("automated backups", {"settings.backupConfiguration.enabled": True}, "automated backups/PITR"),
+            (
+                "pitr",
+                {"settings.backupConfiguration.pointInTimeRecoveryEnabled": True},
+                "automated backups/PITR",
+            ),
             ("plus", {"settings.edition": "ENTERPRISE_PLUS"}, "only ENTERPRISE"),
             ("project", {"project": "odayplus-prod-20260826"}, "project is"),
             ("stopped", {"state": "STOPPED"}, "expected 'RUNNABLE'"),
@@ -8037,12 +8061,15 @@ class StagingRestoreRehearsalABTests(unittest.TestCase):
         self.assertEqual(
             [argv[:4] for argv in self.cloud.calls],
             [
+                # Both creation identities are read back before the first deletion.
+                ["sql", "instances", "describe", self.source],
+                ["sql", "instances", "describe", self.target],
                 ["sql", "backups", "delete", proof["backup_id"]],
                 ["sql", "instances", "delete", self.source],
                 ["sql", "instances", "delete", self.target],
             ],
         )
-        self.assertIn(f"--instance={self.source}", self.cloud.calls[0])
+        self.assertIn(f"--instance={self.source}", self.cloud.calls[2])
         self.assertEqual(receipt.metadata["allowlist"], [self.source, self.target])
 
     def test_cleanup_refuses_any_name_outside_the_exact_allowlist(self) -> None:
@@ -8061,6 +8088,9 @@ class StagingRestoreRehearsalABTests(unittest.TestCase):
             {"kind": "sql_backup", "instance": "oday-prod-foundation-sql", "backup_id": "1"},
             {"kind": "sql_backup", "instance": self.source, "backup_id": "all"},
             {"kind": "sql_instance", "name": self.source, "project": "odayplus-prod-20260826"},
+            # An instance without its creation identity, or with an empty one.
+            {"kind": "sql_instance", "name": self.source},
+            {"kind": "sql_instance", "name": self.target, "create_time": ""},
             "oday-staging-pg",
         ]
         for entry in foreign_entries:
@@ -8091,6 +8121,104 @@ class StagingRestoreRehearsalABTests(unittest.TestCase):
                 self.assertFalse(receipt.success)
                 self.assertIn(message, " ".join(receipt.errors))
                 self.assertFalse(self.cloud.calls)
+
+    def mutations_only(self) -> list[list[str]]:
+        return [argv for argv in self.cloud.calls if argv[1:3] != ["instances", "describe"]]
+
+    def test_stale_partial_receipt_never_deletes_a_same_name_recreation(self) -> None:
+        # Run 1 fails before the backup; its partial receipt still lists A/B.
+        self.cloud.operation_overrides["create_database"] = {"status": "RUNNING"}
+        stale = self.assert_failed(self.run_drill(), "create_database")
+        self.assertEqual(
+            stale["cleanup"],
+            [
+                {"kind": "sql_instance", "name": self.source, "create_time": "2026-12-01T02:00:00.000Z"},
+                {"kind": "sql_instance", "name": self.target, "create_time": "2026-12-01T02:00:00.000Z"},
+            ],
+        )
+        # The owner retires them and recreates the same names for another run.
+        for name in (self.source, self.target):
+            self.cloud.instances[name]["createTime"] = "2026-12-01T05:30:00.000Z"
+        self.cloud.calls.clear()
+        receipt = self.run_cleanup(self._verify_receipt(stale), dry_run=False)
+        self.assertFalse(receipt.success)
+        self.assertIn("a same-name instance is not this run's", " ".join(receipt.errors))
+        self.assertEqual(receipt.resources, [])
+        self.assertFalse(self.mutations_only())
+        self.assertEqual(set(self.cloud.instances), {self.source, self.target})
+
+    def test_cleanup_deletes_nothing_when_one_instance_was_recreated_or_is_gone(self) -> None:
+        passed = self.run_drill()["restore_ab"]
+        for label, change in (
+            ("recreated B", lambda: self.cloud.instances[self.target].update(createTime="2026-12-01T05:30:00.000Z")),
+            ("missing B", lambda: self.cloud.instances.pop(self.target)),
+            ("project", lambda: self.cloud.instances[self.target].update(project="odayplus-prod-20260826")),
+        ):
+            with self.subTest(case=label):
+                self.cloud = _FakeRestoreCloudSql(self.project_id, self.source, self.target)
+                change()
+                receipt = self.run_cleanup(self._verify_receipt(passed), dry_run=False)
+                self.assertFalse(receipt.success)
+                self.assertIn(self.target, " ".join(receipt.errors))
+                self.assertEqual(receipt.resources, [])
+                # Not even A's backup or A itself is touched.
+                self.assertFalse(self.mutations_only())
+
+    def test_cleanup_refuses_retention_that_would_outlive_deletion(self) -> None:
+        passed = self.run_drill()["restore_ab"]
+        for setting, message in (
+            ({"retainBackupsOnDelete": True}, "retainBackupsOnDelete"),
+            ({"finalBackupConfig": {"enabled": True, "retentionDays": 30}}, "final backup"),
+            ({"deletionProtectionEnabled": True}, "deletion protection"),
+        ):
+            with self.subTest(setting=setting):
+                self.cloud = _FakeRestoreCloudSql(self.project_id, self.source, self.target)
+                self.cloud.instances[self.source]["settings"].update(setting)
+                receipt = self.run_cleanup(self._verify_receipt(passed), dry_run=False)
+                self.assertFalse(receipt.success)
+                self.assertIn(message, " ".join(receipt.errors))
+                self.assertFalse(self.mutations_only())
+
+    def test_backup_without_a_bound_source_identity_is_refused(self) -> None:
+        from product_ops.deployment.staging_lifecycle import restore_ab_proof_errors
+
+        passed = self.run_drill()["restore_ab"]
+        proof = json.loads(json.dumps(passed))
+        proof["cleanup"] = [entry for entry in proof["cleanup"] if entry.get("name") != self.source]
+        self.cloud.calls.clear()
+        receipt = self.run_cleanup(self._verify_receipt(proof), dry_run=False)
+        self.assertFalse(receipt.success)
+        self.assertIn("without A's creation identity", " ".join(receipt.errors))
+        self.assertFalse(self.cloud.calls)
+        self.assertIn(
+            f"source instance {self.source} is not bound to its creation identity in the cleanup plan",
+            restore_ab_proof_errors(
+                proof, release_id=self.release_id, project_id=self.project_id, alembic_revision=self.revision
+            ),
+        )
+
+    def test_raw_output_keeps_the_exact_object_bytes_for_hashing(self) -> None:
+        import hashlib
+        import subprocess
+        from unittest.mock import patch
+
+        from product_ops.deployment.staging_lifecycle import (
+            _live_gcloud,
+            _restore_ab_parse_readback,
+        )
+
+        original = b"odp_restore_ab,a1b2c3d4e5f6,64,64," + b"c" * 64 + b"\r\n"
+        completed = subprocess.CompletedProcess(["gcloud"], 0, stdout=original, stderr=b"")
+        with patch("product_ops.deployment.staging_lifecycle.subprocess.run", return_value=completed) as run:
+            output = _live_gcloud(["storage", "cat", "gs://bucket/x.csv"], raw_output=True)
+        self.assertFalse(run.call_args.kwargs["text"])
+        self.assertEqual(hashlib.sha256(output.encode()).hexdigest(), hashlib.sha256(original).hexdigest())
+        self.assertEqual(_restore_ab_parse_readback(output)["row_count"], 64)
+        stripped = subprocess.CompletedProcess(["gcloud"], 0, stdout=original.decode(), stderr="")
+        with patch("product_ops.deployment.staging_lifecycle.subprocess.run", return_value=stripped):
+            self.assertEqual(
+                _live_gcloud(["storage", "cat", "gs://bucket/x.csv"], capture_output=True), original.decode().strip()
+            )
 
     def test_cleanup_stops_at_the_first_failed_deletion(self) -> None:
         from product_ops.deployment.staging_lifecycle import GcloudExitError

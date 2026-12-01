@@ -2903,14 +2903,20 @@ def _live_gcloud(
     gcloud_bin: str = "gcloud",
     timeout: float = 900.0,
     capture_output: bool = False,
+    raw_output: bool = False,
 ) -> str:
-    """Run one live gcloud operation without putting its output in receipts."""
+    """Run one live gcloud operation without putting its output in receipts.
+
+    ``capture_output`` returns stdout stripped. ``raw_output`` returns the
+    exact stdout bytes as UTF-8 text (no newline translation, no strip), so a
+    hash of ``output.encode()`` is the hash of the object that was read.
+    """
 
     process = subprocess.run(
         [gcloud_bin, *args],
         check=False,
         capture_output=True,
-        text=True,
+        text=not raw_output,
         timeout=timeout,
         env=os.environ.copy(),
     )
@@ -2920,6 +2926,8 @@ def _live_gcloud(
             f"with exit status {process.returncode}",
             returncode=process.returncode,
         )
+    if raw_output:
+        return process.stdout.decode("utf-8")
     return process.stdout.strip() if capture_output else ""
 
 
@@ -3828,11 +3836,32 @@ def restore_ab_instance_errors(
                 f"{name}: storage auto-resize must be off or limited to {RESTORE_AB_MAX_DISK_GB} GB "
                 f"(limit {settings.get('storageAutoResizeLimit')!r})"
             )
+    backup_config = settings.get("backupConfiguration")
+    if isinstance(backup_config, Mapping) and (
+        backup_config.get("enabled") or backup_config.get("pointInTimeRecoveryEnabled")
+    ):
+        errors.append(
+            f"{name}: automated backups/PITR are on; only this run's on-demand backup of A is in the approved plan"
+        )
+    return [*errors, *restore_ab_retention_errors(settings, name=name)]
+
+
+def restore_ab_retention_errors(settings: Mapping[str, Any], *, name: str) -> list[str]:
+    """Anything that would outlive deleting an A/B instance outside the approved cleanup plan.
+
+    The approved plan retires A's one on-demand backup and the two instances;
+    a retained or final backup would stay billable after cleanup reports
+    success. Shared by the verify envelope and the cleanup readback.
+    """
+
+    errors: list[str] = []
     if settings.get("deletionProtectionEnabled"):
         errors.append(f"{name}: deletion protection is on, so the approved cleanup could not retire it")
     final_backup = settings.get("finalBackupConfig")
     if isinstance(final_backup, Mapping) and final_backup.get("enabled"):
         errors.append(f"{name}: a final backup would outlive the approved cleanup")
+    if settings.get("retainBackupsOnDelete"):
+        errors.append(f"{name}: retainBackupsOnDelete would keep backups after the approved cleanup")
     return errors
 
 
@@ -3929,6 +3958,16 @@ def restore_ab_proof_errors(
         errors.append("restore proof has no unique release-bound fixture marker")
         return errors
     instances = {"source": source, "target": target}
+    bound = proof.get("instances") if isinstance(proof.get("instances"), Mapping) else {}
+    for role, name in instances.items():
+        readback = bound.get(role) if isinstance(bound.get(role), Mapping) else {}
+        create_time = str(readback.get("create_time") or "")
+        if (
+            readback.get("name") != name
+            or not create_time
+            or {"kind": "sql_instance", "name": name, "create_time": create_time} not in (proof.get("cleanup") or [])
+        ):
+            errors.append(f"{role} instance {name} is not bound to its creation identity in the cleanup plan")
     operations = [entry for entry in proof.get("operations") or [] if isinstance(entry, Mapping)]
     by_step: dict[str, Mapping[str, Any]] = {}
     for step, operation_type, role in RESTORE_AB_STEPS:
@@ -4009,7 +4048,10 @@ def cleanup_restore_rehearsal_ab(
     The plan comes only from the release's own backup_restore_drill proof and
     every entry must be one of the derived A/B names (or A's on-demand
     backup); a single entry outside that allowlist refuses the whole plan
-    before any deletion.
+    before any deletion. Names are reusable, so each instance entry carries
+    the creation time it was verified with; a live run reads every planned
+    instance back first and refuses the whole plan if one is missing, was
+    recreated under the same name, or would retain backups past deletion.
     """
 
     errors: list[str] = []
@@ -4036,9 +4078,16 @@ def cleanup_restore_rehearsal_ab(
     for entry in proof.get("cleanup") or []:
         if not isinstance(entry, Mapping):
             errors.append(f"cleanup entry outside the exact A/B allowlist refused: {entry!r}")
-        elif entry.get("kind") == "sql_instance" and set(entry) == {"kind", "name"} and entry.get("name") in (source, target):
-            item = {"kind": "sql_instance", "name": str(entry["name"])}
-            if item not in instances:
+        elif (
+            entry.get("kind") == "sql_instance"
+            and set(entry) == {"kind", "name", "create_time"}
+            and entry.get("name") in (source, target)
+            and str(entry.get("create_time") or "")
+        ):
+            item = {"kind": "sql_instance", "name": str(entry["name"]), "create_time": str(entry["create_time"])}
+            if any(known["name"] == item["name"] and known != item for known in instances):
+                errors.append(f"cleanup plan binds {item['name']} to more than one creation identity")
+            elif item not in instances:
                 instances.append(item)
         elif (
             entry.get("kind") == "sql_backup"
@@ -4054,6 +4103,31 @@ def cleanup_restore_rehearsal_ab(
     plan = [*backups, *instances]
     if not plan and not errors:
         errors.append("A/B restore cleanup plan is empty")
+    if backups and {"kind": "sql_instance", "name": source} not in [
+        {"kind": item["kind"], "name": item["name"]} for item in instances
+    ]:
+        errors.append(f"A's backup is planned without A's creation identity ({source})")
+    if not errors and not dry_run:
+        # Read every planned instance back before the first deletion.
+        for item in instances:
+            try:
+                payload = _live_gcloud_json(
+                    ["sql", "instances", "describe", item["name"], f"--project={project_id}"],
+                    what=f"restore rehearsal instance {item['name']}",
+                    gcloud_bin=gcloud_bin,
+                )
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{item['name']}: creation identity could not be read back: {type(exc).__name__}: {exc}")
+                continue
+            if payload.get("name") != item["name"] or payload.get("project") != project_id:
+                errors.append(f"{item['name']}: readback is not this instance in {project_id}")
+            elif str(payload.get("createTime") or "") != item["create_time"]:
+                errors.append(
+                    f"{item['name']}: created {payload.get('createTime')!r}, not the verified "
+                    f"{item['create_time']!r}; a same-name instance is not this run's"
+                )
+            settings = payload.get("settings") if isinstance(payload.get("settings"), Mapping) else {}
+            errors.extend(restore_ab_retention_errors(settings, name=item["name"]))
     resources: list[dict[str, Any]] = []
     if not errors:
         for item in plan:
@@ -4777,8 +4851,10 @@ def make_live_rehearsal_executor(
             "marker": marker,
             "backup_id": "",
             "operations": [],
-            # Only the two A/B instances and, once taken, A's on-demand backup.
-            "cleanup": [{"kind": "sql_instance", "name": name} for name in (source, target)],
+            # Only A's on-demand backup (once taken) and the A/B instances,
+            # each added with the creation identity it was read back with, so
+            # a later same-name instance is never deleted from this receipt.
+            "cleanup": [],
             "secret_values_redacted": True,
         }
 
@@ -4881,11 +4957,12 @@ def make_live_rehearsal_executor(
                     timeout=RESTORE_AB_SQL_TIMEOUT_SECONDS,
                 )
                 readback["operation"] = entry["operation"]
+                # The exact object bytes are hashed; parsing reads the same text.
                 output = _live_gcloud(
                     ["storage", "cat", uri],
                     gcloud_bin=gcloud_bin,
                     timeout=RESTORE_AB_SQL_TIMEOUT_SECONDS,
-                    capture_output=True,
+                    raw_output=True,
                 )
             except GcloudExitError as exc:
                 readback.update(exit_code=exc.returncode, ended_at=now_utc())
@@ -4923,9 +5000,12 @@ def make_live_rehearsal_executor(
                     gcloud_bin=gcloud_bin,
                 )
                 settings = payload.get("settings") if isinstance(payload.get("settings"), Mapping) else {}
+                create_time = str(payload.get("createTime") or "")
+                if payload.get("name") == name and payload.get("project") == project_id and create_time:
+                    proof["cleanup"].append({"kind": "sql_instance", "name": name, "create_time": create_time})
                 proof["instances"][role] = {
                     "name": name,
-                    "create_time": str(payload.get("createTime") or ""),
+                    "create_time": create_time,
                     "state": str(payload.get("state") or ""),
                     "availability_type": str(settings.get("availabilityType") or ""),
                     "tier": str(settings.get("tier") or ""),
