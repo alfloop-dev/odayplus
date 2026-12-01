@@ -23,6 +23,12 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 BRAND_TRANSFER_CONTRACT_VERSION = "1.0.0"
+# Explicit compatibility rule: only schema versions whose semantics this parser
+# implements are accepted. An unknown version is rejected rather than silently
+# interpreted with v1 semantics.
+SUPPORTED_BRAND_TRANSFER_CONTRACT_VERSIONS: frozenset[str] = frozenset(
+    {BRAND_TRANSFER_CONTRACT_VERSION}
+)
 
 DEFAULT_MIN_SAMPLE_SIZE = 30
 DEFAULT_STALENESS_THRESHOLD_DAYS = 90
@@ -184,6 +190,11 @@ class BrandTransferObservation:
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{field_name} must be a non-empty string")
+        if self.contract_version not in SUPPORTED_BRAND_TRANSFER_CONTRACT_VERSIONS:
+            raise ValueError(
+                f"unsupported contract_version: {self.contract_version!r} "
+                f"(supported: {sorted(SUPPORTED_BRAND_TRANSFER_CONTRACT_VERSIONS)})"
+            )
         if self.source_brand_id == self.target_brand_id:
             raise ValueError("source_brand_id must differ from target_brand_id")
         if self.source_brand_type not in VALID_BRAND_TYPES:
@@ -219,6 +230,21 @@ class BrandTransferObservation:
             raise ValueError("min_sample_size must be an integer >= 1")
         if type(self.staleness_threshold_days) is not int or self.staleness_threshold_days < 1:
             raise ValueError("staleness_threshold_days must be an integer >= 1")
+        if self.denominator_count == 0 and (
+            self.transfer_ratio is not None or self.transfer_volume is not None
+        ):
+            # A measured fraction over an empty population is undefined; an
+            # explicit zero denominator is neither a usable measurement nor
+            # missing denominator metadata.
+            raise ValueError(
+                "denominator_count = 0 cannot carry transfer_ratio or transfer_volume"
+            )
+        if (
+            self.transfer_volume is not None
+            and self.denominator_count is not None
+            and self.transfer_volume > self.denominator_count
+        ):
+            raise ValueError("transfer_volume cannot exceed denominator_count")
         if (
             self.transfer_volume is not None
             and self.denominator_count is not None
@@ -325,16 +351,18 @@ class BrandTransferObservation:
         if raw_ratio is None and raw_volume is not None and raw_denom is not None and raw_denom > 0:
             raw_ratio = round(raw_volume / raw_denom, 6)
 
+        # An unknown sample size stays unknown: the population denominator is
+        # not a sample count, so it must never be substituted here.
         raw_sample = _optional_int(
             data.get("sample_size", metrics_map.get("sample_size"))
         )
-        if raw_sample is None and raw_denom is not None:
-            raw_sample = raw_denom
+
+        raw_version = data.get("contract_version")
+        if not isinstance(raw_version, str) or not raw_version.strip():
+            raise ValueError("contract_version is required")
 
         return cls(
-            contract_version=str(
-                data.get("contract_version") or BRAND_TRANSFER_CONTRACT_VERSION
-            ),
+            contract_version=raw_version.strip(),
             observation_id=str(data["observation_id"]),
             tenant_id=str(data["tenant_id"]),
             source_brand_id=str(data["source_brand_id"]),
@@ -1071,6 +1099,7 @@ __all__ = [
     "DEFAULT_STALENESS_THRESHOLD_DAYS",
     "METHOD_RELIABILITY_WEIGHTS",
     "SIMULATED_VALIDATION_NOTICE",
+    "SUPPORTED_BRAND_TRANSFER_CONTRACT_VERSIONS",
     "VALID_BRAND_TYPES",
     "VALID_GRANULARITIES",
     "VALID_LOCATION_TYPES",

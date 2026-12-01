@@ -1,9 +1,9 @@
 # ODP-BRAND-TRANSFER-IMPLEMENTATION-001 — Brand Transfer Observation, Freshness & SiteScore Consumption
 
 - **Task ID**: `ODP-BRAND-TRANSFER-IMPLEMENTATION-001`
-- **Owner**: `Antigravity`
+- **Owner**: `Claude2` (reassigned from `Antigravity` after review churn on 2026-12-01)
 - **Reviewer**: `Codex`
-- **Base Branch / Commit**: `dev` (`b132c19a6`)
+- **Base Branch / Commit**: `dev` (`206dca5b8`)
 - **Decision Basis**:
   - `D16` (`docs/plans/ODP_HUMAN_DECISIONS_EXECUTION_PLAN_2026-09-08.md` §2.3, §6 WP-30)
   - Phase A handoff (`docs/evidence/human-decisions/ODP-BRAND-TRANSFER-CONTRACT-PREP-001/implementation-handoff.md`)
@@ -31,6 +31,7 @@
 | **Persistence Repositories** | [`shared/infrastructure/persistence/brand_transfer.py`](../../../../shared/infrastructure/persistence/brand_transfer.py), [`shared/infrastructure/persistence/factory.py`](../../../../shared/infrastructure/persistence/factory.py) | `InMemoryBrandTransferObservationRepository` and `DurableBrandTransferObservationRepository` (SQLite & PostgreSQL via `search_path`), tenant-isolated queries, atomic tenant-equality conditional upserts (`ON CONFLICT(observation_id) DO UPDATE ... WHERE tenant_id = excluded.tenant_id` with `rowcount == 1` check), wired into `PersistenceBundle.brand_transfer_repository`, `brand_transfer_ingestion_service()`, and `brand_transfer_resolver()`. |
 | **Ingestion & Resolution** | [`modules/sitescore/application/brand_transfer.py`](../../../../modules/sitescore/application/brand_transfer.py) | `BrandTransferIngestionService` (validates contract, statistical denominator policy, tenant ownership, and live `core.brands.brand_type` binding; computes `source_sha`, statistical confidence, and quality; persists atomically; emits `BrandTransferIngestionReceipt`) and `BrandTransferFeatureResolver` (resolves tenant-scoped observations and enriches `SiteScoreFeatureInput`). |
 | **SiteScore Consumer & Actual Entry Points** | [`modules/sitescore/domain/scoring.py`](../../../../modules/sitescore/domain/scoring.py), [`modules/sitescore/application/reporting.py`](../../../../modules/sitescore/application/reporting.py), [`modules/sitescore/workers/scoring_worker.py`](../../../../modules/sitescore/workers/scoring_worker.py), [`modules/sitescore/application/intake_score_worker.py`](../../../../modules/sitescore/application/intake_score_worker.py) | Automatically wires durable `BrandTransferFeatureResolver` across `SiteScoreReportService`, `run_sitescore_reports`, `SiteScoreScoringWorker`, `run_sitescore_batch_score`, `handle_intake_score`, and `create_sitescore_router`; always revalidates against requested `as_of`, tenant/target, freshness/sample bounds, and live classifications (no pre-filled caller state bypass); passes validated `brand_transfer_*` fields in `to_sitescore_model_row` and applies the agreed monotonic uplift in both POC and production model paths (guarding against double-counting when model metadata declares native `brand_transfer_ratio` consumption); fails closed without synthetic `0.15`/`1.0` defaults and propagates `brand_transfer_simulated_input` + `SIMULATED_VALIDATION_NOTICE`. |
+| **Target Brand Binding** | [`modules/sitescore/application/brand_transfer.py`](../../../../modules/sitescore/application/brand_transfer.py) (`BrandTransferFeatureResolver.bind_target_brand`) | Canonical candidates (`CandidateSite`, `feature_from_candidate`, `ScoreAttempt.features`) record only `target_format_code`. The resolver binds the target brand from the tenant's current store master (`stores.brand_id` + `stores.store_format_code`, `is_current`), restricted to live same-tenant `owned`/`franchise` brands, and uses it only when unique. Absent, ambiguous, out-of-scope, or conflicting bindings fail closed: every caller-supplied brand-transfer field is dropped and the report records `unmodelled_brand_transfer` with no uplift. |
 | **Simulated Assumptions & Dataset** | [`SIMULATED_ASSUMPTIONS.md`](SIMULATED_ASSUMPTIONS.md), [`simulated_brand_transfer_observations.json`](simulated_brand_transfer_observations.json) | Explicit `SIMULATED`-flagged assumption table (parameter, assumed value, rationale, flag) and deterministic JSON dataset loaded through the exact same production `BrandTransferIngestionService.ingest_file(...)` code path that real `data_origin="measured"` feeds will later use without code changes. |
 | **Integration & Regression Tests** | [`tests/integration/test_brand_transfer_observations.py`](../../../../tests/integration/test_brand_transfer_observations.py), [`tests/ops/test_migration_backfill.py`](../../../../tests/ops/test_migration_backfill.py), [`tests/governance/test_site001_disposition.py`](../../../../tests/governance/test_site001_disposition.py) | End-to-end persistence/restart, counterfactual SiteScore sensitivity, 4-state absence disambiguation, tenant isolation, brand classification binding, real-data swap parity, and Alembic `0030` manifest verification. |
 
@@ -49,6 +50,9 @@ Per [`ODP-BRAND-TRANSFER-CONTRACT-PREP-001/implementation-handoff.md`](../ODP-BR
   - Plus `invalid_classification` when live `core.brands.brand_type` drifts or violates cross-brand scope, and `invalid_denominator` when `denominator_definition` does not match the active `BrandTransferPolicy`.
 - **Anti-default guarantees**: `confidence` is computed via 95% Wilson binomial precision (capped `< 1.0`, `None` below `min_sample_size`); `data_quality_score` is computed from sample coverage, recency, and method reliability (capped `< 1.0`).
 - **Multi-tenant & point-in-time boundaries**: Observations are strictly scoped by `tenant_id`; cross-tenant brand references fail closed at ingestion; atomic conditional upserts prevent simultaneous same-ID cross-tenant overwrites; future-dated windows/ingests cannot leak into earlier `as_of` evaluations; pre-filled or forged caller states are revalidated against live classifications, freshness, and sample bounds.
+- **Shared contract boundary** (`BrandTransferObservation`): `contract_version` is required and must be in `SUPPORTED_BRAND_TRANSFER_CONTRACT_VERSIONS` (`{"1.0.0"}`); an unknown sample size stays `NULL` (never replaced by `denominator_count`) and resolves `insufficient_sample`; `denominator_count = 0` cannot carry `transfer_ratio`/`transfer_volume`, and `transfer_volume <= denominator_count`. The two denominator rules are also storage `CHECK` constraints in both migrations.
+- **One effective prediction origin**: `SiteScoreReportService.infer_candidates` resolves `prediction_origin_time or now` once and uses it for brand-transfer enrichment, model rows, report scoring and (via `SiteScoreExecution.prediction_origin_time`) persistence; `to_sitescore_model_row` defaults to inference time, never the older snapshot time.
+- **Schema gate**: the resolver is composed (by `PersistenceBundle.brand_transfer_resolver()` and by `SiteScoreReportService`'s default wiring) only when the `brand_transfer_observations` relation exists (`brand_transfer_schema_available`). Before Alembic `0030` is applied, SiteScore records `unmodelled_brand_transfer` (no uplift) instead of failing every scoring job on a missing table. This was found by the native-SQL intake delivery suite, whose fixture applies only the intake migrations.
 - **No shortcuts or forged authority**: No waivers, no external source activation, no secrets read, no production connections, no forged human/ops signatures.
 
 ---
@@ -61,8 +65,20 @@ Per [`ODP-BRAND-TRANSFER-CONTRACT-PREP-001/implementation-handoff.md`](../ODP-BR
 
 Exact-head verification receipts are generated and bound to the final PR commit SHA via `delivery_toolchain/git/task_verification.py run --task-id ODP-BRAND-TRANSFER-IMPLEMENTATION-001` before review submission.
 
+### Review Round 2 Repairs (Claude2, 2026-12-01)
+| Codex finding (PR #1802 @ `3b43c8b6b`) | Repair | Regression |
+|---|---|---|
+| P1 canonical candidate scoring never supplies the target brand | Store-master format binding in `BrandTransferFeatureResolver.bind_target_brand`, applied to every feature by `SiteScoreReportService`; default and bundle resolvers carry `DurableStoreRepository` | `test_actual_sitescore_entrypoints_resolve_brand_transfer_without_manual_injection` (real `ScoreAttempt` hydrated from the stored candidate, no hand-filled brand), `test_candidate_target_brand_binds_from_store_format_master_and_fails_closed` |
+| P1 omitted origin leaks stale observation into native model | One effective origin per execution (see above) | `test_omitted_prediction_origin_uses_one_effective_origin_for_model_and_report` |
+| P2 `sample_size = null` fabricated from denominator | Fallback removed from the shared parser | `test_observation_contract_boundary_rejects_fabricated_sample_zero_denominator_and_unknown_version` (nested and flat input) |
+| P2 zero denominator bypasses consistency check | Contract rejection + storage `CHECK` | same test (parser, ingestion and raw repository write) |
+| P2 contract version unenforced | Explicit supported-version set; version required | same test |
+
+Each regression was confirmed to fail against `3b43c8b6b` and pass on the repaired head (offline A/B, simulated data only).
+
 ### Related Regressions Run Locally (Simulated/Offline Scope)
 - `tests/integration/test_brand_transfer_observations.py`
+- PostgreSQL (local `postgis/postgis:16-3.5` container via `INTAKE_TEST_DATABASE_URL`): `tests/integration/test_operator_canonical_wiring.py`, `tests/integration/test_sitescore_execution_api_composition.py`, `tests/integration/test_sitescore_execution_postgresql.py`, `tests/integration/test_intake_score_delivery_postgresql.py`, `tests/integration/test_intake_score_lifecycle_postgresql.py`
 - `tests/integration/test_sitescore_decision.py`
 - `modules/sitescore/tests/`
 - `tests/governance/test_site001_disposition.py`

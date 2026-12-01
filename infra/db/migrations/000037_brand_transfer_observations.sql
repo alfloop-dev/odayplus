@@ -55,6 +55,15 @@ CREATE TABLE IF NOT EXISTS core.brand_transfer_observations (
     CONSTRAINT chk_brand_transfer_denominator_nonneg CHECK (
         denominator_count IS NULL OR denominator_count >= 0
     ),
+    -- A measured fraction over an empty population is undefined.
+    CONSTRAINT chk_brand_transfer_zero_denominator_unmeasured CHECK (
+        denominator_count IS NULL OR denominator_count > 0
+        OR (transfer_ratio IS NULL AND transfer_volume IS NULL)
+    ),
+    CONSTRAINT chk_brand_transfer_volume_within_denominator CHECK (
+        transfer_volume IS NULL OR denominator_count IS NULL
+        OR transfer_volume <= denominator_count
+    ),
     CONSTRAINT chk_brand_transfer_sample_nonneg CHECK (
         sample_size IS NULL OR sample_size >= 0
     ),

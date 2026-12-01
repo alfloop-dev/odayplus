@@ -254,6 +254,14 @@ class BrandTransferIngestionService:
         )
 
 
+@dataclass(frozen=True)
+class BrandTransferTargetBinding:
+    """Outcome of binding a candidate's target format to one tenant brand."""
+
+    target_brand_id: str
+    reason: str
+
+
 class BrandTransferFeatureResolver:
     """Resolves persisted, tenant-scoped brand transfer signals for SiteScore."""
 
@@ -262,11 +270,74 @@ class BrandTransferFeatureResolver:
         observation_repository: BrandTransferObservationRepository,
         brand_repository: Any | None = None,
         *,
+        store_repository: Any | None = None,
         policy: BrandTransferPolicy | None = None,
     ) -> None:
         self.observation_repository = observation_repository
         self.brand_repository = brand_repository
+        self.store_repository = store_repository
         self.policy = policy or BrandTransferPolicy()
+
+    def bind_target_brand(
+        self,
+        *,
+        tenant_id: str,
+        target_format_code: str,
+        requested_target_brand_id: str = "",
+    ) -> BrandTransferTargetBinding:
+        """Bind a candidate to the tenant brand that operates its target format.
+
+        Candidate sites record only ``target_format_code``. The authoritative
+        format-to-brand binding is the tenant's current store master
+        (``stores.brand_id`` / ``stores.store_format_code``) restricted to
+        brands whose live classification is an allowed transfer target. The
+        binding is used only when it is unique; an ambiguous or absent binding
+        fails closed. A caller-supplied ``target_brand_id`` is accepted only
+        when it agrees with that binding, or, where the store master carries no
+        binding for the format, when it is a live same-tenant brand of an
+        allowed target classification.
+        """
+        if not tenant_id:
+            return BrandTransferTargetBinding("", "brand_transfer_target_unbound_tenant")
+        allowed_targets = self._allowed_target_brands(tenant_id)
+        format_brands = self._format_brands(tenant_id, target_format_code)
+        bound = sorted(format_brands & allowed_targets) if format_brands is not None else []
+        requested = (requested_target_brand_id or "").strip()
+
+        if len(bound) > 1:
+            return BrandTransferTargetBinding("", "brand_transfer_target_format_ambiguous")
+        if len(bound) == 1:
+            if requested and requested != bound[0]:
+                return BrandTransferTargetBinding("", "brand_transfer_target_binding_conflict")
+            return BrandTransferTargetBinding(bound[0], "store_format_binding")
+        if requested:
+            if allowed_targets is not None and requested not in allowed_targets:
+                return BrandTransferTargetBinding("", "brand_transfer_target_brand_not_allowed")
+            return BrandTransferTargetBinding(requested, "requested_target_brand")
+        return BrandTransferTargetBinding("", "brand_transfer_target_format_unbound")
+
+    def _allowed_target_brands(self, tenant_id: str) -> set[str] | None:
+        if self.brand_repository is None:
+            return None
+        return {
+            brand.brand_id
+            for brand in self.brand_repository.list_brands()
+            if brand.tenant_id == tenant_id
+            and brand.brand_type in self.policy.allowed_target_brand_types
+            and getattr(brand, "status", "active") == "active"
+        }
+
+    def _format_brands(self, tenant_id: str, target_format_code: str) -> set[str] | None:
+        if self.store_repository is None or not target_format_code:
+            return None
+        return {
+            store.brand_id
+            for store in self.store_repository.list_stores(tenant_id=tenant_id)
+            if store.tenant_id == tenant_id
+            and store.is_current
+            and store.brand_id
+            and store.store_format_code == target_format_code
+        }
 
     def evaluate_for_site(
         self,
@@ -315,19 +386,50 @@ class BrandTransferFeatureResolver:
         self,
         feature: SiteScoreFeatureInput,
         *,
-        target_brand_id: str,
+        target_brand_id: str | None = None,
         as_of: datetime | None = None,
     ) -> tuple[SiteScoreFeatureInput, BrandTransferEvaluation]:
-        """Attach evaluated brand-transfer metrics and lineage to a SiteScore feature."""
-        resolved_as_of = as_of or feature.feature_snapshot_time or datetime.now(UTC)
+        """Bind the target brand, then attach the evaluated signal and lineage.
+
+        Every caller-supplied brand-transfer field on ``feature`` is replaced by
+        the evaluation, so an unbound or forged pre-filled state never survives.
+        """
+        resolved_as_of = as_of or datetime.now(UTC)
+        binding = self.bind_target_brand(
+            tenant_id=feature.tenant_id,
+            target_format_code=feature.target_format_code,
+            requested_target_brand_id=(
+                feature.target_brand_id if target_brand_id is None else target_brand_id
+            ),
+        )
         geo_cell_id = feature.h3_index or feature.heat_zone_id
+        if not binding.target_brand_id:
+            # No authoritative target brand: there is nothing to evaluate. Drop
+            # any caller-supplied signal so it can never be trusted; scoring then
+            # reports an unmodelled transfer with no uplift.
+            evaluation = replace(
+                aggregate_brand_transfer_observations(
+                    (),
+                    tenant_id=feature.tenant_id,
+                    geo_cell_id=geo_cell_id,
+                    target_brand_id="",
+                    as_of=resolved_as_of,
+                    policy=self.policy,
+                ),
+                exclusion_reason=binding.reason,
+            )
+            return feature.without_brand_transfer(), evaluation
         evaluation = self.evaluate_for_site(
             tenant_id=feature.tenant_id,
             geo_cell_id=geo_cell_id,
-            target_brand_id=target_brand_id,
+            target_brand_id=binding.target_brand_id,
             as_of=resolved_as_of,
         )
-        return feature.with_brand_transfer_evaluation(evaluation), evaluation
+        enriched = replace(
+            feature.with_brand_transfer_evaluation(evaluation),
+            target_brand_id=binding.target_brand_id,
+        )
+        return enriched, evaluation
 
 
 __all__ = [
@@ -335,4 +437,5 @@ __all__ = [
     "BrandTransferIngestionError",
     "BrandTransferIngestionReceipt",
     "BrandTransferIngestionService",
+    "BrandTransferTargetBinding",
 ]

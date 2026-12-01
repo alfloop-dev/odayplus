@@ -164,6 +164,33 @@ class SiteScoreFeatureInput:
             source_snapshot_ids=merged_snapshots,
         )
 
+    def without_brand_transfer(self) -> SiteScoreFeatureInput:
+        """Return a copy with no target brand and no brand-transfer signal.
+
+        Used when no target brand can be bound: every caller-supplied
+        brand-transfer field and snapshot reference is dropped, so the report
+        records an unmodelled (not evaluated) transfer instead of trusting it.
+        """
+        return replace(
+            self,
+            target_brand_id="",
+            brand_transfer_ratio=None,
+            brand_transfer_confidence=None,
+            brand_transfer_quality_score=None,
+            brand_transfer_state=None,
+            brand_transfer_freshness_days=None,
+            brand_transfer_sample_size=None,
+            brand_transfer_staleness_threshold_days=None,
+            brand_transfer_min_sample_size=None,
+            brand_transfer_evaluated_at=None,
+            brand_transfer_source_references=(),
+            brand_transfer_data_origin=None,
+            brand_transfer_simulated_notice=None,
+            source_snapshot_ids=tuple(
+                sid for sid in self.source_snapshot_ids if not sid.startswith("brand-transfer:")
+            ),
+        )
+
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> SiteScoreFeatureInput:
         prior_rev = data.get("prior_90d_cell_net_revenue")
@@ -1179,7 +1206,10 @@ def to_sitescore_model_row(
             f"SiteScore v2 feature snapshot is stale (snapshot_time={snap_time.isoformat()} exceeds max age {SITESCORE_FEATURE_MAX_AGE})"
         )
 
-    resolved_bt = _resolve_brand_transfer(value, as_of=as_of or snap_time)
+    # Default to the same "now" that the snapshot age check above uses, so a
+    # caller that omits the origin cannot evaluate freshness at the (older)
+    # snapshot time and leak an observation that is stale at inference time.
+    resolved_bt = _resolve_brand_transfer(value, as_of=as_of or now)
 
     return {
         "tenant_id": value.tenant_id,

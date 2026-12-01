@@ -39,6 +39,9 @@ from shared.domain.models import MEASUREMENT_UNMEASURED
 class SiteScoreExecution:
     reports: tuple[SiteScoreReport, ...]
     model_inference: ModelInferenceResult | None
+    # The single effective prediction origin used for brand-transfer
+    # enrichment, model rows, report scoring, and (by default) persistence.
+    prediction_origin_time: datetime | None = None
 
 
 class SiteScoreReportService:
@@ -107,7 +110,7 @@ class SiteScoreReportService:
             scored_at=scored_at,
         )
         return self.persist_execution(
-            execution, prediction_origin_time=prediction_origin_time,
+            execution, prediction_origin_time=execution.prediction_origin_time,
         )
 
     def infer_candidates(
@@ -122,9 +125,13 @@ class SiteScoreReportService:
         Durable job handlers can run external inference outside their SQL
         transaction, then persist only after rechecking lease and authority.
         """
+        # Resolve one effective origin before enrichment so the brand-transfer
+        # point-in-time evaluation, the native model rows, report scoring, and
+        # persistence all see the same instant when the caller omits it.
+        origin = prediction_origin_time or datetime.now(UTC)
         feature_rows = self._enrich_brand_transfer(
             list(features),
-            prediction_origin_time=prediction_origin_time,
+            prediction_origin_time=origin,
         )
         inference: ModelInferenceResult | None = None
         if self.require_production_model:
@@ -135,7 +142,7 @@ class SiteScoreReportService:
             inference = runtime.infer(
                 service="sitescore",
                 rows=[
-                    to_sitescore_model_row(feature, as_of=prediction_origin_time)
+                    to_sitescore_model_row(feature, as_of=origin)
                     for feature in feature_rows
                 ],
                 expected_feature_schema_version=SITESCORE_FEATURE_VERSION,
@@ -170,23 +177,27 @@ class SiteScoreReportService:
                 ],
                 model_version=inference.binding.model_id,
                 output_transform=metadata.get("output_transform"),
-                prediction_origin_time=prediction_origin_time,
+                prediction_origin_time=origin,
                 scored_at=scored_at,
                 model_consumes_brand_transfer=_model_consumes_brand_transfer(metadata),
             )
         else:
             reports = score_sites(
                 feature_rows,
-                prediction_origin_time=prediction_origin_time,
+                prediction_origin_time=origin,
                 scored_at=scored_at,
             )
-        return SiteScoreExecution(reports=tuple(reports), model_inference=inference)
+        return SiteScoreExecution(
+            reports=tuple(reports),
+            model_inference=inference,
+            prediction_origin_time=origin,
+        )
 
     def _enrich_brand_transfer(
         self,
         features: list[SiteScoreFeatureInput | Mapping[str, Any]],
         *,
-        prediction_origin_time: datetime | None,
+        prediction_origin_time: datetime,
     ) -> list[SiteScoreFeatureInput | Mapping[str, Any]]:
         if self.brand_transfer_resolver is None:
             return features
@@ -197,18 +208,15 @@ class SiteScoreReportService:
                 if isinstance(raw, SiteScoreFeatureInput)
                 else SiteScoreFeatureInput.from_mapping(raw)
             )
-            # Always re-evaluate through the authoritative resolver against the
-            # requested as_of, tenant/target scope, and live brand classifications;
-            # never trust pre-filled caller brand-transfer fields.
-            if coerced.target_brand_id and coerced.tenant_id:
-                resolved, _ = self.brand_transfer_resolver.enrich_feature(
-                    coerced,
-                    target_brand_id=coerced.target_brand_id,
-                    as_of=prediction_origin_time or coerced.feature_snapshot_time or datetime.now(UTC),
-                )
-                enriched.append(resolved)
-            else:
-                enriched.append(coerced)
+            # Always bind the target brand and re-evaluate through the
+            # authoritative resolver at the effective origin, tenant scope, and
+            # live brand classifications; pre-filled caller brand-transfer
+            # fields are always replaced, never trusted.
+            resolved, _ = self.brand_transfer_resolver.enrich_feature(
+                coerced,
+                as_of=prediction_origin_time,
+            )
+            enriched.append(resolved)
         return enriched
 
     def persist_execution(
@@ -230,13 +238,14 @@ class SiteScoreReportService:
             )
         saved_reports = self._persist_reports(
             execution.reports,
-            prediction_origin_time=prediction_origin_time,
+            prediction_origin_time=prediction_origin_time or execution.prediction_origin_time,
             model_version_id=(inference.binding.model_id if inference else SITESCORE_MODEL_VERSION),
             prediction_run_id=prediction_run_id,
         )
         return SiteScoreExecution(
             reports=tuple(saved_reports),
             model_inference=inference,
+            prediction_origin_time=prediction_origin_time or execution.prediction_origin_time,
         )
 
     def _persist_reports(
@@ -322,12 +331,20 @@ def _default_brand_transfer_resolver(repository: Any) -> Any:
     from modules.sitescore.application.brand_transfer import BrandTransferFeatureResolver
     from shared.infrastructure.persistence.brand_transfer import (
         DurableBrandTransferObservationRepository,
+        brand_transfer_schema_available,
     )
-    from shared.infrastructure.persistence.repositories import DurableBrandRepository
+
+    if not brand_transfer_schema_available(engine):
+        return None
+    from shared.infrastructure.persistence.repositories import (
+        DurableBrandRepository,
+        DurableStoreRepository,
+    )
 
     return BrandTransferFeatureResolver(
         DurableBrandTransferObservationRepository(engine),
         DurableBrandRepository(engine),
+        store_repository=DurableStoreRepository(engine),
     )
 
 

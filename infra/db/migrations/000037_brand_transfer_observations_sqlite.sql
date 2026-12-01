@@ -59,7 +59,11 @@ CREATE TABLE IF NOT EXISTS brand_transfer_observations (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (source_brand_id <> target_brand_id),
-    CHECK (observation_window_end >= observation_window_start)
+    CHECK (observation_window_end >= observation_window_start),
+    CHECK (denominator_count IS NULL OR denominator_count > 0
+           OR (transfer_ratio IS NULL AND transfer_volume IS NULL)),
+    CHECK (transfer_volume IS NULL OR denominator_count IS NULL
+           OR transfer_volume <= denominator_count)
 );
 
 CREATE INDEX IF NOT EXISTS idx_brand_transfer_obs_tenant_geo_target

@@ -151,12 +151,21 @@ class PersistenceBundle:
     def brand_transfer_resolver(self, *, policy: Any = None) -> Any:
         """Compose the canonical brand-transfer feature resolver for this bundle."""
         from modules.sitescore.application.brand_transfer import BrandTransferFeatureResolver
+        from shared.infrastructure.persistence.brand_transfer import (
+            DurableBrandTransferObservationRepository,
+            brand_transfer_schema_available,
+        )
 
         if self.brand_transfer_repository is None:
+            return None
+        if isinstance(
+            self.brand_transfer_repository, DurableBrandTransferObservationRepository
+        ) and not brand_transfer_schema_available(self.brand_transfer_repository.engine):
             return None
         return BrandTransferFeatureResolver(
             self.brand_transfer_repository,
             self.brand_repository,
+            store_repository=self.store_repository,
             policy=policy,
         )
 

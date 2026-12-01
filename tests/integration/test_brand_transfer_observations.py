@@ -28,6 +28,7 @@ from models.shared_ml.output_contracts import SITESCORE_OUTPUT_TRANSFORM
 from models.shared_ml.production_runtime import ModelInferenceResult
 from models.shared_ml.registry import ModelAlias, ModelStage, ModelVersion
 from models.shared_ml.scoring_binding import ModelBinding
+from modules.listing.application.intake_score_delivery import ScoreAttempt
 from modules.sitescore import (
     BRAND_TRANSFER_CONTRACT_VERSION,
     SIMULATED_VALIDATION_NOTICE,
@@ -53,11 +54,12 @@ from modules.sitescore.domain.brand_transfer import (
     evaluate_brand_transfer_observation,
 )
 from modules.sitescore.domain.scoring import to_sitescore_model_row
-from shared.domain import Brand, Tenant
+from shared.domain import Brand, Store, Tenant
 from shared.infrastructure.persistence import (
     DurableBrandRepository,
     DurableBrandTransferObservationRepository,
     DurableSiteScoreRepository,
+    DurableStoreRepository,
     DurableTenantRepository,
     SqliteDocumentStore,
     SqliteEngine,
@@ -153,6 +155,31 @@ def _seed_tenants_and_brands(engine: SqliteEngine) -> DurableBrandRepository:
         )
     )
     return brands
+
+
+def _seed_format_store(
+    engine: Any,
+    *,
+    store_id: str,
+    brand_id: str,
+    tenant_id: str = TENANT_A,
+    store_format_code: str = "ODAY_G2",
+    is_current: bool = True,
+) -> None:
+    DurableStoreRepository(engine).save_store(
+        Store(
+            store_id=store_id,
+            tenant_id=tenant_id,
+            brand_id=brand_id,
+            store_name=f"Simulated store {store_id}",
+            store_status="open",
+            store_format_code=store_format_code,
+            address_id=None,  # type: ignore[arg-type]
+            effective_from=datetime(2026, 1, 1, tzinfo=UTC),
+            effective_to=datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC),
+            is_current=is_current,
+        )
+    )
 
 
 def _base_feature(
@@ -439,6 +466,7 @@ def test_tenant_isolation_and_brand_classification_binding(tmp_path: Path) -> No
             ingestion.ingest_records(
                 [
                     {
+                        "contract_version": BRAND_TRANSFER_CONTRACT_VERSION,
                         "observation_id": "30000000-0000-4000-8000-000000000001",
                         "tenant_id": TENANT_A,
                         "source_brand_id": BRAND_COMP_B,  # belongs to TENANT_B
@@ -466,6 +494,7 @@ def test_tenant_isolation_and_brand_classification_binding(tmp_path: Path) -> No
             ingestion.ingest_records(
                 [
                     {
+                        "contract_version": BRAND_TRANSFER_CONTRACT_VERSION,
                         "observation_id": "30000000-0000-4000-8000-000000000002",
                         "tenant_id": TENANT_A,
                         "source_brand_id": BRAND_COMP_A,
@@ -904,6 +933,7 @@ def test_actual_sitescore_entrypoints_resolve_brand_transfer_without_manual_inje
         ingestion.ingest_records(
             [
                 {
+                    "contract_version": BRAND_TRANSFER_CONTRACT_VERSION,
                     "observation_id": "71000000-0000-4000-8000-000000000001",
                     "tenant_id": TENANT_A,
                     "source_brand_id": BRAND_COMP_A,
@@ -926,6 +956,10 @@ def test_actual_sitescore_entrypoints_resolve_brand_transfer_without_manual_inje
             ingested_at=now_prod,
         )
 
+        # The candidate records only its target format. The authoritative
+        # format-to-brand binding is the tenant's current store master.
+        _seed_format_store(bundle.engine, store_id="store-bt-owned-g2", brand_id=BRAND_OWNED_A)
+
         candidate_id = "CS-INTAKE-WORKER-HIGH"
         listing_repo = bundle.listing_repository_for_tenant(TENANT_A)
         assert listing_repo is not None
@@ -939,6 +973,7 @@ def test_actual_sitescore_entrypoints_resolve_brand_transfer_without_manual_inje
                     rent_amount=52_000.0,
                     area_ping=24.0,
                     tenant_id=TENANT_A,
+                    snapshot_id="listing-intake-bt-snapshot-001",
                 ),
                 address=AddressLocation(
                     address_id="addr-intake-bt-001",
@@ -955,8 +990,19 @@ def test_actual_sitescore_entrypoints_resolve_brand_transfer_without_manual_inje
                     listing_id="listing-intake-bt-001",
                     address_id="addr-intake-bt-001",
                     site_status="pending",
+                    target_format_code="ODAY_G2",
                 ),
+                heat_zone_id=f"hz:{CELL_HIGH}",
+                feature_snapshot_time=now_prod,
+                prior_90d_cell_net_revenue=1_800_000.0,
+                prior_90d_cell_transaction_count=720,
+                prior_90d_cell_store_count=4,
             )
+        )
+        stored_draft = next(
+            draft
+            for draft in listing_repo.list_candidates()
+            if draft.candidate_site.candidate_site_id == candidate_id
         )
 
         base_store = SqliteDocumentStore(bundle.engine)
@@ -965,19 +1011,10 @@ def test_actual_sitescore_entrypoints_resolve_brand_transfer_without_manual_inje
             assisted_intake_store=SimpleNamespace(_engine=bundle.engine, _store=base_store),
         )
         intake_runtime = _OfflineSiteScoreRuntimeStub(now=now_prod, native_brand_transfer=False)
-        attempt = SimpleNamespace(
-            tenant_id=TENANT_A,
-            candidate_site_id=candidate_id,
-            features=[
-                _v2_production_feature(
-                    candidate_site_id=candidate_id,
-                    h3_index=CELL_HIGH,
-                    now=now_prod,
-                )
-            ],
-            prediction_origin_time=now_prod,
-            scored_at=now_prod,
-        )
+        # The real ScoreAttempt hydrates features through the canonical
+        # candidate feature builder; nothing supplies target_brand_id by hand.
+        attempt = ScoreAttempt(TENANT_A, candidate_id, now_prod, now_prod, {}, stored_draft)
+        assert attempt.features[0].target_brand_id == ""
         committed: list[dict[str, Any]] = []
         failed: list[str] = []
 
@@ -1043,6 +1080,7 @@ def test_production_model_path_consumes_brand_transfer_counterfactually(
         ingestion.ingest_records(
             [
                 {
+                    "contract_version": BRAND_TRANSFER_CONTRACT_VERSION,
                     "observation_id": "70000000-0000-4000-8000-000000000001",
                     "tenant_id": TENANT_A,
                     "source_brand_id": BRAND_COMP_A,
@@ -1062,6 +1100,7 @@ def test_production_model_path_consumes_brand_transfer_counterfactually(
                     "data_origin": "simulated",
                 },
                 {
+                    "contract_version": BRAND_TRANSFER_CONTRACT_VERSION,
                     "observation_id": "70000000-0000-4000-8000-000000000002",
                     "tenant_id": TENANT_A,
                     "source_brand_id": BRAND_COMP_A,
@@ -1081,6 +1120,7 @@ def test_production_model_path_consumes_brand_transfer_counterfactually(
                     "data_origin": "simulated",
                 },
                 {
+                    "contract_version": BRAND_TRANSFER_CONTRACT_VERSION,
                     "observation_id": "70000000-0000-4000-8000-000000000003",
                     "tenant_id": TENANT_A,
                     "source_brand_id": BRAND_COMP_A,
@@ -1100,6 +1140,7 @@ def test_production_model_path_consumes_brand_transfer_counterfactually(
                     "data_origin": "simulated",
                 },
                 {
+                    "contract_version": BRAND_TRANSFER_CONTRACT_VERSION,
                     "observation_id": "70000000-0000-4000-8000-000000000004",
                     "tenant_id": TENANT_A,
                     "source_brand_id": BRAND_COMP_A,
@@ -1506,5 +1547,406 @@ def test_incompatible_denominator_definition_rejected_at_ingestion_and_evaluatio
         assert custom_eval.state is BrandTransferState.VALID
         assert custom_eval.is_scoring_eligible is True
         assert custom_eval.transfer_ratio == pytest.approx(0.32)
+    finally:
+        bundle.engine.close()
+
+
+def _candidate_draft(
+    *,
+    candidate_id: str,
+    h3_index: str,
+    snapshot_time: datetime,
+    target_format_code: str = "ODAY_G2",
+) -> Any:
+    from modules.listing.domain.models import CandidateSiteDraft
+    from shared.domain import AddressLocation, CandidateSite, Listing
+
+    return CandidateSiteDraft(
+        listing=Listing(
+            listing_id=f"listing-{candidate_id}",
+            snapshot_id=f"listing-snapshot-{candidate_id}",
+            rent_amount=52_000.0,
+            area_ping=24.0,
+            tenant_id=TENANT_A,
+        ),
+        address=AddressLocation(
+            latitude=25.033964,
+            longitude=121.564468,
+            geocode_confidence=0.98,
+            h3_res_9=h3_index,
+            tenant_id=TENANT_A,
+        ),
+        candidate_site=CandidateSite(
+            candidate_site_id=candidate_id,
+            target_format_code=target_format_code,
+        ),
+        heat_zone_id=f"hz:{h3_index}",
+        feature_snapshot_time=snapshot_time,
+        prior_90d_cell_net_revenue=1_800_000.0,
+        prior_90d_cell_transaction_count=720,
+        prior_90d_cell_store_count=4,
+    )
+
+
+def test_candidate_target_brand_binds_from_store_format_master_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Canonical candidates carry only a format; the store master binds the brand.
+
+    Absent, ambiguous, out-of-scope, and conflicting bindings fail closed to an
+    unbound target with no transfer uplift. Simulated observations only.
+    """
+    from modules.sitescore.application.candidate_features import feature_from_candidate
+
+    bundle = build_persistence(mode="durable", db_path=tmp_path / "format_binding.sqlite3")
+    try:
+        brands = _seed_tenants_and_brands(bundle.engine)
+        bundle.brand_transfer_ingestion_service().ingest_file(
+            SIMULATED_DATASET_PATH, ingested_at=AS_OF
+        )
+        resolver = bundle.brand_transfer_resolver()
+        # The canonical candidate feature builder records no target brand.
+        candidate_feature = feature_from_candidate(
+            _candidate_draft(candidate_id="CS-FORMAT", h3_index=CELL_HIGH, snapshot_time=AS_OF),
+            tenant_id=TENANT_A,
+        )
+        assert candidate_feature.target_brand_id == ""
+        assert candidate_feature.target_format_code == "ODAY_G2"
+        # Same unbound shape with deterministic POC revenue inputs for comparison.
+        feature = replace(
+            _base_feature(candidate_site_id="CS-FORMAT", h3_index=CELL_HIGH),
+            target_brand_id="",
+        )
+
+        def score(*features: SiteScoreFeatureInput) -> list[Any]:
+            return SiteScoreScoringWorker(
+                repository=bundle.sitescore_repository,
+                require_production_model=False,
+            ).run(features=list(features), prediction_origin_time=AS_OF).reports
+
+        # 1. No store operates the format: unbound, fail closed (no uplift).
+        unbound = resolver.bind_target_brand(tenant_id=TENANT_A, target_format_code="ODAY_G2")
+        assert unbound.target_brand_id == ""
+        assert unbound.reason == "brand_transfer_target_format_unbound"
+        unbound_report = score(feature)[0]
+        assert unbound_report.brand_transfer_state == BrandTransferState.MISSING.value
+        assert unbound_report.brand_transfer_ratio is None
+
+        # Non-target classifications, other tenants, other formats, and
+        # non-current store versions never create a binding.
+        _seed_format_store(bundle.engine, store_id="store-comp-g2", brand_id=BRAND_COMP_A)
+        _seed_format_store(
+            bundle.engine, store_id="store-b-g2", brand_id=BRAND_FRANCHISE_B, tenant_id=TENANT_B
+        )
+        _seed_format_store(
+            bundle.engine, store_id="store-owned-g1", brand_id=BRAND_OWNED_A,
+            store_format_code="ODAY_G1",
+        )
+        _seed_format_store(
+            bundle.engine, store_id="store-owned-g2-retired", brand_id=BRAND_OWNED_A,
+            is_current=False,
+        )
+        assert resolver.bind_target_brand(
+            tenant_id=TENANT_A, target_format_code="ODAY_G2"
+        ).target_brand_id == ""
+        assert score(feature)[0].brand_transfer_ratio is None
+
+        # 2. Unique current owned store for the format: bound and consumed.
+        _seed_format_store(bundle.engine, store_id="store-owned-g2", brand_id=BRAND_OWNED_A)
+        bound = resolver.bind_target_brand(tenant_id=TENANT_A, target_format_code="ODAY_G2")
+        assert bound.target_brand_id == BRAND_OWNED_A
+        assert bound.reason == "store_format_binding"
+        enriched, evaluation = resolver.enrich_feature(candidate_feature, as_of=AS_OF)
+        assert enriched.target_brand_id == BRAND_OWNED_A
+        assert evaluation.state is BrandTransferState.VALID
+        assert enriched.brand_transfer_ratio == pytest.approx(0.32)
+        bound_report = score(feature)[0]
+        assert bound_report.brand_transfer_state == BrandTransferState.VALID.value
+        assert bound_report.brand_transfer_ratio == pytest.approx(0.32)
+        assert bound_report.m12.p50 > unbound_report.m12.p50
+
+        # 3. A caller-supplied target that disagrees with the binding fails closed.
+        conflict = replace(feature, target_brand_id=BRAND_EXT_A)
+        conflict_enriched, conflict_eval = resolver.enrich_feature(conflict, as_of=AS_OF)
+        assert conflict_enriched.target_brand_id == ""
+        assert conflict_eval.state is BrandTransferState.MISSING
+        assert conflict_eval.exclusion_reason == "brand_transfer_target_binding_conflict"
+        assert score(conflict)[0].brand_transfer_ratio is None
+
+        # 4. Two allowed target brands operating the same format: ambiguous.
+        brands.save_brand(
+            Brand(
+                brand_id="bbbb0002-0000-4000-8000-000000000002",
+                tenant_id=TENANT_A,
+                brand_code="ODAY_A2",
+                brand_name="ODay Owned A2",
+                brand_type="owned",
+            )
+        )
+        _seed_format_store(
+            bundle.engine, store_id="store-owned2-g2",
+            brand_id="bbbb0002-0000-4000-8000-000000000002",
+        )
+        ambiguous = resolver.bind_target_brand(tenant_id=TENANT_A, target_format_code="ODAY_G2")
+        assert ambiguous.target_brand_id == ""
+        assert ambiguous.reason == "brand_transfer_target_format_ambiguous"
+        ambiguous_report = score(feature)[0]
+        assert ambiguous_report.brand_transfer_state == BrandTransferState.MISSING.value
+        assert ambiguous_report.brand_transfer_ratio is None
+        assert ambiguous_report.m12.p50 == pytest.approx(unbound_report.m12.p50)
+
+        # 5. Without any format binding, a requested target must still be a live
+        #    same-tenant brand of an allowed target classification.
+        no_format = replace(feature, target_format_code="ODAY_UNOPERATED")
+        assert resolver.bind_target_brand(
+            tenant_id=TENANT_A,
+            target_format_code="ODAY_UNOPERATED",
+            requested_target_brand_id=BRAND_COMP_A,
+        ).reason == "brand_transfer_target_brand_not_allowed"
+        assert resolver.bind_target_brand(
+            tenant_id=TENANT_A,
+            target_format_code="ODAY_UNOPERATED",
+            requested_target_brand_id=BRAND_FRANCHISE_B,
+        ).reason == "brand_transfer_target_brand_not_allowed"
+        requested_enriched, requested_eval = resolver.enrich_feature(
+            replace(no_format, target_brand_id=BRAND_OWNED_A), as_of=AS_OF
+        )
+        assert requested_enriched.target_brand_id == BRAND_OWNED_A
+        assert requested_eval.state is BrandTransferState.VALID
+    finally:
+        bundle.engine.close()
+
+
+def test_omitted_prediction_origin_uses_one_effective_origin_for_model_and_report(
+    tmp_path: Path,
+) -> None:
+    """Without an explicit origin, the native model never receives a ratio stale at inference."""
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+    snapshot = now - timedelta(days=60)
+    window_end = (now - timedelta(days=100)).date()
+    ingested = now - timedelta(days=61)
+
+    bundle = build_persistence(mode="durable", db_path=tmp_path / "default_origin.sqlite3")
+    try:
+        _seed_tenants_and_brands(bundle.engine)
+        bundle.brand_transfer_ingestion_service().ingest_records(
+            [
+                {
+                    "contract_version": BRAND_TRANSFER_CONTRACT_VERSION,
+                    "observation_id": "72000000-0000-4000-8000-000000000001",
+                    "tenant_id": TENANT_A,
+                    "source_brand_id": BRAND_COMP_A,
+                    "target_brand_id": BRAND_OWNED_A,
+                    "source_brand_type": "competitor",
+                    "target_brand_type": "owned",
+                    "observation_window_start": (window_end - timedelta(days=30)).isoformat(),
+                    "observation_window_end": window_end.isoformat(),
+                    "geo_cell_id": CELL_HIGH,
+                    "transfer_volume": 80,
+                    "denominator_count": 250,
+                    "sample_size": 250,
+                    "measurement_method": "receipt_panel",
+                    "source_reference": "simulated://default-origin",
+                    "source_custodian": "SIMULATED",
+                    "ingested_at": ingested.isoformat(),
+                    "data_origin": "simulated",
+                }
+            ],
+            ingested_at=ingested,
+        )
+        # At the snapshot time the observation was 40 days old (valid); at
+        # inference time it is 100 days old (stale).
+        at_snapshot = bundle.brand_transfer_resolver().evaluate_for_site(
+            tenant_id=TENANT_A, geo_cell_id=CELL_HIGH, target_brand_id=BRAND_OWNED_A,
+            as_of=snapshot,
+        )
+        assert at_snapshot.state is BrandTransferState.VALID
+
+        feature = _v2_production_feature(candidate_site_id="PROD-DEFAULT-ORIGIN", h3_index=CELL_HIGH, now=snapshot)
+
+        omitted_stub = _OfflineSiteScoreRuntimeStub(now=now, native_brand_transfer=True)
+        omitted = SiteScoreReportService(
+            repository=bundle.sitescore_repository,
+            model_runtime=omitted_stub,
+            runtime_mode="production",
+        ).score_candidates_with_execution([feature])
+        omitted_row = omitted_stub.calls[0]["rows"][0]
+        assert omitted_row["brand_transfer_state"] == BrandTransferState.STALE.value
+        assert omitted_row["brand_transfer_ratio"] is None
+        omitted_report = omitted.reports[0]
+        assert omitted_report.brand_transfer_state == BrandTransferState.STALE.value
+        assert omitted_report.brand_transfer_ratio is None
+        assert omitted_report.m12.p50 == pytest.approx(106_531.25)
+        assert omitted.prediction_origin_time is not None
+        assert omitted.prediction_origin_time >= now
+        assert omitted_report.prediction_origin_time == omitted.prediction_origin_time
+
+        explicit_stub = _OfflineSiteScoreRuntimeStub(now=now, native_brand_transfer=True)
+        explicit_report = SiteScoreReportService(
+            repository=bundle.sitescore_repository,
+            model_runtime=explicit_stub,
+            runtime_mode="production",
+        ).score_candidates([feature], prediction_origin_time=omitted.prediction_origin_time)[0]
+        assert explicit_stub.calls[0]["rows"][0] == omitted_row
+        assert explicit_report.m12.p50 == pytest.approx(omitted_report.m12.p50)
+
+        # The model-row builder itself defaults to inference time, not snapshot time.
+        assert to_sitescore_model_row(
+            replace(
+                SiteScoreFeatureInput.from_mapping(feature),
+                brand_transfer_state=BrandTransferState.VALID.value,
+                brand_transfer_ratio=0.32,
+                brand_transfer_confidence=0.88,
+                brand_transfer_freshness_days=40,
+                brand_transfer_sample_size=250,
+                brand_transfer_evaluated_at=snapshot,
+            )
+        )["brand_transfer_ratio"] is None
+    finally:
+        bundle.engine.close()
+
+
+def _simulated_high_record() -> dict[str, Any]:
+    payload = json.loads(SIMULATED_DATASET_PATH.read_text(encoding="utf-8"))
+    return deepcopy(
+        next(
+            item
+            for item in payload["observations"]
+            if item["observation_id"] == "10000000-0000-4000-8000-000000000001"
+        )
+    )
+
+
+def _flatten(record: dict[str, Any]) -> dict[str, Any]:
+    flat = {
+        key: value
+        for key, value in record.items()
+        if not isinstance(value, dict)
+    }
+    for section in ("geography", "store_context", "transfer_metrics", "data_quality", "lineage"):
+        flat.update(record.get(section) or {})
+    period = record.get("observation_period") or {}
+    flat["observation_window_start"] = period.get("start")
+    flat["observation_window_end"] = period.get("end")
+    flat["granularity"] = period.get("granularity")
+    return flat
+
+
+def test_observation_contract_boundary_rejects_fabricated_sample_zero_denominator_and_unknown_version(
+    tmp_path: Path,
+) -> None:
+    """Shared contract boundary: unknown sample stays unknown; undefined fractions and
+    unsupported schema versions are rejected. Simulated records only."""
+    bundle = build_persistence(mode="durable", db_path=tmp_path / "contract_boundary.sqlite3")
+    try:
+        _seed_tenants_and_brands(bundle.engine)
+        ingestion = bundle.brand_transfer_ingestion_service()
+        resolver = bundle.brand_transfer_resolver()
+        obs_repo = bundle.brand_transfer_repository
+
+        # 1. Unknown sample size (nested and flat input) is never replaced by the
+        #    population denominator; it persists as NULL and resolves insufficient.
+        nested = _simulated_high_record()
+        nested["observation_id"] = "73000000-0000-4000-8000-000000000001"
+        nested["geography"]["geo_cell_id"] = "unknown-sample-nested"
+        nested["transfer_metrics"]["sample_size"] = None
+        flat = _flatten(_simulated_high_record())
+        flat["observation_id"] = "73000000-0000-4000-8000-000000000002"
+        flat["geo_cell_id"] = "unknown-sample-flat"
+        flat.pop("sample_size")
+        assert "sample_size" not in flat
+        ingestion.ingest_records([nested, flat], ingested_at=AS_OF)
+        for obs_id, cell in (
+            (nested["observation_id"], "unknown-sample-nested"),
+            (flat["observation_id"], "unknown-sample-flat"),
+        ):
+            stored = obs_repo.get_observation(obs_id, tenant_id=TENANT_A)
+            assert stored is not None
+            assert stored.sample_size is None
+            assert stored.denominator_count == 250
+            assert stored.confidence is None
+            evaluation = resolver.evaluate_for_site(
+                tenant_id=TENANT_A, geo_cell_id=cell, target_brand_id=BRAND_OWNED_A, as_of=AS_OF,
+            )
+            assert evaluation.state is BrandTransferState.INSUFFICIENT_SAMPLE
+            assert evaluation.transfer_ratio is None
+            assert evaluation.confidence is None
+            assert evaluation.is_scoring_eligible is False
+
+        # 2. A zero denominator cannot carry a measured fraction (nested or flat),
+        #    and volume can never exceed the denominator.
+        zero_nested = _simulated_high_record()
+        zero_nested["observation_id"] = "73000000-0000-4000-8000-000000000003"
+        zero_nested["transfer_metrics"]["denominator_count"] = 0
+        zero_flat = _flatten(zero_nested)
+        zero_flat["observation_id"] = "73000000-0000-4000-8000-000000000004"
+        over = _simulated_high_record()
+        over["observation_id"] = "73000000-0000-4000-8000-000000000005"
+        over["transfer_metrics"].update(
+            {"transfer_volume": 300, "denominator_count": 250, "transfer_ratio": None}
+        )
+        for bad in (zero_nested, zero_flat, over):
+            with pytest.raises(BrandTransferIngestionError, match="BRAND_TRANSFER_CONTRACT_INVALID"):
+                ingestion.ingest_records([bad], ingested_at=AS_OF)
+            assert obs_repo.get_observation(bad["observation_id"], tenant_id=TENANT_A) is None
+        with pytest.raises(ValueError, match="denominator_count = 0"):
+            BrandTransferObservation.from_mapping(
+                {**zero_flat, "ingested_at": AS_OF.isoformat()}
+            )
+
+        # The storage CHECK enforces the same rule for writes that bypass the parser.
+        valid = obs_repo.get_observation(
+            "10000000-0000-4000-8000-000000000001", tenant_id=TENANT_A
+        )
+        assert valid is None  # the simulated batch was not ingested in this test
+        template = BrandTransferObservation.from_mapping(
+            {**_flatten(_simulated_high_record()), "ingested_at": AS_OF.isoformat()}
+        )
+        forged = replace(template, observation_id="73000000-0000-4000-8000-000000000006")
+        object.__setattr__(forged, "denominator_count", 0)
+        with pytest.raises(Exception, match="(?i)check constraint"):
+            obs_repo.save_observation(forged)
+        assert obs_repo.get_observation(forged.observation_id, tenant_id=TENANT_A) is None
+
+        # 3. Unsupported or absent contract versions are rejected at the shared parser.
+        future = _simulated_high_record()
+        future["observation_id"] = "73000000-0000-4000-8000-000000000007"
+        future["contract_version"] = "999.0.0"
+        absent = _simulated_high_record()
+        absent["observation_id"] = "73000000-0000-4000-8000-000000000008"
+        absent.pop("contract_version")
+        for bad in (future, absent, _flatten(future)):
+            with pytest.raises(BrandTransferIngestionError, match="BRAND_TRANSFER_CONTRACT_INVALID"):
+                ingestion.ingest_records([bad], ingested_at=AS_OF)
+            assert obs_repo.get_observation(bad["observation_id"], tenant_id=TENANT_A) is None
+        with pytest.raises(ValueError, match="unsupported contract_version"):
+            replace(template, contract_version="999.0.0")
+    finally:
+        bundle.engine.close()
+
+
+def test_brand_transfer_is_not_composed_until_observation_schema_exists(
+    tmp_path: Path,
+) -> None:
+    """Before Alembic 0030 lands, scoring records an unmodelled transfer instead of failing."""
+    bundle = build_persistence(mode="durable", db_path=tmp_path / "schema_absent.sqlite3")
+    try:
+        _seed_tenants_and_brands(bundle.engine)
+        _seed_format_store(bundle.engine, store_id="store-owned-g2", brand_id=BRAND_OWNED_A)
+        assert bundle.brand_transfer_resolver() is not None
+        bundle.engine.execute("DROP TABLE brand_transfer_observations")
+
+        assert bundle.brand_transfer_resolver() is None
+        report = SiteScoreReportService(
+            repository=bundle.sitescore_repository,
+            require_production_model=False,
+        ).score_candidates(
+            [replace(_base_feature(candidate_site_id="CS-NO-SCHEMA", h3_index=CELL_HIGH), target_brand_id="")],
+            prediction_origin_time=AS_OF,
+            scored_at=AS_OF,
+        )[0]
+        assert report.brand_transfer_state == BrandTransferState.MISSING.value
+        assert report.brand_transfer_ratio is None
+        assert "unmodelled_brand_transfer" in report.warnings
     finally:
         bundle.engine.close()

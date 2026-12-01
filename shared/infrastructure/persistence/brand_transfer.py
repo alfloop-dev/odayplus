@@ -84,6 +84,23 @@ class InMemoryBrandTransferObservationRepository:
             return True
 
 
+BRAND_TRANSFER_OBSERVATIONS_RELATION = "brand_transfer_observations"
+
+
+def brand_transfer_schema_available(engine: Any) -> bool:
+    """Return True iff ``engine`` exposes the brand-transfer observation relation.
+
+    The relation is created by Alembic ``0030`` (PostgreSQL) and the SQLite
+    bootstrap mirror. Until it exists, brand transfer is not composed and
+    SiteScore reports record it as unmodelled (warning, no uplift) instead of
+    failing every scoring job on a missing table.
+    """
+    query = getattr(engine, "query", None)
+    if not callable(query):
+        return False
+    return bool(query(f"PRAGMA table_info({BRAND_TRANSFER_OBSERVATIONS_RELATION})"))
+
+
 class DurableBrandTransferObservationRepository:
     """SQL repository backed by ``brand_transfer_observations`` (SQLite/PostgreSQL)."""
 
@@ -320,7 +337,9 @@ def _row_to_observation(row: Any) -> BrandTransferObservation:
 
 
 __all__ = [
+    "BRAND_TRANSFER_OBSERVATIONS_RELATION",
     "BrandTransferObservationRepository",
     "DurableBrandTransferObservationRepository",
     "InMemoryBrandTransferObservationRepository",
+    "brand_transfer_schema_available",
 ]
