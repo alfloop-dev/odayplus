@@ -137,3 +137,18 @@ output "web_load_balancer_backend_service" {
   value       = one(google_compute_backend_service.web_lb_release[*].name)
   description = "Staging only: the backend service staging_lifecycle.py attaches each verified release's serverless NEG to."
 }
+
+output "baseline_database_name" {
+  value       = one(google_sql_database.baseline[*].name)
+  description = "#1783 recovery baseline database on the same instance. Null unless baseline_database is set (production only)."
+}
+
+output "baseline_database_user" {
+  value       = one(google_sql_user.baseline[*].name)
+  description = "#1783 recovery baseline runtime user. No password is exposed. Null unless baseline_database is set."
+}
+
+output "baseline_database_url_secret_ref" {
+  value       = one([for version in google_secret_manager_secret_version.database_url_baseline : "${google_secret_manager_secret.database_url.secret_id}:${version.version}"])
+  description = "Pinned reference to the new numeric database URL secret version for the #1783 baseline. database_url_secret_ref still names the earlier version. Null unless baseline_database is set."
+}
