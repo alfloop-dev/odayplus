@@ -320,7 +320,8 @@ describe("StoreOpsWorkflowDialogs production guards", () => {
       />,
     );
 
-    expect(screen.getByText("ISS-LIVE-001")).toBeInTheDocument();
+    expect(screen.getByText("Live Store · Live issue")).toBeInTheDocument();
+    expect(screen.queryByText("ISS-LIVE-001")).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: /示範快轉/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "示範快轉" })).not.toBeInTheDocument();
   });
