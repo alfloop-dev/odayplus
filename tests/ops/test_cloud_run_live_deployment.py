@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -9,12 +10,14 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -9050,18 +9053,47 @@ _DT_USER = "oday_r1783"
 _DT_SECRET = "oday-prod-database-url"
 _DT_VERSION = "7"
 _DT_PASSWORD = "Pw0rd-of-the-r1783-baseline-QzX81"
-_DT_READ_ONLY = frozenset(
-    {
-        ("projects", "describe"),
-        ("sql", "instances", "describe"),
-        ("sql", "databases", "describe"),
-        ("sql", "users", "list"),
-        ("secrets", "versions", "describe"),
-        ("secrets", "versions", "access"),
-        ("run", "services", "list"),
-        ("run", "jobs", "list"),
-    }
-)
+_DT_REGIONS = ("asia-east1", "europe-west1", "us-central1")
+# The read-only management-plane calls the database_target check may make, and
+# how a fake answers them. The same functions serve the in-process fake and
+# (by source) the fake `gcloud` executable the deploy-script tests put on PATH.
+# List calls are answered per `--region=`: a list fixture lives in the target
+# region, a dict fixture maps region -> rows; revisions are answered by name.
+_DT_READ_ONLY_LABELS: dict[tuple[str, ...], str] = {
+    ("projects", "describe"): "project",
+    ("sql", "instances", "describe"): "instance",
+    ("sql", "databases", "describe"): "database",
+    ("sql", "users", "list"): "users",
+    ("secrets", "versions", "describe"): "secret_version",
+    ("secrets", "versions", "access"): "dsn",
+    ("run", "regions", "list"): "regions",
+    ("run", "services", "list"): "services",
+    ("run", "jobs", "list"): "jobs",
+    ("run", "jobs", "executions", "list"): "executions",
+    ("run", "revisions", "describe"): "revisions",
+}
+
+
+def _dt_read_label(args: tuple[str, ...] | list[str]) -> str | None:
+    for width in (2, 3, 4):
+        label = _DT_READ_ONLY_LABELS.get(tuple(args[:width]))
+        if label:
+            return label
+    return None
+
+
+def _dt_answer(responses: dict[str, object], args: tuple[str, ...] | list[str], target_region: str) -> object:
+    label = _dt_read_label(args)
+    value = responses[label]
+    if label in ("services", "jobs", "executions"):
+        regions = [arg.split("=", 1)[1] for arg in args if arg.startswith("--region=")]
+        if isinstance(value, dict):
+            value = value.get(regions[0], []) if regions else []
+        elif regions != [target_region]:
+            value = []
+    elif label == "revisions" and isinstance(value, dict):
+        value = value[args[3]]
+    return value
 
 
 def _dt_dsn(
@@ -9089,13 +9121,35 @@ def _dt_env(**overrides: str) -> dict[str, str]:
     return env
 
 
-def _dt_service(name: str, *, attached: bool = True) -> dict[str, object]:
+def _dt_service(
+    name: str, *, attached: bool = True, traffic: list[dict[str, object]] | None = None
+) -> dict[str, object]:
+    """A v1 service whose current template attaches (or not) and whose
+    observed traffic defaults to 100% on its latest ready revision."""
+
     annotations = {"run.googleapis.com/cloudsql-instances": _DT_CONNECTION} if attached else {}
+    latest = f"{name}-00002"
     return {
         "apiVersion": "serving.knative.dev/v1",
         "kind": "Service",
         "metadata": {"name": name, "namespace": _DT_PROJECT_NUMBER},
         "spec": {"template": {"metadata": {"annotations": annotations}}},
+        "status": {
+            "latestCreatedRevisionName": latest,
+            "latestReadyRevisionName": latest,
+            "traffic": traffic
+            if traffic is not None
+            else [{"revisionName": latest, "percent": 100, "latestRevision": True}],
+        },
+    }
+
+
+def _dt_revision(name: str, *, attached: bool) -> dict[str, object]:
+    annotations = {"run.googleapis.com/cloudsql-instances": _DT_CONNECTION} if attached else {}
+    return {
+        "apiVersion": "serving.knative.dev/v1",
+        "kind": "Revision",
+        "metadata": {"name": name, "annotations": annotations},
     }
 
 
@@ -9129,6 +9183,12 @@ def _dt_responses(**overrides: object) -> dict[str, object]:
             "state": "ENABLED",
         },
         "dsn": _dt_dsn(),
+        "regions": [
+            {"locationId": region, "name": f"projects/{_DT_PROJECT}/locations/{region}"}
+            for region in _DT_REGIONS
+        ],
+        "revisions": {"unrelated-frontend-00002": _dt_revision("unrelated-frontend-00002", attached=False)},
+        "executions": [],
         "services": [
             _dt_service("oday-prod-api"),
             _dt_service("oday-prod-web"),
@@ -9144,21 +9204,6 @@ def _dt_responses(**overrides: object) -> dict[str, object]:
     return responses
 
 
-def _dt_label(args: tuple[str, ...]) -> str:
-    head2, head3 = tuple(args[:2]), tuple(args[:3])
-    if head2 == ("projects", "describe"):
-        return "project"
-    return {
-        ("sql", "instances", "describe"): "instance",
-        ("sql", "databases", "describe"): "database",
-        ("sql", "users", "list"): "users",
-        ("secrets", "versions", "describe"): "secret_version",
-        ("secrets", "versions", "access"): "dsn",
-        ("run", "services", "list"): "services",
-        ("run", "jobs", "list"): "jobs",
-    }[head3]
-
-
 class _FakeManagementPlane:
     """Answers read-only gcloud calls from fixtures and records every call."""
 
@@ -9168,14 +9213,14 @@ class _FakeManagementPlane:
 
     def __call__(self, args: tuple[str, ...]) -> str:
         self.calls.append(tuple(args))
-        value = self.responses[_dt_label(tuple(args))]
+        value = _dt_answer(self.responses, tuple(args), _DT_REGION)
         if isinstance(value, Exception):
             raise value
         return value if isinstance(value, str) else json.dumps(value)
 
     def assert_read_only(self) -> None:
         for call in self.calls:
-            assert tuple(call[:2]) in _DT_READ_ONLY or tuple(call[:3]) in _DT_READ_ONLY, call
+            assert _dt_read_label(call) is not None, call
 
 
 def _dt_checks(
@@ -9393,6 +9438,214 @@ def test_database_target_refuses_an_unexpected_cloud_run_consumer() -> None:
     assert by_name["database-target:cloud_run_writers"].ok is False
 
 
+def _dt_inventory_calls(plane: _FakeManagementPlane) -> list[tuple[str, ...]]:
+    return [call for call in plane.calls if call[:1] == ("run",)]
+
+
+def test_database_target_inventories_every_project_region() -> None:
+    responses = _dt_responses(
+        services={"asia-east1": _dt_responses()["services"], "us-central1": [_dt_service("analytics-dashboard")]},
+        jobs={"asia-east1": _dt_responses()["jobs"], "europe-west1": [_dt_job("manual-sql-runner")]},
+    )
+    by_name, report, plane = _dt_checks(responses=responses)
+
+    check = by_name["database-target:cloud_run_writers"]
+    assert check.ok is False
+    assert "services/analytics-dashboard" in check.detail
+    assert "jobs/manual-sql-runner" in check.detail
+    assert {"services/analytics-dashboard", "jobs/manual-sql-runner"} <= set(report["cloud_run_writers"])
+    calls = _dt_inventory_calls(plane)
+    assert calls[0] == ("run", "regions", "list", f"--project={_DT_PROJECT}", "--format=json")
+    # Every region is listed by name: no list call relies on the run/region property.
+    for head in (("run", "services", "list"), ("run", "jobs", "list"), ("run", "jobs", "executions", "list")):
+        listed = sorted(
+            arg for call in calls if call[: len(head)] == head for arg in call if arg.startswith("--region=")
+        )
+        assert listed == [f"--region={region}" for region in _DT_REGIONS], head
+    assert all(f"--project={_DT_PROJECT}" in call for call in calls)
+    # Nothing outside the target region: the correct inventory passes.
+    by_name, _, _ = _dt_checks()
+    assert by_name["database-target:cloud_run_writers"].ok is True
+
+
+@pytest.mark.parametrize(
+    ("override", "fragment"),
+    [
+        ({"regions": []}, "omits the target region"),
+        ({"regions": [{"locationId": "us-central1"}]}, "omits the target region"),
+        ({"regions": [{"locationId": _DT_REGION}, {"locationId": _DT_REGION}]}, "repeats a region"),
+        ({"regions": [{"locationId": _DT_REGION}, {"displayName": "Iowa"}]}, "no usable location id"),
+        ({"regions": validator.DatabaseTargetError("database-target:readback", "gcloud run regions list failed with exit 1")}, "run regions list failed"),
+        ({"regions": "not-json"}, "Cloud Run regions readback is not JSON"),
+        ({"executions": {"europe-west1": validator.DatabaseTargetError("database-target:readback", "gcloud run jobs failed with exit 1")}}, "failed with exit 1"),
+        ({"jobs": {"us-central1": {"not": "a list"}}}, "Cloud Run jobs readback is not a JSON list"),
+    ],
+)
+def test_database_target_refuses_an_incomplete_or_unreadable_inventory(
+    override: dict[str, object], fragment: str
+) -> None:
+    responses = _dt_responses(**override)
+    if isinstance(override.get("jobs"), dict):
+        responses["jobs"] = {"asia-east1": _dt_responses()["jobs"], **override["jobs"]}
+    by_name, report, _ = _dt_checks(responses=responses)
+
+    assert by_name["database-target:identity"].ok is True
+    check = by_name["database-target:cloud_run_writers"]
+    assert check.ok is False
+    assert fragment in check.detail
+    assert "cloud_run_writers" not in report
+
+
+def _dt_foreign_old_revision(**traffic_entry: object) -> dict[str, object]:
+    """A foreign service whose new revision dropped the attachment while an
+    older, attached revision still serves or is tag-addressable."""
+
+    entry = {"revisionName": "analytics-dashboard-00001", "percent": 100, **traffic_entry}
+    service = _dt_service("analytics-dashboard", attached=False, traffic=[entry])
+    return _dt_responses(
+        services=[*_dt_responses()["services"], service],
+        revisions={
+            **_dt_responses()["revisions"],
+            "analytics-dashboard-00001": _dt_revision("analytics-dashboard-00001", attached=True),
+            "analytics-dashboard-00002": _dt_revision("analytics-dashboard-00002", attached=False),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        pytest.param(_dt_foreign_old_revision(), id="old-revision-serves-100"),
+        pytest.param(_dt_foreign_old_revision(percent=0, tag="rollback"), id="old-revision-tag-only"),
+        pytest.param(
+            _dt_foreign_old_revision(revisionName=None, latestRevision=True),
+            id="latest-resolves-to-ready-revision",
+        ),
+    ],
+)
+def test_database_target_refuses_a_foreign_service_serving_an_attached_revision(
+    responses: dict[str, object],
+) -> None:
+    service = responses["services"][-1]
+    if service["status"]["traffic"][0].get("latestRevision"):
+        service["status"]["latestReadyRevisionName"] = "analytics-dashboard-00001"
+    by_name, report, plane = _dt_checks(responses=responses)
+
+    check = by_name["database-target:cloud_run_writers"]
+    assert check.ok is False
+    assert "services/analytics-dashboard" in check.detail
+    assert "services/analytics-dashboard" in report["cloud_run_writers"]
+    assert (
+        "run", "revisions", "describe", "analytics-dashboard-00001",
+        f"--project={_DT_PROJECT}", f"--region={_DT_REGION}", "--format=json",
+    ) in plane.calls
+    # The current template alone is never read as "no writer".
+    assert "spec" in service and not service["spec"]["template"]["metadata"]["annotations"]
+
+
+def test_database_target_reads_v2_traffic_and_ignores_unrouted_revisions() -> None:
+    v2_service = {
+        "name": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/services/analytics-dashboard",
+        "template": {"volumes": []},
+        "latestReadyRevision": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/services/analytics-dashboard/revisions/analytics-dashboard-00001",
+        "trafficStatuses": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
+    }
+    responses = _dt_responses(
+        services=[*_dt_responses()["services"], v2_service],
+        revisions={
+            **_dt_responses()["revisions"],
+            "analytics-dashboard-00001": {
+                "name": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/services/analytics-dashboard/revisions/analytics-dashboard-00001",
+                "volumes": [{"name": "cloudsql", "cloudSqlInstance": {"instances": [_DT_CONNECTION]}}],
+            },
+        },
+    )
+    by_name, _, _ = _dt_checks(responses=responses)
+    assert by_name["database-target:cloud_run_writers"].ok is False
+    assert "services/analytics-dashboard" in by_name["database-target:cloud_run_writers"].detail
+
+    # An attached revision that neither serves nor carries a tag is not read.
+    retired = _dt_foreign_old_revision(percent=0)
+    retired["services"][-1]["status"]["traffic"].append(
+        {"revisionName": "analytics-dashboard-00002", "percent": 100}
+    )
+    by_name, _, plane = _dt_checks(responses=retired)
+    assert by_name["database-target:cloud_run_writers"].ok is True
+    described = [call[3] for call in plane.calls if call[:3] == ("run", "revisions", "describe")]
+    assert "analytics-dashboard-00001" not in described
+    assert "analytics-dashboard-00002" in described
+
+
+@pytest.mark.parametrize(
+    ("mutate", "fragment"),
+    [
+        (lambda svc: svc.pop("status"), "no readable serving traffic"),
+        (lambda svc: svc["status"].update(traffic=[]), "no readable serving traffic"),
+        (lambda svc: svc["status"].update(traffic=[{"percent": 100}]), "unresolvable revision"),
+        (
+            lambda svc: svc["status"].update(
+                latestReadyRevisionName=None, traffic=[{"latestRevision": True, "percent": 100}]
+            ),
+            "unresolvable revision",
+        ),
+        (lambda svc: svc["status"].update(traffic=[{"revisionName": "x", "percent": "100"}]), "share is malformed"),
+        (lambda svc: svc["spec"].update(traffic="all"), "traffic block is malformed"),
+        (
+            lambda svc: svc["status"].update(traffic=[{"revisionName": "analytics-dashboard-00003", "percent": 100}]),
+            "does not name the routed revision",
+        ),
+    ],
+)
+def test_database_target_refuses_unresolvable_service_traffic(
+    mutate: Callable[[dict[str, Any]], object], fragment: str
+) -> None:
+    responses = _dt_foreign_old_revision()
+    mutate(responses["services"][-1])
+    responses["revisions"]["analytics-dashboard-00003"] = _dt_revision("analytics-dashboard-00001", attached=False)
+    by_name, report, _ = _dt_checks(responses=responses)
+
+    check = by_name["database-target:cloud_run_writers"]
+    assert check.ok is False
+    assert fragment in check.detail
+    assert "cloud_run_writers" not in report
+
+
+def test_database_target_refuses_a_running_foreign_execution_of_an_attached_snapshot() -> None:
+    def execution(name: str, job: str, *, completed: bool) -> dict[str, object]:
+        row: dict[str, object] = {
+            "metadata": {
+                "name": name,
+                "labels": {"run.googleapis.com/job": job},
+                "annotations": {"run.googleapis.com/cloudsql-instances": _DT_CONNECTION},
+            },
+            "status": {"startTime": "2026-12-01T00:00:00Z"},
+        }
+        if completed:
+            row["status"]["completionTime"] = "2026-12-01T00:05:00Z"
+        return row
+
+    # The job's current template no longer attaches, but a running execution
+    # started from the attached snapshot still holds connections.
+    responses = _dt_responses(
+        jobs=[*_dt_responses()["jobs"], _dt_job("manual-sql-runner", attached=False)],
+        executions={
+            "us-central1": [
+                execution("manual-sql-runner-abc", "manual-sql-runner", completed=False),
+                execution("old-report-xyz", "old-report", completed=True),
+            ],
+            _DT_REGION: [execution("oday-prod-worker-q1", "oday-prod-worker", completed=False)],
+        },
+    )
+    by_name, report, _ = _dt_checks(responses=responses)
+
+    check = by_name["database-target:cloud_run_writers"]
+    assert check.ok is False
+    assert "jobs/manual-sql-runner/executions/manual-sql-runner-abc" in check.detail
+    assert "old-report" not in check.detail
+    assert "oday-prod-worker" not in check.detail
+    assert "jobs/oday-prod-worker/executions/oday-prod-worker-q1" in report["cloud_run_writers"]
+
+
 @pytest.mark.parametrize(
     "users",
     [
@@ -9596,25 +9849,23 @@ def test_deploy_script_rereads_the_database_target_before_migration_and_traffic_
     assert "${ODP_DATABASE_TARGET_DATABASE" not in text
 
 
-_DT_FAKE_GCLOUD = r'''
+_DT_FAKE_GCLOUD = (
+    "from __future__ import annotations\n"
+    + "\n".join(
+        [
+            f"_DT_READ_ONLY_LABELS = {_DT_READ_ONLY_LABELS!r}",
+            inspect.getsource(_dt_read_label),
+            inspect.getsource(_dt_answer),
+        ]
+    )
+) + r'''
 import json, os, shutil, sys
 from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ["DT_GCLOUD_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\n")
 responses = json.loads(Path(os.environ["DT_GCLOUD_RESPONSES"]).read_text(encoding="utf-8"))
-labels = {
-    ("projects", "describe"): "project",
-    ("sql", "instances", "describe"): "instance",
-    ("sql", "databases", "describe"): "database",
-    ("sql", "users", "list"): "users",
-    ("secrets", "versions", "describe"): "secret_version",
-    ("secrets", "versions", "access"): "dsn",
-    ("run", "services", "list"): "services",
-    ("run", "jobs", "list"): "jobs",
-}
-label = labels.get(tuple(args[:2])) or labels.get(tuple(args[:3]))
-if label is None:
+if _dt_read_label(args) is None:
     # The first mutation-adjacent call: keep the runtime env files the script
     # wrote so the test can read them after its cleanup trap.
     capture = Path(os.environ["DT_CAPTURE"])
@@ -9624,7 +9875,7 @@ if label is None:
             shutil.copy(path, capture / path.name)
     print("DT_FAKE_GCLOUD_STOP " + " ".join(args[:3]), file=sys.stderr)
     sys.exit(97)
-value = responses[label]
+value = _dt_answer(responses, args, os.environ["GCP_REGION"])
 sys.stdout.write(value if isinstance(value, str) else json.dumps(value))
 '''
 
@@ -9712,7 +9963,7 @@ def _run_production_deploy_with_fake_cloud(
 
 
 def _dt_is_read_only(call: list[str]) -> bool:
-    return tuple(call[:2]) in _DT_READ_ONLY or tuple(call[:3]) in _DT_READ_ONLY
+    return _dt_read_label(call) is not None
 
 
 @pytest.mark.parametrize(
@@ -9745,6 +9996,135 @@ def test_production_deploy_refuses_a_bad_database_target_before_any_mutation(
     assert "DT_FAKE_GCLOUD_STOP" not in result.stderr
     for text in (result.stdout, result.stderr, json.dumps(report)):
         assert _DT_PASSWORD not in text
+
+
+_DT_TRAFFIC_SWITCH_GUARD = (
+    'if [ "${ODP_DEPLOY_ENV}" = "production" ]; then\n'
+    "  verify_database_target before-traffic-switch\n"
+    "fi\n"
+)
+
+
+def _run_database_target_reread(
+    tmp_path: Path, stage: str, responses: dict[str, object]
+) -> tuple[subprocess.CompletedProcess[str], list[str], list[list[str]]]:
+    """Run the deploy script's own reread guard for one stage against a fake
+    management plane, with spies standing in for the mutation that follows."""
+
+    checks, report = validator.database_target_checks(
+        env=_dt_env(), readback=_FakeManagementPlane(_dt_responses())
+    )
+    assert all(check.ok for check in checks)
+    preflight = tmp_path / "preflight.json"
+    preflight.write_text(json.dumps({**report, "ok": True}), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = tmp_path / "fake_gcloud.py"
+    fake.write_text(_DT_FAKE_GCLOUD, encoding="utf-8")
+    (bin_dir / "gcloud").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n', encoding="utf-8")
+    (bin_dir / "gcloud").chmod(0o755)
+    responses_path = tmp_path / "responses.json"
+    responses_path.write_text(json.dumps(responses), encoding="utf-8")
+    spy = tmp_path / "mutations.log"
+    log = tmp_path / "gcloud.log"
+    (tmp_path / "tmp").mkdir()
+
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert text.count(_DT_TRAFFIC_SWITCH_GUARD) == 1
+    if stage == "before-migration":
+        body = _extract_shell_function(text, "run_migration_compatibility_gate")
+        body += "run_migration_compatibility_gate\n"
+    else:
+        body = _DT_TRAFFIC_SWITCH_GUARD + 'upsert_scheduler_trigger "oday-prod-scheduler-trigger"\n'
+        body += 'promote_service_traffic "oday-prod-api"\n'
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "set -euo pipefail\n"
+        f'PREFLIGHT_REPORT="{preflight}"\n'
+        f'DATABASE_TARGET_REPORT_DIR="{tmp_path / "database-target"}"\n'
+        'MIGRATION_CANDIDATE_JOB="oday-prod-migrate-r-aaaaaaaaaaaa"\n'
+        'OLD_API_URL=""\nOLD_WEB_URL=""\n'
+        "run_locked_python() {\n"
+        '  if [ "${2:-}" = "database-target" ]; then\n'
+        f'    "{sys.executable}" "$@"\n'
+        "  else\n"
+        f'    echo "MUTATION run_locked_python $*" >> "{spy}"\n'
+        "  fi\n"
+        "}\n"
+        f'execute_job() {{ echo "MUTATION execute_job $*" >> "{spy}"; }}\n'
+        f'upsert_scheduler_trigger() {{ echo "MUTATION upsert_scheduler_trigger $*" >> "{spy}"; }}\n'
+        f'promote_service_traffic() {{ echo "MUTATION promote_service_traffic $*" >> "{spy}"; }}\n'
+        + _extract_shell_function(text, "verify_database_target")
+        + body,
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(harness)],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            **_dt_env(),
+            "ODP_DEPLOY_ENV": "production",
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "TMPDIR": str(tmp_path / "tmp"),
+            "DT_GCLOUD_LOG": str(log),
+            "DT_GCLOUD_RESPONSES": str(responses_path),
+            "DT_CAPTURE": str(tmp_path / "capture"),
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    mutations = spy.read_text(encoding="utf-8").splitlines() if spy.exists() else []
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    return result, mutations, calls
+
+
+def _dt_cross_region_writer() -> dict[str, object]:
+    return _dt_responses(
+        services={"asia-east1": _dt_responses()["services"], "europe-west1": [_dt_service("analytics-dashboard")]}
+    )
+
+
+@pytest.mark.parametrize("stage", ["before-migration", "before-traffic-switch"])
+@pytest.mark.parametrize(
+    ("responses", "fragment"),
+    [
+        pytest.param(_dt_cross_region_writer(), "services/analytics-dashboard", id="cross-region-writer"),
+        pytest.param(_dt_foreign_old_revision(), "services/analytics-dashboard", id="old-revision-serving"),
+        pytest.param(
+            _dt_responses(regions=[{"locationId": "us-central1"}]), "omits the target region", id="incomplete-regions"
+        ),
+    ],
+)
+def test_deploy_reread_refuses_a_new_writer_before_migration_and_traffic_switch(
+    tmp_path: Path, stage: str, responses: dict[str, object], fragment: str
+) -> None:
+    result, mutations, calls = _run_database_target_reread(tmp_path, stage, responses)
+
+    assert result.returncode == 1, result.stderr
+    assert "database-target:cloud_run_writers" in result.stdout
+    assert fragment in result.stdout
+    # Mutation spy: the migration Job / scheduler / traffic change never ran,
+    # and the reread itself only read the management plane.
+    assert mutations == []
+    assert calls and all(_dt_is_read_only(call) for call in calls), calls
+    stage_report = json.loads((tmp_path / "database-target" / f"{stage}.json").read_text(encoding="utf-8"))
+    assert stage_report["ok"] is False
+    for text in (result.stdout, result.stderr, json.dumps(stage_report)):
+        assert _DT_PASSWORD not in text
+
+
+@pytest.mark.parametrize("stage", ["before-migration", "before-traffic-switch"])
+def test_deploy_reread_lets_an_unchanged_target_reach_the_mutation(tmp_path: Path, stage: str) -> None:
+    result, mutations, _ = _run_database_target_reread(tmp_path, stage, _dt_responses())
+
+    stage_report = json.loads((tmp_path / "database-target" / f"{stage}.json").read_text(encoding="utf-8"))
+    assert stage_report["ok"] is True, result.stdout + result.stderr
+    first = mutations[0] if mutations else ""
+    assert first.startswith(
+        "MUTATION execute_job migration" if stage == "before-migration" else "MUTATION upsert_scheduler_trigger"
+    ), (mutations, result.stdout, result.stderr)
 
 
 def test_production_deploy_forwards_the_verified_target_to_the_runtime_env(tmp_path: Path) -> None:

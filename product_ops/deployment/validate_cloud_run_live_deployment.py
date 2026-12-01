@@ -9,6 +9,7 @@ values are consumed for authenticated smoke requests but are never emitted.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import http.client
@@ -4596,6 +4597,12 @@ _POSTGRES_IDENTIFIER_PATTERN = re.compile(r"[a-z][a-z0-9_]{2,62}")
 _DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
 _INVENTORY_REPORT_LIMIT = 16
 DATABASE_TARGET_READBACK_TIMEOUT_SECONDS = 120.0
+_GCP_REGION_PATTERN = re.compile(r"[a-z]+-[a-z]+[0-9]+")
+#: Regions are inventoried concurrently: the writer inventory covers every
+#: Cloud Run region of the project (contract section 4), not only the target's.
+DATABASE_TARGET_INVENTORY_WORKERS = 8
+#: Cloud Run v2's allocation type for "send this share to the latest ready revision".
+_CLOUD_RUN_LATEST_TRAFFIC_TYPE = "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST"
 
 #: One read-only management-plane call: gcloud argv (without `gcloud`) to stdout.
 DatabaseTargetReadback = Callable[[tuple[str, ...]], str]
@@ -4711,7 +4718,7 @@ def _configured_target_request(env: Mapping[str, str]) -> dict[str, str]:
     parts = connection.split(":")
     if (
         not _SECRET_PROJECT_ID_PATTERN.fullmatch(project)
-        or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region)
+        or not _GCP_REGION_PATTERN.fullmatch(region)
         or len(parts) != 3
         or parts[0] != project
         or parts[1] != region
@@ -4922,6 +4929,146 @@ def _bounded_names(names: list[str]) -> str:
     return ",".join(shown) + (f" (+{more} more)" if more > 0 else "")
 
 
+def _inventory_incomplete(detail: str) -> DatabaseTargetError:
+    return DatabaseTargetError(
+        "database-target:cloud_run_writers", f"Cloud Run writer inventory is incomplete: {detail}"
+    )
+
+
+def _cloud_run_regions(
+    readback: DatabaseTargetReadback, *, project: str, target_region: str
+) -> list[str]:
+    """Every Cloud Run region of the project, read back explicitly.
+
+    `run services/jobs list` without `--region` falls back to the `run/region`
+    property when one is configured, so the inventory never relies on it and
+    lists each region by name instead.
+    """
+
+    rows = _readback_list(
+        readback, ("run", "regions", "list", f"--project={project}", "--format=json"), what="Cloud Run regions"
+    )
+    regions: list[str] = []
+    for row in rows:
+        region = row.get("locationId")
+        if region is None and isinstance(row.get("name"), str):
+            region = row["name"].rsplit("/", 1)[-1]
+        if not isinstance(region, str) or not _GCP_REGION_PATTERN.fullmatch(region):
+            raise _inventory_incomplete("a Cloud Run region row has no usable location id")
+        regions.append(region)
+    if target_region not in regions or len(set(regions)) != len(regions):
+        raise _inventory_incomplete("the Cloud Run region list omits the target region or repeats a region")
+    return sorted(regions)
+
+
+def _routed_revisions(service: Mapping[str, Any]) -> set[str]:
+    """Revisions a service serves traffic from or exposes through a tag.
+
+    Reads the observed and the declared traffic of the v1 (`status.traffic`,
+    `spec.traffic`) or v2 (`trafficStatuses`, `traffic`) dialect. A target
+    that carries a share or a tag but cannot be resolved to a revision name,
+    or a service without readable observed traffic, is refused rather than
+    taken to have no writer.
+    """
+
+    status = service.get("status")
+    if isinstance(status, Mapping):
+        spec = service.get("spec")
+        observed, declared = status.get("traffic"), spec.get("traffic") if isinstance(spec, Mapping) else None
+        latest, name_key = status.get("latestReadyRevisionName"), "revisionName"
+    else:
+        observed, declared = service.get("trafficStatuses"), service.get("traffic")
+        latest, name_key = service.get("latestReadyRevision"), "revision"
+    if not isinstance(observed, list) or not observed:
+        raise _inventory_incomplete("a Cloud Run service has no readable serving traffic")
+    revisions: set[str] = set()
+    for entries in (observed, declared):
+        if entries is None:
+            continue
+        if not isinstance(entries, list) or not all(isinstance(entry, Mapping) for entry in entries):
+            raise _inventory_incomplete("a Cloud Run service traffic block is malformed")
+        for entry in entries:
+            percent = entry.get("percent", 0)
+            if not isinstance(percent, int) or isinstance(percent, bool):
+                raise _inventory_incomplete("a Cloud Run service traffic share is malformed")
+            if not percent and not entry.get("tag"):
+                continue
+            revision = entry.get(name_key)
+            if not revision and (
+                entry.get("latestRevision") is True or entry.get("type") == _CLOUD_RUN_LATEST_TRAFFIC_TYPE
+            ):
+                revision = latest
+            if not isinstance(revision, str) or not revision.strip():
+                raise _inventory_incomplete("a Cloud Run service routes traffic to an unresolvable revision")
+            revisions.add(revision.rsplit("/", 1)[-1])
+    return revisions
+
+
+def _region_instance_writers(
+    readback: DatabaseTargetReadback, *, project: str, region: str, connection_name: str
+) -> list[str]:
+    """The Cloud Run services, jobs and running executions in one region that
+    can open a connection to the instance.
+
+    A service counts when its template or any revision it serves or tags
+    attaches the instance (each such revision is read back); a job when its
+    template does; an execution still running when its own snapshot does.
+    """
+
+    scope = (f"--project={project}", f"--region={region}", "--format=json")
+    writers: list[str] = []
+    for row in _readback_list(readback, ("run", "services", "list", *scope), what="Cloud Run services"):
+        name = _resource_name(row) or "<unnamed>"
+        if _attaches_instance(row, connection_name):
+            writers.append(f"services/{name}")
+            continue
+        for revision in sorted(_routed_revisions(row)):
+            revision_row = _readback_object(
+                readback, ("run", "revisions", "describe", revision, *scope), what="Cloud Run revision"
+            )
+            if _resource_name(revision_row) != revision:
+                raise _inventory_incomplete("a Cloud Run revision readback does not name the routed revision")
+            if _attaches_instance(revision_row, connection_name):
+                writers.append(f"services/{name}")
+                break
+    for row in _readback_list(readback, ("run", "jobs", "list", *scope), what="Cloud Run jobs"):
+        if _attaches_instance(row, connection_name):
+            writers.append(f"jobs/{_resource_name(row) or '<unnamed>'}")
+    for row in _readback_list(
+        readback, ("run", "jobs", "executions", "list", *scope), what="Cloud Run job executions"
+    ):
+        status = row.get("status")
+        completed = (status.get("completionTime") if isinstance(status, Mapping) else None) or row.get("completionTime")
+        if completed or not _attaches_instance(row, connection_name):
+            continue
+        metadata = row.get("metadata")
+        labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+        job = (labels.get("run.googleapis.com/job") if isinstance(labels, Mapping) else None) or row.get("job")
+        job = job.rsplit("/", 1)[-1] if isinstance(job, str) else ""
+        writers.append(f"jobs/{job or '<unnamed>'}/executions/{_resource_name(row) or '<unnamed>'}")
+    return writers
+
+
+def _cloud_run_instance_writers(
+    readback: DatabaseTargetReadback, *, project: str, region: str, connection_name: str
+) -> list[str]:
+    """Project-wide Cloud Run writer inventory; any unreadable part raises."""
+
+    regions = _cloud_run_regions(readback, project=project, target_region=region)
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(DATABASE_TARGET_INVENTORY_WORKERS, len(regions))
+    ) as pool:
+        per_region = list(
+            pool.map(
+                lambda name: _region_instance_writers(
+                    readback, project=project, region=name, connection_name=connection_name
+                ),
+                regions,
+            )
+        )
+    return sorted(writer for writers in per_region for writer in writers)
+
+
 def _expected_target_errors(
     target: Mapping[str, Any], digest: str, *, expected_target: Mapping[str, Any]
 ) -> list[str]:
@@ -5032,27 +5179,21 @@ def database_target_checks(
     except DatabaseTargetError as exc:
         checks.append(CheckResult(False, names[1], exc.detail))
 
-    # Writer inventory 1: every Cloud Run service/job attached to the instance.
+    # Writer inventory 1: every Cloud Run service/job/running execution in
+    # any region of the project that can connect to the instance.
     try:
-        foreign: list[str] = []
-        attached: list[str] = []
-        for kind in ("services", "jobs"):
-            rows = _readback_list(
-                readback,
-                (
-                    "run", kind, "list", f"--project={target['project_id']}",
-                    f"--region={target['region']}", "--format=json",
-                ),
-                what=f"Cloud Run {kind}",
-            )
-            for row in rows:
-                if not _attaches_instance(row, target["connection_name"]):
-                    continue
-                name = _resource_name(row)
-                attached.append(f"{kind}/{name or '<unnamed>'}")
-                if not name.startswith(PRODUCTION_WRITER_NAME_PREFIX):
-                    foreign.append(f"{kind}/{name or '<unnamed>'}")
-        report["cloud_run_writers"] = sorted(attached)
+        attached = _cloud_run_instance_writers(
+            readback,
+            project=target["project_id"],
+            region=target["region"],
+            connection_name=target["connection_name"],
+        )
+        foreign = [
+            writer
+            for writer in attached
+            if not writer.split("/", 2)[1].startswith(PRODUCTION_WRITER_NAME_PREFIX)
+        ]
+        report["cloud_run_writers"] = attached
         checks.append(
             CheckResult(
                 not foreign,
