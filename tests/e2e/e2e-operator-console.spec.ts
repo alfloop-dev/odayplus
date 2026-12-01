@@ -92,7 +92,7 @@ test("ODP-OC-PREVIEW-001 design-preview-only smoke mounts iframe prototype and S
   ).toBeVisible();
   await expect(
     page.locator('[data-screen-label="Store Ops 門市營運"]'),
-  ).toContainText("ISS-1024");
+  ).toHaveAttribute("data-selected-issue-id", "ISS-1024");
   await storeOpsRequestStarted;
   await page
     .getByRole("button", { exact: true, name: "完成 Triage" })
