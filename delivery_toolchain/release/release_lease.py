@@ -82,6 +82,29 @@ ACTION_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 LEASE_ID_PATTERN = re.compile(r"^lease-[0-9a-f]{32}$")
 NONCE_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 HEX_KEY_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+RUN_ID_PATTERN = re.compile(r"^[1-9][0-9]{0,18}$")
+DATABASE_TARGET_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+# A Supervisor-signed exception to the initial-release lineage rule, bound to
+# one incident (alfloop-dev/odayplus#1783): production consumed a lease for a
+# first release whose deploy never produced a usable baseline, so the recovery
+# first release has to be admitted over exactly that one consumed record. The
+# binding is signed with the rest of the lease, so a verifier can trust it only
+# after the signature verifies; the lineage reader in
+# ``check_runtime_admission`` decides what it skips. Only the two environments
+# that read production's lineage may carry it (staging and production share one
+# manifest, so the staging leg of the recovery needs the same binding).
+LINEAGE_RECOVERY_FIELD = "lineage_recovery"
+LINEAGE_RECOVERY_INCIDENT = "alfloop-dev/odayplus#1783"
+LINEAGE_RECOVERY_KEYS = (
+    "incident",
+    "superseded_lease_id",
+    "superseded_manifest_digest",
+    "superseded_run_id",
+    "database_target_digest",
+    "approval_id",
+)
+LINEAGE_RECOVERY_ENVIRONMENTS = ("staging", "production")
 
 # The bound identity of a lease. Every field is signed; none may be supplied by
 # the verifier at admission time.
@@ -102,6 +125,7 @@ LEASE_OPTIONAL_FIELDS = (
     "request_fingerprint",
     "approval_id",
     "approval_nonce_digest",
+    LINEAGE_RECOVERY_FIELD,
 )
 LEASE_FIELDS = LEASE_REQUIRED_FIELDS + LEASE_OPTIONAL_FIELDS
 
@@ -753,6 +777,7 @@ def build_lease(
     request_fingerprint: str | None = None,
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
+    lineage_recovery: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Mint one signed lease. Field validation only; no authorisation policy.
 
@@ -772,6 +797,7 @@ def build_lease(
         request_fingerprint=request_fingerprint,
         approval_id=approval_id,
         approval_nonce_digest=approval_nonce_digest,
+        lineage_recovery=lineage_recovery,
     )
     if errors:
         raise LeaseIssuanceError(errors)
@@ -797,6 +823,8 @@ def build_lease(
         lease["approval_id"] = approval_id
     if approval_nonce_digest is not None:
         lease["approval_nonce_digest"] = approval_nonce_digest
+    if lineage_recovery is not None:
+        lease[LINEAGE_RECOVERY_FIELD] = dict(lineage_recovery)
     lease["signature"] = sign_lease(lease, private_key=private_key)
     return lease
 
@@ -813,6 +841,7 @@ def _issuance_field_errors(
     request_fingerprint: str | None = None,
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
+    lineage_recovery: Any = None,
 ) -> list[str]:
     errors: list[str] = []
     if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
@@ -839,6 +868,61 @@ def _issuance_field_errors(
         errors.append("approval_id must be a non-empty string")
     if approval_nonce_digest is not None and (not isinstance(approval_nonce_digest, str) or not SHA256_DIGEST_PATTERN.fullmatch(approval_nonce_digest)):
         errors.append("approval_nonce_digest must be a sha256:<64 lowercase hex> digest")
+    if lineage_recovery is not None:
+        errors.extend(
+            lineage_recovery_errors(
+                lineage_recovery,
+                target_environment=target_environment,
+                label=LINEAGE_RECOVERY_FIELD,
+            )
+        )
+    return errors
+
+
+def lineage_recovery_errors(
+    value: Any, *, target_environment: Any, label: str = LINEAGE_RECOVERY_FIELD
+) -> list[str]:
+    """Return why *value* is not a well-formed lineage-recovery binding.
+
+    Shape only: exactly the six keys, the one incident this exception exists
+    for, and identifiers in the formats the lease store and Runtime Release use.
+    ``database_target_digest`` is opaque here (64 lowercase hex); its meaning
+    belongs to the database-target readback. Whether the binding matches a
+    consumed record is decided by the lineage reader at admission.
+    """
+
+    if not isinstance(value, dict):
+        return [f"{label} must be an object with exactly {list(LINEAGE_RECOVERY_KEYS)}"]
+    errors: list[str] = []
+    missing = [key for key in LINEAGE_RECOVERY_KEYS if key not in value]
+    unknown = sorted(str(key) for key in value if key not in LINEAGE_RECOVERY_KEYS)
+    if missing:
+        errors.append(f"{label} is missing {missing}")
+    if unknown:
+        errors.append(f"{label} carries unknown keys {unknown}")
+    if target_environment not in LINEAGE_RECOVERY_ENVIRONMENTS:
+        errors.append(
+            f"{label} is accepted only on a {list(LINEAGE_RECOVERY_ENVIRONMENTS)} lease, "
+            f"not {target_environment!r}"
+        )
+    if "incident" in value and value.get("incident") != LINEAGE_RECOVERY_INCIDENT:
+        errors.append(f"{label}.incident must be {LINEAGE_RECOVERY_INCIDENT!r}")
+    checks = (
+        ("superseded_lease_id", LEASE_ID_PATTERN, "lease-<32 lowercase hex>"),
+        ("superseded_manifest_digest", SHA256_DIGEST_PATTERN, "a sha256:<64 lowercase hex> digest"),
+        ("superseded_run_id", RUN_ID_PATTERN, "a positive GitHub Actions run id string"),
+        ("database_target_digest", DATABASE_TARGET_DIGEST_PATTERN, "64 lowercase hex"),
+    )
+    for key, pattern, expected in checks:
+        if key not in value:
+            continue
+        candidate = value.get(key)
+        if not isinstance(candidate, str) or not pattern.fullmatch(candidate):
+            errors.append(f"{label}.{key} must be {expected}")
+    if "approval_id" in value:
+        approval_id = value.get("approval_id")
+        if not isinstance(approval_id, str) or not approval_id.strip():
+            errors.append(f"{label}.approval_id must be a non-empty string")
     return errors
 
 
@@ -938,6 +1022,14 @@ def _field_format_errors(lease: dict[str, Any]) -> list[str]:
         errors.append("lease.approval_nonce_digest must be a sha256:<64 lowercase hex> digest")
     if "approval_id" in lease and (not isinstance(lease.get("approval_id"), str) or not str(lease.get("approval_id")).strip()):
         errors.append("lease.approval_id must be a non-empty string")
+    if LINEAGE_RECOVERY_FIELD in lease:
+        errors.extend(
+            lineage_recovery_errors(
+                lease.get(LINEAGE_RECOVERY_FIELD),
+                target_environment=lease.get("target_environment"),
+                label=f"lease.{LINEAGE_RECOVERY_FIELD}",
+            )
+        )
     return errors
 
 
@@ -1079,6 +1171,7 @@ def build_receipt(
         "request_fingerprint": document.get("request_fingerprint"),
         "approval_id": document.get("approval_id"),
         "approval_nonce_digest": document.get("approval_nonce_digest"),
+        LINEAGE_RECOVERY_FIELD: document.get(LINEAGE_RECOVERY_FIELD),
         "signature_key_id": (
             signature.get("key_id") if isinstance(signature, dict) else None
         ),
@@ -1202,6 +1295,10 @@ __all__ = [
     "DEFAULT_TTL_SECONDS",
     "LEASE_SCHEMA_VERSION",
     "LEASE_STATES",
+    "LINEAGE_RECOVERY_ENVIRONMENTS",
+    "LINEAGE_RECOVERY_FIELD",
+    "LINEAGE_RECOVERY_INCIDENT",
+    "LINEAGE_RECOVERY_KEYS",
     "MAX_TTL_SECONDS",
     "NOT_BEFORE_SKEW_SECONDS",
     "STATE_CONSUMED",
@@ -1223,6 +1320,7 @@ __all__ = [
     "load_private_key",
     "load_private_key_material",
     "load_public_key",
+    "lineage_recovery_errors",
     "load_public_key_material",
     "public_key_id",
     "sign_lease",

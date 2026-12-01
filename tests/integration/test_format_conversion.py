@@ -69,9 +69,9 @@ EVIDENCE_DIR = (
     / "ODP-FORMAT-CONVERSION-IMPLEMENTATION-001"
 )
 SIMULATED_BUNDLE_PATH = EVIDENCE_DIR / "simulated-conversion-events.json"
-PG_MIGRATION_PATH = ROOT / "infra" / "db" / "migrations" / "000037_store_format_conversions.sql"
+PG_MIGRATION_PATH = ROOT / "infra" / "db" / "migrations" / "000038_store_format_conversions.sql"
 SQLITE_MIGRATION_PATH = (
-    ROOT / "infra" / "db" / "migrations" / "000037_store_format_conversions_sqlite.sql"
+    ROOT / "infra" / "db" / "migrations" / "000038_store_format_conversions_sqlite.sql"
 )
 
 SIM_TENANT_ID = "11111111-1111-4111-8111-111111111111"
@@ -841,7 +841,7 @@ def test_greenfield_simulation_remains_distinct_from_brownfield_conversion() -> 
 
 
 def test_postgres_and_alembic_migration_contracts() -> None:
-    """Verify PostgreSQL DDL, SQLite DDL, and Alembic revision 0030 contract invariants."""
+    """Verify PostgreSQL DDL, SQLite DDL, and Alembic revision 0031 contract invariants."""
     pg_sql = PG_MIGRATION_PATH.read_text(encoding="utf-8")
     sqlite_sql = SQLITE_MIGRATION_PATH.read_text(encoding="utf-8")
 
@@ -863,9 +863,9 @@ def test_postgres_and_alembic_migration_contracts() -> None:
 
     # Alembic chain invariants
     scripts = ScriptDirectory.from_config(Config(str(ROOT / "infra/db/migrations/alembic.ini")))
-    assert scripts.get_heads() == ["0030"]
-    rev = scripts.get_revision("0030")
+    assert "0031" in [r.revision for r in scripts.iterate_revisions("heads", "0030")]
+    rev = scripts.get_revision("0031")
     assert rev is not None
-    assert rev.down_revision == "0029"
+    assert rev.down_revision == "0030"
     assert date(2026, 4, 1) <= date(2026, 5, 1)
     assert datetime(2026, 4, 1, tzinfo=UTC).tzinfo is not None

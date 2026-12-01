@@ -28,11 +28,11 @@
 | Application Service & Loader | `modules/site_economics/application/format_conversion.py` | `load_conversion_bundle()`, `FormatConversionService` (`ingest_event`, `ingest_events`, `load_and_ingest_bundle`, `simulate_event`, `summarize_store_conversions`). Simulated JSON bundles and future real H04 exports share the exact same production code path with zero hardcoded simulated defaults in code. |
 | Repository Interface | `modules/site_economics/infrastructure/repositories.py` | `FormatConversionRepository` and `InMemoryFormatConversionRepository` implementing primary (`event_id`) and conditional secondary (`(tenant_id, idempotency_key)` when non-null) deduplication. |
 | Durable SQL Repository | `shared/infrastructure/persistence/format_conversions.py` | `SqlFormatConversionRepository` supporting both PostgreSQL (`core.store_format_conversions`) and SQLite (`store_format_conversions`), enforcing store FK + tenant ownership, primary `event_id` replay deduplication, conditional secondary `idempotency_key` deduplication, and multi-tenant read isolation. |
-| PostgreSQL Migration | `infra/db/migrations/000037_store_format_conversions.sql` | Creates `core.store_format_conversions` with FK to `core.stores(store_id)` and `core.tenants(tenant_id)`, `UNIQUE (event_id)`, partial unique index `WHERE idempotency_key IS NOT NULL`, `CHECK` constraints (`from <> to`, non-empty `idempotency_key`, non-negative amounts), and nullable financial/ramp columns with no zero defaults. |
-| SQLite Migration | `infra/db/migrations/000037_store_format_conversions_sqlite.sql` | SQLite companion aligned with `000004_durable_product_domain.sql` and registered in `shared/infrastructure/persistence/engine.py` (`_SCHEMA_FILES`). |
-| Alembic Revision | `infra/db/migrations/versions/0030_store_format_conversions.py` | Alembic revision `0030` (`down_revision = "0029"`) with reversible `downgrade()` (`DROP TABLE IF EXISTS core.store_format_conversions`). |
+| PostgreSQL Migration | `infra/db/migrations/000038_store_format_conversions.sql` | Creates `core.store_format_conversions` with FK to `core.stores(store_id)` and `core.tenants(tenant_id)`, `UNIQUE (event_id)`, partial unique index `WHERE idempotency_key IS NOT NULL`, `CHECK` constraints (`from <> to`, non-empty `idempotency_key`, non-negative amounts), and nullable financial/ramp columns with no zero defaults. |
+| SQLite Migration | `infra/db/migrations/000038_store_format_conversions_sqlite.sql` | SQLite companion aligned with `000004_durable_product_domain.sql` and registered in `shared/infrastructure/persistence/engine.py` (`_SCHEMA_FILES`). |
+| Alembic Revision | `infra/db/migrations/versions/0031_store_format_conversions.py` | Alembic revision `0031` (`down_revision = "0030"`, after `0030_brand_transfer_observations`) with reversible `downgrade()` (`DROP TABLE IF EXISTS core.store_format_conversions`). |
 | Simulated Assumptions & Dataset | `docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-IMPLEMENTATION-001/SIMULATED_ASSUMPTIONS.md`, `simulated-conversion-events.json` | Explicit parameter table (parameter, assumed value, rationale, flag `SIMULATED`, real-data replacement path) and deterministic JSON bundle loaded through the production code path. |
-| Integration & Regression Tests | `tests/integration/test_format_conversion.py`, `tests/ops/test_migration_backfill.py` | End-to-end durable SQLite persistence + restart durability, controlled downtime sensitivity (Test 1), residual/disposal net-capex linearity (Test 2), replay idempotency (Test 3), R7 null/omitted secondary key preservation and empty-string rejection (Test 3b), missing-data unquantified checks (Test 4), format/FK/tenant boundaries, and Alembic revision `0030` reachability. |
+| Integration & Regression Tests | `tests/integration/test_format_conversion.py`, `tests/ops/test_migration_backfill.py` | End-to-end durable SQLite persistence + restart durability, controlled downtime sensitivity (Test 1), residual/disposal net-capex linearity (Test 2), replay idempotency (Test 3), R7 null/omitted secondary key preservation and empty-string rejection (Test 3b), missing-data unquantified checks (Test 4), format/FK/tenant boundaries, and Alembic revision `0031` reachability. |
 
 ---
 
@@ -41,8 +41,8 @@
 Reference: `docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-001/implementation-handoff.md` §4.1–§4.5 and `docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md` §4.2.
 
 - **§4.1 Persistence Layer**:
-  - [x] PostgreSQL migration `000037_store_format_conversions.sql` + Alembic `0030_store_format_conversions.py`
-  - [x] SQLite companion migration `000037_store_format_conversions_sqlite.sql` registered in `SqliteEngine._SCHEMA_FILES`
+  - [x] PostgreSQL migration `000038_store_format_conversions.sql` + Alembic `0031_store_format_conversions.py`
+  - [x] SQLite companion migration `000038_store_format_conversions_sqlite.sql` registered in `SqliteEngine._SCHEMA_FILES`
   - [x] FK constraint to `core.stores(store_id)` / `stores(store_id)` and `tenants(tenant_id)`
   - [x] Unique constraint on `event_id` + conditional partial unique index on `(tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL`
 - **§4.2 Domain Model**:
@@ -73,7 +73,7 @@ Reference: `docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-00
 
 1. **`modules/sitescore/` intentionally untouched**: Per `source-consumer-map.json`, SiteScore greenfield site selection does not consume brownfield conversion events pending a separate product decision; leaving `modules/sitescore/` untouched avoids conflating greenfield scoring with brownfield conversion and avoids contention with WP-30 (`BRAND_TRANSFER`).
 2. **Real H04 data not provided**: All end-to-end validation uses `SIMULATED` inputs from [SIMULATED_ASSUMPTIONS.md](SIMULATED_ASSUMPTIONS.md). Real ERP/Finance data replaces the JSON bundle through the exact same `load_conversion_bundle` / `FormatConversionService` path without code changes.
-3. **Live PostgreSQL & Production acceptance not run**: PostgreSQL DDL and Alembic revision `0030` are verified via static DDL assertions and Alembic `ScriptDirectory` / migration plan tests; live PostgreSQL execution and production rollout remain separate operational gates.
+3. **Live PostgreSQL & Production acceptance not run**: PostgreSQL DDL and Alembic revision `0031` are verified via static DDL assertions and Alembic `ScriptDirectory` / migration plan tests; live PostgreSQL execution and production rollout remain separate operational gates.
 4. **Named Human Sign-offs pending**: Product Owner, ML Risk, Store Operations Lead, Finance / Real Estate Lead, and formal business acceptance remain open with the human owner.
 
 ---

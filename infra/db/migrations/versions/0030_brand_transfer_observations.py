@@ -1,10 +1,10 @@
-"""Add canonical core.store_format_conversions event table.
+"""Persist brand-to-brand transfer observations with lineage and quality metadata.
 
 Revision ID: 0030
 Revises: 0029
-Create Date: 2026-12-01 07:00:00.000000
+Create Date: 2026-12-01
 
-Task: ODP-FORMAT-CONVERSION-IMPLEMENTATION-001
+Task: ODP-BRAND-TRANSFER-IMPLEMENTATION-001
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ depends_on = None
 def upgrade() -> None:
     sql = (
         Path(__file__).resolve().parents[1]
-        / "000037_store_format_conversions.sql"
+        / "000037_brand_transfer_observations.sql"
     ).read_text(encoding="utf-8")
     connection = op.get_bind()
     raw = getattr(connection, "connection", None)
@@ -35,4 +35,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute("DROP TABLE IF EXISTS core.store_format_conversions")
+    op.execute("DROP TABLE IF EXISTS core.brand_transfer_observations")

@@ -112,9 +112,11 @@ def test_site001_handback_document_and_governance_files_exist() -> None:
 
 def test_no_synthetic_wiring_in_sitescore_or_simulator() -> None:
     # 1. SiteScore scoring and application modules must not import or wire brand_transfer_view
+    #    or fall back to the synthetic 0.15 benchmark constant.
     sitescore_domain = REPO_ROOT / "modules" / "sitescore" / "domain" / "scoring.py"
     sitescore_text = sitescore_domain.read_text(encoding="utf-8")
-    assert "brand_transfer" not in sitescore_text.lower() or "not implemented" in sitescore_text.lower()
+    assert "brand_transfer_view" not in sitescore_text.lower()
+    assert "transfer_ratio = 0.15" not in sitescore_text.lower()
 
     # 2. site_economics simulator must not contain arbitrary unmodelled format conversion discounts.
     # Stage B (ODP-FORMAT-CONVERSION-IMPLEMENTATION-001) wires conversion economics only through the

@@ -223,6 +223,7 @@ def issue_release_lease(
     request_fingerprint: str | None = None,
     approval_id: str | None = None,
     approval_nonce_digest: str | None = None,
+    lineage_recovery: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Mint and durably record one lease, or raise `LeaseIssuanceError`.
 
@@ -263,6 +264,7 @@ def issue_release_lease(
         request_fingerprint=request_fingerprint,
         approval_id=approval_id,
         approval_nonce_digest=approval_nonce_digest,
+        lineage_recovery=lineage_recovery,
     )
     state_store.record_issued(lease, issued_by=ISSUER_NAME)
     return lease

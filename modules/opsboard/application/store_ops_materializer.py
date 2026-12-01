@@ -66,6 +66,13 @@ _LIGHT_SOURCES: dict[str, str | None] = {
     "margin": None,
 }
 
+_ALERT_LEVEL_LABELS = {
+    "red": "紅燈",
+    "orange": "橙燈",
+    "yellow": "黃燈",
+    "green": "綠燈",
+}
+
 _ALERT_TITLES = {
     "sitescore_gap": "預測營收低於選址預期",
     "data_quality_stale": "預測資料過期，告警信心降低",
@@ -153,16 +160,19 @@ def _alert_issue(alert: Any, store: Mapping[str, Any]) -> tuple[dict[str, Any], 
         if opened_dt is not None
         else opened_at
     )
-    policy_version = str(_value(alert, "policy_version", ""))
     issue_id = f"{_ISSUE_PREFIX}{alert_id}"
     evidence_id = f"{_EVIDENCE_PREFIX}{alert_id}"
+    level_label = _ALERT_LEVEL_LABELS.get(level, "異常")
+    reason_label = _ALERT_TITLES.get(reason)
+    title = reason_label or f"需求預測告警（{level_label}）"
     summary = (
-        f"ForecastOps alert {alert_id} is {level} "
-        f"(reason {reason or 'unspecified'}, policy {policy_version or 'unspecified'})."
+        f"需求燈號：{level_label}；原因：{reason_label}"
+        if reason_label
+        else f"需求燈號：{level_label}；已觸發營運預測告警，請檢視預測明細"
     )
     issue = {
         "id": issue_id,
-        "title": _ALERT_TITLES.get(reason, f"ForecastOps 告警：{reason or level}"),
+        "title": title,
         "storeId": store["id"],
         "storeName": store["name"],
         "status": "new",
@@ -181,7 +191,7 @@ def _alert_issue(alert: Any, store: Mapping[str, Any]) -> tuple[dict[str, Any], 
         "id": evidence_id,
         "issueId": issue_id,
         "kind": "forecastOps",
-        "title": "ForecastOps four-light alert",
+        "title": "需求四燈告警",
         "sourceLabel": "ForecastOps",
         "summary": summary,
         "polarity": "supporting",

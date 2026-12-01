@@ -2706,3 +2706,209 @@ def test_issuing_recovery_blocks_when_unrelated_active_lease_exists_alongside_cu
     assert task_after[bridge.ISSUANCE_FIELD]["state"] == "blocked"
     assert any("multiple conflicting" in err for err in task_after[bridge.ISSUANCE_FIELD]["receipt"]["errors"])
 
+
+
+# --------------------------------------------------------------------------
+# lineage_recovery (alfloop-dev/odayplus#1783): the Supervisor signs the
+# Human/Ops request's binding into the lease; it validates shape only.
+# --------------------------------------------------------------------------
+
+
+def _lineage_recovery(**overrides) -> dict:
+    binding = {
+        "incident": "alfloop-dev/odayplus#1783",
+        "superseded_lease_id": "lease-" + "a" * 32,
+        "superseded_manifest_digest": "sha256:" + "d" * 64,
+        "superseded_run_id": "33003734001",
+        "database_target_digest": "f" * 64,
+        "approval_id": "approval-20261201-1783",
+    }
+    binding.update(overrides)
+    return binding
+
+
+def _use_first_release(harness: dict, monkeypatch: pytest.MonkeyPatch, environment: str) -> None:
+    """Point the harness at a real sealed first-release manifest for *environment*."""
+
+    from tests.release.test_first_release_staging_production import SHA, first_release
+
+    monkeypatch.setenv("ODP_CLOUD_RUN_VPC_EGRESS", "ALL_TRAFFIC")
+    manifest = first_release()
+    stage, registry_env = {
+        "staging": ("dev-verified", "dev"),
+        "production": ("staging-verified", "staging"),
+    }[environment]
+    registry = _registry(manifest)
+    registry["release"].update(stage=stage, environment=registry_env, admission_target=environment)
+    for gate in registry["gates"]:
+        gate.update(stage=stage, environment=registry_env, admission_target=environment)
+    evidence = harness["root"] / "docs/evidence/gates"
+    (evidence / "RELEASE_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (evidence / "RELEASE_GATE_REGISTRY.json").write_text(json.dumps(registry), encoding="utf-8")
+    harness["manifest"] = manifest
+    harness["registry"] = registry
+    harness["request"].update(
+        candidate_sha=SHA,
+        manifest_digest=manifest["manifest_digest"],
+        target_environment=environment,
+    )
+
+
+def _set_request(harness: dict, request: dict) -> None:
+    current = _read_status(harness)
+    current["tasks"][1][bridge.REQUEST_FIELD] = request
+    harness["status_path"].write_text(json.dumps(current), encoding="utf-8")
+    harness["request"] = request
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_lineage_recovery_is_signed_into_the_issued_lease(
+    harness: dict, monkeypatch: pytest.MonkeyPatch, environment: str
+) -> None:
+    from delivery_toolchain.release.release_lease import signature_errors, verify_lease
+
+    _use_first_release(harness, monkeypatch, environment)
+    request = dict(harness["request"], lineage_recovery=_lineage_recovery())
+    _set_request(harness, request)
+    calls: list[dict] = []
+
+    assert _run(harness, lambda **kwargs: calls.append(kwargs))
+
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == "dispatched", record["receipt"].get("errors")
+    assert len(calls) == 1
+    lease = calls[0]["lease"]
+    assert lease["lineage_recovery"] == _lineage_recovery()
+    assert lease["target_environment"] == environment
+    public_key = harness["private_key"].public_key()
+    assert signature_errors(lease, public_key=public_key) == []
+    assert harness["store"].get(lease["lease_id"])["lease"]["lineage_recovery"] == _lineage_recovery()
+    # The binding is part of the request identity the lease is bound to.
+    without = {k: v for k, v in request.items() if k != "lineage_recovery"}
+    assert lease["request_fingerprint"] == bridge.request_fingerprint(TASK_ID, request)
+    assert lease["request_fingerprint"] != bridge.request_fingerprint(TASK_ID, without)
+    assert verify_lease(
+        lease,
+        public_key=public_key,
+        state_store=harness["store"],
+        expected_task_id=TASK_ID,
+        expected_candidate_sha=request["candidate_sha"],
+        expected_manifest_digest=request["manifest_digest"],
+        expected_environment=environment,
+        now=NOW + timedelta(seconds=1),
+    ) == []
+    # Tampering with the signed binding breaks the Supervisor signature.
+    tampered = copy.deepcopy(lease)
+    tampered["lineage_recovery"]["database_target_digest"] = "0" * 64
+    assert signature_errors(tampered, public_key=public_key) != []
+
+
+def test_a_first_release_request_without_lineage_recovery_issues_no_binding(
+    harness: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_first_release(harness, monkeypatch, "production")
+    _set_request(harness, dict(harness["request"]))
+    calls: list[dict] = []
+
+    assert _run(harness, lambda **kwargs: calls.append(kwargs))
+    assert len(calls) == 1
+    assert "lineage_recovery" not in calls[0]["lease"]
+
+
+@pytest.mark.parametrize(
+    "binding, environment",
+    [
+        pytest.param(_lineage_recovery(extra="x"), "production", id="unknown-key"),
+        pytest.param(
+            {k: v for k, v in _lineage_recovery().items() if k != "approval_id"},
+            "production",
+            id="missing-key",
+        ),
+        pytest.param(_lineage_recovery(incident="alfloop-dev/odayplus#1"), "production", id="wrong-incident"),
+        pytest.param(_lineage_recovery(superseded_lease_id="lease-1"), "production", id="bad-lease-id"),
+        pytest.param(
+            _lineage_recovery(superseded_manifest_digest="d" * 64), "production", id="bad-manifest-digest"
+        ),
+        pytest.param(_lineage_recovery(superseded_run_id="0"), "production", id="bad-run-id"),
+        pytest.param(
+            _lineage_recovery(database_target_digest="F" * 64), "production", id="uppercase-db-digest"
+        ),
+        pytest.param(_lineage_recovery(approval_id=" "), "production", id="blank-approval"),
+        pytest.param(_lineage_recovery(), "dev", id="dev-environment"),
+        pytest.param("not-an-object", "production", id="not-an-object"),
+        pytest.param(None, "staging", id="null"),
+    ],
+)
+def test_malformed_lineage_recovery_blocks_before_key_or_dispatch(
+    harness: dict, binding, environment: str
+) -> None:
+    request = dict(harness["request"], target_environment=environment, lineage_recovery=binding)
+    _set_request(harness, request)
+
+    assert _run(
+        harness,
+        lambda **_: pytest.fail("a malformed lineage_recovery must never dispatch"),
+        loader=lambda _: pytest.fail("a malformed lineage_recovery must stop before Secret Manager"),
+    )
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert "release_lease_request.lineage_recovery is invalid" in record["receipt"]["errors"]
+    assert harness["store"].list_records() == []
+
+
+def test_lineage_recovery_is_refused_for_a_manifest_that_is_not_a_first_release(harness: dict) -> None:
+    request = dict(harness["request"], target_environment="staging", lineage_recovery=_lineage_recovery())
+
+    errors = bridge._exact_binding_errors(request, harness["registry"], harness["manifest"])
+
+    assert any("initial-release manifest" in error for error in errors)
+    assert bridge._sanitize_errors(errors) == ["release_lease_request.lineage_recovery is invalid"]
+    plain = {k: v for k, v in request.items() if k != "lineage_recovery"}
+    assert bridge._exact_binding_errors(plain, harness["registry"], harness["manifest"]) == []
+
+
+def test_lease_ownership_requires_the_identical_lineage_recovery(harness: dict) -> None:
+    request = dict(harness["request"], target_environment="staging", lineage_recovery=_lineage_recovery())
+    fingerprint = bridge.request_fingerprint(TASK_ID, request)
+
+    def lease_with(binding) -> dict:
+        return build_lease(
+            task_id=TASK_ID,
+            release_id=harness["manifest"]["release_id"],
+            candidate_sha=request["candidate_sha"],
+            manifest_digest=request["manifest_digest"],
+            target_environment="staging",
+            allowed_action="deploy",
+            private_key=harness["private_key"],
+            issued_at=NOW,
+            request_fingerprint=fingerprint,
+            approval_id=request["approval_id"],
+            approval_nonce_digest=bridge._safe_digest(request["nonce"]),
+            lineage_recovery=binding,
+        )
+
+    assert bridge._has_exact_lease_ownership(lease_with(_lineage_recovery()), TASK_ID, request)
+    assert not bridge._has_exact_lease_ownership(
+        lease_with(_lineage_recovery(database_target_digest="0" * 64)), TASK_ID, request
+    )
+    assert not bridge._has_exact_lease_ownership(lease_with(None), TASK_ID, request)
+
+
+def test_request_fingerprint_is_unchanged_without_lineage_recovery(harness: dict) -> None:
+    request = harness["request"]
+    legacy = bridge._stable_digest(
+        {
+            "task_id": TASK_ID,
+            "approval_id": request["approval_id"],
+            "approval_nonce_digest": bridge._safe_digest(request["nonce"]),
+            "candidate_sha": request["candidate_sha"],
+            "manifest_digest": request["manifest_digest"],
+            "target_environment": request["target_environment"],
+            "action": request["action"],
+            "manifest_run_id": request["manifest_run_id"],
+        }
+    )
+    assert bridge.request_fingerprint(TASK_ID, request) == legacy
+    bound = dict(request, lineage_recovery=_lineage_recovery())
+    other = dict(request, lineage_recovery=_lineage_recovery(superseded_run_id="33003734002"))
+    assert len({legacy, bridge.request_fingerprint(TASK_ID, bound), bridge.request_fingerprint(TASK_ID, other)}) == 3
