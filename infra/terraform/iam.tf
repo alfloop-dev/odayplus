@@ -229,26 +229,30 @@ resource "google_service_account_iam_member" "github_deployer_sa_user_worker" {
   member             = "serviceAccount:${google_service_account.github_deployer.email}"
 }
 
-# --- Production github-deployer pre-migration Cloud SQL backup ---
+# --- Production github-deployer pre-migration Cloud SQL backup & target readback ---
 #
 # deploy-dev.yml takes an on-demand backup of GCP_CLOUD_SQL_INSTANCE and reads
 # it back SUCCESSFUL before production migrations (ODP-PROD-DEPLOY-SAFETY-001
-# README §4.1). roles/cloudsql.client carries none of these permissions and
+# README §4.1), and validate_cloud_run_live_deployment.py reads back the target
+# database and instance user inventory before backup, migration and traffic
+# switch (#1783 W1). roles/cloudsql.client carries none of these permissions and
 # roles/cloudsql.editor could also reconfigure the instance, so the deployer
-# gets exactly backups create/get/list plus instances.get (gcloud waits on the
-# operation through it). Production only.
+# gets only backups create/get/list plus read-only instances.get, databases.get
+# and users.list. Production only.
 resource "google_project_iam_custom_role" "production_deployer_sql_backup" {
   count = local.is_prod ? 1 : 0
 
   project     = var.project_id
   role_id     = "prodDeployerSqlBackup"
   title       = "Production deployer pre-migration Cloud SQL backup"
-  description = "deploy-dev.yml creates and reads back an on-demand Cloud SQL backup before production migrations"
+  description = "deploy-dev.yml creates and reads back an on-demand Cloud SQL backup and verifies the target database and user inventory before production migrations"
   permissions = [
     "cloudsql.backupRuns.create",
     "cloudsql.backupRuns.get",
     "cloudsql.backupRuns.list",
+    "cloudsql.databases.get",
     "cloudsql.instances.get",
+    "cloudsql.users.list",
   ]
   stage = "GA"
 }
@@ -377,6 +381,35 @@ locals {
       ]
       live = false
     }
+    stagingRestoreRehearsalList = {
+      title       = "Staging restore rehearsal SQL instance list"
+      description = "staging_lifecycle.py lists project Cloud SQL instance names to reject foreign oday-rst- rehearsal instances; Cloud SQL instances.list is project-scoped"
+      permissions = [
+        "cloudsql.instances.list",
+      ]
+      live = false
+    }
+    stagingRestoreRehearsalAb = {
+      title       = "Staging isolated A/B restore rehearsal"
+      description = "staging_lifecycle.py W3 isolated A->B backup/restore rehearsal and cleanup-restore-ab operate only on oday-rst- rehearsal instances and their backups"
+      permissions = [
+        "cloudsql.backupRuns.create",
+        "cloudsql.backupRuns.delete",
+        "cloudsql.backupRuns.get",
+        "cloudsql.backupRuns.list",
+        "cloudsql.instances.delete",
+        "cloudsql.instances.restoreBackup",
+      ]
+      live = false
+    }
+  } : {}
+
+  staging_deployer_custom_role_conditions = local.staging_deployer_enabled ? {
+    stagingRestoreRehearsalAb = {
+      title       = "staging-restore-rehearsal-ab-only"
+      description = "staging_lifecycle.py W3 isolated A->B restore rehearsal and cleanup-restore-ab touch only oday-rst- instances and backups"
+      expression  = "(resource.type == \"sqladmin.googleapis.com/Instance\" || resource.type == \"sqladmin.googleapis.com/BackupRun\") && resource.name.startsWith(\"projects/${var.project_id}/instances/oday-rst-\")"
+    }
   } : {}
 
   staging_deployer_predefined_roles = local.staging_deployer_enabled ? toset([
@@ -416,6 +449,15 @@ resource "google_project_iam_member" "staging_deployer_custom" {
   project = var.project_id
   role    = google_project_iam_custom_role.staging_deployer[each.key].name
   member  = local.staging_deployer_member
+
+  dynamic "condition" {
+    for_each = contains(keys(local.staging_deployer_custom_role_conditions), each.key) ? [local.staging_deployer_custom_role_conditions[each.key]] : []
+    content {
+      title       = condition.value.title
+      description = condition.value.description
+      expression  = condition.value.expression
+    }
+  }
 }
 
 resource "google_project_iam_member" "staging_deployer_predefined" {
