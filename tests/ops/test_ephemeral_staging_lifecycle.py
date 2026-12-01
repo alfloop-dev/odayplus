@@ -7529,3 +7529,624 @@ class StagingWebNegDetachBeforeDestroyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeRestoreCloudSql:
+    """A small simulated Cloud SQL behind the executor's ``_live_gcloud`` seam.
+
+    Each instance holds the synthetic fixture state that real SQL would see;
+    backups snapshot A, a restore copies the snapshot into B, and a CSV export
+    computes its row from the instance it actually ran on. Faults are opt-in.
+    """
+
+    def __init__(self, project_id: str, source: str, target: str) -> None:
+        import copy
+
+        self.copy = copy
+        self.project_id = project_id
+        self.source = source
+        self.target = target
+        self.listed = ["oday-staging-pg", source, target]
+        self.instances: dict[str, dict[str, Any]] = {
+            name: {
+                "name": name,
+                "project": project_id,
+                "region": "asia-east1",
+                "state": "RUNNABLE",
+                "instanceType": "CLOUD_SQL_INSTANCE",
+                "databaseVersion": "POSTGRES_16",
+                "createTime": "2026-12-01T02:00:00.000Z",
+                "settings": {
+                    "tier": "db-custom-4-15360",
+                    "availabilityType": "ZONAL",
+                    "dataDiskSizeGb": "100",
+                    "storageAutoResize": False,
+                    "edition": "ENTERPRISE",
+                    "deletionProtectionEnabled": False,
+                },
+            }
+            for name in (source, target)
+        }
+        self.data: dict[str, dict[str, Any]] = {source: {}, target: {}}
+        self.objects: dict[str, str] = {}
+        self.backups: dict[str, dict[str, Any]] = {}
+        self.operations: dict[str, dict[str, Any]] = {}
+        self.calls: list[list[str]] = []
+        # Faults.
+        self.operation_overrides: dict[str, dict[str, Any]] = {}
+        self.export_reads_from: dict[str, str] = {}
+        self.target_corruption: dict[str, Any] = {}
+        self.blank_output_for: set[str] = set()
+        self.blank_counts_for: set[str] = set()
+        self.exit_status_for: dict[str, int] = {}
+        self.timeout_for: set[str] = set()
+
+    @staticmethod
+    def flag(argv: Sequence[str], name: str) -> str:
+        prefix = f"--{name}="
+        return next(arg[len(prefix):] for arg in argv if arg.startswith(prefix))
+
+    def _operation(self, key: str, operation_type: str, target: str, **extra: Any) -> str:
+        name = f"op-{len(self.operations) + 1:04d}"
+        record = {
+            "name": name,
+            "status": "DONE",
+            "operationType": operation_type,
+            "targetId": target,
+            "targetProject": self.project_id,
+            **extra,
+        }
+        record.update(self.operation_overrides.get(key, {}))
+        self.operations[name] = record
+        return name
+
+    def _fail(self, key: str, argv: Sequence[str]) -> None:
+        import subprocess
+
+        from product_ops.deployment.staging_lifecycle import GcloudExitError
+
+        if key in self.exit_status_for:
+            raise GcloudExitError(
+                f"gcloud {' '.join(argv[:4])} failed with exit status {self.exit_status_for[key]}",
+                returncode=self.exit_status_for[key],
+            )
+        if key in self.timeout_for:
+            raise subprocess.TimeoutExpired(cmd=list(argv), timeout=1)
+
+    def _csv(self, instance: str, query: str) -> str:
+        import hashlib
+
+        state = self.data[instance]
+        marker = re.search(r"WHERE marker = '([^']+)'", query).group(1)
+        rows = [
+            (row, state["marker"], hashlib.sha256(f"{state['marker']}:{row}".encode()).hexdigest())
+            for row in range(1, state["rows"] + 1)
+        ]
+        if state.get("diverged"):
+            rows.append((state["rows"] + 1, state["marker"], "written-after-backup"))
+        if state.get("payload_tampered"):
+            rows[0] = (rows[0][0], rows[0][1], "tampered")
+        material = ",".join(f"{row}:{row_marker}:{payload}" for row, row_marker, payload in rows)
+        marker_rows = sum(1 for _, row_marker, _ in rows if row_marker == marker)
+        checksum = hashlib.sha256(material.encode()).hexdigest()
+        return f"{state['database']},{state['revision']},{marker_rows},{len(rows)},{checksum}"
+
+    def __call__(self, argv: Sequence[str], **_kwargs: Any) -> str:
+        argv = list(argv)
+        self.calls.append(argv)
+        if argv[0] == "iam":
+            return argv[3]
+        if argv[:2] == ["storage", "cp"]:
+            self.objects[argv[3]] = Path(argv[2]).read_text(encoding="utf-8")
+            return ""
+        if argv[:2] == ["storage", "cat"]:
+            role = "target" if "/target_readback-" in argv[2] else "source"
+            self._fail(f"cat_{role}", argv)
+            return "" if role in self.blank_output_for else self.objects[argv[2]]
+        if argv[:2] == ["storage", "rm"]:
+            return ""
+        if argv[:3] == ["sql", "instances", "list"]:
+            return "\n".join(self.listed)
+        if argv[:3] == ["sql", "instances", "describe"]:
+            return json.dumps(self.instances[argv[3]])
+        if argv[:3] == ["sql", "operations", "wait"]:
+            return ""
+        if argv[:3] == ["sql", "operations", "describe"]:
+            return json.dumps(self.operations[argv[3]])
+        if argv[:3] in (["sql", "export", "sql"], ["sql", "import", "sql"]) and argv[3] == "oday-staging-pg":
+            return ""  # The unchanged same-database drill.
+        if argv[:3] == ["sql", "databases", "create"]:
+            instance = self.flag(argv, "instance")
+            self.data[instance] = {"database": argv[3], "rows": 0, "revision": "", "marker": ""}
+            return self._operation("create_database", "CREATE_DATABASE", instance)
+        if argv[:3] == ["sql", "import", "sql"]:
+            instance, sql = argv[3], self.objects[argv[4]]
+            state = self.data[instance]
+            if "CREATE TABLE alembic_version" in sql:
+                state["revision"] = re.search(r"VALUES \('([^']+)'\)", sql).group(1)
+                state["marker"] = re.search(r"SELECT g, '([^']+)'", sql).group(1)
+                state["rows"] = int(re.search(r"generate_series\(1, (\d+)\)", sql).group(1))
+                return self._operation("seed_fixture", "IMPORT", instance)
+            state["diverged"] = True
+            return self._operation("diverge_source", "IMPORT", instance)
+        if argv[:3] == ["sql", "backups", "create"]:
+            instance = self.flag(argv, "instance")
+            backup_id = str(1700000000000 + len(self.backups))
+            self.backups[backup_id] = self.copy.deepcopy(self.data[instance])
+            return self._operation(
+                "backup", "BACKUP_VOLUME", instance, backupContext={"backupId": backup_id, "kind": "sql#backupContext"}
+            )
+        if argv[:3] == ["sql", "backups", "restore"]:
+            target = self.flag(argv, "restore-instance")
+            self.data[target] = {**self.copy.deepcopy(self.backups[argv[3]]), **self.target_corruption}
+            return self._operation("restore", "RESTORE_VOLUME", target)
+        if argv[:3] == ["sql", "export", "csv"]:
+            instance = argv[3]
+            role = "target" if instance == self.target else "source"
+            self._fail(f"export_{role}", argv)
+            query = self.flag(argv, "query")
+            ran_on = self.export_reads_from.get(role, instance)
+            csv_row = self._csv(ran_on, query)
+            if role in self.blank_counts_for:
+                parts = csv_row.split(",")
+                csv_row = ",".join([parts[0], parts[1], "", "", parts[4]])
+            self.objects[argv[4]] = csv_row
+            return self._operation(f"{role}_readback", "EXPORT", instance)
+        if argv[:3] in (["sql", "backups", "delete"], ["sql", "instances", "delete"]):
+            return ""
+        raise AssertionError(f"unexpected gcloud call {argv}")
+
+    def mutations(self) -> list[list[str]]:
+        return [
+            argv for argv in self.calls
+            if argv[0] == "sql" and argv[1:3] not in (
+                ["instances", "list"], ["instances", "describe"], ["operations", "wait"], ["operations", "describe"],
+            ) and "oday-staging-pg" not in argv
+        ]
+
+
+class StagingRestoreRehearsalABTests(unittest.TestCase):
+    """#1783 W3: isolated A->B restore proof inside backup_restore_drill."""
+
+    revision = "a1b2c3d4e5f6"
+    _valid_outputs = EphemeralStagingVerificationAndHoldTests._valid_outputs
+
+    def setUp(self) -> None:
+        from product_ops.deployment.staging_lifecycle import restore_rehearsal_ab_instances
+
+        self.release_id = "odp-20260824-001"
+        self.candidate_sha = "a" * 40
+        self.manifest_digest = "sha256:" + "b" * 64
+        self.project_id = "oday-staging-proj"
+        self.now = datetime(2026, 8, 27, 6, 0, 0, tzinfo=UTC)
+        self.source, self.target = restore_rehearsal_ab_instances(self.release_id)
+        self.cloud = _FakeRestoreCloudSql(self.project_id, self.source, self.target)
+        self.context = {
+            "release_id": self.release_id,
+            "candidate_sha": self.candidate_sha,
+            "manifest_digest": self.manifest_digest,
+        }
+
+    def run_drill(self, *, revision: str | None = None, context: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        from unittest.mock import patch
+
+        from product_ops.deployment.staging_lifecycle import make_live_rehearsal_executor
+
+        outputs = self._valid_outputs()
+        with patch("product_ops.deployment.staging_lifecycle._live_gcloud", side_effect=self.cloud):
+            executor = make_live_rehearsal_executor(
+                outputs,
+                project_id=self.project_id,
+                region="asia-east1",
+                operator_identity=outputs["staging_runtime_service_account"],
+                cloud_sql_instance=f"{self.project_id}:asia-east1:oday-staging-pg",
+                restore_ab_alembic_revision=self.revision if revision is None else revision,
+            )
+            return executor("backup_restore_drill", self.context if context is None else context)
+
+    def assert_failed(self, result: Mapping[str, Any], fragment: str) -> Mapping[str, Any]:
+        self.assertFalse(result["success"], result.get("detail"))
+        self.assertEqual(result["status"], "failed")
+        self.assertIn(fragment, result["detail"])
+        proof = result["restore_ab"]
+        self.assertEqual(proof["status"], "failed")
+        self.assertNotIn("binding_sha256", proof)
+        return proof
+
+    def test_instance_names_are_release_bound_and_distinct(self) -> None:
+        from product_ops.deployment.staging_lifecycle import restore_rehearsal_ab_instances
+
+        self.assertEqual(self.source, f"oday-rst-{compute_release_hash(self.release_id)}-a")
+        self.assertEqual(self.target, f"oday-rst-{compute_release_hash(self.release_id)}-b")
+        self.assertNotIn(self.source, restore_rehearsal_ab_instances("odp-20260824-002"))
+
+    def test_a_to_b_restore_passes_with_real_sql_on_b_bound_to_every_id(self) -> None:
+        import hashlib
+
+        from product_ops.deployment.staging_lifecycle import (
+            restore_ab_expected,
+            restore_ab_readback_sql,
+        )
+
+        result = self.run_drill()
+
+        self.assertTrue(result["success"], result.get("detail"))
+        # The existing same-database drill still ran first, unchanged.
+        self.assertEqual(result["restore"], "succeeded")
+        self.assertIn("/database.sql", result["backup_uri"])
+        proof = result["restore_ab"]
+        self.assertEqual(proof["status"], "verified")
+        self.assertEqual(
+            [entry["step"] for entry in proof["operations"]],
+            ["create_database", "seed_fixture", "source_readback", "backup", "diverge_source", "restore", "target_readback"],
+        )
+        self.assertTrue(all(entry["status"] == "DONE" for entry in proof["operations"]))
+        self.assertEqual((proof["source_instance"], proof["target_instance"]), (self.source, self.target))
+        self.assertEqual((proof["candidate_sha"], proof["manifest_digest"]), (self.candidate_sha, self.manifest_digest))
+        expected = restore_ab_expected(proof["marker"], self.revision)
+        sql_sha = hashlib.sha256(restore_ab_readback_sql(proof["marker"]).encode()).hexdigest()
+        for role, instance in (("source", self.source), ("target", self.target)):
+            readback = proof[f"{role}_readback"]
+            self.assertEqual(readback["instance"], instance)
+            self.assertEqual(readback["exit_code"], 0)
+            self.assertFalse(readback["timed_out"])
+            self.assertEqual(readback["timeout_seconds"], 600)
+            self.assertEqual(readback["sql_sha256"], sql_sha)
+            self.assertRegex(readback["output_sha256"], r"^[0-9a-f]{64}$")
+            self.assertTrue(readback["started_at"].endswith("Z") and readback["ended_at"].endswith("Z"))
+            self.assertEqual({key: readback["result"][key] for key in expected}, expected)
+        # The restore came from A's on-demand backup into B, nothing else.
+        restore_argv = next(argv for argv in self.cloud.calls if argv[1:3] == ["backups", "restore"])
+        self.assertEqual(restore_argv[3], proof["backup_id"])
+        self.assertIn(f"--restore-instance={self.target}", restore_argv)
+        self.assertIn(f"--backup-instance={self.source}", restore_argv)
+        self.assertEqual(
+            proof["cleanup"],
+            [
+                {"kind": "sql_backup", "instance": self.source, "backup_id": proof["backup_id"]},
+                {"kind": "sql_instance", "name": self.source},
+                {"kind": "sql_instance", "name": self.target},
+            ],
+        )
+        self.assertRegex(proof["binding_sha256"], r"^[0-9a-f]{64}$")
+        # No mutation outside A/B (the staging instance only for its own drill).
+        for argv in self.cloud.mutations():
+            self.assertTrue(
+                any(name in " ".join(argv) for name in (self.source, self.target)), argv
+            )
+
+    def test_without_the_ab_revision_the_same_database_drill_is_unchanged(self) -> None:
+        result = self.run_drill(revision="")
+
+        self.assertEqual(
+            result,
+            {
+                "success": True,
+                "backup_uri": f"gs://{self._valid_outputs()['staging_data_bucket']}/rehearsal/{self.release_id}/database.sql",
+                "restore": "succeeded",
+                "secret_values_redacted": True,
+            },
+        )
+        self.assertFalse(self.cloud.mutations())
+        self.assertFalse([argv for argv in self.cloud.calls if argv[1:3] == ["instances", "list"]])
+
+    def test_malformed_revision_is_refused_before_any_call(self) -> None:
+        from unittest.mock import patch
+
+        from product_ops.deployment.staging_lifecycle import make_live_rehearsal_executor
+
+        outputs = self._valid_outputs()
+        with patch("product_ops.deployment.staging_lifecycle._live_gcloud") as cloud:
+            with self.assertRaisesRegex(ValueError, "Alembic revision"):
+                make_live_rehearsal_executor(
+                    outputs,
+                    project_id=self.project_id,
+                    region="asia-east1",
+                    operator_identity=outputs["staging_runtime_service_account"],
+                    cloud_sql_instance=f"{self.project_id}:asia-east1:oday-staging-pg",
+                    restore_ab_alembic_revision="x'; DROP TABLE t; --",
+                )
+            cloud.assert_not_called()
+
+    def test_operation_done_but_zero_sql_output_fails(self) -> None:
+        self.cloud.blank_output_for.add("target")
+        proof = self.assert_failed(self.run_drill(), "target_readback: SQL returned 0 rows")
+        self.assertEqual(proof["target_readback"]["output_sha256"], "")
+
+    def test_restore_done_with_no_sql_executed_on_b_fails(self) -> None:
+        from product_ops.deployment.staging_lifecycle import restore_ab_proof_errors
+
+        self.assertTrue(self.run_drill()["success"])
+        proof = dict(self.run_drill()["restore_ab"])
+        del proof["target_readback"]
+        proof["operations"] = [entry for entry in proof["operations"] if entry["step"] != "target_readback"]
+        errors = restore_ab_proof_errors(
+            proof, release_id=self.release_id, project_id=self.project_id, alembic_revision=self.revision
+        )
+        self.assertIn("target_readback: no SQL was executed", errors)
+        self.assertIn("target_readback: expected exactly one operation readback, found 0", errors)
+
+    def test_empty_counts_fail(self) -> None:
+        self.cloud.blank_counts_for.add("target")
+        proof = self.assert_failed(self.run_drill(), "target_readback: marker_rows is empty")
+        self.assertIn("target_readback: row_count is empty", self.run_drill()["detail"])
+        self.assertIsNone(proof["target_readback"]["result"]["row_count"])
+
+    def test_query_that_ran_against_a_fails(self) -> None:
+        # The export operation itself reports A as its target.
+        self.cloud.operation_overrides["target_readback"] = {"targetId": self.source}
+        self.assert_failed(self.run_drill(), f"on {self.source}; expected DONE/EXPORT on {self.target}")
+        # Or B's "result" is really A's live data: A has the post-backup row.
+        self.cloud = _FakeRestoreCloudSql(self.project_id, self.source, self.target)
+        self.cloud.export_reads_from["target"] = self.source
+        self.assert_failed(self.run_drill(), "target_readback: row_count is 65, expected 64")
+
+    def test_non_zero_exit_fails_with_the_real_exit_code(self) -> None:
+        self.cloud.exit_status_for["export_target"] = 3
+        proof = self.assert_failed(self.run_drill(), "exit status 3")
+        self.assertEqual(proof["target_readback"]["exit_code"], 3)
+        self.assertNotIn("output_sha256", proof["target_readback"])
+
+    def test_timeout_fails(self) -> None:
+        self.cloud.timeout_for.add("cat_target")
+        proof = self.assert_failed(self.run_drill(), "TimeoutExpired")
+        self.assertTrue(proof["target_readback"]["timed_out"])
+
+    def test_missing_hashes_fail(self) -> None:
+        from product_ops.deployment.staging_lifecycle import restore_ab_proof_errors
+
+        passed = self.run_drill()["restore_ab"]
+        for field, message in (
+            ("output_sha256", "target_readback: SQL output hash is missing"),
+            ("sql_sha256", "target_readback: SQL hash is missing or is not the readback SQL"),
+        ):
+            proof = json.loads(json.dumps(passed))
+            del proof["target_readback"][field]
+            self.assertIn(
+                message,
+                restore_ab_proof_errors(
+                    proof, release_id=self.release_id, project_id=self.project_id, alembic_revision=self.revision
+                ),
+            )
+
+    def test_marker_checksum_and_revision_mismatches_fail(self) -> None:
+        for corruption, message in (
+            ({"marker": "odp-rst-00000000-0000000000000000"}, "target_readback: marker_rows is"),
+            ({"payload_tampered": True}, "target_readback: checksum is"),
+            ({"revision": "f0f0f0f0f0f0"}, "target_readback: alembic_revision is 'f0f0f0f0f0f0'"),
+            ({"database": "postgres"}, "target_readback: database is 'postgres'"),
+        ):
+            with self.subTest(corruption=corruption):
+                self.cloud = _FakeRestoreCloudSql(self.project_id, self.source, self.target)
+                self.cloud.target_corruption = corruption
+                self.assert_failed(self.run_drill(), message)
+
+    def test_operation_readback_not_done_or_errored_fails(self) -> None:
+        for override, message in (
+            ({"status": "RUNNING"}, "restore: operation op-0006 reads back RUNNING/RESTORE_VOLUME"),
+            ({"error": {"errors": [{"code": "X"}]}}, "with an error"),
+            ({"targetProject": "oday-prod"}, "expected DONE/RESTORE_VOLUME"),
+        ):
+            with self.subTest(override=override):
+                self.cloud = _FakeRestoreCloudSql(self.project_id, self.source, self.target)
+                self.cloud.operation_overrides["restore"] = override
+                proof = self.assert_failed(self.run_drill(), message)
+                self.assertNotIn("target_readback", proof)
+
+    def test_proof_without_manifest_binding_fails(self) -> None:
+        self.assert_failed(self.run_drill(context={"candidate_sha": self.candidate_sha}), "manifest digest")
+        self.assertFalse(self.cloud.mutations())
+
+    def test_instance_envelope_violations_fail_before_any_mutation(self) -> None:
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("availabilityType", {"settings.availabilityType": "REGIONAL"}, "only ZONAL"),
+            ("tier", {"settings.tier": "db-custom-8-30720"}, "exceeds 4 vCPU"),
+            ("memory", {"settings.tier": "db-custom-4-16384"}, "exceeds 4 vCPU"),
+            ("shared", {"settings.tier": "db-perf-optimized-N-8"}, "not a db-custom"),
+            ("disk", {"settings.dataDiskSizeGb": "200"}, "at most 100 GB"),
+            ("autoresize", {"settings.storageAutoResize": True, "settings.storageAutoResizeLimit": "0"}, "auto-resize"),
+            ("replica", {"replicaNames": ["oday-rst-replica"]}, "replicas are not allowed"),
+            ("read replica", {"instanceType": "READ_REPLICA_INSTANCE"}, "replicas are not allowed"),
+            ("protection", {"settings.deletionProtectionEnabled": True}, "deletion protection"),
+            ("final backup", {"settings.finalBackupConfig": {"enabled": True, "retentionDays": 30}}, "final backup"),
+            ("plus", {"settings.edition": "ENTERPRISE_PLUS"}, "only ENTERPRISE"),
+            ("project", {"project": "odayplus-prod-20260826"}, "project is"),
+            ("stopped", {"state": "STOPPED"}, "expected 'RUNNABLE'"),
+        ]
+        for label, changes, message in cases:
+            for role in ("source", "target"):
+                with self.subTest(case=label, role=role):
+                    self.cloud = _FakeRestoreCloudSql(self.project_id, self.source, self.target)
+                    payload = self.cloud.instances[self.source if role == "source" else self.target]
+                    for path, value in changes.items():
+                        holder = payload
+                        *parents, leaf = path.split(".")
+                        for parent in parents:
+                            holder = holder[parent]
+                        holder[leaf] = value
+                    self.assert_failed(self.run_drill(), message)
+                    self.assertFalse(self.cloud.mutations())
+
+    def test_more_than_two_rehearsal_instances_fail_before_any_mutation(self) -> None:
+        from product_ops.deployment.staging_lifecycle import restore_rehearsal_ab_instances
+
+        self.cloud.listed.append(restore_rehearsal_ab_instances("odp-20260824-002")[0])
+        self.assert_failed(self.run_drill(), "at most the two A/B instances")
+        self.assertFalse(self.cloud.mutations())
+
+    def test_verify_receipt_carries_the_ab_proof_and_failure(self) -> None:
+        from product_ops.deployment.staging_lifecycle import verify_ephemeral_staging
+
+        passed = self.run_drill()
+        self.cloud = _FakeRestoreCloudSql(self.project_id, self.source, self.target)
+        self.cloud.target_corruption = {"payload_tampered": True}
+        failed = self.run_drill()
+        for result, success in ((passed, True), (failed, False)):
+            receipt = verify_ephemeral_staging(
+                release_id=self.release_id,
+                candidate_sha=self.candidate_sha,
+                manifest_digest=self.manifest_digest,
+                project_id=self.project_id,
+                dry_run=True,
+                stage_executor=lambda stage, _context, result=result: (
+                    result if stage == "backup_restore_drill" else {"success": True}
+                ),
+                now=self.now,
+            )
+            self.assertEqual(receipt.success, success)
+            stage = next(item for item in receipt.resources if item["stage"] == "backup_restore_drill")
+            self.assertEqual(stage["success"], success)
+            self.assertEqual(stage["proof"]["restore_ab"], result["restore_ab"])
+
+    def _verify_receipt(self, proof: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "action": "verify",
+            "release_id": self.release_id,
+            "candidate_sha": self.candidate_sha,
+            "manifest_digest_prefix": "b" * 16,
+            "resources": [
+                {"stage": "db_expand_migration", "proof": {}},
+                {"stage": "backup_restore_drill", "proof": {"restore_ab": proof}},
+            ],
+        }
+
+    def run_cleanup(self, receipt: Mapping[str, Any], *, dry_run: bool, release_id: str | None = None) -> Any:
+        from unittest.mock import patch
+
+        from product_ops.deployment.staging_lifecycle import cleanup_restore_rehearsal_ab
+
+        with patch("product_ops.deployment.staging_lifecycle._live_gcloud", side_effect=self.cloud):
+            return cleanup_restore_rehearsal_ab(
+                receipt,
+                release_id=release_id or self.release_id,
+                project_id=self.project_id,
+                dry_run=dry_run,
+                now=self.now,
+            )
+
+    def test_cleanup_deletes_exactly_the_backup_then_the_two_instances(self) -> None:
+        proof = self.run_drill()["restore_ab"]
+        self.cloud.calls.clear()
+        planned = self.run_cleanup(self._verify_receipt(proof), dry_run=True)
+        self.assertTrue(planned.success, planned.errors)
+        self.assertEqual([item["status"] for item in planned.resources], ["planned"] * 3)
+        self.assertFalse(self.cloud.calls)
+
+        receipt = self.run_cleanup(self._verify_receipt(proof), dry_run=False)
+        self.assertTrue(receipt.success, receipt.errors)
+        self.assertEqual(
+            [argv[:4] for argv in self.cloud.calls],
+            [
+                ["sql", "backups", "delete", proof["backup_id"]],
+                ["sql", "instances", "delete", self.source],
+                ["sql", "instances", "delete", self.target],
+            ],
+        )
+        self.assertIn(f"--instance={self.source}", self.cloud.calls[0])
+        self.assertEqual(receipt.metadata["allowlist"], [self.source, self.target])
+
+    def test_cleanup_refuses_any_name_outside_the_exact_allowlist(self) -> None:
+        from product_ops.deployment.staging_lifecycle import restore_rehearsal_ab_instances
+
+        passed = self.run_drill()["restore_ab"]
+        other_a, other_b = restore_rehearsal_ab_instances("odp-20260824-002")
+        foreign_entries = [
+            {"kind": "sql_instance", "name": "oday-prod-foundation-sql"},
+            {"kind": "sql_database", "instance": "oday-prod-foundation-sql", "name": "oday"},
+            {"kind": "sql_instance", "name": "oday"},
+            {"kind": "sql_instance", "name": "oday-staging-pg"},
+            {"kind": "sql_instance", "name": other_a},
+            {"kind": "sql_instance", "name": other_b},
+            {"kind": "sql_backup", "instance": self.target, "backup_id": "1"},
+            {"kind": "sql_backup", "instance": "oday-prod-foundation-sql", "backup_id": "1"},
+            {"kind": "sql_backup", "instance": self.source, "backup_id": "all"},
+            {"kind": "sql_instance", "name": self.source, "project": "odayplus-prod-20260826"},
+            "oday-staging-pg",
+        ]
+        for entry in foreign_entries:
+            with self.subTest(entry=entry):
+                proof = json.loads(json.dumps(passed))
+                proof["cleanup"].append(entry)
+                self.cloud.calls.clear()
+                receipt = self.run_cleanup(self._verify_receipt(proof), dry_run=False)
+                self.assertFalse(receipt.success)
+                self.assertIn("outside the exact A/B allowlist refused", " ".join(receipt.errors))
+                self.assertEqual(receipt.resources, [])
+                self.assertFalse(self.cloud.calls)
+
+    def test_cleanup_refuses_another_release_or_project_or_a_missing_plan(self) -> None:
+        passed = self.run_drill()["restore_ab"]
+        self.cloud.calls.clear()
+        cases = [
+            (self._verify_receipt(passed), "odp-20260824-002", "verify receipt"),
+            ({**self._verify_receipt(passed), "action": "create"}, None, "verify receipt"),
+            ({**self._verify_receipt(passed), "resources": []}, None, "no A/B restore cleanup plan"),
+            (self._verify_receipt({**passed, "project_id": "odayplus-prod-20260826"}), None, "exact A/B allowlist"),
+            (self._verify_receipt({**passed, "target_instance": "oday-staging-pg"}), None, "exact A/B allowlist"),
+            (self._verify_receipt({**passed, "cleanup": []}), None, "plan is empty"),
+        ]
+        for receipt_input, release_id, message in cases:
+            with self.subTest(message=message, release_id=release_id):
+                receipt = self.run_cleanup(receipt_input, dry_run=False, release_id=release_id)
+                self.assertFalse(receipt.success)
+                self.assertIn(message, " ".join(receipt.errors))
+                self.assertFalse(self.cloud.calls)
+
+    def test_cleanup_stops_at_the_first_failed_deletion(self) -> None:
+        from product_ops.deployment.staging_lifecycle import GcloudExitError
+
+        proof = self.run_drill()["restore_ab"]
+        self.cloud.calls.clear()
+        original = self.cloud.__call__
+
+        def failing(argv: Sequence[str], **kwargs: Any) -> str:
+            if list(argv[:3]) == ["sql", "instances", "delete"]:
+                self.cloud.calls.append(list(argv))
+                raise GcloudExitError("gcloud sql instances delete failed with exit status 1", returncode=1)
+            return original(argv, **kwargs)
+
+        from unittest.mock import patch
+
+        from product_ops.deployment.staging_lifecycle import cleanup_restore_rehearsal_ab
+
+        with patch("product_ops.deployment.staging_lifecycle._live_gcloud", side_effect=failing):
+            receipt = cleanup_restore_rehearsal_ab(
+                self._verify_receipt(proof), release_id=self.release_id, project_id=self.project_id, dry_run=False
+            )
+        self.assertFalse(receipt.success)
+        self.assertEqual([item["kind"] for item in receipt.resources], ["sql_backup"])
+        self.assertEqual(len([argv for argv in self.cloud.calls if argv[1:3] == ["instances", "delete"]]), 1)
+
+    def test_cleanup_cli_validates_the_receipt_plan_in_dry_run(self) -> None:
+        proof = self.run_drill()["restore_ab"]
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt_path = Path(tmp) / "verify.json"
+            out_path = Path(tmp) / "cleanup.json"
+            receipt_path.write_text(json.dumps(self._verify_receipt(proof)), encoding="utf-8")
+            code = main([
+                "cleanup-restore-ab",
+                "--release-id", self.release_id,
+                "--project-id", self.project_id,
+                "--verify-receipt", str(receipt_path),
+                "--dry-run",
+                "--receipt", str(out_path),
+            ])
+            written = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(written["action"], "cleanup-restore-ab")
+        self.assertEqual([item["status"] for item in written["resources"]], ["planned"] * 3)
+
+    def test_verify_cli_passes_the_ab_revision_to_the_executor(self) -> None:
+        from product_ops.deployment.staging_lifecycle import parse_args
+
+        args = parse_args([
+            "verify", "--release-id", self.release_id, "--candidate-sha", self.candidate_sha,
+            "--manifest-digest", self.manifest_digest, "--project-id", self.project_id,
+            "--release-profile", "core-ops", "--restore-ab-alembic-revision", self.revision,
+        ])
+        self.assertEqual(args.restore_ab_alembic_revision, self.revision)
+        self.assertEqual(parse_args([
+            "verify", "--release-id", self.release_id, "--candidate-sha", self.candidate_sha,
+            "--manifest-digest", self.manifest_digest, "--project-id", self.project_id,
+            "--release-profile", "core-ops",
+        ]).restore_ab_alembic_revision, "")

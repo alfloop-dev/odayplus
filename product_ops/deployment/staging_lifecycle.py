@@ -24,15 +24,18 @@ Key Guarantees:
 from __future__ import annotations
 
 import argparse
+import csv
 import dataclasses
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -2886,6 +2889,14 @@ REHEARSAL_STAGE_NAMES: tuple[str, ...] = (
 )
 
 
+class GcloudExitError(RuntimeError):
+    """A live gcloud command exited non-zero; ``returncode`` is its real exit status."""
+
+    def __init__(self, message: str, *, returncode: int) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+
+
 def _live_gcloud(
     args: Sequence[str],
     *,
@@ -2904,9 +2915,10 @@ def _live_gcloud(
         env=os.environ.copy(),
     )
     if process.returncode != 0:
-        raise RuntimeError(
+        raise GcloudExitError(
             f"gcloud {' '.join(str(arg) for arg in args[:4])} failed "
-            f"with exit status {process.returncode}"
+            f"with exit status {process.returncode}",
+            returncode=process.returncode,
         )
     return process.stdout.strip() if capture_output else ""
 
@@ -3710,6 +3722,382 @@ def _load_live_state_for_release(
     return marker, inventory, errors
 
 
+# --- Isolated A->B backup/restore rehearsal (#1783 W3) ---
+#
+# The staging drill restores the release database into itself, which is not
+# an independent restore. The A/B mode of the same stage adds that proof: a
+# synthetic fixture with a unique marker in a fresh source instance A, an
+# on-demand backup of A, a restore of that backup into a different fresh
+# instance B and real SQL on B compared with what was written to A. The two
+# instances are created by the operator outside this module; their names are
+# derived from the release id, so the stage and its cleanup accept exactly
+# these two and nothing else -- no old database, other release or staging
+# foundation instance can be restored over or deleted.
+
+RESTORE_AB_SCHEMA = "odp.restore_rehearsal_ab.v1"
+RESTORE_AB_INSTANCE_PREFIX = "oday-rst-"
+RESTORE_AB_DATABASE = "odp_restore_ab"
+RESTORE_AB_FIXTURE_TABLE = "odp_restore_fixture"
+RESTORE_AB_FIXTURE_ROWS = 64
+RESTORE_AB_MAX_VCPU = 4
+RESTORE_AB_MAX_MEMORY_MIB = 15 * 1024
+RESTORE_AB_MAX_DISK_GB = 100
+RESTORE_AB_OPERATION_TIMEOUT_SECONDS = 1800
+RESTORE_AB_SQL_TIMEOUT_SECONDS = 600
+ALEMBIC_REVISION_PATTERN = re.compile(r"^[0-9A-Za-z_]{1,32}$")
+_RESTORE_AB_TIER_PATTERN = re.compile(r"^db-custom-(\d+)-(\d+)$")
+_SQL_OPERATION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
+_SQL_BACKUP_ID_PATTERN = re.compile(r"^[0-9]{1,20}$")
+_SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+# (step, Cloud SQL operationType, instance role) in execution order. Every
+# step must read back DONE, without error, on exactly its own instance.
+RESTORE_AB_STEPS: tuple[tuple[str, str, str], ...] = (
+    ("create_database", "CREATE_DATABASE", "source"),
+    ("seed_fixture", "IMPORT", "source"),
+    ("source_readback", "EXPORT", "source"),
+    ("backup", "BACKUP_VOLUME", "source"),
+    # A row written to A after the backup: a readback that reached A instead
+    # of the restored B counts one row too many.
+    ("diverge_source", "IMPORT", "source"),
+    ("restore", "RESTORE_VOLUME", "target"),
+    ("target_readback", "EXPORT", "target"),
+)
+
+
+def restore_rehearsal_ab_instances(release_id: str) -> tuple[str, str]:
+    """Return the only source (A) and target (B) instance names for a release."""
+
+    rel_hash = compute_release_hash(release_id)
+    return (
+        f"{RESTORE_AB_INSTANCE_PREFIX}{rel_hash}-a",
+        f"{RESTORE_AB_INSTANCE_PREFIX}{rel_hash}-b",
+    )
+
+
+def restore_ab_instance_errors(
+    payload: Mapping[str, Any], *, name: str, project_id: str, region: str
+) -> list[str]:
+    """Judge one A/B instance readback against the approved cost envelope."""
+
+    errors: list[str] = []
+    settings = payload.get("settings") if isinstance(payload.get("settings"), Mapping) else {}
+    if payload.get("name") != name:
+        errors.append(f"{name}: readback names {payload.get('name')!r}")
+    if payload.get("project") != project_id:
+        errors.append(f"{name}: project is {payload.get('project')!r}, expected {project_id!r}")
+    if payload.get("region") != region:
+        errors.append(f"{name}: region is {payload.get('region')!r}, expected {region!r}")
+    if payload.get("state") != "RUNNABLE":
+        errors.append(f"{name}: state is {payload.get('state')!r}, expected 'RUNNABLE'")
+    if str(payload.get("instanceType") or "") != "CLOUD_SQL_INSTANCE":
+        errors.append(f"{name}: instance type is {payload.get('instanceType')!r}; replicas are not allowed")
+    if not str(payload.get("databaseVersion") or "").startswith("POSTGRES_"):
+        errors.append(f"{name}: database version is {payload.get('databaseVersion')!r}, expected PostgreSQL")
+    failover = payload.get("failoverReplica")
+    if (
+        payload.get("masterInstanceName")
+        or payload.get("replicaNames")
+        or (isinstance(failover, Mapping) and failover.get("name"))
+    ):
+        errors.append(f"{name}: replicas are not allowed")
+    if settings.get("availabilityType") != "ZONAL":
+        errors.append(f"{name}: availability is {settings.get('availabilityType')!r}; only ZONAL (no HA) is allowed")
+    if str(settings.get("edition") or "ENTERPRISE") != "ENTERPRISE":
+        errors.append(f"{name}: edition is {settings.get('edition')!r}; only ENTERPRISE is priced")
+    tier = _RESTORE_AB_TIER_PATTERN.fullmatch(str(settings.get("tier") or ""))
+    if tier is None:
+        errors.append(f"{name}: tier {settings.get('tier')!r} is not a db-custom machine type")
+    elif int(tier.group(1)) > RESTORE_AB_MAX_VCPU or int(tier.group(2)) > RESTORE_AB_MAX_MEMORY_MIB:
+        errors.append(
+            f"{name}: tier {settings.get('tier')!r} exceeds {RESTORE_AB_MAX_VCPU} vCPU / "
+            f"{RESTORE_AB_MAX_MEMORY_MIB} MiB"
+        )
+    try:
+        disk_gb = int(str(settings.get("dataDiskSizeGb") or "0"))
+    except ValueError:
+        disk_gb = 0
+    if not 0 < disk_gb <= RESTORE_AB_MAX_DISK_GB:
+        errors.append(f"{name}: disk is {settings.get('dataDiskSizeGb')!r} GB; at most {RESTORE_AB_MAX_DISK_GB} GB")
+    if settings.get("storageAutoResize"):
+        try:
+            limit = int(str(settings.get("storageAutoResizeLimit") or "0"))
+        except ValueError:
+            limit = 0
+        if not 0 < limit <= RESTORE_AB_MAX_DISK_GB:
+            errors.append(
+                f"{name}: storage auto-resize must be off or limited to {RESTORE_AB_MAX_DISK_GB} GB "
+                f"(limit {settings.get('storageAutoResizeLimit')!r})"
+            )
+    if settings.get("deletionProtectionEnabled"):
+        errors.append(f"{name}: deletion protection is on, so the approved cleanup could not retire it")
+    final_backup = settings.get("finalBackupConfig")
+    if isinstance(final_backup, Mapping) and final_backup.get("enabled"):
+        errors.append(f"{name}: a final backup would outlive the approved cleanup")
+    return errors
+
+
+def _restore_ab_fixture_payload(marker: str, row: int) -> str:
+    return hashlib.sha256(f"{marker}:{row}".encode()).hexdigest()
+
+
+def restore_ab_expected(marker: str, alembic_revision: str) -> dict[str, Any]:
+    """What a faithful restore of the seeded fixture must read back, computed locally."""
+
+    material = ",".join(
+        f"{row}:{marker}:{_restore_ab_fixture_payload(marker, row)}"
+        for row in range(1, RESTORE_AB_FIXTURE_ROWS + 1)
+    )
+    return {
+        "database": RESTORE_AB_DATABASE,
+        "alembic_revision": alembic_revision,
+        "marker_rows": RESTORE_AB_FIXTURE_ROWS,
+        "row_count": RESTORE_AB_FIXTURE_ROWS,
+        "checksum": hashlib.sha256(material.encode()).hexdigest(),
+    }
+
+
+def restore_ab_fixture_sql(marker: str, alembic_revision: str) -> str:
+    return (
+        "CREATE TABLE alembic_version (version_num varchar(32) NOT NULL PRIMARY KEY);\n"
+        f"INSERT INTO alembic_version (version_num) VALUES ('{alembic_revision}');\n"
+        f"CREATE TABLE {RESTORE_AB_FIXTURE_TABLE} "
+        "(id integer PRIMARY KEY, marker text NOT NULL, payload text NOT NULL);\n"
+        f"INSERT INTO {RESTORE_AB_FIXTURE_TABLE} (id, marker, payload) "
+        f"SELECT g, '{marker}', encode(sha256(convert_to('{marker}:' || g, 'UTF8')), 'hex') "
+        f"FROM generate_series(1, {RESTORE_AB_FIXTURE_ROWS}) AS g;\n"
+    )
+
+
+def restore_ab_divergence_sql(marker: str) -> str:
+    return (
+        f"INSERT INTO {RESTORE_AB_FIXTURE_TABLE} (id, marker, payload) "
+        f"VALUES ({RESTORE_AB_FIXTURE_ROWS + 1}, '{marker}', 'written-after-backup');\n"
+    )
+
+
+def restore_ab_readback_sql(marker: str) -> str:
+    return (
+        "SELECT current_database(), "
+        "(SELECT string_agg(version_num, ';' ORDER BY version_num) FROM alembic_version), "
+        f"(SELECT count(*) FROM {RESTORE_AB_FIXTURE_TABLE} WHERE marker = '{marker}'), "
+        f"(SELECT count(*) FROM {RESTORE_AB_FIXTURE_TABLE}), "
+        "(SELECT encode(sha256(convert_to(string_agg(id::text || ':' || marker || ':' || payload, ',' "
+        f"ORDER BY id), 'UTF8')), 'hex') FROM {RESTORE_AB_FIXTURE_TABLE})"
+    )
+
+
+def _restore_ab_parse_readback(output: str) -> dict[str, Any]:
+    rows = list(csv.reader(io.StringIO(output))) if output else []
+    result: dict[str, Any] = {"rows_returned": len(rows)}
+    if len(rows) == 1 and len(rows[0]) == 5:
+        database, revision, marker_rows, row_count, checksum = rows[0]
+
+        def count(value: str) -> int | None:
+            return int(value) if value.strip().isdigit() else None
+
+        result.update(
+            database=database,
+            alembic_revision=revision,
+            marker_rows=count(marker_rows),
+            row_count=count(row_count),
+            checksum=checksum,
+        )
+    return result
+
+
+def restore_ab_proof_errors(
+    proof: Mapping[str, Any], *, release_id: str, project_id: str, alembic_revision: str
+) -> list[str]:
+    """The only pass rule for an A/B restore proof; any finding withholds the pass receipt."""
+
+    errors: list[str] = []
+    source, target = restore_rehearsal_ab_instances(release_id)
+    if proof.get("schema") != RESTORE_AB_SCHEMA:
+        errors.append("restore proof schema is not " + RESTORE_AB_SCHEMA)
+    if proof.get("release_id") != release_id or proof.get("project_id") != project_id:
+        errors.append("restore proof is not bound to this release and project")
+    if not CANDIDATE_SHA_PATTERN.fullmatch(str(proof.get("candidate_sha") or "")):
+        errors.append("restore proof is not bound to an exact candidate SHA")
+    if not SHA256_DIGEST_PATTERN.fullmatch(str(proof.get("manifest_digest") or "")):
+        errors.append("restore proof is not bound to the admitted manifest digest")
+    if proof.get("source_instance") != source or proof.get("target_instance") != target or source == target:
+        errors.append(f"restore proof instances are not the exact A/B allowlist {source}, {target}")
+    if not ALEMBIC_REVISION_PATTERN.fullmatch(alembic_revision) or proof.get("alembic_revision") != alembic_revision:
+        errors.append("restore proof does not carry the expected Alembic revision")
+    marker = str(proof.get("marker") or "")
+    if not re.fullmatch(rf"odp-rst-{compute_release_hash(release_id)}-[0-9a-f]{{16}}", marker):
+        errors.append("restore proof has no unique release-bound fixture marker")
+        return errors
+    instances = {"source": source, "target": target}
+    operations = [entry for entry in proof.get("operations") or [] if isinstance(entry, Mapping)]
+    by_step: dict[str, Mapping[str, Any]] = {}
+    for step, operation_type, role in RESTORE_AB_STEPS:
+        entries = [entry for entry in operations if entry.get("step") == step]
+        if len(entries) != 1:
+            errors.append(f"{step}: expected exactly one operation readback, found {len(entries)}")
+            continue
+        entry = by_step[step] = entries[0]
+        if not _SQL_OPERATION_NAME_PATTERN.fullmatch(str(entry.get("operation") or "")):
+            errors.append(f"{step}: operation id is missing")
+        if (
+            entry.get("status") != "DONE"
+            or entry.get("error")
+            or entry.get("operation_type") != operation_type
+            or entry.get("target_id") != instances[role]
+            or entry.get("target_project") != project_id
+        ):
+            errors.append(
+                f"{step}: operation readback is {entry.get('status')!r}/{entry.get('operation_type')!r} on "
+                f"{entry.get('target_id')!r}; expected DONE/{operation_type} on {instances[role]}"
+            )
+    backup_id = str(proof.get("backup_id") or "")
+    if not _SQL_BACKUP_ID_PATTERN.fullmatch(backup_id) or by_step.get("backup", {}).get("backup_id") != backup_id:
+        errors.append("restore proof is not bound to the on-demand backup of A")
+    expected = restore_ab_expected(marker, alembic_revision)
+    expected_sql_sha256 = hashlib.sha256(restore_ab_readback_sql(marker).encode()).hexdigest()
+    for role in ("source", "target"):
+        step = f"{role}_readback"
+        readback = proof.get(step)
+        if not isinstance(readback, Mapping):
+            errors.append(f"{step}: no SQL was executed")
+            continue
+        if readback.get("instance") != instances[role]:
+            errors.append(f"{step}: SQL ran against {readback.get('instance')!r}, expected {instances[role]}")
+        if readback.get("operation") != by_step.get(step, {}).get("operation"):
+            errors.append(f"{step}: SQL output is not bound to its export operation")
+        if readback.get("timed_out"):
+            errors.append(f"{step}: SQL timed out after {readback.get('timeout_seconds')}s")
+        exit_code = readback.get("exit_code")
+        if type(exit_code) is not int or exit_code != 0:
+            errors.append(f"{step}: SQL exit code is {exit_code!r}")
+        if readback.get("sql_sha256") != expected_sql_sha256:
+            errors.append(f"{step}: SQL hash is missing or is not the readback SQL")
+        if not _SHA256_HEX_PATTERN.fullmatch(str(readback.get("output_sha256") or "")):
+            errors.append(f"{step}: SQL output hash is missing")
+        try:
+            started = parse_timestamp(str(readback.get("started_at") or ""))
+            ended = parse_timestamp(str(readback.get("ended_at") or ""))
+            if ended < started:
+                errors.append(f"{step}: SQL ended before it started")
+        except ValueError:
+            errors.append(f"{step}: SQL start/end UTC is missing")
+        result = readback.get("result") if isinstance(readback.get("result"), Mapping) else {}
+        if result.get("rows_returned") != 1:
+            errors.append(f"{step}: SQL returned {result.get('rows_returned', 0)} rows, expected 1")
+            continue
+        for field in ("marker_rows", "row_count"):
+            value = result.get(field)
+            if type(value) is not int or value <= 0:
+                errors.append(f"{step}: {field} is empty")
+        for field, expected_value in expected.items():
+            if result.get(field) != expected_value:
+                errors.append(f"{step}: {field} is {result.get(field)!r}, expected {expected_value!r}")
+    return errors
+
+
+def cleanup_restore_rehearsal_ab(
+    verify_receipt: Mapping[str, Any],
+    *,
+    release_id: str,
+    project_id: str,
+    dry_run: bool = True,
+    gcloud_bin: str = "gcloud",
+    now: datetime | None = None,
+) -> StagingLifecycleReceipt:
+    """Retire exactly the A/B instances and A's on-demand backup listed in the verify receipt.
+
+    The plan comes only from the release's own backup_restore_drill proof and
+    every entry must be one of the derived A/B names (or A's on-demand
+    backup); a single entry outside that allowlist refuses the whole plan
+    before any deletion.
+    """
+
+    errors: list[str] = []
+    source, target = restore_rehearsal_ab_instances(release_id)
+    proof: Any = None
+    if verify_receipt.get("release_id") != release_id or verify_receipt.get("action") != "verify":
+        errors.append("cleanup plan must come from this release's verify receipt")
+    for stage in verify_receipt.get("resources") or []:
+        if isinstance(stage, Mapping) and stage.get("stage") == "backup_restore_drill":
+            stage_proof = stage.get("proof")
+            proof = stage_proof.get("restore_ab") if isinstance(stage_proof, Mapping) else None
+    if not isinstance(proof, Mapping):
+        errors.append("verify receipt carries no A/B restore cleanup plan")
+        proof = {}
+    elif (
+        proof.get("release_id") != release_id
+        or proof.get("project_id") != project_id
+        or proof.get("source_instance") != source
+        or proof.get("target_instance") != target
+    ):
+        errors.append(f"restore proof is not bound to {project_id} and the exact A/B allowlist {source}, {target}")
+    backups: list[dict[str, str]] = []
+    instances: list[dict[str, str]] = []
+    for entry in proof.get("cleanup") or []:
+        if not isinstance(entry, Mapping):
+            errors.append(f"cleanup entry outside the exact A/B allowlist refused: {entry!r}")
+        elif entry.get("kind") == "sql_instance" and set(entry) == {"kind", "name"} and entry.get("name") in (source, target):
+            item = {"kind": "sql_instance", "name": str(entry["name"])}
+            if item not in instances:
+                instances.append(item)
+        elif (
+            entry.get("kind") == "sql_backup"
+            and set(entry) == {"kind", "instance", "backup_id"}
+            and entry.get("instance") == source
+            and _SQL_BACKUP_ID_PATTERN.fullmatch(str(entry.get("backup_id") or ""))
+        ):
+            item = {"kind": "sql_backup", "instance": source, "backup_id": str(entry["backup_id"])}
+            if item not in backups:
+                backups.append(item)
+        else:
+            errors.append(f"cleanup entry outside the exact A/B allowlist refused: {dict(entry)!r}")
+    plan = [*backups, *instances]
+    if not plan and not errors:
+        errors.append("A/B restore cleanup plan is empty")
+    resources: list[dict[str, Any]] = []
+    if not errors:
+        for item in plan:
+            if dry_run:
+                resources.append({**item, "status": "planned"})
+                continue
+            if item["kind"] == "sql_backup":
+                argv = ["sql", "backups", "delete", item["backup_id"], f"--instance={item['instance']}"]
+            else:
+                argv = ["sql", "instances", "delete", item["name"]]
+            try:
+                _live_gcloud(
+                    [*argv, f"--project={project_id}", "--quiet"],
+                    gcloud_bin=gcloud_bin,
+                    timeout=RESTORE_AB_OPERATION_TIMEOUT_SECONDS,
+                )
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                # Stop at the first failure: what is left stays for the owner.
+                errors.append(f"{item['kind']} cleanup failed: {type(exc).__name__}: {exc}")
+                break
+            resources.append({**item, "status": "deleted"})
+    return StagingLifecycleReceipt(
+        action="cleanup-restore-ab",
+        release_id=release_id,
+        candidate_sha=str(verify_receipt.get("candidate_sha") or ""),
+        manifest_digest_prefix=str(verify_receipt.get("manifest_digest_prefix") or ""),
+        success=not errors,
+        timestamp=format_timestamp(now or datetime.now(UTC)),
+        resources=resources,
+        errors=errors,
+        remediation_required=bool(errors),
+        remediation_notes=(
+            "A/B restore rehearsal resources retired." if not errors and not dry_run
+            else "A/B restore cleanup plan validated; nothing deleted." if not errors
+            else "A/B restore cleanup refused or incomplete; remaining resources stay for the owner."
+        ),
+        metadata={
+            "dry_run": dry_run,
+            "allowlist": [source, target],
+            "secret_values_redacted": True,
+        },
+    )
+
+
 def make_live_rehearsal_executor(
     outputs: Mapping[str, Any],
     *,
@@ -3718,13 +4106,22 @@ def make_live_rehearsal_executor(
     operator_identity: str,
     cloud_sql_instance: str = "",
     gcloud_bin: str = "gcloud",
+    restore_ab_alembic_revision: str = "",
 ) -> Callable[[str, Mapping[str, Any]], Mapping[str, Any]]:
     """Build the only non-dry-run rehearsal executor.
 
     It consumes Terraform outputs exclusively. Job execution, endpoint
     readback, SQL export/import, and traffic rollback probes are all performed
     here so a verify receipt cannot be produced by the old no-op stage loop.
+
+    With ``restore_ab_alembic_revision`` the backup_restore_drill stage, after
+    the unchanged same-database drill, also proves an isolated A->B restore
+    (see ``restore_rehearsal_ab_instances``); the revision is the one the
+    synthetic fixture records and the restored B must read back.
     """
+
+    if restore_ab_alembic_revision and not ALEMBIC_REVISION_PATTERN.fullmatch(restore_ab_alembic_revision):
+        raise ValueError("Cannot create live rehearsal executor: the A/B restore Alembic revision is malformed")
 
     labels = outputs.get("resource_labels")
     if not isinstance(labels, Mapping):
@@ -4348,6 +4745,251 @@ def make_live_rehearsal_executor(
             "live_e2e_gate": proof,
         }
 
+    def execute_restore_ab(context: Mapping[str, Any]) -> dict[str, Any]:
+        """Seed A, back it up, restore into B and judge real SQL run on B.
+
+        Every Cloud SQL step is started asynchronously so its operation id is
+        bound into the proof, then waited for and read back: it must be DONE,
+        error-free and target exactly its own instance. The SQL readbacks are
+        managed CSV exports of one SELECT, so the receipt carries the SQL and
+        output hashes, start/end UTC, the gcloud exit code and the timeout.
+        Any failure returns the partial proof (with its cleanup list) and no
+        pass. ``restore_ab_proof_errors`` is the only pass rule.
+        """
+
+        release_id = str(outputs["release_id"])
+        source, target = restore_rehearsal_ab_instances(release_id)
+        instances = {"source": source, "target": target}
+        prefix = f"gs://{str(outputs['staging_data_bucket']).strip()}/rehearsal/{release_id}/restore-ab"
+        marker = f"odp-rst-{compute_release_hash(release_id)}-{uuid.uuid4().hex[:16]}"
+        manifest_digest = str(context.get("manifest_digest") or "")
+        proof: dict[str, Any] = {
+            "schema": RESTORE_AB_SCHEMA,
+            "status": "failed",
+            "release_id": release_id,
+            "project_id": project_id,
+            "candidate_sha": str(context.get("candidate_sha") or ""),
+            "manifest_digest": manifest_digest,
+            "source_instance": source,
+            "target_instance": target,
+            "database": RESTORE_AB_DATABASE,
+            "alembic_revision": restore_ab_alembic_revision,
+            "marker": marker,
+            "backup_id": "",
+            "operations": [],
+            # Only the two A/B instances and, once taken, A's on-demand backup.
+            "cleanup": [{"kind": "sql_instance", "name": name} for name in (source, target)],
+            "secret_values_redacted": True,
+        }
+
+        def now_utc() -> str:
+            return format_timestamp(datetime.now(UTC))
+
+        def sql_operation(
+            step: str,
+            argv: Sequence[str],
+            *,
+            operation_type: str,
+            instance: str,
+            timeout: int = RESTORE_AB_OPERATION_TIMEOUT_SECONDS,
+        ) -> dict[str, Any]:
+            entry: dict[str, Any] = {"step": step, "target": instance, "started_at": now_utc()}
+            proof["operations"].append(entry)
+            name = _live_gcloud(
+                [*argv, f"--project={project_id}", "--async", "--quiet", "--format=value(name)"],
+                gcloud_bin=gcloud_bin,
+                timeout=300,
+                capture_output=True,
+            )
+            if not _SQL_OPERATION_NAME_PATTERN.fullmatch(name):
+                raise RuntimeError(f"{step}: Cloud SQL returned no operation id")
+            entry["operation"] = name
+            _live_gcloud(
+                ["sql", "operations", "wait", name, f"--project={project_id}", f"--timeout={timeout}"],
+                gcloud_bin=gcloud_bin,
+                timeout=timeout + 120,
+            )
+            operation = _live_gcloud_json(
+                ["sql", "operations", "describe", name, f"--project={project_id}"],
+                what=f"{step} operation {name}",
+                gcloud_bin=gcloud_bin,
+            )
+            backup_context = operation.get("backupContext")
+            entry.update(
+                status=str(operation.get("status") or ""),
+                operation_type=str(operation.get("operationType") or ""),
+                target_id=str(operation.get("targetId") or ""),
+                target_project=str(operation.get("targetProject") or ""),
+                error=bool(operation.get("error")),
+                ended_at=now_utc(),
+            )
+            if isinstance(backup_context, Mapping) and backup_context.get("backupId") is not None:
+                entry["backup_id"] = str(backup_context.get("backupId"))
+            if (
+                entry["status"] != "DONE"
+                or entry["error"]
+                or entry["operation_type"] != operation_type
+                or entry["target_id"] != instance
+                or entry["target_project"] != project_id
+            ):
+                raise RuntimeError(
+                    f"{step}: operation {name} reads back {entry['status'] or 'no status'}/"
+                    f"{entry['operation_type'] or 'no type'} on {entry['target_id'] or 'no target'}"
+                    f"{' with an error' if entry['error'] else ''}; expected DONE/{operation_type} on {instance}"
+                )
+            return entry
+
+        def import_sql(step: str, sql: str) -> None:
+            uri = f"{prefix}/{step}-{marker}.sql"
+            with tempfile.TemporaryDirectory() as scratch:
+                local = Path(scratch) / f"{step}.sql"
+                local.write_text(sql, encoding="utf-8")
+                _live_gcloud(["storage", "cp", str(local), uri, "--quiet"], gcloud_bin=gcloud_bin, timeout=300)
+            proof[f"{step}_sql_sha256"] = hashlib.sha256(sql.encode()).hexdigest()
+            sql_operation(
+                step,
+                ["sql", "import", "sql", source, uri, f"--database={RESTORE_AB_DATABASE}"],
+                operation_type="IMPORT",
+                instance=source,
+            )
+
+        def sql_readback(role: str) -> None:
+            instance = instances[role]
+            step = f"{role}_readback"
+            query = restore_ab_readback_sql(marker)
+            uri = f"{prefix}/{step}-{marker}.csv"
+            readback: dict[str, Any] = {
+                "instance": instance,
+                "database": RESTORE_AB_DATABASE,
+                "output_uri": uri,
+                "sql_sha256": hashlib.sha256(query.encode()).hexdigest(),
+                "timeout_seconds": RESTORE_AB_SQL_TIMEOUT_SECONDS,
+                "timed_out": False,
+                "exit_code": None,
+                "started_at": now_utc(),
+            }
+            proof[step] = readback
+            try:
+                entry = sql_operation(
+                    step,
+                    [
+                        "sql", "export", "csv", instance, uri,
+                        f"--database={RESTORE_AB_DATABASE}", f"--query={query}",
+                    ],
+                    operation_type="EXPORT",
+                    instance=instance,
+                    timeout=RESTORE_AB_SQL_TIMEOUT_SECONDS,
+                )
+                readback["operation"] = entry["operation"]
+                output = _live_gcloud(
+                    ["storage", "cat", uri],
+                    gcloud_bin=gcloud_bin,
+                    timeout=RESTORE_AB_SQL_TIMEOUT_SECONDS,
+                    capture_output=True,
+                )
+            except GcloudExitError as exc:
+                readback.update(exit_code=exc.returncode, ended_at=now_utc())
+                raise
+            except subprocess.TimeoutExpired:
+                readback.update(timed_out=True, ended_at=now_utc())
+                raise
+            readback.update(
+                exit_code=0,
+                ended_at=now_utc(),
+                output_sha256=hashlib.sha256(output.encode()).hexdigest() if output else "",
+                result=_restore_ab_parse_readback(output),
+            )
+
+        errors: list[str] = []
+        try:
+            digest_prefix = str(labels.get("manifest_digest_prefix") or "")
+            if not digest_prefix or not manifest_digest.removeprefix("sha256:").startswith(digest_prefix):
+                raise RuntimeError("the admitted manifest digest does not match this release's Terraform labels")
+            listed = _live_gcloud(
+                ["sql", "instances", "list", f"--project={project_id}", "--format=value(name)"],
+                gcloud_bin=gcloud_bin,
+                capture_output=True,
+            ).split()
+            others = sorted(
+                name for name in listed if name.startswith(RESTORE_AB_INSTANCE_PREFIX) and name not in (source, target)
+            )
+            if others:
+                raise RuntimeError(f"at most the two A/B instances may exist; also found {', '.join(others)}")
+            proof["instances"] = {}
+            for role, name in instances.items():
+                payload = _live_gcloud_json(
+                    ["sql", "instances", "describe", name, f"--project={project_id}"],
+                    what=f"restore rehearsal {role} instance {name}",
+                    gcloud_bin=gcloud_bin,
+                )
+                settings = payload.get("settings") if isinstance(payload.get("settings"), Mapping) else {}
+                proof["instances"][role] = {
+                    "name": name,
+                    "create_time": str(payload.get("createTime") or ""),
+                    "state": str(payload.get("state") or ""),
+                    "availability_type": str(settings.get("availabilityType") or ""),
+                    "tier": str(settings.get("tier") or ""),
+                    "disk_gb": str(settings.get("dataDiskSizeGb") or ""),
+                    "database_version": str(payload.get("databaseVersion") or ""),
+                    # Needs object access to the release bucket for import/export.
+                    "service_account": str(payload.get("serviceAccountEmailAddress") or ""),
+                }
+                instance_errors = restore_ab_instance_errors(
+                    payload, name=name, project_id=project_id, region=region
+                )
+                if instance_errors:
+                    raise RuntimeError("; ".join(instance_errors))
+            sql_operation(
+                "create_database",
+                ["sql", "databases", "create", RESTORE_AB_DATABASE, f"--instance={source}"],
+                operation_type="CREATE_DATABASE",
+                instance=source,
+            )
+            import_sql("seed_fixture", restore_ab_fixture_sql(marker, restore_ab_alembic_revision))
+            sql_readback("source")
+            backup = sql_operation(
+                "backup",
+                ["sql", "backups", "create", f"--instance={source}", f"--description=odp-restore-ab {marker}"],
+                operation_type="BACKUP_VOLUME",
+                instance=source,
+            )
+            backup_id = str(backup.get("backup_id") or "")
+            if not _SQL_BACKUP_ID_PATTERN.fullmatch(backup_id):
+                raise RuntimeError("backup operation did not read back an on-demand backup id")
+            proof["backup_id"] = backup_id
+            proof["cleanup"].insert(0, {"kind": "sql_backup", "instance": source, "backup_id": backup_id})
+            import_sql("diverge_source", restore_ab_divergence_sql(marker))
+            sql_operation(
+                "restore",
+                [
+                    "sql", "backups", "restore", backup_id,
+                    f"--restore-instance={target}", f"--backup-instance={source}",
+                ],
+                operation_type="RESTORE_VOLUME",
+                instance=target,
+            )
+            sql_readback("target")
+            errors = restore_ab_proof_errors(
+                proof,
+                release_id=release_id,
+                project_id=project_id,
+                alembic_revision=restore_ab_alembic_revision,
+            )
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            errors = [f"{type(exc).__name__}: {exc}"]
+        if errors:
+            return {
+                "success": False,
+                "status": "failed",
+                "detail": "isolated A->B restore rehearsal failed: " + "; ".join(errors),
+                "restore_ab": proof,
+            }
+        proof["status"] = "verified"
+        proof["binding_sha256"] = hashlib.sha256(
+            json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return {"success": True, "status": "verified", "restore_ab": proof}
+
     def execute(stage_name: str, _context: Mapping[str, Any]) -> Mapping[str, Any]:
         # Worker and SQL stages can outlast an ID token. Reuse credentials
         # only within this stage, never across a long-running rehearsal.
@@ -4454,12 +5096,15 @@ def make_live_rehearsal_executor(
                 gcloud_bin=gcloud_bin,
             )
             _live_gcloud(["storage", "rm", backup_uri, "--quiet"], gcloud_bin=gcloud_bin)
-            return {
+            drill = {
                 "success": True,
                 "backup_uri": backup_uri,
                 "restore": "succeeded",
                 "secret_values_redacted": True,
             }
+            if not restore_ab_alembic_revision:
+                return drill
+            return {**drill, **execute_restore_ab(_context)}
         if stage_name == "rollback_rehearsal":
             def describe_traffic(service_name: str) -> list[Mapping[str, Any]]:
                 payload = _live_cloud_run_description(
@@ -4856,6 +5501,7 @@ def verify_ephemeral_staging(
                             "custom_domain",
                             "admin_bootstrap",
                             "live_e2e_gate",
+                            "restore_ab",
                         ):
                             if key in stage_result:
                                 stage_proof[key] = stage_result[key]
@@ -5954,7 +6600,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Validated, secret-free Terraform output handoff from create",
     )
     verify_p.add_argument("--receipt", help="Path to write verification receipt JSON")
+    verify_p.add_argument(
+        "--restore-ab-alembic-revision",
+        default="",
+        help=(
+            "Also prove an isolated A->B backup restore in backup_restore_drill; the operator-created "
+            "instances must be exactly the release's derived A/B names. The value is the Alembic "
+            "revision the synthetic fixture records and B must read back."
+        ),
+    )
     add_terraform_options(verify_p)
+
+    restore_clean_p = subparsers.add_parser(
+        "cleanup-restore-ab",
+        help="Retire exactly the A/B restore rehearsal instances and A's backup from a verify receipt",
+    )
+    restore_clean_p.add_argument("--release-id", required=True, help="Release identifier")
+    restore_clean_p.add_argument("--project-id", required=True, help="GCP Project ID")
+    restore_clean_p.add_argument("--verify-receipt", required=True, help="Verify receipt carrying the A/B cleanup list")
+    restore_clean_p.add_argument("--dry-run", action="store_true", help="Validate the plan without deleting")
+    restore_clean_p.add_argument("--receipt", help="Path to write the cleanup receipt JSON")
 
     # hold
     hold_p = subparsers.add_parser("hold", help="Hold ephemeral staging resources for debugging upon failure")
@@ -6218,6 +6883,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     region=args.region,
                     operator_identity=args.operator_identity,
                     cloud_sql_instance=args.cloud_sql_instance,
+                    restore_ab_alembic_revision=args.restore_ab_alembic_revision,
                 )
             except (RuntimeError, ValueError) as exc:
                 print(f"ERROR: cannot initialize live staging rehearsal: {exc}", file=sys.stderr)
@@ -6316,6 +6982,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(receipt.to_dict(), indent=2), encoding="utf-8")
 
+        print(json.dumps(receipt.to_dict(), indent=2))
+        return 0 if receipt.success else 1
+
+    elif args.command == "cleanup-restore-ab":
+        verify_receipt = _read_json_object(Path(args.verify_receipt).expanduser().resolve())
+        if verify_receipt is None:
+            print(f"ERROR: verify receipt is missing or unreadable: {args.verify_receipt}", file=sys.stderr)
+            return 1
+        receipt = cleanup_restore_rehearsal_ab(
+            verify_receipt,
+            release_id=args.release_id,
+            project_id=args.project_id,
+            dry_run=args.dry_run,
+        )
+        if getattr(args, "receipt", None):
+            out_path = Path(args.receipt).expanduser().resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(receipt.to_dict(), indent=2), encoding="utf-8")
         print(json.dumps(receipt.to_dict(), indent=2))
         return 0 if receipt.success else 1
 
