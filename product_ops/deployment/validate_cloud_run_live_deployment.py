@@ -4601,8 +4601,6 @@ _GCP_REGION_PATTERN = re.compile(r"[a-z]+-[a-z]+[0-9]+")
 #: Regions are inventoried concurrently: the writer inventory covers every
 #: Cloud Run region of the project (contract section 4), not only the target's.
 DATABASE_TARGET_INVENTORY_WORKERS = 8
-#: Cloud Run v2's allocation type for "send this share to the latest ready revision".
-_CLOUD_RUN_LATEST_TRAFFIC_TYPE = "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST"
 
 #: One read-only management-plane call: gcloud argv (without `gcloud`) to stdout.
 DatabaseTargetReadback = Callable[[tuple[str, ...]], str]
@@ -4961,47 +4959,16 @@ def _cloud_run_regions(
     return sorted(regions)
 
 
-def _routed_revisions(service: Mapping[str, Any]) -> set[str]:
-    """Revisions a service serves traffic from or exposes through a tag.
+def _revision_service(revision: Mapping[str, Any]) -> str:
+    """The service a listed revision belongs to (v1 `serving.knative.dev/service`
+    label, v2 `service` resource name), or "" when the row does not say."""
 
-    Reads the observed and the declared traffic of the v1 (`status.traffic`,
-    `spec.traffic`) or v2 (`trafficStatuses`, `traffic`) dialect. A target
-    that carries a share or a tag but cannot be resolved to a revision name,
-    or a service without readable observed traffic, is refused rather than
-    taken to have no writer.
-    """
-
-    status = service.get("status")
-    if isinstance(status, Mapping):
-        spec = service.get("spec")
-        observed, declared = status.get("traffic"), spec.get("traffic") if isinstance(spec, Mapping) else None
-        latest, name_key = status.get("latestReadyRevisionName"), "revisionName"
-    else:
-        observed, declared = service.get("trafficStatuses"), service.get("traffic")
-        latest, name_key = service.get("latestReadyRevision"), "revision"
-    if not isinstance(observed, list) or not observed:
-        raise _inventory_incomplete("a Cloud Run service has no readable serving traffic")
-    revisions: set[str] = set()
-    for entries in (observed, declared):
-        if entries is None:
-            continue
-        if not isinstance(entries, list) or not all(isinstance(entry, Mapping) for entry in entries):
-            raise _inventory_incomplete("a Cloud Run service traffic block is malformed")
-        for entry in entries:
-            percent = entry.get("percent", 0)
-            if not isinstance(percent, int) or isinstance(percent, bool):
-                raise _inventory_incomplete("a Cloud Run service traffic share is malformed")
-            if not percent and not entry.get("tag"):
-                continue
-            revision = entry.get(name_key)
-            if not revision and (
-                entry.get("latestRevision") is True or entry.get("type") == _CLOUD_RUN_LATEST_TRAFFIC_TYPE
-            ):
-                revision = latest
-            if not isinstance(revision, str) or not revision.strip():
-                raise _inventory_incomplete("a Cloud Run service routes traffic to an unresolvable revision")
-            revisions.add(revision.rsplit("/", 1)[-1])
-    return revisions
+    metadata = revision.get("metadata")
+    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+    service = (labels.get("serving.knative.dev/service") if isinstance(labels, Mapping) else None) or revision.get(
+        "service"
+    )
+    return service.rsplit("/", 1)[-1] if isinstance(service, str) else ""
 
 
 def _region_instance_writers(
@@ -5010,27 +4977,29 @@ def _region_instance_writers(
     """The Cloud Run services, jobs and running executions in one region that
     can open a connection to the instance.
 
-    A service counts when its template or any revision it serves or tags
-    attaches the instance (each such revision is read back); a job when its
-    template does; an execution still running when its own snapshot does.
+    A service counts when its template or any revision it still has attaches
+    the instance. Every existing revision is counted, whatever its traffic
+    share or tag: moving traffic off a revision does not stop its in-flight
+    requests or the connections its idle instances hold, and the management
+    plane offers no trustworthy evidence that they have drained. A foreign
+    attached revision therefore has to be deleted (or the service detached
+    through a new revision and the old one deleted) before the target passes.
+    A job counts when its template does; an execution still running when its
+    own snapshot does (a completion time is evidence it has stopped).
     """
 
     scope = (f"--project={project}", f"--region={region}", "--format=json")
     writers: list[str] = []
     for row in _readback_list(readback, ("run", "services", "list", *scope), what="Cloud Run services"):
-        name = _resource_name(row) or "<unnamed>"
         if _attaches_instance(row, connection_name):
-            writers.append(f"services/{name}")
+            writers.append(f"services/{_resource_name(row) or '<unnamed>'}")
+    for row in _readback_list(readback, ("run", "revisions", "list", *scope), what="Cloud Run revisions"):
+        if not _attaches_instance(row, connection_name):
             continue
-        for revision in sorted(_routed_revisions(row)):
-            revision_row = _readback_object(
-                readback, ("run", "revisions", "describe", revision, *scope), what="Cloud Run revision"
-            )
-            if _resource_name(revision_row) != revision:
-                raise _inventory_incomplete("a Cloud Run revision readback does not name the routed revision")
-            if _attaches_instance(revision_row, connection_name):
-                writers.append(f"services/{name}")
-                break
+        service = _revision_service(row)
+        if not service:
+            raise _inventory_incomplete("an attached Cloud Run revision does not name its service")
+        writers.append(f"services/{service}")
     for row in _readback_list(readback, ("run", "jobs", "list", *scope), what="Cloud Run jobs"):
         if _attaches_instance(row, connection_name):
             writers.append(f"jobs/{_resource_name(row) or '<unnamed>'}")
@@ -5046,7 +5015,7 @@ def _region_instance_writers(
         job = (labels.get("run.googleapis.com/job") if isinstance(labels, Mapping) else None) or row.get("job")
         job = job.rsplit("/", 1)[-1] if isinstance(job, str) else ""
         writers.append(f"jobs/{job or '<unnamed>'}/executions/{_resource_name(row) or '<unnamed>'}")
-    return writers
+    return sorted(set(writers))
 
 
 def _cloud_run_instance_writers(

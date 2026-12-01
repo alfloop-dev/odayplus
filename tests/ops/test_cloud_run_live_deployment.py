@@ -10,14 +10,12 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
@@ -9058,7 +9056,7 @@ _DT_REGIONS = ("asia-east1", "europe-west1", "us-central1")
 # how a fake answers them. The same functions serve the in-process fake and
 # (by source) the fake `gcloud` executable the deploy-script tests put on PATH.
 # List calls are answered per `--region=`: a list fixture lives in the target
-# region, a dict fixture maps region -> rows; revisions are answered by name.
+# region, a dict fixture maps region -> rows.
 _DT_READ_ONLY_LABELS: dict[tuple[str, ...], str] = {
     ("projects", "describe"): "project",
     ("sql", "instances", "describe"): "instance",
@@ -9070,7 +9068,7 @@ _DT_READ_ONLY_LABELS: dict[tuple[str, ...], str] = {
     ("run", "services", "list"): "services",
     ("run", "jobs", "list"): "jobs",
     ("run", "jobs", "executions", "list"): "executions",
-    ("run", "revisions", "describe"): "revisions",
+    ("run", "revisions", "list"): "revisions",
 }
 
 
@@ -9085,14 +9083,12 @@ def _dt_read_label(args: tuple[str, ...] | list[str]) -> str | None:
 def _dt_answer(responses: dict[str, object], args: tuple[str, ...] | list[str], target_region: str) -> object:
     label = _dt_read_label(args)
     value = responses[label]
-    if label in ("services", "jobs", "executions"):
+    if label in ("services", "revisions", "jobs", "executions"):
         regions = [arg.split("=", 1)[1] for arg in args if arg.startswith("--region=")]
         if isinstance(value, dict):
             value = value.get(regions[0], []) if regions else []
         elif regions != [target_region]:
             value = []
-    elif label == "revisions" and isinstance(value, dict):
-        value = value[args[3]]
     return value
 
 
@@ -9145,11 +9141,18 @@ def _dt_service(
 
 
 def _dt_revision(name: str, *, attached: bool) -> dict[str, object]:
+    """A v1 revision row as `run revisions list` returns it, owned by the
+    service its name is derived from."""
+
     annotations = {"run.googleapis.com/cloudsql-instances": _DT_CONNECTION} if attached else {}
     return {
         "apiVersion": "serving.knative.dev/v1",
         "kind": "Revision",
-        "metadata": {"name": name, "annotations": annotations},
+        "metadata": {
+            "name": name,
+            "labels": {"serving.knative.dev/service": name.rsplit("-", 1)[0]},
+            "annotations": annotations,
+        },
     }
 
 
@@ -9187,7 +9190,11 @@ def _dt_responses(**overrides: object) -> dict[str, object]:
             {"locationId": region, "name": f"projects/{_DT_PROJECT}/locations/{region}"}
             for region in _DT_REGIONS
         ],
-        "revisions": {"unrelated-frontend-00002": _dt_revision("unrelated-frontend-00002", attached=False)},
+        "revisions": [
+            _dt_revision("oday-prod-api-00002", attached=True),
+            _dt_revision("oday-prod-web-00002", attached=True),
+            _dt_revision("unrelated-frontend-00002", attached=False),
+        ],
         "executions": [],
         "services": [
             _dt_service("oday-prod-api"),
@@ -9457,7 +9464,12 @@ def test_database_target_inventories_every_project_region() -> None:
     calls = _dt_inventory_calls(plane)
     assert calls[0] == ("run", "regions", "list", f"--project={_DT_PROJECT}", "--format=json")
     # Every region is listed by name: no list call relies on the run/region property.
-    for head in (("run", "services", "list"), ("run", "jobs", "list"), ("run", "jobs", "executions", "list")):
+    for head in (
+        ("run", "services", "list"),
+        ("run", "revisions", "list"),
+        ("run", "jobs", "list"),
+        ("run", "jobs", "executions", "list"),
+    ):
         listed = sorted(
             arg for call in calls if call[: len(head)] == head for arg in call if arg.startswith("--region=")
         )
@@ -9496,113 +9508,117 @@ def test_database_target_refuses_an_incomplete_or_unreadable_inventory(
     assert "cloud_run_writers" not in report
 
 
-def _dt_foreign_old_revision(**traffic_entry: object) -> dict[str, object]:
-    """A foreign service whose new revision dropped the attachment while an
-    older, attached revision still serves or is tag-addressable."""
+def _dt_foreign_old_revision(*traffic: dict[str, object]) -> dict[str, object]:
+    """A foreign service whose new revision (00002) dropped the attachment
+    while its older revision (00001) still attaches the instance; `traffic` is
+    the service's observed and declared traffic (default: 100% on 00001)."""
 
-    entry = {"revisionName": "analytics-dashboard-00001", "percent": 100, **traffic_entry}
-    service = _dt_service("analytics-dashboard", attached=False, traffic=[entry])
+    entries = list(traffic) or [{"revisionName": "analytics-dashboard-00001", "percent": 100}]
+    service = _dt_service("analytics-dashboard", attached=False, traffic=entries)
+    service["spec"]["traffic"] = [dict(entry) for entry in entries]
     return _dt_responses(
         services=[*_dt_responses()["services"], service],
-        revisions={
-            **_dt_responses()["revisions"],
-            "analytics-dashboard-00001": _dt_revision("analytics-dashboard-00001", attached=True),
-            "analytics-dashboard-00002": _dt_revision("analytics-dashboard-00002", attached=False),
-        },
+        revisions=[
+            *_dt_responses()["revisions"],
+            _dt_revision("analytics-dashboard-00001", attached=True),
+            _dt_revision("analytics-dashboard-00002", attached=False),
+        ],
     )
 
 
-@pytest.mark.parametrize(
-    "responses",
-    [
-        pytest.param(_dt_foreign_old_revision(), id="old-revision-serves-100"),
-        pytest.param(_dt_foreign_old_revision(percent=0, tag="rollback"), id="old-revision-tag-only"),
-        pytest.param(
-            _dt_foreign_old_revision(revisionName=None, latestRevision=True),
-            id="latest-resolves-to-ready-revision",
+_DT_NEW_REVISION_SERVES_ALL = {"revisionName": "analytics-dashboard-00002", "percent": 100}
+# Every traffic shape of the foreign service's attached old revision: serving,
+# tag-addressable only, and (just after a traffic move, while in-flight
+# requests and idle-instance connections may still be open) a zero share or no
+# traffic entry at all. Routing is not evidence the old revision stopped
+# writing, so each one must refuse.
+_DT_ATTACHED_OLD_REVISION_SHAPES = [
+    pytest.param(_dt_foreign_old_revision(), id="old-revision-serves-100"),
+    pytest.param(
+        _dt_foreign_old_revision(
+            {"revisionName": "analytics-dashboard-00001", "percent": 0, "tag": "rollback"},
+            _DT_NEW_REVISION_SERVES_ALL,
         ),
-    ],
-)
-def test_database_target_refuses_a_foreign_service_serving_an_attached_revision(
+        id="old-revision-tag-only",
+    ),
+    pytest.param(
+        _dt_foreign_old_revision(
+            {"revisionName": "analytics-dashboard-00001", "percent": 0}, _DT_NEW_REVISION_SERVES_ALL
+        ),
+        id="old-revision-zero-traffic-no-tag",
+    ),
+    pytest.param(_dt_foreign_old_revision(_DT_NEW_REVISION_SERVES_ALL), id="old-revision-omitted-from-traffic"),
+]
+
+
+@pytest.mark.parametrize("responses", _DT_ATTACHED_OLD_REVISION_SHAPES)
+def test_database_target_refuses_a_foreign_service_with_any_attached_revision(
     responses: dict[str, object],
 ) -> None:
-    service = responses["services"][-1]
-    if service["status"]["traffic"][0].get("latestRevision"):
-        service["status"]["latestReadyRevisionName"] = "analytics-dashboard-00001"
     by_name, report, plane = _dt_checks(responses=responses)
 
     check = by_name["database-target:cloud_run_writers"]
     assert check.ok is False
     assert "services/analytics-dashboard" in check.detail
     assert "services/analytics-dashboard" in report["cloud_run_writers"]
+    # Every revision of the region is listed; none is skipped for its routing.
     assert (
-        "run", "revisions", "describe", "analytics-dashboard-00001",
-        f"--project={_DT_PROJECT}", f"--region={_DT_REGION}", "--format=json",
+        "run", "revisions", "list", f"--project={_DT_PROJECT}", f"--region={_DT_REGION}", "--format=json",
     ) in plane.calls
     # The current template alone is never read as "no writer".
-    assert "spec" in service and not service["spec"]["template"]["metadata"]["annotations"]
+    service = responses["services"][-1]
+    assert not service["spec"]["template"]["metadata"]["annotations"]
 
 
-def test_database_target_reads_v2_traffic_and_ignores_unrouted_revisions() -> None:
-    v2_service = {
-        "name": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/services/analytics-dashboard",
-        "template": {"volumes": []},
-        "latestReadyRevision": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/services/analytics-dashboard/revisions/analytics-dashboard-00001",
-        "trafficStatuses": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
+def test_database_target_reads_v2_revisions_and_ignores_unattached_ones() -> None:
+    v2_revision = {
+        "name": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/services/analytics-dashboard/revisions/analytics-dashboard-00001",
+        "service": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/services/analytics-dashboard",
+        "volumes": [{"name": "cloudsql", "cloudSqlInstance": {"instances": [_DT_CONNECTION]}}],
     }
     responses = _dt_responses(
-        services=[*_dt_responses()["services"], v2_service],
-        revisions={
-            **_dt_responses()["revisions"],
-            "analytics-dashboard-00001": {
-                "name": f"projects/{_DT_PROJECT}/locations/{_DT_REGION}/services/analytics-dashboard/revisions/analytics-dashboard-00001",
-                "volumes": [{"name": "cloudsql", "cloudSqlInstance": {"instances": [_DT_CONNECTION]}}],
-            },
-        },
+        services={"asia-east1": _dt_responses()["services"]},
+        revisions={"asia-east1": _dt_responses()["revisions"], "us-central1": [v2_revision]},
     )
     by_name, _, _ = _dt_checks(responses=responses)
-    assert by_name["database-target:cloud_run_writers"].ok is False
-    assert "services/analytics-dashboard" in by_name["database-target:cloud_run_writers"].detail
+    check = by_name["database-target:cloud_run_writers"]
+    assert check.ok is False
+    assert "services/analytics-dashboard" in check.detail
 
-    # An attached revision that neither serves nor carries a tag is not read.
-    retired = _dt_foreign_old_revision(percent=0)
-    retired["services"][-1]["status"]["traffic"].append(
-        {"revisionName": "analytics-dashboard-00002", "percent": 100}
+    # A foreign service whose every revision is unattached is no writer, and
+    # an oday-prod-* service's own attached revisions are expected.
+    detached = _dt_responses(
+        revisions=[
+            *_dt_responses()["revisions"],
+            _dt_revision("oday-prod-api-00001", attached=True),
+            _dt_revision("analytics-dashboard-00001", attached=False),
+        ]
     )
-    by_name, _, plane = _dt_checks(responses=retired)
+    by_name, report, _ = _dt_checks(responses=detached)
     assert by_name["database-target:cloud_run_writers"].ok is True
-    described = [call[3] for call in plane.calls if call[:3] == ("run", "revisions", "describe")]
-    assert "analytics-dashboard-00001" not in described
-    assert "analytics-dashboard-00002" in described
+    assert "services/oday-prod-api" in report["cloud_run_writers"]
+
+
+def _dt_unnamed_revision() -> dict[str, object]:
+    revision = _dt_revision("analytics-dashboard-00001", attached=True)
+    revision["metadata"].pop("labels")
+    return revision
 
 
 @pytest.mark.parametrize(
-    ("mutate", "fragment"),
+    ("revisions", "fragment"),
     [
-        (lambda svc: svc.pop("status"), "no readable serving traffic"),
-        (lambda svc: svc["status"].update(traffic=[]), "no readable serving traffic"),
-        (lambda svc: svc["status"].update(traffic=[{"percent": 100}]), "unresolvable revision"),
+        ([_dt_unnamed_revision()], "an attached Cloud Run revision does not name its service"),
+        (["not-an-object"], "Cloud Run revisions readback is not a JSON list"),
+        ("not-json", "Cloud Run revisions readback is not JSON"),
         (
-            lambda svc: svc["status"].update(
-                latestReadyRevisionName=None, traffic=[{"latestRevision": True, "percent": 100}]
-            ),
-            "unresolvable revision",
-        ),
-        (lambda svc: svc["status"].update(traffic=[{"revisionName": "x", "percent": "100"}]), "share is malformed"),
-        (lambda svc: svc["spec"].update(traffic="all"), "traffic block is malformed"),
-        (
-            lambda svc: svc["status"].update(traffic=[{"revisionName": "analytics-dashboard-00003", "percent": 100}]),
-            "does not name the routed revision",
+            validator.DatabaseTargetError("database-target:readback", "gcloud run revisions list failed with exit 1"),
+            "run revisions list failed",
         ),
     ],
 )
-def test_database_target_refuses_unresolvable_service_traffic(
-    mutate: Callable[[dict[str, Any]], object], fragment: str
-) -> None:
-    responses = _dt_foreign_old_revision()
-    mutate(responses["services"][-1])
-    responses["revisions"]["analytics-dashboard-00003"] = _dt_revision("analytics-dashboard-00001", attached=False)
-    by_name, report, _ = _dt_checks(responses=responses)
+def test_database_target_refuses_an_unreadable_revision_inventory(revisions: object, fragment: str) -> None:
+    by_name, report, _ = _dt_checks(responses=_dt_responses(revisions=revisions))
 
     check = by_name["database-target:cloud_run_writers"]
     assert check.ok is False
@@ -9972,6 +9988,10 @@ def _dt_is_read_only(call: list[str]) -> bool:
         (_dt_responses(dsn=_dt_dsn(database="oday")), {}, "database-target:session_bridge"),
         (_dt_responses(dsn=_dt_dsn(user="oday")), {}, "database-target:session_bridge"),
         (_dt_responses(jobs=[_dt_job("manual-sql-runner")]), {}, "database-target:cloud_run_writers"),
+        *(
+            pytest.param(shape.values[0], {}, "database-target:cloud_run_writers", id=f"preflight-{shape.id}")
+            for shape in _DT_ATTACHED_OLD_REVISION_SHAPES[2:]
+        ),
         (_dt_responses(users=[{"name": _DT_USER}, {"name": "analyst"}]), {}, "database-target:db_users"),
         (_dt_responses(secret_version={"name": f"projects/{_DT_PROJECT_NUMBER}/secrets/{_DT_SECRET}/versions/{_DT_VERSION}", "state": "DISABLED"}), {}, "database-target:identity"),
         (_dt_responses(), {"ODAY_DATABASE_URL_SECRET": f"{_DT_SECRET}:latest"}, "database-target:config"),
@@ -10091,7 +10111,10 @@ def _dt_cross_region_writer() -> dict[str, object]:
     ("responses", "fragment"),
     [
         pytest.param(_dt_cross_region_writer(), "services/analytics-dashboard", id="cross-region-writer"),
-        pytest.param(_dt_foreign_old_revision(), "services/analytics-dashboard", id="old-revision-serving"),
+        *(
+            pytest.param(shape.values[0], "services/analytics-dashboard", id=shape.id)
+            for shape in _DT_ATTACHED_OLD_REVISION_SHAPES
+        ),
         pytest.param(
             _dt_responses(regions=[{"locationId": "us-central1"}]), "omits the target region", id="incomplete-regions"
         ),
