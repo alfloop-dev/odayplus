@@ -544,7 +544,7 @@ File-level copyleft: source of any modified MPL file must be offered.
 - `concat-map` 0.0.1 (npm)
 - `convert-source-map` 2.0.0 (npm)
 - `cross-env` 10.1.0 (npm)
-- `cross-spawn` 7.0.6 (npm)
+- `cross-spawn` 7.1.2 (npm)
 - `css.escape` 1.5.1 (npm)
 - `csstype` 3.2.3 (npm)
 - `data-view-buffer` 1.0.2 (npm)
