@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:sha256-1cc73989491b4d985a44d435ba3887b2",
+  "serialNumber": "urn:uuid:sha256-84bd839d4045ef0c4984140b45e4129b",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-01T15:00:07.449597+00:00",
+    "timestamp": "2026-12-01T20:16:06.333306+00:00",
     "tools": [
       {
         "vendor": "ODay Plus",
@@ -16,21 +16,21 @@
       "name": "oday-plus",
       "version": "0.1.0",
       "type": "application",
-      "purl": "pkg:generic/alfloop-dev/odayplus@7a6284aaf12b38efdf3dd217b3f318d7d5063ec2",
-      "bom-ref": "pkg:generic/alfloop-dev/odayplus@7a6284aaf12b38efdf3dd217b3f318d7d5063ec2"
+      "purl": "pkg:generic/alfloop-dev/odayplus@9844d3d0dfa6cbc0f75a26a499aea9b02106b145",
+      "bom-ref": "pkg:generic/alfloop-dev/odayplus@9844d3d0dfa6cbc0f75a26a499aea9b02106b145"
     },
     "properties": [
       {
         "name": "git-sha",
-        "value": "7a6284aaf12b38efdf3dd217b3f318d7d5063ec2"
+        "value": "9844d3d0dfa6cbc0f75a26a499aea9b02106b145"
       },
       {
         "name": "sbom-hash",
-        "value": "1cc73989491b4d985a44d435ba3887b2ee3c835aae2344bdb7abd91be74c561f"
+        "value": "84bd839d4045ef0c4984140b45e4129b9630e637ba32be7179a19e2c6d8a6051"
       },
       {
         "name": "sbom-content-digest",
-        "value": "sha256:10b4dc03b52f4d9de62aab743ce7e48a7b25e3b58d89cd9b9209270030c43ba2"
+        "value": "sha256:be9b663dd4825b4b146a86fcedc3434a8c5aff7a3208d2a6004c3d585c66f1ca"
       },
       {
         "name": "container-base-images",
@@ -15918,10 +15918,10 @@
     },
     {
       "name": "semver",
-      "version": "3.0.4",
+      "version": "3.2.0",
       "type": "library",
-      "purl": "pkg:pypi/semver@3.0.4",
-      "bom-ref": "pkg:pypi/semver@3.0.4",
+      "purl": "pkg:pypi/semver@3.2.0",
+      "bom-ref": "pkg:pypi/semver@3.2.0",
       "scope": "required",
       "licenses": [
         {
@@ -15933,11 +15933,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "afc7d8c584a5ed0a11033af086e8af226a9c0b206f313e0301f8dd7b6b589602"
+          "content": "adf2c822d2d8908a1dce0121da7da6511851fbd33080e61da8d2ba1e0677e8f3"
         },
         {
           "alg": "SHA256",
-          "content": "9c824d87ba7f7ab4a1890799cec8596f15c1241cb473404ea1cb0c55e4b04746"
+          "content": "7a90434311f2d9914b1902490439d2c37b9477cd27958ff5f67021afa3e5db0b"
         }
       ],
       "supplier": {
@@ -18645,7 +18645,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:generic/alfloop-dev/odayplus@7a6284aaf12b38efdf3dd217b3f318d7d5063ec2",
+      "ref": "pkg:generic/alfloop-dev/odayplus@9844d3d0dfa6cbc0f75a26a499aea9b02106b145",
       "dependsOn": [
         "pkg:npm/@deck.gl/core@9.3.7",
         "pkg:npm/@deck.gl/layers@9.3.7",
@@ -21200,7 +21200,7 @@
         "pkg:pypi/requests@2.34.2",
         "pkg:pypi/requirements-parser@0.13.1",
         "pkg:pypi/rich-argparse@1.8.0",
-        "pkg:pypi/semver@3.0.4",
+        "pkg:pypi/semver@3.2.0",
         "pkg:pypi/setuptools@84.1.0",
         "pkg:pypi/simplejson@4.1.1",
         "pkg:pypi/sqlglot@30.13.0",
