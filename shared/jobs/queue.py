@@ -395,6 +395,7 @@ class InMemoryJobQueue:
         delivery_state: JobDeliveryState | None = None,
         expected_version: int | None = None,
         fence_token: int | None = None,
+        expected_status: JobStatus | None = None,
         error_message: str | None = None,
     ) -> None:
         """Write a job's outcome, and settle its delivery state alongside it.
@@ -427,6 +428,10 @@ class InMemoryJobQueue:
             if fence_token is not None and record.fence_token != fence_token:
                 raise JobFenceRejectedError(
                     f"Job fence token mismatch: expected {fence_token}, got {record.fence_token}"
+                )
+            if expected_status is not None and record.status != expected_status:
+                raise JobFenceRejectedError(
+                    f"Job status mismatch: expected {expected_status.value}, got {record.status.value}"
                 )
 
             resolved_payload = payload if payload is not None else record.payload

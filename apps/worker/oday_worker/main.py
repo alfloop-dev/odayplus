@@ -6,6 +6,8 @@ import socket
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
+from contextvars import ContextVar
 from typing import Any
 from uuid import uuid4
 
@@ -40,12 +42,20 @@ class _LeaseHeartbeat:
         self._version = job.version
         self._failure: BaseException | None = None
         self._state_lock = threading.Lock()
+        self._commit_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run,
             name=f"job-heartbeat-{job.job_id}",
             daemon=True,
         )
+
+    def snapshot(self) -> tuple[int, BaseException | None]:
+        with self._state_lock:
+            return self._version, self._failure
+
+    def commit_guard(self):
+        return self._commit_lock
 
     def start(self) -> None:
         self._thread.start()
@@ -69,64 +79,81 @@ class _LeaseHeartbeat:
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval_seconds):
-            for _ in range(3):
-                try:
-                    latest = self._queue.get(self._job_id)
-                except BaseException as exc:
-                    with self._state_lock:
-                        self._failure = exc
-                    self._stop.set()
+            with self._commit_lock:
+                if self._stop.is_set():
                     return
-
-                if latest is None:
-                    with self._state_lock:
-                        self._failure = ValueError(f"Job {self._job_id} not found")
-                    self._stop.set()
-                    return
-                if latest.status != JobStatus.RUNNING:
-                    with self._state_lock:
-                        self._failure = ValueError(
-                            f"Job {self._job_id} is no longer RUNNING (now {latest.status.value})"
-                        )
-                    self._stop.set()
-                    return
-                if latest.fence_token != self._fence_token:
-                    with self._state_lock:
-                        self._failure = JobFenceRejectedError(
-                            f"Job {self._job_id} fence moved: expected {self._fence_token}, got {latest.fence_token}"
-                        )
-                    self._stop.set()
-                    return
-
-                try:
-                    new_version = self._heartbeat(
-                        self._job_id,
-                        expected_version=latest.version,
-                        fence_token=self._fence_token,
-                    )
-                    with self._state_lock:
-                        self._version = new_version
-                    break
-                except (JobFenceRejectedError, ValueError) as exc:
+                for _ in range(3):
                     try:
-                        latest_check = self._queue.get(self._job_id)
-                    except Exception:
-                        latest_check = None
-                    if (
-                        latest_check is not None
-                        and latest_check.status == JobStatus.RUNNING
-                        and latest_check.fence_token == self._fence_token
-                    ):
-                        continue
-                    with self._state_lock:
-                        self._failure = exc
-                    self._stop.set()
-                    return
-                except BaseException as exc:
-                    with self._state_lock:
-                        self._failure = exc
-                    self._stop.set()
-                    return
+                        latest = self._queue.get(self._job_id)
+                    except BaseException as exc:
+                        with self._state_lock:
+                            self._failure = exc
+                        self._stop.set()
+                        return
+
+                    if latest is None:
+                        with self._state_lock:
+                            self._failure = ValueError(f"Job {self._job_id} not found")
+                        self._stop.set()
+                        return
+                    if latest.status != JobStatus.RUNNING:
+                        with self._state_lock:
+                            self._failure = ValueError(
+                                f"Job {self._job_id} is no longer RUNNING (now {latest.status.value})"
+                            )
+                        self._stop.set()
+                        return
+                    if latest.fence_token != self._fence_token:
+                        with self._state_lock:
+                            self._failure = JobFenceRejectedError(
+                                f"Job {self._job_id} fence moved: expected {self._fence_token}, got {latest.fence_token}"
+                            )
+                        self._stop.set()
+                        return
+
+                    try:
+                        new_version = self._heartbeat(
+                            self._job_id,
+                            expected_version=latest.version,
+                            fence_token=self._fence_token,
+                        )
+                        with self._state_lock:
+                            self._version = new_version
+                        break
+                    except (JobFenceRejectedError, ValueError) as exc:
+                        try:
+                            latest_check = self._queue.get(self._job_id)
+                        except Exception:
+                            latest_check = None
+                        if (
+                            latest_check is not None
+                            and latest_check.status == JobStatus.RUNNING
+                            and latest_check.fence_token == self._fence_token
+                        ):
+                            continue
+                        with self._state_lock:
+                            self._failure = exc
+                        self._stop.set()
+                        return
+                    except BaseException as exc:
+                        with self._state_lock:
+                            self._failure = exc
+                        self._stop.set()
+                        return
+
+
+_ACTIVE_LEASE_HEARTBEAT: ContextVar[_LeaseHeartbeat | None] = ContextVar(
+    "active_lease_heartbeat", default=None
+)
+
+
+def active_job_lease_state(job_id: str, fence_token: int) -> tuple[int | None, BaseException | None, Any]:
+    """Return ``(version, failure, commit_guard)`` for the current worker's own heartbeat."""
+    heartbeat = _ACTIVE_LEASE_HEARTBEAT.get()
+    if heartbeat is None or heartbeat._job_id != job_id or heartbeat._fence_token != fence_token:
+        return None, None, nullcontext()
+    version, failure = heartbeat.snapshot()
+    return version, failure, heartbeat.commit_guard()
 
 
 class ODayWorker:
@@ -269,7 +296,11 @@ class ODayWorker:
                 elif not (canonical_native_retrieval_job or canonical_native_assisted_entry_job or canonical_native_parser_job
                           or canonical_native_geocode_job):
                     heartbeat.start()
-                self.execute_job(job)
+                hb_token = _ACTIVE_LEASE_HEARTBEAT.set(heartbeat)
+                try:
+                    self.execute_job(job)
+                finally:
+                    _ACTIVE_LEASE_HEARTBEAT.reset(hb_token)
                 current_version, heartbeat_failure = heartbeat.stop()
                 duration = time.monotonic() - start_time
                 latest_job = self.job_queue.get(job.job_id)
@@ -388,6 +419,8 @@ class ODayWorker:
                     or latest_job.fence_token != job.fence_token
                 ):
                     self._record_stale_worker(job, JobFenceRejectedError("Job execution ownership changed"))
+                elif isinstance(exc, JobFenceRejectedError):
+                    self._record_stale_worker(job, exc)
                 elif heartbeat_failure is not None:
                     self._record_stale_worker(job, JobFenceRejectedError("NATIVE_PARSER_OUTCOME_UNRESOLVED")
                         if canonical_native_parser_job else heartbeat_failure)
@@ -435,16 +468,26 @@ class ODayWorker:
                         target_status = JobStatus.QUEUED
                     else:
                         target_status = JobStatus.FAILED
+                    target_delivery_state = (
+                        JobDeliveryState.RETRYING
+                        if target_status == JobStatus.QUEUED
+                        else JobDeliveryState.DEAD_LETTER
+                    )
+                    build_failure_payload = getattr(exc, "build_failure_payload", None)
+                    if callable(build_failure_payload):
+                        update_payload = build_failure_payload(
+                            payload,
+                            target_status=target_status,
+                            delivery_state=target_delivery_state,
+                        )
+                    else:
+                        update_payload = payload if target_status == JobStatus.QUEUED else None
                     try:
                         self.job_queue.update_status(
                             job.job_id,
                             target_status,
-                            payload=payload if target_status == JobStatus.QUEUED else None,
-                            delivery_state=(
-                                JobDeliveryState.RETRYING
-                                if target_status == JobStatus.QUEUED
-                                else JobDeliveryState.DEAD_LETTER
-                            ),
+                            payload=update_payload,
+                            delivery_state=target_delivery_state,
                             expected_version=expected_ver,
                             fence_token=job.fence_token,
                             error_message=str(exc),

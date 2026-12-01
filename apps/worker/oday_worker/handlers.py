@@ -247,16 +247,13 @@ def _external_fetch_reason_code(record: Any) -> str:
 
 
 BATCH_LISTING_INTAKE_JOB_TYPE = "batch-listing-intake"
+BATCH_LISTING_INTAKE_EXECUTION_MODE = "atomic"
+LEGACY_PRE_CUTOVER_DRAIN_CODE = "LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED"
 
 # Batch-imported rows are operator-supplied, so they carry their own source
 # identity rather than a retrieval provider's. Nothing in the corpus shares it,
 # which is why a batch row can never take the identity-match branch.
 BATCH_LISTING_INTAKE_SOURCE_ID = "SRC-BATCH-IMPORT"
-
-# A receipt checkpoint races only with this job's own lease heartbeat, which
-# bumps the row version without taking the job away. Two re-reads absorb that;
-# anything still rejecting is a real ownership loss.
-_CHECKPOINT_WRITE_ATTEMPTS = 3
 
 
 def batch_listing_intake_id(tenant_id: str, job_id: str, item_id: str) -> str:
@@ -335,6 +332,7 @@ def _default_batch_listing_item_executor(
     correlation_id: str | None = None,
     service: Any | None = None,
     actor_name: str | None = None,
+    require_absent: bool = False,
 ) -> tuple[str | None, Any | None]:
     """Land one batch listing row through the assisted-intake business path.
 
@@ -342,7 +340,10 @@ def _default_batch_listing_item_executor(
     a durable intake record that can be read back after a restart, or
     ``(None, ItemError)`` when the row itself is the problem.
     """
-    from modules.opsboard.application.network_listings import NetworkListingPolicyError
+    from modules.opsboard.application.network_listings import (
+        NetworkListingConflict,
+        NetworkListingPolicyError,
+    )
     from shared.jobs.receipts import ItemError
 
     address_raw = item.get("address_raw") or item.get("addressRaw") or item.get("address")
@@ -384,7 +385,10 @@ def _default_batch_listing_item_executor(
             correlation_id=correlation_id,
             idempotency_key=item.get("idempotency_key"),
             actor_name=actor_name,
+            require_absent=require_absent,
         )
+    except NetworkListingConflict as exc:
+        raise NonRetryableJobError(f"{LEGACY_PRE_CUTOVER_DRAIN_CODE}: {exc}") from exc
     except NetworkListingPolicyError as exc:
         return None, ItemError(
             code="INTAKE_SCOPE_REJECTED",
@@ -394,122 +398,379 @@ def _default_batch_listing_item_executor(
     return str(intake["id"]), None
 
 
+def _extract_batch_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_items = payload.get("items") if payload.get("items") is not None else payload.get("rows")
+    if raw_items is None:
+        return []
+    if not isinstance(raw_items, list):
+        raise NonRetryableJobError("Batch listing intake payload items must be a list")
+    return raw_items
 
-def checkpoint_batch_item_result(
-    job: JobRecord, persistence: PersistenceBundle, result: Any
-) -> tuple[list[Any], bool]:
-    """Deliver one result through the persisted job/item/attempt and lease fence.
 
-    The attempt-start receipt is the authority. Every CAS retry reloads it so
-    neither duplicate results nor another item's checkpoint can be overwritten
-    from a worker's old in-memory receipt.
+def _has_legacy_batch_checkpoint(payload: dict[str, Any]) -> bool:
+    existing_receipt = payload.get("receipt")
+    if not isinstance(existing_receipt, dict):
+        return False
+    if existing_receipt.get("execution_mode") == BATCH_LISTING_INTAKE_EXECUTION_MODE:
+        return False
+    for rec in existing_receipt.get("items") or ():
+        if not isinstance(rec, dict):
+            continue
+        status_val = str(rec.get("item_status") or "").upper()
+        if (
+            int(rec.get("attempt") or 0) >= 1
+            or rec.get("result_ref") is not None
+            or (status_val and status_val != "PENDING")
+        ):
+            return True
+    return False
+
+
+def _find_landed_batch_intakes(
+    persistence: PersistenceBundle,
+    *,
+    tenant_id: str,
+    job_id: str,
+    items: list[dict[str, Any]],
+) -> list[str]:
+    if not tenant_id or not items:
+        return []
+    scoped_provider = getattr(persistence, "operator_intake_repository_for_tenant", None)
+    scoped_repo = scoped_provider(tenant_id) if callable(scoped_provider) else None
+    legacy_repo = getattr(persistence, "operator_intake_repository", None)
+    landed: list[str] = []
+    seen: set[str] = set()
+    for idx, raw_item in enumerate(items):
+        if not isinstance(raw_item, dict):
+            continue
+        item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
+        if not item_id:
+            continue
+        intake_id = batch_listing_intake_id(tenant_id, job_id, item_id)
+        if intake_id in seen:
+            continue
+        found = False
+        if scoped_repo is not None and scoped_repo.get_intake(intake_id) is not None:
+            found = True
+        elif legacy_repo is not None and legacy_repo.get_intake(intake_id) is not None:
+            found = True
+        if found:
+            seen.add(intake_id)
+            landed.append(intake_id)
+    return landed
+
+
+def inspect_batch_listing_intake_drain_readiness(persistence: PersistenceBundle) -> dict[str, Any]:
+    """Read-only cutover drain inspection for ``batch-listing-intake`` jobs.
+
+    Reports any queued/running pre-cutover jobs, parked drain-required jobs,
+    and historical ``PARTIAL`` receipts without mutating or deleting data.
     """
-    import logging
-    from dataclasses import replace
+    from shared.infrastructure.persistence.job_queue import DurableJobQueue
 
-    from shared.jobs.queue import JobFenceRejectedError
-    from shared.jobs.receipts import (
-        DurableJobReceipt,
-        apply_item_result,
-        derive_batch_status_and_summary,
-    )
-
-    def discarded(reason: str) -> None:
-        logging.getLogger(__name__).warning(
-            "Batch item result discarded: job=%s item=%s attempt=%s reason=%s",
-            job.job_id, result.item_id, result.attempt, reason,
+    queue = persistence.job_queue
+    records: list[JobRecord] = []
+    if isinstance(queue, DurableJobQueue) and getattr(persistence, "engine", None) is not None:
+        rows = persistence.engine.query(
+            "SELECT * FROM durable_jobs WHERE job_type = ? ORDER BY created_at, job_id",
+            (BATCH_LISTING_INTAKE_JOB_TYPE,),
         )
-        if reason == "execution ownership changed" and result.result_ref:
-            # Cancellation/fencing wins the receipt CAS, but a business write
-            # may already have landed. Preserve a durable reconciliation link
-            # rather than pretending the rejected result produced nothing.
-            persisted_items = (latest.payload.get("receipt") or {}).get("items", []) if latest else []
-            accounted = any(
-                item.get("item_id") == result.item_id
-                and item.get("result_ref") == result.result_ref
-                for item in persisted_items if isinstance(item, dict)
-            )
-            if not accounted:
-                from shared.audit import AuditEvent
+        records = [DurableJobQueue._row_to_record(row) for row in rows]
+    elif hasattr(queue, "_jobs"):
+        records = [
+            rec
+            for rec in queue._jobs.values()
+            if rec.job_type == BATCH_LISTING_INTAKE_JOB_TYPE
+        ]
 
-                persistence.audit_log.record(
-                    AuditEvent(
-                        event_type="batch.item_result.uncheckpointed",
-                        actor="worker", action="reconcile", resource="job/batch-listing-intake",
-                        outcome="reconciliation_required", correlation_id=job.correlation_id,
-                        job_id=job.job_id,
-                        metadata={
-                            "tenant_id": job.payload.get("tenant_id"),
-                            "item_id": result.item_id, "attempt": result.attempt,
-                            "landed_result_ref": result.result_ref,
-                            "observed_job_status": latest.status.value if latest else "missing",
-                            "submitted_fence_token": job.fence_token,
-                            "reason": reason,
-                        },
+    blocking_pre_cutover_jobs: list[dict[str, Any]] = []
+    parked_drain_required_jobs: list[dict[str, Any]] = []
+    historical_partial_jobs: list[dict[str, Any]] = []
+
+    for rec in records:
+        payload = rec.payload if isinstance(rec.payload, dict) else {}
+        tenant_id = str(payload.get("tenant_id") or "").strip()
+        raw_items = payload.get("items") if payload.get("items") is not None else payload.get("rows")
+        items = raw_items if isinstance(raw_items, list) else []
+        landed_ids = _find_landed_batch_intakes(
+            persistence, tenant_id=tenant_id, job_id=rec.job_id, items=items
+        )
+        has_legacy_cp = _has_legacy_batch_checkpoint(payload)
+        is_atomic_mode = payload.get("execution_mode") == BATCH_LISTING_INTAKE_EXECUTION_MODE
+
+        if rec.status == JobStatus.PARTIAL:
+            summary = (payload.get("receipt") or {}).get("summary") or payload.get("summary") or {}
+            historical_partial_jobs.append(
+                {
+                    "job_id": rec.job_id,
+                    "tenant_id": tenant_id,
+                    "status": rec.status.value,
+                    "succeeded_count": int(summary.get("succeeded_count", 0)),
+                    "failed_count": int(summary.get("failed_count", 0)),
+                    "landed_intake_ids": landed_ids,
+                }
+            )
+            continue
+
+        if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            if has_legacy_cp or landed_ids or not is_atomic_mode:
+                reasons: list[str] = []
+                if has_legacy_cp:
+                    reasons.append("legacy_checkpoint_present")
+                if landed_ids:
+                    reasons.append("landed_intakes_detected")
+                if not is_atomic_mode:
+                    reasons.append("missing_atomic_execution_mode")
+                blocking_pre_cutover_jobs.append(
+                    {
+                        "job_id": rec.job_id,
+                        "tenant_id": tenant_id,
+                        "status": rec.status.value,
+                        "reasons": reasons,
+                        "landed_intake_ids": landed_ids,
+                    }
+                )
+        elif rec.status == JobStatus.FAILED and (
+            str(rec.error_message or "").startswith(LEGACY_PRE_CUTOVER_DRAIN_CODE)
+            or has_legacy_cp
+            or bool(landed_ids)
+        ):
+            parked_drain_required_jobs.append(
+                {
+                    "job_id": rec.job_id,
+                    "tenant_id": tenant_id,
+                    "status": rec.status.value,
+                    "error_message": rec.error_message,
+                    "landed_intake_ids": landed_ids,
+                }
+            )
+
+    return {
+        "drain_ready": len(blocking_pre_cutover_jobs) == 0,
+        "blocking_pre_cutover_jobs": blocking_pre_cutover_jobs,
+        "parked_drain_required_jobs": parked_drain_required_jobs,
+        "historical_partial_jobs": historical_partial_jobs,
+        "deployment_requires_approved_drain_evidence": True,
+    }
+
+
+class _AtomicBatchFailureMixin:
+    """Carry truthful rolled-back receipt details out of an aborted SQL transaction."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        job: JobRecord,
+        tenant_id: str,
+        items: list[dict[str, Any]],
+        failed_item_id: str,
+        failed_error: Any,
+        executed_item_ids: frozenset[str],
+        attempt_num: int,
+        started_at: str,
+        created_at: str,
+        occurred_at: str,
+        batch_retryable: bool,
+    ) -> None:
+        super().__init__(message)
+        self._job = job
+        self._tenant_id = tenant_id
+        self._items = items
+        self._failed_item_id = failed_item_id
+        self._failed_error = failed_error
+        self._executed_item_ids = executed_item_ids
+        self._attempt_num = attempt_num
+        self._started_at = started_at
+        self._created_at = created_at
+        self._occurred_at = occurred_at
+        self._batch_retryable = batch_retryable
+
+    def build_failure_payload(
+        self,
+        base_payload: dict[str, Any],
+        *,
+        target_status: JobStatus,
+        delivery_state: Any,
+    ) -> dict[str, Any]:
+        from shared.jobs.receipts import (
+            DurableJobReceipt,
+            ItemError,
+            ItemReceipt,
+            ItemStatus,
+            derive_batch_status_and_summary,
+        )
+
+        receipt_items: list[ItemReceipt] = []
+        is_terminal_failed = target_status == JobStatus.FAILED
+        for idx, raw_item in enumerate(self._items):
+            item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
+            idempotency_key = raw_item.get("idempotency_key")
+            was_attempted = item_id in self._executed_item_ids or item_id == self._failed_item_id
+            if item_id == self._failed_item_id:
+                receipt_items.append(
+                    ItemReceipt(
+                        item_id=item_id,
+                        item_status=ItemStatus.FAILED.value,
+                        attempt=self._attempt_num,
+                        result_ref=None,
+                        error=self._failed_error,
+                        idempotency_key=idempotency_key,
+                        last_attempt_at=self._occurred_at,
+                    )
+                )
+            elif is_terminal_failed:
+                receipt_items.append(
+                    ItemReceipt(
+                        item_id=item_id,
+                        item_status=ItemStatus.FAILED.value,
+                        attempt=self._attempt_num if was_attempted else 0,
+                        result_ref=None,
+                        error=ItemError(
+                            code="BATCH_ROLLED_BACK",
+                            message=(
+                                f"Batch transaction rolled back after item '{self._failed_item_id}' "
+                                "failed; item was not persisted"
+                            ),
+                            retryable=self._batch_retryable,
+                        ),
+                        idempotency_key=idempotency_key,
+                        last_attempt_at=self._occurred_at if was_attempted else None,
+                    )
+                )
+            else:
+                receipt_items.append(
+                    ItemReceipt(
+                        item_id=item_id,
+                        item_status=ItemStatus.PENDING.value,
+                        attempt=self._attempt_num if was_attempted else 0,
+                        result_ref=None,
+                        error=None,
+                        idempotency_key=idempotency_key,
+                        last_attempt_at=self._occurred_at if was_attempted else None,
                     )
                 )
 
-    for _ in range(_CHECKPOINT_WRITE_ATTEMPTS):
-        latest = persistence.job_queue.get(job.job_id)
-        if (
-            latest is None
-            or latest.status != JobStatus.RUNNING
-            or latest.fence_token != job.fence_token
-            or latest.job_type != job.job_type
-            or latest.payload.get("tenant_id") != job.payload.get("tenant_id")
-        ):
-            discarded("execution ownership changed")
-            raise JobFenceRejectedError("Batch result no longer owns a RUNNING job lease")
-        raw_receipt = latest.payload.get("receipt")
-        if not isinstance(raw_receipt, dict):
-            discarded("attempt checkpoint missing")
-            raise JobFenceRejectedError("Batch result has no persisted attempt checkpoint")
-        receipt = DurableJobReceipt.from_dict(raw_receipt)
-        current = list(receipt.items)
-        existing = next((item for item in current if item.item_id == result.item_id), None)
-        if existing is None or existing.attempt != result.attempt:
-            discarded("item attempt mismatch")
-            return current, False
-        # Timestamps and item keys belong to the persisted attempt, not to an
-        # incoming result that can be duplicated or delayed.
-        trusted_result = replace(
-            result, last_attempt_at=existing.last_attempt_at,
-            idempotency_key=existing.idempotency_key,
+        _, summary = derive_batch_status_and_summary(receipt_items)
+        delivery_value = delivery_state.value if hasattr(delivery_state, "value") else delivery_state
+        receipt = DurableJobReceipt(
+            job_id=self._job.job_id,
+            job_type=self._job.job_type,
+            tenant_id=self._tenant_id,
+            status=target_status.value.upper(),
+            delivery_state=delivery_value,
+            summary=summary,
+            items=tuple(receipt_items),
+            created_at=self._created_at,
+            started_at=self._started_at,
+            completed_at=self._occurred_at if is_terminal_failed else None,
+            correlation_id=self._job.correlation_id,
+            idempotency_key=self._job.idempotency_key,
+            execution_mode=BATCH_LISTING_INTAKE_EXECUTION_MODE,
         )
-        updated, applied = apply_item_result(current, trusted_result)
-        if not applied:
-            discarded("duplicate or settled item")
-            return current, False
-        _, summary = derive_batch_status_and_summary(updated)
-        payload = dict(latest.payload)
-        payload["receipt"] = replace(
-            receipt, items=tuple(updated), summary=summary,
-            status=JobStatus.RUNNING.value.upper(), completed_at=None,
-        ).to_dict()
-        payload["summary"] = summary.to_dict()
-        try:
-            persistence.job_queue.update_status(
-                job.job_id, JobStatus.RUNNING, payload=payload,
-                expected_version=latest.version, fence_token=job.fence_token,
-            )
-        except (JobFenceRejectedError, ValueError):
-            continue
-        return updated, True
-    discarded("checkpoint CAS retries exhausted")
-    raise JobFenceRejectedError("Batch result checkpoint did not persist")
+        updated_payload = dict(base_payload)
+        updated_payload["execution_mode"] = BATCH_LISTING_INTAKE_EXECUTION_MODE
+        updated_payload["started_at"] = self._started_at
+        updated_payload["receipt"] = receipt.to_dict()
+        updated_payload["summary"] = summary.to_dict()
+        return updated_payload
+
+
+class _AtomicBatchRetryableError(_AtomicBatchFailureMixin, RuntimeError):
+    """Retryable atomic batch failure; outer SQL transaction rolled back."""
+
+
+class _AtomicBatchNonRetryableError(_AtomicBatchFailureMixin, NonRetryableJobError):
+    """Permanent atomic batch failure; outer SQL transaction rolled back."""
+
+
+def _record_audit_in_transaction(
+    persistence: PersistenceBundle,
+    *,
+    tenant_id: str,
+    event: Any,
+) -> None:
+    from contextlib import nullcontext
+
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+
+    audit_log = getattr(persistence, "audit_log", None)
+    if audit_log is None:
+        return
+    engine = getattr(persistence, "engine", None)
+    sink = getattr(audit_log, "_worm_sink", None)
+    if (
+        engine is not None
+        and isinstance(audit_log, DurableAuditLog)
+        and sink is not None
+    ):
+        from shared.audit.durable_delivery import DurableAuditDelivery
+
+        delivery_scope = audit_log.transactional_worm_sink(
+            DurableAuditDelivery(engine, tenant_id, persistence.job_queue, sink)
+        )
+    else:
+        delivery_scope = nullcontext()
+    with delivery_scope:
+        audit_log.record(event)
+
+
+def _record_pre_cutover_drain_audit(
+    persistence: PersistenceBundle,
+    *,
+    job: JobRecord,
+    tenant_id: str,
+    has_legacy_checkpoint: bool,
+    landed_intake_ids: list[str],
+) -> None:
+    from shared.audit import AuditEvent
+
+    audit_log = getattr(persistence, "audit_log", None)
+    if audit_log is None:
+        return
+    event = AuditEvent(
+        event_type="batch.legacy_cutover.drain_required",
+        actor="worker",
+        action="drain_guard",
+        resource="job/batch-listing-intake",
+        outcome="drain_required",
+        correlation_id=job.correlation_id,
+        job_id=job.job_id,
+        metadata={
+            "tenant_id": tenant_id,
+            "job_id": job.job_id,
+            "has_legacy_checkpoint": has_legacy_checkpoint,
+            "landed_intake_ids": list(landed_intake_ids),
+            "disposition": LEGACY_PRE_CUTOVER_DRAIN_CODE,
+        },
+    )
+    engine = getattr(persistence, "engine", None)
+    if engine is not None:
+        with engine.transaction():
+            if getattr(engine, "dialect", None) != "postgresql" and not engine._conn.in_transaction:
+                engine.execute("BEGIN IMMEDIATE")
+            _record_audit_in_transaction(persistence, tenant_id=tenant_id, event=event)
+    else:
+        audit_log.record(event)
 
 
 def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) -> None:
-    """Process a batch listing intake job with durable per-item receipts.
+    """Process a batch listing intake job atomically (all-or-nothing) in one SQL unit.
 
-    Every item goes through three durable writes rather than one write at the
-    end: an attempt-start checkpoint, the business write, then a result
-    checkpoint. That ordering is what makes a crash recoverable. A replay can
-    see that an attempt had already started, and the business write it may be
-    repeating is addressed by :func:`batch_listing_intake_id`, so repeating it
-    converges on the record the interrupted attempt wrote instead of creating a
-    second one.
+    All business rows, existing audit events, and the terminal ``SUCCEEDED``
+    job status + receipt commit together inside ``engine.transaction()``. Any
+    item error, timeout, cancellation, lease expiration, fence move, or version
+    loss aborts the outer transaction so every new business write of this
+    attempt rolls back. Pre-cutover jobs that already carry legacy per-item
+    checkpoints or landed intakes are fenced for explicit operator drain and
+    reconciliation without mutating historical data.
     """
+    import copy
+    from contextlib import contextmanager
+
+    from apps.worker.oday_worker.main import active_job_lease_state
+    from shared.audit import AuditEvent
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
     from shared.infrastructure.persistence.job_queue import JobFenceRejectedError
     from shared.jobs.receipts import (
         DurableJobReceipt,
@@ -520,13 +781,15 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
     )
 
     payload = dict(job.payload)
-    items: list[dict[str, Any]] = payload.get("items") or payload.get("rows") or []
     tenant_id = str(payload.get("tenant_id") or "").strip()
     if not tenant_id:
         raise NonRetryableJobError("Batch listing intake job payload missing authenticated tenant scope")
 
+    items = _extract_batch_items(payload)
     seen_ids: set[str] = set()
     for idx, raw_item in enumerate(items):
+        if not isinstance(raw_item, dict):
+            raise NonRetryableJobError(f"Batch listing intake item at index {idx} must be an object")
         item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
         if not item_id or item_id in seen_ids:
             raise NonRetryableJobError(
@@ -534,237 +797,235 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
             )
         seen_ids.add(item_id)
 
+    has_legacy_checkpoint = _has_legacy_batch_checkpoint(payload)
+    landed_ids = _find_landed_batch_intakes(
+        persistence, tenant_id=tenant_id, job_id=job.job_id, items=items
+    )
+    if has_legacy_checkpoint or landed_ids:
+        _record_pre_cutover_drain_audit(
+            persistence,
+            job=job,
+            tenant_id=tenant_id,
+            has_legacy_checkpoint=has_legacy_checkpoint,
+            landed_intake_ids=landed_ids,
+        )
+        raise NonRetryableJobError(
+            f"{LEGACY_PRE_CUTOVER_DRAIN_CODE}: job {job.job_id} has prior legacy checkpoints or "
+            f"landed intakes ({len(landed_ids)}); explicit drain and reconciliation required"
+        )
+
+    engine = getattr(persistence, "engine", None)
+    if engine is not None:
+        if getattr(persistence.job_queue, "_engine", None) is not engine:
+            raise RuntimeError("Batch listing intake queue must share the transaction SQL engine")
+        audit_log = getattr(persistence, "audit_log", None)
+        if isinstance(audit_log, DurableAuditLog) and audit_log._engine is not engine:
+            raise RuntimeError("Batch listing intake audit log must share the transaction SQL engine")
+
     started_at = payload.get("started_at") or datetime.now(UTC).isoformat()
-    payload["started_at"] = started_at
     created_at_str = (
         job.created_at.isoformat()
         if hasattr(job.created_at, "isoformat")
         else str(job.created_at)
     )
+    existing_receipt = payload.get("receipt")
+    prior_attempt = 0
+    if isinstance(existing_receipt, dict):
+        for rec in existing_receipt.get("items") or ():
+            if isinstance(rec, dict):
+                prior_attempt = max(prior_attempt, int(rec.get("attempt") or 0))
+    attempt_num = max(prior_attempt + 1, int(job.attempts or 0), 1)
+    actor_name = payload.get("actor_name") or payload.get("submitter") or "批次匯入"
 
-    def _cancelled_item(
-        existing: ItemReceipt | None,
-        item_id: str,
-        idempotency_key: Any,
-    ) -> ItemReceipt:
-        """Settle a member the job never got a result for.
+    def _current_utc() -> datetime:
+        if engine is not None and getattr(engine, "dialect", None) == "postgresql":
+            row = engine.query_one("SELECT statement_timestamp() AS now_ts")
+            if row and row.get("now_ts"):
+                raw = row["now_ts"]
+                if isinstance(raw, datetime):
+                    return raw if raw.tzinfo else raw.replace(tzinfo=UTC)
+                parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        return datetime.now(UTC)
 
-        ``attempt`` distinguishes the two cases the contract separates: a member
-        cancelled before it ever ran keeps ``attempt == 0``, while one whose
-        attempt-start checkpoint had already landed keeps ``attempt >= 1``.
-        """
-        attempt = existing.attempt if existing else 0
-        started = attempt >= 1
-        return ItemReceipt(
-            item_id=item_id,
-            item_status=ItemStatus.CANCELLED.value,
-            attempt=attempt,
-            result_ref=None,
-            error=ItemError(
-                code="CANCELLED_MID_EXECUTION" if started else "CANCELLED_BEFORE_EXECUTION",
-                message=(
-                    "Job cancelled after the item attempt started"
-                    if started
-                    else "Job cancelled before item execution started"
-                ),
-                retryable=True,
-                details={"cancellation_reason": "OPERATOR_ABORT"},
-            ),
-            idempotency_key=idempotency_key,
-            last_attempt_at=existing.last_attempt_at if existing else None,
-        )
+    def _expected_lease_version() -> int:
+        hb_version, hb_failure, _ = active_job_lease_state(job.job_id, job.fence_token)
+        if hb_failure is not None:
+            raise JobFenceRejectedError(
+                f"Job {job.job_id} lease heartbeat lost ownership: {hb_failure}"
+            )
+        return hb_version if hb_version is not None else job.version
 
-    def _write_receipt(
-        receipt_items: list[ItemReceipt],
-        job_status: JobStatus,
-        *,
-        completed_at: str | None = None,
-        require_running: bool = False,
-    ) -> None:
-        """Persist the receipt derived from ``receipt_items``.
-
-        A rejected write is not swallowed. It means this worker no longer owns
-        the job, and executing further items would produce results nobody owns.
-        The lease heartbeat also bumps this row's version while we legitimately
-        hold it, so a version-only rejection is re-read and retried; a moved
-        fence token or a job that left ``RUNNING`` is checked explicitly and
-        raises immediately.
-        """
-        _, receipt_summary = derive_batch_status_and_summary(receipt_items)
-        receipt = DurableJobReceipt(
-            job_id=job.job_id,
-            job_type=job.job_type,
-            tenant_id=tenant_id,
-            status=job_status.value.upper(),
-            summary=receipt_summary,
-            items=tuple(receipt_items),
-            created_at=created_at_str,
-            started_at=started_at,
-            completed_at=completed_at,
-            correlation_id=job.correlation_id,
-            idempotency_key=job.idempotency_key,
-        )
-        payload["receipt"] = receipt.to_dict()
-        payload["summary"] = receipt_summary.to_dict()
-
-        rejection: Exception | None = None
-        for _ in range(_CHECKPOINT_WRITE_ATTEMPTS):
-            latest = persistence.job_queue.get(job.job_id)
-            if latest is None:
-                raise JobFenceRejectedError(f"Job {job.job_id} not found in queue")
-            if (
-                latest.fence_token is not None
-                and job.fence_token is not None
-                and latest.fence_token != job.fence_token
-            ):
-                raise JobFenceRejectedError(
-                    f"Job fence token moved: expected {job.fence_token}, "
-                    f"got {latest.fence_token}"
-                )
-            if latest.status != JobStatus.RUNNING and require_running:
-                raise JobFenceRejectedError(
-                    f"Job {job.job_id} left RUNNING mid-batch "
-                    f"(now {latest.status.value})"
-                )
-            try:
-                persistence.job_queue.update_status(
-                    job.job_id,
-                    job_status,
-                    payload=payload,
-                    delivery_state=None,
-                    expected_version=latest.version,
-                    fence_token=job.fence_token,
-                )
-            except (JobFenceRejectedError, ValueError) as exc:
-                rejection = exc
-                continue
-            return
-        if rejection is not None:
-            raise rejection
-        raise JobFenceRejectedError(
-            f"Job {job.job_id} receipt checkpoint did not persist"
-        )
-
-    def _settle_if_cancelled() -> bool:
-        # Cancellation is settled atomically by the queue from its persisted
-        # checkpoint. A late worker must never re-settle it from local results.
+    def _verify_live_lease() -> int:
+        expected_version = _expected_lease_version()
         latest = persistence.job_queue.get(job.job_id)
         if latest is None:
             raise JobFenceRejectedError(f"Job {job.job_id} not found in queue")
-        return latest.status in (
-            JobStatus.CANCELLED, JobStatus.SUCCEEDED, JobStatus.PARTIAL, JobStatus.FAILED,
-        )
-
-    existing_receipt = payload.get("receipt")
-    current_items: list[ItemReceipt] = []
-    if isinstance(existing_receipt, dict) and "items" in existing_receipt:
-        for it in existing_receipt["items"]:
-            rec = it if isinstance(it, ItemReceipt) else ItemReceipt.from_dict(it)
-            current_items.append(rec)
-    else:
-        for idx, raw_item in enumerate(items):
-            item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}")
-            current_items.append(
-                ItemReceipt(
-                    item_id=item_id,
-                    item_status=ItemStatus.PENDING.value,
-                    attempt=0,
-                    result_ref=None,
-                    error=None,
-                    idempotency_key=raw_item.get("idempotency_key"),
-                    last_attempt_at=None,
-                )
+        if latest.status != JobStatus.RUNNING:
+            raise JobFenceRejectedError(
+                f"Job {job.job_id} is no longer RUNNING (now {latest.status.value})"
             )
+        if latest.job_type != job.job_type or latest.payload.get("tenant_id") != tenant_id:
+            raise JobFenceRejectedError(f"Job {job.job_id} identity or tenant scope changed")
+        if latest.fence_token != job.fence_token:
+            raise JobFenceRejectedError(
+                f"Job fence token moved: expected {job.fence_token}, got {latest.fence_token}"
+            )
+        if latest.version != expected_version:
+            raise JobFenceRejectedError(
+                f"Job version lost: expected {expected_version}, got {latest.version}"
+            )
+        now_dt = _current_utc()
+        if latest.lease_expires_at is not None and latest.lease_expires_at <= now_dt:
+            raise JobFenceRejectedError(f"Job {job.job_id} lease expired")
+        if latest.leased_until is not None and latest.leased_until <= now_dt:
+            raise JobFenceRejectedError(f"Job {job.job_id} lease expired")
+        return expected_version
 
-    # One service per job, not per item: it loads the intake and listing corpora
-    # on construction and every member matches against the same corpus.
     service = build_batch_listing_intake_service(tenant_id, persistence)
+    if engine is not None:
+        service.transaction_scope(engine, tenant_id)
 
-    for idx, raw_item in enumerate(items):
-        item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}")
-        idempotency_key = raw_item.get("idempotency_key")
-
-        # 1. Read the live job row: cancellation and fencing are decided from
-        # persisted state, never from a flag carried in the payload.
-        latest_job = persistence.job_queue.get(job.job_id)
-        if latest_job is None:
-            raise JobFenceRejectedError(f"Job {job.job_id} not found in queue")
-
-        if latest_job.status in (JobStatus.CANCELLED, JobStatus.FAILED, JobStatus.SUCCEEDED, JobStatus.PARTIAL):
-            _settle_if_cancelled()
-            return
-
-        if latest_job.fence_token is not None and job.fence_token is not None:
-            if latest_job.fence_token != job.fence_token:
-                raise JobFenceRejectedError(
-                    f"Job fence token moved: expected {job.fence_token}, got {latest_job.fence_token}"
-                )
-
-        existing = next((it for it in current_items if it.item_id == item_id), None)
-
-        # Scoped retry gating: a retry pass re-runs only retryable failures.
-        # Succeeded, permanently failed and cancelled members are left as they
-        # are, so a retry can never duplicate work that already landed.
-        if existing is not None and existing.item_status != ItemStatus.PENDING.value:
-            if existing.item_status == ItemStatus.SUCCEEDED.value:
-                continue
-            if existing.item_status == ItemStatus.FAILED.value and existing.error and not existing.error.retryable:
-                continue
-            if existing.item_status == ItemStatus.CANCELLED.value:
-                continue
-
-        attempt_num = (existing.attempt if existing and existing.attempt > 0 else 0) + 1
-        now_iso = datetime.now(UTC).isoformat()
-
-        # 2. Checkpoint that this attempt started, before the business write.
-        # Without it, a crash mid-item is indistinguishable from a member that
-        # never ran, and a cancellation cannot tell attempt 0 from attempt >= 1.
-        candidate_items = [
-            ItemReceipt(
-                item_id=item_id,
-                item_status=ItemStatus.PENDING.value,
-                attempt=attempt_num,
-                result_ref=None,
-                error=None,
-                idempotency_key=idempotency_key,
-                last_attempt_at=now_iso,
+    @contextmanager
+    def _atomic_unit():
+        if engine is not None:
+            with engine.transaction():
+                yield
+        else:
+            intake_repo = service._intakes
+            before_intakes = (
+                copy.deepcopy(intake_repo.intakes)
+                if hasattr(intake_repo, "intakes") and isinstance(intake_repo.intakes, dict)
+                else None
             )
-            if it.item_id == item_id
-            else it
-            for it in current_items
-        ]
-        try:
-            _write_receipt(candidate_items, JobStatus.RUNNING, require_running=True)
-        except JobFenceRejectedError:
-            if _settle_if_cancelled():
-                return
-            raise
-        current_items = candidate_items
+            try:
+                yield
+            except BaseException:
+                if before_intakes is not None:
+                    intake_repo.intakes.clear()
+                    intake_repo.intakes.update(before_intakes)
+                raise
 
-        try:
-            actor_name = payload.get("actor_name") or payload.get("submitter") or "批次匯入"
-            result_ref, error = _default_batch_listing_item_executor(
-                raw_item,
-                tenant_id,
-                persistence,
-                job_id=job.job_id,
-                item_id=item_id,
-                correlation_id=job.correlation_id,
-                service=service,
-                actor_name=actor_name,
+    with _atomic_unit():
+        _verify_live_lease()
+
+        # Re-check pre-cutover landed rows inside the transaction boundary.
+        landed_in_tx = _find_landed_batch_intakes(
+            persistence, tenant_id=tenant_id, job_id=job.job_id, items=items
+        )
+        if landed_in_tx:
+            raise NonRetryableJobError(
+                f"{LEGACY_PRE_CUTOVER_DRAIN_CODE}: job {job.job_id} already has landed intakes "
+                f"({len(landed_in_tx)}); explicit drain and reconciliation required"
             )
-            if error is not None:
-                item_result = ItemReceipt(
+
+        completed_items: list[ItemReceipt] = []
+        executed_item_ids: set[str] = set()
+
+        for idx, raw_item in enumerate(items):
+            item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
+            idempotency_key = raw_item.get("idempotency_key")
+            now_iso = datetime.now(UTC).isoformat()
+
+            try:
+                result_ref, error = _default_batch_listing_item_executor(
+                    raw_item,
+                    tenant_id,
+                    persistence,
+                    job_id=job.job_id,
                     item_id=item_id,
-                    item_status=ItemStatus.FAILED.value,
-                    attempt=attempt_num,
-                    result_ref=None,
-                    error=error,
-                    idempotency_key=idempotency_key,
-                    last_attempt_at=now_iso,
+                    correlation_id=job.correlation_id,
+                    service=service,
+                    actor_name=actor_name,
+                    require_absent=True,
                 )
-            else:
-                item_result = ItemReceipt(
+            except JobFenceRejectedError:
+                raise
+            except NonRetryableJobError as exc:
+                err_obj = ItemError(
+                    code="EXECUTION_ERROR",
+                    message=str(exc),
+                    retryable=False,
+                )
+                raise _AtomicBatchNonRetryableError(
+                    f"Batch item '{item_id}' failed permanently: {exc}",
+                    job=job,
+                    tenant_id=tenant_id,
+                    items=items,
+                    failed_item_id=item_id,
+                    failed_error=err_obj,
+                    executed_item_ids=frozenset(executed_item_ids),
+                    attempt_num=attempt_num,
+                    started_at=started_at,
+                    created_at=created_at_str,
+                    occurred_at=now_iso,
+                    batch_retryable=False,
+                ) from exc
+            except TimeoutError as exc:
+                err_obj = ItemError(
+                    code="EXECUTION_TIMEOUT",
+                    message=str(exc) or "Batch item execution timed out",
+                    retryable=True,
+                )
+                raise _AtomicBatchRetryableError(
+                    f"Batch item '{item_id}' timed out: {exc}",
+                    job=job,
+                    tenant_id=tenant_id,
+                    items=items,
+                    failed_item_id=item_id,
+                    failed_error=err_obj,
+                    executed_item_ids=frozenset(executed_item_ids),
+                    attempt_num=attempt_num,
+                    started_at=started_at,
+                    created_at=created_at_str,
+                    occurred_at=now_iso,
+                    batch_retryable=True,
+                ) from exc
+            except Exception as exc:
+                err_obj = ItemError(
+                    code="EXECUTION_ERROR",
+                    message=str(exc),
+                    retryable=True,
+                )
+                raise _AtomicBatchRetryableError(
+                    f"Batch item '{item_id}' failed: {exc}",
+                    job=job,
+                    tenant_id=tenant_id,
+                    items=items,
+                    failed_item_id=item_id,
+                    failed_error=err_obj,
+                    executed_item_ids=frozenset(executed_item_ids),
+                    attempt_num=attempt_num,
+                    started_at=started_at,
+                    created_at=created_at_str,
+                    occurred_at=now_iso,
+                    batch_retryable=True,
+                ) from exc
+
+            if error is not None:
+                error_cls = (
+                    _AtomicBatchRetryableError
+                    if bool(getattr(error, "retryable", False))
+                    else _AtomicBatchNonRetryableError
+                )
+                raise error_cls(
+                    f"Batch item '{item_id}' failed ({error.code}): {error.message}",
+                    job=job,
+                    tenant_id=tenant_id,
+                    items=items,
+                    failed_item_id=item_id,
+                    failed_error=error,
+                    executed_item_ids=frozenset(executed_item_ids),
+                    attempt_num=attempt_num,
+                    started_at=started_at,
+                    created_at=created_at_str,
+                    occurred_at=now_iso,
+                    batch_retryable=bool(getattr(error, "retryable", False)),
+                )
+
+            executed_item_ids.add(item_id)
+            completed_items.append(
+                ItemReceipt(
                     item_id=item_id,
                     item_status=ItemStatus.SUCCEEDED.value,
                     attempt=attempt_num,
@@ -773,53 +1034,69 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     idempotency_key=idempotency_key,
                     last_attempt_at=now_iso,
                 )
-        except JobFenceRejectedError:
-            raise
-        except Exception as exc:
-            is_retryable = not isinstance(exc, NonRetryableJobError)
-            item_result = ItemReceipt(
-                item_id=item_id,
-                item_status=ItemStatus.FAILED.value,
-                attempt=attempt_num,
-                result_ref=None,
-                error=ItemError(
-                    code="EXECUTION_ERROR",
-                    message=str(exc),
-                    retryable=is_retryable,
-                ),
-                idempotency_key=idempotency_key,
-                last_attempt_at=now_iso,
             )
 
-        # Deliver through the same durable result boundary used by retries
-        # and delayed/duplicate result deliveries.
-        try:
-            current_items, _ = checkpoint_batch_item_result(job, persistence, item_result)
-        except JobFenceRejectedError:
-            if _settle_if_cancelled():
-                return
-            raise
+        completed_at_iso = datetime.now(UTC).isoformat()
+        aggregate_status, receipt_summary = derive_batch_status_and_summary(completed_items)
+        if aggregate_status != JobStatus.SUCCEEDED:
+            raise RuntimeError(
+                f"Atomic batch completion derived unexpected status {aggregate_status.value}"
+            )
 
-    # Terminal settlement: anything still unresolved was never given a result.
-    current_items = [
-        _cancelled_item(it, it.item_id, it.idempotency_key)
-        if it.item_status == ItemStatus.PENDING.value
-        else it
-        for it in current_items
-    ]
-
-    aggregate_status, _ = derive_batch_status_and_summary(current_items)
-    try:
-        _write_receipt(
-            current_items,
-            aggregate_status,
-            completed_at=datetime.now(UTC).isoformat(),
-            require_running=True,
+        receipt = DurableJobReceipt(
+            job_id=job.job_id,
+            job_type=job.job_type,
+            tenant_id=tenant_id,
+            status=JobStatus.SUCCEEDED.value.upper(),
+            delivery_state=None,
+            summary=receipt_summary,
+            items=tuple(completed_items),
+            created_at=created_at_str,
+            started_at=started_at,
+            completed_at=completed_at_iso,
+            correlation_id=job.correlation_id,
+            idempotency_key=job.idempotency_key,
+            execution_mode=BATCH_LISTING_INTAKE_EXECUTION_MODE,
         )
-    except JobFenceRejectedError:
-        if _settle_if_cancelled():
-            return
-        raise
+        final_payload = dict(payload)
+        final_payload["execution_mode"] = BATCH_LISTING_INTAKE_EXECUTION_MODE
+        final_payload["started_at"] = started_at
+        final_payload["receipt"] = receipt.to_dict()
+        final_payload["summary"] = receipt_summary.to_dict()
+
+        _, _, commit_guard = active_job_lease_state(job.job_id, job.fence_token)
+        with commit_guard:
+            commit_version = _verify_live_lease()
+            persistence.job_queue.update_status(
+                job.job_id,
+                JobStatus.SUCCEEDED,
+                payload=final_payload,
+                delivery_state=None,
+                expected_version=commit_version,
+                fence_token=job.fence_token,
+                expected_status=JobStatus.RUNNING,
+            )
+
+        _record_audit_in_transaction(
+            persistence,
+            tenant_id=tenant_id,
+            event=AuditEvent(
+                event_type="batch.listing_intake.completed",
+                actor="worker",
+                action="complete",
+                resource="job/batch-listing-intake",
+                outcome="succeeded",
+                correlation_id=job.correlation_id,
+                job_id=job.job_id,
+                metadata={
+                    "tenant_id": tenant_id,
+                    "item_count": len(completed_items),
+                    "succeeded_count": len(completed_items),
+                    "attempt": attempt_num,
+                    "execution_mode": BATCH_LISTING_INTAKE_EXECUTION_MODE,
+                },
+            ),
+        )
 
 
 def handle_store_ops_materialize(job: JobRecord, persistence: PersistenceBundle) -> None:
@@ -973,13 +1250,16 @@ def build_default_registry() -> JobRegistry:
 
 
 __all__ = [
+    "BATCH_LISTING_INTAKE_EXECUTION_MODE",
     "BATCH_LISTING_INTAKE_JOB_TYPE",
     "EXTERNAL_FETCH_JOB_TYPE",
     "FORECAST_JOB_TYPE",
+    "LEGACY_PRE_CUTOVER_DRAIN_CODE",
     "STORE_OPS_MATERIALIZE_JOB_TYPE",
     "build_default_registry",
     "handle_batch_listing_intake",
     "handle_external_fetch",
     "handle_forecast",
     "handle_store_ops_materialize",
+    "inspect_batch_listing_intake_drain_readiness",
 ]

@@ -270,3 +270,42 @@ python3 -c "from shared.governance.vocabularies import JobStatus, JobDeliverySta
 # 5. 查證代碼庫中無任何寫入 JobStatus.PARTIAL 的偽生產者
 rg -n --glob '*.py' --glob '*.ts' --glob '*.tsx' 'JobStatus\s*\.\s*PARTIAL' apps modules shared packages
 ```
+
+---
+
+## 7. 2026-12-01 修訂與當前實際證據（`ODP-SHARED001-DURABLE-ATOMIC-261201`）
+
+> 本節為 2026-12-01 附加修訂紀錄；上文 §1–§6 保留 2026-09-03 原始查證與移交封包紀錄，不覆寫歷史。
+
+### 7.1 歷史脈絡（#1285 / #1302）與 2026-12-01 修訂
+
+1. **歷史實作與對帳**：
+   - PR #1285（`ODP-DURABLE-PARTIAL-IMPL-001`，commit `b19513a1419497dce2ddd5054df5bbe0bd732a69` / merge `91dd050ad`）曾於 `apps/worker/oday_worker/handlers.py::handle_batch_listing_intake` 導入三階段逐項 checkpoint 與 `JobStatus.PARTIAL` 寫入。
+   - PR #1302（`ODP-JOB-PARTIAL-PRODUCER-RECONCILIATION-001`，merge `84a024c34`）據此將 `set_valued_requirements.json` 中 `ODP-FR-SHARED-001 / PARTIAL` 索引更新為 `status: "satisfied"`，並因缺乏 live production 證據與 H06 人類簽核維持 `BLOCKED_BY_EVIDENCE`。
+2. **2026-12-01 原子化修正（`ODP-SHARED001-DURABLE-ATOMIC-261201`）**：
+   - `handle_batch_listing_intake` 改為在單一 SQL 交易單元（`engine.transaction()`）內執行全批業務寫入（`NetworkListingService.record_batch_assisted_entry`）、既有稽核與終態 `JobStatus.SUCCEEDED`；任何項目錯誤、timeout、取消、lease 過期、fence 或 version loss 均中止交易並回滾該嘗試的新業務寫入，不在 outer transaction 內吞下失敗並 commit。
+   - 移除舊逐項 checkpoint 寫入器（`checkpoint_batch_item_result`），新工作不再走 legacy row-by-row writer。
+   - 沿用原 `ODayWorker` 重試擁有者（暫態失敗進入 `QUEUED` + `JobDeliveryState.RETRYING` 整批安全重試；永久失敗或重試耗盡進入 `FAILED` + `JobDeliveryState.DEAD_LETTER`）；公開回執在回滾後不冒稱未落庫列成功（`succeeded_count == 0`、`result_ref == None`）；`POST /api/v1/jobs/{job_id}/retries` 維持授權、租戶與逐項範圍驗證，不接受未授權項。
+
+### 7.2 適用路徑邊界
+
+| 路徑 | 語意 | 說明 |
+|---|---|---|
+| `POST /api/v1/jobs` → `build_default_registry()` → `handle_batch_listing_intake` → `record_batch_assisted_entry` | **Durable All-or-Nothing（單一 SQL 交易）** | 全成功一起 commit；任何錯誤、timeout、取消、fence 或 version loss 全批回滾；不寫入新的 `JobStatus.PARTIAL` |
+| `POST /api/v1/intake-batches`（HTTP 207） | **同步 API Per-Item 結果** | 維持既有 `BatchIntakeReceipt` 逐列 `ACCEPTED`／`REJECTED` 語意 |
+| `POST /api/v1/intake-batches/xlsx/commit` | **同步 API Per-Item 結果** | 維持既有 `XlsxCommitReceipt` 逐列驗證與提交語意 |
+
+### 7.3 歷史 `PARTIAL` 保留與切換前排空處置
+
+1. **歷史 `PARTIAL` 唯讀保留**：既已完成之歷史 `PARTIAL` 收據（含 `GET /api/v1/jobs/{job_id}` 與 `TenantScopedJobReceiptStore.get_durable_receipt`）及已落地業務資料完整保留、不改寫、不刪除；對歷史 `PARTIAL` 呼叫 `POST /api/v1/jobs/{job_id}/retries` 會以 `409 LEGACY_PARTIAL_DRAIN_REQUIRED` 拒絕，不走舊 writer。
+2. **切換前未完成／可能已逐列落地工作**：`handle_batch_listing_intake` 於寫入前檢查是否存在舊版非 atomic checkpoint 或已落地之 `batch_listing_intake_id` 列；若存在，記錄 `batch.legacy_cutover.drain_required` 稽核並以 `NonRetryableJobError`（`LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED`）停駐於 `FAILED`／`DEAD_LETTER`，不重做、不刪除、不篡改既有歷史資料。
+3. **可讀回之排空檢查與部署閘門**：`apps/worker/oday_worker/handlers.py::inspect_batch_listing_intake_drain_readiness` 提供唯讀排空檢視（列出阻擋中之 pre-cutover 佇列／執行中工作、已停駐之 `LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED` 工作與歷史 `PARTIAL` 工作及已落地 intake ID）。**正式部署前仍須人工核可線上排空證據**。
+
+### 7.4 當前實際證據與非 Production 邊界
+
+- **Manifest 索引狀態**：因預設 worker registry 已無新 `JobStatus.PARTIAL` 寫入路徑，`delivery_toolchain/governance/set_valued_requirements.json` 中 `ODP-FR-SHARED-001 / PARTIAL` 回復為 `status: "absent"`，並維持 `disposition.state: "BLOCKED_BY_EVIDENCE"`（`HB-SHARED001-PARTIAL-001`，不代人類簽署 `DECIDED` 亦不冒充 `VERIFIED`）。
+- **自動化驗證套件（可重建合成資料）**：
+  - `tests/reliability/test_durable_partial_batch.py`（SQLite／in-memory 原子提交、回滾、暫態重試、fence／version loss、授權／遮罩、歷史 `PARTIAL` 唯讀與排空、同步 HTTP 207／XLSX 逐項結果對照）
+  - `tests/integration/test_assisted_listing_postgresql_runtime.py`（隔離 PostgreSQL：跨連線不可見未提交寫入、併發取消／fence／version loss 回滾、重啟讀回、混合批次與同步 207／XLSX 對照）
+  - `tests/governance/test_job_partial_disposition.py`、`tests/governance/test_remediation_truth_reconciliation.py`、`delivery_toolchain/governance/check_requirement_members.py`
+- **明確非 Production 聲明**：所有自動化 SQLite 與隔離 PostgreSQL 測試僅驗證代碼庫行為，**不等同於** live production 環境驗證、線上排空認可或 H06 人類治理批准。

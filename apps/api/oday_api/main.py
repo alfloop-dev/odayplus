@@ -1247,36 +1247,49 @@ else:
                 payload = {
                     k: v
                     for k, v in payload.items()
-                    if k not in ("receipt", "summary", "delivery_state", "status", "_retry_count")
+                    if k not in ("receipt", "summary", "delivery_state", "status", "_retry_count", "execution_mode")
                 }
-                raw_items = payload.get("items") or payload.get("rows")
+                raw_items = payload.get("items") if payload.get("items") is not None else payload.get("rows")
                 principal = principal_from_headers(request.headers)
                 normalized_items: list[dict[str, Any]] = []
+                if raw_items is not None and not isinstance(raw_items, list):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail={
+                            "code": "INVALID_BATCH_ITEMS",
+                            "message": "Batch items must be a list of objects",
+                        },
+                    )
                 if isinstance(raw_items, list):
                     seen_ids: set[str] = set()
                     for idx, raw_item in enumerate(raw_items):
-                        if isinstance(raw_item, dict):
-                            item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
-                            if item_id in seen_ids:
-                                raise HTTPException(
-                                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                                    detail={
-                                        "code": "DUPLICATE_ITEM_ID",
-                                        "message": f"Duplicate item_id '{item_id}' in batch items",
-                                    },
-                                )
-                            seen_ids.add(item_id)
-                            norm_item, item_scope = _normalize_batch_item_scope(raw_item, item_id)
-                            authorize_intake_action(
-                                principal,
-                                "submit_csv",
-                                collection_scope=item_scope,
-                                tenant_id=active_tenant_id,
-                                correlation_id=getattr(request.state, "correlation_id", None),
+                        if not isinstance(raw_item, dict):
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail={
+                                    "code": "INVALID_BATCH_ITEMS",
+                                    "message": f"Batch item at index {idx} must be an object",
+                                },
                             )
-                            normalized_items.append(norm_item)
-                        else:
-                            normalized_items.append(raw_item)
+                        item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
+                        if not item_id or item_id in seen_ids:
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail={
+                                    "code": "DUPLICATE_ITEM_ID",
+                                    "message": f"Duplicate item_id '{item_id}' in batch items",
+                                },
+                            )
+                        seen_ids.add(item_id)
+                        norm_item, item_scope = _normalize_batch_item_scope(raw_item, item_id)
+                        authorize_intake_action(
+                            principal,
+                            "submit_csv",
+                            collection_scope=item_scope,
+                            tenant_id=active_tenant_id,
+                            correlation_id=getattr(request.state, "correlation_id", None),
+                        )
+                        normalized_items.append(norm_item)
                     if "items" in payload or "rows" not in payload:
                         payload["items"] = normalized_items
                     else:
@@ -1292,6 +1305,7 @@ else:
                 )
                 payload = {
                     **payload,
+                    "execution_mode": "atomic",
                     "tenant_id": active_tenant_id,
                     "submitter": principal.subject_id,
                     "actor_name": actor_name_val,
@@ -1774,18 +1788,34 @@ else:
                             detail="OWNERSHIP_REQUIRED",
                         )
 
-                raw_items = job.payload.get("items") or job.payload.get("rows") or []
+                raw_items = job.payload.get("items") if job.payload.get("items") is not None else job.payload.get("rows")
+                if raw_items is not None and not isinstance(raw_items, list):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail={
+                            "code": "INVALID_BATCH_ITEMS",
+                            "message": "Batch items must be a list of objects",
+                        },
+                    )
                 if isinstance(raw_items, list):
                     for idx, raw_item in enumerate(raw_items):
-                        if isinstance(raw_item, dict):
-                            item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
-                            _, item_scope = _normalize_batch_item_scope(raw_item, item_id)
-                            authorize_intake_action(
-                                principal,
-                                "submit_csv",
-                                collection_scope=item_scope,
-                                tenant_id=active_tenant_id,
+                        if not isinstance(raw_item, dict):
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail={
+                                    "code": "INVALID_BATCH_ITEMS",
+                                    "message": f"Batch item at index {idx} must be an object",
+                                },
                             )
+                        item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
+                        _, item_scope = _normalize_batch_item_scope(raw_item, item_id)
+                        authorize_intake_action(
+                            principal,
+                            "submit_csv",
+                            collection_scope=item_scope,
+                            tenant_id=active_tenant_id,
+                            correlation_id=getattr(request.state, "correlation_id", None),
+                        )
             else:
                 principal = principal_from_headers(request.headers)
                 if not principal.authenticated:
@@ -1805,7 +1835,7 @@ else:
                     },
                 )
 
-            # 2. State validation: reject RUNNING, QUEUED, SUCCEEDED
+            # 2. State validation: reject RUNNING, QUEUED, SUCCEEDED, and historical PARTIAL
             if job.status in (JobStatus.RUNNING, JobStatus.QUEUED):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1822,12 +1852,42 @@ else:
                         "message": "Cannot retry a SUCCEEDED job",
                     },
                 )
-            if job.status not in (JobStatus.PARTIAL, JobStatus.FAILED):
+            if job.status == JobStatus.PARTIAL:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "LEGACY_PARTIAL_DRAIN_REQUIRED",
+                        "message": (
+                            "Historical PARTIAL batch jobs are preserved read-only after the "
+                            "atomic batch cutover and require explicit drain/reconciliation "
+                            "instead of retry"
+                        ),
+                    },
+                )
+            if job.status != JobStatus.FAILED:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={
                         "code": "INVALID_JOB_STATE",
                         "message": f"Cannot retry job in {job.status.value.upper()} state",
+                    },
+                )
+
+            from apps.worker.oday_worker.handlers import (
+                BATCH_LISTING_INTAKE_EXECUTION_MODE,
+                LEGACY_PRE_CUTOVER_DRAIN_CODE,
+                _has_legacy_batch_checkpoint,
+            )
+
+            if str(job.error_message or "").startswith(LEGACY_PRE_CUTOVER_DRAIN_CODE) or _has_legacy_batch_checkpoint(job.payload):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": LEGACY_PRE_CUTOVER_DRAIN_CODE,
+                        "message": (
+                            "Pre-cutover batch job with legacy checkpoints or landed intakes "
+                            "requires explicit drain/reconciliation instead of retry"
+                        ),
                     },
                 )
 
@@ -1870,6 +1930,8 @@ else:
                     },
                 )
 
+            payload.pop("_retry_count", None)
+            payload["execution_mode"] = BATCH_LISTING_INTAKE_EXECUTION_MODE
             payload["_retry_scope"] = retry_scope
             try:
                 job_queue.update_status(
@@ -1878,6 +1940,7 @@ else:
                     payload=payload,
                     delivery_state=None,
                     expected_version=job.version,
+                    expected_status=JobStatus.FAILED,
                 )
             except (JobFenceRejectedError, ValueError) as exc:
                 raise HTTPException(
