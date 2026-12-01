@@ -27,7 +27,9 @@ import {
   getSecondaryActionLabels,
   getLocalAuditEvents,
   formatCompactDateTime,
+  formatIssueHeroMeta,
   formatSla,
+  formatSlaDeadline,
   getStatusLabel,
   getSeverityLabel,
   getSeverityTone,
@@ -1377,13 +1379,14 @@ export function DesignStoreOpsWorkspace({
                   aria-pressed={row.id === issue.id}
                   className={styles.storeQueueItem}
                   data-active={row.id === issue.id}
+                  data-issue-id={row.id}
                   key={row.id}
                   onClick={() => setSelectedIssueId(row.id)}
+                  title={row.id}
                   type="button"
                 >
                   <span className={styles.storeTopline}>
                     <i aria-hidden="true" data-tone={getSeverityTone(row.severity)} />
-                    <small>{row.id}</small>
                     <b data-tone={getSeverityTone(row.severity)}>
                       {getSeverityLabel(row.severity)}
                     </b>
@@ -1408,15 +1411,14 @@ export function DesignStoreOpsWorkspace({
         <section className={styles.storeDetail} aria-label={hasActualIssue ? `${issue.id} detail` : "門市唯讀資訊"}>
           {unresolvedRequestedIssue ? <p role="status">指定事件不存在、無權限或不在目前篩選範圍；未開啟其他事件。</p> : null}
           {hasActualIssue ? (<>
-          <section className={styles.issueHero}>
-            <div className={styles.issueHeroTopline}>
+          <section className={styles.issueHero} data-issue-id={issue.id}>
+            <div className={styles.issueHeroTopline} title={issue.id}>
               <span>
-                <span className={styles.issueId}>{issue.id}</span>
                 <b data-tone={getSeverityTone(issue.severity)}>{getSeverityLabel(issue.severity)}</b>
                 <b data-tone={getStatusTone(issue.status)}>{getStatusLabel(issue.status)}</b>
               </span>
               <small>
-                {issue.storeName} · {storeObj?.city ?? "—"} · {getSourceLabel(issue.source)}
+                {formatIssueHeroMeta(issue, storeObj)}
               </small>
             </div>
             <h2>{issue.title}</h2>
@@ -1827,7 +1829,7 @@ export function DesignStoreOpsWorkspace({
               </div>
               <div>
                 <dt>期限</dt>
-                <dd>今日 {formatCompactDateTime(issue.slaDueAt)} 前完成</dd>
+                <dd>{formatSlaDeadline(issue.slaDueAt)}</dd>
               </div>
             </dl>
             <button

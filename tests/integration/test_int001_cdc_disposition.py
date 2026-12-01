@@ -3,7 +3,9 @@
 Acceptance checks:
 1. ODP-FR-INT-001 requirement members are governed in set_valued_requirements.json with exact 5 members.
 2. Satisfied members (BATCH, API, FILE) resolve to genuine codebase symbols.
-3. EVENT and CDC resolve to the scoped adapter but stay BLOCKED_BY_EVIDENCE (no live receipt) and carry NO AI self-signed waivers.
+3. EVENT and CDC resolve to the scoped adapter and are not VERIFIED (no live receipt). EVENT stays
+   BLOCKED_BY_EVIDENCE; CDC carries the owner's 2026-12-01 time-bounded waiver (DECIDED, expiry
+   2027-03-01) with its live evidence list kept. Neither carries an AI self-signed waiver.
 4. Contract integration mode taxonomy maintains integrity and excludes unapproved CDC modes.
 5. Production credential and source database boundaries fail closed.
 """
@@ -55,18 +57,30 @@ class TestInt001RequirementDisposition:
             assert member.get("disposition", {}).get("state") == "VERIFIED"
 
         # EVENT and CDC are delivered in code by the scoped adapter (PR #1340)
-        # but have no live receipt: satisfied, and held at BLOCKED_BY_EVIDENCE.
+        # but have no live receipt: satisfied, never VERIFIED.
         for name in ("EVENT", "CDC"):
             member = members[name]
             assert member["status"] == "satisfied"
             assert resolve(REPO_ROOT, member["evidence"]) is None
             assert member.get("note", "").strip()
             disp = member.get("disposition", {})
-            assert disp.get("state") == "BLOCKED_BY_EVIDENCE"
-            assert disp.get("assigned_to")
+            assert disp.get("state") != "VERIFIED"
             assert disp.get("evidence_needed")
             assert disp.get("rationale")
-            assert disp.get("next_review_date")
+
+        event = members["EVENT"]["disposition"]
+        assert event.get("state") == "BLOCKED_BY_EVIDENCE"
+        assert event.get("assigned_to")
+        assert event.get("next_review_date")
+
+        # CDC: owner's 2026-12-01 time-bounded waiver over the kept BLOCKED_BY_EVIDENCE record.
+        cdc = members["CDC"]["disposition"]
+        assert cdc.get("state") == "DECIDED"
+        assert cdc.get("previous_state") == "BLOCKED_BY_EVIDENCE"
+        assert cdc.get("decision_date") == "2026-12-01"
+        assert cdc.get("expiry") == "2027-03-01"
+        assert cdc["history"][-1]["state"] == "BLOCKED_BY_EVIDENCE"
+        assert cdc["history"][-1]["evidence_needed"] == cdc["evidence_needed"]
 
     def test_cdc_disposition_forbids_ai_self_signed_waiver(self) -> None:
         payload = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))

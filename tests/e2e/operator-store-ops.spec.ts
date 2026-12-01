@@ -207,9 +207,9 @@ test("Package 10 issue detail exposes the four-light evidence without legacy fil
   ).toBeVisible({ timeout: 30_000 });
 
   await expect(page.locator('[aria-label="門市 Issue queue"]')).toContainText(
-    "ISS-1024",
+    "晚間負評與清潔分數同步惡化",
   );
-  await page.getByText("ISS-1024", { exact: true }).first().click();
+  await page.locator('[aria-label="門市 Issue queue"] [data-issue-id="ISS-1024"]').click();
   await expect(page.getByText("FORECASTOPS 四燈")).toBeVisible();
   // This legacy mock has no health-owner metadata; its raw colors are not measurements.
   for (const dimension of ["需求", "設備", "清潔", "利潤"]) {
@@ -233,6 +233,10 @@ test("ISS-1024 lifecycle writes through Store Ops API and reloads updated state"
   ).toBeVisible({ timeout: 30_000 });
 
   await page.getByRole("button", { exact: true, name: "完成 Triage" }).click();
+  await expect(page.getByRole("dialog").getByLabel("研判備註（選填）")).toHaveValue("");
+  await page.getByRole("dialog")
+    .getByLabel("研判備註（選填）")
+    .fill(String(memoryWorkflowSamples.triage.requestPayload.notes));
   await page.getByRole("dialog")
     .getByRole("button", { exact: true, name: "完成 Triage" })
     .click();

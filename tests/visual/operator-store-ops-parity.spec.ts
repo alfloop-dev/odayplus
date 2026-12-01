@@ -170,7 +170,10 @@ for (const width of [1440, 1024, 390]) {
     const trigger = page.getByLabel("Action rail").getByRole("button", { name: "完成 Triage", exact: true });
     await trigger.click();
     const panel = page.getByRole("dialog", { name: "完成 Triage", exact: true });
+    const fixtureNotes = String(visualMemoryTriageSample.requestPayload.notes);
     await panel.getByLabel("根因分類").selectOption("payment");
+    await expect(panel.getByLabel("研判備註（選填）")).toHaveValue("");
+    await panel.getByLabel("研判備註（選填）").fill(fixtureNotes);
     await panel.getByRole("button", { name: "完成 Triage", exact: true }).click();
     await expect(panel).toHaveAttribute("aria-busy", "true");
     await expect(panel.getByRole("status")).toBeFocused();
@@ -190,6 +193,7 @@ for (const width of [1440, 1024, 390]) {
     finish();
     await expect(panel.getByRole("alert")).toContainText("HTTP 503");
     await expect(panel.getByLabel("根因分類")).toHaveValue("payment");
+    await expect(panel.getByLabel("研判備註（選填）")).toHaveValue(fixtureNotes);
     await expect(panel.getByRole("alert")).toBeFocused();
     await expect(panel.getByRole("button", { name: "完成 Triage", exact: true })).toBeEnabled();
     const failedAxe = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();

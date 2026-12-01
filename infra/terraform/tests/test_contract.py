@@ -539,10 +539,18 @@ class StagingDeployerIamWriteBackTests(unittest.TestCase):
         for role in self.ROOT_DECLARED:
             self.assertIn(f'role    = "{role}"', self.root_part)
 
-    def test_custom_roles_match_live_and_only_the_attach_role_is_new(self) -> None:
-        roles = re.findall(r"\n    (\w+) = \{\n(.*?)\n      live = (true|false)\n    \}", self.section, re.DOTALL)
+    def test_custom_roles_match_live_and_least_privilege_additions(self) -> None:
+        roles = re.findall(r"\n    (\w+) = \{\n(.*?)\n      live\s*= (true|false)\n    \}", self.section, re.DOTALL)
         by_name = {name: (body, live) for name, body, live in roles}
-        self.assertEqual(set(by_name), {"stagingLifecycleSqlUsers", "stagingWebLbAttach"})
+        self.assertEqual(
+            set(by_name),
+            {
+                "stagingLifecycleSqlUsers",
+                "stagingWebLbAttach",
+                "stagingRestoreRehearsalList",
+                "stagingRestoreRehearsalAb",
+            },
+        )
         sql_body, sql_live = by_name["stagingLifecycleSqlUsers"]
         self.assertEqual(sql_live, "true")
         self.assertEqual(set(re.findall(r'"(cloudsql\.[^"]+)"', sql_body)), self.LIVE_SQL_USERS_PERMISSIONS)
@@ -562,6 +570,37 @@ class StagingDeployerIamWriteBackTests(unittest.TestCase):
                 "compute.regionNetworkEndpointGroups.delete",
                 "compute.regionNetworkEndpointGroups.use",
             },
+        )
+        list_body, list_live = by_name["stagingRestoreRehearsalList"]
+        self.assertEqual(list_live, "false")
+        self.assertEqual(set(re.findall(r'"(cloudsql\.[^"]+)"', list_body)), {"cloudsql.instances.list"})
+        ab_body, ab_live = by_name["stagingRestoreRehearsalAb"]
+        self.assertEqual(ab_live, "false")
+        self.assertEqual(
+            set(re.findall(r'"(cloudsql\.[^"]+)"', ab_body)),
+            {
+                "cloudsql.backupRuns.create",
+                "cloudsql.backupRuns.delete",
+                "cloudsql.backupRuns.get",
+                "cloudsql.backupRuns.list",
+                "cloudsql.instances.delete",
+                "cloudsql.instances.restoreBackup",
+            },
+        )
+        cond_match = re.search(
+            r"staging_deployer_custom_role_conditions = .*?\{\n(.*?)\n  \} : \{\}",
+            self.section,
+            re.DOTALL,
+        )
+        assert cond_match is not None
+        cond_block = cond_match.group(1)
+        self.assertEqual(re.findall(r"\n    (\w+) = \{", "\n" + cond_block), ["stagingRestoreRehearsalAb"])
+        self.assertIn('title       = "staging-restore-rehearsal-ab-only"', cond_block)
+        self.assertIn(
+            'expression  = "(resource.type == \\"sqladmin.googleapis.com/Instance\\" || '
+            'resource.type == \\"sqladmin.googleapis.com/BackupRun\\") && '
+            'resource.name.startsWith(\\"projects/${var.project_id}/instances/oday-rst-\\")"',
+            cond_block,
         )
 
     def test_conditional_project_iam_admin_matches_live(self) -> None:
@@ -864,9 +903,22 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
         self.assertIn('resource.labels.service_name = \\"oday-prod-api\\"', output)
         self.assertIn('account_id   = "oday-prod-smoke-operator"', output)
         for permission in (
-            "cloudsql.backupRuns.create", "cloudsql.backupRuns.get", "cloudsql.backupRuns.list", "cloudsql.instances.get",
+            "cloudsql.backupRuns.create",
+            "cloudsql.backupRuns.get",
+            "cloudsql.backupRuns.list",
+            "cloudsql.databases.get",
+            "cloudsql.instances.get",
+            "cloudsql.users.list",
         ):
             self.assertIn(f'"{permission}"', output)
+        for forbidden in (
+            "cloudsql.backupRuns.delete",
+            "cloudsql.databases.delete",
+            "cloudsql.instances.delete",
+            "cloudsql.instances.restoreBackup",
+            "cloudsql.users.delete",
+        ):
+            self.assertNotIn(f'"{forbidden}"', output)
         self.assertRegex(
             output,
             rf'(?m)^\s*\+\s+audit_worm_sink_uri\s+= "gs://oday-prod-audit-worm-{self.PROJECT}/audit-evidence"$',
@@ -876,6 +928,58 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
         self.assertIn('account_id   = "oday-prod-audit-reader"', output)
         # No model is served: nothing model-related is required or projected.
         self.assertNotIn("ODP_AVM_", output)
+
+    def test_staging_deployer_custom_roles_plan_scoped_restore_rehearsal_condition(self) -> None:
+        import json
+
+        project = "odayplus-runtime-20260825"
+        image = f"asia-east1-docker.pkg.dev/{project}/oday/{{}}@sha256:" + "1" * 64
+        tfvars = {
+            "project_id": project,
+            "environment": "staging",
+            "api_image": image.format("api"),
+            "web_image": image.format("web"),
+            "release_sha": "1" * 40,
+            "release_profile": "core-ops",
+            "web_base_url": "https://console-staging.oday-plus.com.tw",
+            "web_load_balancer_enabled": True,
+        }
+        (self.workdir / "staging_deployer_new_roles.tfvars.json").write_text(
+            json.dumps(tfvars), encoding="utf-8"
+        )
+        result = self._run(
+            "plan",
+            "-no-color",
+            "-refresh=false",
+            "-var-file=staging_deployer_new_roles.tfvars.json",
+            '-target=google_project_iam_member.staging_deployer_custom["stagingWebLbAttach"]',
+            '-target=google_project_iam_member.staging_deployer_custom["stagingRestoreRehearsalList"]',
+            '-target=google_project_iam_member.staging_deployer_custom["stagingRestoreRehearsalAb"]',
+            chdir=self.workdir,
+            home=self.home,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        created = {
+            address
+            for address in self._created(output)
+            if not address.startswith("google_project_service.required[")
+        }
+        self.assertEqual(
+            created,
+            {
+                'google_project_iam_custom_role.staging_deployer["stagingLifecycleSqlUsers"]',
+                'google_project_iam_custom_role.staging_deployer["stagingWebLbAttach"]',
+                'google_project_iam_member.staging_deployer_custom["stagingWebLbAttach"]',
+                'google_project_iam_custom_role.staging_deployer["stagingRestoreRehearsalList"]',
+                'google_project_iam_member.staging_deployer_custom["stagingRestoreRehearsalList"]',
+                'google_project_iam_custom_role.staging_deployer["stagingRestoreRehearsalAb"]',
+                'google_project_iam_member.staging_deployer_custom["stagingRestoreRehearsalAb"]',
+            },
+        )
+        self.assertEqual(output.count('title       = "staging-restore-rehearsal-ab-only"'), 1)
+        self.assertIn(f"projects/{project}/instances/oday-rst-", output)
+        self.assertNotIn("google_service_account.github_deployer", output)
 
     def test_production_fails_closed(self) -> None:
         cases = {

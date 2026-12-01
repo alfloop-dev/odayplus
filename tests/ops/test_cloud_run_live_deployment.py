@@ -9831,7 +9831,337 @@ def test_gcloud_readback_is_read_only_and_never_echoes_its_output(
         validator._gcloud_readback(("sql", "instances", "describe", _DT_INSTANCE))
     assert _DT_PASSWORD not in str(raised.value)
     assert "failed with exit 3" in raised.value.detail
+    assert raised.value.location_policy_violated_for is None
     assert log.read_text(encoding="utf-8").split() == ["sql", "instances", "describe", _DT_INSTANCE, "--quiet"]
+
+
+def _location_policy_stderr(
+    *,
+    consumer: str = f"projects/{_DT_PROJECT_NUMBER}",
+    location: str = "me-central2",
+    service: str = "run.googleapis.com",
+    reason: str = "LOCATION_POLICY_VIOLATED",
+    domain: str = "googleapis.com",
+) -> str:
+    return (
+        f"ERROR: (gcloud.run.services.list) [{_DT_PASSWORD}] Permission denied on 'locations/{location}'.\n"
+        "Access to the region is unavailable. Please contact our sales team.\n"
+        "- '@type': type.googleapis.com/google.rpc.ErrorInfo\n"
+        f"  domain: {domain}\n"
+        "  metadata:\n"
+        f"    consumer: {consumer}\n"
+        f"    location: {location}\n"
+        f"    service: {service}\n"
+        f"  reason: {reason}\n"
+    )
+
+
+def test_database_target_gcloud_readback_parses_location_policy_violation_strictly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    stderr_file = tmp_path / "stderr.txt"
+    gcloud = tmp_path / "gcloud"
+    gcloud.write_text(
+        "#!/bin/sh\n"
+        f'cat "{stderr_file}" >&2\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    gcloud.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+    stderr_file.write_text(_location_policy_stderr(), encoding="utf-8")
+    with pytest.raises(validator.DatabaseTargetError) as raised:
+        validator._gcloud_readback(
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json")
+        )
+    assert _DT_PASSWORD not in str(raised.value)
+    assert _DT_PASSWORD not in repr(raised.value.location_policy_violated_for)
+    assert raised.value.location_policy_violated_for == (
+        f"projects/{_DT_PROJECT_NUMBER}",
+        "me-central2",
+    )
+
+    valid = _location_policy_stderr()
+    for bad_args, bad_stderr in [
+        (
+            ("run", "regions", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            valid,
+        ),
+        (
+            ("secrets", "versions", "access", "1", "--region=me-central2"),
+            valid,
+        ),
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            _location_policy_stderr(reason="IAM_PERMISSION_DENIED"),
+        ),
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            _location_policy_stderr(location="us-central1"),
+        ),
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            _location_policy_stderr(service="sqladmin.googleapis.com"),
+        ),
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            _location_policy_stderr(consumer=f"projects/{_DT_PASSWORD}"),
+        ),
+        # Duplicate / conflicting reason key (Codex static counterexample).
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            valid.replace(
+                "  reason: LOCATION_POLICY_VIOLATED\n",
+                "  reason: IAM_PERMISSION_DENIED\n  reason: LOCATION_POLICY_VIOLATED\n",
+            ),
+        ),
+        # Duplicate metadata block merging consumer/location across two blocks.
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            valid.replace(
+                "    location: me-central2\n",
+                "  metadata:\n    location: me-central2\n",
+            ),
+        ),
+        # Duplicate metadata key overwriting foreign consumer with target consumer.
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            valid.replace(
+                f"    consumer: projects/{_DT_PROJECT_NUMBER}\n",
+                f"    consumer: projects/999999999999\n    consumer: projects/{_DT_PROJECT_NUMBER}\n",
+            ),
+        ),
+        # Malformed line inside ErrorInfo block.
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            valid.replace(
+                "  domain: googleapis.com\n",
+                "  domain: googleapis.com\n  malformed line without colon\n",
+            ),
+        ),
+        # Trailing unparsed line after ErrorInfo block.
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            valid + "trailing unexpected output\n",
+        ),
+        # Two ErrorInfo entries with conflicting reasons.
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            _location_policy_stderr(reason="IAM_PERMISSION_DENIED")
+            + valid[valid.index("- '@type':") :],
+        ),
+        # Unexpected extra key inside ErrorInfo or metadata.
+        (
+            ("run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"),
+            valid + "  extra: unexpected\n",
+        ),
+    ]:
+        stderr_file.write_text(bad_stderr, encoding="utf-8")
+        with pytest.raises(validator.DatabaseTargetError) as refused:
+            validator._gcloud_readback(bad_args)
+        assert _DT_PASSWORD not in str(refused.value)
+        assert refused.value.location_policy_violated_for is None
+
+
+def test_database_target_end_to_end_raw_stderr_rejects_malformed_or_conflicting_error_info(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exercise raw stderr -> _gcloud_readback -> database_target_checks."""
+
+    regions = [*[{"locationId": r} for r in _DT_REGIONS], {"locationId": "me-central2"}]
+    responses_path = tmp_path / "responses.json"
+    responses_path.write_text(json.dumps(_dt_responses(regions=regions)), encoding="utf-8")
+    blocked_stderr_path = tmp_path / "me_central2_stderr.txt"
+    blocked_region_path = tmp_path / "blocked_region.txt"
+    fake_script = tmp_path / "fake_gcloud_loc.py"
+    fake_script.write_text(
+        "from __future__ import annotations\n"
+        + "\n".join(
+            [
+                f"_DT_READ_ONLY_LABELS = {_DT_READ_ONLY_LABELS!r}",
+                inspect.getsource(_dt_read_label),
+                inspect.getsource(_dt_answer),
+            ]
+        )
+        + f"""
+import json, sys
+from pathlib import Path
+args = [a for a in sys.argv[1:] if a != "--quiet"]
+blocked_region = Path({str(blocked_region_path)!r}).read_text(encoding="utf-8").strip()
+if args[:3] == ["run", "services", "list"] and f"--region={{blocked_region}}" in args:
+    sys.stderr.write(Path({str(blocked_stderr_path)!r}).read_text(encoding="utf-8"))
+    sys.exit(1)
+responses = json.loads(Path({str(responses_path)!r}).read_text(encoding="utf-8"))
+value = _dt_answer(responses, args, {_DT_REGION!r})
+sys.stdout.write(value if isinstance(value, str) else json.dumps(value))
+""",
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gcloud").write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_script}" "$@"\n', encoding="utf-8"
+    )
+    (bin_dir / "gcloud").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    # Positive control: well-formed project-level LOCATION_POLICY_VIOLATED on me-central2 passes.
+    blocked_region_path.write_text("me-central2", encoding="utf-8")
+    valid = _location_policy_stderr()
+    blocked_stderr_path.write_text(valid, encoding="utf-8")
+    checks, report = validator.database_target_checks(
+        env=_dt_env(), readback=validator._gcloud_readback
+    )
+    by_name = {c.name: c for c in checks}
+    assert all(c.ok for c in checks), by_name
+    assert report["cloud_run_writers"] == [
+        "jobs/oday-prod-migrate-r-aaaaaaaaaaaa",
+        "jobs/oday-prod-worker",
+        "services/oday-prod-api",
+        "services/oday-prod-web",
+    ]
+    assert _DT_PASSWORD not in json.dumps(report)
+
+    # Negative controls through raw stderr -> _gcloud_readback -> database_target_checks:
+    # duplicate reason, repeated metadata, malformed line, conflicting dual ErrorInfo,
+    # IAM_PERMISSION_DENIED, foreign consumer, and target-region LOCATION_POLICY_VIOLATED
+    # must all fail database-target:cloud_run_writers and omit cloud_run_writers.
+    for region_under_test, bad_stderr in [
+        (
+            "me-central2",
+            valid.replace(
+                "  reason: LOCATION_POLICY_VIOLATED\n",
+                "  reason: IAM_PERMISSION_DENIED\n  reason: LOCATION_POLICY_VIOLATED\n",
+            ),
+        ),
+        (
+            "me-central2",
+            valid.replace(
+                "    location: me-central2\n",
+                "  metadata:\n    location: me-central2\n",
+            ),
+        ),
+        (
+            "me-central2",
+            valid.replace(
+                "  domain: googleapis.com\n",
+                "  domain: googleapis.com\n  unparseable garbage\n",
+            ),
+        ),
+        (
+            "me-central2",
+            _location_policy_stderr(reason="IAM_PERMISSION_DENIED")
+            + valid[valid.index("- '@type':") :],
+        ),
+        ("me-central2", _location_policy_stderr(reason="IAM_PERMISSION_DENIED")),
+        ("me-central2", _location_policy_stderr(consumer="projects/999999999999")),
+        (_DT_REGION, _location_policy_stderr(location=_DT_REGION)),
+    ]:
+        blocked_region_path.write_text(region_under_test, encoding="utf-8")
+        blocked_stderr_path.write_text(bad_stderr, encoding="utf-8")
+        bad_checks, bad_report = validator.database_target_checks(
+            env=_dt_env(), readback=validator._gcloud_readback
+        )
+        bad_by_name = {c.name: c for c in bad_checks}
+        assert bad_by_name["database-target:cloud_run_writers"].ok is False
+        assert "cloud_run_writers" not in bad_report
+        serialized = json.dumps([asdict(c) for c in bad_checks]) + json.dumps(bad_report)
+        assert _DT_PASSWORD not in serialized
+
+
+def test_database_target_skips_location_policy_blocked_non_target_region_only() -> None:
+    regions = [*[{"locationId": r} for r in _DT_REGIONS], {"locationId": "me-central2"}]
+    blocked_err = validator.DatabaseTargetError(
+        "database-target:readback",
+        "gcloud run services list failed with exit 1",
+        location_policy_violated_for=(f"projects/{_DT_PROJECT_NUMBER}", "me-central2"),
+    )
+    responses = _dt_responses(
+        regions=regions,
+        services={
+            _DT_REGION: _dt_responses()["services"],
+            "me-central2": blocked_err,
+        },
+    )
+    by_name, report, plane = _dt_checks(responses=responses)
+    assert all(check.ok for check in by_name.values()), by_name
+    assert report["cloud_run_writers"] == [
+        "jobs/oday-prod-migrate-r-aaaaaaaaaaaa",
+        "jobs/oday-prod-worker",
+        "services/oday-prod-api",
+        "services/oday-prod-web",
+    ]
+    # Once run services list proves me-central2 is location-policy blocked, no
+    # further regional calls need to hit it; accessible regions are still checked.
+    assert (
+        "run", "services", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"
+    ) in plane.calls
+    assert (
+        "run", "jobs", "list", f"--project={_DT_PROJECT}", "--region=me-central2", "--format=json"
+    ) not in plane.calls
+
+    # Foreign writers in accessible regions are still caught alongside a blocked region.
+    with_foreign = _dt_responses(
+        regions=regions,
+        services={
+            _DT_REGION: _dt_responses()["services"],
+            "us-central1": [_dt_service("analytics-dashboard")],
+            "me-central2": blocked_err,
+        },
+    )
+    by_name_foreign, _, _ = _dt_checks(responses=with_foreign)
+    assert by_name_foreign["database-target:cloud_run_writers"].ok is False
+    assert "services/analytics-dashboard" in by_name_foreign["database-target:cloud_run_writers"].detail
+
+    # Target region, wrong consumer, wrong location, plain exit-1, or mid-region
+    # failure after services list succeeded must all fail closed.
+    for bad_responses in [
+        _dt_responses(
+            services={
+                _DT_REGION: validator.DatabaseTargetError(
+                    "database-target:readback",
+                    "gcloud run services list failed with exit 1",
+                    location_policy_violated_for=(f"projects/{_DT_PROJECT_NUMBER}", _DT_REGION),
+                )
+            }
+        ),
+        _dt_responses(
+            regions=regions,
+            services={
+                _DT_REGION: _dt_responses()["services"],
+                "me-central2": validator.DatabaseTargetError(
+                    "database-target:readback",
+                    "gcloud run services list failed with exit 1",
+                    location_policy_violated_for=("projects/999999999999", "me-central2"),
+                ),
+            },
+        ),
+        _dt_responses(
+            regions=regions,
+            services={
+                _DT_REGION: _dt_responses()["services"],
+                "me-central2": validator.DatabaseTargetError(
+                    "database-target:readback",
+                    "gcloud run services list failed with exit 1",
+                ),
+            },
+        ),
+        _dt_responses(
+            regions=regions,
+            jobs={
+                _DT_REGION: _dt_responses()["jobs"],
+                "me-central2": validator.DatabaseTargetError(
+                    "database-target:readback",
+                    "gcloud run jobs list failed with exit 1",
+                    location_policy_violated_for=(f"projects/{_DT_PROJECT_NUMBER}", "me-central2"),
+                ),
+            },
+        ),
+    ]:
+        failed_by_name, failed_report, _ = _dt_checks(responses=bad_responses)
+        assert failed_by_name["database-target:cloud_run_writers"].ok is False
+        assert "cloud_run_writers" not in failed_report
 
 
 # The deploy script: the same target check runs in the preflight, before the
