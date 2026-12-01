@@ -525,6 +525,7 @@ class StagingConfig:
     cloud_sql_instance_name: str = "oday-staging-db"
     cloud_sql_connection_name: str = "project:asia-east1:oday-staging-db"
     cloud_sql_service_account_email: str = ""
+    restore_rehearsal_ab_service_account_emails: tuple[str, ...] = ()
     network_name: str = "oday-staging-vpc"
     subnetwork_name: str = "oday-staging-subnet"
     # These are long-lived foundation inputs and must be supplied by the
@@ -980,6 +981,10 @@ def generate_tfvars(
     # this input existed is unchanged.
     if config.cloud_sql_service_account_email:
         tfvars["cloud_sql_service_account_email"] = config.cloud_sql_service_account_email
+    if config.restore_rehearsal_ab_service_account_emails:
+        tfvars["restore_rehearsal_ab_service_account_emails"] = list(
+            config.restore_rehearsal_ab_service_account_emails
+        )
     # Always the governed staging console origin (ODP_WEB_BASE_URL); there is
     # no per-run or environment override and no Cloud Run URL fallback.
     tfvars["web_base_url"] = STAGING_WEB_PUBLIC_ORIGIN
@@ -4172,6 +4177,43 @@ def cleanup_restore_rehearsal_ab(
     )
 
 
+def resolve_restore_ab_service_accounts(
+    release_id: str,
+    *,
+    project_id: str,
+    region: str,
+    gcloud_bin: str = "gcloud",
+) -> tuple[str, ...]:
+    """Read back the service accounts of exactly restore_rehearsal_ab_instances(release_id).
+
+    Refuses if either derived A/B instance is missing, unreadable, fails
+    ``restore_ab_instance_errors``, or lacks ``serviceAccountEmailAddress``.
+    """
+
+    source, target = restore_rehearsal_ab_instances(release_id)
+    emails: list[str] = []
+    for name in (source, target):
+        try:
+            payload = _live_gcloud_json(
+                ["sql", "instances", "describe", name, f"--project={project_id}"],
+                what=f"restore rehearsal instance {name}",
+                gcloud_bin=gcloud_bin,
+            )
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"restore rehearsal instance {name} could not be read back: {exc}") from None
+        instance_errors = restore_ab_instance_errors(
+            payload, name=name, project_id=project_id, region=region
+        )
+        if instance_errors:
+            raise RuntimeError("; ".join(instance_errors))
+        email = str(payload.get("serviceAccountEmailAddress") or "").strip()
+        if not email or "@" not in email:
+            raise RuntimeError(f"{name}: Cloud SQL serviceAccountEmailAddress readback is empty")
+        if email not in emails:
+            emails.append(email)
+    return tuple(emails)
+
+
 def make_live_rehearsal_executor(
     outputs: Mapping[str, Any],
     *,
@@ -6646,6 +6688,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="",
         help="Service account of the Cloud SQL instance (backup/restore drill bucket access)",
     )
+    create_p.add_argument(
+        "--restore-ab-alembic-revision",
+        default="",
+        help=(
+            "When set, read back the two derived W3 A/B restore rehearsal instances before "
+            "create and grant their Cloud SQL service accounts access to the release bucket"
+        ),
+    )
     create_p.add_argument("--network-name", default="oday-staging-vpc", help="Staging VPC network")
     create_p.add_argument("--subnetwork-name", default="oday-staging-subnet", help="Staging VPC subnetwork")
     create_p.add_argument("--kms-key-id", default="", help="CMEK key id")
@@ -6820,6 +6870,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except Exception:
                     pass
 
+        restore_ab_service_accounts: tuple[str, ...] = ()
+        if args.restore_ab_alembic_revision:
+            if not ALEMBIC_REVISION_PATTERN.fullmatch(args.restore_ab_alembic_revision):
+                print(
+                    f"ERROR: invalid restore_ab_alembic_revision {args.restore_ab_alembic_revision!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            if not args.dry_run:
+                try:
+                    restore_ab_service_accounts = resolve_restore_ab_service_accounts(
+                        args.release_id,
+                        project_id=args.project_id,
+                        region=args.region,
+                    )
+                except RuntimeError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 1
+
         created_at_to_use = args.created_at or existing_created_at or format_timestamp(datetime.now(UTC))
 
         config = StagingConfig(
@@ -6832,6 +6901,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cloud_sql_instance_name=sql_instance,
             cloud_sql_connection_name=sql_connection,
             cloud_sql_service_account_email=args.cloud_sql_service_account_email,
+            restore_rehearsal_ab_service_account_emails=restore_ab_service_accounts,
             network_name=args.network_name,
             subnetwork_name=args.subnetwork_name,
             kms_key_id=args.kms_key_id or StagingConfig.__dataclass_fields__["kms_key_id"].default,
