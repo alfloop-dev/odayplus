@@ -298,14 +298,18 @@ stateDiagram-v2
 - **歷史 (History)**: 2026-09-03 登錄為 `absent`／`OPEN`（「`machine_status_event` 契約宣告 event_stream，但生產以 `SourceKind.DEVICE_LOG` 批次水位線落地；全樹無事件 Broker／Stream Consumer」）。2026-10-03 更正。
 
 #### 成員：`CDC`（異動資料擷取）
-- **處置狀態**：`BLOCKED_BY_EVIDENCE`（`status: satisfied`；scoped adapter 已交付，缺 live 實測）
+- **處置狀態**：`DECIDED`（具名限期 Waiver；`status: satisfied`；scoped adapter 已交付，live CDC 未驗證）
 - **實作證據 (Evidence)**: `apps/data_platform/cdc.py::ScopedCdcAdapter`（PR #1340，merge `dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc`）：僅 `orders` 與 `device_log` 啟用 change stream（`SCOPED_CDC_POLICIES`，其餘 13 集合維持批次）、resume token checkpoint 與 snapshot recovery、adapter 內遮罩、軟刪除與稽核墓碑、GDPR 清除、`cdc_staging_events`／`cdc_checkpoints` 控制表，以 `STOPPED` sensor 接線。
-- **負責人 (Assigned To)**: `Data Platform Lead`
-- **證據負責人 (Evidence Owner)**: `Data Platform Lead`
-- **下次檢視日期 (Next Review Date)**: `2026-10-17`
-- **欠缺證據 (Evidence Needed)**: 上游 replica set／oplog 窗讀回（`rs.status()` 或 `db.getReplicationInfo()`）、`odp_cdc_reader` 角色讀回、控制表 DDL 經 install 路徑於真實 PostgreSQL 執行、啟動 scoped sensor 後 `orders`／`device_log` 端到端延遲對 sub-10s 目標之實測。
-- **正式移交文件 (Formal Handback Ref)**: `docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md`
-- **理由 (Rationale)**: scoped adapter 不等於全面 CDC live 驗證；模組本身聲明不證明任何 live 叢集事實。H07（2026-09-13）已定案，不再要求重答。
+- **Formal Decision Ref**: `docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md#int001-cdc-waiver-2026-12-01`
+- **權威紀錄 (Decision Record)**: Pantheon canonical task `HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001`（已封存 `done`，`superseded_by` `ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001`），activity event `2026-12-01T06:32:26Z` 第 (5) 項
+- **裁決者 (Decider)**: `蔡尚志 (負責人 / Owner)`
+- **裁決日期 (Decision Date)**: `2026-12-01`
+- **適用範圍 (Scope)**: 僅 `ODP-FR-INT-001::CDC` 的 live CDC 驗證；所有來源皆為日批次期間豁免。已合併程式維持原狀、sensor 維持 `STOPPED`；不涵蓋 `EVENT` 或其他成員，不啟動 sensor、不改憑證／基礎設施／資料，不宣稱 live CDC 已驗證。
+- **風險擁有者 (Risk Owner)**: `蔡尚志 (負責人 / Owner)`
+- **有效期限 (Expiry)**: `2027-03-01`（2027-03-02 起 checker 拒絕，須回 `OPEN` 重新處置）
+- **重啟條件 (Reopen Trigger)**: 任一來源需要日內（sub-daily）新鮮度、取得真實 live CDC 證據，或負責人修訂裁決。
+- **重啟實時主張仍需之證據 (Evidence Needed)**: 上游 replica set／oplog 窗讀回（`rs.status()` 或 `db.getReplicationInfo()`）、`odp_cdc_reader` 角色讀回、控制表 DDL 經 install 路徑於真實 PostgreSQL 執行、啟動 scoped sensor 後 `orders`／`device_log` 端到端延遲對 sub-10s 目標之實測。豁免不取代此清單；任何 `VERIFIED` 主張仍須全數具備。
+- **理由 (Rationale)**: 負責人 2026-12-01 裁決：來源皆為日批次，在有來源需要日內新鮮度之前 CDC 不適用，故以具期限豁免記錄。scoped adapter 以程式而言仍 `satisfied`，但無 live 收據，不得升為 `VERIFIED`。
 - **歷史 (History，保留)**:
   - 2026-09-08 人工決策 D20：使用者確認選擇「選項 A：實作／補齊 CDC 適用性與契約」，不刪除需求、不建立 Waiver。
   - A 階段交付成果 (Stage 34A)：`ODP-CDC-SOURCE-CONTRACT-PREP-001` (PR [#1258](https://github.com/alfloop-dev/odayplus/pull/1258)，Approved HEAD `ec3a218805ff1ccbd176262c3c76d70a62034eac`，已合併入 `dev`)，交付目錄：[`docs/evidence/human-decisions/ODP-CDC-SOURCE-CONTRACT-PREP-001/`](../evidence/human-decisions/ODP-CDC-SOURCE-CONTRACT-PREP-001/)，包含 `source-applicability-matrix.json`、`event-contract-draft.json`、`human-input-request-H07.md` 與 `implementation-handoff.md`。
@@ -313,6 +317,16 @@ stateDiagram-v2
   - 2026-09-03 查證結論：依 `docs/evidence/ODP_INT001_CDC_SOURCE_EVIDENCE_2026-09-03.md` 與 `docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md`，全樹 15 個內部集合中僅 `orders` 與 `device_log` 具近即時 CDC 串流價值，外部來源均為快照。
   - 2026-09-13 H07 裁決；Stage 34B `ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001` 於 PR #1340 合併（先前本節記載其為 `blocked` 待 H07，已過時）。
   - 2026-10-03 由 `ODP-REMEDIATION-TRUTH-RECONCILIATION-001` 自 `absent`／`OPEN` 更正。
+  - 2026-10-03 至 2026-12-01 之 `BLOCKED_BY_EVIDENCE` 處置（逐字保留）：
+    - **處置狀態**：`BLOCKED_BY_EVIDENCE`（`status: satisfied`；scoped adapter 已交付，缺 live 實測）
+    - **實作證據 (Evidence)**: `apps/data_platform/cdc.py::ScopedCdcAdapter`（PR #1340，merge `dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc`）：僅 `orders` 與 `device_log` 啟用 change stream（`SCOPED_CDC_POLICIES`，其餘 13 集合維持批次）、resume token checkpoint 與 snapshot recovery、adapter 內遮罩、軟刪除與稽核墓碑、GDPR 清除、`cdc_staging_events`／`cdc_checkpoints` 控制表，以 `STOPPED` sensor 接線。
+    - **負責人 (Assigned To)**: `Data Platform Lead`
+    - **證據負責人 (Evidence Owner)**: `Data Platform Lead`
+    - **下次檢視日期 (Next Review Date)**: `2026-10-17`
+    - **欠缺證據 (Evidence Needed)**: 上游 replica set／oplog 窗讀回（`rs.status()` 或 `db.getReplicationInfo()`）、`odp_cdc_reader` 角色讀回、控制表 DDL 經 install 路徑於真實 PostgreSQL 執行、啟動 scoped sensor 後 `orders`／`device_log` 端到端延遲對 sub-10s 目標之實測。
+    - **正式移交文件 (Formal Handback Ref)**: `docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md`
+    - **理由 (Rationale)**: scoped adapter 不等於全面 CDC live 驗證；模組本身聲明不證明任何 live 叢集事實。H07（2026-09-13）已定案，不再要求重答。
+  - 2026-12-01 負責人蔡尚志具名限期豁免：`BLOCKED_BY_EVIDENCE` → `DECIDED`，由 `ODP-INT001-CDC-WAIVER-261201` 寫回本清冊；見 `docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md` §7。
 
 ### 4.8 `ODP-FR-FCT-004`：ForecastOps 預測特徵與根因契約
 

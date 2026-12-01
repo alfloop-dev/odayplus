@@ -80,7 +80,7 @@
           "parent_record": "ODP-SA-06",
           "location": "github://alfloop-dev/odayplus@1b14b276447a7778f1dad1045ced1a5bd6abe01e/oday_plus_batch_02_sa_documents.zip!ODP-SA-06_FUNCTIONAL_REQUIREMENTS_SPECIFICATION.md#L104",
           "line": 104,
-          "row_text": "| `ODP-FR-AVM-001` | 系統必須整合 GM_TTM、GM_FWD、折舊、資產、租約與正常化調整。 | DealRoomAVM | 依模組流程或資料更新觸發 | 可由 API／UI／Job／報表或 Audit 驗證 | MUST | `ODP-HLR-AVM-*` |",
+          "row_text": "| `ODP-FR-AVM-001` | \u7cfb\u7d71\u5fc5\u9808\u6574\u5408 GM_TTM\u3001GM_FWD\u3001\u6298\u820a\u3001\u8cc7\u7522\u3001\u79df\u7d04\u8207\u6b63\u5e38\u5316\u8abf\u6574\u3002 | DealRoomAVM | \u4f9d\u6a21\u7d44\u6d41\u7a0b\u6216\u8cc7\u6599\u66f4\u65b0\u89f8\u767c | \u53ef\u7531 API\uff0fUI\uff0fJob\uff0f\u5831\u8868\u6216 Audit \u9a57\u8b49 | MUST | `ODP-HLR-AVM-*` |",
           "row_sha256": "0a516d3b167aea0cd4858250b5b3630651597de2ad72d22ba11957f6faabcc3a",
           "document_content_sha256": "43dad7bf171a5e80511a01fd289bf2132c060e08c27799dcd8f91f86fb2073ec",
           "document_version": "0.1.0",
@@ -88,11 +88,11 @@
           "located_ref": "1b14b276447a7778f1dad1045ced1a5bd6abe01e"
         },
         "transcription_comparison": {
-          "source_statement": "系統必須整合 GM_TTM、GM_FWD、折舊、資產、租約與正常化調整。",
-          "manifest_statement": "估值必須組合 GM_TTM、GM_FWD、折舊、資產、租約與正常化。",
+          "source_statement": "\u7cfb\u7d71\u5fc5\u9808\u6574\u5408 GM_TTM\u3001GM_FWD\u3001\u6298\u820a\u3001\u8cc7\u7522\u3001\u79df\u7d04\u8207\u6b63\u5e38\u5316\u8abf\u6574\u3002",
+          "manifest_statement": "\u4f30\u503c\u5fc5\u9808\u7d44\u5408 GM_TTM\u3001GM_FWD\u3001\u6298\u820a\u3001\u8cc7\u7522\u3001\u79df\u7d04\u8207\u6b63\u5e38\u5316\u3002",
           "members_match": true,
-          "differences": "Wording only: the source says 系統必須整合 (system must integrate) and 正常化調整 (normalization adjustment); the manifest transcription says 估值必須組合 and 正常化. The six members GM_TTM, GM_FWD, 折舊, 資產, 租約, 正常化 are the same set in the same order.",
-          "acceptance_column": "可由 API／UI／Job／報表或 Audit 驗證 -- the shared boilerplate; the row carries no member-level acceptance criteria."
+          "differences": "Wording only: the source says \u7cfb\u7d71\u5fc5\u9808\u6574\u5408 (system must integrate) and \u6b63\u5e38\u5316\u8abf\u6574 (normalization adjustment); the manifest transcription says \u4f30\u503c\u5fc5\u9808\u7d44\u5408 and \u6b63\u5e38\u5316. The six members GM_TTM, GM_FWD, \u6298\u820a, \u8cc7\u7522, \u79df\u7d04, \u6b63\u5e38\u5316 are the same set in the same order.",
+          "acceptance_column": "\u53ef\u7531 API\uff0fUI\uff0fJob\uff0f\u5831\u8868\u6216 Audit \u9a57\u8b49 -- the shared boilerplate; the row carries no member-level acceptance criteria."
         },
         "canonical_source": {
           "document_id": "ODP-FR-AVM-001",
@@ -146,7 +146,7 @@
   "requirements": [
     {
       "id": "ODP-FR-NET-002",
-      "statement": "系統必須考量資本、租約、施工、設備、人力、覆蓋、稀釋與時序硬限制。",
+      "statement": "\u7cfb\u7d71\u5fc5\u9808\u8003\u91cf\u8cc7\u672c\u3001\u79df\u7d04\u3001\u65bd\u5de5\u3001\u8a2d\u5099\u3001\u4eba\u529b\u3001\u8986\u84cb\u3001\u7a00\u91cb\u8207\u6642\u5e8f\u786c\u9650\u5236\u3002",
       "member_count": 8,
       "members": [
         {
@@ -229,7 +229,7 @@
             "next_review_date": "2026-10-01",
             "evidence_ref": "docs/evidence/human-decisions/ODP-NET002-LEASE-CONTRACT-PREP-001/README.md",
             "rationale": "Batch 0 audit confirmed production system lacks per-store lease expiry/penalties and automated candidate listing feed. Wiring fake constraints or treating None as 0.0 violates fail-closed principles. Maintained in unmodelled_constraint_classes; handback package HB-NET002-LEASE-001 submitted to Human/Ops and Architecture Board per ODP_NET002_LEASE_DISPOSITION_2026-09-03.md. User confirmed D18 implementation direction; Stage 32A delivered under ODP-NET002-LEASE-CONTRACT-PREP-001.",
-            "formal_handback_ref": "docs/evidence/ODP_NET002_LEASE_DISPOSITION_2026-09-03.md#2-人類授權移交單human-authority-handback-package",
+            "formal_handback_ref": "docs/evidence/ODP_NET002_LEASE_DISPOSITION_2026-09-03.md#2-\u4eba\u985e\u6388\u6b0a\u79fb\u4ea4\u55aehuman-authority-handback-package",
             "reopen_trigger": "Store lease contract master table (core.store_leases or CLM) is deployed with per-store lease_expiry_date and early termination penalty formula, and candidate site partner feed is contracted with signing deadline and fitout grace days."
           }
         },
@@ -253,7 +253,7 @@
     },
     {
       "id": "ODP-FR-LH-003",
-      "statement": "系統必須支援 Backtest、Champion/Challenger、Shadow、Canary、Rollback。",
+      "statement": "\u7cfb\u7d71\u5fc5\u9808\u652f\u63f4 Backtest\u3001Champion/Challenger\u3001Shadow\u3001Canary\u3001Rollback\u3002",
       "member_count": 5,
       "members": [
         {
@@ -302,7 +302,7 @@
     },
     {
       "id": "ODP-FR-INTV-006",
-      "statement": "系統必須支援 Continue/Adjust/Stop/Rollback。",
+      "statement": "\u7cfb\u7d71\u5fc5\u9808\u652f\u63f4 Continue/Adjust/Stop/Rollback\u3002",
       "member_count": 4,
       "members": [
         {
@@ -333,7 +333,7 @@
           "name": "ADJUST",
           "status": "satisfied",
           "evidence": "modules/intervention/application/workflow.py::InterventionWorkflow.adjust_case",
-          "note": "Adjusts an active intervention via stop-plus-recreate: stops the predecessor case and opens a replacement case with durable predecessor_id/replacement_id lineage, preserving original intervention parameters, reason, actor, policy version, and rollback plan. On 2026-10-09, 蔡尚志 (Operations Lead / Product Lead) confirmed this operational practice for all stores and intervention types in issue #1446, including recording the relationship and rejecting direct in-place modification. This closes the Item 16 practice-confirmation gap; it does not establish live business acceptance or release, model, or staging admission.",
+          "note": "Adjusts an active intervention via stop-plus-recreate: stops the predecessor case and opens a replacement case with durable predecessor_id/replacement_id lineage, preserving original intervention parameters, reason, actor, policy version, and rollback plan. On 2026-10-09, \u8521\u5c1a\u5fd7 (Operations Lead / Product Lead) confirmed this operational practice for all stores and intervention types in issue #1446, including recording the relationship and rejecting direct in-place modification. This closes the Item 16 practice-confirmation gap; it does not establish live business acceptance or release, model, or staging admission.",
           "disposition": {
             "state": "VERIFIED",
             "previous_state": "IMPLEMENTATION_READY",
@@ -361,14 +361,14 @@
               "receipt": "github://alfloop-dev/odayplus@c0c8c8226acaab3cbe8bb76e79f01e5e6694abb3/docs/evidence/human-decisions/HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001/requirement-disposition-approval-receipt.json",
               "sha256": "cecb881659ba0f3542a99af63fcce48317cdbabe4756cc9109b6349b2c4e5be0"
             },
-            "rationale": "The previously missing Item 16 operational answer is present: 蔡尚志, acting as Operations Lead and Product Lead, confirmed on 2026-10-09 that all stores and intervention types stop the predecessor, create a replacement and record their relationship, without direct in-place modification (#1446; receipt cecb881659ba0f3542a99af63fcce48317cdbabe4756cc9109b6349b2c4e5be0). InterventionWorkflow.adjust_case and the durable lineage implement that practice. VERIFIED records implementation, resolvable evidence and automated verification under §2; it is not a waiver, production UAT, or authorization to merge, deploy, admit models, or close independent release gates."
+            "rationale": "The previously missing Item 16 operational answer is present: \u8521\u5c1a\u5fd7, acting as Operations Lead and Product Lead, confirmed on 2026-10-09 that all stores and intervention types stop the predecessor, create a replacement and record their relationship, without direct in-place modification (#1446; receipt cecb881659ba0f3542a99af63fcce48317cdbabe4756cc9109b6349b2c4e5be0). InterventionWorkflow.adjust_case and the durable lineage implement that practice. VERIFIED records implementation, resolvable evidence and automated verification under \u00a72; it is not a waiver, production UAT, or authorization to merge, deploy, admit models, or close independent release gates."
           }
         }
       ]
     },
     {
       "id": "ODP-FR-SHARED-001",
-      "statement": "所有長時間任務都能查詢 QUEUED/RUNNING/SUCCEEDED/FAILED/CANCELLED/PARTIAL。",
+      "statement": "\u6240\u6709\u9577\u6642\u9593\u4efb\u52d9\u90fd\u80fd\u67e5\u8a62 QUEUED/RUNNING/SUCCEEDED/FAILED/CANCELLED/PARTIAL\u3002",
       "member_count": 6,
       "members": [
         {
@@ -448,7 +448,7 @@
             "next_review_date": "2026-10-01",
             "assigned_to": "Platform Infrastructure Lead",
             "evidence_ref": "docs/evidence/human-decisions/ODP-JOB-PARTIAL-PRODUCER-RECONCILIATION-001/README.md",
-            "formal_handback_ref": "docs/evidence/ODP_JOB_PARTIAL_DISPOSITION_2026-09-03.md#3-人類授權移交單human-authority-handback-package",
+            "formal_handback_ref": "docs/evidence/ODP_JOB_PARTIAL_DISPOSITION_2026-09-03.md#3-\u4eba\u985e\u6388\u6b0a\u79fb\u4ea4\u55aehuman-authority-handback-package",
             "handback_id": "HB-SHARED001-PARTIAL-001",
             "reopen_trigger": "(1) Live production queue/worker audit receipts demonstrate deployed jobs reporting PARTIAL in production runtime, OR (2) Product Lead, Architecture Board, or Human/Ops formally execute H06 durable job candidate and business scope confirmation per docs/evidence/human-decisions/ODP-DURABLE-PARTIAL-CONTRACT-PREP-001/human-input-request-H06.md along with live production queue policy sign-off and requirement closure.",
             "rationale": "JobStatus vocabulary declares PARTIAL and repo producer is delivered via handle_batch_listing_intake in default registry with 3-phase handler/queue checkpoint writes, durable receipts, and FAILED_ONLY scoped retries (ODP-DURABLE-PARTIAL-IMPL-001, PR #1285 @ b19513a1419497dce2ddd5054df5bbe0bd732a69). However, synthetic fixture/SQLite verification does not elevate to live production receipts or human sign-off; batch-listing-intake is an adjustable engineering default rather than named human sign-off on durable candidate scope. Disposition state remains BLOCKED_BY_EVIDENCE under handback package HB-SHARED001-PARTIAL-001 pending live production environment audit, live queue policy, and H06 candidate scope sign-off (human-input-request-H06.md)."
@@ -458,7 +458,7 @@
     },
     {
       "id": "ODP-FR-SITE-001",
-      "statement": "系統必須組合 External Demand、Brand Transfer、Format Conversion、Ramp、Seasonality。",
+      "statement": "\u7cfb\u7d71\u5fc5\u9808\u7d44\u5408 External Demand\u3001Brand Transfer\u3001Format Conversion\u3001Ramp\u3001Seasonality\u3002",
       "member_count": 5,
       "members": [
         {
@@ -508,7 +508,7 @@
             "next_review_date": "2026-10-01",
             "evidence_ref": "docs/evidence/human-decisions/ODP-BRAND-TRANSFER-CONTRACT-PREP-001/README.md",
             "rationale": "Repo contains only static brand metadata and synthetic cross-join mock view; no real producer exists. Handback package HB-SITE001-BRAND-TRANSFER-001 submitted to Human/Ops and Architecture Board for data ingestion contract or formal amendment per ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed D16 implementation direction; Stage 30A delivered under ODP-BRAND-TRANSFER-CONTRACT-PREP-001.",
-            "formal_handback_ref": "docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md#2-member-1brand-transfer既有品牌客群移轉處置",
+            "formal_handback_ref": "docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md#2-member-1brand-transfer\u65e2\u6709\u54c1\u724c\u5ba2\u7fa4\u79fb\u8f49\u8655\u7f6e",
             "reopen_trigger": "External consumer panel feed or cross-brand POS loyalty dataset is contracted and ingested into raw data platform with versioned schema, verified producer SLA, and formal feature extraction specification approved by Commercial Strategy Lead."
           }
         },
@@ -535,7 +535,7 @@
             "next_review_date": "2026-10-01",
             "evidence_ref": "docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-001/README.md",
             "rationale": "Repo contains only static store format codes and greenfield simulation logic; no format conversion event tracking or remodeling financial model exists in repo. Handback package HB-SITE001-FORMAT-CONVERSION-001 submitted to Human/Ops and Architecture Board for operational playbook confirmation or formal amendment per ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed D17 implementation direction; Stage 31A delivered under ODP-FORMAT-CONVERSION-CONTRACT-PREP-001.",
-            "formal_handback_ref": "docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md#3-member-2format-conversion店型轉換業務事件處置",
+            "formal_handback_ref": "docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md#3-member-2format-conversion\u5e97\u578b\u8f49\u63db\u696d\u52d9\u4e8b\u4ef6\u8655\u7f6e",
             "reopen_trigger": "Store Operations formally approves a brownfield format conversion playbook with remodeling cost schedules and downtime impact parameters; schema migration introduces store format transition event tables and tracking with authoritative owner sign-off."
           }
         }
@@ -543,7 +543,7 @@
     },
     {
       "id": "ODP-FR-LH-005",
-      "statement": "系統必須監控 Data/Feature/Prediction/Performance Drift。",
+      "statement": "\u7cfb\u7d71\u5fc5\u9808\u76e3\u63a7 Data/Feature/Prediction/Performance Drift\u3002",
       "member_count": 4,
       "members": [
         {
@@ -607,7 +607,7 @@
     },
     {
       "id": "ODP-FR-INT-001",
-      "statement": "整合層必須支援 Batch、CDC、API、File 與 Event 來源攝取模式。",
+      "statement": "\u6574\u5408\u5c64\u5fc5\u9808\u652f\u63f4 Batch\u3001CDC\u3001API\u3001File \u8207 Event \u4f86\u6e90\u651d\u53d6\u6a21\u5f0f\u3002",
       "member_count": 5,
       "members": [
         {
@@ -667,11 +667,10 @@
         {
           "name": "CDC",
           "status": "satisfied",
-          "note": "Program delivered, scoped: H07 was ruled on 2026-09-13 and PR #1340 (merge dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc, ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001) implemented it in apps/data_platform/cdc.py: change streams for orders and device_log only (SCOPED_CDC_POLICIES; thirteen collections stay batch-only), resume-token checkpoints with snapshot recovery, in-adapter redaction, soft delete plus audit tombstone, GDPR erasure, and the data_plane.cdc_staging_events / cdc_checkpoints control tables, wired as STOPPED Dagster sensors. Earlier audit trail: ODP_INT001_CDC_SOURCE_EVIDENCE_2026-09-03.md, ODP_INT001_CDC_DISPOSITION_2026-09-03.md, D20 (2026-09-08), Stage 34A PR #1258. A scoped adapter is not a live CDC verification: no stream has been opened against the real cluster, the control-table DDL has not run on the real PostgreSQL, and latency is unmeasured.",
+          "note": "Program delivered, scoped: H07 was ruled on 2026-09-13 and PR #1340 (merge dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc, ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001) implemented it in apps/data_platform/cdc.py: change streams for orders and device_log only (SCOPED_CDC_POLICIES; thirteen collections stay batch-only), resume-token checkpoints with snapshot recovery, in-adapter redaction, soft delete plus audit tombstone, GDPR erasure, and the data_plane.cdc_staging_events / cdc_checkpoints control tables, wired as STOPPED Dagster sensors. Earlier audit trail: ODP_INT001_CDC_SOURCE_EVIDENCE_2026-09-03.md, ODP_INT001_CDC_DISPOSITION_2026-09-03.md, D20 (2026-09-08), Stage 34A PR #1258. A scoped adapter is not a live CDC verification: no stream has been opened against the real cluster, the control-table DDL has not run on the real PostgreSQL, and latency is unmeasured. 2026-12-01: the owner (\u8521\u5c1a\u5fd7) recorded a named time-bounded waiver for live CDC verification (state DECIDED, expiry 2027-03-01); see disposition.formal_decision_ref. This waiver does not verify live CDC.",
           "disposition": {
-            "state": "BLOCKED_BY_EVIDENCE",
-            "previous_state": "OPEN",
-            "assigned_to": "Data Platform Lead",
+            "state": "DECIDED",
+            "previous_state": "BLOCKED_BY_EVIDENCE",
             "history": [
               {
                 "state": "OPEN",
@@ -688,15 +687,28 @@
                 "date": "2026-10-03",
                 "observed_ref": "1b14b276447a7778f1dad1045ced1a5bd6abe01e",
                 "source_sha": "dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc",
-                "note": "H07 ruled 2026-09-13; Stage 34B scoped adapter merged in PR #1340. Reclassified satisfied in code, blocked on live evidence."
+                "note": "H07 ruled 2026-09-13; Stage 34B scoped adapter merged in PR #1340. Reclassified satisfied in code, blocked on live evidence.",
+                "previous_state": "OPEN",
+                "assigned_to": "Data Platform Lead",
+                "evidence_needed": "Live evidence the ruled scope runs: upstream replica-set and oplog-window readback (rs.status() or db.getReplicationInfo()), the odp_cdc_reader role readback, cdc_checkpoints/cdc_staging_events DDL applied on the real PostgreSQL through the install path, and measured orders/device_log end-to-end latency against the sub-10s target from a started scoped CDC sensor.",
+                "evidence_owner": "Data Platform Lead",
+                "next_review_date": "2026-10-17",
+                "rationale": "The adapter implements every H07 decision in code with offline tests, so the member is satisfied as code. The module itself states it proves nothing about the live cluster, so the member stays blocked on live evidence and is not VERIFIED. H07 is already decided and is not asked again.",
+                "evidence_ref": "docs/evidence/human-decisions/ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001/README.md",
+                "formal_handback_ref": "docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md"
               }
             ],
+            "formal_decision_ref": "docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md#int001-cdc-waiver-2026-12-01",
+            "decider": "\u8521\u5c1a\u5fd7 (\u8ca0\u8cac\u4eba / Owner)",
+            "decision_date": "2026-12-01",
+            "scope": "ODP-FR-INT-001::CDC only: live CDC verification of the scoped adapter (PR #1340) is waived while every source feeds daily batch. The delivered code stays as merged and its sensors stay STOPPED. Does not cover EVENT or any other member, does not start a sensor, change credentials, infrastructure or data, and does not assert that live CDC was verified.",
+            "risk_owner": "\u8521\u5c1a\u5fd7 (\u8ca0\u8cac\u4eba / Owner)",
+            "expiry": "2027-03-01",
+            "reopen_trigger": "Any source needs sub-daily freshness, real live CDC evidence becomes available, or the owner revises the decision; the waiver also lapses after 2027-03-01 and the member then returns to OPEN. Any claim that CDC runs live (VERIFIED) still requires every item in evidence_needed.",
+            "decision_record": "Pantheon canonical task HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001 (archived terminal done, superseded_by ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001), activity event 2026-12-01T06:32:26Z, item (5) INT-001 CDC.",
             "evidence_needed": "Live evidence the ruled scope runs: upstream replica-set and oplog-window readback (rs.status() or db.getReplicationInfo()), the odp_cdc_reader role readback, cdc_checkpoints/cdc_staging_events DDL applied on the real PostgreSQL through the install path, and measured orders/device_log end-to-end latency against the sub-10s target from a started scoped CDC sensor.",
-            "evidence_owner": "Data Platform Lead",
-            "next_review_date": "2026-10-17",
-            "rationale": "The adapter implements every H07 decision in code with offline tests, so the member is satisfied as code. The module itself states it proves nothing about the live cluster, so the member stays blocked on live evidence and is not VERIFIED. H07 is already decided and is not asked again.",
             "evidence_ref": "docs/evidence/human-decisions/ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001/README.md",
-            "formal_handback_ref": "docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md"
+            "rationale": "Owner ruling 2026-12-01: all sources are daily batch, so CDC is not applicable until a source needs sub-daily freshness; the time-bounded waiver records that. The scoped adapter remains satisfied as code (PR #1340) and has no live receipt, so the member is not VERIFIED. The 2026-10-03 BLOCKED_BY_EVIDENCE record is kept in history and its live evidence list stays required for any live claim."
           },
           "evidence": "apps/data_platform/cdc.py::ScopedCdcAdapter"
         }
@@ -704,7 +716,7 @@
     },
     {
       "id": "ODP-FR-FCT-004",
-      "statement": "系統必須提供成長階段、轉折機率、異常證據與根因候選。",
+      "statement": "\u7cfb\u7d71\u5fc5\u9808\u63d0\u4f9b\u6210\u9577\u968e\u6bb5\u3001\u8f49\u6298\u6a5f\u7387\u3001\u7570\u5e38\u8b49\u64da\u8207\u6839\u56e0\u5019\u9078\u3002",
       "member_count": 4,
       "members": [
         {
@@ -749,7 +761,7 @@
     },
     {
       "id": "ODP-FR-AVM-001",
-      "statement": "估值必須組合 GM_TTM、GM_FWD、折舊、資產、租約與正常化。",
+      "statement": "\u4f30\u503c\u5fc5\u9808\u7d44\u5408 GM_TTM\u3001GM_FWD\u3001\u6298\u820a\u3001\u8cc7\u7522\u3001\u79df\u7d04\u8207\u6b63\u5e38\u5316\u3002",
       "statement_provenance": "_source_provenance.records['ODP-FR-AVM-001'] -- BLOCKED_BY_EVIDENCE on authority ratification only. The statement below is the repo transcription; the source row is line 104 of oday_plus_batch_02_sa_documents.zip!ODP-SA-06_FUNCTIONAL_REQUIREMENTS_SPECIFICATION.md (version 0.1.0, sha256 43dad7bf171a5e80511a01fd289bf2132c060e08c27799dcd8f91f86fb2073ec, row sha256 0a516d3b167aea0cd4858250b5b3630651597de2ad72d22ba11957f6faabcc3a) and lists the same six members. Those bytes are a draft-for-review document, so no disposition here claims ratified canonical traceability.",
       "member_count": 6,
       "members": [
@@ -774,7 +786,7 @@
         {
           "name": "DEPRECIATION",
           "status": "satisfied",
-          "note": "Program delivered: PR #1295 (merge 898c192d59b0e39d51844b8596d952104771b6d8, ODP-AVM-DEPRECIATION-INTEGRATION-001) added modules/avm/domain/valuation.py::calculate_depreciation and applies it in modules/avm/application/production.py::AVMProductionExecutor; the eight xfail(strict=True) contract specs in modules/avm/tests/test_avm_depreciation_contract.py were removed because they pass. The contract stays docs/design/ODP_AVM_DEPRECIATION_CONTRACT_2026-09-03.md, the earlier disposition evidence stays docs/evidence/ODP_AVM001_DEPRECIATION_DISPOSITION_2026-09-04.md, and the registry entry is docs/governance/ODP_REQUIREMENT_DISPOSITIONS.md section 4.9. Production v1 activation refuses to run without DepreciationCutoverEvidence (Finance approved_by/approved_at, thresholds_reference and the three R-4 thresholds); the Finance Owner, Product Owner and ML Risk Owner (蔡尚志 / ajoe734 / github:169176954) recorded conditional approval on 2026-10-09 at https://github.com/alfloop-dev/odayplus/issues/1446 (HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001/adjust-and-avm-finance-20261009; review_by 2027-10-09). The approved R-4 limits are asset delta >15% with unexplained cohort >5%, any incomplete depreciation evidence card, and P10-P90 coverage degradation >5 percentage points, with R-1 v0 pin rollback. This human approval explicitly preserves technical gates. Policy-bound runtime cutover evidence, registry/promotion/rollback target readback and a production execution receipt have not been established by this record.",
+          "note": "Program delivered: PR #1295 (merge 898c192d59b0e39d51844b8596d952104771b6d8, ODP-AVM-DEPRECIATION-INTEGRATION-001) added modules/avm/domain/valuation.py::calculate_depreciation and applies it in modules/avm/application/production.py::AVMProductionExecutor; the eight xfail(strict=True) contract specs in modules/avm/tests/test_avm_depreciation_contract.py were removed because they pass. The contract stays docs/design/ODP_AVM_DEPRECIATION_CONTRACT_2026-09-03.md, the earlier disposition evidence stays docs/evidence/ODP_AVM001_DEPRECIATION_DISPOSITION_2026-09-04.md, and the registry entry is docs/governance/ODP_REQUIREMENT_DISPOSITIONS.md section 4.9. Production v1 activation refuses to run without DepreciationCutoverEvidence (Finance approved_by/approved_at, thresholds_reference and the three R-4 thresholds); the Finance Owner, Product Owner and ML Risk Owner (\u8521\u5c1a\u5fd7 / ajoe734 / github:169176954) recorded conditional approval on 2026-10-09 at https://github.com/alfloop-dev/odayplus/issues/1446 (HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001/adjust-and-avm-finance-20261009; review_by 2027-10-09). The approved R-4 limits are asset delta >15% with unexplained cohort >5%, any incomplete depreciation evidence card, and P10-P90 coverage degradation >5 percentage points, with R-1 v0 pin rollback. This human approval explicitly preserves technical gates. Policy-bound runtime cutover evidence, registry/promotion/rollback target readback and a production execution receipt have not been established by this record.",
           "disposition": {
             "state": "BLOCKED_BY_EVIDENCE",
             "previous_state": "IMPLEMENTATION_READY",
