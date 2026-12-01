@@ -1,0 +1,11 @@
+{
+  "admitted": true,
+  "authority": "protected-dev-ci-standing-policy-v1",
+  "environment": "dev",
+  "candidate_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+  "manifest_digest": "sha256:e419861d4e1c094b6e94ebcf77f321c6fda750346cc871665e90f2858c5f2c26",
+  "release_profile": "dev-admin",
+  "ci_run_id": "46756321205",
+  "build_run_id": "46763559920",
+  "live_deployment_verified": false
+}
