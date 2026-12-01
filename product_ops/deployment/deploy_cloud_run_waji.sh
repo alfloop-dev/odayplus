@@ -339,11 +339,9 @@ run_locked_python product_ops/deployment/validate_cloud_run_live_deployment.py p
 
 # Re-read the production database_target with the same checks and require it
 # to equal the target the preflight verified (and the admitted digest, if any).
+# Callers guard on production so dev never references this function.
 verify_database_target() {
   local stage="$1"
-  if [ "${ODP_DEPLOY_ENV}" != "production" ]; then
-    return 0
-  fi
   echo "Re-reading the production database_target before ${stage}..."
   local -a expected=(--expected-database-target-report "${PREFLIGHT_REPORT}")
   if [ -n "${ODP_EXPECTED_DATABASE_TARGET_DIGEST:-}" ]; then
@@ -601,7 +599,7 @@ if [ "${ODP_DEPLOY_ENV}" = "production" ]; then
   DATABASE_TARGET_SOURCE="${PREFLIGHT_REPORT}"
 fi
 # This deterministic serializer imports only Python's standard library.
-python3 - "${API_ENV_FILE}" "${DATABASE_TARGET_SOURCE}" <<'PY'
+ODP_DATABASE_TARGET_REPORT="${DATABASE_TARGET_SOURCE}" python3 - "${API_ENV_FILE}" <<'PY'
 import json
 import os
 import sys
@@ -671,8 +669,9 @@ payload["ODP_SCHEDULED_INGESTION_TENANT_ID"] = tenant_id
 payload["ODP_TENANT_ID"] = tenant_id
 payload["ODAY_ENV"] = os.environ["ODP_DEPLOY_ENV"]
 payload["ODP_ENV"] = os.environ["ODP_DEPLOY_ENV"]
-if sys.argv[2]:
-    with open(sys.argv[2], encoding="utf-8") as handle:
+database_target_report = os.environ.get("ODP_DATABASE_TARGET_REPORT", "")
+if database_target_report:
+    with open(database_target_report, encoding="utf-8") as handle:
         verified = json.load(handle)
     target = verified.get("database_target") if verified.get("ok") is True else None
     if not isinstance(target, dict) or target.get("schema") != "odp.database_target.v1":
@@ -1131,7 +1130,9 @@ gcloud run jobs deploy "${MIGRATION_CANDIDATE_JOB}" \
 # ${MIGRATION_COMPAT_RETRY_DEADLINE}s. Exhausting either bound still fails the
 # gate closed, before any candidate traffic and with the rollback trap armed.
 run_migration_compatibility_gate() {
-  verify_database_target before-migration || return 1
+  if [ "${ODP_DEPLOY_ENV}" = "production" ]; then
+    verify_database_target before-migration || return 1
+  fi
   execute_job "migration" "${MIGRATION_CANDIDATE_JOB}"
   if [ -z "${OLD_API_URL}" ] && [ -z "${OLD_WEB_URL}" ]; then
     run_locked_python product_ops/deployment/validate_cloud_run_live_deployment.py bootstrap-compatibility \
@@ -1444,7 +1445,9 @@ else
     --correlation-id "${candidate_correlation}" --output "${SMOKE_REPORT}"
 fi
 
-verify_database_target before-traffic-switch
+if [ "${ODP_DEPLOY_ENV}" = "production" ]; then
+  verify_database_target before-traffic-switch
+fi
 upsert_scheduler_trigger \
   "${SCHEDULER_SCHEDULE_NAME}" \
   "${SCHEDULER_CANDIDATE_JOB}" \
