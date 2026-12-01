@@ -1,0 +1,79 @@
+# ODP-BRAND-TRANSFER-IMPLEMENTATION-001 — Brand Transfer Observation, Freshness & SiteScore Consumption
+
+- **Task ID**: `ODP-BRAND-TRANSFER-IMPLEMENTATION-001`
+- **Owner**: `Antigravity`
+- **Reviewer**: `Codex`
+- **Base Branch / Commit**: `dev` (`d1bdf78c6`)
+- **Decision Basis**:
+  - `D16` (`docs/plans/ODP_HUMAN_DECISIONS_EXECUTION_PLAN_2026-09-08.md` §2.3, §6 WP-30)
+  - Phase A handoff (`docs/evidence/human-decisions/ODP-BRAND-TRANSFER-CONTRACT-PREP-001/implementation-handoff.md`)
+  - Brand classification preservation dependency (`ODP-BRAND-CLASSIFICATION-SYNC-PRESERVATION-001`, merged PR #1344)
+  - 2026-12-01 owner 蔡尚志 decision (transcribed by interactive Claude session; not the owner's signature) authorizing Phase B implementation and end-to-end validation on clearly labeled **SIMULATED** inputs while real H03 data is unavailable.
+
+> [!WARNING]
+> **VALIDATED ON SIMULATED DATA ONLY.**
+> This engineering delivery validates the observation schema, ingestion, persistence, freshness/sample/classification gates, and SiteScore consumption **on deterministic simulated inputs only**.
+> - Real H03 cross-brand transfer data has **NOT** been provided.
+> - External sources have **NOT** been enabled; no secrets or production systems were accessed.
+> - Live / production capability is **NOT** validated.
+> - Named human sign-offs (**Product Owner**, **ML Risk**, **Data Platform / Commercial Strategy source owner**, and **business acceptance**) are **NOT** produced by agents and remain with the owner.
+> - Governance manifest disposition for `ODP-FR-SITE-001 / BRAND_TRANSFER` intentionally remains `BLOCKED_BY_EVIDENCE` until real H03 data and named sign-offs arrive (centralized in WP-90).
+
+---
+
+## 1. Deliverables & Architecture
+
+| Layer | File(s) | Responsibility |
+|---|---|---|
+| **PostgreSQL Migration (Alembic `0030`)** | [`infra/db/migrations/000037_brand_transfer_observations.sql`](../../../../infra/db/migrations/000037_brand_transfer_observations.sql), [`infra/db/migrations/versions/0030_brand_transfer_observations.py`](../../../../infra/db/migrations/versions/0030_brand_transfer_observations.py) | Reversible DDL for `core.brand_transfer_observations` with FK to `core.tenants` / `core.brands`, `source_brand_id <> target_brand_id`, nullable measurement columns (no hardcoded `0.15`/`1.0` defaults), `data_origin IN ('measured', 'simulated')`, and tenant-scoped indexes. |
+| **SQLite Durable Mirror** | [`infra/db/migrations/000037_brand_transfer_observations_sqlite.sql`](../../../../infra/db/migrations/000037_brand_transfer_observations_sqlite.sql), [`shared/infrastructure/persistence/engine.py`](../../../../shared/infrastructure/persistence/engine.py) | Engine-neutral SQLite table bootstrap mirror for restart-durable local/CI verification. |
+| **Domain Contract & Gates** | [`modules/sitescore/domain/brand_transfer.py`](../../../../modules/sitescore/domain/brand_transfer.py) | `BrandTransferObservation` (v1.0.0), `BrandTransferPolicy`, `BrandTransferState` (`valid`, `observed_zero`, `missing`, `stale`, `insufficient_sample`, `invalid_classification`), `BrandTransferEvaluation`, Wilson 95% CI `compute_transfer_confidence`, composite `compute_data_quality_score`, point-in-time & freshness & sample & brand-classification gates, and unified JSON loader. |
+| **Persistence Repositories** | [`shared/infrastructure/persistence/brand_transfer.py`](../../../../shared/infrastructure/persistence/brand_transfer.py), [`shared/infrastructure/persistence/factory.py`](../../../../shared/infrastructure/persistence/factory.py) | `InMemoryBrandTransferObservationRepository` and `DurableBrandTransferObservationRepository` (SQLite & PostgreSQL via `search_path`), tenant-isolated queries, idempotent upserts, wired into `PersistenceBundle.brand_transfer_repository`. |
+| **Ingestion & Resolution** | [`modules/sitescore/application/brand_transfer.py`](../../../../modules/sitescore/application/brand_transfer.py) | `BrandTransferIngestionService` (validates contract, tenant ownership, and live `core.brands.brand_type` binding; computes `source_sha`, statistical confidence, and quality; emits `BrandTransferIngestionReceipt`) and `BrandTransferFeatureResolver` (resolves tenant-scoped observations and enriches `SiteScoreFeatureInput`). |
+| **SiteScore Consumer** | [`modules/sitescore/domain/scoring.py`](../../../../modules/sitescore/domain/scoring.py), [`modules/sitescore/application/reporting.py`](../../../../modules/sitescore/application/reporting.py) | Adds `brand_transfer_ratio` and companion fields to `SiteScoreFeatureInput` and `SiteScoreReport`, consumes eligible ratios monotonically in mature revenue / payback / rent reasonableness, fails closed without synthetic `0.15`/`1.0` defaults on absent/stale/insufficient/invalid states, and propagates `brand_transfer_simulated_input` + `SIMULATED_VALIDATION_NOTICE`. |
+| **Simulated Assumptions & Dataset** | [`SIMULATED_ASSUMPTIONS.md`](SIMULATED_ASSUMPTIONS.md), [`simulated_brand_transfer_observations.json`](simulated_brand_transfer_observations.json) | Explicit `SIMULATED`-flagged assumption table (parameter, assumed value, rationale, flag) and deterministic JSON dataset loaded through the exact same production `BrandTransferIngestionService.ingest_file(...)` code path that real `data_origin="measured"` feeds will later use without code changes. |
+| **Integration & Regression Tests** | [`tests/integration/test_brand_transfer_observations.py`](../../../../tests/integration/test_brand_transfer_observations.py), [`tests/ops/test_migration_backfill.py`](../../../../tests/ops/test_migration_backfill.py), [`tests/governance/test_site001_disposition.py`](../../../../tests/governance/test_site001_disposition.py) | End-to-end persistence/restart, counterfactual SiteScore sensitivity, 4-state absence disambiguation, tenant isolation, brand classification binding, real-data swap parity, and Alembic `0030` manifest verification. |
+
+---
+
+## 2. Handoff Compliance & Prohibition Checklist
+
+Per [`ODP-BRAND-TRANSFER-CONTRACT-PREP-001/implementation-handoff.md`](../ODP-BRAND-TRANSFER-CONTRACT-PREP-001/implementation-handoff.md) §3.1, §4 and [`human-input-request-H03.md`](../ODP-BRAND-TRANSFER-CONTRACT-PREP-001/human-input-request-H03.md) §3:
+
+- **Synthetic `brand_transfer_view.sql` NOT wired**: `modules/sitescore/domain/scoring.py` does not reference `brand_transfer_view` and never falls back to `0.15` or `1.0`. Enforced by `tests/governance/test_site001_disposition.py`.
+- **Four data-absence states disambiguated**:
+  - `observed_zero` (`transfer_ratio = 0.0`, `sample_size >= 30`, fresh) → eligible valid zero, positive sample-derived confidence, zero revenue uplift, no missing-data warning.
+  - `missing` (absent cell or `transfer_ratio = null`) → fail-closed (`unmodelled_brand_transfer`), `transfer_ratio = None`, degraded confidence.
+  - `stale` (`freshness_days > staleness_threshold_days`) → excluded by freshness gate (`stale_brand_transfer_observation`), `transfer_ratio = None`, degraded confidence.
+  - `insufficient_sample` (`sample_size < min_sample_size` or `null`) → excluded (`insufficient_brand_transfer_sample`), `confidence = None`, degraded site confidence.
+  - Plus `invalid_classification` when live `core.brands.brand_type` drifts or violates cross-brand scope.
+- **Anti-default guarantees**: `confidence` is computed via 95% Wilson binomial precision (capped `< 1.0`, `None` below `min_sample_size`); `data_quality_score` is computed from sample coverage, recency, and method reliability (capped `< 1.0`).
+- **Multi-tenant & point-in-time boundaries**: Observations are strictly scoped by `tenant_id`; cross-tenant brand references fail closed at ingestion; future-dated windows/ingests cannot leak into earlier `as_of` evaluations.
+- **No shortcuts or forged authority**: No waivers, no external source activation, no secrets read, no production connections, no forged human/ops signatures.
+
+---
+
+## 3. Verification Scope & Remaining Gaps
+
+### Declared Verification Commands
+- `git diff --check`
+- `uv run pytest tests/integration/test_brand_transfer_observations.py -q`
+
+Exact-head verification receipts are generated and bound to the final PR commit SHA via `delivery_toolchain/git/task_verification.py run --task-id ODP-BRAND-TRANSFER-IMPLEMENTATION-001` before review submission.
+
+### Related Regressions Run Locally (Simulated/Offline Scope)
+- `tests/integration/test_brand_transfer_observations.py`
+- `tests/integration/test_sitescore_decision.py`
+- `modules/sitescore/tests/`
+- `tests/governance/test_site001_disposition.py`
+- `tests/ops/test_migration_backfill.py`
+- `tests/domain/test_canonical_measurement_nullable.py`
+- `tests/unit/test_network_sitescore_scalar_semantics.py`
+- `ruff check` on all modified/new Python files
+- `delivery_toolchain/governance/check_code_boundaries.py`
+
+### Explicitly Unfinished / Remaining Real-Data & Governance Items
+1. **Real H03 data source & custody**: Awaiting real external/internal cross-brand transfer source identification, contract, and legal/privacy authorization.
+2. **dbt `brand_transfer_view.sql` cutover**: `pipelines/dbt/` is outside this task's `owned_paths`; rewriting `brand_transfer_view.sql` to query `core.brand_transfer_observations` belongs to the dbt/data-platform follow-up once real data lands.
+3. **Live PostgreSQL & production validation**: Not executed in this offline simulated-input delivery.
+4. **Named human sign-offs & WP-90 manifest update**: Product Owner, ML Risk, Source Owner, and business acceptance remain with the human owner; `ODP-FR-SITE-001 / BRAND_TRANSFER` stays `BLOCKED_BY_EVIDENCE` until real data and sign-offs are recorded.

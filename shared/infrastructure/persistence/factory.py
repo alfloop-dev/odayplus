@@ -101,6 +101,7 @@ class PersistenceBundle:
     adlift_campaign_repository: Any = None
     survey_assignment_repository: Any = None
     diagnostic_evidence_repository: Any = None
+    brand_transfer_repository: Any = None
 
 
     def diagnostic_evidence_reader(self) -> Any:
@@ -449,6 +450,9 @@ def _memory_bundle(worm_sink: AuditWormSink | None = None) -> PersistenceBundle:
         SessionConfig,
         SessionService,
     )
+    from shared.infrastructure.persistence.brand_transfer import (
+        InMemoryBrandTransferObservationRepository,
+    )
     from shared.infrastructure.persistence.outbox import InMemoryOutboxRepository
     from shared.infrastructure.persistence.repositories import (
         InMemoryAddressLocationRepository,
@@ -507,6 +511,7 @@ def _memory_bundle(worm_sink: AuditWormSink | None = None) -> PersistenceBundle:
 
         tenant_repository=InMemoryTenantRepository(),
         brand_repository=InMemoryBrandRepository(),
+        brand_transfer_repository=InMemoryBrandTransferObservationRepository(),
         address_location_repository=InMemoryAddressLocationRepository(
             _corrections=mem_corr_repo
         ),
@@ -535,6 +540,9 @@ def _durable_bundle(
     from modules.opsboard.application.store_ops import DurableStoreOpsRepository
     from modules.opsboard.audit.evidence_store import DurableEvidenceBundleStore
     from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.brand_transfer import (
+        DurableBrandTransferObservationRepository,
+    )
     from shared.infrastructure.persistence.document_store import SqliteDocumentStore
     from shared.infrastructure.persistence.engine import SqliteEngine
     from shared.infrastructure.persistence.external_data import DurableIngestionRunStore
@@ -633,6 +641,7 @@ def _durable_bundle(
         sitescore_realized_store=DurableRealizedSiteStore(store),
         tenant_repository=DurableTenantRepository(engine),
         brand_repository=DurableBrandRepository(engine),
+        brand_transfer_repository=DurableBrandTransferObservationRepository(engine),
         address_location_repository=DurableAddressLocationRepository(
             engine,
             correction_repo=durable_manual_corr_repo,
@@ -671,6 +680,9 @@ def _postgres_bundle(
         validate_required_tables,
     )
     from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.brand_transfer import (
+        DurableBrandTransferObservationRepository,
+    )
     from shared.infrastructure.persistence.decision_policy import SqlDecisionPolicyRepository
     from shared.infrastructure.persistence.external_data import DurableIngestionRunStore
     from shared.infrastructure.persistence.job_queue import DurableJobQueue
@@ -807,6 +819,7 @@ def _postgres_bundle(
         sitescore_realized_store=DurableRealizedSiteStore(store),
         tenant_repository=DurableTenantRepository(engine),
         brand_repository=DurableBrandRepository(engine),
+        brand_transfer_repository=DurableBrandTransferObservationRepository(engine),
         address_location_repository=DurableAddressLocationRepository(
             engine,
             correction_repo=pg_manual_corr_repo,

@@ -57,6 +57,7 @@ class SiteScoreReportService:
         model_runtime: ProductionModelRuntime | None = None,
         require_production_model: bool | None = None,
         runtime_mode: str | None = None,
+        brand_transfer_resolver: Any = None,
     ) -> None:
         self.production_required = sitescore_production_required(runtime_mode)
         if self.production_required and (
@@ -67,6 +68,7 @@ class SiteScoreReportService:
             )
         self.repository = repository or InMemorySiteScoreRepository()
         self.model_runtime = model_runtime
+        self.brand_transfer_resolver = brand_transfer_resolver
         self.require_production_model = (
             self.production_required or production_model_execution_required()
             if require_production_model is None
@@ -116,7 +118,10 @@ class SiteScoreReportService:
         Durable job handlers can run external inference outside their SQL
         transaction, then persist only after rechecking lease and authority.
         """
-        feature_rows = list(features)
+        feature_rows = self._enrich_brand_transfer(
+            list(features),
+            prediction_origin_time=prediction_origin_time,
+        )
         inference: ModelInferenceResult | None = None
         if self.require_production_model:
             runtime = require_production_runtime(
@@ -168,6 +173,32 @@ class SiteScoreReportService:
                 scored_at=scored_at,
             )
         return SiteScoreExecution(reports=tuple(reports), model_inference=inference)
+
+    def _enrich_brand_transfer(
+        self,
+        features: list[SiteScoreFeatureInput | Mapping[str, Any]],
+        *,
+        prediction_origin_time: datetime | None,
+    ) -> list[SiteScoreFeatureInput | Mapping[str, Any]]:
+        if self.brand_transfer_resolver is None:
+            return features
+        enriched: list[SiteScoreFeatureInput | Mapping[str, Any]] = []
+        for raw in features:
+            coerced = (
+                raw
+                if isinstance(raw, SiteScoreFeatureInput)
+                else SiteScoreFeatureInput.from_mapping(raw)
+            )
+            if coerced.brand_transfer_state is None and coerced.target_brand_id and coerced.tenant_id:
+                resolved, _ = self.brand_transfer_resolver.enrich_feature(
+                    coerced,
+                    target_brand_id=coerced.target_brand_id,
+                    as_of=prediction_origin_time or coerced.feature_snapshot_time or datetime.now(UTC),
+                )
+                enriched.append(resolved)
+            else:
+                enriched.append(coerced)
+        return enriched
 
     def persist_execution(
         self,
