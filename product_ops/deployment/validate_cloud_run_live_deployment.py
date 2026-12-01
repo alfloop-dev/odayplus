@@ -4606,13 +4606,143 @@ DATABASE_TARGET_INVENTORY_WORKERS = 8
 DatabaseTargetReadback = Callable[[tuple[str, ...]], str]
 
 
+_YAML_SCALAR_KV = re.compile(
+    r"""^(?:(?P<q>['"])(?P<qkey>[A-Za-z0-9_@.-]+)(?P=q)|(?P<ukey>[A-Za-z0-9_@.-]+)):(?:[ ](?P<val>.*))?$"""
+)
+_CONSUMER_RESOURCE_PATTERN = re.compile(
+    r"projects/(?:[1-9][0-9]{0,19}|[a-z][a-z0-9-]{4,28}[a-z0-9])"
+)
+_ERROR_INFO_KEYS = frozenset({"@type", "domain", "reason"})
+_ERROR_INFO_METADATA_KEYS = frozenset({"consumer", "location", "service"})
+
+
 class DatabaseTargetError(ValueError):
     """A database_target readback or binding failed; the message is value-free."""
 
-    def __init__(self, check: str, detail: str) -> None:
+    def __init__(
+        self,
+        check: str,
+        detail: str,
+        *,
+        location_policy_violated_for: tuple[str, str] | None = None,
+    ) -> None:
         super().__init__(detail)
         self.check = check
         self.detail = detail
+        self.location_policy_violated_for = location_policy_violated_for
+
+
+def _parse_yaml_scalar(raw: str) -> str | None:
+    if not raw:
+        return None
+    if raw[0] in {"'", '"'}:
+        quote = raw[0]
+        if len(raw) < 2 or raw[-1] != quote:
+            return None
+        inner = raw[1:-1]
+        if not inner or quote in inner or "\\" in inner or any(ch.isspace() for ch in inner):
+            return None
+        return inner
+    if any(ch in raw or ch.isspace() for ch in ("'", '"', "#", "{", "}", "[", "]", "\\")):
+        return None
+    return raw
+
+
+def _cloud_run_location_policy_violation(
+    args: tuple[str, ...], stderr: str
+) -> tuple[str, str] | None:
+    """Return ``(consumer, location)`` when a regional ``gcloud run ... list``
+    failed with Google's structured ``LOCATION_POLICY_VIOLATED`` ErrorInfo.
+
+    Partner/sovereign Cloud Run locations (such as ``me-central2``) appear in
+    ``gcloud run regions list`` even when ``run.googleapis.com`` denies the
+    entire consumer project access to that location. The YAML detail tail is
+    parsed fail-closed: duplicate keys, repeated ``metadata`` blocks, multiple
+    detail items, extra keys, or any malformed line after the first ``- `` item
+    returns ``None``. Only validated ``(projects/<id-or-number>, <region>)``
+    identifiers are returned; raw ``stderr`` never leaves ``_gcloud_readback``.
+    """
+
+    if args[:1] != ("run",) or args[:2] == ("run", "regions") or "list" not in args:
+        return None
+    regions = [arg.split("=", 1)[1] for arg in args if arg.startswith("--region=")]
+    if len(regions) != 1 or not _GCP_REGION_PATTERN.fullmatch(regions[0]):
+        return None
+    requested_region = regions[0]
+
+    items: list[tuple[dict[str, str], dict[str, str]]] = []
+    current: tuple[dict[str, str], dict[str, str]] | None = None
+    saw_metadata = False
+    in_metadata = False
+    for line in stderr.splitlines():
+        if line.startswith("- ") and not line.startswith("-  "):
+            if current is not None and in_metadata and not current[1]:
+                return None
+            current = ({}, {})
+            items.append(current)
+            saw_metadata = False
+            in_metadata = False
+            match = _YAML_SCALAR_KV.match(line[2:])
+            if match is None:
+                return None
+            key = match.group("qkey") or match.group("ukey") or ""
+            val = _parse_yaml_scalar((match.group("val") or "").rstrip(" "))
+            if key == "metadata" or val is None:
+                return None
+            current[0][key] = val
+            continue
+        if current is None:
+            continue
+        if line.startswith("    ") and not line.startswith("     "):
+            if not in_metadata:
+                return None
+            match = _YAML_SCALAR_KV.match(line[4:])
+            if match is None:
+                return None
+            key = match.group("qkey") or match.group("ukey") or ""
+            val = _parse_yaml_scalar((match.group("val") or "").rstrip(" "))
+            if key in current[1] or val is None:
+                return None
+            current[1][key] = val
+            continue
+        if line.startswith("  ") and not line.startswith("   "):
+            if in_metadata and not current[1]:
+                return None
+            in_metadata = False
+            match = _YAML_SCALAR_KV.match(line[2:])
+            if match is None:
+                return None
+            key = match.group("qkey") or match.group("ukey") or ""
+            raw_val = (match.group("val") or "").rstrip(" ")
+            if key == "metadata":
+                if raw_val or saw_metadata:
+                    return None
+                saw_metadata = True
+                in_metadata = True
+                continue
+            val = _parse_yaml_scalar(raw_val)
+            if key in current[0] or val is None:
+                return None
+            current[0][key] = val
+            continue
+        return None
+
+    if len(items) != 1 or (in_metadata and not items[0][1]):
+        return None
+    fields, metadata = items[0]
+    consumer = metadata.get("consumer", "")
+    if (
+        set(fields) == _ERROR_INFO_KEYS
+        and set(metadata) == _ERROR_INFO_METADATA_KEYS
+        and fields.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"
+        and fields.get("domain") == "googleapis.com"
+        and fields.get("reason") == "LOCATION_POLICY_VIOLATED"
+        and metadata.get("service") == "run.googleapis.com"
+        and metadata.get("location") == requested_region
+        and _CONSUMER_RESOURCE_PATTERN.fullmatch(consumer) is not None
+    ):
+        return (consumer, requested_region)
+    return None
 
 
 def _gcloud_readback(args: tuple[str, ...]) -> str:
@@ -4635,6 +4765,9 @@ def _gcloud_readback(args: tuple[str, ...]) -> str:
         raise DatabaseTargetError(
             "database-target:readback",
             f"gcloud {' '.join(args[:3])} failed with exit {result.returncode}",
+            location_policy_violated_for=_cloud_run_location_policy_violation(
+                args, result.stderr
+            ),
         )
     return result.stdout
 
@@ -4972,7 +5105,13 @@ def _revision_service(revision: Mapping[str, Any]) -> str:
 
 
 def _region_instance_writers(
-    readback: DatabaseTargetReadback, *, project: str, region: str, connection_name: str
+    readback: DatabaseTargetReadback,
+    *,
+    project: str,
+    project_number: str = "",
+    target_region: str = "",
+    region: str,
+    connection_name: str,
 ) -> list[str]:
     """The Cloud Run services, jobs and running executions in one region that
     can open a connection to the instance.
@@ -4986,11 +5125,35 @@ def _region_instance_writers(
     through a new revision and the old one deleted) before the target passes.
     A job counts when its template does; an execution still running when its
     own snapshot does (a completion time is evidence it has stopped).
+
+    A non-target region whose initial ``run services list`` fails with Google's
+    project-level ``LOCATION_POLICY_VIOLATED`` ErrorInfo for this consumer
+    project (e.g. a sovereign partner location unavailable to the project) can
+    host no Cloud Run resources and therefore contributes zero writers.
     """
 
     scope = (f"--project={project}", f"--region={region}", "--format=json")
+    allowed_consumers = {f"projects/{project}"}
+    if project_number:
+        allowed_consumers.add(f"projects/{project_number}")
+    try:
+        services = _readback_list(
+            readback, ("run", "services", "list", *scope), what="Cloud Run services"
+        )
+    except DatabaseTargetError as exc:
+        violated = exc.location_policy_violated_for
+        if (
+            target_region
+            and region != target_region
+            and violated is not None
+            and violated[0] in allowed_consumers
+            and violated[1] == region
+        ):
+            return []
+        raise
+
     writers: list[str] = []
-    for row in _readback_list(readback, ("run", "services", "list", *scope), what="Cloud Run services"):
+    for row in services:
         if _attaches_instance(row, connection_name):
             writers.append(f"services/{_resource_name(row) or '<unnamed>'}")
     for row in _readback_list(readback, ("run", "revisions", "list", *scope), what="Cloud Run revisions"):
@@ -5019,7 +5182,12 @@ def _region_instance_writers(
 
 
 def _cloud_run_instance_writers(
-    readback: DatabaseTargetReadback, *, project: str, region: str, connection_name: str
+    readback: DatabaseTargetReadback,
+    *,
+    project: str,
+    project_number: str = "",
+    region: str,
+    connection_name: str,
 ) -> list[str]:
     """Project-wide Cloud Run writer inventory; any unreadable part raises."""
 
@@ -5030,7 +5198,12 @@ def _cloud_run_instance_writers(
         per_region = list(
             pool.map(
                 lambda name: _region_instance_writers(
-                    readback, project=project, region=name, connection_name=connection_name
+                    readback,
+                    project=project,
+                    project_number=project_number,
+                    target_region=region,
+                    region=name,
+                    connection_name=connection_name,
                 ),
                 regions,
             )
@@ -5154,6 +5327,7 @@ def database_target_checks(
         attached = _cloud_run_instance_writers(
             readback,
             project=target["project_id"],
+            project_number=target["project_number"],
             region=target["region"],
             connection_name=target["connection_name"],
         )
