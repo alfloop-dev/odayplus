@@ -512,7 +512,10 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "lineage.source_snapshot_id = authority.source_snapshot_id" in lowered
     assert "from data_plane.quarantined_records as quarantine" in lowered
     assert "and quarantine.resolved_at is null" in lowered
-    assert "proof.partition_key = transaction_daily.date::text" in lowered
+    daily_proof = lowered.split("daily_partition_proof as (", 1)[1].split("mature_daily as (", 1)[0]
+    assert "proof.partition_key = transaction_daily.date::text" not in daily_proof
+    assert "proof.window_start = transaction_daily.date::timestamp at time zone 'utc'" in daily_proof
+    assert "proof.window_end = (transaction_daily.date + 1)::timestamp at time zone 'utc'" in daily_proof
     assert "prior_complete_day_count_28 = 28" in lowered
     assert "'prior_source_not_complete'" in lowered
     assert "split_part(completion.partition_key, '__'" not in lowered
