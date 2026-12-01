@@ -36,12 +36,14 @@ from release_lease import ISSUER_NAME, issuance_errors, issue_release_lease
 from delivery_toolchain.release.check_runtime_admission import check_candidate_ancestry
 from delivery_toolchain.release.release_lease import (
     DEFAULT_ACTION,
+    LINEAGE_RECOVERY_FIELD,
     SHA256_DIGEST_PATTERN,
     SHA_PATTERN,
     Ed25519PublicKey,
     LeaseError,
     LeaseStateStore,
     build_receipt,
+    lineage_recovery_errors,
     load_private_key_material,
     load_public_key,
     load_public_key_material,
@@ -205,20 +207,29 @@ def load_private_key_from_secret_reference(secret_reference: str):
 
 
 def request_fingerprint(task_id: str, request: dict[str, Any]) -> str:
-    """Bind a task's one human approval nonce to its exact deploy identity."""
+    """Bind a task's one human approval nonce to its exact deploy identity.
 
-    return _stable_digest(
-        {
-            "task_id": task_id,
-            "approval_id": str(request.get("approval_id") or ""),
-            "approval_nonce_digest": _safe_digest(request.get("nonce")),
-            "candidate_sha": str(request.get("candidate_sha") or ""),
-            "manifest_digest": str(request.get("manifest_digest") or ""),
-            "target_environment": str(request.get("target_environment") or ""),
-            "action": str(request.get("action") or ""),
-            "manifest_run_id": str(request.get("manifest_run_id") or ""),
-        }
-    )
+    A request's ``lineage_recovery`` binding is part of that identity, so it
+    joins the fingerprint only when the request carries one; a request without
+    it keeps the fingerprint it always had.
+    """
+
+    identity: dict[str, Any] = {
+        "task_id": task_id,
+        "approval_id": str(request.get("approval_id") or ""),
+        "approval_nonce_digest": _safe_digest(request.get("nonce")),
+        "candidate_sha": str(request.get("candidate_sha") or ""),
+        "manifest_digest": str(request.get("manifest_digest") or ""),
+        "target_environment": str(request.get("target_environment") or ""),
+        "action": str(request.get("action") or ""),
+        "manifest_run_id": str(request.get("manifest_run_id") or ""),
+    }
+    if LINEAGE_RECOVERY_FIELD in request:
+        binding = request.get(LINEAGE_RECOVERY_FIELD)
+        identity[LINEAGE_RECOVERY_FIELD] = (
+            _stable_digest(binding) if isinstance(binding, dict) else repr(binding)
+        )
+    return _stable_digest(identity)
 
 
 def _task_index(
@@ -287,6 +298,16 @@ def request_errors(status: dict[str, Any], task: dict[str, Any], request: Any, *
         errors.append("release_lease_request.action must be deploy")
     if not _MANIFEST_RUN_ID.fullmatch(str(request.get("manifest_run_id") or "")):
         errors.append("release_lease_request.manifest_run_id must be a positive GitHub Actions run id")
+    if LINEAGE_RECOVERY_FIELD in request:
+        # Shape only, by the same rule the lease itself is minted and verified
+        # with; whether it matches a consumed record is decided at admission.
+        errors.extend(
+            lineage_recovery_errors(
+                request.get(LINEAGE_RECOVERY_FIELD),
+                target_environment=request.get("target_environment"),
+                label=f"{REQUEST_FIELD}.{LINEAGE_RECOVERY_FIELD}",
+            )
+        )
 
     approved_at = parse_iso_timestamp(str(request.get("approved_at") or ""))
     expires_at = parse_iso_timestamp(str(request.get("expires_at") or ""))
@@ -420,6 +441,8 @@ def _sanitize_errors(errors: list[str]) -> list[str]:
          "release manifest contains non-evidence paths"),
         (lambda t: "not an ancestor" in t.lower(),
          "dispatch ref is not an ancestor of the candidate"),
+        (lambda t: LINEAGE_RECOVERY_FIELD in t,
+         "release_lease_request.lineage_recovery is invalid"),
         # Manifest format sentinel
         (lambda t: "manifest_run_id" in t.lower() and "must be" in t.lower(),
          "manifest_run_id format is invalid"),
@@ -618,6 +641,13 @@ def _exact_binding_errors(request: dict[str, Any], registry: Any, manifest: dict
         errors.append("release request candidate_sha does not match the manifest")
     if manifest.get("manifest_digest") != request.get("manifest_digest"):
         errors.append("release request manifest_digest does not match the manifest")
+    if LINEAGE_RECOVERY_FIELD in request and manifest.get("initial_release_recovery") is None:
+        # The binding is an exception to the initial-release lineage rule only;
+        # admission refuses it on any other manifest, so it is not signed for one.
+        errors.append(
+            "release_lease_request.lineage_recovery is accepted only for an "
+            "initial-release manifest (initial_release_recovery)"
+        )
     return errors
 
 
@@ -1044,6 +1074,8 @@ def _has_exact_lease_ownership(
     if str(lease.get("approval_id") or "") != str(request.get("approval_id") or ""):
         return False
     if lease.get("approval_nonce_digest") != _safe_digest(request.get("nonce")):
+        return False
+    if lease.get(LINEAGE_RECOVERY_FIELD) != request.get(LINEAGE_RECOVERY_FIELD):
         return False
     return True
 
@@ -1579,6 +1611,11 @@ def process_release_lease_issuance(
                         request_fingerprint=fingerprint,
                         approval_id=str(request.get("approval_id") or ""),
                         approval_nonce_digest=_safe_digest(request.get("nonce")),
+                        lineage_recovery=(
+                            dict(request[LINEAGE_RECOVERY_FIELD])
+                            if isinstance(request.get(LINEAGE_RECOVERY_FIELD), dict)
+                            else request.get(LINEAGE_RECOVERY_FIELD)
+                        ),
                     )
                 except (LeaseError, ValueError):
                     del private_key

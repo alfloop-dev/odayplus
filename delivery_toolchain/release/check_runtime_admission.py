@@ -95,6 +95,7 @@ from delivery_toolchain.e2e.check_release_gate_registry import (  # noqa: E402
 )
 from delivery_toolchain.release.release_lease import (  # noqa: E402
     DEFAULT_ACTION,
+    LINEAGE_RECOVERY_FIELD,
     SHA256_DIGEST_PATTERN,
     SHA_PATTERN,
     LeaseKeyError,
@@ -102,8 +103,10 @@ from delivery_toolchain.release.release_lease import (  # noqa: E402
     LeaseStateStore,
     admit_and_consume,
     build_receipt,
+    lineage_recovery_errors,
     load_lease,
     load_public_key,
+    signature_errors,
 )
 from delivery_toolchain.release.release_manifest import (  # noqa: E402
     IMAGE_PROMOTION_ENVIRONMENTS,
@@ -287,6 +290,7 @@ def initial_release_admission_errors(
     now: datetime,
     lineage_state_store: LeaseStateStore | None = None,
     lineage_store_errors: list[str] | None = None,
+    lineage_recovery: Any = None,
 ) -> list[str]:
     """Return why a first-release manifest is not admissible *now*, *here*.
 
@@ -303,9 +307,20 @@ def initial_release_admission_errors(
     store holds only staging leases, so it must be handed production's store
     as ``lineage_state_store``; without it, or when it cannot be read, the
     staging admission is refused.
+
+    ``lineage_recovery`` is the admitting lease's signature-verified
+    ``lineage_recovery`` binding (see :func:`verified_lineage_recovery`). It is
+    an exception to the lineage rule for an initial release only, so a lease
+    carrying it for any other manifest is refused here.
     """
 
     if not isinstance(manifest, dict) or manifest.get("initial_release_recovery") is None:
+        if lineage_recovery is not None:
+            return [
+                f"lease.{LINEAGE_RECOVERY_FIELD} is accepted only for an initial-release "
+                "manifest (initial_release_recovery); this manifest is not one, so the "
+                "lineage exception has nothing to apply to"
+            ]
         return []
     errors = list(
         initial_release_verification_errors(
@@ -361,10 +376,31 @@ def initial_release_admission_errors(
             environment=environment,
             manifest_digest=manifest.get("manifest_digest"),
             lineage_target_store=cross_environment,
+            lineage_recovery=lineage_recovery,
         )
         if error not in errors
     )
     return errors
+
+
+def verified_lineage_recovery(lease: Any, *, public_key: Any) -> dict[str, Any] | None:
+    """Return the lease's ``lineage_recovery`` binding once it can be trusted.
+
+    The binding is read before ``admit_and_consume`` verifies the whole lease,
+    so it is only handed to the lineage reader when the Supervisor signature
+    over it verifies and its shape is valid. Anything else yields ``None``: the
+    ordinary lineage rule applies, and ``verify_lease`` reports why the lease
+    itself is refused.
+    """
+
+    if not isinstance(lease, dict) or LINEAGE_RECOVERY_FIELD not in lease:
+        return None
+    if signature_errors(lease, public_key=public_key):
+        return None
+    binding = lease.get(LINEAGE_RECOVERY_FIELD)
+    if lineage_recovery_errors(binding, target_environment=lease.get("target_environment")):
+        return None
+    return dict(binding)
 
 
 def admit_release(
@@ -402,6 +438,7 @@ def admit_release(
             now=now or datetime.now(UTC),
             lineage_state_store=lineage_state_store,
             lineage_store_errors=lineage_store_errors,
+            lineage_recovery=verified_lineage_recovery(lease, public_key=public_key),
         )
         if error not in extra
     )
@@ -737,6 +774,13 @@ def main(argv: list[str] | None = None) -> int:
     # it is only recorded for a manifest that verified against its digest.
     receipt["release_profile"] = (
         manifest_release_profile(manifest) if manifest_digest else None
+    )
+    # The deploy job compares this with its live database-target readback
+    # before it touches the database. Only an admitted lease's signed binding
+    # names it; a refused or ordinary admission records none.
+    binding = receipt.get(LINEAGE_RECOVERY_FIELD) if admitted else None
+    receipt["database_target_digest"] = (
+        binding.get("database_target_digest") if isinstance(binding, dict) else None
     )
     if not admitted:
         return _blocked(errors, receipt, args.receipt)
