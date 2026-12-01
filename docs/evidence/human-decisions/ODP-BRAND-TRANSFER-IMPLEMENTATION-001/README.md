@@ -76,6 +76,15 @@ Exact-head verification receipts are generated and bound to the final PR commit 
 
 Each regression was confirmed to fail against `3b43c8b6b` and pass on the repaired head (offline A/B, simulated data only).
 
+### Review Round 3 Repairs (Claude2, 2026-12-01)
+| Codex finding (PR #1802 @ `7ac3caaf4`) | Repair | Regression |
+|---|---|---|
+| P1 SIMULATED provenance stops at `report.warnings`; the UI scorecard shows the positive signal with no notice | `_factors` appends `SIMULATED_VALIDATION_NOTICE` to `key_negative_factors` whenever the resolved transfer is simulated. The existing `NetworkScoringService._scorecard_from_report` already copies those factors into the visible `risks` / `conditions`, so no second projection path is added | `test_simulated_provenance_reaches_the_visible_scorecard_projection` (actual ingestion → report → existing scorecard projection); measured parity test asserts the notice is absent |
+| P2 no-resolver path (observation schema absent) keeps caller-filled transfer fields | `SiteScoreReportService._enrich_brand_transfer` now drops every transfer field via `SiteScoreFeatureInput.without_brand_transfer()` when no resolver exists | `test_schema_absent_service_boundary_drops_prefilled_caller_transfer_fields` (dataclass and mapping input; forged M12 equals baseline) |
+| P2 `store_context.store_id` not bound to tenant/brand/format; store-scoped data widened to area scope | Ingestion verifies the store through the existing store repository (current, same tenant, operated by the target brand, consistent format; format filled from store master). Resolution consumes store-scoped observations only for the candidate's `target_format_code` and re-checks the store is still current/same-tenant/target-brand; unknown format never widens | `test_store_scoped_observation_is_bound_to_tenant_brand_and_format`; `test_candidate_target_brand_binds_from_store_format_master_and_fails_closed` now expects an ODAY_G2-scoped observation to be MISSING for an unoperated format |
+
+The UI-projection and schema-absent regressions were confirmed to fail with the two pre-repair source files restored (offline A/B); the store-scope regression cannot run against the pre-repair signature. All of this is SIMULATED/OFFLINE evidence only.
+
 ### Related Regressions Run Locally (Simulated/Offline Scope)
 - `tests/integration/test_brand_transfer_observations.py`
 - PostgreSQL (local `postgis/postgis:16-3.5` container via `INTAKE_TEST_DATABASE_URL`): `tests/integration/test_operator_canonical_wiring.py`, `tests/integration/test_sitescore_execution_api_composition.py`, `tests/integration/test_sitescore_execution_postgresql.py`, `tests/integration/test_intake_score_delivery_postgresql.py`, `tests/integration/test_intake_score_lifecycle_postgresql.py`

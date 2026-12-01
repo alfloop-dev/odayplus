@@ -1055,6 +1055,11 @@ def _factors(
         negatives.append("invalid_brand_transfer_classification")
     elif brand_transfer.state is BrandTransferState.INVALID_DENOMINATOR:
         negatives.append("incompatible_brand_transfer_denominator")
+    if brand_transfer.simulated_notice:
+        # Factors are the report fields the existing scorecard projection
+        # copies into the visible risks/conditions, so the simulated-only
+        # provenance must travel here, not only in warnings.
+        negatives.append(brand_transfer.simulated_notice)
     return tuple(positives), tuple(negatives)
 
 

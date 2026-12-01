@@ -28,6 +28,7 @@ from modules.sitescore.domain.brand_transfer import (
     compute_transfer_confidence,
     is_compatible_denominator_definition,
     load_brand_transfer_records_from_json,
+    observation_scope_matches_format,
 )
 from modules.sitescore.domain.scoring import SiteScoreFeatureInput
 
@@ -68,10 +69,12 @@ class BrandTransferIngestionService:
         observation_repository: BrandTransferObservationRepository,
         brand_repository: Any,
         *,
+        store_repository: Any | None = None,
         policy: BrandTransferPolicy | None = None,
     ) -> None:
         self.observation_repository = observation_repository
         self.brand_repository = brand_repository
+        self.store_repository = store_repository
         self.policy = policy or BrandTransferPolicy()
 
     def ingest_file(
@@ -216,6 +219,8 @@ class BrandTransferIngestionService:
                 f"BRAND_TRANSFER_CLASSIFICATION_OUT_OF_SCOPE: {obs.observation_id}"
             )
 
+        obs = self._bind_store_scope(obs)
+
         effective_min_sample = max(obs.min_sample_size, self.policy.min_sample_size)
         effective_staleness = min(
             obs.staleness_threshold_days, self.policy.staleness_threshold_days
@@ -252,6 +257,41 @@ class BrandTransferIngestionService:
             source_sha=obs.source_sha or compute_payload_sha256(raw_payload),
             pipeline_run_id=obs.pipeline_run_id or pipeline_run_id,
         )
+
+    def _bind_store_scope(self, obs: BrandTransferObservation) -> BrandTransferObservation:
+        """Verify an optional store context against the core store master.
+
+        A store-scoped observation must reference a current store of the same
+        tenant that is operated by the observation's target brand, with a
+        consistent format; the format is filled from the store master so the
+        measurement is only consumed for that format.
+        """
+        if not obs.store_id:
+            return obs
+        if self.store_repository is None:
+            raise BrandTransferIngestionError(
+                f"BRAND_TRANSFER_STORE_SCOPE_UNVERIFIABLE: {obs.observation_id}"
+            )
+        store = self.store_repository.get_store(obs.store_id)
+        if store is None or not getattr(store, "is_current", True):
+            raise BrandTransferIngestionError(
+                f"BRAND_TRANSFER_UNKNOWN_STORE: {obs.observation_id}"
+            )
+        if store.tenant_id != obs.tenant_id:
+            raise BrandTransferIngestionError(
+                f"BRAND_TRANSFER_STORE_TENANT_MISMATCH: {obs.observation_id}"
+            )
+        if store.brand_id != obs.target_brand_id:
+            raise BrandTransferIngestionError(
+                f"BRAND_TRANSFER_STORE_BRAND_MISMATCH: {obs.observation_id}"
+            )
+        if not store.store_format_code or (
+            obs.store_format_code and obs.store_format_code != store.store_format_code
+        ):
+            raise BrandTransferIngestionError(
+                f"BRAND_TRANSFER_STORE_FORMAT_MISMATCH: {obs.observation_id}"
+            )
+        return replace(obs, store_format_code=store.store_format_code)
 
 
 @dataclass(frozen=True)
@@ -346,8 +386,14 @@ class BrandTransferFeatureResolver:
         geo_cell_id: str,
         target_brand_id: str,
         as_of: datetime,
+        target_format_code: str,
     ) -> BrandTransferEvaluation:
-        """Evaluate persisted brand-transfer observations for one candidate site."""
+        """Evaluate persisted brand-transfer observations for one candidate site.
+
+        Store-scoped observations count only for the candidate's target format
+        and only while their store is still a current same-tenant store of the
+        target brand; they never widen to area scope.
+        """
         if not tenant_id:
             raise ValueError("tenant_id is required for brand transfer evaluation")
         if not geo_cell_id or not target_brand_id:
@@ -360,11 +406,16 @@ class BrandTransferFeatureResolver:
                 policy=self.policy,
             )
 
-        observations = self.observation_repository.list_observations(
-            tenant_id=tenant_id,
-            geo_cell_id=geo_cell_id,
-            target_brand_id=target_brand_id,
-        )
+        observations = [
+            obs
+            for obs in self.observation_repository.list_observations(
+                tenant_id=tenant_id,
+                geo_cell_id=geo_cell_id,
+                target_brand_id=target_brand_id,
+            )
+            if observation_scope_matches_format(obs, target_format_code)
+            and self._store_scope_current(obs, tenant_id=tenant_id)
+        ]
         brand_classifications: dict[str, str] | None = None
         if self.brand_repository is not None:
             brand_classifications = {
@@ -378,8 +429,23 @@ class BrandTransferFeatureResolver:
             geo_cell_id=geo_cell_id,
             target_brand_id=target_brand_id,
             as_of=as_of,
+            target_format_code=target_format_code,
             policy=self.policy,
             brand_classifications=brand_classifications,
+        )
+
+    def _store_scope_current(self, obs: BrandTransferObservation, *, tenant_id: str) -> bool:
+        if not obs.store_id:
+            return True
+        if self.store_repository is None:
+            return False
+        store = self.store_repository.get_store(obs.store_id)
+        return (
+            store is not None
+            and getattr(store, "is_current", True)
+            and store.tenant_id == tenant_id
+            and store.brand_id == obs.target_brand_id
+            and store.store_format_code == obs.store_format_code
         )
 
     def enrich_feature(
@@ -424,6 +490,7 @@ class BrandTransferFeatureResolver:
             geo_cell_id=geo_cell_id,
             target_brand_id=binding.target_brand_id,
             as_of=resolved_as_of,
+            target_format_code=feature.target_format_code,
         )
         enriched = replace(
             feature.with_brand_transfer_evaluation(evaluation),

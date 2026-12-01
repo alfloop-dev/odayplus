@@ -145,6 +145,7 @@ class PersistenceBundle:
         return BrandTransferIngestionService(
             self.brand_transfer_repository,
             self.brand_repository,
+            store_repository=self.store_repository,
             policy=policy,
         )
 

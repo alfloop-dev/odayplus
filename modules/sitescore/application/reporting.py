@@ -199,8 +199,6 @@ class SiteScoreReportService:
         *,
         prediction_origin_time: datetime,
     ) -> list[SiteScoreFeatureInput | Mapping[str, Any]]:
-        if self.brand_transfer_resolver is None:
-            return features
         enriched: list[SiteScoreFeatureInput | Mapping[str, Any]] = []
         for raw in features:
             coerced = (
@@ -208,6 +206,12 @@ class SiteScoreReportService:
                 if isinstance(raw, SiteScoreFeatureInput)
                 else SiteScoreFeatureInput.from_mapping(raw)
             )
+            if self.brand_transfer_resolver is None:
+                # No stored observation or live classification can verify
+                # caller-supplied transfer fields (e.g. before the observation
+                # schema exists), so they are dropped, never trusted.
+                enriched.append(coerced.without_brand_transfer())
+                continue
             # Always bind the target brand and re-evaluate through the
             # authoritative resolver at the effective origin, tenant scope, and
             # live brand classifications; pre-filled caller brand-transfer

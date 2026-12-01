@@ -818,6 +818,15 @@ def evaluate_brand_transfer_observation(
     )
 
 
+def observation_scope_matches_format(
+    observation: BrandTransferObservation, target_format_code: str
+) -> bool:
+    """Area-scoped observations apply to any format; store-scoped ones only to theirs."""
+    if not observation.store_id and not observation.store_format_code:
+        return True
+    return bool(target_format_code) and observation.store_format_code == target_format_code
+
+
 def aggregate_brand_transfer_observations(
     observations: Iterable[BrandTransferObservation],
     *,
@@ -825,6 +834,7 @@ def aggregate_brand_transfer_observations(
     geo_cell_id: str,
     target_brand_id: str,
     as_of: datetime,
+    target_format_code: str = "",
     policy: BrandTransferPolicy | None = None,
     brand_classifications: Mapping[str, str] | None = None,
 ) -> BrandTransferEvaluation:
@@ -833,6 +843,11 @@ def aggregate_brand_transfer_observations(
     Selects the latest point-in-time observation per ``source_brand_id`` for the
     exact ``(tenant_id, geo_cell_id, target_brand_id)`` scope, applies all
     gates, and aggregates eligible pairs using sample-size weighting.
+
+    A store-scoped observation (``store_id`` or ``store_format_code`` set)
+    measures one store/format, not the whole area. It is used only when its
+    format equals the candidate's ``target_format_code``; it is never widened
+    to area scope for another (or an unknown) format.
     """
     if not isinstance(as_of, datetime) or as_of.tzinfo is None:
         raise ValueError("as_of must be a timezone-aware datetime")
@@ -847,6 +862,7 @@ def aggregate_brand_transfer_observations(
         and obs.target_brand_id == target_brand_id
         and obs.observation_window_end <= as_of_utc.date()
         and obs.ingested_at <= as_of_utc
+        and observation_scope_matches_format(obs, target_format_code)
     ]
     if not scoped:
         return evaluate_brand_transfer_observation(None, as_of=as_of_utc, policy=active_policy)
@@ -1118,4 +1134,5 @@ __all__ = [
     "evaluate_brand_transfer_observation",
     "is_compatible_denominator_definition",
     "load_brand_transfer_records_from_json",
+    "observation_scope_matches_format",
 ]
