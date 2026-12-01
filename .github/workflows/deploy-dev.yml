@@ -2086,7 +2086,8 @@ jobs:
       # are expand-only, never reversed by any rollback. A point to restore the
       # data to is therefore taken immediately before the deploy script, for
       # production only, and confirmed by reading it back: the on-demand backup
-      # this run created must be listed SUCCESSFUL, or nothing is migrated.
+      # this run created must be uniquely listed SUCCESSFUL for the requested
+      # instance, or nothing is migrated. A refusal does not undo backup creation.
       - name: Take pre-migration production Cloud SQL backup
         id: prod-sql-backup
         if: ${{ inputs.environment == 'production' }}
@@ -2133,11 +2134,12 @@ jobs:
               and str(mine[0].get("id") or "").strip()
               and mine[0].get("status") == "SUCCESSFUL"
               and mine[0].get("type") == "ON_DEMAND"
+              and isinstance(mine[0].get("instance"), str)
+              and mine[0]["instance"] == os.environ["SQL_INSTANCE"]
           ):
-              found = [(row.get("id"), row.get("status"), row.get("type")) for row in mine]
               sys.exit(
-                  f"Error: pre-migration backup {os.environ['BACKUP_DESCRIPTION']} "
-                  f"could not be confirmed SUCCESSFUL: {found}"
+                  "Error: pre-migration backup could not be confirmed as a unique "
+                  "SUCCESSFUL ON_DEMAND backup of the requested instance."
               )
           backup = mine[0]
           receipt = {
@@ -2146,7 +2148,7 @@ jobs:
               "release_sha": os.environ["ODAY_RELEASE_SHA"],
               "manifest_digest": os.environ["MANIFEST_DIGEST"],
               "cloud_sql_instance": os.environ["GCP_CLOUD_SQL_INSTANCE"],
-              "instance": os.environ["SQL_INSTANCE"],
+              "instance": backup["instance"],
               "backup_id": str(backup["id"]),
               "status": backup["status"],
               "type": backup["type"],
