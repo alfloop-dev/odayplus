@@ -171,6 +171,8 @@ def _verify_runtime_schema(database_url: str) -> None:
     )
     from shared.infrastructure.persistence.postgresql import PostgresEngine
 
+    # Bootstrap writes; PostgresEngine.apply_runtime_migration verifies the
+    # approved session target on its writing connection first.
     engine = PostgresEngine(database_url, bootstrap=True, validate_schema=True)
     try:
         validate_required_tables(engine)
@@ -214,25 +216,41 @@ class TrackingJobQueue:
         return getattr(self._delegate, name)
 
 
+_MIGRATION_STAGES = ("alembic_upgrade", "assisted_intake_upgrade")
+
+
 def run_migration() -> int:
     original_database_url = os.environ.get("ODAY_DATABASE_URL", "")
+    stage = "configuration"
     try:
         sqlalchemy_url, psycopg_url = _database_urls(original_database_url)
         os.environ["ODAY_DATABASE_URL"] = sqlalchemy_url
+        stage = "migration"
         receipt = build_migration_run(
             environment=os.environ.get("ODP_DEPLOY_ENV", ""),
             target_revision="head",
             dry_run=False,
             include_assisted_intake=True,
         )
+        stage = "runtime_bootstrap"
         os.environ["ODAY_DATABASE_URL"] = psycopg_url
         _verify_runtime_schema(psycopg_url)
     except (OpsPlanError, OSError, RuntimeError, ValueError) as exc:
+        # Each stage commits on its own. A later failure leaves the earlier
+        # stages' writes in place; report them instead of implying a rollback.
+        failed_stage = getattr(exc, "failed_stage", None) or stage
+        committed_stages = (
+            _MIGRATION_STAGES
+            if stage == "runtime_bootstrap"
+            else tuple(getattr(exc, "committed_stages", ()))
+        )
         _emit_receipt(
             "migration",
             "failed",
             error_class=type(exc).__name__,
             error="migration or runtime schema verification failed",
+            failed_stage=failed_stage,
+            committed_stages=list(committed_stages),
         )
         return EXIT_FAILED
     finally:

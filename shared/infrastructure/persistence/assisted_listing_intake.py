@@ -685,6 +685,10 @@ def apply_upgrade_to_database(database_url: str) -> MigrationApplyResult:
         from psycopg.rows import dict_row
     except ImportError as exc:  # pragma: no cover - runtime dependency contract
         raise AssistedIntakeSchemaError("Assisted Intake migration requires psycopg") from exc
+    from shared.infrastructure.persistence.postgresql import (
+        SessionTargetError,
+        verify_session_target,
+    )
 
     steps = migration_steps()
     statements = upgrade_statements()
@@ -698,6 +702,7 @@ def apply_upgrade_to_database(database_url: str) -> MigrationApplyResult:
             row_factory=dict_row,
         ) as connection:
             with connection.transaction():
+                verify_session_target(connection)
                 connection.execute(
                     "SELECT pg_advisory_xact_lock("
                     "hashtextextended('oday.assisted-intake-schema', 0))"
@@ -810,6 +815,8 @@ def apply_upgrade_to_database(database_url: str) -> MigrationApplyResult:
                 )
     except AssistedIntakeSchemaError:
         raise
+    except SessionTargetError as exc:
+        raise AssistedIntakeSchemaError(str(exc)) from exc
     except Exception as exc:
         raise AssistedIntakeSchemaError(
             "Unable to apply the Assisted Listing Intake 001-007 schema stack"

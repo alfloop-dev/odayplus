@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 from collections.abc import Iterator, Mapping
@@ -140,6 +141,63 @@ class PostgreSQLConfigurationError(RuntimeError):
 
 class PostgreSQLSchemaError(RuntimeError):
     """Raised when the runtime or canonical schema is incomplete."""
+
+
+class SessionTargetError(PostgreSQLConfigurationError):
+    """Raised before a write when the session is not the approved database target."""
+
+
+EXPECTED_DATABASE_ENV = "ODAY_EXPECTED_DATABASE"
+EXPECTED_DB_USER_ENV = "ODAY_EXPECTED_DB_USER"
+SESSION_TARGET_SQL = "SELECT current_database(), current_user"
+_PRODUCTION_ENVIRONMENTS = frozenset({"prod", "production"})
+
+
+def expected_session_target(environment: str = "") -> tuple[str, str] | None:
+    """Return the approved ``(database, user)`` for writing sessions, if any.
+
+    Production (``environment`` is the deploy indicator the migration entrypoint
+    passes) requires both variables. Elsewhere the target is enforced only when
+    configured, so unconfigured dev runs keep their behaviour; one variable
+    without the other is always refused rather than half-checked.
+    """
+
+    database = os.environ.get(EXPECTED_DATABASE_ENV, "").strip()
+    user = os.environ.get(EXPECTED_DB_USER_ENV, "").strip()
+    if database and user:
+        return database, user
+    if database or user or environment.strip().lower() in _PRODUCTION_ENVIRONMENTS:
+        raise SessionTargetError(
+            f"{EXPECTED_DATABASE_ENV} and {EXPECTED_DB_USER_ENV} must both be set "
+            "(production requires them before any migration write)"
+        )
+    return None
+
+
+def verify_session_target(connection: Any) -> None:
+    """Refuse unless this session is the approved database and user.
+
+    Call it on the connection that will write, inside its transaction and
+    before its first write. ``connection`` is a psycopg connection or a
+    SQLAlchemy ``Connection``. Values are never echoed into the error.
+    """
+
+    expected = expected_session_target()
+    if expected is None:
+        return
+    execute = getattr(connection, "exec_driver_sql", None) or connection.execute
+    row = execute(SESSION_TARGET_SQL).fetchone()
+    actual = tuple(row.values()) if isinstance(row, Mapping) else tuple(row or ())
+    if len(actual) != 2:
+        raise SessionTargetError("Unable to read the session database and user")
+    if actual[0] != expected[0]:
+        raise SessionTargetError(
+            f"Session database does not match {EXPECTED_DATABASE_ENV}; nothing was written"
+        )
+    if actual[1] != expected[1]:
+        raise SessionTargetError(
+            f"Session user does not match {EXPECTED_DB_USER_ENV}; nothing was written"
+        )
 
 
 class _Cursor(Protocol):
@@ -424,6 +482,7 @@ class PostgresEngine:
         fingerprint = "000008_postgresql_runtime_persistence:sha256:" + hashlib.sha256(ddl.encode("utf-8")).hexdigest()
         with self._pool.connection() as connection:
             with connection.transaction():
+                verify_session_target(connection)
                 # CREATE IF NOT EXISTS does not serialize concurrent DDL.
                 # The transaction lock covers the entire runtime migration and
                 # releases automatically on commit, rollback or connection loss.
@@ -602,4 +661,7 @@ __all__ = [
     "PostgresEngine",
     "PostgreSQLConfigurationError",
     "PostgreSQLSchemaError",
+    "SessionTargetError",
+    "expected_session_target",
+    "verify_session_target",
 ]

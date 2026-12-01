@@ -2856,3 +2856,50 @@ def test_migration_copy_unowned_legacy_event_must_have_original_shape_and_bindin
     with pytest.raises(ValueError, match=error):
         migration.rollback_migration(isolated_copy=True, tenant_id=tenant)
     assert {table: conn.execute(f"SELECT row_to_json(t) FROM {table} t ORDER BY row_to_json(t)::text").fetchall() for table in tables} == before
+
+
+def _intake_untouched(database) -> bool:
+    with database.connect() as connection:
+        row = connection.execute(
+            "SELECT to_regnamespace('odp_runtime'), to_regnamespace('listing'), to_regnamespace('identity')"
+        ).fetchone()
+    return tuple(row) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("variables", "message"),
+    [
+        ({"ODAY_EXPECTED_DATABASE": "oday_r1783", "ODAY_EXPECTED_DB_USER": "postgres"}, "Session database"),
+        ({"ODAY_EXPECTED_DB_USER": "oday_r1783"}, "must both be set"),
+    ],
+)
+def test_assisted_intake_upgrade_checks_session_target_before_its_first_write(
+    intake_blank_db, monkeypatch, variables, message,
+) -> None:
+    from shared.infrastructure.persistence.assisted_listing_intake import (
+        AssistedIntakeSchemaError,
+        apply_upgrade_to_database,
+    )
+
+    for name in ("ODAY_EXPECTED_DATABASE", "ODAY_EXPECTED_DB_USER"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(AssistedIntakeSchemaError, match=message):
+        apply_upgrade_to_database(intake_blank_db.url())
+    assert _intake_untouched(intake_blank_db)
+
+
+def test_assisted_intake_upgrade_proceeds_on_the_approved_session_target(
+    intake_blank_db, monkeypatch,
+) -> None:
+    from shared.infrastructure.persistence.assisted_listing_intake import (
+        apply_upgrade_to_database,
+    )
+
+    monkeypatch.setenv("ODAY_EXPECTED_DATABASE", intake_blank_db.dbname)
+    monkeypatch.setenv("ODAY_EXPECTED_DB_USER", "postgres")
+
+    apply_upgrade_to_database(intake_blank_db.url())
+    assert not _intake_untouched(intake_blank_db)

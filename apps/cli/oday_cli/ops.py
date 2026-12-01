@@ -25,6 +25,10 @@ from shared.infrastructure.persistence.assisted_listing_intake import (
 from shared.infrastructure.persistence.assisted_listing_intake import (
     migration_steps as assisted_intake_migration_steps,
 )
+from shared.infrastructure.persistence.postgresql import (
+    SessionTargetError,
+    expected_session_target,
+)
 
 DEFAULT_MIGRATIONS_DIR = Path("infra/db/migrations/versions")
 DEFAULT_ALEMBIC_CONFIG = Path("infra/db/migrations/alembic.ini")
@@ -32,7 +36,22 @@ DEFAULT_DBT_MODEL_DIR = Path("pipelines/dbt/models/model_ready")
 
 
 class OpsPlanError(ValueError):
-    pass
+    """A refused or failed operation.
+
+    ``committed_stages`` names migration stages that had already committed when
+    a later stage failed. Those writes are not rolled back by the failure.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed_stage: str | None = None,
+        committed_stages: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.failed_stage = failed_stage
+        self.committed_stages = committed_stages
 
 
 @dataclass(frozen=True)
@@ -173,17 +192,35 @@ def build_migration_run(
     if not dry_run:
         if not os.environ.get(database_url_env):
             raise OpsPlanError(f"{database_url_env} must be set before executing migrations")
-        result = subprocess.run(command, check=False)
+        try:
+            # Every writing connection below re-checks the configured target;
+            # production must configure it before any of them is opened.
+            expected_session_target(environment)
+        except SessionTargetError as exc:
+            raise OpsPlanError(str(exc), failed_stage="session_target") from exc
+        try:
+            result = subprocess.run(command, check=False)
+        except OSError as exc:
+            raise OpsPlanError(
+                "migration runner could not start", failed_stage="alembic_upgrade"
+            ) from exc
         returncode = result.returncode
         if result.returncode != 0:
-            raise OpsPlanError(f"migration runner failed with exit code {result.returncode}")
+            raise OpsPlanError(
+                f"migration runner failed with exit code {result.returncode}",
+                failed_stage="alembic_upgrade",
+            )
         if include_assisted_intake:
             try:
                 intake_result = apply_upgrade_to_database(
                     os.environ[database_url_env]
                 )
             except AssistedIntakeSchemaError as exc:
-                raise OpsPlanError(str(exc)) from exc
+                raise OpsPlanError(
+                    str(exc),
+                    failed_stage="assisted_intake_upgrade",
+                    committed_stages=("alembic_upgrade",),
+                ) from exc
             intake_manifest_sha256 = intake_result.manifest_sha256
             intake_steps = intake_result.steps
             intake_schema_status = "verified"
