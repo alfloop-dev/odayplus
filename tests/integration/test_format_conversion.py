@@ -1,0 +1,871 @@
+"""Integration and counterfactual acceptance tests for FORMAT_CONVERSION (WP-31 Stage B).
+
+Scope & disclaimer:
+- All conversion events, downtime durations, Capex, salvage/disposal values, and
+  conversion ramp curves exercised here are explicitly labeled SIMULATED inputs
+  (see docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-IMPLEMENTATION-001/SIMULATED_ASSUMPTIONS.md).
+- Passing these offline tests proves the production contract, SQLite/PostgreSQL
+  migration contract, idempotency rules, and brownfield simulator arithmetic on
+  simulated inputs ONLY. It does NOT claim that real H04 data was provided or
+  that live/business acceptance was performed.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+from modules.site_economics.application.format_conversion import (
+    FormatConversionService,
+    load_conversion_bundle,
+)
+from modules.site_economics.domain.format_conversion import (
+    FORMAT_CONVERSION_EVENT_TYPE,
+    ConversionRampCurveRegistry,
+    FormatConversionConflictError,
+    FormatConversionEvent,
+    FormatConversionStoreNotFoundError,
+    FormatConversionValidationError,
+    validate_format_conversion_event,
+)
+from modules.site_economics.domain.formats import (
+    DEFAULT_FORMAT_REGISTRY,
+    build_accepted_g2_v2,
+    build_default_flagship_v1,
+    build_default_g3_compact_v1,
+)
+from modules.site_economics.domain.models import (
+    RampCurveSpec,
+    SiteOperatingParameters,
+    TaxSpec,
+)
+from modules.site_economics.domain.simulator import (
+    ConversionSimulationInput,
+    SimulationInput,
+    SiteEconomicsSimulator,
+)
+from modules.site_economics.infrastructure.repositories import (
+    InMemoryFormatConversionRepository,
+)
+from shared.infrastructure.persistence.engine import SqliteEngine
+from shared.infrastructure.persistence.format_conversions import (
+    SqlFormatConversionRepository,
+)
+from tests.site_economics_fixtures import synthetic_g2_format, synthetic_g2_registry
+
+ROOT = Path(__file__).resolve().parents[2]
+EVIDENCE_DIR = (
+    ROOT
+    / "docs"
+    / "evidence"
+    / "human-decisions"
+    / "ODP-FORMAT-CONVERSION-IMPLEMENTATION-001"
+)
+SIMULATED_BUNDLE_PATH = EVIDENCE_DIR / "simulated-conversion-events.json"
+PG_MIGRATION_PATH = ROOT / "infra" / "db" / "migrations" / "000037_store_format_conversions.sql"
+SQLITE_MIGRATION_PATH = (
+    ROOT / "infra" / "db" / "migrations" / "000037_store_format_conversions_sqlite.sql"
+)
+
+SIM_TENANT_ID = "11111111-1111-4111-8111-111111111111"
+OTHER_TENANT_ID = "99999999-9999-4999-8999-999999999999"
+SIM_BRAND_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+OTHER_BRAND_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+STORE_A_ID = "22222222-2222-4222-8222-222222222201"
+STORE_B_ID = "22222222-2222-4222-8222-222222222202"
+STORE_C_ID = "22222222-2222-4222-8222-222222222203"
+OTHER_STORE_ID = "22222222-2222-4222-8222-222222222299"
+
+
+def _seed_sqlite_stores(engine: SqliteEngine) -> None:
+    """Insert deterministic simulated tenants, brands, and stores for FK integrity."""
+    with engine.transaction():
+        for tenant_id, tenant_name in (
+            (SIM_TENANT_ID, "Simulated Tenant Alpha"),
+            (OTHER_TENANT_ID, "Simulated Tenant Beta"),
+        ):
+            engine.execute(
+                "INSERT INTO tenants(tenant_id, tenant_name, status) VALUES (?, ?, 'active')",
+                (tenant_id, tenant_name),
+            )
+        engine.execute(
+            "INSERT INTO brands(brand_id, tenant_id, brand_code, brand_name) VALUES (?, ?, ?, ?)",
+            (SIM_BRAND_ID, SIM_TENANT_ID, "ODAY_SIM", "ODay Simulated Brand"),
+        )
+        engine.execute(
+            "INSERT INTO brands(brand_id, tenant_id, brand_code, brand_name) VALUES (?, ?, ?, ?)",
+            (OTHER_BRAND_ID, OTHER_TENANT_ID, "ODAY_OTHER", "ODay Other Brand"),
+        )
+        for store_id, tenant_id, brand_id, name, fmt in (
+            (STORE_A_ID, SIM_TENANT_ID, SIM_BRAND_ID, "Sim Store A", "ODAY_G3_COMPACT"),
+            (STORE_B_ID, SIM_TENANT_ID, SIM_BRAND_ID, "Sim Store B", "ODAY_FLAGSHIP"),
+            (STORE_C_ID, SIM_TENANT_ID, SIM_BRAND_ID, "Sim Store C", "ODAY_G3_COMPACT"),
+            (OTHER_STORE_ID, OTHER_TENANT_ID, OTHER_BRAND_ID, "Other Store", "ODAY_G3_COMPACT"),
+        ):
+            engine.execute(
+                "INSERT INTO stores(store_id, tenant_id, brand_id, store_name, store_status, store_format_code) "
+                "VALUES (?, ?, ?, ?, 'open', ?)",
+                (store_id, tenant_id, brand_id, name, fmt),
+            )
+
+
+def _flagship_operating_params() -> SiteOperatingParameters:
+    return SiteOperatingParameters(
+        monthly_base_rent=95_000.0,
+        area_ping=45.0,
+        lease_term_months=60,
+        rent_free_months=0,
+    )
+
+
+def _compact_operating_params() -> SiteOperatingParameters:
+    return SiteOperatingParameters(
+        monthly_base_rent=45_000.0,
+        area_ping=18.0,
+        lease_term_months=60,
+        rent_free_months=0,
+    )
+
+
+def _g2_operating_params() -> SiteOperatingParameters:
+    return SiteOperatingParameters(
+        monthly_base_rent=65_000.0,
+        area_ping=25.0,
+        lease_term_months=60,
+        rent_free_months=0,
+    )
+
+
+def _make_event_dict(
+    *,
+    event_id: str | None = None,
+    store_id: str = STORE_A_ID,
+    tenant_id: str = SIM_TENANT_ID,
+    from_format_code: str = "ODAY_G3_COMPACT",
+    to_format_code: str = "ODAY_FLAGSHIP",
+    remodeling_capex: float = 2_400_000.0,
+    downtime_days: int = 30,
+    residual_value: float | None = 360_000.0,
+    disposal_cost: float | None = 95_000.0,
+    daily_baseline_revenue: float | None = 14_500.0,
+    ramp_months: int | None = 4,
+    ramp_curve_id: str | None = "CONV-RAMP-UPGRADE-SIM-V1",
+    include_idempotency_key: bool = True,
+    idempotency_key: str | None = None,
+    recorded_at: str = "2026-03-15T08:00:00+00:00",
+) -> dict:
+    payload: dict = {
+        "event_id": event_id or str(uuid4()),
+        "event_type": FORMAT_CONVERSION_EVENT_TYPE,
+        "store_id": store_id,
+        "tenant_id": tenant_id,
+        "from_format_code": from_format_code,
+        "to_format_code": to_format_code,
+        "conversion_start_date": "2026-04-01",
+        "conversion_completed_date": "2026-05-01",
+        "remodeling_capex": remodeling_capex,
+        "downtime_days": downtime_days,
+        "residual_value": residual_value,
+        "disposal_cost": disposal_cost,
+        "effective_date": "2026-05-01",
+        "closure_start_date": "2026-04-01",
+        "closure_end_date": "2026-05-01",
+        "ramp_months": ramp_months,
+        "ramp_curve_id": ramp_curve_id,
+        "daily_baseline_revenue": daily_baseline_revenue,
+        "conversion_reason": "UPGRADE",
+        "approved_by": None,
+        "event_source": "simulated_store_ops_erp",
+        "event_source_version": "1.0.0-simulated",
+        "recorded_at": recorded_at,
+        "metadata": {
+            "data_provenance": "SIMULATED",
+            "simulated": True,
+        },
+    }
+    if include_idempotency_key:
+        payload["idempotency_key"] = idempotency_key
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Production Path on Documented SIMULATED Bundle
+# ---------------------------------------------------------------------------
+
+
+def test_end_to_end_simulated_bundle_load_persist_restart_and_simulate(tmp_path: Path) -> None:
+    """Load SIMULATED_ASSUMPTIONS bundle through the exact production path and verify restart durability."""
+    db_path = tmp_path / "format_conversion.sqlite"
+    engine = SqliteEngine(db_path)
+    _seed_sqlite_stores(engine)
+
+    registry = synthetic_g2_registry()
+    repo = SqlFormatConversionRepository(engine, format_registry=registry)
+    service = FormatConversionService(repo, format_registry=registry)
+
+    bundle, write_results = service.load_and_ingest_bundle(SIMULATED_BUNDLE_PATH)
+    assert bundle.data_provenance == "SIMULATED"
+    assert len(write_results) == 4
+    assert all(res.created for res in write_results)
+    assert all(ev.approved_by is None for ev in bundle.events)
+    assert all(ev.is_simulated_data for ev in bundle.events)
+
+    # Re-ingesting the same bundle must be completely idempotent (zero duplicates).
+    _, replay_results = service.load_and_ingest_bundle(SIMULATED_BUNDLE_PATH)
+    assert all(not res.created and res.deduplicated_by == "event_id" for res in replay_results)
+    engine.close()
+
+    # Reopen SQLite database to confirm restart durability.
+    reopened_engine = SqliteEngine(db_path)
+    try:
+        reopened_repo = SqlFormatConversionRepository(reopened_engine, format_registry=registry)
+        reopened_service = FormatConversionService(reopened_repo, format_registry=registry)
+        for curve in bundle.ramp_curves:
+            reopened_service.register_ramp_curve(curve)
+
+        stored = reopened_repo.list_by_tenant(SIM_TENANT_ID)
+        assert len(stored) == 4
+
+        # Case 1: ODAY_G3_COMPACT -> ODAY_FLAGSHIP
+        ev1 = reopened_repo.get_by_event_id(
+            "33333333-3333-4333-8333-333333333301", tenant_id=SIM_TENANT_ID
+        )
+        assert ev1 is not None
+        res1 = reopened_service.simulate_event(ev1, _flagship_operating_params())
+        assert res1.is_fully_quantified is True
+        assert res1.unquantified_fields == ()
+        assert res1.net_capex == pytest.approx(2_135_000.0)
+        assert res1.downtime_loss == pytest.approx(435_000.0)
+        assert res1.data_provenance == "SIMULATED"
+        assert "SIMULATED_INPUTS_ONLY" in res1.decision.risk_flags
+        assert res1.metrics is not None
+        assert res1.metrics.total_initial_capex == pytest.approx(2_135_000.0)
+        assert len(res1.monthly_schedule) == 60
+        assert res1.monthly_schedule[0].ramp_multiplier == pytest.approx(0.65)
+        assert res1.monthly_schedule[1].ramp_multiplier == pytest.approx(0.80)
+        assert res1.monthly_schedule[2].ramp_multiplier == pytest.approx(0.92)
+        assert res1.monthly_schedule[3].ramp_multiplier == pytest.approx(1.00)
+
+        # Case 2: ODAY_FLAGSHIP -> ODAY_G3_COMPACT (null idempotency_key)
+        ev2 = reopened_repo.get_by_event_id(
+            "33333333-3333-4333-8333-333333333302", tenant_id=SIM_TENANT_ID
+        )
+        assert ev2 is not None
+        assert ev2.idempotency_key is None
+        res2 = reopened_service.simulate_event(ev2, _compact_operating_params())
+        assert res2.is_fully_quantified is True
+        assert res2.net_capex == pytest.approx(535_000.0)
+        assert res2.downtime_loss == pytest.approx(336_000.0)
+        assert res2.monthly_schedule[0].ramp_multiplier == pytest.approx(0.75)
+
+        # Case 3: ODAY_G3_COMPACT -> ODAY_G2 (explicit 6-combo spec passes; incomplete G2 v2 refuses)
+        ev3 = reopened_repo.get_by_event_id(
+            "33333333-3333-4333-8333-333333333303", tenant_id=SIM_TENANT_ID
+        )
+        assert ev3 is not None
+        res3 = reopened_service.simulate_event(
+            ev3, _g2_operating_params(), target_format_spec=synthetic_g2_format()
+        )
+        assert res3.is_fully_quantified is True
+        assert res3.net_capex == pytest.approx(1_415_000.0)
+        assert res3.downtime_loss == pytest.approx(304_500.0)
+        with pytest.raises(ValueError, match="ODAY_G2_CONFIGURATION_REQUIRED"):
+            reopened_service.simulate_event(
+                ev3, _g2_operating_params(), target_format_spec=build_accepted_g2_v2()
+            )
+
+        # Case 4: Planned event with null financial & ramp fields stays unquantified
+        ev4 = reopened_repo.get_by_event_id(
+            "33333333-3333-4333-8333-333333333304", tenant_id=SIM_TENANT_ID
+        )
+        assert ev4 is not None
+        res4 = reopened_service.simulate_event(ev4, _flagship_operating_params())
+        assert res4.is_fully_quantified is False
+        assert set(res4.unquantified_fields) == {
+            "residual_value",
+            "disposal_cost",
+            "daily_baseline_revenue",
+            "ramp_months",
+            "ramp_curve_id",
+        }
+        assert res4.net_capex is None
+        assert res4.downtime_loss is None
+        assert res4.metrics is None
+        assert res4.monthly_schedule == ()
+        assert "UNQUANTIFIED_CONVERSION_INPUTS" in res4.decision.risk_flags
+    finally:
+        reopened_engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Acceptance Test 1: Controlled Downtime Verification (R6 single-variable)
+# ---------------------------------------------------------------------------
+
+
+def test_acceptance_1_controlled_downtime_lowers_year1_ncf_and_extends_payback() -> None:
+    """Hold every other financial input fixed; vary ONLY downtime_days.
+
+    Higher downtime_days MUST strictly lower Year-1 net cash flow and MUST NOT
+    shorten payback. Zero-vs-30-day payback difference must be quantifiable.
+    """
+    simulator = SiteEconomicsSimulator()
+    target_spec = build_default_flagship_v1()
+    conv_ramp = RampCurveSpec(
+        spec_id="CONV-RAMP-UPGRADE-SIM-V1",
+        version="1.0.0-simulated",
+        monthly_multipliers=(0.65, 0.80, 0.92, 1.00),
+    )
+    params = _flagship_operating_params()
+
+    def run_for_downtime(days: int, *, tax_rate: float | None = None):
+        spec = target_spec
+        if tax_rate is not None:
+            spec = replace(
+                target_spec,
+                tax_spec=TaxSpec(spec_id="TAX-CTRL", version="1.0.0", corporate_tax_rate=tax_rate),
+            )
+        return simulator.simulate_conversion(
+            ConversionSimulationInput(
+                store_id=STORE_A_ID,
+                tenant_id=SIM_TENANT_ID,
+                from_format_code="ODAY_G3_COMPACT",
+                target_format_spec=spec,
+                operating_params=params,
+                remodeling_capex=2_400_000.0,
+                downtime_days=days,
+                residual_value=360_000.0,
+                disposal_cost=95_000.0,
+                daily_baseline_revenue=14_500.0,
+                ramp_months=4,
+                ramp_curve_id=conv_ramp.spec_id,
+                conversion_ramp_spec=conv_ramp,
+                data_provenance="SIMULATED",
+            )
+        )
+
+    r0 = run_for_downtime(0)
+    r15 = run_for_downtime(15)
+    r30 = run_for_downtime(30)
+    r45 = run_for_downtime(45)
+
+    for res, expected_days in ((r0, 0), (r15, 15), (r30, 30), (r45, 45)):
+        assert res.is_fully_quantified is True
+        assert res.downtime_loss == pytest.approx(14_500.0 * expected_days)
+        assert sum(res.monthly_downtime_losses) == pytest.approx(14_500.0 * expected_days, abs=0.05)
+
+    # Strictly lower Year-1 net cash flow (both unlevered and levered) as downtime rises.
+    assert r0.year1_net_unlevered_cash_flow > r15.year1_net_unlevered_cash_flow
+    assert r15.year1_net_unlevered_cash_flow > r30.year1_net_unlevered_cash_flow
+    assert r30.year1_net_unlevered_cash_flow > r45.year1_net_unlevered_cash_flow
+
+    assert r0.year1_net_levered_cash_flow > r15.year1_net_levered_cash_flow
+    assert r15.year1_net_levered_cash_flow > r30.year1_net_levered_cash_flow
+    assert r30.year1_net_levered_cash_flow > r45.year1_net_levered_cash_flow
+
+    # Payback must not shorten and 30d vs 0d payback difference must be quantifiable.
+    assert r0.metrics is not None and r30.metrics is not None
+    assert r0.metrics.simple_payback.payback_months is not None
+    assert r30.metrics.simple_payback.payback_months is not None
+    payback_delta = (
+        r30.metrics.simple_payback.payback_months - r0.metrics.simple_payback.payback_months
+    )
+    assert payback_delta > 0.0
+    assert r45.metrics is not None
+    if not r45.metrics.simple_payback.is_censored:
+        assert (
+            r45.metrics.simple_payback.payback_months >= r30.metrics.simple_payback.payback_months
+        )
+
+    # Exact zero-tax conservation: Year-1 unlevered NCF drops by exact downtime_loss.
+    r0_notax = run_for_downtime(0, tax_rate=0.0)
+    r30_notax = run_for_downtime(30, tax_rate=0.0)
+    assert (
+        r0_notax.year1_net_unlevered_cash_flow - r30_notax.year1_net_unlevered_cash_flow
+    ) == pytest.approx(14_500.0 * 30, abs=0.1)
+
+
+# ---------------------------------------------------------------------------
+# Acceptance Test 2: Residual Value & Disposal Cost Verification
+# ---------------------------------------------------------------------------
+
+
+def test_acceptance_2_residual_value_proportionally_reduces_net_capex() -> None:
+    """Higher residual_value reduces net_capex dollar-for-dollar; higher disposal_cost increases it."""
+    simulator = SiteEconomicsSimulator()
+    target_spec = build_default_flagship_v1()
+    conv_ramp = RampCurveSpec(
+        spec_id="CONV-RAMP-UPGRADE-SIM-V1",
+        version="1.0.0-simulated",
+        monthly_multipliers=(0.65, 0.80, 0.92, 1.00),
+    )
+    params = _flagship_operating_params()
+
+    def run(*, residual: float, disposal: float):
+        return simulator.simulate_conversion(
+            ConversionSimulationInput(
+                store_id=STORE_A_ID,
+                tenant_id=SIM_TENANT_ID,
+                from_format_code="ODAY_G3_COMPACT",
+                target_format_spec=target_spec,
+                operating_params=params,
+                remodeling_capex=2_400_000.0,
+                downtime_days=20,
+                residual_value=residual,
+                disposal_cost=disposal,
+                daily_baseline_revenue=14_500.0,
+                ramp_months=4,
+                ramp_curve_id=conv_ramp.spec_id,
+                conversion_ramp_spec=conv_ramp,
+                data_provenance="SIMULATED",
+            )
+        )
+
+    low_res = run(residual=0.0, disposal=95_000.0)
+    mid_res = run(residual=250_000.0, disposal=95_000.0)
+    high_res = run(residual=500_000.0, disposal=95_000.0)
+    higher_disposal = run(residual=250_000.0, disposal=145_000.0)
+
+    # Exact 1:1 linear reduction in net_capex and initial outlay.
+    assert low_res.net_capex == pytest.approx(2_495_000.0)
+    assert mid_res.net_capex == pytest.approx(2_245_000.0)
+    assert high_res.net_capex == pytest.approx(1_995_000.0)
+    assert low_res.net_capex - mid_res.net_capex == pytest.approx(250_000.0)
+    assert mid_res.net_capex - high_res.net_capex == pytest.approx(250_000.0)
+    assert higher_disposal.net_capex - mid_res.net_capex == pytest.approx(50_000.0)
+
+    assert low_res.metrics is not None and mid_res.metrics is not None and high_res.metrics is not None
+    assert low_res.metrics.total_initial_capex - mid_res.metrics.total_initial_capex == pytest.approx(
+        250_000.0
+    )
+    assert high_res.metrics.levered_npv > mid_res.metrics.levered_npv > low_res.metrics.levered_npv
+    assert (
+        high_res.metrics.unlevered_npv > mid_res.metrics.unlevered_npv > low_res.metrics.unlevered_npv
+    )
+
+
+# ---------------------------------------------------------------------------
+# Acceptance Test 3 & 3b: Replay Idempotency & Secondary idempotency_key (R7)
+# ---------------------------------------------------------------------------
+
+
+def test_acceptance_3_event_replay_idempotency_no_duplicate_costs(tmp_path: Path) -> None:
+    """Replaying the same event_id MUST NOT duplicate stored rows or conversion cost entries."""
+    engine = SqliteEngine(tmp_path / "replay.sqlite")
+    _seed_sqlite_stores(engine)
+    try:
+        repo = SqlFormatConversionRepository(engine)
+        service = FormatConversionService(repo)
+        bundle = load_conversion_bundle(SIMULATED_BUNDLE_PATH)
+        for curve in bundle.ramp_curves:
+            service.register_ramp_curve(curve)
+
+        payload = _make_event_dict(
+            event_id="44444444-4444-4444-8444-444444444401",
+            idempotency_key="replay-key-001",
+        )
+        first = service.ingest_event(payload)
+        second = service.ingest_event(payload)
+        third = service.ingest_event(payload)
+
+        assert first.created is True and first.deduplicated_by is None
+        assert second.created is False and second.deduplicated_by == "event_id"
+        assert third.created is False and third.deduplicated_by == "event_id"
+
+        summary = service.summarize_store_conversions(
+            STORE_A_ID, tenant_id=SIM_TENANT_ID, operating_params=_flagship_operating_params()
+        )
+        assert summary.event_count == 1
+        assert summary.total_remodeling_capex == pytest.approx(2_400_000.0)
+        assert summary.total_net_capex == pytest.approx(2_135_000.0)
+        assert summary.total_downtime_loss == pytest.approx(435_000.0)
+
+        # Mutated payload under the same event_id MUST be rejected.
+        tampered = dict(payload, remodeling_capex=9_999_999.0)
+        with pytest.raises(FormatConversionConflictError):
+            service.ingest_event(tampered)
+    finally:
+        engine.close()
+
+
+def test_acceptance_3b_null_and_omitted_idempotency_keys_preserve_distinct_events(
+    tmp_path: Path,
+) -> None:
+    """R7 critical test: null/omitted idempotency_key NEVER collapses distinct events; empty string rejected."""
+    engine = SqliteEngine(tmp_path / "idempotency_r7.sqlite")
+    _seed_sqlite_stores(engine)
+    try:
+        sql_repo = SqlFormatConversionRepository(engine)
+        mem_repo = InMemoryFormatConversionRepository(
+            known_stores={
+                STORE_A_ID: SIM_TENANT_ID,
+                OTHER_STORE_ID: OTHER_TENANT_ID,
+            }
+        )
+        bundle = load_conversion_bundle(SIMULATED_BUNDLE_PATH)
+
+        for repo in (sql_repo, mem_repo):
+            service = FormatConversionService(repo)
+            for curve in bundle.ramp_curves:
+                service.register_ramp_curve(curve)
+
+            # Pair 1: two distinct event_id both carrying explicit idempotency_key=None
+            null_a = _make_event_dict(
+                event_id="55555555-5555-4555-8555-555555555501",
+                remodeling_capex=1_000_000.0,
+                residual_value=100_000.0,
+                disposal_cost=20_000.0,
+                downtime_days=10,
+                include_idempotency_key=True,
+                idempotency_key=None,
+            )
+            null_b = _make_event_dict(
+                event_id="55555555-5555-4555-8555-555555555502",
+                remodeling_capex=1_200_000.0,
+                residual_value=150_000.0,
+                disposal_cost=30_000.0,
+                downtime_days=12,
+                include_idempotency_key=True,
+                idempotency_key=None,
+            )
+
+            # Pair 2: two distinct event_id both OMITTING idempotency_key entirely
+            omit_a = _make_event_dict(
+                event_id="55555555-5555-4555-8555-555555555503",
+                remodeling_capex=800_000.0,
+                residual_value=80_000.0,
+                disposal_cost=10_000.0,
+                downtime_days=5,
+                include_idempotency_key=False,
+            )
+            omit_b = _make_event_dict(
+                event_id="55555555-5555-4555-8555-555555555504",
+                remodeling_capex=900_000.0,
+                residual_value=90_000.0,
+                disposal_cost=15_000.0,
+                downtime_days=7,
+                include_idempotency_key=False,
+            )
+
+            results = service.ingest_events([null_a, null_b, omit_a, omit_b])
+            assert all(res.created is True and res.deduplicated_by is None for res in results)
+
+            summary = service.summarize_store_conversions(
+                STORE_A_ID, tenant_id=SIM_TENANT_ID, operating_params=_flagship_operating_params()
+            )
+            assert summary.event_count == 4
+            assert summary.total_remodeling_capex == pytest.approx(3_900_000.0)
+            assert summary.total_net_capex == pytest.approx(
+                (1_000_000 - 100_000 + 20_000)
+                + (1_200_000 - 150_000 + 30_000)
+                + (800_000 - 80_000 + 10_000)
+                + (900_000 - 90_000 + 15_000)
+            )
+
+            # Pair 3: two distinct event_id sharing the SAME valid non-null idempotency_key MUST collapse
+            sec_1 = _make_event_dict(
+                event_id="55555555-5555-4555-8555-555555555511",
+                remodeling_capex=500_000.0,
+                residual_value=50_000.0,
+                disposal_cost=10_000.0,
+                downtime_days=4,
+                idempotency_key="shared-valid-key-2026",
+                recorded_at="2026-04-01T00:00:00+00:00",
+            )
+            sec_2 = _make_event_dict(
+                event_id="55555555-5555-4555-8555-555555555512",
+                remodeling_capex=500_000.0,
+                residual_value=50_000.0,
+                disposal_cost=10_000.0,
+                downtime_days=4,
+                idempotency_key="shared-valid-key-2026",
+                recorded_at="2026-04-01T00:05:00+00:00",
+            )
+            r_sec1 = service.ingest_event(sec_1)
+            r_sec2 = service.ingest_event(sec_2)
+            assert r_sec1.created is True
+            assert r_sec2.created is False
+            assert r_sec2.deduplicated_by == "idempotency_key"
+            assert r_sec2.event.event_id == sec_1["event_id"]
+
+            # Same non-null idempotency_key in a DIFFERENT tenant MUST NOT collapse (tenant isolation)
+            other_tenant_ev = _make_event_dict(
+                event_id="55555555-5555-4555-8555-555555555599",
+                store_id=OTHER_STORE_ID,
+                tenant_id=OTHER_TENANT_ID,
+                remodeling_capex=500_000.0,
+                residual_value=50_000.0,
+                disposal_cost=10_000.0,
+                downtime_days=4,
+                idempotency_key="shared-valid-key-2026",
+            )
+            r_other = service.ingest_event(other_tenant_ev)
+            assert r_other.created is True
+
+            # Empty string / whitespace idempotency_key is a validation error, never normalized to None.
+            for bad_key in ("", "   "):
+                bad_payload = _make_event_dict(idempotency_key=bad_key)
+                with pytest.raises(FormatConversionValidationError, match="IDEMPOTENCY_KEY"):
+                    service.ingest_event(bad_payload)
+
+        # Confirm DB-level CHECK constraint also rejects empty-string idempotency_key directly.
+        with pytest.raises(sqlite3.IntegrityError):
+            engine.execute(
+                "INSERT INTO store_format_conversions ("
+                "conversion_id, event_id, event_type, store_id, tenant_id, "
+                "from_format_code, to_format_code, conversion_start_date, "
+                "remodeling_capex, downtime_days, event_source, event_source_version, "
+                "recorded_at, idempotency_key"
+                ") VALUES (?, ?, 'FORMAT_CONVERSION', ?, ?, 'ODAY_G3_COMPACT', 'ODAY_FLAGSHIP', "
+                "'2026-04-01', 100000.0, 5, 'simulated_store_ops_erp', '1.0.0-simulated', "
+                "'2026-04-01T00:00:00+00:00', '')",
+                (str(uuid4()), str(uuid4()), STORE_A_ID, SIM_TENANT_ID),
+            )
+    finally:
+        engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Acceptance Test 4: Missing Data (Null != Zero; No Greenfield Ramp Fallback)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "residual_value",
+        "disposal_cost",
+        "daily_baseline_revenue",
+        "ramp_months",
+        "ramp_curve_id",
+    ],
+)
+def test_acceptance_4_null_financial_fields_marked_unquantified_not_zero(
+    missing_field: str,
+) -> None:
+    """Any null optional financial/ramp field MUST mark result unquantified, never substitute 0 or greenfield ramp."""
+    simulator = SiteEconomicsSimulator()
+    target_spec = build_default_flagship_v1()
+    conv_ramp = RampCurveSpec(
+        spec_id="CONV-RAMP-UPGRADE-SIM-V1",
+        version="1.0.0-simulated",
+        monthly_multipliers=(0.65, 0.80, 0.92, 1.00),
+    )
+
+    kwargs: dict = {
+        "store_id": STORE_A_ID,
+        "tenant_id": SIM_TENANT_ID,
+        "from_format_code": "ODAY_G3_COMPACT",
+        "target_format_spec": target_spec,
+        "operating_params": _flagship_operating_params(),
+        "remodeling_capex": 2_400_000.0,
+        "downtime_days": 30,
+        "residual_value": 360_000.0,
+        "disposal_cost": 95_000.0,
+        "daily_baseline_revenue": 14_500.0,
+        "ramp_months": 4,
+        "ramp_curve_id": conv_ramp.spec_id,
+        "conversion_ramp_spec": conv_ramp,
+        "data_provenance": "SIMULATED",
+    }
+    kwargs[missing_field] = None
+    if missing_field == "ramp_curve_id":
+        kwargs["conversion_ramp_spec"] = None
+
+    result = simulator.simulate_conversion(ConversionSimulationInput(**kwargs))
+    assert result.is_fully_quantified is False
+    assert missing_field in result.unquantified_fields
+    assert f"UNQUANTIFIED:{missing_field}" in result.decision.risk_flags
+    assert "UNQUANTIFIED_CONVERSION_INPUTS" in result.decision.risk_flags
+    assert result.metrics is None
+    assert result.monthly_schedule == ()
+    assert result.year1_net_levered_cash_flow is None
+    assert result.year1_net_unlevered_cash_flow is None
+
+    if missing_field in ("residual_value", "disposal_cost"):
+        assert result.net_capex is None
+    if missing_field == "daily_baseline_revenue":
+        assert result.downtime_loss is None
+
+
+def test_conversion_ramp_curve_differs_from_greenfield_and_never_falls_back() -> None:
+    """Conversion ramp curve reflects its own multipliers and unregistered curves fail closed."""
+    simulator = SiteEconomicsSimulator()
+    target_spec = build_default_flagship_v1()
+    params = _flagship_operating_params()
+
+    brownfield_ramp = RampCurveSpec(
+        spec_id="CONV-RAMP-UPGRADE-SIM-V1",
+        version="1.0.0-simulated",
+        monthly_multipliers=(0.65, 0.80, 0.92, 1.00),
+    )
+    greenfield_like_ramp = RampCurveSpec(
+        spec_id="CONV-RAMP-SLOW-CTRL-V1",
+        version="1.0.0-simulated",
+        monthly_multipliers=(0.40, 0.55, 0.70, 0.82, 0.90, 0.96, 1.00),
+    )
+
+    fast_res = simulator.simulate_conversion(
+        ConversionSimulationInput(
+            store_id=STORE_A_ID,
+            tenant_id=SIM_TENANT_ID,
+            from_format_code="ODAY_G3_COMPACT",
+            target_format_spec=target_spec,
+            operating_params=params,
+            remodeling_capex=2_400_000.0,
+            downtime_days=30,
+            residual_value=360_000.0,
+            disposal_cost=95_000.0,
+            daily_baseline_revenue=14_500.0,
+            ramp_months=4,
+            ramp_curve_id=brownfield_ramp.spec_id,
+            conversion_ramp_spec=brownfield_ramp,
+            data_provenance="SIMULATED",
+        )
+    )
+    slow_res = simulator.simulate_conversion(
+        ConversionSimulationInput(
+            store_id=STORE_A_ID,
+            tenant_id=SIM_TENANT_ID,
+            from_format_code="ODAY_G3_COMPACT",
+            target_format_spec=target_spec,
+            operating_params=params,
+            remodeling_capex=2_400_000.0,
+            downtime_days=30,
+            residual_value=360_000.0,
+            disposal_cost=95_000.0,
+            daily_baseline_revenue=14_500.0,
+            ramp_months=7,
+            ramp_curve_id=greenfield_like_ramp.spec_id,
+            conversion_ramp_spec=greenfield_like_ramp,
+            data_provenance="SIMULATED",
+        )
+    )
+
+    assert fast_res.monthly_schedule[0].gross_revenue > slow_res.monthly_schedule[0].gross_revenue
+    assert fast_res.year1_net_levered_cash_flow > slow_res.year1_net_levered_cash_flow
+
+    # Unregistered ramp_curve_id in service MUST raise instead of falling back to greenfield ramp.
+    repo = InMemoryFormatConversionRepository()
+    empty_ramp_registry = ConversionRampCurveRegistry()
+    service = FormatConversionService(repo, ramp_registry=empty_ramp_registry)
+    ev = FormatConversionEvent.from_dict(_make_event_dict(ramp_curve_id="UNREGISTERED-CURVE-V1"))
+    with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_UNREGISTERED"):
+        service.simulate_event(ev, params)
+
+
+# ---------------------------------------------------------------------------
+# Validation, Format Registry, Trust Boundaries & Migration Contract Tests
+# ---------------------------------------------------------------------------
+
+
+def test_format_validation_tenant_isolation_and_fk_enforcement(tmp_path: Path) -> None:
+    """Validate from!=to, TargetFormatRegistry check, FK enforcement, and tenant boundaries."""
+    # 1. Same from/to format rejected
+    with pytest.raises(FormatConversionValidationError, match="SAME_FORMAT"):
+        FormatConversionEvent.from_dict(
+            _make_event_dict(from_format_code="ODAY_FLAGSHIP", to_format_code="ODAY_FLAGSHIP")
+        )
+
+    # 2. Unregistered format code rejected by TargetFormatRegistry check
+    ev_unreg = FormatConversionEvent.from_dict(
+        _make_event_dict(from_format_code="ODAY_UNKNOWN_LEGACY", to_format_code="ODAY_FLAGSHIP")
+    )
+    with pytest.raises(FormatConversionValidationError, match="UNREGISTERED_FROM_FORMAT"):
+        validate_format_conversion_event(ev_unreg, format_registry=DEFAULT_FORMAT_REGISTRY)
+
+    # 3. Additional properties and metadata key collision rejected
+    extra = _make_event_dict()
+    extra["unexpected_field"] = 123
+    with pytest.raises(FormatConversionValidationError, match="ADDITIONAL_PROPERTIES"):
+        FormatConversionEvent.from_dict(extra)
+
+    bad_meta = _make_event_dict()
+    bad_meta["metadata"] = {"downtime_days": 5}
+    with pytest.raises(FormatConversionValidationError, match="top-level field"):
+        FormatConversionEvent.from_dict(bad_meta)
+
+    # 4. FK enforcement & cross-tenant rejection in SQLite
+    engine = SqliteEngine(tmp_path / "fk_tenant.sqlite")
+    _seed_sqlite_stores(engine)
+    try:
+        repo = SqlFormatConversionRepository(engine)
+
+        # Store belonging to OTHER_TENANT cannot be written by SIM_TENANT
+        cross_tenant_ev = FormatConversionEvent.from_dict(
+            _make_event_dict(store_id=OTHER_STORE_ID, tenant_id=SIM_TENANT_ID)
+        )
+        with pytest.raises(FormatConversionStoreNotFoundError):
+            repo.record_event(cross_tenant_ev)
+
+        # Direct SQL INSERT with non-existent store_id rejected by FK constraint
+        with pytest.raises(sqlite3.IntegrityError):
+            engine.execute(
+                "INSERT INTO store_format_conversions ("
+                "conversion_id, event_id, event_type, store_id, tenant_id, "
+                "from_format_code, to_format_code, conversion_start_date, "
+                "remodeling_capex, downtime_days, event_source, event_source_version, recorded_at"
+                ") VALUES (?, ?, 'FORMAT_CONVERSION', ?, ?, 'ODAY_G3_COMPACT', 'ODAY_FLAGSHIP', "
+                "'2026-04-01', 100000.0, 5, 'simulated_store_ops_erp', '1.0.0-simulated', "
+                "'2026-04-01T00:00:00+00:00')",
+                (str(uuid4()), str(uuid4()), str(uuid4()), SIM_TENANT_ID),
+            )
+
+        # Read isolation between tenants
+        valid_ev = FormatConversionEvent.from_dict(_make_event_dict())
+        repo.record_event(valid_ev)
+        assert repo.get_by_event_id(valid_ev.event_id, tenant_id=SIM_TENANT_ID) is not None
+        assert repo.get_by_event_id(valid_ev.event_id, tenant_id=OTHER_TENANT_ID) is None
+        assert repo.list_by_store(STORE_A_ID, tenant_id=OTHER_TENANT_ID) == []
+    finally:
+        engine.close()
+
+
+def test_greenfield_simulation_remains_distinct_from_brownfield_conversion() -> None:
+    """New-store greenfield SimulationInput stays separate from brownfield ConversionSimulationInput."""
+    simulator = SiteEconomicsSimulator()
+    greenfield = simulator.simulate(
+        SimulationInput(
+            format_spec=build_default_g3_compact_v1(),
+            operating_params=_compact_operating_params(),
+        )
+    )
+    assert greenfield.metrics.total_initial_capex > 0
+    assert greenfield.monthly_schedule[0].ramp_multiplier == pytest.approx(0.40)
+
+
+def test_postgres_and_alembic_migration_contracts() -> None:
+    """Verify PostgreSQL DDL, SQLite DDL, and Alembic revision 0030 contract invariants."""
+    pg_sql = PG_MIGRATION_PATH.read_text(encoding="utf-8")
+    sqlite_sql = SQLITE_MIGRATION_PATH.read_text(encoding="utf-8")
+
+    # PostgreSQL invariants
+    assert "CREATE TABLE IF NOT EXISTS core.store_format_conversions" in pg_sql
+    assert "REFERENCES core.stores(store_id)" in pg_sql
+    assert "REFERENCES core.tenants(tenant_id)" in pg_sql
+    assert "UNIQUE (event_id)" in pg_sql
+    assert "WHERE idempotency_key IS NOT NULL" in pg_sql
+    assert "length(btrim(idempotency_key)) > 0" in pg_sql
+    assert "residual_value              NUMERIC(14, 2)," in pg_sql
+    assert "disposal_cost               NUMERIC(14, 2)," in pg_sql
+    assert "daily_baseline_revenue      NUMERIC(14, 2)," in pg_sql
+
+    # SQLite invariants
+    assert "CREATE TABLE IF NOT EXISTS store_format_conversions" in sqlite_sql
+    assert "REFERENCES stores(store_id)" in sqlite_sql
+    assert "WHERE idempotency_key IS NOT NULL" in sqlite_sql
+
+    # Alembic chain invariants
+    scripts = ScriptDirectory.from_config(Config(str(ROOT / "infra/db/migrations/alembic.ini")))
+    assert scripts.get_heads() == ["0030"]
+    rev = scripts.get_revision("0030")
+    assert rev is not None
+    assert rev.down_revision == "0029"
+    assert date(2026, 4, 1) <= date(2026, 5, 1)
+    assert datetime(2026, 4, 1, tzinfo=UTC).tzinfo is not None
