@@ -152,8 +152,13 @@ class JobRecord:
 class _InMemoryQueueCommitScope:
     """Per-section rollback handle for :meth:`InMemoryJobQueue.commit_section`."""
 
-    def __init__(self, jobs: dict[str, JobRecord]) -> None:
+    def __init__(
+        self,
+        jobs: dict[str, JobRecord],
+        pending_commits: dict[str, dict[str, Any]],
+    ) -> None:
         self._jobs = jobs
+        self._pending_commits = pending_commits
         self._checkpoints: dict[str, tuple[bool, JobRecord | None]] = {}
 
     def checkpoint(self, job_id: str) -> None:
@@ -162,6 +167,12 @@ class _InMemoryQueueCommitScope:
                 self._checkpoints[job_id] = (True, self._jobs[job_id])
             else:
                 self._checkpoints[job_id] = (False, None)
+
+    def save_pending_commit(self, job_id: str, state: dict[str, Any]) -> None:
+        self._pending_commits[job_id] = state
+
+    def clear_pending_commit(self, job_id: str) -> None:
+        self._pending_commits.pop(job_id, None)
 
     def _rollback(self) -> None:
         for job_id, (existed, record) in self._checkpoints.items():
@@ -176,7 +187,12 @@ class InMemoryJobQueue:
         self._flags = flags
         self._jobs: dict[str, JobRecord] = {}
         self._idempotency_index: dict[str, str] = {}
+        self._pending_commits: dict[str, dict[str, Any]] = {}
         self._reservation_lock = RLock()
+
+    def get_pending_commit(self, job_id: str) -> dict[str, Any] | None:
+        with self._reservation_lock:
+            return self._pending_commits.get(job_id)
 
     def count_active_jobs(self, *, tenant_id: str | None = None) -> int:
         with self._reservation_lock:
@@ -226,7 +242,7 @@ class InMemoryJobQueue:
         every queue method takes the same lock.
         """
         with self._reservation_lock:
-            scope = _InMemoryQueueCommitScope(self._jobs)
+            scope = _InMemoryQueueCommitScope(self._jobs, self._pending_commits)
             try:
                 yield scope
             except BaseException:

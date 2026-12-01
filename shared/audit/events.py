@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import urllib.error
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -17,9 +18,186 @@ from shared.audit.integrity import (
     AuditChainVerification,
     AuditImmutabilityError,
     attach_audit_event_integrity,
+    sha256_hex,
     verify_audit_chain,
 )
-from shared.audit.worm import AuditWormSink
+from shared.audit.worm import (
+    AuditWormReceipt,
+    AuditWormSink,
+    AuditWormSinkError,
+    GcsWormEvidenceSink,
+)
+
+
+class AuditWormWriteUnresolvedError(AuditWormSinkError):
+    """Raised when a WORM write fails and exact readback/recovery cannot prove absence.
+
+    The affected integrity-stamped event(s) stay reserved at the chain tail in
+    :class:`InMemoryAuditLog` with their original ``event_id``, ``sequence``,
+    ``previous_hash``, and ``event_hash`` so later exact readback/recovery can
+    confirm or finish writing the same immutable object without forking the
+    chain or treating an unknown write outcome as absent.
+    """
+
+    def __init__(self, message: str, *, events: tuple[AuditEvent, ...] = ()) -> None:
+        super().__init__(message)
+        self.events = events
+
+
+_GCS_CONFIRMED_PRE_CREATE_HTTP_CODES = frozenset(
+    {302, 400, 401, 403, 404, 405, 411, 413, 422, 429}
+)
+
+
+def _receipt_matches_event(receipt: Any, event: AuditEvent, sink: AuditWormSink) -> bool:
+    if receipt is None:
+        return False
+    expected_checksum = sha256_hex(event.to_dict())
+    return (
+        getattr(receipt, "record_type", None) == "audit-events"
+        and getattr(receipt, "record_id", None) == event.event_id
+        and getattr(receipt, "sink_id", None) == sink.sink_id
+        and getattr(receipt, "checksum", None) == expected_checksum
+        and bool(getattr(receipt, "object_uri", None))
+    )
+
+
+def _is_gcs_confirmed_not_written(exc: BaseException) -> bool:
+    if not isinstance(exc, AuditWormSinkError):
+        return False
+    msg = str(exc)
+    if "GCS WORM sink requires ODP_AUDIT_WORM_GCS_TOKEN" in msg:
+        return True
+    cause = exc.__cause__
+    if (
+        isinstance(cause, urllib.error.HTTPError)
+        and "GCS WORM write failed with HTTP " in msg
+        and cause.code in _GCS_CONFIRMED_PRE_CREATE_HTTP_CODES
+    ):
+        return True
+    return False
+
+
+def _should_attempt_gcs_412_recovery(exc: BaseException) -> bool:
+    """Return True when a GCS write failure may have created the object before failing."""
+    if not isinstance(exc, AuditWormSinkError):
+        return False
+    msg = str(exc)
+    if (
+        "Existing GCS WORM object" in msg
+        or "GCS WORM recovery" in msg
+        or "Audit workload identity token is unavailable" in msg
+    ):
+        return False
+    return not isinstance(exc.__cause__, urllib.error.HTTPError)
+
+
+def _write_or_classify_staged_event(
+    sink: AuditWormSink,
+    event: AuditEvent,
+) -> tuple[str, BaseException | None]:
+    """Write ``event`` to ``sink`` and classify failures into written/absent/unresolved."""
+    try:
+        receipt = sink.write_audit_event(event)
+    except BaseException as exc:
+        lookup = getattr(sink, "lookup_audit_event", None)
+        if callable(lookup):
+            try:
+                recovered = lookup(event)
+            except BaseException as lookup_exc:
+                return "unresolved", lookup_exc
+            if recovered is None:
+                return "confirmed_not_written", exc
+            if _receipt_matches_event(recovered, event, sink):
+                return "confirmed_written", None
+            return (
+                "unresolved",
+                AuditWormSinkError("WORM readback receipt differs from the staged audit event"),
+            )
+
+        if isinstance(sink, GcsWormEvidenceSink):
+            if _is_gcs_confirmed_not_written(exc):
+                return "confirmed_not_written", exc
+            if _should_attempt_gcs_412_recovery(exc):
+                try:
+                    recovered = sink.write_audit_event(event)
+                except BaseException as recovery_exc:
+                    return "unresolved", recovery_exc
+                if _receipt_matches_event(recovered, event, sink):
+                    return "confirmed_written", None
+                return (
+                    "unresolved",
+                    AuditWormSinkError(
+                        "GCS WORM recovery receipt differs from the staged audit event"
+                    ),
+                )
+            return "unresolved", exc
+
+        # Sink exposes no exact readback/lookup method: never assume absence.
+        return "unresolved", exc
+
+    if isinstance(receipt, AuditWormReceipt) and not _receipt_matches_event(receipt, event, sink):
+        return (
+            "unresolved",
+            AuditWormSinkError("WORM write receipt differs from the staged audit event"),
+        )
+    return "confirmed_written", None
+
+
+def _resolve_unresolved_event(
+    sink: AuditWormSink,
+    event: AuditEvent,
+) -> tuple[str, BaseException | None]:
+    """Resolve an already-stamped unresolved event via the sink's own readback/recovery."""
+    lookup = getattr(sink, "lookup_audit_event", None)
+    if callable(lookup):
+        try:
+            existing = lookup(event)
+        except BaseException as lookup_exc:
+            return "unresolved", lookup_exc
+        if existing is not None:
+            if _receipt_matches_event(existing, event, sink):
+                return "confirmed_written", None
+            return (
+                "unresolved",
+                AuditWormSinkError("WORM readback receipt differs from the unresolved audit event"),
+            )
+        try:
+            receipt = sink.write_audit_event(event)
+        except BaseException as write_exc:
+            try:
+                rechecked = lookup(event)
+            except BaseException as lookup_exc:
+                return "unresolved", lookup_exc
+            if rechecked is None:
+                return "confirmed_not_written", write_exc
+            if _receipt_matches_event(rechecked, event, sink):
+                return "confirmed_written", None
+            return (
+                "unresolved",
+                AuditWormSinkError("WORM readback receipt differs from the unresolved audit event"),
+            )
+        if isinstance(receipt, AuditWormReceipt) and not _receipt_matches_event(
+            receipt, event, sink
+        ):
+            return (
+                "unresolved",
+                AuditWormSinkError("WORM write receipt differs from the unresolved audit event"),
+            )
+        return "confirmed_written", None
+
+    # No lookup_audit_event (e.g. GcsWormEvidenceSink conditional write with 412 recovery):
+    # retry the exact same event_id/sequence/event_hash. Never downgrade to absent on error.
+    try:
+        receipt = sink.write_audit_event(event)
+    except BaseException as exc:
+        return "unresolved", exc
+    if isinstance(receipt, AuditWormReceipt) and not _receipt_matches_event(receipt, event, sink):
+        return (
+            "unresolved",
+            AuditWormSinkError("WORM write receipt differs from the unresolved audit event"),
+        )
+    return "confirmed_written", None
 
 
 @dataclass(frozen=True)
@@ -80,9 +258,21 @@ class InMemoryAuditLog:
         # Events recorded inside the active ``commit_section``. Only the lock
         # holder can observe a non-None value.
         self._staged: list[AuditEvent] | None = None
+        # Integrity-stamped event(s) whose WORM write outcome could not be
+        # confirmed written or confirmed absent. Held at the chain tail so
+        # no subsequent append can reuse their sequence or fork the chain.
+        self._unresolved: list[AuditEvent] = []
+
+    def unresolved_events(self) -> tuple[AuditEvent, ...]:
+        with self._lock:
+            return tuple(self._unresolved)
 
     def record(self, event: AuditEvent) -> AuditEvent:
         with self._lock:
+            if self._unresolved:
+                raise AuditWormSinkError(
+                    "Audit chain tail has an unresolved WORM event; wait for tail resolution"
+                )
             previous_hash = (
                 self._events[-1].event_hash if self._events else CHAIN_GENESIS_HASH
             )
@@ -102,7 +292,7 @@ class InMemoryAuditLog:
 
     @contextmanager
     def commit_section(self) -> Iterator[None]:
-        """Hold the chain across a caller's commit; roll back if body or sink fails.
+        """Hold the chain across a caller's commit; reconcile or roll back on sink failure.
 
         This process-local log has no SQL transaction. A caller whose audit
         must be indivisible from another in-process commit (for example a job's
@@ -110,14 +300,30 @@ class InMemoryAuditLog:
         ``record``/``list_events`` waits, so the events recorded here stay the
         chain tail until the body ends. If the body raises they are removed
         and never reach the WORM sink; if it completes and a WORM sink is
-        configured, each staged event is written to the sink before the section
-        succeeds. If the sink fails before persisting an event, all unwritten
-        staged events are removed from the chain and the error propagates so
-        the enclosing commit boundary can roll back its state too.
+        configured, each staged event is written to the sink and its outcome is
+        classified using the sink's own exact readback/recovery:
+
+        - confirmed written (normal return, local ``lookup_audit_event`` match,
+          or GCS conditional-write 412 exact recovery): the event stays in the
+          chain with its exact ``event_id``, ``sequence``, and ``event_hash``;
+        - confirmed not written (local ``lookup_audit_event`` returns ``None``,
+          or GCS rejects pre-create): the unwritten event is removed from the
+          chain and the sink error propagates so the enclosing boundary rolls
+          back cleanly;
+        - unresolved (readback/recovery fails or sink cannot prove absence):
+          the event is not published in ``_events`` yet, nor discarded; it is
+          reserved in ``_unresolved`` with its exact ``event_id``, ``sequence``,
+          and ``event_hash`` and :class:`AuditWormWriteUnresolvedError` is
+          raised so the caller withholds success and recovers the same event on
+          retry.
         """
         with self._lock:
             if self._staged is not None:
                 raise RuntimeError("audit commit sections do not nest")
+            if self._unresolved:
+                raise AuditWormSinkError(
+                    "Audit chain tail has an unresolved WORM event; wait for tail resolution"
+                )
             start = len(self._events)
             staged: list[AuditEvent] = []
             self._staged = staged
@@ -130,13 +336,53 @@ class InMemoryAuditLog:
                 self._staged = None
             if self._worm_sink is not None:
                 written = 0
-                try:
-                    for event in staged:
-                        self._worm_sink.write_audit_event(event)
+                for event in staged:
+                    outcome, error = _write_or_classify_staged_event(
+                        self._worm_sink, event
+                    )
+                    if outcome == "confirmed_written":
                         written += 1
-                except BaseException:
+                        continue
                     del self._events[start + written :]
-                    raise
+                    if outcome == "confirmed_not_written":
+                        assert error is not None
+                        raise error
+                    self._unresolved = [event]
+                    raise AuditWormWriteUnresolvedError(
+                        f"WORM write outcome is unresolved for audit event {event.event_id}: {error}",
+                        events=(event,),
+                    ) from error
+
+    @contextmanager
+    def resolve_unresolved_section(
+        self, expected_events: Iterable[AuditEvent]
+    ) -> Iterator[None]:
+        """Resolve reserved unresolved WORM tail event(s) and commit them atomically."""
+        expected = tuple(expected_events)
+        with self._lock:
+            if self._staged is not None:
+                raise RuntimeError("audit commit sections do not nest")
+            if not expected or tuple(self._unresolved) != expected:
+                raise AuditWormWriteUnresolvedError(
+                    "Unresolved audit tail does not match pending commit events",
+                    events=tuple(self._unresolved),
+                )
+            if self._worm_sink is not None:
+                for event in expected:
+                    outcome, error = _resolve_unresolved_event(self._worm_sink, event)
+                    if outcome == "confirmed_written":
+                        continue
+                    if outcome == "confirmed_not_written":
+                        self._unresolved = []
+                        assert error is not None
+                        raise error
+                    raise AuditWormWriteUnresolvedError(
+                        f"WORM write outcome remains unresolved for audit event {event.event_id}: {error}",
+                        events=tuple(self._unresolved),
+                    ) from error
+            yield
+            self._events.extend(expected)
+            self._unresolved = []
 
     def list_events(
         self,

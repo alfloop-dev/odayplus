@@ -790,6 +790,82 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
     service = build_batch_listing_intake_service(tenant_id, persistence)
     if engine is not None:
         service.transaction_scope(engine, tenant_id)
+    else:
+        get_pending_commit = getattr(persistence.job_queue, "get_pending_commit", None)
+        pending_commit = (
+            get_pending_commit(job.job_id) if callable(get_pending_commit) else None
+        )
+        if pending_commit is not None:
+            from copy import deepcopy
+
+            from shared.audit.events import AuditWormWriteUnresolvedError
+
+            if pending_commit.get("tenant_id") != tenant_id:
+                raise NonRetryableJobError(
+                    f"Pending batch commit tenant mismatch for job {job.job_id}"
+                )
+            intake_records = getattr(service._intakes, "intakes", None)
+            if not isinstance(intake_records, dict):
+                raise RuntimeError(
+                    "In-memory batch listing intake requires the process-local intake repository"
+                )
+            queue_commit_section = getattr(persistence.job_queue, "commit_section", None)
+            if not callable(queue_commit_section):
+                raise RuntimeError(
+                    "In-memory batch listing intake requires the queue commit section"
+                )
+            audit_log = getattr(persistence, "audit_log", None)
+            resolve_section = getattr(audit_log, "resolve_unresolved_section", None)
+            if audit_log is None or not callable(resolve_section):
+                raise RuntimeError(
+                    "In-memory batch listing intake requires the process-local audit log"
+                )
+            pending_events = pending_commit["events"]
+            pending_payload = pending_commit["final_payload"]
+            intake_snapshots = pending_commit["intake_snapshots"]
+
+            _, _, commit_guard = active_job_lease_state(job.job_id, job.fence_token)
+            with commit_guard:
+                with queue_commit_section() as queue_tx:
+                    commit_version = _verify_live_lease()
+                    try:
+                        with resolve_section(pending_events):
+                            for intake_id in intake_snapshots:
+                                if intake_id in intake_records:
+                                    raise NonRetryableJobError(
+                                        f"{LEGACY_PRE_CUTOVER_DRAIN_CODE}: intake {intake_id} already exists"
+                                    )
+                            checkpoint = getattr(queue_tx, "checkpoint", None)
+                            if callable(checkpoint):
+                                checkpoint(job.job_id)
+                            persistence.job_queue.update_status(
+                                job.job_id,
+                                JobStatus.SUCCEEDED,
+                                payload=deepcopy(pending_payload),
+                                delivery_state=None,
+                                expected_version=commit_version,
+                                fence_token=job.fence_token,
+                                expected_status=JobStatus.RUNNING,
+                            )
+                            for intake_id, snapshot in intake_snapshots.items():
+                                intake_records[intake_id] = deepcopy(snapshot)
+                            clear_pending = getattr(queue_tx, "clear_pending_commit", None)
+                            if callable(clear_pending):
+                                clear_pending(job.job_id)
+                    except AuditWormWriteUnresolvedError:
+                        raise
+                    except BaseException:
+                        unresolved_fn = getattr(audit_log, "unresolved_events", None)
+                        if callable(unresolved_fn) and tuple(unresolved_fn()) != tuple(
+                            pending_events
+                        ):
+                            clear_pending = getattr(
+                                queue_tx, "clear_pending_commit", None
+                            )
+                            if callable(clear_pending):
+                                clear_pending(job.job_id)
+                        raise
+            return
 
     # Intake ids this attempt itself created. Without a SQL engine the unit of
     # work is process-local and may share its repository with other jobs and
@@ -1018,14 +1094,20 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                 # reclaim, read or other job's completion can interleave; while
                 # the audit section is held no other thread (an API request
                 # included) can append, so the completion audit stays the chain
-                # tail. If the lease expires, the SUCCEEDED CAS fails, or a
-                # configured WORM sink fails before persisting the completion
-                # audit, the audit section removes the unwritten event, the
-                # queue section rolls back the checkpointed job transition, and
-                # _atomic_unit removes this attempt's intakes so ODayWorker
-                # follows its normal retry/fence handling without publishing
-                # SUCCEEDED.
+                # tail. On a configured WORM sink error:
+                # - confirmed written (exact readback / GCS 412 recovery):
+                #   commits SUCCEEDED, rows, and the exact audit event together;
+                # - confirmed not written: rolls back tentative SUCCEEDED, this
+                #   attempt's intakes, and the unwritten completion audit so
+                #   ODayWorker retries cleanly from scratch;
+                # - unresolved (cannot prove written or absent): withholds
+                #   SUCCEEDED and rolls back visible intakes while preserving
+                #   the exact integrity-stamped event and pending commit on this
+                #   same queue/audit boundary for exact recovery on retry.
                 from contextlib import nullcontext
+                from copy import deepcopy
+
+                from shared.audit.events import AuditWormWriteUnresolvedError
 
                 queue_commit_section = getattr(persistence.job_queue, "commit_section", None)
                 if not callable(queue_commit_section):
@@ -1038,27 +1120,54 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     raise RuntimeError(
                         "In-memory batch listing intake requires the process-local audit log"
                     )
+                intake_records = getattr(service._intakes, "intakes", None)
                 with queue_commit_section() as queue_tx:
-                    with audit_commit_section() if audit_log is not None else nullcontext():
-                        commit_version = _verify_live_lease()
-                        _record_audit_in_transaction(
-                            persistence,
-                            tenant_id=tenant_id,
-                            event=completion_audit_event,
-                        )
-                        commit_version = _verify_live_lease()
-                        checkpoint = getattr(queue_tx, "checkpoint", None)
-                        if callable(checkpoint):
-                            checkpoint(job.job_id)
-                        persistence.job_queue.update_status(
-                            job.job_id,
-                            JobStatus.SUCCEEDED,
-                            payload=final_payload,
-                            delivery_state=None,
-                            expected_version=commit_version,
-                            fence_token=job.fence_token,
-                            expected_status=JobStatus.RUNNING,
-                        )
+                    try:
+                        with audit_commit_section() if audit_log is not None else nullcontext():
+                            commit_version = _verify_live_lease()
+                            _record_audit_in_transaction(
+                                persistence,
+                                tenant_id=tenant_id,
+                                event=completion_audit_event,
+                            )
+                            commit_version = _verify_live_lease()
+                            checkpoint = getattr(queue_tx, "checkpoint", None)
+                            if callable(checkpoint):
+                                checkpoint(job.job_id)
+                            persistence.job_queue.update_status(
+                                job.job_id,
+                                JobStatus.SUCCEEDED,
+                                payload=final_payload,
+                                delivery_state=None,
+                                expected_version=commit_version,
+                                fence_token=job.fence_token,
+                                expected_status=JobStatus.RUNNING,
+                            )
+                    except AuditWormWriteUnresolvedError as exc:
+                        save_pending = getattr(queue_tx, "save_pending_commit", None)
+                        if (
+                            callable(save_pending)
+                            and isinstance(intake_records, dict)
+                            and any(
+                                evt.event_id == completion_audit_event.event_id
+                                for evt in exc.events
+                            )
+                        ):
+                            intake_snapshots = {
+                                intake_id: deepcopy(intake_records[intake_id])
+                                for intake_id in created_intake_ids
+                                if intake_id in intake_records
+                            }
+                            save_pending(
+                                job.job_id,
+                                {
+                                    "tenant_id": tenant_id,
+                                    "events": exc.events,
+                                    "final_payload": deepcopy(final_payload),
+                                    "intake_snapshots": intake_snapshots,
+                                },
+                            )
+                        raise
                     committed[0] = True
 
 

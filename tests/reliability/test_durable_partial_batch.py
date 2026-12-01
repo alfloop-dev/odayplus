@@ -1420,6 +1420,443 @@ def test_4_memory_configured_worm_failure_rolls_back_and_retries_without_publish
     assert bundle.audit_log.verify_chain().ok is True
 
 
+def test_4_memory_worm_lost_response_after_local_write_recovers_exact_event_and_commits(
+    tmp_path,
+) -> None:
+    """When LocalAppendOnlyWormSink persists the event then fails before returning, recover via lookup.
+
+    Reproduces the exact lost-response failure mode on ``_memory_bundle(worm_sink=...)``,
+    formal ``ODayWorker.run_once``, and real ``LocalAppendOnlyWormSink``: the completion
+    audit is genuinely written to the append-only sink, then ``AuditWormSinkError`` is
+    raised before returning. Exact ``lookup_audit_event`` confirms the immutable object
+    exists, so the worker keeps the exact ``event_id``/``sequence``/``event_hash``,
+    commits ``SUCCEEDED`` + receipt + both intakes without issuing a duplicate write,
+    and lets a waiting concurrent API audit land at ``sequence + 1``.
+    """
+    import threading
+    from dataclasses import replace
+
+    from shared.audit import AuditEvent
+    from shared.audit.worm import AuditWormSinkError, LocalAppendOnlyWormSink
+
+    worm_sink = LocalAppendOnlyWormSink(tmp_path / "audit-worm")
+    bundle = replace(
+        _memory_bundle(worm_sink=worm_sink),
+        operator_intake_repository=InMemoryAssistedIntakeRepository(),
+    )
+    worker = ODayWorker(
+        persistence=bundle,
+        registry=build_default_registry(),
+        heartbeat_interval_seconds=60.0,
+    )
+
+    other_job, other_ids = _enqueue_memory_atomic_batch(bundle, "tenant-worm-lr-other", "lro")
+    assert worker.run_once() is True
+    assert bundle.job_queue.get(other_job.job_id).status == JobStatus.SUCCEEDED
+
+    job, ids = _enqueue_memory_atomic_batch(bundle, "tenant-worm-lr-target", "lrt")
+    api_event = AuditEvent(
+        event_type="job.enqueue",
+        actor="system",
+        action="enqueue",
+        resource="job/synthetic-generic",
+        outcome="denied",
+        correlation_id="corr-worm-lr-api",
+        metadata={"tenant_id": "tenant-worm-lr-api", "status_code": 404},
+    )
+    api_done = threading.Event()
+    api_failures: list[BaseException] = []
+    real_record = bundle.audit_log.record
+
+    def record_api_event() -> None:
+        try:
+            real_record(api_event)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            api_failures.append(exc)
+        finally:
+            api_done.set()
+
+    api_thread = threading.Thread(target=record_api_event)
+    written_events: list[Any] = []
+    real_write = worm_sink.write_audit_event
+
+    def write_then_lose_response(event):
+        if (
+            event.event_type == "batch.listing_intake.completed"
+            and event.job_id == job.job_id
+        ):
+            real_write(event)
+            written_events.append(event)
+            api_thread.start()
+            assert not api_done.wait(0.2)
+            raise AuditWormSinkError("simulated lost response after immutable local write")
+        return real_write(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=write_then_lose_response):
+        assert worker.run_once() is True
+    api_thread.join(10.0)
+    assert not api_thread.is_alive()
+    assert api_failures == []
+    assert len(written_events) == 1
+
+    settled = bundle.job_queue.get(job.job_id)
+    assert settled is not None
+    assert settled.status == JobStatus.SUCCEEDED
+    assert settled.delivery_state is None
+    assert settled.payload["receipt"]["status"] == "SUCCEEDED"
+    assert settled.payload["receipt"]["summary"]["succeeded_count"] == 2
+    assert set(bundle.operator_intake_repository.intakes) == other_ids | ids
+
+    job_completed = [evt for evt in _completion_audits(bundle) if evt.job_id == job.job_id]
+    assert len(job_completed) == 1
+    assert job_completed[0].event_id == written_events[0].event_id
+    assert job_completed[0].sequence == written_events[0].sequence == 2
+    assert job_completed[0].previous_hash == written_events[0].previous_hash
+    assert job_completed[0].event_hash == written_events[0].event_hash
+    assert worm_sink.lookup_audit_event(job_completed[0]) is not None
+    assert bundle.audit_log.unresolved_events() == ()
+
+    assert api_event.sequence == 3
+    assert api_event.previous_hash == job_completed[0].event_hash
+    assert worm_sink.lookup_audit_event(api_event) is not None
+    assert bundle.audit_log.verify_chain().ok is True
+
+
+def test_4_memory_worm_unresolved_local_readback_withholds_success_and_recovers_exact_event(
+    tmp_path,
+) -> None:
+    """When write fails and local lookup also fails, treat as unresolved (never absent) and recover."""
+    from dataclasses import replace
+
+    from shared.audit import AuditEvent
+    from shared.audit.worm import AuditWormSinkError, LocalAppendOnlyWormSink
+
+    worm_sink = LocalAppendOnlyWormSink(tmp_path / "audit-worm")
+    bundle = replace(
+        _memory_bundle(worm_sink=worm_sink),
+        operator_intake_repository=InMemoryAssistedIntakeRepository(),
+    )
+    worker = ODayWorker(
+        persistence=bundle,
+        registry=build_default_registry(),
+        heartbeat_interval_seconds=60.0,
+    )
+
+    other_job, other_ids = _enqueue_memory_atomic_batch(bundle, "tenant-unres-other", "uo")
+    assert worker.run_once() is True
+    assert set(bundle.operator_intake_repository.intakes) == other_ids
+
+    # A. Written to disk, response lost, AND readback temporarily unavailable -> unresolved.
+    job_a, ids_a = _enqueue_memory_atomic_batch(bundle, "tenant-unres-a", "ua")
+    job_b, ids_b = _enqueue_memory_atomic_batch(bundle, "tenant-unres-b", "ub")
+    real_write = worm_sink.write_audit_event
+    real_lookup = worm_sink.lookup_audit_event
+    captured_a: list[Any] = []
+
+    def write_then_fail_a(event):
+        if event.event_type == "batch.listing_intake.completed" and event.job_id == job_a.job_id:
+            real_write(event)
+            captured_a.append(event)
+            raise AuditWormSinkError("simulated lost response after local write")
+        return real_write(event)
+
+    def fail_lookup_once(event):
+        if event.job_id == job_a.job_id:
+            raise AuditWormSinkError("simulated local readback unavailable")
+        return real_lookup(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=write_then_fail_a), patch.object(
+        worm_sink, "lookup_audit_event", side_effect=fail_lookup_once
+    ):
+        assert worker.run_once() is True
+
+    assert len(captured_a) == 1
+    after_a = bundle.job_queue.get(job_a.job_id)
+    assert after_a is not None
+    assert after_a.status == JobStatus.QUEUED
+    assert after_a.delivery_state == JobDeliveryState.RETRYING
+    assert after_a.payload.get("receipt") is None
+    assert set(bundle.operator_intake_repository.intakes) == other_ids
+    assert not any(evt.job_id == job_a.job_id for evt in _completion_audits(bundle))
+    assert bundle.audit_log.verify_chain().ok is True
+    unresolved = bundle.audit_log.unresolved_events()
+    assert len(unresolved) == 1
+    assert unresolved[0].event_id == captured_a[0].event_id
+    assert unresolved[0].sequence == captured_a[0].sequence == 2
+    assert unresolved[0].event_hash == captured_a[0].event_hash
+
+    # While unresolved, neither an API audit nor another batch job may steal sequence 2.
+    api_event = AuditEvent(
+        event_type="job.enqueue",
+        actor="system",
+        action="enqueue",
+        resource="job/synthetic-generic",
+        outcome="denied",
+        correlation_id="corr-unres-api",
+        metadata={"tenant_id": "tenant-unres-api", "status_code": 404},
+    )
+    with pytest.raises(AuditWormSinkError, match="unresolved WORM event"):
+        bundle.audit_log.record(api_event)
+    assert bundle.audit_log.verify_chain().ok is True
+
+    # Readback recovers: job_a commits via exact lookup without calling write_audit_event again.
+    def forbid_rewrite_a(event):
+        if event.event_id == captured_a[0].event_id:
+            pytest.fail("existing WORM object must not be overwritten during recovery")
+        return real_write(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=forbid_rewrite_a):
+        assert worker.run_once() is True
+
+    settled_a = bundle.job_queue.get(job_a.job_id)
+    assert settled_a is not None
+    assert settled_a.status == JobStatus.SUCCEEDED
+    assert settled_a.delivery_state is None
+    assert settled_a.payload["receipt"]["status"] == "SUCCEEDED"
+    assert set(bundle.operator_intake_repository.intakes) == other_ids | ids_a
+    assert bundle.audit_log.unresolved_events() == ()
+    completed_a = [evt for evt in _completion_audits(bundle) if evt.job_id == job_a.job_id]
+    assert len(completed_a) == 1
+    assert completed_a[0].event_id == captured_a[0].event_id
+    assert completed_a[0].sequence == captured_a[0].sequence == 2
+    assert completed_a[0].event_hash == captured_a[0].event_hash
+    assert worm_sink.lookup_audit_event(completed_a[0]) is not None
+
+    # API audit and queued job_b now proceed cleanly in chain order.
+    bundle.audit_log.record(api_event)
+    assert api_event.sequence == 3
+    assert api_event.previous_hash == completed_a[0].event_hash
+    assert worker.run_once() is True
+    assert bundle.job_queue.get(job_b.job_id).status == JobStatus.SUCCEEDED
+    assert set(bundle.operator_intake_repository.intakes) == other_ids | ids_a | ids_b
+    assert bundle.audit_log.verify_chain().ok is True
+
+    # B. Not written + lookup fails on attempt 1 (unresolved); on attempt 2 lookup proves
+    #    absence while write still fails -> confirmed absent clears unresolved reservation;
+    #    attempt 3 succeeds fresh.
+    job_c, ids_c = _enqueue_memory_atomic_batch(bundle, "tenant-unres-c", "uc")
+
+    def fail_write_c(event):
+        if event.event_type == "batch.listing_intake.completed" and event.job_id == job_c.job_id:
+            raise AuditWormSinkError("simulated pre-write failure")
+        return real_write(event)
+
+    def fail_lookup_c(event):
+        if event.job_id == job_c.job_id:
+            raise AuditWormSinkError("simulated lookup outage")
+        return real_lookup(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=fail_write_c), patch.object(
+        worm_sink, "lookup_audit_event", side_effect=fail_lookup_c
+    ):
+        assert worker.run_once() is True
+    assert len(bundle.audit_log.unresolved_events()) == 1
+    assert bundle.job_queue.get(job_c.job_id).status == JobStatus.QUEUED
+
+    # Attempt 2: lookup now works and returns None while write still fails -> confirmed absent!
+    with patch.object(worm_sink, "write_audit_event", side_effect=fail_write_c):
+        assert worker.run_once() is True
+    assert bundle.audit_log.unresolved_events() == ()
+    assert bundle.job_queue.get_pending_commit(job_c.job_id) is None
+    assert bundle.job_queue.get(job_c.job_id).status == JobStatus.QUEUED
+    assert not (ids_c & set(bundle.operator_intake_repository.intakes))
+
+    # Attempt 3: sink recovered -> executes fresh and commits cleanly.
+    assert worker.run_once() is True
+    assert bundle.job_queue.get(job_c.job_id).status == JobStatus.SUCCEEDED
+    assert set(bundle.operator_intake_repository.intakes) == other_ids | ids_a | ids_b | ids_c
+    assert bundle.audit_log.verify_chain().ok is True
+
+
+def test_4_memory_gcs_worm_three_way_outcomes_and_412_exact_recovery(monkeypatch) -> None:
+    """Memory bundle with GcsWormEvidenceSink handles confirmed-written 412, confirmed-absent 403, and unresolved."""
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from shared.audit.worm import AuditWormSinkError, GcsWormEvidenceSink
+    from tests.integration._gcs_worm_stub import GcsWormProtocolStub
+
+    server = GcsWormProtocolStub()
+    try:
+        gcs_sink = GcsWormEvidenceSink(
+            "gs://synthetic-bucket/memory-batch-audit",
+            token=server.writer_token,
+            recovery_token=server.recovery_token,
+        )
+        server.bind(gcs_sink, monkeypatch)
+        bundle = replace(
+            _memory_bundle(worm_sink=gcs_sink),
+            operator_intake_repository=InMemoryAssistedIntakeRepository(),
+        )
+        worker = ODayWorker(
+            persistence=bundle,
+            registry=build_default_registry(),
+            heartbeat_interval_seconds=60.0,
+        )
+
+        # 1. Lost response after GCS create with valid recovery credential -> immediate 412 exact recovery.
+        job_1, ids_1 = _enqueue_memory_atomic_batch(bundle, "tenant-gcs-412-ok", "g1")
+        server.drop_after_create_event_type = "batch.listing_intake.completed"
+        assert worker.run_once() is True
+        settled_1 = bundle.job_queue.get(job_1.job_id)
+        assert settled_1 is not None and settled_1.status == JobStatus.SUCCEEDED
+        assert settled_1.payload["receipt"]["status"] == "SUCCEEDED"
+        assert set(bundle.operator_intake_repository.intakes) == ids_1
+        assert server.creations == 1
+        assert len(server.objects) == 1
+        assert [req[0] for req in server.requests] == ["POST", "POST", "GET"]
+        comp_1 = [evt for evt in _completion_audits(bundle) if evt.job_id == job_1.job_id]
+        assert len(comp_1) == 1 and comp_1[0].sequence == 1
+        assert bundle.audit_log.verify_chain().ok is True
+
+        # 2. Lost response after GCS create + recovery readback blocked (500 / missing token) ->
+        #    unresolved (withholds SUCCEEDED, preserves exact event), then recovers on retry via 412.
+        job_2, ids_2 = _enqueue_memory_atomic_batch(bundle, "tenant-gcs-412-unres", "g2")
+        server.drop_after_create_event_type = "batch.listing_intake.completed"
+        server.read_status = 500
+        assert worker.run_once() is True
+        after_2 = bundle.job_queue.get(job_2.job_id)
+        assert after_2 is not None
+        assert after_2.status == JobStatus.QUEUED
+        assert after_2.delivery_state == JobDeliveryState.RETRYING
+        assert after_2.payload.get("receipt") is None
+        assert set(bundle.operator_intake_repository.intakes) == ids_1
+        assert not any(evt.job_id == job_2.job_id for evt in _completion_audits(bundle))
+        assert server.creations == 2
+        objects_after_drop = deepcopy(server.objects)
+        unresolved_2 = bundle.audit_log.unresolved_events()
+        assert len(unresolved_2) == 1
+        assert unresolved_2[0].sequence == 2
+
+        # Missing recovery credential also keeps it unresolved (never treats 412 failure as absent).
+        server.read_status = None
+        monkeypatch.setattr(gcs_sink, "_recovery_token", "")
+        assert worker.run_once() is True
+        assert bundle.job_queue.get(job_2.job_id).status == JobStatus.QUEUED
+        assert bundle.audit_log.unresolved_events() == unresolved_2
+        assert server.creations == 2
+
+        # Mismatched/tampered GCS readback also keeps it unresolved and never publishes SUCCEEDED.
+        monkeypatch.setattr(gcs_sink, "_recovery_token", server.recovery_token)
+        server.read_transform = lambda row: {**row, "payload": {"tampered": True}}
+        assert worker.run_once() is True
+        assert bundle.job_queue.get(job_2.job_id).status == JobStatus.QUEUED
+        assert bundle.audit_log.unresolved_events() == unresolved_2
+        assert server.creations == 2
+
+        # Exhaust remaining retry while still mismatched -> FAILED/DEAD_LETTER without leaking rows
+        # or discarding the unresolved WORM identity; replay after fix recovers the exact event.
+        assert worker.run_once() is True
+        dead_2 = bundle.job_queue.get(job_2.job_id)
+        assert dead_2 is not None
+        assert dead_2.status == JobStatus.FAILED
+        assert dead_2.delivery_state == JobDeliveryState.DEAD_LETTER
+        assert dead_2.payload.get("receipt") is None
+        assert set(bundle.operator_intake_repository.intakes) == ids_1
+        assert bundle.audit_log.unresolved_events() == unresolved_2
+
+        # Restore healthy readback and replay: resolves the exact same event via 412 + GET.
+        server.read_transform = None
+        bundle.job_queue.replay(job_2.job_id)
+        assert worker.run_once() is True
+        settled_2 = bundle.job_queue.get(job_2.job_id)
+        assert settled_2 is not None and settled_2.status == JobStatus.SUCCEEDED
+        assert set(bundle.operator_intake_repository.intakes) == ids_1 | ids_2
+        assert server.creations == 2
+        assert server.objects == objects_after_drop
+        assert bundle.audit_log.unresolved_events() == ()
+        comp_2 = [evt for evt in _completion_audits(bundle) if evt.job_id == job_2.job_id]
+        assert len(comp_2) == 1
+        assert comp_2[0].event_id == unresolved_2[0].event_id
+        assert comp_2[0].sequence == unresolved_2[0].sequence == 2
+        assert comp_2[0].event_hash == unresolved_2[0].event_hash
+        assert bundle.audit_log.verify_chain().ok is True
+
+        # 3. Explicit pre-create HTTP 403 upload rejection -> confirmed not written (clean rollback).
+        job_3, ids_3 = _enqueue_memory_atomic_batch(bundle, "tenant-gcs-403", "g3")
+        server.write_status = 403
+        assert worker.run_once() is True
+        assert bundle.job_queue.get(job_3.job_id).status == JobStatus.QUEUED
+        assert bundle.audit_log.unresolved_events() == ()
+        assert bundle.job_queue.get_pending_commit(job_3.job_id) is None
+        assert set(bundle.operator_intake_repository.intakes) == ids_1 | ids_2
+        assert server.creations == 2
+
+        server.write_status = None
+        assert worker.run_once() is True
+        assert bundle.job_queue.get(job_3.job_id).status == JobStatus.SUCCEEDED
+        assert set(bundle.operator_intake_repository.intakes) == ids_1 | ids_2 | ids_3
+        assert server.creations == 3
+
+        # 4. Ambiguous HTTP 503 upload failure -> unresolved (never assumed absent), then creates
+        #    the exact same event_id/sequence/event_hash on retry once 503 clears.
+        job_4, ids_4 = _enqueue_memory_atomic_batch(bundle, "tenant-gcs-503", "g4")
+        server.write_status = 503
+        assert worker.run_once() is True
+        assert bundle.job_queue.get(job_4.job_id).status == JobStatus.QUEUED
+        unresolved_4 = bundle.audit_log.unresolved_events()
+        assert len(unresolved_4) == 1 and unresolved_4[0].sequence == 4
+        assert set(bundle.operator_intake_repository.intakes) == ids_1 | ids_2 | ids_3
+
+        server.write_status = None
+        assert worker.run_once() is True
+        assert bundle.job_queue.get(job_4.job_id).status == JobStatus.SUCCEEDED
+        assert set(bundle.operator_intake_repository.intakes) == ids_1 | ids_2 | ids_3 | ids_4
+        assert server.creations == 4
+        comp_4 = [evt for evt in _completion_audits(bundle) if evt.job_id == job_4.job_id]
+        assert len(comp_4) == 1
+        assert comp_4[0].event_id == unresolved_4[0].event_id
+        assert comp_4[0].sequence == unresolved_4[0].sequence == 4
+        assert comp_4[0].event_hash == unresolved_4[0].event_hash
+        assert bundle.audit_log.verify_chain().ok is True
+
+        # 5. Generic AuditWormSink without lookup_audit_event: error is treated as unresolved
+        #    (never confirmed-not-written), and retry commits the exact same event once healthy.
+        class _OpaqueWormSink:
+            sink_id = "opaque://synthetic-worm"
+
+            def __init__(self) -> None:
+                self.fail_next = True
+                self.written: list[Any] = []
+
+            def write_audit_event(self, event):
+                if self.fail_next:
+                    self.fail_next = False
+                    raise AuditWormSinkError("opaque transport interruption")
+                self.written.append(event)
+                return None
+
+            def write_retained_evidence(self, record):  # pragma: no cover - unused here
+                return None
+
+        opaque_sink = _OpaqueWormSink()
+        opaque_bundle = replace(
+            _memory_bundle(worm_sink=opaque_sink),
+            operator_intake_repository=InMemoryAssistedIntakeRepository(),
+        )
+        opaque_worker = ODayWorker(
+            persistence=opaque_bundle,
+            registry=build_default_registry(),
+            heartbeat_interval_seconds=60.0,
+        )
+        job_5, ids_5 = _enqueue_memory_atomic_batch(opaque_bundle, "tenant-opaque", "op")
+        assert opaque_worker.run_once() is True
+        assert opaque_bundle.job_queue.get(job_5.job_id).status == JobStatus.QUEUED
+        assert opaque_bundle.operator_intake_repository.list_intakes() == []
+        unresolved_5 = opaque_bundle.audit_log.unresolved_events()
+        assert len(unresolved_5) == 1 and unresolved_5[0].sequence == 1
+        assert opaque_worker.run_once() is True
+        assert opaque_bundle.job_queue.get(job_5.job_id).status == JobStatus.SUCCEEDED
+        assert set(opaque_bundle.operator_intake_repository.intakes) == ids_5
+        assert len(opaque_sink.written) == 1
+        assert opaque_sink.written[0].event_id == unresolved_5[0].event_id
+        assert opaque_sink.written[0].sequence == unresolved_5[0].sequence == 1
+        assert opaque_sink.written[0].event_hash == unresolved_5[0].event_hash
+        assert opaque_bundle.audit_log.verify_chain().ok is True
+    finally:
+        server.close()
+
+
 def test_4_pure_version_loss_on_in_memory_queue_rolls_back_and_records_stale_worker() -> None:
     """External version bump (same fence token, same RUNNING status) triggers rollback."""
     bundle = _memory_bundle_with_intake_repo()
