@@ -483,6 +483,25 @@ export function getLocalAuditEvents(issue: Issue | undefined, auditEvents: Audit
     .sort((first, second) => new Date(second.occurredAt).getTime() - new Date(first.occurredAt).getTime());
 }
 
+export function formatIssueHeroMeta(
+  issue: Pick<Issue, "storeName" | "source">,
+  store?: Pick<Store, "city">,
+): string {
+  return [issue.storeName, store?.city, getSourceLabel(issue.source)]
+    .map((part) => (typeof part === "string" ? part.trim() : ""))
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export function formatIssueDialogSubtitle(
+  issue: Pick<Issue, "storeName" | "title">,
+): string {
+  return [issue.storeName, issue.title]
+    .map((part) => (typeof part === "string" ? part.trim() : ""))
+    .filter(Boolean)
+    .join(" · ");
+}
+
 export function formatCompactDateTime(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
@@ -495,16 +514,37 @@ export function formatCompactDateTime(value: string): string {
   return `${month}/${day} ${hour}:${minute}Z`;
 }
 
-export function formatSla(value: string, nowValue = "2026-07-05T08:00:00.000Z"): string {
+export function formatSla(value: string, nowValue: string | number | Date = Date.now()): string {
   const dueAt = new Date(value).getTime();
-  const now = new Date(nowValue).getTime();
+  const now = nowValue instanceof Date ? nowValue.getTime() : new Date(nowValue).getTime();
   if (Number.isNaN(dueAt) || Number.isNaN(now)) return value;
 
-  const deltaMinutes = Math.round((dueAt - now) / 60000);
-  const absMinutes = Math.abs(deltaMinutes);
+  const deltaMs = dueAt - now;
+  const rawMinutes = Math.round(Math.abs(deltaMs) / 60000);
+  const absMinutes = deltaMs < 0 ? Math.max(1, rawMinutes) : rawMinutes;
   const hours = Math.floor(absMinutes / 60);
   const minutes = absMinutes % 60;
   const compact = hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
 
-  return deltaMinutes >= 0 ? `${compact} left` : `${compact} overdue`;
+  return deltaMs >= 0 ? `${compact} left` : `${compact} overdue`;
+}
+
+export function formatSlaDeadline(value: string, nowValue: string | number | Date = Date.now()): string {
+  const due = new Date(value);
+  const now = nowValue instanceof Date ? nowValue : new Date(nowValue);
+  if (Number.isNaN(due.getTime()) || Number.isNaN(now.getTime())) return value;
+
+  const compact = formatCompactDateTime(value);
+  const dateLabel = due.getUTCFullYear() === now.getUTCFullYear()
+    ? compact
+    : `${due.getUTCFullYear()}/${compact}`;
+  const isToday =
+    due.getUTCFullYear() === now.getUTCFullYear() &&
+    due.getUTCMonth() === now.getUTCMonth() &&
+    due.getUTCDate() === now.getUTCDate();
+  const prefix = isToday ? "今日 " : "";
+
+  return due.getTime() < now.getTime()
+    ? `${prefix}${dateLabel}（已逾期）`
+    : `${prefix}${dateLabel} 前完成`;
 }

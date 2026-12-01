@@ -6,6 +6,7 @@ import { useModalDialogBehavior } from "./network/useModalDialogBehavior";
 import { operatorFixturesAllowed } from "./operatorDataMode";
 import { OPERATOR_ROLE_IDS, type OperatorRoleId, type Severity } from "./types";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
+import { formatIssueDialogSubtitle } from "./storeOpsViewModel";
 import styles from "./storeOpsWorkflows.module.css";
 import { latestWorkflowRecord, confirmsWorkflowRecord, workflowActionForDialog, hasExplicitWorkflowOffset, type WorkflowRecord } from "./storeOpsWorkflowRecords";
 import { latestOutcomeReview, latestReplyReview, confirmsSavedReview, type ReviewHistory, type StoredReviewSource } from "./storeOpsPersistedReviews";
@@ -330,6 +331,7 @@ function WorkflowPanel({ activeDialog, callbacks, issue, onClose, onStorageFailu
   }
 
   const scopeChanged = ownerScope !== commandScope;
+  const dialogSubtitle = formatIssueDialogSubtitle(issue);
   return (
     <div className={styles.overlay} data-screen-label={dialogScreenLabels[activeDialog]}>
       <div ref={panelRef} aria-labelledby={`store-ops-workflow-${activeDialog}-title`}
@@ -337,7 +339,11 @@ function WorkflowPanel({ activeDialog, callbacks, issue, onClose, onStorageFailu
         <header className={styles.header} role="presentation">
           <div className={styles.headerTitle}>
             <h2 id={`store-ops-workflow-${activeDialog}-title`}>{meta.title}</h2>
-            {!scopeChanged ? <span className={styles.issueId}>{issue.id}</span> : null}
+            {!scopeChanged && dialogSubtitle ? (
+              <span className={styles.eyebrow} data-issue-id={issue.id} title={issue.id}>
+                {dialogSubtitle}
+              </span>
+            ) : null}
           </div>
           <button aria-label="關閉對話框" className={styles.closeButton} disabled={pending} onClick={close} type="button">×</button>
         </header>
@@ -442,7 +448,7 @@ function TriageForm({ issue, onClose }: WorkflowFormProps) {
   const [observationWindow, setObservationWindow] = useState(initial?.observationWindow ?? "");
   const [needEvidence, setNeedEvidence] = useState(initial?.needEvidence ?? false);
   const [demoFastForward, setDemoFastForward] = useState(initial?.demoFastForward ?? false);
-  const [notes, setNotes] = useState(initial?.notes ?? issue.summary);
+  const [notes, setNotes] = useState(initial?.notes ?? "");
 
   const [error, setError] = useState("");
 
