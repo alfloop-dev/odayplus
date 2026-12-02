@@ -22,3 +22,8 @@ output "recovery_reader_service_account" {
   value       = google_service_account.recovery_reader.email
   description = "Separated recovery identity with only storage.objects.get on the audit bucket."
 }
+
+output "recovery_object_get_role" {
+  value       = google_project_iam_custom_role.recovery_get.name
+  description = "Get-only custom role for prefix-scoped audit recovery."
+}
