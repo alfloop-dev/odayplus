@@ -215,6 +215,11 @@ def create_operator_store_ops_router(
                     # receipt; scope reduction cannot reveal an old response.
                     scoped_service.get_issue(str(issue_id))
                 result = getattr(scoped_service, method.__name__)(*args, **kwargs)
+                if operation == "store_ops.issue":
+                    stored_tenant_id = result.get("tenantId")
+                    if stored_tenant_id is not None and stored_tenant_id != scoped_store.tenant_id:
+                        raise StoreOpsLiveDataUnavailable("Store Ops issue belongs to another tenant")
+                    result["tenantId"] = scoped_store.tenant_id
                 if operation == "store_ops.issue_evidence" and isinstance(result, dict):
                     # Read the exact saved forecast only after current issue/store
                     # authorization. This never changes the workflow aggregate.

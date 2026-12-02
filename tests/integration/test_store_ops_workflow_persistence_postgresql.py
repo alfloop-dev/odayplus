@@ -182,7 +182,7 @@ def test_native_all_workflow_submissions_reopen_audit_receipt_and_replay_once(ca
         repo = DurableStoreOpsRepository(TenantScopedDocumentStore(PostgresDocumentStore(reopened.engine), case["tenant"]))
         read = client.get(f"{BASE}/issues/{case['issue']}", headers=case["headers"])
         assert read.status_code == 200, read.text
-        assert read.json()["issue"] == saved
+        assert read.json()["issue"] == {**saved, "tenantId": case["tenant"]}
         assert repo.get_idempotency_result(receipt_key) == receipt
         replay = _post(client, case, action, payload, key)
         assert replay.status_code == 200, replay.text
