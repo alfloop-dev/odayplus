@@ -58,6 +58,11 @@ output "audit_recovery_reader_service_account" {
   description = "Read-only recovery service account for WORM evidence."
 }
 
+output "audit_recovery_object_get_role" {
+  value       = module.audit_evidence.recovery_object_get_role
+  description = "Get-only role for the Staging audit evidence bucket."
+}
+
 output "audit_retention_manager_service_account" {
   value       = module.audit_evidence.retention_manager_service_account
   description = "Separated service account for governed retention operations."

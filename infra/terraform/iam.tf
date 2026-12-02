@@ -324,17 +324,15 @@ import {
 #
 # product_ops/deployment/staging_lifecycle.py creates and destroys every
 # release through modules/ephemeral_staging as the WIF github-deployer. The
-# project-level grants below were made by hand on the live staging project
-# (odayplus-runtime-20260825, read back 2026-11-20) and are written back here
-# exactly as live; stagingWebLbAttach is the only addition (attach/detach of the
-# release Web NEG on the persistent console-staging load balancer).
+# project-level grants below include the hand-granted roles on the live
+# staging project (odayplus-runtime-20260825). Terraform imports those existing
+# roles and grants and manages the additional release and rehearsal permissions.
 #
 # The staging foundation state is a targeted subset that does not hold
 # google_service_account.github_deployer, so these resources name the deployer
 # by email and reference no other resource: a targeted apply touches only them.
-# The import blocks adopt every binding and role that already exists, so that
-# apply creates only stagingWebLbAttach and its binding. Dev and prod plan
-# none of this (empty for_each).
+# The import blocks adopt the bindings and roles recorded as live. Dev and
+# prod plan none of this (empty for_each).
 
 locals {
   staging_deployer_enabled = var.environment == "staging"
@@ -382,12 +380,15 @@ locals {
       live = false
     }
     stagingRestoreRehearsalList = {
-      title       = "Staging restore rehearsal SQL instance list"
-      description = "staging_lifecycle.py lists project Cloud SQL instance names to reject foreign oday-rst- rehearsal instances; Cloud SQL instances.list is project-scoped"
+      title       = "Staging foundation readback"
+      description = "staging_lifecycle.py lists Cloud SQL restore rehearsal instances and reads the exact Foundation audit recovery role"
       permissions = [
         "cloudsql.instances.list",
+        "iam.roles.get",
       ]
-      live = false
+      # The existing role and unconditional deployer binding were read back
+      # in this project's Foundation. Other staging projects can create them.
+      live = var.project_id == "odayplus-runtime-20260825"
     }
     stagingRestoreRehearsalAb = {
       title       = "Staging isolated A/B restore rehearsal"
