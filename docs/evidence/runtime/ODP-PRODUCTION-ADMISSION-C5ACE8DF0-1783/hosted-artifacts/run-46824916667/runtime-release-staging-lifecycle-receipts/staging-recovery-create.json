@@ -1,0 +1,39 @@
+{
+  "release_id": "odp-c5ace8df081b",
+  "candidate_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+  "manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
+  "phase": "create",
+  "status": "created",
+  "run_attempt": "46824916667-1",
+  "secret_values_redacted": true,
+  "objects": [
+    {
+      "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-c5ace8df081b/bundle/odp-c5ace8df081b-221809f5.tfvars.json",
+      "generation": "1796193450111201",
+      "content_sha256": "c920feb86bf8758c0b853e8d6f4b1e3db38eacf0be8ee7fe9348ccef5ee15ac4",
+      "size_bytes": 2058,
+      "verified_at": "2026-12-02T06:37:36Z"
+    },
+    {
+      "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-c5ace8df081b/bundle/odp-c5ace8df081b-221809f5.inventory.json",
+      "generation": "1796193460534175",
+      "content_sha256": "d9e0bd05e034abba29c855f58c30ea44de3c62338b8a573a39698fbf8c422a24",
+      "size_bytes": 20462,
+      "verified_at": "2026-12-02T06:37:47Z"
+    },
+    {
+      "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-c5ace8df081b/bundle/odp-c5ace8df081b-221809f5.lifecycle.json",
+      "generation": "1796193469751046",
+      "content_sha256": "1bc1f45fff9cfa4b228132150fdeac34b6bca4da6621180e10c953972066b006",
+      "size_bytes": 7266,
+      "verified_at": "2026-12-02T06:37:53Z"
+    },
+    {
+      "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-c5ace8df081b/bundle/staging-terraform-outputs.json",
+      "generation": "1796193476083321",
+      "content_sha256": "9332a77321661db9f1e15a8c53b1cdc9fec97b780bb23889af50f2e335932b45",
+      "size_bytes": 5741,
+      "verified_at": "2026-12-02T06:37:58Z"
+    }
+  ]
+}
