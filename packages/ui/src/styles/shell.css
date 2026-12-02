@@ -3,6 +3,14 @@
  * @oday-plus/design-tokens.
  */
 
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-noto-sans-tc, var(--odp-font-family-sans)), var(--odp-font-family-sans);
+  font-size: var(--odp-font-size-md);
+  line-height: var(--odp-line-height-normal);
+}
+
 .odp-select {
   height: var(--odp-density-control-height);
   padding: 0 var(--odp-space-2);
