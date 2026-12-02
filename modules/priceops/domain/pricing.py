@@ -904,7 +904,9 @@ class PricingPlanComparison:
     """Plan-level snapshot used for scheme comparison, approval, monitoring and rollback."""
 
     plan_id: str
+    tenant_id: str
     plan_status: PlanStatus
+    status_history_count: int
     generated_at: datetime
     items: tuple[ItemPlanComparison, ...]
     total_current_gross_margin: float
@@ -925,7 +927,9 @@ class PricingPlanComparison:
     def to_dict(self) -> dict[str, Any]:
         return {
             "plan_id": self.plan_id,
+            "tenant_id": self.tenant_id,
             "plan_status": self.plan_status.value,
+            "status_history_count": self.status_history_count,
             "generated_at": self.generated_at.isoformat(),
             "items": [item.to_dict() for item in self.items],
             "total_current_gross_margin": self.total_current_gross_margin,
