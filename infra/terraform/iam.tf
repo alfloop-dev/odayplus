@@ -324,17 +324,17 @@ import {
 #
 # product_ops/deployment/staging_lifecycle.py creates and destroys every
 # release through modules/ephemeral_staging as the WIF github-deployer. The
-# project-level grants below were made by hand on the live staging project
-# (odayplus-runtime-20260825, read back 2026-11-20) and are written back here
-# exactly as live; stagingWebLbAttach is the only addition (attach/detach of the
-# release Web NEG on the persistent console-staging load balancer).
+# project-level grants below adopt the live roles and bindings on the staging
+# project (odayplus-runtime-20260825, including stagingLifecycleSqlUsers read
+# back 2026-11-20 and stagingRestoreRehearsalList read back 2026-12-02 verbatim)
+# and declare the remaining release and rehearsal custom roles without widening
+# the adopted live roles.
 #
 # The staging foundation state is a targeted subset that does not hold
 # google_service_account.github_deployer, so these resources name the deployer
 # by email and reference no other resource: a targeted apply touches only them.
-# The import blocks adopt every binding and role that already exists, so that
-# apply creates only stagingWebLbAttach and its binding. Dev and prod plan
-# none of this (empty for_each).
+# The import blocks adopt the bindings and roles recorded as live. Dev and
+# prod plan none of this (empty for_each).
 
 locals {
   staging_deployer_enabled = var.environment == "staging"
@@ -387,7 +387,11 @@ locals {
       permissions = [
         "cloudsql.instances.list",
       ]
-      live = false
+      # Adopted verbatim from odayplus-runtime-20260825 (read back 2026-12-02)
+      # with its unconditional github-deployer binding; keep title, description,
+      # and permissions unchanged so import never mutates the live role. Other
+      # staging projects create the role and binding.
+      live = var.project_id == "odayplus-runtime-20260825"
     }
     stagingRestoreRehearsalAb = {
       title       = "Staging isolated A/B restore rehearsal"

@@ -540,7 +540,7 @@ class StagingDeployerIamWriteBackTests(unittest.TestCase):
             self.assertIn(f'role    = "{role}"', self.root_part)
 
     def test_custom_roles_match_live_and_least_privilege_additions(self) -> None:
-        roles = re.findall(r"\n    (\w+) = \{\n(.*?)\n      live\s*= (true|false)\n    \}", self.section, re.DOTALL)
+        roles = re.findall(r"\n    (\w+) = \{\n(.*?)\n      live\s*= ([^\n]+)\n    \}", self.section, re.DOTALL)
         by_name = {name: (body, live) for name, body, live in roles}
         self.assertEqual(
             set(by_name),
@@ -572,8 +572,20 @@ class StagingDeployerIamWriteBackTests(unittest.TestCase):
             },
         )
         list_body, list_live = by_name["stagingRestoreRehearsalList"]
-        self.assertEqual(list_live, "false")
-        self.assertEqual(set(re.findall(r'"(cloudsql\.[^"]+)"', list_body)), {"cloudsql.instances.list"})
+        self.assertEqual(list_live, 'var.project_id == "odayplus-runtime-20260825"')
+        self.assertIn('title       = "Staging restore rehearsal SQL instance list"', list_body)
+        self.assertIn(
+            'description = "staging_lifecycle.py lists project Cloud SQL instance names '
+            'to reject foreign oday-rst- rehearsal instances; '
+            'Cloud SQL instances.list is project-scoped"',
+            list_body,
+        )
+        list_perms = re.search(r"permissions = \[\n(.*?)\n\s*\]", list_body, re.DOTALL)
+        assert list_perms is not None
+        self.assertEqual(
+            set(re.findall(r'"([^"]+)"', list_perms.group(1))),
+            {"cloudsql.instances.list"},
+        )
         ab_body, ab_live = by_name["stagingRestoreRehearsalAb"]
         self.assertEqual(ab_live, "false")
         self.assertEqual(
@@ -627,13 +639,43 @@ class StagingDeployerIamWriteBackTests(unittest.TestCase):
                 "google_project_iam_member.staging_deployer_project_iam_admin",
             },
         )
-        # The new attach role and its binding are the only creates.
+        # Both original import blocks must use the same live flag and unconditional member ID.
         for body in imports:
-            if "staging_deployer_custom" in body or "google_project_iam_custom_role" in body:
+            if "google_project_iam_custom_role.staging_deployer" in body:
                 self.assertIn("if role.live", body)
+                self.assertIn('id       = "projects/${var.project_id}/roles/${each.key}"', body)
+            elif "google_project_iam_member.staging_deployer_custom" in body:
+                self.assertIn("if role.live", body)
+                self.assertIn(
+                    'id       = "${var.project_id} projects/${var.project_id}/roles/${each.key} ${local.staging_deployer_member}"',
+                    body,
+                )
         # for_each on import blocks needs Terraform 1.7.
         main = (ROOT / "main.tf").read_text(encoding="utf-8")
         self.assertIn('required_version = ">= 1.7.0"', main)
+
+    def test_audit_recovery_get_only_role_output_is_exposed(self) -> None:
+        audit_main = (ROOT / "audit" / "main.tf").read_text(encoding="utf-8")
+        audit_outputs = (ROOT / "audit" / "outputs.tf").read_text(encoding="utf-8")
+        root_outputs = (ROOT / "outputs.tf").read_text(encoding="utf-8")
+
+        role_block = re.search(
+            r'resource "google_project_iam_custom_role" "recovery_get" \{\n(.*?)\n\}',
+            audit_main,
+            re.DOTALL,
+        )
+        assert role_block is not None
+        self.assertIn('permissions = ["storage.objects.get"]', role_block.group(1))
+        self.assertRegex(
+            audit_outputs,
+            r'output "recovery_object_get_role" \{\n'
+            r'\s+value\s+=\s+google_project_iam_custom_role\.recovery_get\.name\n',
+        )
+        self.assertRegex(
+            root_outputs,
+            r'output "audit_recovery_object_get_role" \{\n'
+            r'\s+value\s+=\s+module\.audit_evidence\.recovery_object_get_role\n',
+        )
 
 
 def _offline_root_copy(case: unittest.TestCase, *, strip_imports: bool) -> None:
@@ -923,7 +965,11 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
             output,
             rf'(?m)^\s*\+\s+audit_worm_sink_uri\s+= "gs://oday-prod-audit-worm-{self.PROJECT}/audit-evidence"$',
         )
-        for name in ("audit_recovery_reader_service_account", "database_url_secret_ref"):
+        for name in (
+            "audit_recovery_reader_service_account",
+            "audit_recovery_object_get_role",
+            "database_url_secret_ref",
+        ):
             self.assertRegex(output, rf"(?m)^\s*\+\s+{name}\s+= \(known after apply\)$")
         self.assertIn('account_id   = "oday-prod-audit-reader"', output)
         # No model is served: nothing model-related is required or projected.
@@ -980,6 +1026,36 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
         self.assertEqual(output.count('title       = "staging-restore-rehearsal-ab-only"'), 1)
         self.assertIn(f"projects/{project}/instances/oday-rst-", output)
         self.assertNotIn("google_service_account.github_deployer", output)
+        list_role_block = self._planned_block(
+            output,
+            'google_project_iam_custom_role.staging_deployer["stagingRestoreRehearsalList"]',
+        )
+        self.assertRegex(
+            list_role_block,
+            r'title\s+=\s+"Staging restore rehearsal SQL instance list"',
+        )
+        self.assertRegex(
+            list_role_block,
+            r'description\s+=\s+"staging_lifecycle\.py lists project Cloud SQL instance names '
+            r'to reject foreign oday-rst- rehearsal instances; '
+            r'Cloud SQL instances\.list is project-scoped"',
+        )
+        planned_list_perms = re.search(
+            r"permissions\s+=\s+\[\n(.*?)\n\s+\]",
+            list_role_block,
+            re.DOTALL,
+        )
+        assert planned_list_perms is not None
+        self.assertEqual(
+            set(re.findall(r'"([^"]+)"', planned_list_perms.group(1))),
+            {"cloudsql.instances.list"},
+        )
+        self.assertNotIn('"iam.roles.get"', list_role_block)
+        list_member_block = self._planned_block(
+            output,
+            'google_project_iam_member.staging_deployer_custom["stagingRestoreRehearsalList"]',
+        )
+        self.assertNotIn("condition {", list_member_block)
 
     def test_production_fails_closed(self) -> None:
         cases = {
