@@ -1540,29 +1540,82 @@ def _check_authenticated_operator(
     )
 
 
+WEB_LOGIN_REDIRECT_STATUSES = frozenset({302, 303, 307, 308})
+
+
+def _web_login_landing(location: str, *, web_url: str) -> tuple[str, str]:
+    """Validate the anonymous /operator redirect target.
+
+    Returns ``(relative landing path, "")`` when the target is the approved
+    Web origin's exact ``/login`` page carrying exactly one
+    ``returnTo=/operator``; otherwise ``("", reason)``. Both an absolute
+    same-origin ``Location`` (what ``NextResponse.redirect`` emits) and a
+    relative one are accepted. The landing path keeps the original query so a
+    legitimate additional parameter is requested exactly as redirected. The
+    reason never echoes the ``Location`` value itself.
+    """
+
+    if not location:
+        return "", "missing_location"
+    origin = _web_origin(web_url)
+    try:
+        target_url = urllib.parse.urljoin(f"{origin}/operator", location.strip())
+        target = urllib.parse.urlsplit(target_url)
+        same_origin = _origin(target_url) == _origin(origin)
+    except ValueError:
+        return "", "invalid_location"
+    if not same_origin:
+        return "", "cross_origin"
+    if target.username is not None or target.password is not None:
+        return "", "credentials_in_location"
+    if target.path != "/login":
+        return "", "wrong_login_path"
+    return_to = [
+        value
+        for key, value in urllib.parse.parse_qsl(target.query, keep_blank_values=True)
+        if key == "returnTo"
+    ]
+    if return_to != ["/operator"]:
+        return "", "wrong_returnTo"
+    return urllib.parse.urlunsplit(("", "", target.path, target.query, "")), ""
+
+
 def _check_web_login(
-    *, http: HttpClient, checks: list[CheckResult]
+    *, http: HttpClient, web_url: str, checks: list[CheckResult]
 ) -> None:
+    """Anonymous /operator must land on a working same-origin login page.
+
+    The redirect alone is not proof: a 502 login page, another origin, another
+    path or another ``returnTo`` still strands the operator. Only a validated
+    destination is requested, on the same client (and so with only its
+    existing transport authentication), anonymously and without following
+    redirects; it must answer 200.
+    """
+
     response = http.request(
         "GET", "/operator", authenticated=False, follow_redirects=False
     )
-    redirected = (
-        not response.failed
-        and response.status in {302, 303, 307, 308}
-        and "/login?" in response.location
-        and "returnTo=" in response.location
-    )
-    _check(
-        checks,
-        redirected,
-        "auth:web_operator_requires_login",
-        (
-            response.error
-            if response.failed
-            else f"status={response.status} location={response.location or '<missing>'}"
-        ),
-        "auth",
-    )
+    passed = False
+    if response.failed:
+        detail = response.error
+    elif response.status not in WEB_LOGIN_REDIRECT_STATUSES:
+        detail = f"operator status={response.status} (expected redirect to /login)"
+    else:
+        landing_path, reason = _web_login_landing(response.location, web_url=web_url)
+        detail = f"operator status={response.status}"
+        if reason:
+            detail = f"{detail} redirect={reason}"
+        else:
+            landing = http.request(
+                "GET", landing_path, authenticated=False, follow_redirects=False
+            )
+            passed = (not landing.failed) and landing.status == 200
+            detail = (
+                f"{detail} login="
+                + ("transport_failed" if landing.failed else f"status={landing.status}")
+                + ("" if passed else " (expected 200)")
+            )
+    _check(checks, passed, "auth:web_operator_requires_login", detail, "auth")
 
 
 def _check_model_lineage(
@@ -3167,7 +3220,7 @@ def evaluate_gate(
                 "config",
             )
         else:
-            _check_web_login(http=web_http, checks=checks)
+            _check_web_login(http=web_http, web_url=config.web_url, checks=checks)
         models_response = http.request("GET", "/api/v1/learninghub/models")
         runtime_models = _as_dict(runtime_details.get("models"))
         if _models_refused_in_scope(config, runtime_models):

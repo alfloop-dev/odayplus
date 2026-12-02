@@ -3639,12 +3639,14 @@ def _live_web_operator_requires_login(
     """Web readback: the protected route sends an anonymous visitor to sign-in.
 
     The production Web runtime answers /operator with a redirect to /login,
-    not JSON, so it is judged by the live gate's own rule.
+    not JSON, so it is judged by the live gate's own rule: a same-origin
+    /login redirect with returnTo=/operator whose landing page answers 200.
     """
 
     gate = _live_e2e_gate()
+    origin = gate._normalize_origin(web_uri, allow_http=False)
     web = gate.UrllibHttpClient(
-        gate._normalize_origin(web_uri, allow_http=False),
+        origin,
         timeout=30,
         bearer_token="",
         operator_role="",
@@ -3654,7 +3656,7 @@ def _live_web_operator_requires_login(
         transport_token=transport_token,
     )
     checks: list[Any] = []
-    gate._check_web_login(http=web, checks=checks)
+    gate._check_web_login(http=web, web_url=origin, checks=checks)
     failed = [check for check in checks if not check.ok]
     if failed or not checks:
         return False, failed[0].detail if failed else "no web login check ran"
