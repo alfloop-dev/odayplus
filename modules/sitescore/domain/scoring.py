@@ -1210,6 +1210,8 @@ def to_sitescore_model_row(
         raise ValueError(
             f"SiteScore v2 feature snapshot is stale (snapshot_time={snap_time.isoformat()} exceeds max age {SITESCORE_FEATURE_MAX_AGE})"
         )
+    if as_of is not None and snap_time.astimezone(UTC) > _parse_datetime(as_of).astimezone(UTC):
+        raise ValueError("SiteScore v2 feature snapshot was available after the prediction origin")
 
     # Default to the same "now" that the snapshot age check above uses, so a
     # caller that omits the origin cannot evaluate freshness at the (older)
