@@ -2751,11 +2751,19 @@ def prepare_worker_workspace(
     task_metadata = request.metadata.get("task")
     canonical_record = canonical_task_record(config, workspace_task_id)
     task_record = canonical_record or (task_metadata if isinstance(task_metadata, dict) else None)
+    try:
+        status_doc = load_status(config)
+        status_board_present = (
+            (isinstance(status_doc, dict) and "tasks" in status_doc)
+            or config_path(config, "status_file").exists()
+        )
+    except Exception:
+        status_board_present = False
     reason = str(request.reason or "").strip()
     finalizing = reason == REASON_OWNED_FINALIZE
     review_submission = task_record.get("review_submission") if isinstance(task_record, dict) else None
     required_head = None
-    if finalizing:
+    if finalizing and (task_record is not None or status_board_present):
         # A merged task may be an ancestor of moving dev. Closeout still reads
         # the canonical approved commit and must never refresh to that base.
         required_head = str((canonical_record or {}).get("approved_head") or "").strip()
@@ -3060,19 +3068,28 @@ def prepare_worker_workspace(
             base_relation = "contains_base"
         elif refresh_status.startswith("base_advance_rebase_required:"):
             base_relation = "diverged"
-            base_advance_prompt = (
-                "BASE ADVANCE REQUIRED BEFORE REVIEW OR MERGE: this task branch "
-                f"diverges from {base.remote_ref} ({base.sha[:12]}). Compose the current "
-                "base through the normal task workflow, resolve and verify it, then push "
-                "normally. Do not reset, discard, or overwrite task history.\n\n"
-            )
-            request.message = base_advance_prompt + request.message
-            request.metadata.update(
-                {
-                    "base_advance_required": True,
-                    "worktree_refresh_status": refresh_status,
-                }
-            )
+            if finalizing:
+                request.metadata.update(
+                    {
+                        "approved_head_immutable": True,
+                        "base_advance_deferred_to_merge_queue": True,
+                        "worktree_refresh_status": refresh_status,
+                    }
+                )
+            else:
+                base_advance_prompt = (
+                    "BASE ADVANCE REQUIRED BEFORE REVIEW OR MERGE: this task branch "
+                    f"diverges from {base.remote_ref} ({base.sha[:12]}). Compose the current "
+                    "base through the normal task workflow, resolve and verify it, then push "
+                    "normally. Do not reset, discard, or overwrite task history.\n\n"
+                )
+                request.message = base_advance_prompt + request.message
+                request.metadata.update(
+                    {
+                        "base_advance_required": True,
+                        "worktree_refresh_status": refresh_status,
+                    }
+                )
 
     if not reused:
         if _branch_checked_out_in_root(repo_root, branch):
@@ -3189,12 +3206,21 @@ def prepare_worker_workspace(
                 base_relation = "contains_base"
             elif refresh_status.startswith("base_advance_rebase_required:"):
                 base_relation = "diverged"
-                request.metadata.update(
-                    {
-                        "base_advance_required": True,
-                        "worktree_refresh_status": refresh_status,
-                    }
-                )
+                if finalizing:
+                    request.metadata.update(
+                        {
+                            "approved_head_immutable": True,
+                            "base_advance_deferred_to_merge_queue": True,
+                            "worktree_refresh_status": refresh_status,
+                        }
+                    )
+                else:
+                    request.metadata.update(
+                        {
+                            "base_advance_required": True,
+                            "worktree_refresh_status": refresh_status,
+                        }
+                    )
 
     if base_relation == "review_head_pinned":
         request.metadata["worktree_refresh_status"] = refresh_status

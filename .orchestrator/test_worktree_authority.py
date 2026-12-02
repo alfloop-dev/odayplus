@@ -214,6 +214,54 @@ class RegistryBaseCacheTests(unittest.TestCase):
         self.assertIn("no canonical approved head", message or "")
         self.assertNotIn("workspace_path", request.metadata)
 
+    def test_owner_finalization_refuses_missing_approval_when_status_board_exists(self) -> None:
+        config = self._config()
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": []}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="codex",
+            provider="codex",
+            delivery_mode="codex",
+            message="wake",
+            task_id="FINALIZE-UNLISTED",
+            reason=supervisor.REASON_OWNED_FINALIZE,
+        )
+
+        ok, message = supervisor.prepare_worker_workspace(
+            config, {}, request, queue_event_id="evt-unlisted", target_agent="Codex", base_cache={},
+        )
+
+        self.assertFalse(ok)
+        self.assertIn("no canonical approved head", message or "")
+        self.assertNotIn("workspace_path", request.metadata)
+
+    def test_boardless_finalize_harness_never_prompts_to_mutate_approved_head(self) -> None:
+        config = self._config()
+        worktree_path = Path(self.tmp.name) / "worktrees" / "pantheon" / "finalize-001"
+        refresh_status = "base_advance_rebase_required:local=" + "a" * 40 + ",base=" + "b" * 40
+        request = supervisor.DeliveryRequest(
+            agent_id="codex",
+            provider="codex",
+            delivery_mode="codex",
+            message="immutable finalize",
+            task_id="FINALIZE-001",
+            reason=supervisor.REASON_OWNED_FINALIZE,
+        )
+        with (
+            mock.patch.object(supervisor, "_existing_worktree_for_branch", return_value=worktree_path),
+            mock.patch.object(supervisor, "_refresh_reused_worker_worktree", return_value=(True, refresh_status)),
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "write_activity_log"),
+        ):
+            ok, message = supervisor.prepare_worker_workspace(
+                config, {}, request, queue_event_id="evt-finalize", target_agent="Codex", base_cache={},
+            )
+
+        self.assertTrue(ok, message)
+        self.assertEqual(request.message, "immutable finalize")
+        self.assertNotIn("base_advance_required", request.metadata)
+        self.assertIs(request.metadata["approved_head_immutable"], True)
+        self.assertIs(request.metadata["base_advance_deferred_to_merge_queue"], True)
+
     def test_dirty_reused_worktree_is_left_in_place_and_blocks_dispatch(self) -> None:
         config = self._config()
         task_id = "AUTHORITY-DIRTY-001"
