@@ -24,7 +24,12 @@
 | `staging` 建置（`46756644358`，`phase=build`）於 `c5ace8df081b` | 成功產出 canonical manifest `sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5`（`core-ops`、`initial_release_recovery=true`、16 個外部來源全關且無憑證）；production `npm audit` 0 個 finding；5 個 `stg-odp-c5ace8df081b-221809f5-*` 目標資源讀回均不存在 |
 | 舊證據與舊資源保全 | 舊 production DB `oday`、舊 user `oday_app`、舊 staging `odp-9de70f949915`、原事故證據與 consumed lease `lease-547a2a9ef047662299e27dd32fb45c8d` 一律不動 |
 
-逐 job 紀錄見 `candidate-ci-c5ace8df0.json`；GitHub Actions 原檔見 `hosted-artifacts/run-46756644358/` 與 `hosted-artifacts/run-46763559920/`。
+逐 job 紀錄見 `candidate-ci-c5ace8df0.json`；四筆 GitHub Actions 實跑之全部 hosted artifacts 封存如下：
+
+- `hosted-artifacts/run-46746154078/`：`merge_group` CI 全部 8 個原始 GitHub Actions `.zip` 封包（`required-native-sql`、`product-e2e-evidence`、`product-e2e-startup`、4 個 `product-e2e-supplemental-*`、`load-soak-performance-reports`）與逐檔 SHA-256 核對清單 `artifacts-manifest.json`（保留原封包以確保與 GitHub Actions API `digest` 位元級一致，且不遺失 `.odp_data/`、`test-results/` 或更動原始 log 空白）。
+- `hosted-artifacts/run-46756321205/`：`push` CI 全部 8 個原始 GitHub Actions `.zip` 封包（同上 8 項）與逐檔 SHA-256 核對清單 `artifacts-manifest.json`。
+- `hosted-artifacts/run-46756644358/`：`Runtime Release` `staging` `build` 全部 6 個 artifacts（manifest、images、absence readback、environment/phase/npm-audit receipts）。
+- `hosted-artifacts/run-46763559920/`：`Runtime Release` `dev` `auto` 全部 9 個 artifacts（含 `live-e2e-gate.json` `83/83`、preflight、smoke、migration/worker/scheduler 驗證與 `public-egress-probe.json`）。
 
 ## 人工決定與授權依據
 

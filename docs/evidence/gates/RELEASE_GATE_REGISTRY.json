@@ -886,32 +886,47 @@
     }
   ],
   "candidate_rebind": {
-    "task_id": "ODP-STAGING-ADMISSION-9DE70F949-001",
-    "from_candidate_sha": "8e5020a29bad92300cce2fe7262e496fb31370b5",
-    "to_candidate_sha": "9de70f949915706d1bad1bc25c24b681eeb902e9",
-    "from_manifest_digest": "sha256:4ccc2c6e30497250baeab7e88cc9873bb2b057e859a9f86aae5f09c8bcdb25e9",
-    "to_manifest_digest": "sha256:964d00090d8516b30d6329dcc5e0550cbab0342f9d32567b651003aa12ef0ccd",
+    "task_id": "ODP-STAGING-ADMISSION-C5ACE8DF0-1783",
+    "from_candidate_sha": "9de70f949915706d1bad1bc25c24b681eeb902e9",
+    "to_candidate_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+    "from_manifest_digest": "sha256:964d00090d8516b30d6329dcc5e0550cbab0342f9d32567b651003aa12ef0ccd",
+    "to_manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
     "re_attestation_required": true,
-    "reason": "Rebind to the core-ops staging build of dev tip 9de70f949915706d1bad1bc25c24b681eeb902e9 (Chain V). Previous staging candidate 8e5020a29bad92300cce2fe7262e496fb31370b5 passed full 11-stage ephemeral staging rehearsal in run 45555693188 before PRs #1767, #1769 (prod OIDC API uptime check), #1770 (retained cleanup fallback, proven live in run 45629190947), #1763, #1772 (2026-11-27 core-ops prod GO pack), #1771 (real Cloud Run metrics watch receipt) and #1768 merged into dev. Exact push CI 45989131033 and merge group CI 45981989694 ran and passed all 7 product lanes directly on 9de70f949915706d1bad1bc25c24b681eeb902e9. Automatic dev deploy 45996059587 succeeded on 9de70f949915706d1bad1bc25c24b681eeb902e9 (live E2E 83/83, 0 blockers; dev serves odp-9de70f949915). Staging build 45995201655 produced canonical manifest sha256:964d00090d8516b30d6329dcc5e0550cbab0342f9d32567b651003aa12ef0ccd verbatim (core-ops, 16 disabled sources with 0 credentials, npm audit 0 findings, all 5 staging targets absent). Gates 0 and 2 are re-attested for 9de70f949915 under post-build owner approval at step_index 8257; gates 1 and 4 stay blocked pending HD-07; gates 3, 5 and 6 remain blocked for production.",
+    "reason": "Rebind to the core-ops staging build of #1783 B-path dev tip c5ace8df081bad585bdd837aecd5b87a5a8dd274 (PR #1820). Previous candidate 9de70f949915706d1bad1bc25c24b681eeb902e9 was stopped before cutover under #1783; c5ace8df081bad585bdd837aecd5b87a5a8dd274 incorporates all independently reviewed #1783 recovery and dependency security fixes (#1784, #1790, #1792, #1794, #1795, #1797, #1798, #1799, #1800, #1810, #1811, #1816, #1817, #1818, #1820). Exact push CI 46756321205 and merge group CI 46746154078 ran and passed all 7 product lanes directly on c5ace8df081bad585bdd837aecd5b87a5a8dd274 (zero scope skips). Automatic dev deploy 46763559920 succeeded on c5ace8df081bad585bdd837aecd5b87a5a8dd274 (live E2E 83/83, 0 blockers; dev serves odp-c5ace8df081b). Staging build 46756644358 produced canonical manifest sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5 verbatim (core-ops, initial_release_recovery=true, 16 disabled sources with 0 credentials, npm audit 0 findings, all 5 stg-odp-c5ace8df081b-221809f5-* staging targets absent). Gates 0 and 2 are re-attested for c5ace8df081b under owner standing #1783 B-path authorization HUMANOPS-STAGING-ADMISSION-20261201-R1783 (#1783#issuecomment-7296676564 & #issuecomment-7297226869); gates 1 and 4 stay blocked pending HD-07; gates 3, 5 and 6 remain blocked for production pending c5ace8df081b ephemeral staging rehearsal and W3 isolated A/B restore proof. Prior 9de70f949915 receipts, old staging odp-9de70f949915, old prod DB oday, and consumed lease lease-547a2a9ef047662299e27dd32fb45c8d remain preserved untouched.",
     "build_run": {
       "workflow": "Runtime Release",
-      "run_id": 45995201655,
-      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/45995201655",
+      "run_id": 46756644358,
+      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/46756644358",
       "event": "workflow_dispatch",
       "phase": "build",
       "environment": "staging",
       "release_profile": "core-ops",
       "conclusion": "success",
-      "release_sha_input": "9de70f949915706d1bad1bc25c24b681eeb902e9",
+      "release_sha_input": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
       "deploy_jobs": "skipped; no lease supplied, nothing deployed",
-      "evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-9DE70F949-001/hosted-artifacts/run-45995201655"
+      "evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46756644358"
     },
     "candidate_ci_runs": [
-      45989131033,
-      45981989694
+      46756321205,
+      46746154078
     ],
-    "candidate_ci_evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-9DE70F949-001/candidate-ci-9de70f949.json",
-    "approval_id": "HUMANOPS-STAGING-ADMISSION-20261127W",
+    "candidate_ci_evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-C5ACE8DF0-1783/candidate-ci-c5ace8df0.json",
+    "candidate_ci_artifacts": [
+      "docs/evidence/runtime/ODP-STAGING-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46756321205/artifacts-manifest.json",
+      "docs/evidence/runtime/ODP-STAGING-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46746154078/artifacts-manifest.json"
+    ],
+    "dev_deploy_run": {
+      "workflow": "Runtime Release",
+      "run_id": 46763559920,
+      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/46763559920",
+      "event": "workflow_dispatch",
+      "phase": "auto",
+      "environment": "dev",
+      "conclusion": "success",
+      "evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46763559920"
+    },
+    "approval_id": "HUMANOPS-STAGING-ADMISSION-20261201-R1783",
+    "approval_evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-C5ACE8DF0-1783/humanops-staging-admission-authorization-20261201-r1783.json",
     "approval_status": "approved"
   }
 }
