@@ -424,11 +424,11 @@ class IntakeScoreJobRepository:
             self._update(row, payload=payload)
 
     @contextmanager
-    def _unit(self, job_id: str, tenant: str, *, prepare_native: Callable[[str], None] | None = None):
+    def _unit(self, job_id: str, tenant: str, *, prepare: Callable[[str], None] | None = None):
         if self._is_native_job_id(job_id, tenant):
             with self._native_graph().transaction(tenant):
-                if prepare_native is not None:
-                    prepare_native(tenant)
+                if prepare is not None:
+                    prepare(tenant)
                 initial = self._row(job_id, tenant)
                 if initial is None:
                     raise ScoreDeliveryDenied("SITESCORE_JOB_UNAVAILABLE")
@@ -441,6 +441,8 @@ class IntakeScoreJobRepository:
         with self.engine.lock:
             self._tenant(tenant)
             self.engine.query_one("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", (f"operator-intake-submission:{tenant}",))
+            if prepare is not None:
+                prepare(tenant)
             initial = self._row(job_id, tenant)
             if initial is None:
                 raise ScoreDeliveryDenied("SITESCORE_JOB_UNAVAILABLE")

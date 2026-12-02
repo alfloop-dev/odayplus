@@ -311,9 +311,10 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
 
     @contextmanager
     def _unit(self, job_id: str, tenant: str):
-        # The shared owner opens the native SERIALIZABLE root before this
-        # fresh-request owner takes its tenant and document locks.
-        with super()._unit(job_id, tenant, prepare_native=self._serialize) as unit:
+        # The shared owner opens the native SERIALIZABLE root (or the legacy
+        # engine lock) before this fresh-request owner takes its tenant and
+        # document locks. Both paths bind the tenant store before any parent read.
+        with super()._unit(job_id, tenant, prepare=self._serialize) as unit:
             row, _, _, _ = unit
             documents = self._documents(tenant)
             request = documents.locked(documents.REQUESTS, row["payload"]["execution_request_id"])
