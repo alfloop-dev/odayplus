@@ -573,11 +573,18 @@ class StagingDeployerIamWriteBackTests(unittest.TestCase):
         )
         list_body, list_live = by_name["stagingRestoreRehearsalList"]
         self.assertEqual(list_live, 'var.project_id == "odayplus-runtime-20260825"')
+        self.assertIn('title       = "Staging restore rehearsal SQL instance list"', list_body)
+        self.assertIn(
+            'description = "staging_lifecycle.py lists project Cloud SQL instance names '
+            'to reject foreign oday-rst- rehearsal instances; '
+            'Cloud SQL instances.list is project-scoped"',
+            list_body,
+        )
         list_perms = re.search(r"permissions = \[\n(.*?)\n\s*\]", list_body, re.DOTALL)
         assert list_perms is not None
         self.assertEqual(
             set(re.findall(r'"([^"]+)"', list_perms.group(1))),
-            {"cloudsql.instances.list", "iam.roles.get"},
+            {"cloudsql.instances.list"},
         )
         ab_body, ab_live = by_name["stagingRestoreRehearsalAb"]
         self.assertEqual(ab_live, "false")
@@ -1023,9 +1030,27 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
             output,
             'google_project_iam_custom_role.staging_deployer["stagingRestoreRehearsalList"]',
         )
-        self.assertRegex(list_role_block, r'title\s+=\s+"Staging foundation readback"')
-        self.assertIn('"cloudsql.instances.list"', list_role_block)
-        self.assertIn('"iam.roles.get"', list_role_block)
+        self.assertRegex(
+            list_role_block,
+            r'title\s+=\s+"Staging restore rehearsal SQL instance list"',
+        )
+        self.assertRegex(
+            list_role_block,
+            r'description\s+=\s+"staging_lifecycle\.py lists project Cloud SQL instance names '
+            r'to reject foreign oday-rst- rehearsal instances; '
+            r'Cloud SQL instances\.list is project-scoped"',
+        )
+        planned_list_perms = re.search(
+            r"permissions\s+=\s+\[\n(.*?)\n\s+\]",
+            list_role_block,
+            re.DOTALL,
+        )
+        assert planned_list_perms is not None
+        self.assertEqual(
+            set(re.findall(r'"([^"]+)"', planned_list_perms.group(1))),
+            {"cloudsql.instances.list"},
+        )
+        self.assertNotIn('"iam.roles.get"', list_role_block)
         list_member_block = self._planned_block(
             output,
             'google_project_iam_member.staging_deployer_custom["stagingRestoreRehearsalList"]',

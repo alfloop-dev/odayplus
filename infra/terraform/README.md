@@ -16,7 +16,7 @@ memory persistence.
 | Pub/Sub | CMEK job topic, ordered subscription, bounded retry, DLQ topic/subscription, regional persistence. |
 | IAM | Separate API, worker, audit-writer, and audit-retention identities with resource-level grants. |
 | Production deployer IAM | `iam.tf` (prod only): custom role `prodDeployerSqlBackup` (`cloudsql.backupRuns.create/get/list`, `cloudsql.databases.get`, `cloudsql.instances.get`, `cloudsql.users.list`) for the pre-migration backup `deploy-dev.yml` takes and the `database_target` readback `validate_cloud_run_live_deployment.py` enforces, bound to `github-deployer`, which also gets `roles/logging.viewer` and `roles/iam.serviceAccountTokenCreator` on `oday-prod-smoke-operator`. `import` blocks adopt the hand-made deployer, WIF pool/provider, `oday-prod-runtime`, `oday-prod-smoke-operator` and the `oday-prod-database-url` / `oday-prod-web-session-secret` secrets (read back 2026-11-20); the hand-made `oday-prod-sql` instance is never adopted. |
-| Staging deployer IAM | `iam.tf` (staging only): `import` blocks adopt the existing deployer grants (Terraform >= 1.7), including the live `stagingRestoreRehearsalList` role and binding on `odayplus-runtime-20260825`. The role also allows reading the Foundation audit recovery role. The release roles include `stagingWebLbAttach` and the `oday-rst-`-conditioned `stagingRestoreRehearsalAb`. The resources name the deployer by email, so a targeted apply never touches `google_service_account.github_deployer`. |
+| Staging deployer IAM | `iam.tf` (staging only): `import` blocks adopt the existing deployer grants (Terraform >= 1.7), including the live `stagingLifecycleSqlUsers` and `stagingRestoreRehearsalList` (`cloudsql.instances.list` only, exact live title/description and unconditional binding on `odayplus-runtime-20260825`, read back 2026-12-02) roles without mutating them. The remaining release/rehearsal custom roles are `stagingWebLbAttach` and the `oday-rst-`-conditioned `stagingRestoreRehearsalAb`. The resources name the deployer by email, so a targeted apply never touches `google_service_account.github_deployer`. |
 | Cloud Monitoring | `monitoring.tf`: Web `/login` uptime check (`uptime_url`), optional API `/platform/health` uptime check (`cloud_run_revision` with Monitoring service agent OIDC; gated by `cloud_run_api_service_deployed` when `cloud_run_services_managed = false`), alert policies for uptime failure, API/Web 5xx ratio, API p95 latency (3.0 s ratified budget), failed Cloud Run job executions, and Cloud SQL CPU/disk/connection saturation. Notification targets come only from variables. |
 | Custom-domain load balancer | `load_balancer.tf` (`web_load_balancer_enabled`): persistent global external HTTPS Application Load Balancer, reserved static IP (`prevent_destroy`), Google-managed certificate for the `web_base_url` host and `api_public_host`, 443 forwarding rule with a `MODERN`/TLS 1.2-minimum SSL policy, and a port-80 forwarding rule whose URL map only 301-redirects to HTTPS. Dev/prod route to Terraform-owned serverless NEGs; staging owns only the backend service and `staging_lifecycle.py` attaches each release's Web NEG (`web_custom_domain` verify stage) and detaches it before destroy. The `oday-plus.com.tw` zone is at an external registrar: add an A record per `web_load_balancer_hosts` entry pointing at `web_load_balancer_ip`; the certificate stays `PROVISIONING` until they resolve. |
 | VPC | Custom regional subnet, Direct VPC egress, Private Service Access, default-deny egress firewall with restricted RFC1918 and Google API CIDR allow rules, no Cloud NAT, no Cloud SQL public IPv4. |
@@ -182,12 +182,21 @@ recovery account is the read-only identity for the audit bucket.
 The staging foundation remains a targeted subset (see
 `docs/evidence/runtime/ODP-STAGING-FOUNDATION-IAC-REMEDIATION-001`).
 
-The existing audit module exports the retained bucket URI and the name of its
-get-only recovery role. For Full Staging admission, record
+The audit module exports `audit_worm_sink_uri` and
+`audit_recovery_object_get_role` (the `storage.objects.get`-only
+`recovery_get` custom role name). In the live staging project
+(`odayplus-runtime-20260825`, read back 2026-12-02), the audit module's
+`recovery_get` custom role (`*_evidence_get`) has **not** yet been applied by
+the staging Foundation stack, so `audit_recovery_object_get_role` has no live
+custom role to read back there until the audit module is applied. Once the
+audit module is applied for Full Staging admission, record
 `audit_worm_sink_uri` and `audit_recovery_object_get_role` as
 `ODP_AUDIT_WORM_SINK_URI` and `ODP_STAGING_AUDIT_RECOVERY_OBJECT_GET_ROLE` in
-the protected `staging` environment. The staging deployer's Foundation
-readback role includes `iam.roles.get` to inspect that exact custom role.
+the protected `staging` environment. Any `iam.roles.get` permission needed by
+Full consumer live authorization readback is intentionally **not** added to
+the adopted `stagingRestoreRehearsalList` role here; it must be handled
+explicitly along the release IAM boundary after the adoption work clarifies
+its ownership.
 
 Never use `-target` for routine updates. The one bootstrap target above exists
 only to break the initial database-migration/readiness dependency.

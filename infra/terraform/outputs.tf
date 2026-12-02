@@ -60,7 +60,7 @@ output "audit_recovery_reader_service_account" {
 
 output "audit_recovery_object_get_role" {
   value       = module.audit_evidence.recovery_object_get_role
-  description = "Get-only role for the Staging audit evidence bucket."
+  description = "Get-only custom role for the WORM audit evidence bucket."
 }
 
 output "audit_retention_manager_service_account" {

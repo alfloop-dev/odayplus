@@ -324,9 +324,11 @@ import {
 #
 # product_ops/deployment/staging_lifecycle.py creates and destroys every
 # release through modules/ephemeral_staging as the WIF github-deployer. The
-# project-level grants below include the hand-granted roles on the live
-# staging project (odayplus-runtime-20260825). Terraform imports those existing
-# roles and grants and manages the additional release and rehearsal permissions.
+# project-level grants below adopt the live roles and bindings on the staging
+# project (odayplus-runtime-20260825, including stagingLifecycleSqlUsers read
+# back 2026-11-20 and stagingRestoreRehearsalList read back 2026-12-02 verbatim)
+# and declare the remaining release and rehearsal custom roles without widening
+# the adopted live roles.
 #
 # The staging foundation state is a targeted subset that does not hold
 # google_service_account.github_deployer, so these resources name the deployer
@@ -380,14 +382,15 @@ locals {
       live = false
     }
     stagingRestoreRehearsalList = {
-      title       = "Staging foundation readback"
-      description = "staging_lifecycle.py lists Cloud SQL restore rehearsal instances and reads the exact Foundation audit recovery role"
+      title       = "Staging restore rehearsal SQL instance list"
+      description = "staging_lifecycle.py lists project Cloud SQL instance names to reject foreign oday-rst- rehearsal instances; Cloud SQL instances.list is project-scoped"
       permissions = [
         "cloudsql.instances.list",
-        "iam.roles.get",
       ]
-      # The existing role and unconditional deployer binding were read back
-      # in this project's Foundation. Other staging projects can create them.
+      # Adopted verbatim from odayplus-runtime-20260825 (read back 2026-12-02)
+      # with its unconditional github-deployer binding; keep title, description,
+      # and permissions unchanged so import never mutates the live role. Other
+      # staging projects create the role and binding.
       live = var.project_id == "odayplus-runtime-20260825"
     }
     stagingRestoreRehearsalAb = {

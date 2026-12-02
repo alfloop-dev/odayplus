@@ -25,5 +25,5 @@ output "recovery_reader_service_account" {
 
 output "recovery_object_get_role" {
   value       = google_project_iam_custom_role.recovery_get.name
-  description = "Existing get-only role for prefix-scoped audit recovery."
+  description = "Get-only custom role for prefix-scoped audit recovery."
 }
