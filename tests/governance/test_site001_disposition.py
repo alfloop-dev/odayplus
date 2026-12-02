@@ -11,6 +11,7 @@ Verifies:
 
 from __future__ import annotations
 
+import ast
 import json
 from datetime import date
 
@@ -126,7 +127,17 @@ def test_no_synthetic_wiring_in_sitescore_or_simulator() -> None:
     simulator_file = REPO_ROOT / "modules" / "site_economics" / "domain" / "simulator.py"
     simulator_text = simulator_file.read_text(encoding="utf-8")
     if "conversion" in simulator_text.lower():
-        assert "from modules.site_economics.domain.format_conversion import FormatConversionEvent" in simulator_text
+        simulator_ast = ast.parse(simulator_text, filename=str(simulator_file))
+        imported_from_conversion_contract = {
+            alias.name
+            for node in simulator_ast.body
+            if isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "modules.site_economics.domain.format_conversion"
+            for alias in node.names
+        }
+        assert "FormatConversionEvent" in imported_from_conversion_contract
+        assert "validate_conversion_ramp_curve" in imported_from_conversion_contract
         assert "CONVERSION_RAMP_SPEC_REQUIRED" in simulator_text
         assert "UNQUANTIFIED_CONVERSION_INPUTS" in simulator_text
 
