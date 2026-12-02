@@ -15,7 +15,6 @@
   "staging_deploy_run_id": "46824916667",
   "target_environment": "production",
   "release_profile": "core-ops",
-  "approved_at": "2026-12-02T07:15:00Z",
   "lineage_recovery_binding": {
     "incident": "alfloop-dev/odayplus#1783",
     "superseded_lease_id": "lease-547a2a9ef047662299e27dd32fb45c8d",
@@ -84,13 +83,19 @@
     }
   },
   "decisions_covered": {
-    "HD-13": "Core-ops UAT acceptance signed off by owner 蔡尚志 (0 P0 / 0 P1 defects; carried forward under standing #1783 B-path authorization after exact-SHA 11/11 ephemeral staging rehearsal 46824916667).",
+    "HD-13": "Standing-authorization carry-forward of owner 蔡尚志's interactive core-ops UAT sign-off on 9de70f949915 (2026-11-28T03:43:06Z, 0 P0 / 0 P1 defects) under #1783#issuecomment-7296676564 after c5ace8df081b passed exact-SHA CI (46756321205, 46746154078), dev auto deploy (46763559920, 83/83), and 11/11 ephemeral staging rehearsal + W3 isolated A/B restore proof (46824916667); no separate live owner UAT session took place on c5ace8df081b.",
     "HD-14": "ODP-NFR-BATCH-002 daily batch cutoff not-applicable for core-ops.",
     "HD-15": "Gate-3 (Model and Solver Gate) approved passed-with-deviation for core-ops candidate c5ace8df081b (risk_owner & approver: 蔡尚志, review_by: 2027-02-25).",
     "HD-16": "Gate-5 (E2E, Performance and UAT Gate) approved passed-with-deviation for core-ops candidate c5ace8df081b (dev 46763559920 83/83 + staging 46824916667 11/11 + UAT sign-off).",
     "HD-17": "Gate-6 (Ops, Release and Audit Gate) approved passed-with-deviation for core-ops candidate c5ace8df081b (release notes, runbook, HD-21 takedown rehearsal, HD-20 prod DR drill + #1783 W3 isolated A->B restore proof, live database_target readback on oday_r1783, 6 live Cloud Monitoring alerts + 30m watch window, WORM 7y lock, and RTM hash manifest).",
     "HD-24": "Production GO approved: RELEASE_GATE_REGISTRY.json advanced to stage=staging-verified, environment=staging, admission_target=production, decision=go.",
     "HD-25": "Authorized single-use Supervisor production deploy lease carrying lineage_recovery for candidate c5ace8df081bad585bdd837aecd5b87a5a8dd274 targeting oday_r1783.",
-    "HD-26": "Authorized proxy-approval of GitHub production environment deployment gates (admission and deploy) for this release."
-  }
+    "HD-26": "Production environment gates require the owner's own approval at deploy time unless the owner gives explicit, verbatim proxy authorization for c5ace8df081b."
+  },
+  "authorization_mode": "standing-authorization-carry-forward",
+  "standing_authorization_approved_at": "2026-12-01T00:44:09Z",
+  "driver_contract_recorded_at": "2026-12-01T01:12:47Z",
+  "prior_interactive_production_go_approved_at": "2026-11-28T03:43:06Z",
+  "recorded_at": "2026-12-02T08:15:30Z",
+  "recorded_by": "Antigravity"
 }

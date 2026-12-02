@@ -97,11 +97,11 @@
     },
     {
       "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/humanops-production-go-authorization-20261202-r1783.json",
-      "sha256": "sha256:a340dd8a88f4a265c38dfc8588bc5af3ca457d32153fa9429de68081ee17f710"
+      "sha256": "sha256:e10c23d62a035ad0bde2814a41b76e8a85d739a1110a251bbf0f8eb050a6c9a8"
     },
     {
       "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/uat-signoff-core-ops-20261202-r1783.yaml",
-      "sha256": "sha256:202af0fe9c3bdaf7e9d50b61c77eec23ce681568d26420aa8e05a6cf21d1d4af"
+      "sha256": "sha256:842db0dc4dc7f1cf955245489a664254a1efeec10a3937e8eaecc404471f053b"
     },
     {
       "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/release-notes-core-ops-odp-c5ace8df081b.md",

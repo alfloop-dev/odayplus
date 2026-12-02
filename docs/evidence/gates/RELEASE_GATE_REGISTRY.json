@@ -660,7 +660,7 @@
           "receipt_id": "gate-3-c5ace8df081b-core-ops-20261202",
           "release_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
           "result": "pass",
-          "recorded_at": "2026-12-02T07:15:00Z",
+          "recorded_at": "2026-12-02T08:15:30Z",
           "recorded_by": "Antigravity (live core-ops model-refusal verification in staging run 46824916667 & Human/Ops HD-15 standing #1783 B-path sign-off)",
           "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/humanops-production-go-authorization-20261202-r1783.json",
           "gate_name": "Model and Solver Gate",
@@ -806,7 +806,7 @@
         {
           "kind": "doc",
           "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/uat-signoff-core-ops-20261202-r1783.yaml",
-          "description": "Owner-signed core-ops ephemeral staging UAT acceptance record (0 P0 / 0 P1 defects)."
+          "description": "Standing-authorization carry-forward UAT record for c5ace8df081b derived from #1783#issuecomment-7296676564 and prior interactive 9de70f949915 UAT sign-off (0 P0 / 0 P1 defects)."
         }
       ],
       "receipts": [
@@ -814,11 +814,11 @@
           "receipt_id": "gate-5-c5ace8df081b-core-ops-20261202",
           "release_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
           "result": "pass",
-          "recorded_at": "2026-12-02T07:15:00Z",
-          "recorded_by": "Antigravity (exact-SHA CI E2E/perf, live staging E2E gate 46824916667, and owner UAT sign-off HD-13/HD-16)",
+          "recorded_at": "2026-12-02T08:15:30Z",
+          "recorded_by": "Antigravity (exact-SHA CI E2E/perf, live staging E2E gate 46824916667, and standing-authorization UAT carry-forward)",
           "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/uat-signoff-core-ops-20261202-r1783.yaml",
           "gate_name": "E2E, Performance and UAT Gate",
-          "summary": "product-e2e-gate and performance-gate passed directly on c5ace8df081bad585bdd837aecd5b87a5a8dd274 (push CI 46756321205, merge_group CI 46746154078); live_e2e_gate passed on both dev (46763559920, 83/83) and ephemeral staging (46824916667, 11/11 rehearsal stages + remote staging proof); core-ops UAT signed off by owner 蔡尚志 with 0 open P0/P1 defects (docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/uat-signoff-core-ops-20261202-r1783.yaml). Post-deploy runtime NFR observation and core-ops scope boundaries are recorded in the deviation."
+          "summary": "product-e2e-gate and performance-gate passed directly on c5ace8df081bad585bdd837aecd5b87a5a8dd274 (push CI 46756321205, merge_group CI 46746154078); live_e2e_gate passed on both dev (46763559920, 83/83) and ephemeral staging (46824916667, 11/11 rehearsal stages + remote staging proof); core-ops UAT acceptance carried forward from prior interactive 9de70f949915 UAT sign-off under standing #1783 B-path authorization (#1783#issuecomment-7296676564) with 0 open P0/P1 defects (docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/uat-signoff-core-ops-20261202-r1783.yaml). Post-deploy runtime NFR observation and core-ops scope boundaries are recorded in the deviation."
         }
       ],
       "blockers": [],
@@ -893,7 +893,7 @@
         {
           "kind": "doc",
           "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/evidence-manifest-rtm-c5ace8df081b.json",
-          "description": "Hash-reproducible RTM and Gate 0-6 evidence manifest for candidate odp-c5ace8df081b (sha256:f615a74c4d134d639363523ca8fc17f34562133eae7b0f05ef3d916ab5c3cfaa)."
+          "description": "Hash-reproducible RTM and Gate 0-6 evidence manifest for candidate odp-c5ace8df081b (sha256:8f9f86acbd032961378217f1a56e101f897a570eec379b4e802cf3d28e798cd9)."
         },
         {
           "kind": "doc",
@@ -906,11 +906,11 @@
           "receipt_id": "gate-6-c5ace8df081b-core-ops-20261202",
           "release_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
           "result": "pass",
-          "recorded_at": "2026-12-02T07:15:00Z",
+          "recorded_at": "2026-12-02T08:15:30Z",
           "recorded_by": "Antigravity (#1783 W3 isolated A/B restore proof 46824916667, oday_r1783 database_target readback, and Human/Ops HD-17/23/24 GO)",
           "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/evidence-manifest-rtm-c5ace8df081b.json",
           "gate_name": "Ops, Release and Audit Gate",
-          "summary": "Completed and approved for c5ace8df081bad585bdd837aecd5b87a5a8dd274: core-ops release notes targeting oday_r1783, deployment & rollback plans with live staging rollback_rehearsal (46824916667) and HD-21 Web allUsers takedown/restore rehearsal, promoted docs/runbooks/core-ops.md, 6 active Cloud Monitoring alert policies + owner email on-call route + 30-min watch window with real Cloud Run metrics watch receipt & configured ODP_PRODUCTION_WATCH_CLOSEOUT_URI (HD-22), 7-year locked audit WORM bucket, HD-20 production Cloud SQL DR drill + #1783 W3 isolated ZONAL A->B backup/restore SQL proof (oday-rst-221809f5-a backup 1796194242155 -> oday-rst-221809f5-b, 64 rows, checksum 1fcccfa841b9274ad2ef72dc5908a36d57a3e1874e4ff06e0e962eacb93189e4, retired via cleanup-restore-ab), live production database_target readback on oday_r1783 (digest 62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb), and reproducible SHA-256 RTM evidence manifest (sha256:f615a74c4d134d639363523ca8fc17f34562133eae7b0f05ef3d916ab5c3cfaa)."
+          "summary": "Completed and approved for c5ace8df081bad585bdd837aecd5b87a5a8dd274: core-ops release notes targeting oday_r1783, deployment & rollback plans with live staging rollback_rehearsal (46824916667) and HD-21 Web allUsers takedown/restore rehearsal, promoted docs/runbooks/core-ops.md, 6 active Cloud Monitoring alert policies + owner email on-call route + 30-min watch window with real Cloud Run metrics watch receipt & configured ODP_PRODUCTION_WATCH_CLOSEOUT_URI (HD-22), 7-year locked audit WORM bucket, HD-20 production Cloud SQL DR drill + #1783 W3 isolated ZONAL A->B backup/restore SQL proof (oday-rst-221809f5-a backup 1796194242155 -> oday-rst-221809f5-b, 64 rows, checksum 1fcccfa841b9274ad2ef72dc5908a36d57a3e1874e4ff06e0e962eacb93189e4, retired via cleanup-restore-ab), live production database_target readback on oday_r1783 (digest 62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb), and reproducible SHA-256 RTM evidence manifest (sha256:8f9f86acbd032961378217f1a56e101f897a570eec379b4e802cf3d28e798cd9)."
         }
       ],
       "blockers": [],
