@@ -134,7 +134,8 @@ def _require_nonnegative_number(value: Any, field_name: str) -> float:
         raise FormatConversionValidationError(
             f"FORMAT_CONVERSION_INVALID_{field_name.upper()}: must be a finite number >= 0"
         )
-    return float(value)
+    amount = float(value)
+    return 0.0 if amount == 0.0 else amount
 
 
 def _optional_nonnegative_number(value: Any, field_name: str) -> float | None:
@@ -145,8 +146,9 @@ def _optional_nonnegative_number(value: Any, field_name: str) -> float | None:
 
 # Monetary columns are stored as NUMERIC(14, 2). Inputs with more precision or
 # magnitude than the column holds are rejected here instead of being rounded by
-# the database, so a stored amount always equals the submitted amount and a
-# replayed payload compares equal after the round trip.
+# the database, and signed zero (-0.0) is canonicalized to 0.0, so a stored
+# amount always equals the submitted amount and a replayed payload compares
+# equal after the SQL round trip.
 MONEY_DECIMAL_PLACES = 2
 MONEY_EXCLUSIVE_UPPER_BOUND = Decimal(10) ** 12
 

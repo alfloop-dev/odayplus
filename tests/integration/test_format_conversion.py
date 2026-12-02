@@ -13,6 +13,7 @@ Scope & disclaimer:
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -503,6 +504,150 @@ def test_acceptance_3_event_replay_idempotency_no_duplicate_costs(tmp_path: Path
         tampered = dict(payload, remodeling_capex=9_999_999.0)
         with pytest.raises(FormatConversionConflictError):
             service.ingest_event(tampered)
+    finally:
+        engine.close()
+
+
+def test_monetary_signed_zero_replay_roundtrip_and_invariants(tmp_path: Path) -> None:
+    """Signed zero (-0.0) on any monetary field canonicalizes to 0.0 and replays cleanly over SQL.
+
+    Uses official SIMULATED bundle case 1 (SIMULATED inputs only; not real-data
+    validation). Preserves None != 0, monetary precision/range validation,
+    tenant boundaries, real payload conflicts, and null secondary-key rules.
+    """
+    monetary_fields = (
+        "remodeling_capex",
+        "residual_value",
+        "disposal_cost",
+        "daily_baseline_revenue",
+    )
+    optional_monetary_fields = (
+        "residual_value",
+        "disposal_cost",
+        "daily_baseline_revenue",
+    )
+    bundle = load_conversion_bundle(SIMULATED_BUNDLE_PATH)
+    case1 = bundle.events[0]
+
+    engine = SqliteEngine(tmp_path / "signed_zero.sqlite")
+    _seed_sqlite_stores(engine)
+    try:
+        sql_repo = SqlFormatConversionRepository(engine)
+        mem_repo = InMemoryFormatConversionRepository(
+            known_stores={
+                STORE_A_ID: SIM_TENANT_ID,
+                OTHER_STORE_ID: OTHER_TENANT_ID,
+            }
+        )
+
+        for repo in (sql_repo, mem_repo):
+            service = FormatConversionService(repo)
+            expected_count = 0
+
+            for field in monetary_fields:
+                # 1. Precision and range validation remain strict.
+                for bad in (-0.01, 0.001, 1.005, 1_000_000_000_000.0, float("nan"), float("inf")):
+                    with pytest.raises(FormatConversionValidationError, match=field.upper()):
+                        replace(case1, event_id=str(uuid4()), idempotency_key=None, **{field: bad})
+
+                # 2. Both +0.0 and -0.0 write canonical +0.0 and replay idempotently on event_id.
+                for initial_zero, cross_zero in ((-0.0, 0.0), (0.0, -0.0)):
+                    ev_id = str(uuid4())
+                    event = replace(
+                        case1,
+                        event_id=ev_id,
+                        idempotency_key=None,
+                        **{field: initial_zero},
+                    )
+                    assert getattr(event, field) == 0.0
+                    assert math.copysign(1.0, getattr(event, field)) == 1.0
+                    assert "-0.0" not in event.canonical_payload_json()
+
+                    first = service.ingest_event(event)
+                    expected_count += 1
+                    assert first.created is True and first.deduplicated_by is None
+
+                    stored = repo.get_by_event_id(ev_id, tenant_id=event.tenant_id)
+                    assert stored is not None
+                    assert getattr(stored, field) == 0.0
+                    assert math.copysign(1.0, getattr(stored, field)) == 1.0
+
+                    # Exact replay with the same input value and cross-sign replay (+0.0 <-> -0.0 / 0).
+                    replay_same = service.ingest_event(event)
+                    assert replay_same.created is False and replay_same.deduplicated_by == "event_id"
+
+                    replay_cross = service.ingest_event(replace(event, **{field: cross_zero}))
+                    assert (
+                        replay_cross.created is False and replay_cross.deduplicated_by == "event_id"
+                    )
+
+                    replay_int_zero = service.ingest_event(replace(event, **{field: 0}))
+                    assert (
+                        replay_int_zero.created is False
+                        and replay_int_zero.deduplicated_by == "event_id"
+                    )
+
+                    replay_raw_dict = service.ingest_event(
+                        dict(event.to_dict(), **{field: initial_zero})
+                    )
+                    assert (
+                        replay_raw_dict.created is False
+                        and replay_raw_dict.deduplicated_by == "event_id"
+                    )
+
+                    # Real numeric difference MUST still conflict.
+                    with pytest.raises(FormatConversionConflictError):
+                        service.ingest_event(replace(event, **{field: 0.01}))
+
+                    # Cross-tenant reuse of event_id MUST still conflict.
+                    with pytest.raises(FormatConversionConflictError):
+                        service.ingest_event(
+                            replace(event, tenant_id=OTHER_TENANT_ID, store_id=OTHER_STORE_ID)
+                        )
+
+                    # Optional fields: None != 0.0 / -0.0 MUST still conflict.
+                    if field in optional_monetary_fields:
+                        with pytest.raises(FormatConversionConflictError):
+                            service.ingest_event(replace(event, **{field: None}))
+
+                # 3. Null stored value vs -0.0 / +0.0 replay MUST still conflict (None != 0).
+                if field in optional_monetary_fields:
+                    null_ev = replace(
+                        case1, event_id=str(uuid4()), idempotency_key=None, **{field: None}
+                    )
+                    assert service.ingest_event(null_ev).created is True
+                    expected_count += 1
+                    for zero_val in (0.0, -0.0):
+                        with pytest.raises(FormatConversionConflictError):
+                            service.ingest_event(replace(null_ev, **{field: zero_val}))
+
+                # 4. Null idempotency_key NEVER collapses two distinct -0.0 events.
+                distinct_a = replace(
+                    case1, event_id=str(uuid4()), idempotency_key=None, **{field: -0.0}
+                )
+                distinct_b = replace(
+                    case1, event_id=str(uuid4()), idempotency_key=None, **{field: -0.0}
+                )
+                assert service.ingest_event(distinct_a).created is True
+                assert service.ingest_event(distinct_b).created is True
+                expected_count += 2
+
+                # 5. Non-null idempotency_key collapses -0.0 and +0.0 within the same tenant.
+                sec_key = f"signed-zero-sec-{field}"
+                sec_neg = replace(
+                    case1, event_id=str(uuid4()), idempotency_key=sec_key, **{field: -0.0}
+                )
+                sec_pos = replace(
+                    case1, event_id=str(uuid4()), idempotency_key=sec_key, **{field: 0.0}
+                )
+                assert service.ingest_event(sec_neg).created is True
+                expected_count += 1
+                sec_replay = service.ingest_event(sec_pos)
+                assert sec_replay.created is False
+                assert sec_replay.deduplicated_by == "idempotency_key"
+                assert sec_replay.event.event_id == sec_neg.event_id
+
+            assert len(repo.list_by_tenant(SIM_TENANT_ID)) == expected_count
     finally:
         engine.close()
 
@@ -1316,6 +1461,21 @@ def test_pg_money_precision_and_replay_comparison_survive_numeric_roundtrip(
 
     with pytest.raises(FormatConversionConflictError):
         service.ingest_event(dict(payload, remodeling_capex=1.02))
+
+    # Signed zero (-0.0) on all four monetary fields survives PG NUMERIC(14,2) round-trip.
+    for field in ("remodeling_capex", "residual_value", "disposal_cost", "daily_baseline_revenue"):
+        zero_payload = _make_event_dict(idempotency_key=None, **{field: -0.0})
+        first = service.ingest_event(zero_payload)
+        assert first.created is True
+        replay_neg = service.ingest_event(zero_payload)
+        assert replay_neg.created is False and replay_neg.deduplicated_by == "event_id"
+        replay_pos = service.ingest_event(dict(zero_payload, **{field: 0.0}))
+        assert replay_pos.created is False and replay_pos.deduplicated_by == "event_id"
+        with pytest.raises(FormatConversionConflictError):
+            service.ingest_event(dict(zero_payload, **{field: 0.01}))
+        if field != "remodeling_capex":
+            with pytest.raises(FormatConversionConflictError):
+                service.ingest_event(dict(zero_payload, **{field: None}))
 
 
 @pytest.mark.requires_live_env
