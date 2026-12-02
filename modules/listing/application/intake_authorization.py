@@ -170,6 +170,10 @@ def native_intake_authorization_resource(row: dict[str, Any], *, graph: Any,
                     if name in row), None)}
     if "intake_id" in row:
         resource["url"] = None
+    elif "candidate_site_id" in row:
+        prop = graph._one("SELECT * FROM identity.properties WHERE tenant_id=? AND property_id=?",
+            (row["tenant_id"], row["property_id"]))
+        resource["region_id"] = prop["region_id"]
     elif "listing_id" in row:
         if listing_context is None:
             resolved = graph.resolve_listing(row["tenant_id"], row["listing_id"])
@@ -181,10 +185,6 @@ def native_intake_authorization_resource(row: dict[str, Any], *, graph: Any,
                 or prop["tenant_id"] != row["tenant_id"] or prop["property_id"] != resolved["effective_property_id"]
                 or prop["version"] != resolved["current_property_version"]):
             raise IdentityConflictError("NATIVE_AUTHORIZATION_RESOURCE_CHANGED")
-        resource["region_id"] = prop["region_id"]
-    elif "candidate_site_id" in row:
-        prop = graph._one("SELECT * FROM identity.properties WHERE tenant_id=? AND property_id=?",
-            (row["tenant_id"], row["property_id"]))
         resource["region_id"] = prop["region_id"]
     return resource
 
