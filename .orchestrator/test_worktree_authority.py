@@ -149,6 +149,71 @@ class RegistryBaseCacheTests(unittest.TestCase):
         self.assertEqual(status, f"ff_to_{base_two[:12]}")
         self.assertEqual(self._git(worktree, "rev-parse", "HEAD").stdout.strip(), base_two)
 
+    def test_owner_finalization_pins_the_approved_head_after_dev_advances(self) -> None:
+        config = self._config()
+        worktree = Path(self.tmp.name) / "existing-finalization"
+        self._git(self.checkout, "worktree", "add", "-b", "task/FINALIZE-REUSED", str(worktree), self.base_one)
+        (self.seed / "README.md").write_text("moving dev\n", encoding="utf-8")
+        self._git(self.seed, "add", "README.md")
+        self._git(self.seed, "commit", "-m", "advance dev after approval")
+        self._git(self.seed, "push", "origin", "dev")
+        moving_dev = self._git(self.seed, "rev-parse", "HEAD").stdout.strip()
+        task_ids = ("FINALIZE-REUSED", "FINALIZE-FRESH")
+        Path(config["paths"]["status_file"]).write_text(
+            json.dumps({"tasks": [
+                {"id": task_id, "status": "review_approved", "approved_head": self.base_one}
+                for task_id in task_ids
+            ]}),
+            encoding="utf-8",
+        )
+        for task_id in task_ids:
+            with self.subTest(task_id=task_id):
+                request = supervisor.DeliveryRequest(
+                    agent_id="codex",
+                    provider="codex",
+                    delivery_mode="codex",
+                    message="wake",
+                    task_id=task_id,
+                    reason=supervisor.REASON_OWNED_FINALIZE,
+                    metadata={"task": {"id": task_id, "approved_head": moving_dev}},
+                )
+                with (
+                    mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+                    mock.patch.object(supervisor, "write_activity_log"),
+                ):
+                    ok, message = supervisor.prepare_worker_workspace(
+                        config, {}, request, queue_event_id=task_id, target_agent="Codex", base_cache={},
+                    )
+                self.assertTrue(ok, message)
+                self.assertEqual(request.metadata["base_sha"], moving_dev)
+                self.assertEqual(request.metadata["base_relation"], "approved_head_pinned")
+                self.assertIs(request.metadata["approved_head_immutable"], True)
+                self.assertNotIn("review_head_immutable", request.metadata)
+                path = Path(request.metadata["workspace_path"])
+                self.assertEqual(self._git(path, "rev-parse", "HEAD").stdout.strip(), self.base_one)
+                self.assertEqual(self._git(path, "rev-parse", f"task/{task_id}").stdout.strip(), self.base_one)
+                self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "one\n")
+
+    def test_owner_finalization_refuses_a_snapshot_only_approval(self) -> None:
+        task_id = "FINALIZE-MISSING-APPROVAL"
+        request = supervisor.DeliveryRequest(
+            agent_id="codex",
+            provider="codex",
+            delivery_mode="codex",
+            message="wake",
+            task_id=task_id,
+            reason=supervisor.REASON_OWNED_FINALIZE,
+            metadata={"task": {"id": task_id, "approved_head": self.base_one}},
+        )
+
+        ok, message = supervisor.prepare_worker_workspace(
+            self._config(), {}, request, queue_event_id=task_id, target_agent="Codex", base_cache={},
+        )
+
+        self.assertFalse(ok)
+        self.assertIn("no canonical approved head", message or "")
+        self.assertNotIn("workspace_path", request.metadata)
+
     def test_dirty_reused_worktree_is_left_in_place_and_blocks_dispatch(self) -> None:
         config = self._config()
         task_id = "AUTHORITY-DIRTY-001"
