@@ -197,7 +197,7 @@ describe("Package 10 R7 Today workspace", () => {
 
     fireEvent.click(
       within(screen.getByTestId("operator-today-queue")).getByRole("button", {
-        name: /ISS-1021/,
+        name: /Kiosk 離線與遠端重啟失敗/,
       }),
     );
     expect(onTargetSelect).toHaveBeenCalledWith(

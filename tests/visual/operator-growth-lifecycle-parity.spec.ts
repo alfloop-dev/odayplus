@@ -72,7 +72,7 @@ for (const width of [1440, 1024, 390]) {
       page.getByTestId(`growth-item-${second.id}`).click(),
     ]);
     release();
-    await expect(page.getByTestId("growth-item-detail")).toContainText(second.id);
+    await expect(page.getByTestId("growth-item-detail").locator(`[data-growth-item-id="${second.id}"]`)).toHaveAttribute("title", second.id);
     await expect(page.getByTestId("growth-transition-action")).toHaveText("排程上線");
     await expect(page.getByTestId("growth-transition-action")).toBeEnabled();
     expect(transitionKeys[1]).toBe(transitionKeys[0]);

@@ -127,14 +127,18 @@ test.describe("Operator shared header layout", () => {
       const rows = page.getByTestId("operator-today-queue").getByRole("button");
       await expect(rows).toHaveCount(ids.length, { timeout: 45_000 });
       for (const [index, id] of ids.entries()) {
-        await expect(rows.nth(index).locator("small").first()).toHaveText(id);
+        // The raw ingestion id is a machine reference: it stays on the row as
+        // title/data attribute, never as visible text or in the accessible name.
+        await expect(rows.nth(index)).toHaveAttribute("data-today-item-id", id);
+        await expect(rows.nth(index)).toHaveAttribute("title", id);
+        await expect(rows.nth(index)).not.toContainText(id);
         await expect(rows.nth(index).locator("strong").first()).toHaveText(title);
-        await expect(rows.nth(index)).toHaveAccessibleName(new RegExp(`${id}.*${title}`));
+        await expect(rows.nth(index)).toHaveAccessibleName(new RegExp(title));
       }
       const geometry = await rows.evaluateAll((buttons) => buttons.map((button) => {
         const row = button.getBoundingClientRect();
         const viewport = document.documentElement.clientWidth;
-        const labels = Array.from(button.querySelectorAll("small, strong")).slice(0, 2);
+        const labels = Array.from(button.querySelectorAll("strong")).slice(0, 1);
         return labels.map((label) => {
           const box = label.getBoundingClientRect();
           const range = document.createRange();
@@ -151,7 +155,7 @@ test.describe("Operator shared header layout", () => {
           };
         });
       }));
-      expect(geometry.flat().filter((label) => !label.readable), "clipped identifier/title text").toEqual([]);
+      expect(geometry.flat().filter((label) => !label.readable), "clipped title text").toEqual([]);
       const audit = page.getByTestId("operator-audit-feed").locator("article").first();
       await expect(audit.locator("time")).toHaveText("23:53");
       await expect(audit.locator("time")).toHaveAttribute("datetime", auditTime);
