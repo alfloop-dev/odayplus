@@ -33,7 +33,7 @@ const commandPageTargets: Array<{ href: string; keywords: string[]; subtitle: st
   { title: "廣告增益", subtitle: "treatment/control 與 iROMI", href: "/operator?ws=growth", keywords: ["adlift"] },
   { title: "門市估值", subtitle: "AVM 公允價值與資料室", href: "/operator?ws=network", keywords: ["avm"] },
   { title: "網路規劃", subtitle: "NetPlan 情境與 solver", href: "/operator?ws=network&tab=rebalance", keywords: ["netplan"] },
-  { title: "模型與學習", subtitle: "模型版本、release、rollback", href: "/operator?ws=govern", keywords: ["learning"] },
+  { title: "模型與學習", subtitle: "模型版本、release、rollback", href: "/operator?ws=govern&tab=learningHub", keywords: ["learning"] },
   { title: "稽核軌跡", subtitle: "決策時間軸與證據包", href: "/operator?ws=govern", keywords: ["audit"] },
 ];
 
