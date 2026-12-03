@@ -9,11 +9,12 @@ import type { SurveyAssignmentApi, SurveyCreated, SurveyRead, SurveyTarget } fro
 const STATUS: Record<string, string> = { UNASSIGNED: "待指派", ASSIGNED: "已指派", CLAIMED: "已領取",
   IN_PROGRESS: "現勘中", SUBMITTED: "已提交回報", EXPIRED: "已逾期", CANCELLED: "已取消" };
 
-export function SurveyAssignmentDialog({ api, target, onClose }: {
-  api: SurveyAssignmentApi; target: SurveyTarget; onClose: () => void;
+export function SurveyAssignmentDialog({ api, target, targetName, onClose }: {
+  /** Human name of the exact target (candidate title / heat-zone label); the raw id stays in title/data attributes. */
+  api: SurveyAssignmentApi; target: SurveyTarget; targetName: string; onClose: () => void;
 }) {
   const context = useMemo(() => ({ api, kind: target.kind, id: target.id }), [api, target.kind, target.id]);
-  const targetLabel = target.kind === "HEAT_ZONE" ? "熱區" : "候選點";
+  const targetLabel = `${target.kind === "HEAT_ZONE" ? "熱區" : "候選點"} · ${targetName}`;
   const latest = useRef(context); latest.current = context;
   const mounted = useRef(false);
   const readSequence = useRef(0);

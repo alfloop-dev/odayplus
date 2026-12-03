@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SurveyAssignmentDialog } from "../SurveyAssignmentDialog";
 import { createSurveyAssignmentApi, type SurveyAssignmentApi, type SurveyCreated, type SurveyRead, type SurveyTarget } from "../surveyAssignmentClient";
@@ -7,6 +7,7 @@ import { createSurveyAssignmentApi, type SurveyAssignmentApi, type SurveyCreated
 // Explicit HTTP/session and native-response doubles. No real account, visit,
 // upload, Task Center acceptance or external media availability is asserted.
 const target: SurveyTarget = { kind: "CANDIDATE_SITE", id: "candidate-real-id" };
+const targetName = "信義路候選點甲";
 function assignment(id = "asgn-owned") {
   return { assignment_id: id, tenant_id: "tenant-a", target_entity_kind: target.kind, target_entity_id: target.id,
     status: "ASSIGNED", revision: 1, created_by: "trusted-server-subject", created_at: "2026-10-15T08:00:00Z",
@@ -78,16 +79,9 @@ describe("Canonical Survey read and trusted assignment adapter", () => {
 describe("Original Survey assignment preview and final confirmation", () => {
   it("requires an explicit real assignee, deadline and reason, and creates only after final confirmation", async () => {
     const api: SurveyAssignmentApi = { read: vi.fn<SurveyAssignmentApi["read"]>(async () => ({ ok: true, value: read() })), create: vi.fn<SurveyAssignmentApi["create"]>(async () => ({ ok: true, value: created() })) };
-    render(<SurveyAssignmentDialog api={api} target={target} onClose={vi.fn()} />);
+    render(<SurveyAssignmentDialog api={api} target={target} targetName={targetName} onClose={vi.fn()} />);
     await fillAndPreview();
     expect(api.create).not.toHaveBeenCalled();
-    const preview = screen.getByRole("region", { name: "指派預覽" });
-    // The raw target id stays in title/data attributes; visible text names the entity kind.
-    expect(preview).not.toHaveTextContent(target.id);
-    expect(preview).toHaveTextContent("實體候選點");
-    expect(preview.querySelector(`[data-target-id="${target.id}"]`)).toHaveAttribute("title", target.id);
-    expect(screen.getByText("目前實體：候選點")).toHaveAttribute("data-target-id", target.id);
-    expect(screen.getByRole("dialog")).not.toHaveTextContent(target.id);
     fireEvent.click(screen.getByRole("button", { name: "確認指派" }));
     await screen.findByRole("status", { name: "已建立的現勘任務" });
     expect(api.create).toHaveBeenCalledOnce();
@@ -96,11 +90,41 @@ describe("Original Survey assignment preview and final confirmation", () => {
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
 
+  it.each([
+    { kind: "CANDIDATE_SITE" as const, id: "candidate-raw-A", name: "信義路候選點甲", other: { id: "candidate-raw-B", name: "松山路候選點乙" }, kindText: "候選點" },
+    { kind: "HEAT_ZONE" as const, id: "zone-raw-A", name: "大安熱區甲", other: { id: "zone-raw-B", name: "中山熱區乙" }, kindText: "熱區" },
+  ])("shows the $kind human name, never the raw id, and creates for the exact original target", async ({ kind, id, name, other, kindText }) => {
+    // Two targets of the same kind with identical inputs must still read differently by name.
+    for (const entity of [{ id, name }, other]) {
+      const exact: SurveyTarget = { kind, id: entity.id };
+      const api: SurveyAssignmentApi = { read: vi.fn<SurveyAssignmentApi["read"]>(async () => ({ ok: true, value: read() })), create: vi.fn<SurveyAssignmentApi["create"]>(async () => ({ ok: true, value: created() })) };
+      render(<SurveyAssignmentDialog api={api} target={exact} targetName={entity.name} onClose={vi.fn()} />);
+      await fillAndPreview();
+      const label = `${kindText} · ${entity.name}`;
+      const current = screen.getByText(`目前實體：${label}`);
+      const affected = within(screen.getByRole("heading", { name: "即將影響的實體" }).parentElement!).getByText(label);
+      const preview = within(screen.getByRole("region", { name: "指派預覽" })).getByText(label);
+      for (const field of [current, affected, preview]) {
+        expect(field).toHaveAttribute("data-target-id", entity.id);
+        expect(field).toHaveAttribute("title", entity.id);
+      }
+      const dialog = screen.getByRole("dialog");
+      expect(dialog).not.toHaveTextContent(entity.id);
+      expect(dialog).not.toHaveTextContent((entity === other ? name : other.name));
+      expect(api.read).toHaveBeenCalledWith(exact);
+      fireEvent.click(screen.getByRole("button", { name: "確認指派" }));
+      await screen.findByRole("status", { name: "已建立的現勘任務" });
+      expect(api.create).toHaveBeenCalledOnce();
+      expect(api.create).toHaveBeenCalledWith(exact, { assignedTo: "field-a", expiresAt: new Date("2099-10-17T08:00").toISOString(), reason: "Inspect the actual selected parent" }, expect.any(String));
+      cleanup();
+    }
+  });
+
   it("retains the accepted assignment ID after history failure and status retry does not create again", async () => {
     let reads = 0;
     const api: SurveyAssignmentApi = { read: vi.fn<SurveyAssignmentApi["read"]>(async () => ++reads === 2 ? { ok: false, message: "temporary read failure" } : { ok: true, value: read(reads > 2 ? [assignment()] : []) }),
       create: vi.fn<SurveyAssignmentApi["create"]>(async () => ({ ok: true, value: created() })) };
-    render(<SurveyAssignmentDialog api={api} target={target} onClose={vi.fn()} />);
+    render(<SurveyAssignmentDialog api={api} target={target} targetName={targetName} onClose={vi.fn()} />);
     await fillAndPreview(); fireEvent.click(screen.getByRole("button", { name: "確認指派" }));
     const accepted = await screen.findByRole("status", { name: "已建立的現勘任務" });
     expect(accepted).toHaveTextContent("asgn-owned");
@@ -115,7 +139,7 @@ describe("Original Survey assignment preview and final confirmation", () => {
     let attempts = 0;
     const api: SurveyAssignmentApi = { read: vi.fn<SurveyAssignmentApi["read"]>(async () => ({ ok: true, value: read() })),
       create: vi.fn<SurveyAssignmentApi["create"]>(async () => ++attempts === 1 ? { ok: false, message: "reply unknown" } : { ok: true, value: created() }) };
-    render(<SurveyAssignmentDialog api={api} target={target} onClose={vi.fn()} />);
+    render(<SurveyAssignmentDialog api={api} target={target} targetName={targetName} onClose={vi.fn()} />);
     await fillAndPreview(); fireEvent.click(screen.getByRole("button", { name: "確認指派" }));
     await screen.findByText("reply unknown");
     fireEvent.click(screen.getByRole("button", { name: "確認指派" }));
@@ -129,10 +153,10 @@ describe("Original Survey assignment preview and final confirmation", () => {
     const old = deferred<Awaited<ReturnType<SurveyAssignmentApi["create"]>>>();
     const first: SurveyAssignmentApi = { read: vi.fn<SurveyAssignmentApi["read"]>(async () => ({ ok: true, value: read() })), create: vi.fn<SurveyAssignmentApi["create"]>(() => old.promise) };
     const second: SurveyAssignmentApi = { read: vi.fn<SurveyAssignmentApi["read"]>(async () => ({ ok: true, value: read() })), create: vi.fn<SurveyAssignmentApi["create"]>() };
-    const view = render(<SurveyAssignmentDialog api={first} target={target} onClose={vi.fn()} />);
+    const view = render(<SurveyAssignmentDialog api={first} target={target} targetName={targetName} onClose={vi.fn()} />);
     await fillAndPreview(); fireEvent.click(screen.getByRole("button", { name: "確認指派" }));
     await waitFor(() => expect(first.create).toHaveBeenCalledOnce());
-    view.rerender(<SurveyAssignmentDialog api={second} target={{ kind: "HEAT_ZONE", id: "zone-B" }} onClose={vi.fn()} />);
+    view.rerender(<SurveyAssignmentDialog api={second} target={{ kind: "HEAT_ZONE", id: "zone-B" }} targetName="熱區乙" onClose={vi.fn()} />);
     await screen.findByRole("dialog", { name: "指派熱區任務" });
     await act(async () => old.resolve({ ok: true, value: created() }));
     expect(screen.queryByRole("status", { name: "已建立的現勘任務" })).not.toBeInTheDocument();

@@ -25,8 +25,8 @@ vi.mock("next/navigation", () => ({
 vi.mock("../HeatZoneMap", () => ({ HeatZoneMap: () => <div data-testid="heat-zone-map-stub" /> }));
 // The original Survey dialog stays the only assignment entry; capture its target.
 vi.mock("../SurveyAssignmentDialog", () => ({
-  SurveyAssignmentDialog: ({ target }: { target: { kind: string; id: string } }) => (
-    <div data-testid="survey-dialog-target" data-kind={target.kind} data-id={target.id} />
+  SurveyAssignmentDialog: ({ target, targetName }: { target: { kind: string; id: string }; targetName: string }) => (
+    <div data-testid="survey-dialog-target" data-kind={target.kind} data-id={target.id} data-name={targetName} />
   ),
 }));
 
@@ -115,6 +115,7 @@ describe("exact Task Center HeatZone target on Find Areas", () => {
     const survey = await screen.findByTestId("survey-dialog-target");
     expect(survey).toHaveAttribute("data-kind", "HEAT_ZONE");
     expect(survey).toHaveAttribute("data-id", OPAQUE_ID);
+    expect(survey).toHaveAttribute("data-name", TARGET_ZONE.label);
     expect(nav.push).not.toHaveBeenCalled();
   });
 
@@ -288,6 +289,7 @@ describe("exact Task Center HeatZone target on Find Areas", () => {
       const survey = await screen.findByTestId("survey-dialog-target");
       expect(survey).toHaveAttribute("data-kind", "HEAT_ZONE");
       expect(survey).toHaveAttribute("data-id", OPAQUE_ID);
+      expect(survey).toHaveAttribute("data-name", FRESH_TARGET_ZONE.label);
     } else {
       if (outcome === "forbidden") await waitFor(() => expect(gate()).toHaveAttribute("data-failure-kind", "forbidden"));
       else expect(screen.getByTestId("operator-data-unavailable-technical")).toHaveTextContent("找不到");

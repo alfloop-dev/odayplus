@@ -49,7 +49,7 @@ export function CandidatePanel({
 }: {
   submissionOffers?: Record<string, ReviewSubmissionOffer>;
   onRequestSubmission?: (offer: ReviewSubmissionOffer) => void;
-  onOpenSurvey?: (target: SurveyTarget) => void;
+  onOpenSurvey?: (target: SurveyTarget, targetName: string) => void;
   nativeWorkflow?: CandidateNativeWorkflowReads;
   onViewReview?: (target: CandidateReviewReadTarget) => void;
   selectedCandidateId?: string | null;
@@ -321,7 +321,7 @@ function GateDetail({
 }: {
   submissionOffer?: ReviewSubmissionOffer;
   onRequestSubmission?: (offer: ReviewSubmissionOffer) => void;
-  onOpenSurvey?: (target: SurveyTarget) => void;
+  onOpenSurvey?: (target: SurveyTarget, targetName: string) => void;
   nativeWorkflow?: CandidateNativeWorkflowRead;
   canonical?: boolean;
   onViewReview?: (target: CandidateReviewReadTarget) => void;
@@ -428,7 +428,7 @@ function GateDetail({
           {reviewTarget.relation === "historical" ? "查看歷史審核" : "查看審核"}
         </button> : null}
         <button disabled={busy || !onOpenSurvey} title={onOpenSurvey ? "查看目前實體的已保存現勘任務並指派" : "現勘指派服務未接通"}
-          onClick={() => onOpenSurvey?.({ kind: "CANDIDATE_SITE", id: candidate.id })} type="button">指派現勘</button>
+          onClick={() => onOpenSurvey?.({ kind: "CANDIDATE_SITE", id: candidate.id }, candidate.title)} type="button">指派現勘</button>
         <button disabled title="仲介聯絡服務未接通" type="button">聯絡仲介</button>
         <button disabled={busy || !onToggleCompare} onClick={() => onToggleCompare?.(candidate.id)} type="button">
           {candidate.inCompare ? "移出比較" : "加入比較"}
