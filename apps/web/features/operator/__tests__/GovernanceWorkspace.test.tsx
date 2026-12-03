@@ -9,11 +9,24 @@ import { catalog, previewValue, reply, selection, source } from "./fixtures/cano
 
 // Preserve the existing protected-read premise while the shell now rechecks
 // the canonical session. This is unit transport data, not a grant/principal.
-function stubAuthenticatedFetch(read: typeof fetch, session?: () => { subject: string; expiresAt: number }) {
-  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => String(input) === "/auth/session"
-    ? Promise.resolve(new Response(JSON.stringify(session?.() ?? { subject: "unit-shell-account", expiresAt: Math.floor(Date.now() / 1000) + 3600 }), {
-      status: 200, headers: { "Content-Type": "application/json" },
-    })) : read(input, init)));
+type OperatorContextStub = { actorSubjectId: string; tenantId: string; expiresAt: number };
+function stubAuthenticatedFetch(read: typeof fetch, session?: () => { subject: string; expiresAt: number },
+  operatorContext?: () => OperatorContextStub) {
+  const currentSession = () => session?.() ?? { subject: "unit-shell-account", expiresAt: Math.floor(Date.now() / 1000) + 3600 };
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/auth/session") {
+      return Promise.resolve(new Response(JSON.stringify(currentSession()), {
+        status: 200, headers: { "Content-Type": "application/json" },
+      }));
+    }
+    if (String(input) === "/auth/operator-context") {
+      const { subject, expiresAt } = currentSession();
+      return Promise.resolve(new Response(JSON.stringify(operatorContext?.() ?? { actorSubjectId: subject, tenantId: "unit-tenant", expiresAt }), {
+        status: 200, headers: { "Content-Type": "application/json" },
+      }));
+    }
+    return read(input, init);
+  }));
 }
 
 const snapshot = {
@@ -499,7 +512,7 @@ vi.mock("next/navigation", () => ({
 
 function stubConsoleGovernance(governanceSnapshot: unknown, canonicalEvidence = false,
   intercept?: (url: URL, init?: RequestInit) => Response | Promise<Response> | undefined,
-  session?: () => { subject: string; expiresAt: number }) {
+  session?: () => { subject: string; expiresAt: number }, operatorContext?: () => OperatorContextStub) {
   const writes: string[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input instanceof Request ? input.url : input), "http://localhost");
@@ -519,7 +532,7 @@ function stubConsoleGovernance(governanceSnapshot: unknown, canonicalEvidence = 
     }
     return new Response(JSON.stringify({ detail: "not routed" }), { status: 503, headers: { "Content-Type": "application/json" } });
   });
-  stubAuthenticatedFetch(fetchMock, session);
+  stubAuthenticatedFetch(fetchMock, session, operatorContext);
   return { fetchMock, writes };
 }
 
@@ -1234,5 +1247,69 @@ describe("Governance Data Quality external source readback", () => {
     );
     expect(screen.queryByText(/missing_credential/)).toBeNull();
     expect(screen.queryByText(/provider_mode_disabled/)).toBeNull();
+  });
+
+  it("discards a delayed OperatorConsole DQ read when the trusted tenant changes under the same subject", async () => {
+    nav.search = "ws=govern&tab=statusBoard";
+    window.sessionStorage.setItem("oday.operator.role", "ops-lead");
+    const subject = "unit-account-shared";
+    let tenantId = "tenant-A";
+    let expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const pendingRuns: Array<(response: Response) => void> = [];
+    const refusedRun = (reasonCode: string) => reply({
+      items: [{
+        provider_id: "listing.partner_feed",
+        status: "FAILED",
+        data_status: "BLOCKED",
+        completed_at: "2026-06-28T09:00:00+00:00",
+        accepted_count: 0,
+        quarantined_count: 0,
+        total_count: 0,
+        reason_codes: [reasonCode],
+        quarantine_reason_codes: [],
+      }],
+      count: 1,
+    });
+
+    stubConsoleGovernance(
+      canonicalStatusSnapshot,
+      false,
+      (url) => {
+        if (url.pathname === "/api/v1/external-data/ingestion-runs") {
+          return new Promise<Response>((resolve) => { pendingRuns.push(resolve); });
+        }
+        if (url.pathname === "/api/v1/external-data/quarantine") {
+          return reply({ items: [], count: 0, history_complete: true });
+        }
+        return undefined;
+      },
+      // /auth/session only carries the subject; it never changes here.
+      () => ({ subject, expiresAt }),
+      () => ({ actorSubjectId: subject, tenantId, expiresAt }),
+    );
+
+    render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    const panel = await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(pendingRuns.length).toBeGreaterThan(0));
+
+    // Same actor/tenant session renewal keeps a delayed read publishable.
+    expiresAt += 1800;
+    await act(async () => { pendingRuns[pendingRuns.length - 1](refusedRun("missing_credential")); });
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "ready"));
+    expect(screen.getByTestId("governance-external-dq-row-listing.partner_feed")).toHaveTextContent("missing_credential");
+
+    // No storage hint carries a tenant, so only the trusted context can see the switch.
+    expect(window.sessionStorage.getItem("oday.operator.tenant")).toBeNull();
+    const readsBeforeRefresh = pendingRuns.length;
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() => expect(pendingRuns.length).toBe(readsBeforeRefresh + 1));
+
+    tenantId = "tenant-B";
+    await act(async () => { pendingRuns[pendingRuns.length - 1](refusedRun("provider_mode_disabled")); });
+
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "error"));
+    expect(screen.getByTestId("governance-external-dq-error")).toHaveTextContent("無法確認目前登入作用域");
+    expect(screen.queryByText(/provider_mode_disabled/)).toBeNull();
+    expect(screen.queryByText(/missing_credential/)).toBeNull();
   });
 });

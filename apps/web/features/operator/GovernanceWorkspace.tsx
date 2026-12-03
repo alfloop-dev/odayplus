@@ -41,6 +41,7 @@ import { FeatureFlagsAdminWorkspace } from "./FeatureFlagsAdminWorkspace";
 import { OperatorDataUnavailableGate } from "./OperatorDataUnavailableGate";
 import { UserRoleManagementController } from "./UserRoleManagementController";
 import { readOperatorBrowserHints } from "./operatorSecurityHeaders";
+import { readReviewDecisionIdentity } from "./network/reviewDecisionAuthContext";
 import {
   isSeedDataSource,
   operatorFixturesAllowed,
@@ -752,10 +753,26 @@ export function GovernanceWorkspace({
         (currentHints.tenant ?? "") === (initialHints.tenant ?? "")
       );
     };
+    // Storage hints and the Console /auth/session guard only pin the subject.
+    // The durable identity.sessions actor+tenant from /auth/operator-context
+    // pins the tenant, so a same-subject tenant switch in another tab drops
+    // this read instead of publishing tenant A rows under tenant B.
+    const readScopeIdentity = async () => {
+      const identity = await readReviewDecisionIdentity(isCurrent);
+      return identity ? JSON.stringify([identity.actorSubjectId, identity.tenantId]) : null;
+    };
     const verified = createCanonicalMonitoringReadGuard?.(isCurrent);
+    setExternalDqContext(expectedContext);
+    setExternalDqState({ status: "loading" });
+
+    const pinnedIdentity = await readScopeIdentity();
+    if (!isCurrent()) return false;
     const verifyCurrentRead = async () => {
       if (!isCurrent()) return false;
-      const canRead = hintsMatch() && (!verified || await verified());
+      const canRead = (pinnedIdentity !== null || fixturesAllowed)
+        && hintsMatch()
+        && (!verified || await verified())
+        && (await readScopeIdentity()) === pinnedIdentity;
       if (!isCurrent()) return false;
       if (!canRead || !hintsMatch()) {
         setExternalDqState({ status: "error", reason: "無法確認目前登入作用域" });
@@ -763,8 +780,6 @@ export function GovernanceWorkspace({
       }
       return true;
     };
-    setExternalDqContext(expectedContext);
-    setExternalDqState({ status: "loading" });
 
     if (!(await verifyCurrentRead())) return false;
     const result = await fetchExternalDataQualityReadback({
