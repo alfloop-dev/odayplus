@@ -8,7 +8,8 @@ import "@oday-plus/ui/styles/shell.css";
 // Package 10 typography, self-hosted at build time (no runtime third-party
 // request). Keep fallback families in the surface CSS instead of generating a
 // second font face backed only by a workstation-local Arial installation.
-// The fonts are exposed as CSS variables; product surfaces opt in.
+// The shared shell sets the body type. Surfaces can override it with their
+// specified type scale, as the compact operator console does.
 const notoSansTc = Noto_Sans_TC({
   adjustFontFallback: false,
   display: "swap",

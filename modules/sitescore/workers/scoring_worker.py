@@ -39,12 +39,14 @@ class SiteScoreScoringWorker:
         model_runtime: ProductionModelRuntime | None = None,
         require_production_model: bool | None = None,
         runtime_mode: str | None = None,
+        brand_transfer_resolver: Any = None,
     ) -> None:
         self.service = SiteScoreReportService(
             repository=repository,
             model_runtime=model_runtime,
             require_production_model=require_production_model,
             runtime_mode=runtime_mode,
+            brand_transfer_resolver=brand_transfer_resolver,
         )
 
     def run(
@@ -86,12 +88,14 @@ def run_sitescore_batch_score(
     model_runtime: ProductionModelRuntime | None = None,
     require_production_model: bool | None = None,
     runtime_mode: str | None = None,
+    brand_transfer_resolver: Any = None,
 ) -> SiteScoreBatchScoreResult:
     return SiteScoreScoringWorker(
         repository=repository,
         model_runtime=model_runtime,
         require_production_model=require_production_model,
         runtime_mode=runtime_mode,
+        brand_transfer_resolver=brand_transfer_resolver,
     ).run(
         job_id=job_id,
         features=features,

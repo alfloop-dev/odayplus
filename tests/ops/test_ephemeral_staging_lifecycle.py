@@ -5782,6 +5782,8 @@ class StagingLiveE2EGateTests(unittest.TestCase):
                 "staging_runtime_data",
                 # Cloud SQL instance SA, release bucket only: backup/restore drill.
                 "staging_sql_backup_drill",
+                # Optional W3 A/B restore rehearsal instance SAs, release bucket only.
+                "staging_sql_restore_rehearsal_ab",
                 "deployer_sa_user_runtime",
                 "deployer_sa_user_web",
                 "deployer_sa_user_worker",
@@ -8278,3 +8280,102 @@ class StagingRestoreRehearsalABTests(unittest.TestCase):
             "--manifest-digest", self.manifest_digest, "--project-id", self.project_id,
             "--release-profile", "core-ops",
         ]).restore_ab_alembic_revision, "")
+
+    def test_create_resolves_restore_ab_service_accounts_only_when_revision_is_set(self) -> None:
+        from unittest.mock import patch
+
+        from product_ops.deployment.staging_lifecycle import (
+            GcloudExitError,
+            StagingConfig,
+            generate_tfvars,
+            resolve_restore_ab_service_accounts,
+        )
+
+        kms_key = f"projects/{self.project_id}/locations/asia-east1/keyRings/oday-staging-runtime/cryptoKeys/oday-staging-runtime"
+        deployer_sa = f"github-deployer@{self.project_id}.iam.gserviceaccount.com"
+
+        # Without the revision, tfvars omits the A/B service account variable.
+        default_tfvars = generate_tfvars(
+            StagingConfig(
+                release_id=self.release_id,
+                candidate_sha=self.candidate_sha,
+                manifest_digest=self.manifest_digest,
+                project_id=self.project_id,
+                kms_key_id=kms_key,
+                deployer_service_account_email=deployer_sa,
+                owner_task_id="ODP-CORE-OPS-RECOVERY-WIRING-1783",
+            )
+        )
+        self.assertNotIn("restore_rehearsal_ab_service_account_emails", default_tfvars)
+
+        # Refuses when serviceAccountEmailAddress is missing from readback.
+        with (
+            patch("product_ops.deployment.staging_lifecycle._live_gcloud", side_effect=self.cloud),
+            self.assertRaisesRegex(RuntimeError, "serviceAccountEmailAddress readback is empty"),
+        ):
+            resolve_restore_ab_service_accounts(
+                self.release_id, project_id=self.project_id, region="asia-east1"
+            )
+
+        self.cloud.instances[self.source]["serviceAccountEmailAddress"] = f"{self.source}@gcp-sa-cloud-sql.iam.gserviceaccount.com"
+        self.cloud.instances[self.target]["serviceAccountEmailAddress"] = f"{self.target}@gcp-sa-cloud-sql.iam.gserviceaccount.com"
+
+        # With the revision, exactly restore_rehearsal_ab_instances(release_id) are read back.
+        self.cloud.calls.clear()
+        with patch("product_ops.deployment.staging_lifecycle._live_gcloud", side_effect=self.cloud):
+            emails = resolve_restore_ab_service_accounts(
+                self.release_id, project_id=self.project_id, region="asia-east1"
+            )
+        self.assertEqual(
+            emails,
+            (
+                self.cloud.instances[self.source]["serviceAccountEmailAddress"],
+                self.cloud.instances[self.target]["serviceAccountEmailAddress"],
+            ),
+        )
+        self.assertEqual(
+            [argv[:4] for argv in self.cloud.calls],
+            [
+                ["sql", "instances", "describe", self.source],
+                ["sql", "instances", "describe", self.target],
+            ],
+        )
+
+        with_ab_tfvars = generate_tfvars(
+            StagingConfig(
+                release_id=self.release_id,
+                candidate_sha=self.candidate_sha,
+                manifest_digest=self.manifest_digest,
+                project_id=self.project_id,
+                kms_key_id=kms_key,
+                deployer_service_account_email=deployer_sa,
+                owner_task_id="ODP-CORE-OPS-RECOVERY-WIRING-1783",
+                restore_rehearsal_ab_service_account_emails=emails,
+            )
+        )
+        self.assertEqual(with_ab_tfvars["restore_rehearsal_ab_service_account_emails"], list(emails))
+
+        # Refuses when an instance fails restore_ab_instance_errors (e.g. REGIONAL HA).
+        self.cloud.instances[self.target]["settings"]["availabilityType"] = "REGIONAL"
+        with (
+            patch("product_ops.deployment.staging_lifecycle._live_gcloud", side_effect=self.cloud),
+            self.assertRaisesRegex(RuntimeError, "only ZONAL"),
+        ):
+            resolve_restore_ab_service_accounts(
+                self.release_id, project_id=self.project_id, region="asia-east1"
+            )
+        self.cloud.instances[self.target]["settings"]["availabilityType"] = "ZONAL"
+
+        # Refuses when either instance is missing/unreadable.
+        def missing_target(argv: Sequence[str], **kwargs: Any) -> str:
+            if list(argv[:4]) == ["sql", "instances", "describe", self.target]:
+                raise GcloudExitError("not found", returncode=1)
+            return self.cloud(argv, **kwargs)
+
+        with (
+            patch("product_ops.deployment.staging_lifecycle._live_gcloud", side_effect=missing_target),
+            self.assertRaisesRegex(RuntimeError, "could not be read back"),
+        ):
+            resolve_restore_ab_service_accounts(
+                self.release_id, project_id=self.project_id, region="asia-east1"
+            )

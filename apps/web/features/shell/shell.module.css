@@ -50,10 +50,10 @@
 }
 
 .metric {
-  border: 1px solid var(--odp-color-border-subtle);
+  border: 1px solid var(--odp-color-border-default);
   border-radius: var(--odp-radius-md);
   padding: var(--odp-space-3);
-  background: var(--odp-color-surface-raised);
+  background: var(--odp-color-bg-surface);
 }
 
 .metricValue {
@@ -114,10 +114,10 @@
   gap: var(--odp-space-3);
   align-items: center;
   justify-content: space-between;
-  border: 1px solid var(--odp-color-border-subtle);
+  border: 1px solid var(--odp-color-border-default);
   border-radius: var(--odp-radius-md);
   padding: var(--odp-space-3);
-  background: var(--odp-color-surface-raised);
+  background: var(--odp-color-bg-surface);
 }
 
 .rowMain {
@@ -156,8 +156,8 @@
   display: inline-flex;
   align-items: center;
   gap: var(--odp-space-1);
-  border: 1px solid var(--odp-color-border-subtle);
-  border-radius: var(--odp-radius-pill);
+  border: 1px solid var(--odp-color-border-default);
+  border-radius: var(--odp-radius-full);
   padding: var(--odp-space-1) var(--odp-space-3);
   text-decoration: none;
   color: inherit;
@@ -166,18 +166,18 @@
 }
 
 .filterLink[aria-current="true"] {
-  border-color: var(--odp-color-accent);
-  background: var(--odp-color-accent-soft);
+  border-color: var(--odp-color-border-focus);
+  background: var(--odp-color-bg-info-soft);
   font-weight: 600;
 }
 
 /* State surfaces --------------------------------------------------------- */
 
 .state {
-  border: 1px solid var(--odp-color-border-subtle);
+  border: 1px solid var(--odp-color-border-default);
   border-radius: var(--odp-radius-lg);
-  padding: var(--odp-space-5);
-  background: var(--odp-color-surface-raised);
+  padding: var(--odp-space-4);
+  background: var(--odp-color-bg-surface);
   max-width: 40rem;
 }
 
@@ -237,9 +237,9 @@
   /* 2.75rem keeps every control above the 44px touch target minimum. */
   min-height: 2.75rem;
   padding: var(--odp-space-2);
-  border: 1px solid var(--odp-color-border-subtle);
+  border: 1px solid var(--odp-color-border-default);
   border-radius: var(--odp-radius-md);
-  background: var(--odp-color-surface);
+  background: var(--odp-color-bg-inset);
   color: inherit;
   font: inherit;
   width: 100%;
@@ -281,9 +281,9 @@
   flex: 1 1 16rem;
   min-height: 2.75rem;
   padding: var(--odp-space-2) var(--odp-space-3);
-  border: 1px solid var(--odp-color-border-subtle);
+  border: 1px solid var(--odp-color-border-default);
   border-radius: var(--odp-radius-md);
-  background: var(--odp-color-surface);
+  background: var(--odp-color-bg-inset);
   color: inherit;
   font: inherit;
 }
@@ -292,15 +292,15 @@
   display: block;
   text-decoration: none;
   color: inherit;
-  border: 1px solid var(--odp-color-border-subtle);
+  border: 1px solid var(--odp-color-border-default);
   border-radius: var(--odp-radius-md);
   padding: var(--odp-space-3);
-  background: var(--odp-color-surface-raised);
+  background: var(--odp-color-bg-surface);
 }
 
 .resultLink:hover,
 .resultLink:focus-visible {
-  border-color: var(--odp-color-accent);
+  border-color: var(--odp-color-border-focus);
 }
 
 /* Franchisee — mobile-first, never widens into an operator-style table. */
@@ -310,9 +310,9 @@
 }
 
 .card {
-  border: 1px solid var(--odp-color-border-subtle);
+  border: 1px solid var(--odp-color-border-default);
   border-radius: var(--odp-radius-md);
   padding: var(--odp-space-3);
-  background: var(--odp-color-surface-raised);
+  background: var(--odp-color-bg-surface);
   margin-bottom: var(--odp-space-3);
 }

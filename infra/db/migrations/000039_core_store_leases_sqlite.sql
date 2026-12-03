@@ -1,4 +1,4 @@
--- ODP-NET002-LEASE-IMPLEMENTATION-001 (SQLite durable E2E mirror of 000037_core_store_leases.sql)
+-- ODP-NET002-LEASE-IMPLEMENTATION-001 (SQLite durable E2E mirror of 000039_core_store_leases.sql)
 -- Preserves strict NULL vs 0.0 semantics for early_termination_penalty,
 -- restoration_cost_estimate, and candidate window/deposit fields.
 

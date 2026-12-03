@@ -37,16 +37,21 @@ jobs:
           frozen_branches = {
               "task/ODP-SUPERVISOR-FROZEN-REVIEW-261121",
               "task/ODP-WORKER-SANDBOX-MOUNT-SCALE-261123",
+              "task/ODP-INT001-CDC-WAIVER-261201",
               "task/ODP-CANONICAL-INTAKE-STORAGE-RETRY-TEST-261123",
               "task/ODP-CI-FROZEN-RELEASE-REVIEW-261122",
               "task/ODP-STAGING-PASSWORD-JOURNEY-261121",
+              "task/ODP-SUPERVISOR-FINALIZE-APPROVED-HEAD-261201",
               "task/ODP-CORE-OPS-PROD-IMPLEMENTATION-261121",
+              "task/ODP-LISTINGS-BULK-SUBMISSION-WRITER-261201",
               "task/ODP-OPERATOR-ERROR-DIAGNOSTICS-261123",
               "task/ODP-FORECAST-SOURCE-COMPLETENESS-261024",
               "task/ODP-CI-FROZEN-FORECAST-REVIEW-261123",
               "task/ODP-STAGING-RETAINED-CLEANUP-EXPIRED-261123",
               "task/ODP-STAGING-RECOVERY-NOCLOBBER-261123",
               "task/ODP-OSS-POLICY-D01-AMENDMENT-261123",
+              "task/ODP-NPM-CROSS-SPAWN-AUDIT-261201",
+              "task/ODP-MLFLOW-SECURITY-AUDIT-261201",
           }
           event_name = os.environ["GITHUB_EVENT_NAME"]
           repository = os.environ["GITHUB_REPOSITORY"]

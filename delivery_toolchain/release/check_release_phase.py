@@ -74,6 +74,7 @@ CLEANUP_INPUT_DEFAULTS = {
     "rollback_manifest": "",
     "initial_release_recovery": "false",
     "external_sources_enabled": "",
+    "restore_ab_alembic_revision": "",
 }
 
 # `deploy_cloud_run_waji.sh` 以 deploy-by-digest 部署這四個 target；migration job

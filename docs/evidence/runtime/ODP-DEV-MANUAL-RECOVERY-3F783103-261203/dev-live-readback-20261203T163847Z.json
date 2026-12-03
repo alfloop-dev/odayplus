@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-live-readback",
+  "task_id": "ODP-DEV-MANUAL-RECOVERY-3F783103-261203",
+  "recorded_by": "Claude2",
+  "observed_at_utc": "2026-12-03T16:38:47Z",
+  "project": "odayplus-runtime-20260825",
+  "region": "asia-east1",
+  "scope": "Read-only gcloud describe/list from the worker host (active account configured on that host). No mutation, no execution, no secret read.",
+  "commands": [
+    "gcloud run services describe oday-api|oday-web --project odayplus-runtime-20260825 --region asia-east1 --format=json",
+    "gcloud run revisions describe oday-api-c149044f866b-r47102588022-a1|oday-web-c149044f866b-r47102588022-a1 --project odayplus-runtime-20260825 --region asia-east1 --format=json",
+    "gcloud scheduler jobs describe oday-scheduler-trigger|oday-worker-trigger --project odayplus-runtime-20260825 --location asia-east1 --format=json",
+    "gcloud run jobs describe oday-scheduler-r-c149044f866b|oday-worker-r-c149044f866b|oday-migration-r-3f7831038152 --project odayplus-runtime-20260825 --region asia-east1 --format=json",
+    "gcloud run jobs list --project odayplus-runtime-20260825 --region asia-east1 --format='value(metadata.name)'"
+  ],
+  "all_command_exit_codes_zero": true,
+  "expected_rollback": {
+    "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61",
+    "manifest_file": "rollback-RELEASE_MANIFEST-c149044f866b.json"
+  },
+  "services": {
+    "api": {
+      "service": "oday-api",
+      "latest_ready_revision": "oday-api-c149044f866b-r47102588022-a1",
+      "serving_traffic": [
+        {
+          "revision": "oday-api-c149044f866b-r47102588022-a1",
+          "percent": 100,
+          "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:8d1bda34a8432acffcd36b9319e8f2f27d0f9c0f285cb9151db0e490a25cd8f8",
+          "status_image_digest": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:8d1bda34a8432acffcd36b9319e8f2f27d0f9c0f285cb9151db0e490a25cd8f8",
+          "equals_c149_manifest_component": true
+        }
+      ],
+      "tagged_zero_percent_entries": 123,
+      "all_serving_traffic_on_c149": true,
+      "describe_output_sha256": "370ca29263d64e57491180b0823f8410560e9264a7e63d780a790461ac3d1873"
+    },
+    "web": {
+      "service": "oday-web",
+      "latest_ready_revision": "oday-web-c149044f866b-r47102588022-a1",
+      "serving_traffic": [
+        {
+          "revision": "oday-web-c149044f866b-r47102588022-a1",
+          "percent": 100,
+          "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:497d80f720c11f39120dd9adf8115279b75952590a3df697e078f15c8f2c88ca",
+          "status_image_digest": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:497d80f720c11f39120dd9adf8115279b75952590a3df697e078f15c8f2c88ca",
+          "equals_c149_manifest_component": true
+        }
+      ],
+      "tagged_zero_percent_entries": 121,
+      "all_serving_traffic_on_c149": true,
+      "describe_output_sha256": "f63f00c5ab01da0a6d748a5bfa6fb61c4485f29b07b74b420adecc8b68c2d8cb"
+    }
+  },
+  "scheduler_triggers": {
+    "oday-scheduler-trigger": {
+      "state": "ENABLED",
+      "schedule": "0 * * * *",
+      "time_zone": "Asia/Taipei",
+      "target_uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-r-c149044f866b:run",
+      "target_job": "oday-scheduler-r-c149044f866b",
+      "target_job_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:6b19e277d6ec1fc42ea79528a0f2287cc50d43789b2e31ad61dce992a726f786",
+      "equals_c149_manifest_component": true,
+      "trigger_describe_sha256": "0b97f7dd3432fa8e4e9f0d99d9e817d9002e512449bc9306e2e01042755954b2",
+      "job_describe_sha256": "ddb0ca19def4f11b99e535a71503d0251f8a0bbfdc3e8e0407972273412f9dcb"
+    },
+    "oday-worker-trigger": {
+      "state": "ENABLED",
+      "schedule": "*/5 * * * *",
+      "time_zone": "Asia/Taipei",
+      "target_uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-r-c149044f866b:run",
+      "target_job": "oday-worker-r-c149044f866b",
+      "target_job_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:447108e050dfe74c51ee069c2b0ac6110cc5cc12ff55248eddf4d25ce03d98ce",
+      "equals_c149_manifest_component": true,
+      "trigger_describe_sha256": "cf5e6817404d19a11e5ed0b8829e8623e0f8acbc8013c68887b7aa70dd83c07a",
+      "job_describe_sha256": "75ebc13f1bbdfee30aed3ac7848c7b6fb6c1a758b3128a7d0950f2fcc94e0ac2"
+    }
+  },
+  "residual_attempt1_migration_job": {
+    "job": "oday-migration-r-3f7831038152",
+    "created_utc": "2026-12-03T14:53:59.810402Z",
+    "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:f3a1938c1e71a5d19b40841cd8d5d197b6f86adb5c20c04d15943ba3e00468fd",
+    "execution_count": 1,
+    "latest_execution": "oday-migration-r-3f7831038152-vrflp",
+    "job_conditions": [
+      {
+        "type": "Ready",
+        "status": "True"
+      }
+    ],
+    "describe_sha256": "ed987f45653e22a00f07cbf6817459e4894a4a9d150a5ab0f7570808bb5ed145",
+    "note": "Left by original run 47127386695 attempt 1 (execution failed: Resource readiness deadline exceeded while image import was in progress). deploy_cloud_run_waji.sh uses `gcloud run jobs deploy` (create-or-update) for this name, so it does not block a later deploy by name; it carries no traffic and no scheduler binding."
+  },
+  "verdict": "Dev is serving exactly the c149044f866b rollback release: api/web 100% on the c149 revisions whose image digests equal the c149 manifest, and both ENABLED scheduler triggers target the c149 jobs whose images equal the c149 manifest. 3f7831038152 is not live.",
+  "verdict_holds": true
+}

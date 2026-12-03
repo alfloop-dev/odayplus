@@ -22,6 +22,7 @@ from delivery_toolchain.release.check_runtime_admission import (
     registry_admission_errors,
 )
 from delivery_toolchain.release.release_lease import (
+    LINEAGE_RECOVERY_INCIDENT,
     STATE_CONSUMED,
     STATE_ISSUED,
     LeaseStateStore,
@@ -280,6 +281,44 @@ def test_a_dev_lease_cannot_deploy_staging(release) -> None:
     assert code == 1
     assert any("lease.target_environment" in error for error in receipt["errors"])
     assert release["store"].get(release["lease"]["lease_id"])["state"] == STATE_ISSUED
+
+
+def test_a_dev_lease_carrying_a_signed_lineage_recovery_is_refused_unspent(release) -> None:
+    """Only staging and production read production's lineage (#1783).
+
+    Even a binding the Supervisor key did sign is refused on a dev lease, and
+    the refusal happens before the single-use lease is consumed.
+    """
+
+    lease = build_lease(
+        task_id=TASK_ID,
+        release_id=RELEASE_ID,
+        candidate_sha=SHA,
+        manifest_digest=release["manifest"]["manifest_digest"],
+        target_environment="dev",
+        allowed_action="deploy",
+        private_key=release["private_key"],
+    )
+    lease["lineage_recovery"] = {
+        "incident": LINEAGE_RECOVERY_INCIDENT,
+        "superseded_lease_id": "lease-" + "c" * 32,
+        "superseded_manifest_digest": "sha256:" + "d" * 64,
+        "superseded_run_id": "46250084828",
+        "database_target_digest": "e" * 64,
+        "approval_id": "issuecomment-7296676564",
+    }
+    lease["signature"] = sign_lease(lease, private_key=release["private_key"])
+    release["store"].record_issued(lease)
+    path = release["tmp_path"] / "dev-recovery.json"
+    path.write_text(json.dumps(lease), encoding="utf-8")
+
+    code, receipt = run_admission(release, lease_file=path)
+    assert code == 1
+    assert any(
+        "lease.lineage_recovery is accepted only on" in error for error in receipt["errors"]
+    ), receipt["errors"]
+    assert receipt["database_target_digest"] is None
+    assert release["store"].get(lease["lease_id"])["state"] == STATE_ISSUED
 
 
 def test_a_lease_for_another_task_is_refused(release) -> None:

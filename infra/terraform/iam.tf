@@ -229,26 +229,30 @@ resource "google_service_account_iam_member" "github_deployer_sa_user_worker" {
   member             = "serviceAccount:${google_service_account.github_deployer.email}"
 }
 
-# --- Production github-deployer pre-migration Cloud SQL backup ---
+# --- Production github-deployer pre-migration Cloud SQL backup & target readback ---
 #
 # deploy-dev.yml takes an on-demand backup of GCP_CLOUD_SQL_INSTANCE and reads
 # it back SUCCESSFUL before production migrations (ODP-PROD-DEPLOY-SAFETY-001
-# README §4.1). roles/cloudsql.client carries none of these permissions and
+# README §4.1), and validate_cloud_run_live_deployment.py reads back the target
+# database and instance user inventory before backup, migration and traffic
+# switch (#1783 W1). roles/cloudsql.client carries none of these permissions and
 # roles/cloudsql.editor could also reconfigure the instance, so the deployer
-# gets exactly backups create/get/list plus instances.get (gcloud waits on the
-# operation through it). Production only.
+# gets only backups create/get/list plus read-only instances.get, databases.get
+# and users.list. Production only.
 resource "google_project_iam_custom_role" "production_deployer_sql_backup" {
   count = local.is_prod ? 1 : 0
 
   project     = var.project_id
   role_id     = "prodDeployerSqlBackup"
   title       = "Production deployer pre-migration Cloud SQL backup"
-  description = "deploy-dev.yml creates and reads back an on-demand Cloud SQL backup before production migrations"
+  description = "deploy-dev.yml creates and reads back an on-demand Cloud SQL backup and verifies the target database and user inventory before production migrations"
   permissions = [
     "cloudsql.backupRuns.create",
     "cloudsql.backupRuns.get",
     "cloudsql.backupRuns.list",
+    "cloudsql.databases.get",
     "cloudsql.instances.get",
+    "cloudsql.users.list",
   ]
   stage = "GA"
 }
@@ -320,17 +324,17 @@ import {
 #
 # product_ops/deployment/staging_lifecycle.py creates and destroys every
 # release through modules/ephemeral_staging as the WIF github-deployer. The
-# project-level grants below were made by hand on the live staging project
-# (odayplus-runtime-20260825, read back 2026-11-20) and are written back here
-# exactly as live; stagingWebLbAttach is the only addition (attach/detach of the
-# release Web NEG on the persistent console-staging load balancer).
+# project-level grants below adopt the live roles and bindings on the staging
+# project (odayplus-runtime-20260825, including stagingLifecycleSqlUsers read
+# back 2026-11-20 and stagingRestoreRehearsalList read back 2026-12-02 verbatim)
+# and declare the remaining release and rehearsal custom roles without widening
+# the adopted live roles.
 #
 # The staging foundation state is a targeted subset that does not hold
 # google_service_account.github_deployer, so these resources name the deployer
 # by email and reference no other resource: a targeted apply touches only them.
-# The import blocks adopt every binding and role that already exists, so that
-# apply creates only stagingWebLbAttach and its binding. Dev and prod plan
-# none of this (empty for_each).
+# The import blocks adopt the bindings and roles recorded as live. Dev and
+# prod plan none of this (empty for_each).
 
 locals {
   staging_deployer_enabled = var.environment == "staging"
@@ -377,6 +381,39 @@ locals {
       ]
       live = false
     }
+    stagingRestoreRehearsalList = {
+      title       = "Staging restore rehearsal SQL instance list"
+      description = "staging_lifecycle.py lists project Cloud SQL instance names to reject foreign oday-rst- rehearsal instances; Cloud SQL instances.list is project-scoped"
+      permissions = [
+        "cloudsql.instances.list",
+      ]
+      # Adopted verbatim from odayplus-runtime-20260825 (read back 2026-12-02)
+      # with its unconditional github-deployer binding; keep title, description,
+      # and permissions unchanged so import never mutates the live role. Other
+      # staging projects create the role and binding.
+      live = var.project_id == "odayplus-runtime-20260825"
+    }
+    stagingRestoreRehearsalAb = {
+      title       = "Staging isolated A/B restore rehearsal"
+      description = "staging_lifecycle.py W3 isolated A->B backup/restore rehearsal and cleanup-restore-ab operate only on oday-rst- rehearsal instances and their backups"
+      permissions = [
+        "cloudsql.backupRuns.create",
+        "cloudsql.backupRuns.delete",
+        "cloudsql.backupRuns.get",
+        "cloudsql.backupRuns.list",
+        "cloudsql.instances.delete",
+        "cloudsql.instances.restoreBackup",
+      ]
+      live = false
+    }
+  } : {}
+
+  staging_deployer_custom_role_conditions = local.staging_deployer_enabled ? {
+    stagingRestoreRehearsalAb = {
+      title       = "staging-restore-rehearsal-ab-only"
+      description = "staging_lifecycle.py W3 isolated A->B restore rehearsal and cleanup-restore-ab touch only oday-rst- instances and backups"
+      expression  = "(resource.type == \"sqladmin.googleapis.com/Instance\" || resource.type == \"sqladmin.googleapis.com/BackupRun\") && resource.name.startsWith(\"projects/${var.project_id}/instances/oday-rst-\")"
+    }
   } : {}
 
   staging_deployer_predefined_roles = local.staging_deployer_enabled ? toset([
@@ -416,6 +453,15 @@ resource "google_project_iam_member" "staging_deployer_custom" {
   project = var.project_id
   role    = google_project_iam_custom_role.staging_deployer[each.key].name
   member  = local.staging_deployer_member
+
+  dynamic "condition" {
+    for_each = contains(keys(local.staging_deployer_custom_role_conditions), each.key) ? [local.staging_deployer_custom_role_conditions[each.key]] : []
+    content {
+      title       = condition.value.title
+      description = condition.value.description
+      expression  = condition.value.expression
+    }
+  }
 }
 
 resource "google_project_iam_member" "staging_deployer_predefined" {

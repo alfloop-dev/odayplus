@@ -8,7 +8,7 @@ Covers:
 4. Fail-closed guards when lease enforcement is enabled with missing evaluation.
 5. End-to-end production code path using the simulated 5-store pilot dataset
    (docs/evidence/human-decisions/ODP-NET002-LEASE-IMPLEMENTATION-001/pilot_simulated_leases.json)
-   persisted in SQLite durable storage (000037_core_store_leases_sqlite.sql),
+   persisted in SQLite durable storage (000039_core_store_leases_sqlite.sql),
    explicitly verified as SIMULATED_ONLY provenance and swappable for real data
    with zero code changes.
 """
@@ -827,16 +827,16 @@ class TestEndToEndProductionPathWithSimulatedPilotDataset:
 
 
 class TestLeaseMigrationDiscovery:
-    """Ensures Alembic migration 0030 and SQL DDL are properly wired."""
+    """Ensures Alembic migration 0032 and SQL DDL are properly wired."""
 
-    def test_alembic_revision_0030_is_discovered_with_sql_companion(self) -> None:
+    def test_alembic_revision_0032_is_discovered_with_sql_companion(self) -> None:
         migrations_dir = REPO_ROOT / "infra" / "db" / "migrations" / "versions"
         steps = discover_migration_steps(migrations_dir)
-        step_0030 = next((s for s in steps if s.revision == "0030"), None)
-        assert step_0030 is not None
-        asset_paths = [asset.path for asset in step_0030.assets]
-        assert any(p.endswith("0030_core_store_leases.py") for p in asset_paths)
-        assert any(p.endswith("000037_core_store_leases.sql") for p in asset_paths)
+        step_0032 = next((s for s in steps if s.revision == "0032"), None)
+        assert step_0032 is not None
+        asset_paths = [asset.path for asset in step_0032.assets]
+        assert any(p.endswith("0032_core_store_leases.py") for p in asset_paths)
+        assert any(p.endswith("000039_core_store_leases.sql") for p in asset_paths)
 
 
 class TestReviewRegressionsR1ToR5:

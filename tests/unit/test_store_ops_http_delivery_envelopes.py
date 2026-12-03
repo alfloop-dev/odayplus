@@ -225,7 +225,7 @@ def test_command_envelope_and_reopened_get_preserve_exact_issue_and_delivery_dra
     case.delivery.fail = get_failure
     read = case.client.get(f"{BASE}/issues/{ISSUE}")
     assert read.status_code == 200, read.text
-    assert read.json()["issue"] == saved_issue
+    assert read.json()["issue"] == {**saved_issue, "tenantId": TENANT}
     assert "auditDelivery" not in read.json()["issue"]
     assert case.delivery.drains == 2, "GET must still attempt pending delivery with no command audit"
     assert reopened.get_state() == durable_before_read

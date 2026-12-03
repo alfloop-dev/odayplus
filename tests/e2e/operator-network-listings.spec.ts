@@ -79,10 +79,9 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
       (url) => url.searchParams.get("tab") === "radar",
       { timeout: 15_000 },
     );
-    await expect(page.getByTestId("network-listing-table")).toContainText(
-      "L-2024",
-      { timeout: 15_000 },
-    );
+    await expect(
+      page.getByTestId("network-listing-table").locator('[data-listing-id="L-2024"]'),
+    ).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("listing-row-L-2024")).toContainText("Clean");
 
     // Prepare the existing candidate through the local fixture API. This is
@@ -128,9 +127,9 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     await expect(page).toHaveURL((url) => url.searchParams.get("candidate") === "CS-1001");
     await expect(page.getByTestId("network-panel-candidates")).toBeVisible();
     await expect(page.getByTestId("candidate-row-CS-1001")).toHaveAttribute("data-active", "true");
-    await expect(page.getByTestId("network-candidate-table")).toContainText(
-      "CS-1001",
-    );
+    await expect(
+      page.getByTestId("network-candidate-table").locator('[data-candidate-id="CS-1001"]'),
+    ).toBeVisible();
     await expect(page.getByTestId("network-candidate-table")).toContainText(
       "SiteScore v2.3",
     );
@@ -363,12 +362,11 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     });
     await page.goto("/operator?ws=network");
     await page.getByTestId("network-tab-1").click();
-    await expect(page.getByTestId("network-listing-table")).toContainText(
-      "L-2024",
-      {
-        timeout: 15_000,
-      },
-    );
+    await expect(
+      page.getByTestId("network-listing-table").locator('[data-listing-id="L-2024"]'),
+    ).toBeVisible({
+      timeout: 15_000,
+    });
     await page.getByTestId("listing-filter-all").click();
     await expect(page.getByTestId("listing-row-L-2029")).toBeVisible();
 
@@ -770,9 +768,9 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     await expect(page.getByTestId("candidate-row-CS-1001")).toHaveAttribute(
       "data-active", "true", { timeout: 15_000 },
     );
-    await expect(page.getByTestId("network-candidate-table")).toContainText(
-      "CS-1001",
-    );
+    await expect(
+      page.getByTestId("network-candidate-table").locator('[data-candidate-id="CS-1001"]'),
+    ).toBeVisible();
     // Selection is read-only: the click and reload never convert again.
     expect(conversionPosts).toEqual([]);
   });
@@ -804,12 +802,11 @@ async function openRadarAsExpansionManager(
   });
   await page.goto("/operator?ws=network");
   await page.getByTestId("network-tab-1").click();
-  await expect(page.getByTestId("network-listing-table")).toContainText(
-    "L-2024",
-    {
-      timeout: 15_000,
-    },
-  );
+  await expect(
+    page.getByTestId("network-listing-table").locator('[data-listing-id="L-2024"]'),
+  ).toBeVisible({
+    timeout: 15_000,
+  });
   await page.getByTestId("listing-filter-all").click();
 }
 

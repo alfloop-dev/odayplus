@@ -158,9 +158,15 @@ def handle_intake_score(
             from modules.sitescore.domain.scoring import SITESCORE_FEATURE_VERSION
             if production_authority.read(service="sitescore", expected_feature_schema_version=SITESCORE_FEATURE_VERSION) != pinned_model:
                 raise ProductionModelApprovalError("SITESCORE_CURRENT_MODEL_CHANGED")
+        brand_transfer_resolver = (
+            persistence.brand_transfer_resolver()
+            if hasattr(persistence, "brand_transfer_resolver")
+            else None
+        )
         service = SiteScoreReportService(
             repository=reports, model_runtime=runtime,
             require_production_model=True, runtime_mode="production",
+            brand_transfer_resolver=brand_transfer_resolver,
         )
         execution = service.infer_candidates(
             attempt.features, prediction_origin_time=attempt.prediction_origin_time,

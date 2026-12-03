@@ -1,0 +1,66 @@
+[
+  {
+    "databaseVersion": "POSTGRES_16",
+    "gceZone": "asia-east1-a",
+    "ipAddresses": [
+      {
+        "ipAddress": "10.149.0.3",
+        "type": "PRIVATE"
+      }
+    ],
+    "name": "oday-staging-foundation-sql",
+    "region": "asia-east1",
+    "settings": {
+      "availabilityType": "ZONAL",
+      "tier": "db-custom-2-7680",
+      "userLabels": {
+        "app": "oday-plus",
+        "environment": "staging",
+        "managed_by": "terraform"
+      }
+    },
+    "state": "RUNNABLE"
+  },
+  {
+    "databaseVersion": "POSTGRES_16",
+    "gceZone": "asia-east1-a",
+    "ipAddresses": [
+      {
+        "ipAddress": "35.201.171.208",
+        "type": "PRIMARY"
+      },
+      {
+        "ipAddress": "34.80.15.39",
+        "type": "OUTGOING"
+      },
+      {
+        "ipAddress": "10.50.0.3",
+        "type": "PRIVATE"
+      }
+    ],
+    "name": "oday-dev-sql",
+    "region": "asia-east1",
+    "settings": {
+      "availabilityType": "ZONAL",
+      "tier": "db-f1-micro"
+    },
+    "state": "RUNNABLE"
+  },
+  {
+    "databaseVersion": "POSTGRES_16",
+    "gceZone": "asia-east1-a",
+    "ipAddresses": [
+      {
+        "ipAddress": "10.50.0.5",
+        "type": "PRIVATE"
+      }
+    ],
+    "name": "oday-staging-sql",
+    "region": "asia-east1",
+    "settings": {
+      "availabilityType": "ZONAL",
+      "tier": "db-f1-micro"
+    },
+    "state": "RUNNABLE"
+  }
+]

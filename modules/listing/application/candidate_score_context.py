@@ -328,6 +328,18 @@ class CandidateScoreContextReader:
                 current_draft.address = deepcopy(current.address)
                 for key, value in current.attributes.items():
                     object.__setattr__(current_draft.listing, key, deepcopy(value))
+                feature_draft = candidate
+                if getattr(candidate, "parent_owner", None) == "native_sql":
+                    # Native SQL reconstructs these measurements from the current
+                    # revision. Retained drafts own their saved feature snapshot.
+                    for key in (
+                        "prior_90d_cell_net_revenue",
+                        "prior_90d_cell_transaction_count",
+                        "prior_90d_cell_store_count",
+                        "feature_snapshot_time",
+                    ):
+                        setattr(current_draft, key, current.attributes.get(key))
+                    feature_draft = current_draft
                 admission["checkedAt"] = datetime.now(UTC).isoformat()
                 try:
                     validate_current_candidate_inputs(candidate, current)
@@ -336,7 +348,7 @@ class CandidateScoreContextReader:
                     admission["currentInputs"] = admission_state("blocked", str(exc))
                 try:
                     feature_row = to_sitescore_model_row(
-                        feature_from_candidate(candidate, tenant_id=self.tenant_id),
+                        feature_from_candidate(feature_draft, tenant_id=self.tenant_id),
                     )
                     spec = MODEL_SPECS["sitescore"]
                     _validate_live_rows(

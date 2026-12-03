@@ -158,6 +158,11 @@ on:
         required: false
         default: ""
         type: string
+      restore_ab_alembic_revision:
+        description: "Optional Alembic revision for the #1783 W3 isolated A->B backup/restore proof during ephemeral staging verification (staging deploy phase only; empty keeps ordinary staging behaviour unchanged)."
+        required: false
+        default: ""
+        type: string
 
 # Deploys of one environment stay mutually exclusive. The phase is part of the
 # key so a long build does not hold the deploy lane for an already-built
@@ -379,6 +384,7 @@ jobs:
           ROLLBACK_MANIFEST_INPUT: ${{ inputs.rollback_manifest }}
           INITIAL_RELEASE_RECOVERY_INPUT: ${{ inputs.initial_release_recovery }}
           EXTERNAL_SOURCES_ENABLED_INPUT: ${{ inputs.external_sources_enabled }}
+          RESTORE_AB_ALEMBIC_REVISION_INPUT: ${{ inputs.restore_ab_alembic_revision }}
         run: |
           set -euo pipefail
           if [ -n "${RELEASE_LEASE}" ]; then
@@ -408,6 +414,7 @@ jobs:
             --dispatch-input "rollback_manifest=${ROLLBACK_MANIFEST_INPUT}" \
             --dispatch-input "initial_release_recovery=${INITIAL_RELEASE_RECOVERY_INPUT}" \
             --dispatch-input "external_sources_enabled=${EXTERNAL_SOURCES_ENABLED_INPUT}" \
+            --dispatch-input "restore_ab_alembic_revision=${RESTORE_AB_ALEMBIC_REVISION_INPUT}" \
             --receipt "${RELEASE_RECEIPT_DIR}/release-phase-receipt.json"
 
       - name: Publish release phase receipt
@@ -961,6 +968,7 @@ jobs:
     outputs:
       manifest_digest: ${{ steps.extract-admitted-manifest.outputs.manifest_digest }}
       release_profile: ${{ steps.extract-admitted-manifest.outputs.release_profile }}
+      database_target_digest: ${{ steps.extract-admitted-manifest.outputs.database_target_digest }}
     # The admission job is itself protected by the selected GitHub environment.
     # Its variable-binding gate runs before any lease-state access, so hosted
     # admission cannot accidentally use ambient/local credentials.
@@ -1436,6 +1444,17 @@ jobs:
               ;;
           esac
           printf 'release_profile=%s\n' "${release_profile}" >> "${GITHUB_OUTPUT}"
+          database_target_digest="$(python3 -c '
+          import json, re, sys
+          val = json.load(open(".odp_data/release/release-admission-receipt.json")).get("database_target_digest")
+          if val is None:
+              print("")
+          elif isinstance(val, str) and re.fullmatch(r"[0-9a-f]{64}", val):
+              print(val)
+          else:
+              sys.exit(f"Error: invalid database_target_digest in admission receipt: {val!r}")
+          ')"
+          printf 'database_target_digest=%s\n' "${database_target_digest}" >> "${GITHUB_OUTPUT}"
 
       # The receipt is the audit trail for the admission decision. It carries
       # digests of the nonce and signature rather than the values, so it is safe
@@ -1716,6 +1735,10 @@ jobs:
       ODP_LIVE_E2E_DEPLOYMENT_MODE: ${{ vars.ODP_LIVE_E2E_DEPLOYMENT_MODE }}
       ODP_LIVE_E2E_WORKER_DEADLINE_SECONDS: ${{ vars.ODP_LIVE_E2E_WORKER_DEADLINE_SECONDS }}
       ODAY_DATABASE_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
+      ODP_DATABASE_TARGET_DATABASE: ${{ vars.ODP_DATABASE_TARGET_DATABASE }}
+      ODP_DATABASE_TARGET_DB_USER: ${{ vars.ODP_DATABASE_TARGET_DB_USER }}
+      ODP_DATABASE_TARGET_PERMITTED_DB_USERS: ${{ vars.ODP_DATABASE_TARGET_PERMITTED_DB_USERS }}
+      ODP_EXPECTED_DATABASE_TARGET_DIGEST: ${{ needs.admission.outputs.database_target_digest }}
       ODP_WEB_OIDC_CLIENT_SECRET_SECRET: ${{ vars.ODP_WEB_OIDC_CLIENT_SECRET_SECRET }}
       # ODP_AUTH_MODE is the authoritative auth-mode input; ODP_AUTH_OIDC_ENABLED
       # is its legacy boolean alias. Both are passed so an environment that has
@@ -2082,6 +2105,26 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      # #1783 W1/W4: bind the production database_target and writer inventory
+      # after WIF/Cloud SDK setup and BEFORE taking the pre-migration backup;
+      # when the admitted lease carries a signed lineage_recovery digest, fail
+      # closed on any mismatch. Without lineage_recovery, no expected digest is
+      # passed and ordinary production behaviour is unchanged.
+      - name: Verify production database_target before pre-migration backup
+        id: prod-database-target-preflight
+        if: ${{ inputs.environment == 'production' }}
+        run: |
+          set -euo pipefail
+          database_target_args=(--database-target)
+          if [ -n "${ODP_EXPECTED_DATABASE_TARGET_DIGEST:-}" ]; then
+            database_target_args+=(--expected-database-target-digest "${ODP_EXPECTED_DATABASE_TARGET_DIGEST}")
+          fi
+          uv run --frozen python product_ops/deployment/validate_cloud_run_live_deployment.py preflight \
+            --environment "${ODP_DEPLOY_ENV}" \
+            --release-sha "${ODAY_RELEASE_SHA}" \
+            "${database_target_args[@]}" \
+            --output .odp_data/deployment/cloud-run-preflight.json
+
       # ODP-PROD-DEPLOY-SAFETY-001: migrations run inside the deploy script and
       # are expand-only, never reversed by any rollback. A point to restore the
       # data to is therefore taken immediately before the deploy script, for
@@ -2273,12 +2316,18 @@ jobs:
 
       - name: Execute ephemeral staging lifecycle create
         if: ${{ inputs.environment == 'staging' }}
+        env:
+          RESTORE_AB_ALEMBIC_REVISION: ${{ inputs.restore_ab_alembic_revision }}
         run: |
           set -euo pipefail
           # The verify backup/restore drill dumps the release database into the
           # release bucket as the Cloud SQL instance's own service account.
           sql_service_account="$(gcloud sql instances describe "${GCP_CLOUD_SQL_INSTANCE##*:}" --project "${GCP_PROJECT}" --format='value(serviceAccountEmailAddress)')"
           : "${sql_service_account:?staging Cloud SQL instance service account readback is empty}"
+          restore_ab_args=()
+          if [ -n "${RESTORE_AB_ALEMBIC_REVISION:-}" ]; then
+            restore_ab_args+=(--restore-ab-alembic-revision "${RESTORE_AB_ALEMBIC_REVISION}")
+          fi
           python3 product_ops/deployment/staging_lifecycle.py create \
             --release-id "${STAGING_RELEASE_ID}" \
             --candidate-sha "${ODAY_RELEASE_SHA}" \
@@ -2287,6 +2336,7 @@ jobs:
             --region "${GCP_REGION}" \
             --cloud-sql-instance "${GCP_CLOUD_SQL_INSTANCE}" \
             --cloud-sql-service-account-email "${sql_service_account}" \
+            "${restore_ab_args[@]}" \
             --network-name "${ODP_STAGING_VPC_NETWORK}" \
             --subnetwork-name "${ODP_STAGING_VPC_SUBNETWORK}" \
             --kms-key-id "${ODP_STAGING_KMS_KEY_ID}" \
@@ -2316,9 +2366,15 @@ jobs:
 
       - name: Execute ephemeral staging rehearsal verification
         if: ${{ inputs.environment == 'staging' }}
+        env:
+          RESTORE_AB_ALEMBIC_REVISION: ${{ inputs.restore_ab_alembic_revision }}
         run: |
           set -euo pipefail
           operator_identity="$(python3 -c 'import json, os; print(json.load(open(os.environ["STAGING_OUTPUTS_FILE"], encoding="utf-8"))["staging_runtime_service_account"])')"
+          restore_ab_args=()
+          if [ -n "${RESTORE_AB_ALEMBIC_REVISION:-}" ]; then
+            restore_ab_args+=(--restore-ab-alembic-revision "${RESTORE_AB_ALEMBIC_REVISION}")
+          fi
           python3 product_ops/deployment/staging_lifecycle.py verify \
             --release-id "${STAGING_RELEASE_ID}" \
             --candidate-sha "${ODAY_RELEASE_SHA}" \
@@ -2330,6 +2386,7 @@ jobs:
             --scheduler-image "${SCHEDULER_IMAGE}" \
             --operator-identity "${operator_identity}" \
             --release-profile "${ODP_RELEASE_PROFILE}" \
+            "${restore_ab_args[@]}" \
             --state-dir "${STAGING_STATE_DIR}" \
             --terraform-backend-bucket "${ODP_STAGING_TERRAFORM_STATE_BUCKET}" \
             --terraform-backend-prefix "${STAGING_BACKEND_PREFIX}" \
@@ -2384,6 +2441,17 @@ jobs:
             --create-receipt "${RELEASE_RECEIPT_DIR}/staging-recovery-create.json" \
             --receipt "${RELEASE_RECEIPT_DIR}/staging-recovery-final.json"
 
+      - name: Retire isolated A/B staging restore rehearsal resources
+        id: staging-cleanup-restore-ab
+        if: ${{ always() && inputs.environment == 'staging' && inputs.restore_ab_alembic_revision != '' }}
+        run: |
+          set -euo pipefail
+          python3 product_ops/deployment/staging_lifecycle.py cleanup-restore-ab \
+            --release-id "${STAGING_RELEASE_ID}" \
+            --project-id "${GCP_PROJECT}" \
+            --verify-receipt "${RELEASE_RECEIPT_DIR}/staging-rehearsal-receipt.json" \
+            --receipt "${RELEASE_RECEIPT_DIR}/staging-cleanup-restore-ab.json"
+
       - name: Upload staging lifecycle receipts
         if: ${{ always() && inputs.environment == 'staging' }}
         uses: actions/upload-artifact@v4
@@ -2392,6 +2460,7 @@ jobs:
           path: |
             .odp_data/release/staging-lifecycle-create.json
             .odp_data/release/staging-rehearsal-receipt.json
+            .odp_data/release/staging-cleanup-restore-ab.json
             .odp_data/release/staging-lifecycle-hold.json
             .odp_data/release/staging-recovery-create.json
             .odp_data/release/staging-recovery-final.json

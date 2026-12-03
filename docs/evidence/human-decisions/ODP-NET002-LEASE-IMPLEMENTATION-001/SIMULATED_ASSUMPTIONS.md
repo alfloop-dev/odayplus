@@ -7,7 +7,7 @@
 
 ## Production Code Path Parity
 
-The simulated dataset [`pilot_simulated_leases.json`](pilot_simulated_leases.json) is loaded into the canonical `store_leases` / `candidate_site_lease_terms` SQL tables (PostgreSQL `core.store_leases` / `expansion.candidate_site_lease_terms` via migration `000037_core_store_leases.sql`, SQLite mirror `000037_core_store_leases_sqlite.sql`) through `NetPlanService.load_lease_dataset(...)` and `DurableNetPlanRepository`. When real H05 exports arrive, replacing the simulated rows with authoritative records (`is_simulated=false`, `source_system="ERP_SAP"` / `"CLM_DOCTRACK"`, `source_feed_id="PARTNER_FEED_EXPANSION"` / `"ASSISTED_INTAKE_VERIFIED"`) requires **zero code changes**.
+The simulated dataset [`pilot_simulated_leases.json`](pilot_simulated_leases.json) is loaded into the canonical `store_leases` / `candidate_site_lease_terms` SQL tables (PostgreSQL `core.store_leases` / `expansion.candidate_site_lease_terms` via migration `000039_core_store_leases.sql`, SQLite mirror `000039_core_store_leases_sqlite.sql`) through `NetPlanService.load_lease_dataset(...)` and `DurableNetPlanRepository`. When real H05 exports arrive, replacing the simulated rows with authoritative records (`is_simulated=false`, `source_system="ERP_SAP"` / `"CLM_DOCTRACK"`, `source_feed_id="PARTNER_FEED_EXPANSION"` / `"ASSISTED_INTAKE_VERIFIED"`) requires **zero code changes**.
 
 ## Planning Window Assumptions
 

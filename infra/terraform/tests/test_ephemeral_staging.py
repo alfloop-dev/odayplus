@@ -897,6 +897,33 @@ class EphemeralStagingDefaultTenantPlanTests(unittest.TestCase):
 
                 self.assertEqual(planned_tenant, explicit_tenant)
 
+    def test_restore_rehearsal_ab_bucket_iam_is_absent_by_default_and_grants_no_kms(self) -> None:
+        """Without the A/B list the plan is unchanged; with two SAs only staging_data grants objectAdmin."""
+        import dataclasses
+
+        from product_ops.deployment.staging_lifecycle import generate_tfvars
+
+        release_id = "odp-49ef699a6c08"
+        default_output = self._plan("restore_ab_absent", generate_tfvars(self._config(release_id)))
+        self.assertNotIn("staging_sql_restore_rehearsal_ab", default_output)
+
+        emails = (
+            "p767864276141-ab-a@gcp-sa-cloud-sql.iam.gserviceaccount.com",
+            "p767864276141-ab-b@gcp-sa-cloud-sql.iam.gserviceaccount.com",
+        )
+        ab_config = dataclasses.replace(
+            self._config(release_id),
+            restore_rehearsal_ab_service_account_emails=emails,
+        )
+        ab_output = self._plan("restore_ab_present", generate_tfvars(ab_config))
+        for email in emails:
+            self.assertIn(
+                f'# google_storage_bucket_iam_member.staging_sql_restore_rehearsal_ab["{email}"] will be created',
+                ab_output,
+            )
+            self.assertIn(f'member = "serviceAccount:{email}"', ab_output)
+        self.assertNotIn("google_kms_crypto_key_iam_member", ab_output)
+
 
 if __name__ == "__main__":
     unittest.main()

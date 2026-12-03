@@ -1412,3 +1412,65 @@ def test_illegal_supplied_health_types_are_structural_failures_not_missing_data(
         repository.compare_and_save_state(state, expected_version=0)
     assert document_store.state() == state
     assert document_store.put_calls == []
+
+
+def test_materialized_forecast_alert_uses_chinese_copy_without_raw_ids_or_policy_codes(
+    document_store: LivePostgresDocumentStore,
+) -> None:
+    stores = [_store("store-a", "台南市東區門市", region_code="TNN-EAST")]
+    raw_alert_id = "forecast-alert-47e3f2c6-c405-5339-aebb-2aa254516f0f"
+    stale_alert_id = "forecast-alert-stale-0002"
+    unknown_alert_id = "forecast-alert-unknown-0003"
+    alerts = {
+        "store-a": [
+            _alert(raw_alert_id, "store-a", "red", alert_reason_code="sitescore_gap"),
+            _alert(stale_alert_id, "store-a", "orange", alert_reason_code="data_quality_stale"),
+            _alert(unknown_alert_id, "store-a", "yellow", alert_reason_code="custom_signal_code"),
+        ],
+    }
+
+    result = _materialize(document_store, stores=stores, alerts=alerts)
+    assert result.status == "written"
+
+    state = document_store.state()
+    issues_by_id = {issue["id"]: issue for issue in state["issues"]}
+    evidence_by_id = {item["id"]: item for item in state["evidence"]}
+
+    red_issue = issues_by_id[f"ISS-FC-{raw_alert_id}"]
+    red_evidence = evidence_by_id[f"EV-FC-{raw_alert_id}"]
+    assert red_issue["title"] == "預測營收低於選址預期"
+    assert red_issue["summary"] == "需求燈號：紅燈；原因：預測營收低於選址預期"
+    assert red_evidence["title"] == "需求四燈告警"
+    assert red_evidence["summary"] == red_issue["summary"]
+    assert red_issue["sourceRef"] == {
+        "kind": "forecastops.alert",
+        "id": raw_alert_id,
+        "alertLevel": "red",
+    }
+    assert red_evidence["sourceRef"] == red_issue["sourceRef"]
+
+    stale_issue = issues_by_id[f"ISS-FC-{stale_alert_id}"]
+    assert stale_issue["title"] == "預測資料過期，告警信心降低"
+    assert stale_issue["summary"] == "需求燈號：橙燈；原因：預測資料過期，告警信心降低"
+
+    unknown_issue = issues_by_id[f"ISS-FC-{unknown_alert_id}"]
+    assert unknown_issue["title"] == "需求預測告警（黃燈）"
+    assert unknown_issue["summary"] == "需求燈號：黃燈；已觸發營運預測告警，請檢視預測明細"
+
+    for raw_token in (
+        raw_alert_id,
+        stale_alert_id,
+        unknown_alert_id,
+        "four-light-policy-v1",
+        "sitescore_gap",
+        "data_quality_stale",
+        "custom_signal_code",
+        "ForecastOps alert",
+        "ForecastOps four-light alert",
+    ):
+        for issue in state["issues"]:
+            assert raw_token not in issue["title"]
+            assert raw_token not in issue["summary"]
+        for item in state["evidence"]:
+            assert raw_token not in item["title"]
+            assert raw_token not in item["summary"]

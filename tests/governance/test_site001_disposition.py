@@ -11,6 +11,7 @@ Verifies:
 
 from __future__ import annotations
 
+import ast
 import json
 from datetime import date
 
@@ -112,18 +113,38 @@ def test_site001_handback_document_and_governance_files_exist() -> None:
 
 def test_no_synthetic_wiring_in_sitescore_or_simulator() -> None:
     # 1. SiteScore scoring and application modules must not import or wire brand_transfer_view
+    #    or fall back to the synthetic 0.15 benchmark constant.
     sitescore_domain = REPO_ROOT / "modules" / "sitescore" / "domain" / "scoring.py"
     sitescore_text = sitescore_domain.read_text(encoding="utf-8")
-    assert "brand_transfer" not in sitescore_text.lower() or "not implemented" in sitescore_text.lower()
+    assert "brand_transfer_view" not in sitescore_text.lower()
+    assert "transfer_ratio = 0.15" not in sitescore_text.lower()
 
-    # 2. site_economics simulator must not contain arbitrary unmodelled format conversion discounts
+    # 2. site_economics simulator must not contain arbitrary unmodelled format conversion discounts.
+    # Stage B (ODP-FORMAT-CONVERSION-IMPLEMENTATION-001) wires conversion economics only through the
+    # FormatConversionEvent contract, a mandatory explicit conversion ramp curve, and an unquantified
+    # flag for missing inputs (no zero substitution). The manifest disposition above stays
+    # BLOCKED_BY_EVIDENCE because that path is validated on simulated inputs only; WP-90 owns the flip.
     simulator_file = REPO_ROOT / "modules" / "site_economics" / "domain" / "simulator.py"
     simulator_text = simulator_file.read_text(encoding="utf-8")
-    assert "format_conversion" not in simulator_text.lower() or "conversion" not in simulator_text.lower()
+    if "conversion" in simulator_text.lower():
+        simulator_ast = ast.parse(simulator_text, filename=str(simulator_file))
+        imported_from_conversion_contract = {
+            alias.name
+            for node in simulator_ast.body
+            if isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "modules.site_economics.domain.format_conversion"
+            for alias in node.names
+        }
+        assert "FormatConversionEvent" in imported_from_conversion_contract
+        assert "validate_conversion_ramp_curve" in imported_from_conversion_contract
+        assert "CONVERSION_RAMP_SPEC_REQUIRED" in simulator_text
+        assert "UNQUANTIFIED_CONVERSION_INPUTS" in simulator_text
 
 
 def test_overall_governance_checker_passes_with_live_manifest() -> None:
-    failures, tally = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 9, 3))
+    # The INT-001 CDC waiver is dated 2026-12-01; earlier dates would see it as future-dated.
+    failures, tally = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 1))
     assert failures == [], f"Governance checks failed with errors: {[f.describe() for f in failures]}"
     assert tally["requirements"] >= 6
     assert tally["dispositions"]["BLOCKED_BY_EVIDENCE"] >= 3

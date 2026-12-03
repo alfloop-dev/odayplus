@@ -39,6 +39,9 @@ from shared.domain.models import MEASUREMENT_UNMEASURED
 class SiteScoreExecution:
     reports: tuple[SiteScoreReport, ...]
     model_inference: ModelInferenceResult | None
+    # The single effective prediction origin used for brand-transfer
+    # enrichment, model rows, report scoring, and (by default) persistence.
+    prediction_origin_time: datetime | None = None
 
 
 class SiteScoreReportService:
@@ -57,6 +60,7 @@ class SiteScoreReportService:
         model_runtime: ProductionModelRuntime | None = None,
         require_production_model: bool | None = None,
         runtime_mode: str | None = None,
+        brand_transfer_resolver: Any = None,
     ) -> None:
         self.production_required = sitescore_production_required(runtime_mode)
         if self.production_required and (
@@ -67,6 +71,11 @@ class SiteScoreReportService:
             )
         self.repository = repository or InMemorySiteScoreRepository()
         self.model_runtime = model_runtime
+        self.brand_transfer_resolver = (
+            brand_transfer_resolver
+            if brand_transfer_resolver is not None
+            else _default_brand_transfer_resolver(self.repository)
+        )
         self.require_production_model = (
             self.production_required or production_model_execution_required()
             if require_production_model is None
@@ -101,7 +110,7 @@ class SiteScoreReportService:
             scored_at=scored_at,
         )
         return self.persist_execution(
-            execution, prediction_origin_time=prediction_origin_time,
+            execution, prediction_origin_time=execution.prediction_origin_time,
         )
 
     def infer_candidates(
@@ -116,7 +125,14 @@ class SiteScoreReportService:
         Durable job handlers can run external inference outside their SQL
         transaction, then persist only after rechecking lease and authority.
         """
-        feature_rows = list(features)
+        # Resolve one effective origin before enrichment so the brand-transfer
+        # point-in-time evaluation, the native model rows, report scoring, and
+        # persistence all see the same instant when the caller omits it.
+        origin = prediction_origin_time or datetime.now(UTC)
+        feature_rows = self._enrich_brand_transfer(
+            list(features),
+            prediction_origin_time=origin,
+        )
         inference: ModelInferenceResult | None = None
         if self.require_production_model:
             runtime = require_production_runtime(
@@ -125,7 +141,10 @@ class SiteScoreReportService:
             )
             inference = runtime.infer(
                 service="sitescore",
-                rows=[to_sitescore_model_row(feature) for feature in feature_rows],
+                rows=[
+                    to_sitescore_model_row(feature, as_of=origin)
+                    for feature in feature_rows
+                ],
                 expected_feature_schema_version=SITESCORE_FEATURE_VERSION,
             )
             # The output transform is model evidence, not an optional hint. A
@@ -158,16 +177,51 @@ class SiteScoreReportService:
                 ],
                 model_version=inference.binding.model_id,
                 output_transform=metadata.get("output_transform"),
-                prediction_origin_time=prediction_origin_time,
+                prediction_origin_time=origin,
                 scored_at=scored_at,
+                model_consumes_brand_transfer=_model_consumes_brand_transfer(metadata),
             )
         else:
             reports = score_sites(
                 feature_rows,
-                prediction_origin_time=prediction_origin_time,
+                prediction_origin_time=origin,
                 scored_at=scored_at,
             )
-        return SiteScoreExecution(reports=tuple(reports), model_inference=inference)
+        return SiteScoreExecution(
+            reports=tuple(reports),
+            model_inference=inference,
+            prediction_origin_time=origin,
+        )
+
+    def _enrich_brand_transfer(
+        self,
+        features: list[SiteScoreFeatureInput | Mapping[str, Any]],
+        *,
+        prediction_origin_time: datetime,
+    ) -> list[SiteScoreFeatureInput | Mapping[str, Any]]:
+        enriched: list[SiteScoreFeatureInput | Mapping[str, Any]] = []
+        for raw in features:
+            coerced = (
+                raw
+                if isinstance(raw, SiteScoreFeatureInput)
+                else SiteScoreFeatureInput.from_mapping(raw)
+            )
+            if self.brand_transfer_resolver is None:
+                # No stored observation or live classification can verify
+                # caller-supplied transfer fields (e.g. before the observation
+                # schema exists), so they are dropped, never trusted.
+                enriched.append(coerced.without_brand_transfer())
+                continue
+            # Always bind the target brand and re-evaluate through the
+            # authoritative resolver at the effective origin, tenant scope, and
+            # live brand classifications; pre-filled caller brand-transfer
+            # fields are always replaced, never trusted.
+            resolved, _ = self.brand_transfer_resolver.enrich_feature(
+                coerced,
+                as_of=prediction_origin_time,
+            )
+            enriched.append(resolved)
+        return enriched
 
     def persist_execution(
         self,
@@ -188,13 +242,14 @@ class SiteScoreReportService:
             )
         saved_reports = self._persist_reports(
             execution.reports,
-            prediction_origin_time=prediction_origin_time,
+            prediction_origin_time=prediction_origin_time or execution.prediction_origin_time,
             model_version_id=(inference.binding.model_id if inference else SITESCORE_MODEL_VERSION),
             prediction_run_id=prediction_run_id,
         )
         return SiteScoreExecution(
             reports=tuple(saved_reports),
             model_inference=inference,
+            prediction_origin_time=prediction_origin_time or execution.prediction_origin_time,
         )
 
     def _persist_reports(
@@ -268,6 +323,44 @@ class SiteScoreReportService:
         return saved_reports
 
 
+def _default_brand_transfer_resolver(repository: Any) -> Any:
+    """Wire durable brand-transfer resolution from a SQL-backed SiteScore repository."""
+    engine = getattr(repository, "engine", None)
+    if engine is None:
+        return None
+    if not all(
+        callable(getattr(engine, attr, None)) for attr in ("query", "query_one", "execute")
+    ):
+        return None
+    from modules.sitescore.application.brand_transfer import BrandTransferFeatureResolver
+    from shared.infrastructure.persistence.brand_transfer import (
+        DurableBrandTransferObservationRepository,
+        brand_transfer_schema_available,
+    )
+
+    if not brand_transfer_schema_available(engine):
+        return None
+    from shared.infrastructure.persistence.repositories import (
+        DurableBrandRepository,
+        DurableStoreRepository,
+    )
+
+    return BrandTransferFeatureResolver(
+        DurableBrandTransferObservationRepository(engine),
+        DurableBrandRepository(engine),
+        store_repository=DurableStoreRepository(engine),
+    )
+
+
+def _model_consumes_brand_transfer(metadata: Mapping[str, Any]) -> bool:
+    if metadata.get("consumes_brand_transfer") is True:
+        return True
+    feature_columns = metadata.get("feature_columns")
+    return isinstance(feature_columns, (list, tuple, set, frozenset)) and (
+        "brand_transfer_ratio" in feature_columns
+    )
+
+
 def _feature_mapping(
     feature: SiteScoreFeatureInput | Mapping[str, Any],
 ) -> Mapping[str, Any]:
@@ -285,12 +378,14 @@ def run_sitescore_reports(
     model_runtime: ProductionModelRuntime | None = None,
     require_production_model: bool | None = None,
     runtime_mode: str | None = None,
+    brand_transfer_resolver: Any = None,
 ) -> list[SiteScoreReport]:
     return SiteScoreReportService(
         repository=repository,
         model_runtime=model_runtime,
         require_production_model=require_production_model,
         runtime_mode=runtime_mode,
+        brand_transfer_resolver=brand_transfer_resolver,
     ).score_candidates(
         features,
         prediction_origin_time=prediction_origin_time,

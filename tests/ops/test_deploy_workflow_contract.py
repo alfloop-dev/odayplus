@@ -951,7 +951,7 @@ def test_staging_failure_hold_requires_live_state_and_closeout_uses_staging_auth
     deploy_steps = parsed["jobs"]["deploy"]["steps"]
     cleanup_steps = [
         step for step in deploy_steps
-        if isinstance(step, dict) and "staging_lifecycle.py cleanup" in str(step.get("run", ""))
+        if isinstance(step, dict) and re.search(r"staging_lifecycle\.py cleanup(?:\s|$)", str(step.get("run", "")))
     ]
     assert cleanup_steps == []
 
@@ -3767,3 +3767,114 @@ def test_release_images_are_built_as_single_platform_manifests() -> None:
         for command in commands:
             assert "--platform linux/amd64" in command, (name, command)
             assert "--provenance=false" in command, (name, command)
+
+
+def test_recovery_wiring_passes_database_target_digest_before_backup_and_keeps_absent_recovery_unchanged(
+    fake_cloud: dict[str, object],
+) -> None:
+    """#1783 W4: admission forwards verified database_target_digest to deploy, which checks W1 before backup."""
+
+    jobs = _release_jobs()
+    admission = jobs["admission"]
+    deploy = jobs["deploy"]
+
+    assert admission["outputs"]["database_target_digest"] == (
+        "${{ steps.extract-admitted-manifest.outputs.database_target_digest }}"
+    )
+    assert deploy["env"]["ODP_EXPECTED_DATABASE_TARGET_DIGEST"] == (
+        "${{ needs.admission.outputs.database_target_digest }}"
+    )
+    assert deploy["env"]["ODP_DATABASE_TARGET_DATABASE"] == "${{ vars.ODP_DATABASE_TARGET_DATABASE }}"
+    assert deploy["env"]["ODP_DATABASE_TARGET_DB_USER"] == "${{ vars.ODP_DATABASE_TARGET_DB_USER }}"
+    assert deploy["env"]["ODP_DATABASE_TARGET_PERMITTED_DB_USERS"] == (
+        "${{ vars.ODP_DATABASE_TARGET_PERMITTED_DB_USERS }}"
+    )
+
+    # Ordering: WIF + Cloud SDK -> W1 database_target preflight -> pre-migration backup -> deploy script.
+    wif_idx = _step_index(deploy, "Authenticate to Google Cloud (WIF)")
+    sdk_idx = _step_index(deploy, "Set up Cloud SDK")
+    w1_idx = _step_index(deploy, "Verify production database_target before pre-migration backup")
+    backup_idx = _step_index(deploy, "Take pre-migration production Cloud SQL backup")
+    deploy_idx = _step_index(deploy, "Deploy Cloud Run by immutable digest")
+    assert wif_idx < sdk_idx < w1_idx < backup_idx < deploy_idx
+
+    w1_step = _named_step(deploy, "Verify production database_target before pre-migration backup")
+    assert w1_step["if"] == "${{ inputs.environment == 'production' }}"
+    assert "--database-target" in w1_step["run"]
+    assert "--expected-database-target-digest" in w1_step["run"]
+    assert 'if [ -n "${ODP_EXPECTED_DATABASE_TARGET_DIGEST:-}" ]; then' in w1_step["run"]
+
+    # READBACK backup step semantics remain intact.
+    backup_step = _named_step(deploy, "Take pre-migration production Cloud SQL backup")
+    assert 'mine[0]["instance"] == os.environ["SQL_INSTANCE"]' in backup_step["run"]
+
+    # Extract step forwards None as "" (absent recovery unchanged) and 64-hex digest verbatim; rejects malformed.
+    receipt_dir = Path(fake_cloud["tmp"]) / ".odp_data/release"  # type: ignore[arg-type]
+    receipt_dir.mkdir(parents=True, exist_ok=True)
+    receipt_path = receipt_dir / "release-admission-receipt.json"
+    digest = "a" * 64
+    for raw_digest, expected_out, ok in (
+        (None, "", True),
+        (digest, digest, True),
+        ("not-a-digest", "", False),
+    ):
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "manifest_digest": "sha256:" + "b" * 64,
+                    "release_profile": "core-ops",
+                    "database_target_digest": raw_digest,
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_file = Path(fake_cloud["tmp"]) / "gh-out.txt"  # type: ignore[arg-type]
+        out_file.write_text("", encoding="utf-8")
+        env = dict(fake_cloud["env"])  # type: ignore[arg-type]
+        env["GITHUB_OUTPUT"] = str(out_file)
+        result = subprocess.run(
+            ["bash", "-c", _named_step(admission, "Extract admitted manifest digest")["run"]],
+            cwd=fake_cloud["tmp"],  # type: ignore[arg-type]
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert (result.returncode == 0) is ok, result.stderr
+        if ok:
+            lines = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line)
+            assert lines["database_target_digest"] == expected_out
+
+
+def test_staging_restore_ab_input_is_optional_and_binds_cleanup_to_the_verify_receipt() -> None:
+    """#1783 W3/W4: optional restore_ab_alembic_revision passes to create/verify and binds cleanup-restore-ab."""
+
+    workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    inputs = workflow.get("on", workflow.get(True))["workflow_dispatch"]["inputs"]
+    assert inputs["restore_ab_alembic_revision"]["required"] is False
+    assert inputs["restore_ab_alembic_revision"]["default"] == ""
+
+    deploy = _release_jobs()["deploy"]
+    create_step = _named_step(deploy, "Execute ephemeral staging lifecycle create")
+    verify_step = _named_step(deploy, "Execute ephemeral staging rehearsal verification")
+    cleanup_ab_step = _named_step(deploy, "Retire isolated A/B staging restore rehearsal resources")
+    upload_step = _named_step(deploy, "Upload staging lifecycle receipts")
+
+    for step in (create_step, verify_step):
+        assert step["env"]["RESTORE_AB_ALEMBIC_REVISION"] == "${{ inputs.restore_ab_alembic_revision }}"
+        assert 'if [ -n "${RESTORE_AB_ALEMBIC_REVISION:-}" ]; then' in step["run"]
+        assert '--restore-ab-alembic-revision "${RESTORE_AB_ALEMBIC_REVISION}"' in step["run"]
+
+    assert cleanup_ab_step["if"] == (
+        "${{ always() && inputs.environment == 'staging' && inputs.restore_ab_alembic_revision != '' }}"
+    )
+    assert "staging_lifecycle.py cleanup-restore-ab" in cleanup_ab_step["run"]
+    assert '--verify-receipt "${RELEASE_RECEIPT_DIR}/staging-rehearsal-receipt.json"' in cleanup_ab_step["run"]
+    assert '--receipt "${RELEASE_RECEIPT_DIR}/staging-cleanup-restore-ab.json"' in cleanup_ab_step["run"]
+    assert ".odp_data/release/staging-cleanup-restore-ab.json" in upload_step["with"]["path"]
+
+    assert (
+        _step_index(deploy, "Execute ephemeral staging rehearsal verification")
+        < _step_index(deploy, "Retire isolated A/B staging restore rehearsal resources")
+        < _step_index(deploy, "Upload staging lifecycle receipts")
+    )

@@ -186,7 +186,8 @@ def create_network_review_sub_router(
                 review_id=review_id, decision=body.decision, reason=body.reason, conditions=body.conditions,
                 required_data=body.requiredData, override_ack=body.overrideAck,
                 actor_role_id=actor_role.value, actor_name=principal.subject_id, principal=principal,
-                expected_target=target, idempotency_key=idempotency_key, correlation_id=correlation_id)
+                expected_target=target, idempotency_key=idempotency_key,
+                correlation_id=getattr(request.state, "correlation_id", None) or correlation_id)
         except NetworkReviewPolicyError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
         except NetworkReviewRoleError as exc:
@@ -221,7 +222,8 @@ def create_network_review_sub_router(
         try:
             return resolve_service(request, service, service_resolver).submit_review(
                 candidate_id=candidate_id, principal=principal, target=target,
-                idempotency_key=idempotency_key, correlation_id=correlation_id,
+                idempotency_key=idempotency_key,
+                correlation_id=getattr(request.state, "correlation_id", None) or correlation_id,
                 submission_summary=body.submissionSummary, reviewer_group_id=body.reviewerGroupId)
         except (NetworkReviewNotFound, NetworkReviewRoleError, NetworkReviewConflict, NetworkReviewRuntimeUnavailable) as exc:
             raise submission_error(exc) from exc
@@ -268,7 +270,7 @@ def create_network_review_sub_router(
                 actor_role_id=actor_role_id,
                 actor_name=principal.subject_id,
                 idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
+                correlation_id=getattr(request.state, "correlation_id", None) or x_correlation_id,
                 principal=principal,
             )
         except NetworkReviewNotFound as exc:

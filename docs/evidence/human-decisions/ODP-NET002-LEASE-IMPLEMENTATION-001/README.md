@@ -4,7 +4,7 @@
 - **Requirement**: `ODP-FR-NET-002` (Hard constraint class: `LEASE`)
 - **Decision Basis**: Decision D18 (`ODP_HUMAN_DECISIONS_EXECUTION_PLAN_2026-09-08.md`), Stage 32A handoff (`ODP-NET002-LEASE-CONTRACT-PREP-001`), and 2026-12-01 owner 蔡尚志 decision (transcribed by interactive Claude session; not the owner's formal signature) to proceed with clearly labeled **SIMULATED** pilot lease inputs while real H05 data is unavailable.
 - **Owner / Reviewer**: `Claude2` (reassigned from `Antigravity7` after two review rounds) / `Codex`
-- **Base Branch / Base SHA**: `dev` (`206dca5b8`, merged from `origin/dev`; earlier merges `b132c19a6`, `e81d48a9f`)
+- **Base Branch / Base SHA**: `dev` (`da2b3d13207f`, merged from `origin/dev` after dependency #1803 landed; lease migration renumbered to `0032`/`000039`; earlier merges `206dca5b8`, `b132c19a6`, `e81d48a9f`)
 - **Related Artifacts**:
   - [Simulated Assumptions Table](SIMULATED_ASSUMPTIONS.md)
   - [Simulated Pilot Lease Dataset (5 Pilot Stores + 3 Candidate Sites)](pilot_simulated_leases.json)
@@ -36,8 +36,8 @@
    - Solve `execution_metadata["lease_admissibility"]` explicitly reports `data_provenance` (`"SIMULATED_ONLY"` vs `"AUTHORITATIVE"`), `simulated_data_only`, `validation_notice`, and `evidence_snapshot_ids`.
 
 3. **Schema Migrations & Durable SQL Persistence (`infra/db/migrations/`, `shared/infrastructure/persistence/`, `modules/netplan/infrastructure/`)**:
-   - Added PostgreSQL DDL [`infra/db/migrations/000037_core_store_leases.sql`](../../../../infra/db/migrations/000037_core_store_leases.sql) and Alembic revision [`infra/db/migrations/versions/0030_core_store_leases.py`](../../../../infra/db/migrations/versions/0030_core_store_leases.py) (`down_revision = "0029"`, reversible `downgrade()`).
-   - Added SQLite durable mirror [`infra/db/migrations/000037_core_store_leases_sqlite.sql`](../../../../infra/db/migrations/000037_core_store_leases_sqlite.sql) registered in [`shared/infrastructure/persistence/engine.py`](../../../../shared/infrastructure/persistence/engine.py).
+   - Added PostgreSQL DDL [`infra/db/migrations/000039_core_store_leases.sql`](../../../../infra/db/migrations/000039_core_store_leases.sql) and Alembic revision [`infra/db/migrations/versions/0032_core_store_leases.py`](../../../../infra/db/migrations/versions/0032_core_store_leases.py) (`down_revision = "0031"`, reversible `downgrade()`).
+   - Added SQLite durable mirror [`infra/db/migrations/000039_core_store_leases_sqlite.sql`](../../../../infra/db/migrations/000039_core_store_leases_sqlite.sql) registered in [`shared/infrastructure/persistence/engine.py`](../../../../shared/infrastructure/persistence/engine.py).
    - `early_termination_penalty` and `restoration_cost_estimate` are explicitly `NULLABLE` with no `0.0` default.
    - Implemented SQL-backed `save_store_lease`, `get_store_lease`, `list_store_leases`, `save_candidate_lease_terms`, `get_candidate_lease_terms`, and `list_candidate_lease_terms` on `DurableNetPlanRepository` (and mirrored on `InMemoryNetPlanRepository`).
 
@@ -64,14 +64,14 @@
 
 ## 2. Verification Receipts
 
-Executed on branch `task/ODP-NET002-LEASE-IMPLEMENTATION-001` (merged with `origin/dev` `b132c19a6`) using the repository Python 3.12 environment (`UV_PROJECT_ENVIRONMENT="$PANTHEON_STATUS_ROOT/.venv"`). Exact-head receipts for declared verification commands are also persisted via `delivery_toolchain/git/task_verification.py run` under `.orchestrator/evidence/`.
+Executed on branch `task/ODP-NET002-LEASE-IMPLEMENTATION-001` (merged with `origin/dev` `da2b3d13207f`) using the repository Python 3.12 environment (`UV_PROJECT_ENVIRONMENT="$PANTHEON_STATUS_ROOT/.venv"`). Exact-head receipts for declared verification commands are also persisted via `delivery_toolchain/git/task_verification.py run` under `.orchestrator/evidence/`.
 
 | # | Command | Scope | Exit Code | Notes |
 |---|---|---|---|---|
 | 1 | `git diff --check` | Working tree formatting/whitespace check | `0` | Clean |
-| 2 | `uv run --no-sync pytest tests/solver/test_lease_admissibility.py -q` | Declared verification suite (17 tests: 5 actions, `TC-LEASE-01`..`TC-LEASE-04` dual-solver MIP/CP-SAT parity, fail-closed guards, SQLite durable persistence, 5-store simulated pilot E2E, zero-code real-data swap, Alembic 0030 discovery, and R1–R5 review regressions including HTTP `PUT /api/v1/netplan/scenarios/{id}`) | `0` | `17 passed` (SIMULATED pilot data only) |
+| 2 | `uv run --no-sync pytest tests/solver/test_lease_admissibility.py -q` | Declared verification suite (25 tests: 5 actions, `TC-LEASE-01`..`TC-LEASE-04` dual-solver MIP/CP-SAT parity, fail-closed guards, SQLite durable persistence, 5-store simulated pilot E2E, zero-code real-data swap, Alembic 0032 discovery, and R1–R10 review regressions including HTTP `PUT /api/v1/netplan/scenarios/{id}`) | `0` | `25 passed` (SIMULATED pilot data only) |
 | 3 | `uv run --no-sync pytest tests/integration/test_net002_lease_disposition.py tests/integration/test_netplan_hard_constraints.py tests/integration/test_netplan_production_constraints.py modules/netplan/tests/test_netplan_production_execution.py tests/integration/test_netplan_solver.py tests/contract/test_netplan_disclosure_transport.py tests/integration/test_netplan_constraint_disclosure_approval.py -q` | NetPlan disposition, hard constraints, production CP-SAT, solver lifecycle, and disclosure regression | `0` | `186 passed` |
-| 4 | `uv run --no-sync pytest tests/ops/test_migration_backfill.py -q` | Alembic `0030` manifest/head reachability & migration backfill regression | `0` | Verified after `origin/dev` merge |
+| 4 | `uv run --no-sync pytest tests/ops/test_migration_backfill.py -q` | Alembic `0032` manifest/head reachability & migration backfill regression | `0` | Verified after `origin/dev` `da2b3d13207f` merge; PostgreSQL upgrade to head `0032` additionally exercised by `tests/integration/test_format_conversion.py` + `tests/integration/test_official_real_estate_postgresql.py` against a local disposable PostGIS 16 container (`INTAKE_TEST_DATABASE_URL`, 46 passed, synthetic data only) |
 | 5 | `python3 delivery_toolchain/governance/check_code_boundaries.py` | Code boundary inventory check | `0` | Passed for 1733 files |
 | 6 | `uv run --no-sync ruff check ...` (all touched Python files) | Lint & import hygiene | `0` | `All checks passed!` |
 
@@ -80,5 +80,5 @@ Executed on branch `task/ODP-NET002-LEASE-IMPLEMENTATION-001` (merged with `orig
 ## 3. Remaining Gaps & Handoff to Real Data / WP-90
 
 - **Real H05 Lease Data**: Pending authorized, de-identified export from Store Operations Lead / Real Estate Finance Lead / Legal & Compliance (`is_simulated=false`).
-- **Live PostgreSQL Verification**: Alembic revision `0030` has not been executed against a live PostgreSQL instance in this offline implementation task.
+- **Live PostgreSQL Verification**: Alembic revision `0032` has not been executed against a live PostgreSQL instance in this offline implementation task.
 - **Human Sign-Offs & Governance Closeout**: Product Owner, ML Risk, and business acceptance sign-offs remain with owner 蔡尚志; `set_valued_requirements.json` (`ODP-FR-NET-002` member `LEASE`) remains `BLOCKED_BY_EVIDENCE` until WP-90 integrates real-data and human-acceptance evidence.

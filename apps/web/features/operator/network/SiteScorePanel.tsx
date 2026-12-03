@@ -105,8 +105,8 @@ export function SiteScorePanel({
         <div className={styles.complianceBanner} data-testid="sitescore-gate-banner">
           <span>GATE</span>
           {blocked.map((candidate) => (
-            <b className={styles.gateIssue} key={candidate.id} data-testid={`sitescore-blocked-${candidate.id}`}>
-              {candidate.id} {candidate.title}：缺資料 — 無法評分（{candidate.gate.missing.join("、")}）
+            <b className={styles.gateIssue} key={candidate.id} data-candidate-id={candidate.id} data-testid={`sitescore-blocked-${candidate.id}`} title={candidate.id}>
+              {candidate.title}：缺資料 — 無法評分（{candidate.gate.missing.join("、")}）
             </b>
           ))}
         </div>
@@ -119,14 +119,16 @@ export function SiteScorePanel({
               {cards.map((card) => (
                 <button
                   aria-current={selectedCard?.id === card.id ? "true" : undefined}
+                  data-candidate-id={card.id}
                   data-testid={`sitescore-pick-${card.id}`}
                   key={card.id}
                   onClick={() => { setSelectedId(card.id); onSelectCandidate?.(card.id); }}
+                  title={card.id}
                   type="button"
                 >
                   <span>
                     <strong>{card.title}</strong>
-                    <small>{card.id} · {card.zoneLabel}</small>
+                    <small>{card.zoneLabel}</small>
                   </span>
                   <ToneBadge tone={recommendationTone(card.recommendation)}>
                     {card.recommendation} {card.score}
@@ -134,10 +136,10 @@ export function SiteScorePanel({
                 </button>
               ))}
               {blocked.map((candidate) => (
-                <button disabled key={candidate.id} type="button">
+                <button data-candidate-id={candidate.id} disabled key={candidate.id} title={candidate.id} type="button">
                   <span>
                     <strong>{candidate.title}</strong>
-                    <small>{candidate.id} · 缺資料</small>
+                    <small>缺資料</small>
                   </span>
                   <ToneBadge tone="risk">BLOCKED</ToneBadge>
                 </button>
@@ -182,7 +184,7 @@ export function SiteScorePanel({
                   .map((card, index) => (
                     <tr key={card.id} data-tone={recommendationTone(card.recommendation)}>
                       <td><span className={styles.priorityPill}>{card.score === null ? "—" : `#${index + 1}`}</span></td>
-                      <td><strong>{card.title}</strong><small>{card.id}</small></td>
+                      <td data-candidate-id={card.id} title={card.id}><strong>{card.title}</strong></td>
                       <td>{card.score ?? "未提供"}</td>
                       <td><ToneBadge tone={recommendationTone(card.recommendation)}>{card.recommendation}</ToneBadge></td>
                       <td>{card.band.p50}</td>
@@ -268,9 +270,9 @@ function ScoreReport({
           <ToneBadge tone={tone}>{card.recommendation}</ToneBadge>
           {card.confidence !== null && card.confidence !== "" ? <span className={styles.confidenceBadge}>信心 {card.confidence}</span> : null}
         </div>
-        <div className={styles.scoreReportTitle}>
+        <div className={styles.scoreReportTitle} data-candidate-id={card.id} title={card.id}>
           <strong>{card.title}</strong>
-          <small>{card.id} · {card.zoneLabel}</small>
+          <small>{card.zoneLabel}</small>
           <span>{card.modelVersion} · 快照 {card.datasetSnapshotId}{card.generatedAt ? ` · ${card.generatedAt}` : ""}</span>
         </div>
       </header>

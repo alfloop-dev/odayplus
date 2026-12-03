@@ -65,6 +65,44 @@ def _request_release(service: LearningHubService, **kwargs) -> ModelReleaseDecis
     return service.request_release(**kwargs)
 
 
+@pytest.mark.parametrize("preview", [ReleaseType.SHADOW, ReleaseType.CANARY])
+def test_preview_release_refuses_active_production_version(preview: ReleaseType) -> None:
+    repository = InMemoryLearningHubRepository()
+    audit_log = InMemoryAuditLog()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(repository=repository, registry=registry, audit_log=audit_log)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    current = _prepare_candidate(service, "1.0.0")
+    _release_full(service, version=current.version, rollback_target=current.version)
+    model = current.model_name
+    old_revision = repository.get_release_revision(model)
+    old_decisions = tuple(repository.list_release_decisions())
+    old_events = tuple(audit_log.list_events())
+
+    with pytest.raises(LearningHubError, match="requires a version other than current production"):
+        _request_release(
+            service,
+            model_name=model,
+            version=current.version,
+            release_type=preview,
+            reason="Current production must remain the champion during preview",
+            approval_id=f"preview-current-{preview.value}",
+            rollback_target=current.version,
+            monitoring_window="24h",
+            success_criteria=("production remains available",),
+            fail_criteria=("production was moved to preview",),
+        )
+
+    assert repository.get_release_revision(model) == old_revision
+    assert tuple(repository.list_release_decisions()) == old_decisions
+    assert tuple(audit_log.list_events()) == old_events
+    assert repository.get_alias(model, ModelAlias.PRODUCTION).version == current.version
+    assert repository.get_model_version(model, current.version).stage is ModelStage.PRODUCTION
+    assert registry.get_by_alias(model_name=model, alias=ModelAlias.PRODUCTION).stage is ModelStage.PRODUCTION
+    preview_alias = ModelAlias.SHADOW if preview is ReleaseType.SHADOW else ModelAlias.CANARY
+    assert repository.get_alias(model, preview_alias) is None
+
+
 def test_learninghub_validates_releases_and_rolls_back_model_aliases() -> None:
     repository = InMemoryLearningHubRepository()
     audit_log = InMemoryAuditLog()
@@ -786,8 +824,26 @@ def test_rollback_rejects_stale_command_and_produces_one_production_version() ->
     enable_model_publish(service, tenant_id='tenant-modeling')
     v1 = _prepare_candidate(service, "1.0.0")
     v2 = _prepare_candidate(service, "1.1.0")
+    never_production = _prepare_candidate(service, "1.2.0")
     _release_full(service, version=v1.version, rollback_target=v1.version)
-    _release_full(service, version=v2.version, rollback_target=v1.version)
+
+    with pytest.raises(LearningHubError, match="approved previous production version"):
+        _request_release(
+            service,
+            model_name=v1.model_name,
+            version=v1.version,
+            release_type=ReleaseType.ROLLBACK,
+            reason="a first production release has no predecessor",
+            approval_id="approval-rollback-no-previous",
+            rollback_target=v2.version,
+            monitoring_window="immediate",
+            success_criteria=("current alias remains",),
+            fail_criteria=("new model became production",),
+        )
+    assert repository.get_alias(v1.model_name, ModelAlias.PREVIOUS_PRODUCTION) is None
+    assert repository.get_alias(v1.model_name, ModelAlias.PRODUCTION).version == v1.version
+
+    _release_full(service, version=v2.version, rollback_target=never_production.version)
 
     with pytest.raises(
         LearningHubError,
@@ -806,6 +862,45 @@ def test_rollback_rejects_stale_command_and_produces_one_production_version() ->
             fail_criteria=("stale command accepted",),
         )
 
+    before_revision = repository.get_release_revision(v2.model_name)
+    with pytest.raises(LearningHubError, match="approved previous production version"):
+        _request_release(
+            service,
+            model_name=v2.model_name,
+            version=v2.version,
+            release_type=ReleaseType.ROLLBACK,
+            reason="reject a model that has not served as production",
+            approval_id="approval-rollback-nonproduction",
+            rollback_target=never_production.version,
+            monitoring_window="immediate",
+            success_criteria=("previous alias remains",),
+            fail_criteria=("new model became production",),
+        )
+    assert repository.get_release_revision(v2.model_name) == before_revision
+    assert not repository.list_release_sagas(v2.model_name, include_terminal=False)
+    assert repository.get_alias(v2.model_name, ModelAlias.PRODUCTION).version == v2.version
+    assert repository.get_alias(v2.model_name, ModelAlias.PREVIOUS_PRODUCTION).version == v1.version
+    assert registry.get_by_alias(model_name=v2.model_name, alias=ModelAlias.PRODUCTION).version == v2.version
+
+    previous = repository.get_alias(v2.model_name, ModelAlias.PREVIOUS_PRODUCTION)
+    assert previous is not None
+    repository.save_model_version(previous.with_stage(ModelStage.BLOCKED))
+    with pytest.raises(LearningHubError, match="rollback target is blocked"):
+        _request_release(
+            service,
+            model_name=v2.model_name,
+            version=v2.version,
+            release_type=ReleaseType.ROLLBACK,
+            reason="a blocked previous model may not serve again",
+            approval_id="approval-rollback-blocked-previous",
+            rollback_target=v1.version,
+            monitoring_window="immediate",
+            success_criteria=("current alias remains",),
+            fail_criteria=("blocked model became production",),
+        )
+    assert repository.get_release_revision(v2.model_name) == before_revision
+    repository.save_model_version(previous)
+
     receipt = _request_release(
         service,
         model_name=v2.model_name,
@@ -813,7 +908,7 @@ def test_rollback_rejects_stale_command_and_produces_one_production_version() ->
         release_type=ReleaseType.ROLLBACK,
         reason="restore approved previous production",
         approval_id="approval-rollback-correct-001",
-        rollback_target=v1.version,
+        rollback_target=None,
         monitoring_window="immediate",
         success_criteria=("one production version",),
         fail_criteria=("multiple production versions",),

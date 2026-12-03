@@ -193,13 +193,14 @@ export function ReviewPanel({
               <button
                 className={styles.reviewQueueCard}
                 data-active={selected?.id === item.id ? "true" : "false"}
+                data-review-id={item.id}
                 data-testid={`review-card-${item.id}`}
                 key={item.id}
                 onClick={() => { setSelectedId(item.id); setHistorySelection({ reviewId: item.id, candidateId: item.candidateId }); onSelectCandidate?.(item.candidateId); }}
+                title={item.id}
                 type="button"
               >
                 <div className={styles.reviewQueueTop}>
-                  <span className={styles.reviewQueueId}>{item.id}</span>
                   <ToneBadge tone={recommendationTone(item.recommendation)}>
                     {item.recommendation} {formatReviewScore(item.score)}
                   </ToneBadge>
@@ -278,8 +279,7 @@ function ReviewDetail({
   const isPending = isReviewPending(review);
   return (
     <>
-      <div className={styles.reviewDetailHead}>
-        <span className={styles.reviewQueueId}>{review.id}</span>
+      <div className={styles.reviewDetailHead} data-review-id={review.id} title={review.id}>
         <ToneBadge tone={recommendationTone(review.recommendation)}>
           SiteScore {review.recommendation} {formatReviewScore(review.score)}
         </ToneBadge>
