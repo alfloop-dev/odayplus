@@ -929,8 +929,10 @@ class NativeIntakeSnapshotMetadataRepository:
         "CASE WHEN octet_length(media_type)<=1024 THEN media_type END AS media_type,byte_length,"
         "captured_at,observed_at,stored_at,capture_method,version,"
         "CASE WHEN octet_length(retention_class)<=256 THEN retention_class END AS retention_class,purge_after,"
-        "legal_hold,object_generation,residency_mode FROM intake.source_snapshots "
-        "WHERE tenant_id=? AND intake_id=?"
+        "legal_hold,object_generation,residency_mode FROM intake.source_snapshots AS saved "
+        "WHERE tenant_id=? AND intake_id=? AND EXISTS ("
+        "SELECT 1 FROM intake.intakes AS parent WHERE parent.tenant_id=saved.tenant_id "
+        "AND parent.intake_id=saved.intake_id AND parent.source_id=saved.source_id)"
     )
 
     def referenced_object(self, tenant: str, uri: str, generation: int) -> dict | None:
@@ -956,7 +958,7 @@ class NativeIntakeSnapshotMetadataRepository:
             "AND intake_id=?", (tenant, snapshot, intake), columns=self._COLUMNS)
 
     def metadata_for_intake(self, tenant: str, intake: str, snapshot: str, *, before) -> dict | None:
-        """Read only lifecycle metadata, with exact tenant/Intake membership."""
+        """Read lifecycle metadata for the authorized Intake's original source."""
         before()
         row = self.engine.native_query(self._METADATA + " AND source_snapshot_id=?", (tenant, intake, snapshot),
             columns=self._METADATA_COLUMNS, one=True)
@@ -964,7 +966,7 @@ class NativeIntakeSnapshotMetadataRepository:
         return row
 
     def metadata_page_for_intake(self, tenant: str, intake: str, *, through, position, backward, limit, before) -> list[dict]:
-        """Original metadata owner; no raw-object references, bytes or grants."""
+        """Page original-source lifecycle metadata within the authorized Intake."""
         if type(limit) is not int or not 1 <= limit <= 26 or type(backward) is not bool:
             raise ValueError("NATIVE_SNAPSHOT_METADATA_READ_BOUND_REQUIRED")
         comparison, order = ("<", "DESC") if backward else (">", "ASC")
