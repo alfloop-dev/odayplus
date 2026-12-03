@@ -107,8 +107,18 @@ describe("exact Task Center HeatZone target on Find Areas", () => {
     const detail = await screen.findByTestId("find-areas-zone-detail");
     expect(detail).toHaveTextContent(TARGET_ZONE.label);
     expect(detail).not.toHaveTextContent(DEFAULT_ZONE.label);
+    expect(detail).not.toHaveTextContent(OPAQUE_ID);
+    const detailSummary = within(detail).getByText(/HeatZone 綜合/);
+    expect(detailSummary).toHaveTextContent("Lens：需求熱度");
+    expect(detailSummary).toHaveAttribute("data-detail-zone-id", OPAQUE_ID);
+    expect(detailSummary).toHaveAttribute("title", OPAQUE_ID);
     expect(listingArguments(fetchMock)).toEqual([OPAQUE_ID]);
-    expect(screen.getByTestId("find-areas-tray").querySelector(`[aria-current="true"]`)).toHaveAttribute("data-zone-id", OPAQUE_ID);
+    const selectedCard = screen.getByTestId("find-areas-tray").querySelector('[aria-current="true"]');
+    expect(selectedCard).toHaveTextContent(TARGET_ZONE.label);
+    expect(selectedCard).toHaveTextContent("候選點 0");
+    expect(selectedCard).not.toHaveTextContent(OPAQUE_ID);
+    expect(selectedCard).toHaveAttribute("data-zone-id", OPAQUE_ID);
+    expect(selectedCard).toHaveAttribute("title", OPAQUE_ID);
     expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
     // Original Survey entry and HEAT_ZONE target remain the only assignment path.
     fireEvent.click(within(screen.getByTestId("find-areas-zone-actions")).getByRole("button", { name: "指派找點任務" }));
