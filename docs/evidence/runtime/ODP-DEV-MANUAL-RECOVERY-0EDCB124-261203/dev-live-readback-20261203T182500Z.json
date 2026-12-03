@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-live-readback-readonly",
+  "task_id": "ODP-DEV-MANUAL-RECOVERY-0EDCB124-261203",
+  "recorded_by": "Claude2",
+  "reviewer": "Codex",
+  "observed_window_utc": "2026-12-03T18:24:30Z..2026-12-03T18:25:30Z",
+  "project": "odayplus-runtime-20260825",
+  "region": "asia-east1",
+  "commands_all_exit_0": [
+    "gcloud run services describe oday-api --region asia-east1 --project odayplus-runtime-20260825 --format=json",
+    "gcloud run services describe oday-web --region asia-east1 --project odayplus-runtime-20260825 --format=json",
+    "gcloud scheduler jobs describe oday-worker-trigger --location asia-east1 --project odayplus-runtime-20260825 --format=json",
+    "gcloud scheduler jobs describe oday-scheduler-trigger --location asia-east1 --project odayplus-runtime-20260825 --format=json",
+    "gcloud run jobs list --region asia-east1 --project odayplus-runtime-20260825 --format=value(metadata.name)",
+    "gcloud run jobs describe oday-worker-r-c149044f866b --region asia-east1 --project odayplus-runtime-20260825 --format=json",
+    "gcloud run jobs describe oday-scheduler-r-c149044f866b --region asia-east1 --project odayplus-runtime-20260825 --format=json",
+    "gcloud run jobs describe oday-migration-r-c149044f866b --region asia-east1 --project odayplus-runtime-20260825 --format=json"
+  ],
+  "raw_output_sha256": {
+    "svc-oday-api.json": "370ca29263d64e57491180b0823f8410560e9264a7e63d780a790461ac3d1873",
+    "svc-oday-web.json": "f63f00c5ab01da0a6d748a5bfa6fb61c4485f29b07b74b420adecc8b68c2d8cb",
+    "trg-oday-worker-trigger.json": "8da85fbcf76821ccae05fd2c872d907a6b49b2731c0b6c4002f48a41739dc0ab",
+    "trg-oday-scheduler-trigger.json": "9883ec7ec0e02090cd24a7eaa356bddade804af3b8801fa4aad3cf07bbd0096b",
+    "jobs.txt": "bfed101a2fd07938d4c0d592220565f82a26a5c07f7496d1470b05466d2c2648",
+    "job-oday-worker-r-c149044f866b.json": "56913fc6ca5ad15fbe737d211037436584158d6e79c150f43d86d85769e86115",
+    "job-oday-scheduler-r-c149044f866b.json": "717c1c9d62d4d3f3453dfbec69ba16f9f1dba806ba06e85b1708b2c5cc826297",
+    "job-oday-migration-r-c149044f866b.json": "4f12d9d9e974c740e2f45dd948ca3a181b8cf2f2a98be6b66c03a882bcf1c862"
+  },
+  "raw_output_retention": "Raw describe outputs were kept in runner temporary storage only (they carry service env/config); this record keeps their sha256 and the fields below.",
+  "services": {
+    "oday-api": {
+      "nonzero_traffic": [
+        {
+          "revisionName": "oday-api-c149044f866b-r47102588022-a1",
+          "percent": 100,
+          "tag": "candidate-c149044f866bb49a-8dcb"
+        }
+      ],
+      "latestReadyRevisionName": "oday-api-c149044f866b-r47102588022-a1",
+      "latestCreatedRevisionName": "oday-api-c149044f866b-r47102588022-a1",
+      "template_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:8d1bda34a8432acffcd36b9319e8f2f27d0f9c0f285cb9151db0e490a25cd8f8",
+      "generation": 266,
+      "observedGeneration": 266
+    },
+    "oday-web": {
+      "nonzero_traffic": [
+        {
+          "revisionName": "oday-web-c149044f866b-r47102588022-a1",
+          "percent": 100,
+          "tag": "candidate-c149044f866bb49a-8dcb"
+        }
+      ],
+      "latestReadyRevisionName": "oday-web-c149044f866b-r47102588022-a1",
+      "latestCreatedRevisionName": "oday-web-c149044f866b-r47102588022-a1",
+      "template_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:497d80f720c11f39120dd9adf8115279b75952590a3df697e078f15c8f2c88ca",
+      "generation": 264,
+      "observedGeneration": 264
+    }
+  },
+  "triggers": {
+    "oday-worker-trigger": {
+      "state": "ENABLED",
+      "schedule": "*/5 * * * *",
+      "timeZone": "Asia/Taipei",
+      "uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-r-c149044f866b:run",
+      "userUpdateTime": "2026-12-03T12:42:02.068746Z",
+      "lastAttemptTime": "2026-12-03T18:20:03.743494Z",
+      "status": {}
+    },
+    "oday-scheduler-trigger": {
+      "state": "ENABLED",
+      "schedule": "0 * * * *",
+      "timeZone": "Asia/Taipei",
+      "uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-r-c149044f866b:run",
+      "userUpdateTime": "2026-12-03T12:41:47.790775Z",
+      "lastAttemptTime": "2026-12-03T18:00:04.052928Z",
+      "status": {}
+    }
+  },
+  "c149_jobs": {
+    "oday-worker-r-c149044f866b": {
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:447108e050dfe74c51ee069c2b0ac6110cc5cc12ff55248eddf4d25ce03d98ce",
+      "latestCreatedExecution": {
+        "name": "oday-worker-r-c149044f866b-58rxj",
+        "creationTimestamp": "2026-12-03T18:25:03.262560Z",
+        "completionStatus": "EXECUTION_PENDING"
+      }
+    },
+    "oday-scheduler-r-c149044f866b": {
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:6b19e277d6ec1fc42ea79528a0f2287cc50d43789b2e31ad61dce992a726f786",
+      "latestCreatedExecution": {
+        "name": "oday-scheduler-r-c149044f866b-vcm6s",
+        "creationTimestamp": "2026-12-03T18:00:04.110251Z",
+        "completionTimestamp": "2026-12-03T18:00:38.613202Z",
+        "completionStatus": "EXECUTION_SUCCEEDED"
+      }
+    },
+    "oday-migration-r-c149044f866b": {
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:447108e050dfe74c51ee069c2b0ac6110cc5cc12ff55248eddf4d25ce03d98ce",
+      "latestCreatedExecution": {
+        "name": "oday-migration-r-c149044f866b-cplfg",
+        "creationTimestamp": "2026-12-03T12:30:39.113069Z",
+        "completionTimestamp": "2026-12-03T12:32:30.578501Z",
+        "completionStatus": "EXECUTION_SUCCEEDED"
+      }
+    }
+  },
+  "candidate_0edcb1245539_resources_present": {
+    "run_jobs_named_r_0edcb1245539": 0,
+    "api_or_web_revision_for_0edcb1245539": false
+  },
+  "comparison_to_rollback_manifest": {
+    "manifest_file": "docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
+    "manifest_file_sha256": "03a56d16b148b81a74acb9cfd3ffd1fb3edcfd1a5daf9ea714843280d1a6fda9",
+    "api_image_equal": true,
+    "web_image_equal": true,
+    "worker_image_equal": true,
+    "scheduler_image_equal": true,
+    "migration_image_equal": true,
+    "both_triggers_target_c149_jobs": true
+  },
+  "agrees_with_coordinator_readback": {
+    "file": ".odp_data/release/full-uat-current-dev-20261203/dev-c149-complete-live-rollback-target-readback.json",
+    "sha256": "0d2bb3725fed68878255b5257fc6148e4bcfee058fcb3bd5a45d1fa076e0db15",
+    "observed_at": "2026-12-03 17:56:07 UTC",
+    "same_revisions_images_trigger_uris_schedules_states": true
+  },
+  "scope": "Read-only describe/list only. No Cloud Run, Scheduler, IAM, billing or GitHub mutation. This is not a v2 dev-failed-live-step-readback receipt and does not by itself authorize any deploy."
+}
