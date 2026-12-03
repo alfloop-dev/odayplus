@@ -954,6 +954,16 @@
   font-size: 12px;
 }
 
+.evidenceCards small,
+.evidenceCards strong {
+  display: block;
+}
+
+.evidenceCards strong {
+  margin-top: 4px;
+  line-height: 1.4;
+}
+
 .storeLightRow {
   display: flex !important;
   align-items: center;
