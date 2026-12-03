@@ -1066,9 +1066,12 @@ class OperatorLiveRepository:
             level = _status(_value(alert, "alert_level")).lower()
             alert_id = str(_value(alert, "alert_id"))
             store_id = str(_value(alert, "store_id"))
-            # The Store workspace selects Store Ops issues, not raw alert IDs.
-            # Without exactly one materialized issue, open the workspace only.
-            issue_id = _forecast_alert_issue_id(alert, store_ops_issues)
+            # Once the alert has its one materialized Store Ops issue, that
+            # issue is the work item (its own status/owner/SLA row); listing
+            # the alert as well would show the same work twice. Without an
+            # issue the alert stays visible and opens the Store workspace only.
+            if _forecast_alert_issue_id(alert, store_ops_issues) is not None:
+                continue
             rows.append(
                 {
                     "id": alert_id,
@@ -1082,10 +1085,7 @@ class OperatorLiveRepository:
                     "workspace": "store",
                     "roles": _roles("ops-lead", "field-lead", "pm-audit"),
                     "tags": ["ForecastOps", level],
-                    "target": {
-                        "workspace": "store",
-                        **({"entityId": issue_id, "tab": "forecastOps"} if issue_id else {}),
-                    },
+                    "target": {"workspace": "store"},
                 }
             )
         return rows
