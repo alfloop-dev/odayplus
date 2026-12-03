@@ -250,6 +250,16 @@ describe("ModelReleaseController production data admission", () => {
     expect(screen.queryByRole("button", { name: "發布" })).not.toBeInTheDocument();
   });
 
+  it("keeps a denied model read unavailable instead of exposing a fixture Model Card", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ detail: "ROLE_DENIED" }), { status: 403 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ModelReleaseController roleId="pm-audit" />);
+    await waitFor(() => expect(screen.getByTestId("operator-data-unavailable")).toHaveAttribute("data-status", "error"));
+    expect(screen.queryByTestId("model-release-controller")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Model Card" })).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+  });
+
   it("preserves a successful empty model list as empty without restoring demo models", async () => {
     stubReads({ items: [] });
     render(<ModelReleaseController roleId="ops-lead" />);

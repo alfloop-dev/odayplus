@@ -570,6 +570,22 @@ describe("Operator console govern route with a delayed shell envelope", () => {
     await expectGovernRouteHealthy();
   });
 
+  it("opens the existing Learning Hub tab from the model command instead of the approvals home", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    const bootstrap = stubDelayedConsoleFetch();
+    const navigate = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
+    render(<OperatorConsole searchParams={{}} />);
+    expect(await screen.findByTestId("operator-console")).toBeInTheDocument();
+    bootstrap.release();
+    await waitFor(() => expect(screen.getByText("開發／驗收 API 資料").closest("[data-data-status]")).toHaveAttribute("data-data-status", "ready"));
+    fireEvent.click(screen.getByTestId("operator-command-trigger"));
+    const palette = await screen.findByTestId("operator-command-palette");
+    fireEvent.change(within(palette).getByRole("combobox", { name: /Command palette search/ }), { target: { value: "模型與學習" } });
+    fireEvent.click(await within(palette).findByRole("option", { name: /模型與學習/ }));
+    expect(navigate).toHaveBeenCalledOnce();
+    expect(navigate).toHaveBeenCalledWith("/operator?ws=govern&tab=learningHub");
+  });
+
   it("survives the delayed envelope when Govern is opened from the command palette", async () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
     const bootstrap = stubDelayedConsoleFetch();
