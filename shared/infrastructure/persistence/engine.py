@@ -41,6 +41,7 @@ _SCHEMA_FILES = (
     "000031_durable_job_availability_sqlite.sql",
     "000037_brand_transfer_observations_sqlite.sql",
     "000038_store_format_conversions_sqlite.sql",
+    "000039_core_store_leases_sqlite.sql",
 )
 
 

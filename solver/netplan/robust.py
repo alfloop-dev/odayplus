@@ -43,6 +43,7 @@ class ScenarioActionOption:
     risk_score: float = 0.0
     capacity_delta: int = 0
     admissible: bool = True
+    destination_site_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,6 +204,19 @@ def _solve_robust_network_plan_impl(
     for option in flattened:
         if not option.admissible:
             model_constraints.append(x[index_by_option[option.option_id]] == 0)
+    site_indices: dict[str, list[int]] = {}
+    for index, option in enumerate(flattened):
+        if option.action is NetworkAction.OPEN:
+            site = (option.destination_site_id or option.entity_id).strip()
+        elif option.action is NetworkAction.MOVE:
+            site = (option.destination_site_id or "").strip()
+        else:
+            site = ""
+        if site:
+            site_indices.setdefault(site, []).append(index)
+    for indices in site_indices.values():
+        if len(indices) > 1:
+            model_constraints.append(cp.sum(x[indices]) <= 1)
 
     budget_expression = cp.sum(
         cp.multiply(
