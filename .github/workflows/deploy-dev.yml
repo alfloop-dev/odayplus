@@ -2057,14 +2057,14 @@ jobs:
       # digest admission consumed the lease for; it is not rewritten. Any failure
       # stops the job: no outputs, so the deploy step below never receives a
       # production reference and the deploy script refuses anything else.
-      - name: Download the admitted manifest for staging or production
-        if: ${{ inputs.environment == 'staging' || inputs.environment == 'production' }}
+      - name: Download the admitted manifest for production image promotion
+        if: ${{ inputs.environment == 'production' }}
         uses: actions/download-artifact@v4
         with:
           name: runtime-release-manifest-${{ inputs.release_sha }}
           run-id: ${{ inputs.manifest_run_id }}
           github-token: ${{ github.token }}
-          path: ${{ env.RELEASE_RECEIPT_DIR }}/admitted-manifest
+          path: ${{ env.RELEASE_RECEIPT_DIR }}/promotion-manifest
 
       - name: Promote the admitted images into the production registry
         id: promote-images
@@ -2072,7 +2072,7 @@ jobs:
         run: >-
           uv run --frozen python delivery_toolchain/release/promote_release_images.py
           --environment "${ODP_DEPLOY_ENV}"
-          --manifest "${RELEASE_RECEIPT_DIR}/admitted-manifest/RELEASE_MANIFEST.json"
+          --manifest "${RELEASE_RECEIPT_DIR}/promotion-manifest/RELEASE_MANIFEST.json"
           --expected-sha "${ODAY_RELEASE_SHA}"
           --expected-digest "${MANIFEST_DIGEST}"
           "--target-registry=${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${GCP_AR_REPO}"
@@ -2351,6 +2351,15 @@ jobs:
             echo "STAGING_BACKEND_PREFIX=${staging_backend_prefix}"
             echo "STAGING_BUNDLE_URI=${staging_bundle_uri}"
           } >> "${GITHUB_ENV}"
+
+      - name: Download the admitted manifest for ephemeral staging
+        if: ${{ inputs.environment == 'staging' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-release-manifest-${{ inputs.release_sha }}
+          run-id: ${{ inputs.manifest_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.RELEASE_RECEIPT_DIR }}/admitted-manifest
 
       - name: Execute ephemeral staging lifecycle create
         if: ${{ inputs.environment == 'staging' }}

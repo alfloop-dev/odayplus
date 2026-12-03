@@ -877,10 +877,12 @@ def test_staging_lifecycle_invocations_gated_on_staging_environment() -> None:
     create_run = str(create_step.get("run", ""))
     manifest_arg = '--manifest "${RELEASE_RECEIPT_DIR}/admitted-manifest/RELEASE_MANIFEST.json"'
     manifest_step = next(
-        step for step in deploy_steps if step.get("name") == "Download the admitted manifest for staging or production"
+        step for step in deploy_steps if step.get("name") == "Download the admitted manifest for ephemeral staging"
     )
+    assert manifest_step.get("if") == "${{ inputs.environment == 'staging' }}"
     assert manifest_step["with"]["run-id"] == "${{ inputs.manifest_run_id }}"
     assert manifest_step["with"]["name"] == "runtime-release-manifest-${{ inputs.release_sha }}"
+    assert manifest_step["with"]["path"] == "${{ env.RELEASE_RECEIPT_DIR }}/admitted-manifest"
     assert deploy_steps.index(manifest_step) < deploy_steps.index(create_step)
     assert manifest_arg in create_run
     assert "uv run --frozen python product_ops/deployment/staging_lifecycle.py create" in create_run
