@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-admission-blockers-and-unapplied-binding-draft",
+  "task_id": "ODP-DEV-MANUAL-RECOVERY-3F783103-261203",
+  "recorded_by": "Claude2",
+  "reviewer": "Codex",
+  "recorded_at_utc": "2026-12-03T16:47:00Z",
+  "candidate_proof": {
+    "file": "dev-candidate-proof-3f7831038152.json",
+    "sha256": "1fe89a55989faaeb2b29a8fb70f57eb6658840b5e9f899e661f2857eb069d014"
+  },
+  "live_readback": {
+    "file": "dev-live-readback-20261203T163847Z.json",
+    "sha256": "93f6702b70455dfa5a2d23d51fdd174073def1ab1047e957251e4ee2b16bb733"
+  },
+  "status": "NOT ADMITTED. Evidence-only draft. The canonical registry and manifest are intentionally unchanged in this change.",
+  "exact_blockers": [
+    {
+      "id": "B1-human-ops-dev-request",
+      "owner": "Human/Ops",
+      "blocker": "No exact Human/Ops Dev request or approval exists for candidate 3f7831038152 / manifest sha256:cddd4d96... / build 47136539050. The Supervisor issuer (.orchestrator/release_lease_integration.py request_errors) requires on this runtime_release task a release_lease_request with kind runtime_release_deploy, status approved, approved_by Human/Ops, approval_id, nonce, approved_at/expires_at, candidate_sha, manifest_digest, target_environment dev, action deploy and manifest_run_id 47136539050.",
+      "not_done_here": "No request, approval id, nonce or expiry was invented or written."
+    },
+    {
+      "id": "B2-single-slot-canonical-registry-held-by-c5",
+      "owner": "Human/Ops with Root (sequencing decision)",
+      "blocker": "The issuer reads docs/evidence/gates/RELEASE_GATE_REGISTRY.json and RELEASE_MANIFEST.json from the canonical status root (status_file parent) and requires release.candidate_sha, release.manifest_digest and candidate_rebind.to_candidate_sha/to_manifest_digest/build_run.run_id to equal the request (_exact_binding_errors, _build_run_binding_errors). Today both files bind c5ace8df081b at staging-verified with the production GO HUMANOPS-PRODUCTION-GO-20261202-R1783 (registry sha256 69c5b6c3..., manifest sha256 88d66947...). Binding 3f7831038152 there replaces the active Core Ops c5 production binding; the registry has no second slot. This change therefore does not modify either file. Applying the draft below needs an explicit decision on ordering against the c5 production activity (for example after c5 completes, with the c5 block moved unchanged into candidate_rebind.history as in PR #1394).",
+      "not_done_here": "RELEASE_GATE_REGISTRY.json and RELEASE_MANIFEST.json are byte-identical to origin/dev 3f7831038152."
+    },
+    {
+      "id": "B3-dev-target-gates-not-cleared-for-3f78",
+      "owner": "gate-1 owner Claude/reviewer Codex2; gate-4 Human/Ops (HD-07)",
+      "blocker": "check_release_gate_registry.py requires, for decision go with admission_target dev, every gate bound to admission_target dev to be cleared and every gate to carry release_sha == candidate. Dev-target gates are gate-0 (Code; passed for c5 only), gate-1 (Contract; blocked pending HD-07 contract review) and gate-4 (Security and Privacy; blocked pending HD-07 Human/Ops disposition). For 3f78 only gate-0 has ready evidence (push CI 47118893240, all 12 jobs success, none skipped). gate-1 needs a contract review receipt covering 3f78 and gate-4 needs a fresh Human/Ops disposition; neither exists.",
+      "not_done_here": "No gate receipt or disposition was authored."
+    },
+    {
+      "id": "B4-dispatch-ref-ancestry-time-limited",
+      "owner": "Root / merge queue",
+      "blocker": "Live .orchestrator/config.json release_lease_issuer.dispatch_ref is 'dev', and the issuer and the deploy admission job require dev to be an evidence-only descendant of the candidate (check_candidate_ancestry). At 2026-12-03T16:41:02Z origin/dev == 3f7831038152, but PR #1853 (modules/learninghub/application/release.py, tests/integration/test_learninghub_release.py) is in the dev merge queue on top of it. Once any non-evidence commit lands on dev, 3f7831038152 can no longer be signed or dispatched and a fresh candidate build of the new dev tip (with the same c149 rollback manifest) is required instead.",
+      "not_done_here": "Merge queue not touched."
+    },
+    {
+      "id": "R1-attempt1-migration-root-cause-unknown",
+      "owner": "Ops (risk, not a gate)",
+      "blocker": "Attempt 1 failed because migration execution oday-migration-r-3f7831038152-vrflp sat in image import until 'Resource readiness deadline exceeded'; the previous c149 migration with a same-size worker image started after 69 s. No record establishes the cause, so a manual deploy can repeat the failure. The residual job oday-migration-r-3f7831038152 is updated in place by `gcloud run jobs deploy` and does not block by name."
+    },
+    {
+      "id": "O1-build-receipt-task-id",
+      "owner": "Reviewer to confirm",
+      "blocker": "Build 47136539050 phase/environment receipts name task_id ODP-DEV-LIVE-DEPLOY-EXECUTION-001 (archived). A lease would be issued for ODP-DEV-MANUAL-RECOVERY-3F783103-261203. check_runtime_admission.py binds the lease task_id to the deploy dispatch task_id; no check comparing it to the build receipt task_id was found. Recorded as an observation, not proven harmless by a run."
+    }
+  ],
+  "unapplied_binding_draft": {
+    "applies_to": "docs/evidence/gates/RELEASE_GATE_REGISTRY.json and docs/evidence/gates/RELEASE_MANIFEST.json -- only after B1-B4 are resolved; NOT applied by this change",
+    "release_manifest": "replace with byte-identical built-RELEASE_MANIFEST-3f7831038152.json (sha256 689eedc880938731908bda88790a23a032a37d1847d6036ec4a53fb3fe645ab4)",
+    "release": {
+      "candidate_sha": "3f7831038152bb63f22aa665d4243237e913ec5a",
+      "candidate_ref": "refs/heads/dev",
+      "manifest_ref": "docs/evidence/gates/RELEASE_MANIFEST.json",
+      "manifest_digest": "sha256:cddd4d96c1369feb737f0c5adc69697604df4c215b97bbcef5731d52bc5a1fcf",
+      "stage": "candidate-built",
+      "environment": "dev",
+      "admission_target": "dev",
+      "decision": "no-go",
+      "decision_owner": "Human/Ops",
+      "decision_note": "Draft only. Dev recovery candidate odp-3f7831038152 from Runtime Release build 47136539050 with full c149044f866b rollback; awaiting exact Human/Ops Dev request and gate-1/gate-4 clearance."
+    },
+    "candidate_rebind": {
+      "task_id": "ODP-DEV-MANUAL-RECOVERY-3F783103-261203",
+      "from_candidate_sha": "<candidate bound at application time; c5ace8df081bad585bdd837aecd5b87a5a8dd274 today, moved unchanged to history>",
+      "to_candidate_sha": "3f7831038152bb63f22aa665d4243237e913ec5a",
+      "to_manifest_digest": "sha256:cddd4d96c1369feb737f0c5adc69697604df4c215b97bbcef5731d52bc5a1fcf",
+      "re_attestation_required": true,
+      "build_run": {
+        "workflow": "Runtime Release",
+        "run_id": 47136539050,
+        "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47136539050",
+        "event": "workflow_dispatch",
+        "triggering_actor": "ajoe734",
+        "phase": "build",
+        "conclusion": "success",
+        "release_sha_input": "3f7831038152bb63f22aa665d4243237e913ec5a",
+        "deploy_jobs": "skipped; no lease supplied, nothing deployed",
+        "evidence": "docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/dev-candidate-proof-3f7831038152.json"
+      },
+      "candidate_ci_runs": [
+        47118893240
+      ],
+      "approval_id": null,
+      "approval_status": "not-requested"
+    },
+    "release_lease_request_shape": {
+      "kind": "runtime_release_deploy",
+      "status": "<approved only by Human/Ops>",
+      "task_id": "ODP-DEV-MANUAL-RECOVERY-3F783103-261203",
+      "approved_by": "Human/Ops",
+      "approval_id": null,
+      "nonce": null,
+      "approved_at": null,
+      "expires_at": null,
+      "candidate_sha": "3f7831038152bb63f22aa665d4243237e913ec5a",
+      "manifest_digest": "sha256:cddd4d96c1369feb737f0c5adc69697604df4c215b97bbcef5731d52bc5a1fcf",
+      "target_environment": "dev",
+      "action": "deploy",
+      "manifest_run_id": "47136539050"
+    }
+  },
+  "preserved": [
+    "Archived ODP-DEV-LIVE-DEPLOY-EXECUTION-001 kept as provenance; the original Dev entry point .github/workflows/deploy-dev.yml (build -> Supervisor-signed deploy) is unchanged.",
+    "Core Ops c5 registry, manifest, branch, approvals and lease evidence untouched.",
+    "No approval, GO, lease request, signature, dispatch, merge or external message by this task."
+  ]
+}
