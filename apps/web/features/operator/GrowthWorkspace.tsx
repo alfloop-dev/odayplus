@@ -760,10 +760,11 @@ function CampaignWorkbench({
                 href={href({ item: item.id })}
                 className={[g.actionCard, item.id === selected?.id ? g.actionCardSelected : ""].join(" ")}
                 aria-selected={item.id === selected?.id}
+                data-growth-item-id={item.id}
                 data-testid={`growth-item-${item.id}`}
+                title={item.id}
               >
                 <div className={g.actionTop}>
-                  <span className={g.mono}>{item.id}</span>
                   <span className={[g.typeBadge, KIND_TONE[kind]].join(" ")}>{KIND_SHORT[kind]}</span>
                   <span className={g.statusBadge}>{statusLabel(item.status)}</span>
                   <span className={g.actionNext}>下一步：{NEXT_STEP[item.status] ?? "—"}</span>
@@ -863,8 +864,7 @@ function GrowthActionDetail({
   return (
     <aside className={g.detailPanel} data-testid="growth-item-detail" aria-label={`${item.name} 詳情`}>
       <div>
-        <div className={g.detailIdRow}>
-          <span className={g.mono}>{item.id}</span>
+        <div className={g.detailIdRow} data-growth-item-id={item.id} title={item.id}>
           <span className={g.statusBadge}>{statusLabel(status)}</span>
         </div>
         <div className={g.detailTitle}>{item.name}</div>
@@ -1256,8 +1256,8 @@ function GrowthOutcomeDialog({
     <div className={`${g.modalBackdrop} ${g.outcomeBackdrop}`} data-screen-label="Dialog Growth Outcome"
       data-testid="growth-outcome-modal" onMouseDown={(event) => { if (event.target === event.currentTarget && !isSubmitting) onClose(); }}>
       <div className={g.outcomeDialog} ref={panelRef} role="dialog" aria-modal="true" aria-labelledby="growth-outcome-title">
-        <header className={g.outcomeDialogHeader}>
-          <h2 id="growth-outcome-title">活動成效判斷</h2><span className={g.mono}>{item.id}</span>
+        <header className={g.outcomeDialogHeader} data-growth-item-id={item.id} title={item.id}>
+          <h2 id="growth-outcome-title">活動成效判斷</h2>
           <button type="button" className={g.closeButton} aria-label="關閉活動成效判斷" onClick={onClose} disabled={isSubmitting}>×</button>
         </header>
         <div className={g.outcomeDialogBody}>

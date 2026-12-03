@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, createElement, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, createElement, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { bindCanonicalIntakeFetch, CanonicalIntakeReadError, type CanonicalIntakeReadContext } from "./canonicalIntakeTransport";
 import { readOperatorBrowserHints } from "../../operatorSecurityHeaders";
 import { parseCanonicalCommandReceiptReference, readCanonicalCommandReceipt,
@@ -243,7 +243,8 @@ export function useCanonicalIntakeCommand<P extends object, R extends Receipt>(c
   // Read-only presentation of this form's validated result, never another
   // command packet. Dismissing the workspace summary cannot re-enable it.
   const presented = useRef<{ context: CanonicalIntakeReadContext; receipt: R } | null>(null);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // The committed controls can receive a click before passive effects run.
+  useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const bound = owner.matches(context);
   const own = bound && owner.command?.source === source;
   if (presented.current && !owner.matches(presented.current.context)) presented.current = null;
