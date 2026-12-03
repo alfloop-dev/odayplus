@@ -597,10 +597,16 @@ export function DesignTodayWorkspace({
           </div>
           <div className={styles.issueTable}>
             {activeTodayRows.map((row) => (
-              <button className={styles.todayRow} key={row.id} onClick={() => onQueueSelect("store")} type="button">
+              <button
+                className={styles.todayRow}
+                data-today-item-id={row.id}
+                key={row.id}
+                onClick={() => onQueueSelect("store")}
+                title={row.id}
+                type="button"
+              >
                 <i data-tone={row.tone} />
                 <span className={styles.rowMain}>
-                  <small>{row.id}</small>
                   <strong>{row.title}</strong>
                   <span>{row.store || row.storeName}</span>
                   <span className={styles.tagLine}>

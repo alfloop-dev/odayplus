@@ -169,14 +169,15 @@ export function TodayWorkspace({
                     data-target-entity={item.target.entityId}
                     data-target-tab={item.target.tab}
                     data-target-workspace={item.target.workspace}
+                    data-today-item-id={item.id}
                     key={item.id}
                     onClick={() => onTargetSelect(item.target, item.id)}
+                    title={item.id}
                     type="button"
                   >
                     <i aria-hidden="true" className={styles.todayToneDot} data-tone={item.tone ?? "neutral"} />
                     <span className={styles.todayQueueMain}>
                       <span className={styles.todayQueueTitle}>
-                        <small>{item.id}</small>
                         <strong title={item.title}>{interventionLabel(item.title)}</strong>
                       </span>
                       <span className={styles.todayQueueContext}>
