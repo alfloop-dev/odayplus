@@ -189,13 +189,15 @@ export function CandidatePanel({
                 <article
                   className={styles.candidateCard}
                   data-active={selected?.id === row.id ? "true" : undefined}
+                  data-candidate-id={row.id}
                   data-testid={`candidate-row-${row.id}`}
                   data-tone={row.scored ? tone : row.gate.passed ? "watch" : "risk"}
                   key={row.id}
                   onClick={() => onSelectCandidate ? onSelectCandidate(row.id) : setSelectedId(row.id)}
+                  title={row.id}
                 >
                   <div className={styles.candidateCardHead}>
-                    <span>{row.id}</span>
+                    <span>候選新址</span>
                     <ToneBadge tone={row.gate.passed ? (row.scored ? tone : "watch") : "risk"}>
                       {nativeWorkflow ? nativeStageLabel(nativeWorkflow[row.id]) : row.scored ? [row.recommendation, row.score].filter((value) => value !== null).join(" ") : row.gate.passed ? "可評分" : "缺資料"}
                     </ToneBadge>
@@ -366,8 +368,7 @@ function GateDetail({
   return (
     <>
       <div>
-        <div className={styles.detailIdLine}>
-          <span>{candidate.id}</span>
+        <div className={styles.detailIdLine} data-candidate-id={candidate.id} title={candidate.id}>
           <ToneBadge tone={candidate.gate.passed ? "watch" : "risk"}>{canonical ? nativeStageLabel(nativeWorkflow) : candidate.scored ? "已評分" : candidate.gate.passed ? "可評分" : "缺資料"}</ToneBadge>
         </div>
         <h3>{candidate.title}</h3>
