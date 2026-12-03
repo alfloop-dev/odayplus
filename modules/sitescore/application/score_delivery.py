@@ -11,7 +11,7 @@ import json
 import math
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4, uuid5
 
@@ -149,7 +149,7 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
             raise ScoreDeliveryDenied("SITESCORE_CURRENT_DATA_GATE_BLOCKED")
 
     @staticmethod
-    def _validate_pit(candidate: Any, tenant: str, now: datetime) -> None:
+    def _validate_pit(candidate: Any, tenant: str, now: datetime, *, prediction_origin_time: datetime) -> None:
         from models.model_ready.contracts import MODEL_SPECS
         from models.shared_ml.production_runtime import (
             ProductionModelInputError,
@@ -159,7 +159,10 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
         snapshot = candidate.feature_snapshot_time
         if not isinstance(snapshot, datetime) or snapshot.tzinfo is None or snapshot.utcoffset() is None:
             raise ProductionModelInputError("SITESCORE_FEATURE_TIMEZONE_REQUIRED")
-        if snapshot > now or now - snapshot > SITESCORE_FEATURE_MAX_AGE:
+        snapshot_utc = snapshot.astimezone(UTC)
+        now_utc = now.astimezone(UTC)
+        origin_utc = prediction_origin_time.astimezone(UTC)
+        if snapshot_utc > min(now_utc, origin_utc) or now_utc - snapshot_utc > SITESCORE_FEATURE_MAX_AGE:
             raise ProductionModelInputError("SITESCORE_FEATURE_TIME_INVALID")
         address, site = candidate.address, candidate.candidate_site
         if not site.target_format_code or not address.h3_res_9 or not candidate.listing.snapshot_id:
@@ -246,7 +249,7 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                 self._current_inputs(tenant, candidate)
                 admission = validate_score_admission(self.engine, intake, candidate)
                 now = self._now()
-                self._validate_pit(candidate, tenant, now)
+                self._validate_pit(candidate, tenant, now, prediction_origin_time=now)
                 model = self._read_model()
                 request_id = str(uuid4())
                 job_id = str(uuid5(UUID(request_id), "sitescore"))
@@ -492,7 +495,13 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                     or row["status"] not in {"FAILED", "CANCELLED"} or row["attempt"] >= row["max_attempts"]):
                 raise ScoreDeliveryConflict("SITESCORE_REPLAY_VERSION_OR_STATE_CONFLICT")
             self._current_inputs(tenant, candidate)
-            self._validate_pit(candidate, tenant, self._now())
+            try:
+                prediction_origin_time = _time(row["payload"]["prediction_origin_time"])
+            except (KeyError, TypeError, ValueError):
+                raise ScoreDeliveryDenied("SITESCORE_REPLAY_PINNED_INPUT_CHANGED") from None
+            if prediction_origin_time.utcoffset() is None:
+                raise ScoreDeliveryDenied("SITESCORE_REPLAY_PINNED_INPUT_CHANGED")
+            self._validate_pit(candidate, tenant, self._now(), prediction_origin_time=prediction_origin_time)
             if (self._fingerprint(intake, promotion, candidate) != request["input_sha256"]
                     or validate_score_admission(self.engine, intake, candidate) != request["admission"]
                     or score_retry_policy() != request["retry_policy"]):
@@ -506,7 +515,6 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                     payload["generation"] += 1
                     payload["actor_id"] = principal.subject_id
                     payload.pop("worker_acceptance", None)
-                    payload["prediction_origin_time"] = self._now().isoformat()
                     token = self._signed(str(row["job_id"]), tenant, payload["generation"])
                     self._update(row, status="QUEUED", payload=payload, fence_token=row["fence_token"] + 1,
                         cancellation_requested_at=None, last_error=None, next_attempt_at=None,
