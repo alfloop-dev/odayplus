@@ -52,6 +52,9 @@ jobs:
               "task/ODP-MLFLOW-SECURITY-AUDIT-261201",
               "task/ODP-SITESCORE-ATTEMPT-RETRY-CONVERGENCE-261203",
               "task/ODP-POSTGRES-INITIALIZATION-POOL-CLEANUP-261203",
+              "task/ODP-NATIVE-CAPTURE-POSTGRES-CI-RETRY-261203",
+              "task/ODP-SITESCORE-INPUT-VALIDATION-261203",
+              "task/ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001",
               "task/ODP-CI-FROZEN-QUEUE-DEV-PUSH-261203",
           }
           event_name = os.environ["GITHUB_EVENT_NAME"]
