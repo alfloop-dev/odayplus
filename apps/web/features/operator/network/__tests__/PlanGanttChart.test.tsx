@@ -173,9 +173,15 @@ describe("NetPlan Quarterly Gantt Chart Component (PlanGanttChart)", () => {
 
     // Verify rows for each distinct planning entity
     expect(screen.getByTestId("gantt-row-STORE-101")).toBeInTheDocument();
-    expect(screen.getByTestId("gantt-row-header-STORE-101")).toHaveTextContent("STORE-101");
+    // Raw entity ids are kept for hover/automation, not rendered as visible text.
+    for (const [entityId, name] of [["STORE-101", "台北信義店"], ["STORE-202", "新北板橋店"]]) {
+      const header = screen.getByTestId(`gantt-row-header-${entityId}`);
+      expect(header).toHaveAttribute("data-entity-id", entityId);
+      expect(header).toHaveAttribute("title", entityId);
+      expect(header).not.toHaveTextContent(entityId);
+      expect(header).toHaveTextContent(name);
+    }
     expect(screen.getByTestId("gantt-row-STORE-202")).toBeInTheDocument();
-    expect(screen.getByTestId("gantt-row-header-STORE-202")).toHaveTextContent("STORE-202");
     expect(screen.getByTestId("gantt-row-SITE-C01")).toBeInTheDocument();
     expect(screen.getByTestId("gantt-row-SITE-C02")).toBeInTheDocument();
   });

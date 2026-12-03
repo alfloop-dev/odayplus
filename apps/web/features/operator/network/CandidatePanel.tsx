@@ -49,7 +49,7 @@ export function CandidatePanel({
 }: {
   submissionOffers?: Record<string, ReviewSubmissionOffer>;
   onRequestSubmission?: (offer: ReviewSubmissionOffer) => void;
-  onOpenSurvey?: (target: SurveyTarget) => void;
+  onOpenSurvey?: (target: SurveyTarget, targetName: string) => void;
   nativeWorkflow?: CandidateNativeWorkflowReads;
   onViewReview?: (target: CandidateReviewReadTarget) => void;
   selectedCandidateId?: string | null;
@@ -189,13 +189,15 @@ export function CandidatePanel({
                 <article
                   className={styles.candidateCard}
                   data-active={selected?.id === row.id ? "true" : undefined}
+                  data-candidate-id={row.id}
                   data-testid={`candidate-row-${row.id}`}
                   data-tone={row.scored ? tone : row.gate.passed ? "watch" : "risk"}
                   key={row.id}
                   onClick={() => onSelectCandidate ? onSelectCandidate(row.id) : setSelectedId(row.id)}
+                  title={row.id}
                 >
                   <div className={styles.candidateCardHead}>
-                    <span>{row.id}</span>
+                    <span>候選新址</span>
                     <ToneBadge tone={row.gate.passed ? (row.scored ? tone : "watch") : "risk"}>
                       {nativeWorkflow ? nativeStageLabel(nativeWorkflow[row.id]) : row.scored ? [row.recommendation, row.score].filter((value) => value !== null).join(" ") : row.gate.passed ? "可評分" : "缺資料"}
                     </ToneBadge>
@@ -319,7 +321,7 @@ function GateDetail({
 }: {
   submissionOffer?: ReviewSubmissionOffer;
   onRequestSubmission?: (offer: ReviewSubmissionOffer) => void;
-  onOpenSurvey?: (target: SurveyTarget) => void;
+  onOpenSurvey?: (target: SurveyTarget, targetName: string) => void;
   nativeWorkflow?: CandidateNativeWorkflowRead;
   canonical?: boolean;
   onViewReview?: (target: CandidateReviewReadTarget) => void;
@@ -366,8 +368,7 @@ function GateDetail({
   return (
     <>
       <div>
-        <div className={styles.detailIdLine}>
-          <span>{candidate.id}</span>
+        <div className={styles.detailIdLine} data-candidate-id={candidate.id} title={candidate.id}>
           <ToneBadge tone={candidate.gate.passed ? "watch" : "risk"}>{canonical ? nativeStageLabel(nativeWorkflow) : candidate.scored ? "已評分" : candidate.gate.passed ? "可評分" : "缺資料"}</ToneBadge>
         </div>
         <h3>{candidate.title}</h3>
@@ -427,7 +428,7 @@ function GateDetail({
           {reviewTarget.relation === "historical" ? "查看歷史審核" : "查看審核"}
         </button> : null}
         <button disabled={busy || !onOpenSurvey} title={onOpenSurvey ? "查看目前實體的已保存現勘任務並指派" : "現勘指派服務未接通"}
-          onClick={() => onOpenSurvey?.({ kind: "CANDIDATE_SITE", id: candidate.id })} type="button">指派現勘</button>
+          onClick={() => onOpenSurvey?.({ kind: "CANDIDATE_SITE", id: candidate.id }, candidate.title)} type="button">指派現勘</button>
         <button disabled title="仲介聯絡服務未接通" type="button">聯絡仲介</button>
         <button disabled={busy || !onToggleCompare} onClick={() => onToggleCompare?.(candidate.id)} type="button">
           {candidate.inCompare ? "移出比較" : "加入比較"}

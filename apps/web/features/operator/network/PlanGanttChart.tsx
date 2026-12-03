@@ -672,9 +672,10 @@ export function PlanGanttChart({
                     {/* Entity Header Cell */}
                     <div
                       className={styles.entityLabelCell}
+                      data-entity-id={entity.id}
                       data-testid={`gantt-row-header-${entity.id}`}
+                      title={entity.id}
                     >
-                      <span className={styles.entityIdText}>{entity.id}</span>
                       <span className={styles.entitySubText}>
                         {entity.name !== entity.id ? entity.name : entity.type === "candidate_site" ? "候選新址" : "既有門市"}
                       </span>
