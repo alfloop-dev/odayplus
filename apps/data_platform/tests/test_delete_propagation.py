@@ -656,6 +656,50 @@ def _land(store: PsycopgCanonicalStore, kind: SourceKind, document: dict[str, An
     return run_id, envelope, store.apply_batch(kind, [envelope], partition_key="2026-07-23")
 
 
+def test_reconcile_mixed_replay_preserves_first_lineage_and_current_quarantine(live_store) -> None:
+    store = live_store.store
+    kind = SourceKind.MERCHANT
+    old_run, old, _ = _land(store, kind, _merchant_document("replayed"))
+    _, held, _ = _land(store, kind, _merchant_document("now-quarantined"))
+    _land(store, kind, _merchant_document("unrelated"))
+    run, fresh, _ = _land(store, kind, _merchant_document("fresh"))
+    replay = replace(old, run_id=run)
+    assert store.apply_batch(kind, [replay], partition_key="2026-07-23").valid_loaded == 1
+    with live_store.connect() as conn:
+        conn.execute("CREATE SCHEMA fongniao_raw")
+        conn.execute("""CREATE TABLE fongniao_raw.raw_merchant (
+            run_id text, source_kind text, source_id text, source_snapshot_id text, content_sha256 text
+        )""")
+        for row in (replay, fresh, held):
+            conn.execute(
+                "INSERT INTO fongniao_raw.raw_merchant VALUES (%s, %s, %s, %s, %s)",
+                (run, kind.value, row.source_id, row.source_snapshot_id, row.content_sha256),
+            )
+        store._quarantine(
+            conn,
+            replace(held, run_id=run),
+            partition_key="2026-07-23",
+            reason_code="SOURCE_DELETED",
+            reason_detail="held on replay",
+        )
+
+    keys = [f"{row.source_snapshot_id}:{row.content_sha256}" for row in (replay, fresh, held)]
+    args = (run, kind, 3, aggregate_checksum(keys), aggregate_checksum(keys[:2]))
+    result = store.reconcile(*args)
+    assert result.reconciled and result.valid_loaded == 2 and result.quarantined_count == 1
+    with live_store.connect() as conn:
+        assert conn.execute(
+            "SELECT DISTINCT run_id::text FROM data_plane.canonical_lineage "
+            "WHERE source_snapshot_id = %s",
+            (old.source_snapshot_id,),
+        ).fetchall() == [(old_run,)]
+        conn.execute(
+            "DELETE FROM data_plane.canonical_lineage WHERE source_snapshot_id = %s",
+            (old.source_snapshot_id,),
+        )
+    assert not store.reconcile(*args).reconciled  # raw alone is not canonical evidence
+
+
 def _domain_input_rows(connect, source_id: str) -> list[tuple[Any, ...]]:
     with connect() as connection:
         query = sql.SQL(
