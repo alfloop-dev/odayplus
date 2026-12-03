@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from apps.data_platform.config import DataPlaneConfig
+from apps.data_platform.schema import install_control_schema
 from apps.data_platform.contracts import (
     BackfillWindow,
     ProjectionBatchResult,
@@ -284,10 +284,8 @@ class PsycopgCanonicalStore:
         return self._config.control_schema
 
     def install(self) -> None:
-        path = Path(__file__).with_name("sql") / "control_schema.sql"
-        sql = path.read_text(encoding="utf-8").replace("{{control_schema}}", self._schema)
         with self._connect() as connection:
-            connection.execute(sql)
+            install_control_schema(connection, control_schema=self._schema)
 
     def begin_run(
         self,

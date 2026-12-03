@@ -1383,6 +1383,12 @@ jobs:
           WORKER_IMAGE_INPUT: ${{ inputs.worker_image }}
           SCHEDULER_IMAGE_INPUT: ${{ inputs.scheduler_image }}
           MANIFEST_DIGEST_INPUT: ${{ inputs.manifest_digest }}
+          CANDIDATE_SHA_INPUT: ${{ inputs.release_sha }}
+          ODP_RESIDENCY_APPROVED_BUCKETS: ${{ vars.ODP_RESIDENCY_APPROVED_BUCKETS }}
+          ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY: ${{ vars.ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY }}
+          ODP_AUDIT_WORM_SINK_URI: ${{ vars.ODP_AUDIT_WORM_SINK_URI }}
+          ODP_STAGING_AUDIT_RECOVERY_OBJECT_GET_ROLE: ${{ vars.ODP_STAGING_AUDIT_RECOVERY_OBJECT_GET_ROLE }}
+          ODP_STAGING_KMS_KEY_ID: ${{ vars.ODP_STAGING_KMS_KEY_ID }}
         run: |
           set -euo pipefail
           umask 077
@@ -1408,6 +1414,38 @@ jobs:
           promotion_args=()
           if [ "${RELEASE_ENVIRONMENT}" = "production" ]; then
             promotion_args+=("--target-registry=${TARGET_GCP_REGION}-docker.pkg.dev/${TARGET_GCP_PROJECT}/${TARGET_GCP_AR_REPO}")
+          fi
+          if [ "${RELEASE_ENVIRONMENT}" = "staging" ]; then
+            uv run --frozen python - "${RELEASE_RECEIPT_DIR}/admitted-manifest/RELEASE_MANIFEST.json" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          from product_ops.deployment.release_manifest import load_manifest, manifest_release_profile
+          from product_ops.deployment.staging_lifecycle import (
+              STAGING_AUDIT_RECOVERY_ROLE_ENV,
+              staging_audit_worm_inputs,
+              verify_staging_audit_foundation,
+          )
+
+          manifest, errors = load_manifest(
+              Path(sys.argv[1]),
+              expected_candidate_sha=os.environ["CANDIDATE_SHA_INPUT"],
+              expected_digest=os.environ["MANIFEST_DIGEST_INPUT"],
+          )
+          if manifest is None or errors:
+              raise SystemExit("Staging audit preflight requires the bound release manifest")
+          project = os.environ["TARGET_GCP_PROJECT"]
+          binding = staging_audit_worm_inputs(
+              manifest_release_profile(manifest), project, os.environ["ODP_AUDIT_WORM_SINK_URI"],
+              os.environ[STAGING_AUDIT_RECOVERY_ROLE_ENV],
+          )
+          if binding:
+              verify_staging_audit_foundation(
+                  binding, project_id=project, region=os.environ["TARGET_GCP_REGION"],
+                  kms_key_id=os.environ["ODP_STAGING_KMS_KEY_ID"],
+              )
+          PY
           fi
           uv run python delivery_toolchain/release/check_runtime_admission.py \
             --sha "${EVENT_SHA}" \
@@ -2019,14 +2057,14 @@ jobs:
       # digest admission consumed the lease for; it is not rewritten. Any failure
       # stops the job: no outputs, so the deploy step below never receives a
       # production reference and the deploy script refuses anything else.
-      - name: Download the admitted manifest for production image promotion
-        if: ${{ inputs.environment == 'production' }}
+      - name: Download the admitted manifest for staging or production
+        if: ${{ inputs.environment == 'staging' || inputs.environment == 'production' }}
         uses: actions/download-artifact@v4
         with:
           name: runtime-release-manifest-${{ inputs.release_sha }}
           run-id: ${{ inputs.manifest_run_id }}
           github-token: ${{ github.token }}
-          path: ${{ env.RELEASE_RECEIPT_DIR }}/promotion-manifest
+          path: ${{ env.RELEASE_RECEIPT_DIR }}/admitted-manifest
 
       - name: Promote the admitted images into the production registry
         id: promote-images
@@ -2034,7 +2072,7 @@ jobs:
         run: >-
           uv run --frozen python delivery_toolchain/release/promote_release_images.py
           --environment "${ODP_DEPLOY_ENV}"
-          --manifest "${RELEASE_RECEIPT_DIR}/promotion-manifest/RELEASE_MANIFEST.json"
+          --manifest "${RELEASE_RECEIPT_DIR}/admitted-manifest/RELEASE_MANIFEST.json"
           --expected-sha "${ODAY_RELEASE_SHA}"
           --expected-digest "${MANIFEST_DIGEST}"
           "--target-registry=${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${GCP_AR_REPO}"
@@ -2318,6 +2356,9 @@ jobs:
         if: ${{ inputs.environment == 'staging' }}
         env:
           RESTORE_AB_ALEMBIC_REVISION: ${{ inputs.restore_ab_alembic_revision }}
+          ODP_RESIDENCY_APPROVED_BUCKETS: ${{ vars.ODP_RESIDENCY_APPROVED_BUCKETS }}
+          ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY: ${{ vars.ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY }}
+          ODP_STAGING_AUDIT_RECOVERY_OBJECT_GET_ROLE: ${{ vars.ODP_STAGING_AUDIT_RECOVERY_OBJECT_GET_ROLE }}
         run: |
           set -euo pipefail
           # The verify backup/restore drill dumps the release database into the
@@ -2328,10 +2369,11 @@ jobs:
           if [ -n "${RESTORE_AB_ALEMBIC_REVISION:-}" ]; then
             restore_ab_args+=(--restore-ab-alembic-revision "${RESTORE_AB_ALEMBIC_REVISION}")
           fi
-          python3 product_ops/deployment/staging_lifecycle.py create \
+          uv run --frozen python product_ops/deployment/staging_lifecycle.py create \
             --release-id "${STAGING_RELEASE_ID}" \
             --candidate-sha "${ODAY_RELEASE_SHA}" \
             --manifest-digest "${MANIFEST_DIGEST}" \
+            --manifest "${RELEASE_RECEIPT_DIR}/admitted-manifest/RELEASE_MANIFEST.json" \
             --project-id "${GCP_PROJECT}" \
             --region "${GCP_REGION}" \
             --cloud-sql-instance "${GCP_CLOUD_SQL_INSTANCE}" \
@@ -2350,6 +2392,8 @@ jobs:
             --state-dir "${STAGING_STATE_DIR}" \
             --terraform-backend-bucket "${ODP_STAGING_TERRAFORM_STATE_BUCKET}" \
             --terraform-backend-prefix "${STAGING_BACKEND_PREFIX}" \
+            --recovery-bundle-uri "${STAGING_BUNDLE_URI}" \
+            --run-attempt "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --outputs-out "${STAGING_OUTPUTS_FILE}" \
             --receipt "${RELEASE_RECEIPT_DIR}/staging-lifecycle-create.json"
 
@@ -2375,10 +2419,11 @@ jobs:
           if [ -n "${RESTORE_AB_ALEMBIC_REVISION:-}" ]; then
             restore_ab_args+=(--restore-ab-alembic-revision "${RESTORE_AB_ALEMBIC_REVISION}")
           fi
-          python3 product_ops/deployment/staging_lifecycle.py verify \
+          uv run --frozen python product_ops/deployment/staging_lifecycle.py verify \
             --release-id "${STAGING_RELEASE_ID}" \
             --candidate-sha "${ODAY_RELEASE_SHA}" \
             --manifest-digest "${MANIFEST_DIGEST}" \
+            --manifest "${RELEASE_RECEIPT_DIR}/admitted-manifest/RELEASE_MANIFEST.json" \
             --project-id "${GCP_PROJECT}" \
             --region "${GCP_REGION}" \
             --cloud-sql-instance "${GCP_CLOUD_SQL_INSTANCE}" \

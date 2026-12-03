@@ -12,7 +12,10 @@ from __future__ import annotations
 import json
 import subprocess
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -30,7 +33,10 @@ from delivery_toolchain.release.release_lease import (
     generate_keypair,
     sign_lease,
 )
-from delivery_toolchain.release.release_manifest import compute_manifest_digest
+from delivery_toolchain.release.release_manifest import (
+    build_release_profile,
+    compute_manifest_digest,
+)
 
 SHA = "e" * 40
 TASK_ID = "SINGLE-RUNTIME-RELEASE-0D1603CF"
@@ -228,6 +234,146 @@ def test_a_valid_lease_and_go_registry_admits_and_consumes(release) -> None:
     assert receipt["admitted"] is True
     assert receipt["consumed_at"] is not None
     assert release["store"].get(release["lease"]["lease_id"])["state"] == STATE_CONSUMED
+
+
+def _native_staging_snapshot_bytes(release_id: str = RELEASE_ID) -> bytes:
+    from product_ops.deployment.staging_lifecycle import derive_release_tenant_id
+
+    tenant = derive_release_tenant_id(release_id)
+    return (
+        f"COPY core.tenants (tenant_id) FROM stdin;\n{tenant}\n\\.\n"
+        "COPY core.stores (tenant_id) FROM stdin;\n" + f"{tenant}\n" * 10 + "\\.\n"
+        "COPY odp_runtime.durable_documents (doc_id) FROM stdin;\nnative-document\n\\.\n"
+    ).encode()
+
+
+def _forecast_staging_snapshot_bytes(*, include_device_roster: bool = True) -> bytes:
+    from product_ops.deployment.staging_lifecycle import derive_release_tenant_id
+    from product_ops.deployment.staging_snapshot import _FORECAST_COPY_COLUMNS
+
+    tenant = derive_release_tenant_id(RELEASE_ID).encode()
+    old_header = b"COPY core.stores (tenant_id) FROM stdin;\n"
+    fields = (b"tenant_id, store_id, source_store_id, store_status, opened_on, closed_on, "
+              b"effective_from, effective_to, is_current, updated_at")
+    # This fixture tests the transport grammar and lease. The PostgreSQL
+    # exercise separately checks typed rows, native relations and Forecast.
+    old = old_header + (tenant + b"\n") * 10
+    row = tenant + b"\tlocal-value" * 9 + b"\n"
+    extended = _native_staging_snapshot_bytes().replace(
+        old, b"COPY core.stores (" + fields + b") FROM stdin;\n" + row * 10,
+    )
+    for table, column_names in _FORECAST_COPY_COLUMNS.items():
+        columns = column_names.split()
+        extended += b"COPY " + table.encode() + b" (" + b", ".join(columns) + b") FROM stdin;\n"
+        if table not in {"data_plane.tombstones", "data_plane.quarantined_records"}:
+            kinds = (b"orders", b"place", b"device") if table == "data_plane.ingestion_runs" else (b"orders",)
+            for kind in kinds:
+                if kind == b"device" and not include_device_roster:
+                    continue
+                values = {
+                    b"tenant_id": tenant, b"source_kind": kind, b"source_database": b"fongniao_prod",
+                    b"reference_snapshot_ids": b"{" + tenant + b"}" if kind != b"orders" else b"\\N",
+                }
+                extended += b"\t".join(values.get(column, b"local-value") for column in columns) + b"\n"
+        extended += b"\\.\n"
+    return extended
+
+
+@pytest.mark.parametrize(("case", "expected_error", "storage_read"), [
+    ("missing-full-forecast", "Full Staging snapshot requires the complete Forecast projection", True),
+    ("matching-core-ops", None, True),
+    ("matching-forecast", None, True),
+    ("forecast-in-core-ops", "require the Full release profile", True),
+    ("forecast-missing-veto", "complete tenant, store, and native business data", True),
+    ("forecast-missing-device", "requires place and device roster evidence", True),
+    ("forecast-other-database", "contains a different source database", True),
+    ("changed", "SHA-256 does not match", True),
+    ("unavailable", "generation is unavailable", True),
+    ("ambiguous-uri", "unambiguous GCS object URI", False),
+    ("unsupported-format", "native data-only SQL object", False),
+    ("invalid-sql", "outside the data-only contract", True),
+    ("wrong-tenant", "outside the bound release tenant", True),
+    ("residency", "outside the approved residency scope", False),
+    ("invalid-signature", "signature does not verify", False),
+    ("expired-before-read", "lease expired", False),
+    ("expired-during-read", "lease expired", True),
+])
+def test_staging_checks_snapshot_bytes_before_consuming(release, monkeypatch, case, expected_error, storage_read) -> None:
+    from google.cloud import storage
+
+    if case in {"missing-full-forecast", "matching-core-ops", "wrong-tenant"}:
+        raw = _native_staging_snapshot_bytes("odp-other-release" if case == "wrong-tenant" else RELEASE_ID)
+    else:
+        raw = _forecast_staging_snapshot_bytes(include_device_roster=case != "forecast-missing-device")
+    if case == "invalid-sql":
+        raw += b"CREATE TABLE invalid_statement (id int);\n"
+    elif case == "forecast-missing-veto":
+        raw = raw.split(b"COPY data_plane.tombstones", 1)[0]
+    elif case == "forecast-other-database":
+        raw = raw.replace(b"fongniao_prod", b"unbound_source")
+    manifest = release["manifest"]
+    expected_profile = "full"
+    if case in {"matching-core-ops", "forecast-in-core-ops"}:
+        expected_profile = "core-ops"
+        manifest["release_profile"] = build_release_profile(expected_profile, target_environment="staging")
+    snapshot = manifest["data_snapshot"]
+    snapshot["uri"] = "gs://odayplus-snapshots/masked/snap-test-001.sql"
+    snapshot["content_sha256"] = "sha256:" + sha256(raw).hexdigest()
+    if case == "ambiguous-uri":
+        snapshot["uri"] += "#456"
+    elif case == "unsupported-format":
+        snapshot["uri"] = "gs://odayplus-snapshots/masked/snap-test-001.tar.gz"
+    elif case == "residency":
+        snapshot["uri"] = "gs://no-snapshot-approval/fixture.sql"
+    manifest["manifest_digest"] = compute_manifest_digest(manifest)
+    release["manifest_path"].write_text(json.dumps(manifest), encoding="utf-8")
+    registry = build_registry(
+        manifest_digest=manifest["manifest_digest"], stage="dev-verified", environment="dev", admission_target="staging",
+    )
+    release["registry_path"].write_text(json.dumps(registry), encoding="utf-8")
+    lease = build_lease(
+        task_id=TASK_ID, release_id=RELEASE_ID, candidate_sha=SHA,
+        manifest_digest=manifest["manifest_digest"], target_environment="staging",
+        allowed_action="deploy", private_key=release["private_key"],
+    )
+    release["store"].record_issued(lease)
+    if case == "invalid-signature":
+        lease["signature"]["value"] = "00" * 64
+    release["lease_path"].write_text(json.dumps(lease), encoding="utf-8")
+    client = Mock()
+    reader = client.bucket.return_value.blob.return_value.open
+    reader.return_value = BytesIO(raw if case != "changed" else raw + b"-- changed bytes\n")
+    if case == "unavailable":
+        reader.side_effect = OSError("raw provider error must not go to any release receipt")
+    if case in ("expired-before-read", "expired-during-read"):
+        clock = iter((0, 3600) if case == "expired-before-read" else (0, 0, 3600))
+        monkeypatch.setattr("delivery_toolchain.release.release_lease.monotonic", lambda: next(clock))
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(storage, "Client", factory)
+    monkeypatch.setenv("ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY", "odayplus-snapshots")
+
+    code, receipt = run_admission(
+        release, environment="staging", manifest_digest=manifest["manifest_digest"], require_manifest_digest=True,
+    )
+
+    if storage_read:
+        client.bucket.assert_called_once_with("odayplus-snapshots")
+        client.bucket.return_value.blob.assert_called_once_with("masked/snap-test-001.sql", generation=123)
+        reader.assert_called_once_with("rb", raw_download=True, if_generation_match=123)
+    else:
+        factory.assert_not_called()
+    state = release["store"].get(lease["lease_id"])["state"]
+    if expected_error is None:
+        assert code == 0 and receipt["admitted"]
+        assert state == STATE_CONSUMED
+        assert receipt["release_profile"] == expected_profile
+        assert receipt["snapshot_source_readback"]["content_sha256"] == snapshot["content_sha256"]
+    else:
+        assert code == 1 and not receipt["admitted"]
+        assert state == STATE_ISSUED
+        assert any(expected_error in error for error in receipt["errors"]), receipt
+        assert "snapshot_source_readback" not in receipt
+        assert "raw provider error" not in str(receipt)
 
 
 def test_the_same_lease_cannot_deploy_twice(release) -> None:
