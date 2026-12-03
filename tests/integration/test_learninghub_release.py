@@ -65,6 +65,44 @@ def _request_release(service: LearningHubService, **kwargs) -> ModelReleaseDecis
     return service.request_release(**kwargs)
 
 
+@pytest.mark.parametrize("preview", [ReleaseType.SHADOW, ReleaseType.CANARY])
+def test_preview_release_refuses_active_production_version(preview: ReleaseType) -> None:
+    repository = InMemoryLearningHubRepository()
+    audit_log = InMemoryAuditLog()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(repository=repository, registry=registry, audit_log=audit_log)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    current = _prepare_candidate(service, "1.0.0")
+    _release_full(service, version=current.version, rollback_target=current.version)
+    model = current.model_name
+    old_revision = repository.get_release_revision(model)
+    old_decisions = tuple(repository.list_release_decisions())
+    old_events = tuple(audit_log.list_events())
+
+    with pytest.raises(LearningHubError, match="requires a version other than current production"):
+        _request_release(
+            service,
+            model_name=model,
+            version=current.version,
+            release_type=preview,
+            reason="Current production must remain the champion during preview",
+            approval_id=f"preview-current-{preview.value}",
+            rollback_target=current.version,
+            monitoring_window="24h",
+            success_criteria=("production remains available",),
+            fail_criteria=("production was moved to preview",),
+        )
+
+    assert repository.get_release_revision(model) == old_revision
+    assert tuple(repository.list_release_decisions()) == old_decisions
+    assert tuple(audit_log.list_events()) == old_events
+    assert repository.get_alias(model, ModelAlias.PRODUCTION).version == current.version
+    assert repository.get_model_version(model, current.version).stage is ModelStage.PRODUCTION
+    assert registry.get_by_alias(model_name=model, alias=ModelAlias.PRODUCTION).stage is ModelStage.PRODUCTION
+    preview_alias = ModelAlias.SHADOW if preview is ReleaseType.SHADOW else ModelAlias.CANARY
+    assert repository.get_alias(model, preview_alias) is None
+
+
 def test_learninghub_validates_releases_and_rolls_back_model_aliases() -> None:
     repository = InMemoryLearningHubRepository()
     audit_log = InMemoryAuditLog()
