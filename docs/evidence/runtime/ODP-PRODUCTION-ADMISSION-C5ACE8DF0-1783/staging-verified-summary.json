@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "kind": "ephemeral-staging-verified-summary",
+  "task_id": "ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783",
+  "incident": "alfloop-dev/odayplus#1783",
+  "release_id": "odp-c5ace8df081b",
+  "release_profile": "core-ops",
+  "candidate_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+  "manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
+  "staging_build_run_id": 46756644358,
+  "staging_deploy_run_id": 46824916667,
+  "staging_deploy_run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/46824916667",
+  "dispatch_ref": "release/odp-c5ace8df081b",
+  "dispatch_event_sha": "9b82494a73f2c3ac5b76190ba19d53b0792eeb3a",
+  "staging_lease_id": "lease-8df5233e436c37613be0b0d02e7867f7",
+  "lineage_recovery_verified": true,
+  "rehearsal_stages_passed": 11,
+  "rehearsal_stages_expected": 11,
+  "rehearsal_success": true,
+  "remote_staging_authority_proof": {
+    "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46824916667/runtime-release-staging-validation/remote-staging-proof/staging-46824916667.json",
+    "verified": true
+  },
+  "w3_isolated_restore_ab_proof": {
+    "schema": "odp.restore_rehearsal_ab.v1",
+    "source_instance": "oday-rst-221809f5-a",
+    "target_instance": "oday-rst-221809f5-b",
+    "alembic_revision": "0030",
+    "marker": "odp-rst-221809f5-826bc66629304c48",
+    "backup_id": "1796194242155",
+    "source_readback": {
+      "rows_returned": 1,
+      "database": "odp_restore_ab",
+      "alembic_revision": "0030",
+      "marker_rows": 64,
+      "row_count": 64,
+      "checksum": "1fcccfa841b9274ad2ef72dc5908a36d57a3e1874e4ff06e0e962eacb93189e4"
+    },
+    "target_readback": {
+      "rows_returned": 1,
+      "database": "odp_restore_ab",
+      "alembic_revision": "0030",
+      "marker_rows": 64,
+      "row_count": 64,
+      "checksum": "1fcccfa841b9274ad2ef72dc5908a36d57a3e1874e4ff06e0e962eacb93189e4"
+    },
+    "cleanup_receipt": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46824916667/runtime-release-staging-lifecycle-receipts/staging-cleanup-restore-ab.json",
+    "cleanup_success": true,
+    "retired_resources": [
+      {
+        "kind": "sql_backup",
+        "instance": "oday-rst-221809f5-a",
+        "backup_id": "1796194242155",
+        "status": "deleted"
+      },
+      {
+        "kind": "sql_instance",
+        "name": "oday-rst-221809f5-a",
+        "create_time": "2026-12-02T06:09:29.567Z",
+        "status": "deleted"
+      },
+      {
+        "kind": "sql_instance",
+        "name": "oday-rst-221809f5-b",
+        "create_time": "2026-12-02T06:09:29.619Z",
+        "status": "deleted"
+      }
+    ],
+    "post_cleanup_sql_instances_readback": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/post-cleanup-sql-instances-readback.json",
+    "budget_envelope_usd_cap": 30.0,
+    "estimated_actual_cost_usd": 0.2
+  },
+  "recovery_bundle": {
+    "release_id": "odp-c5ace8df081b",
+    "candidate_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+    "manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
+    "phase": "final",
+    "status": "verified",
+    "run_attempt": "46824916667-1",
+    "secret_values_redacted": true,
+    "objects": [
+      {
+        "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-c5ace8df081b/bundle/hold-46824916667-1-odp-c5ace8df081b-221809f5.lifecycle.json",
+        "generation": "1796194938822995",
+        "content_sha256": "40a254bf634265945412c1f6aa2672b6ef0a286764381fd6a81edc40df90e02e",
+        "size_bytes": 6818,
+        "verified_at": "2026-12-02T07:02:23Z"
+      }
+    ],
+    "initial_lifecycle": {
+      "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-c5ace8df081b/bundle/odp-c5ace8df081b-221809f5.lifecycle.json",
+      "generation": "1796193469751046",
+      "content_sha256": "1bc1f45fff9cfa4b228132150fdeac34b6bca4da6621180e10c953972066b006"
+    }
+  },
+  "preserved_prior_resources_untouched": {
+    "old_staging_release": "odp-9de70f949915",
+    "old_production_database": "oday",
+    "old_production_db_user": "oday_app",
+    "consumed_predecessor_lease": "lease-547a2a9ef047662299e27dd32fb45c8d"
+  }
+}

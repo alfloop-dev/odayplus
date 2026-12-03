@@ -424,9 +424,11 @@ class IntakeScoreJobRepository:
             self._update(row, payload=payload)
 
     @contextmanager
-    def _unit(self, job_id: str, tenant: str):
+    def _unit(self, job_id: str, tenant: str, *, prepare: Callable[[str], None] | None = None):
         if self._is_native_job_id(job_id, tenant):
             with self._native_graph().transaction(tenant):
+                if prepare is not None:
+                    prepare(tenant)
                 initial = self._row(job_id, tenant)
                 if initial is None:
                     raise ScoreDeliveryDenied("SITESCORE_JOB_UNAVAILABLE")
@@ -439,6 +441,8 @@ class IntakeScoreJobRepository:
         with self.engine.lock:
             self._tenant(tenant)
             self.engine.query_one("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", (f"operator-intake-submission:{tenant}",))
+            if prepare is not None:
+                prepare(tenant)
             initial = self._row(job_id, tenant)
             if initial is None:
                 raise ScoreDeliveryDenied("SITESCORE_JOB_UNAVAILABLE")
@@ -958,35 +962,38 @@ class IntakeScoreJobRepository:
         )
         return audit_id
 
+    def _persist_native_job_audit(self, row: dict, intake: dict, audit: dict) -> None:
+        tenant = str(row["tenant_id"])
+        CanonicalAuditBacklog(self.engine).require_available(tenant)
+        admission = row["payload"].get("admission") or {}
+        self._native_graph().audit_sink.persist(
+            {
+                **audit,
+                "tenant_id": tenant,
+                "occurred_at": self._now().astimezone(UTC).isoformat().replace("+00:00", "Z"),
+                "source_snapshot_id": admission.get("source_snapshot_id"),
+                "parser_run_id": admission.get("parser_run_id"),
+            },
+            intake["scope"],
+        )
+
     def _audit(self, row: dict, intake: dict, action: str, actor: str, *, result: str = "SUCCEEDED") -> None:
         service = ("candidate_promotion_service" if action == "sitescore.enqueue"
                    else "job_platform" if action == "sitescore.replay_requested" else "sitescore_worker")
         if self._is_native_row(row):
-            tenant = str(row["tenant_id"])
-            CanonicalAuditBacklog(self.engine).require_available(tenant)
-            graph = self._native_graph()
-            at = self._now().astimezone(UTC).isoformat().replace("+00:00", "Z")
-            admission = row["payload"].get("admission") or {}
-            graph.audit_sink.persist(
-                {
-                    "audit_event_id": str(uuid4()),
-                    "tenant_id": tenant,
-                    "resource_type": "job",
-                    "resource_id": str(row["job_id"]),
-                    "decision_id": row["payload"].get("promotion_decision_id"),
-                    "action": action,
-                    "result": result,
-                    "actor_subject_id": actor,
-                    "service_principal": service,
-                    "correlation_id": str(row["correlation_id"]),
-                    "occurred_at": at,
-                    "source_snapshot_id": admission.get("source_snapshot_id"),
-                    "parser_run_id": admission.get("parser_run_id"),
-                    "before_value": row.pop("_previous_receipt", None),
-                    "after_value": self._audit_snapshot(row),
-                },
-                intake["scope"],
-            )
+            self._persist_native_job_audit(row, intake, {
+                "audit_event_id": str(uuid4()),
+                "resource_type": "job",
+                "resource_id": str(row["job_id"]),
+                "decision_id": row["payload"].get("promotion_decision_id"),
+                "action": action,
+                "result": result,
+                "actor_subject_id": actor,
+                "service_principal": service,
+                "correlation_id": str(row["correlation_id"]),
+                "before_value": row.pop("_previous_receipt", None),
+                "after_value": self._audit_snapshot(row),
+            })
             return
         record_workflow_change(self.store, intake, resource_type="job", before=row.pop("_previous_receipt", None),
                                after=self._audit_snapshot(row), action=action, actor_id=actor, result=result,

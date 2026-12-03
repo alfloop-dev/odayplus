@@ -13,7 +13,7 @@ from typing import Any, NamedTuple
 
 from capacity_controller import is_capacity_sidecar, parent_sidecar_refusal
 from common import normalize_agent_id, utc_now
-from dispatch_policy import REASON_HELPER_CLAIM, REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, REASON_REVIEW_READY, worker_logical_dispatch_agent_id
+from dispatch_policy import REASON_HELPER_CLAIM, REASON_OWNED_FINALIZE, REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, REASON_REVIEW_READY, worker_logical_dispatch_agent_id
 import verification_evidence
 from runtime_state import ACTIVE_WORKER_STATUSES, queue_event_moved_from_worker, worker_queue_record
 from task_archive import archive_task_path, load_archived_task
@@ -1443,7 +1443,7 @@ def _refresh_reused_worker_worktree(
         # this checkout when dev already contains it.
         return True, f"review_head_pinned_at_{expected_head[:12]}"
 
-    # No required_head (owner or finalize lease): ensure attached to expected_branch
+    # Mutable owner lease: ensure attached to the expected branch.
     branch_rc, current_branch = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD")
     if branch_rc == 0:
         if current_branch != expected_branch:
@@ -2751,6 +2751,26 @@ def prepare_worker_workspace(
     task_metadata = request.metadata.get("task")
     canonical_record = canonical_task_record(config, workspace_task_id)
     task_record = canonical_record or (task_metadata if isinstance(task_metadata, dict) else None)
+    try:
+        status_doc = load_status(config)
+        status_board_present = (
+            (isinstance(status_doc, dict) and "tasks" in status_doc)
+            or config_path(config, "status_file").exists()
+        )
+    except Exception:
+        status_board_present = False
+    reason = str(request.reason or "").strip()
+    finalizing = reason == REASON_OWNED_FINALIZE
+    review_submission = task_record.get("review_submission") if isinstance(task_record, dict) else None
+    required_head = None
+    if finalizing and (task_record is not None or status_board_present):
+        # A merged task may be an ancestor of moving dev. Closeout still reads
+        # the canonical approved commit and must never refresh to that base.
+        required_head = str((canonical_record or {}).get("approved_head") or "").strip()
+        if not required_head:
+            return False, f"Cannot lease finalization worktree for {workspace_task_id}: no canonical approved head."
+    elif reason == REASON_REVIEW_READY and isinstance(review_submission, dict):
+        required_head = str(review_submission.get("remote_sha") or "").strip()
     # Only the canonical record carries protection authority.  A dispatch
     # snapshot may echo it but can neither supply nor relax it.
     try:
@@ -2866,12 +2886,6 @@ def prepare_worker_workspace(
     reused = False
     base_relation = "created_from_exact_base"
     materialized_paths = _orchestrator_materialized_paths(state, request, workspace_task_id)
-    review_submission = task_record.get("review_submission") if isinstance(task_record, dict) else None
-    required_review_head = (
-        str(review_submission.get("remote_sha") or "").strip()
-        if str(request.reason or "") == REASON_REVIEW_READY and isinstance(review_submission, dict)
-        else None
-    )
 
     # A task branch has exactly one registered lease.  `reuse_existing=false`
     # never had a safe meaning for a single branch (Git cannot check it out in
@@ -2890,7 +2904,7 @@ def prepare_worker_workspace(
             branch,
             network_timeout_seconds=float(settings["git_network_timeout_seconds"]),
             materialized_paths=materialized_paths,
-            required_head=required_review_head,
+            required_head=required_head,
             protected_paths=protected_paths,
             **({"frozen_base": frozen_base} if frozen_base is not None else {}),
         )
@@ -3048,20 +3062,13 @@ def prepare_worker_workspace(
             clear_unsealed_worker_handoff(state, str(request.task_id or workspace_task_id))
         if refresh_status.startswith("review_head_pinned_at_"):
             base_relation = "review_head_pinned"
-            request.metadata.update(
-                {
-                    "review_head_immutable": True,
-                    "review_head": required_review_head,
-                    "worktree_refresh_status": refresh_status,
-                }
-            )
         elif refresh_status.startswith("ff_to_"):
             base_relation = "fast_forwarded"
         elif refresh_status.startswith("base_present_at_"):
             base_relation = "contains_base"
         elif refresh_status.startswith("base_advance_rebase_required:"):
             base_relation = "diverged"
-            if str(request.reason or "").strip() == "owned_finalize_dispatch":
+            if finalizing:
                 request.metadata.update(
                     {
                         "approved_head_immutable": True,
@@ -3110,14 +3117,15 @@ def prepare_worker_workspace(
             or _git_ref_exists(repo_root, f"refs/remotes/origin/{branch}")
         )
         creation_sha = base.sha
-        if required_review_head:
-            resolved_review_head = _git_commit_oid(repo_root, required_review_head)
-            if not resolved_review_head or resolved_review_head != required_review_head:
+        if required_head:
+            resolved_head = _git_commit_oid(repo_root, required_head)
+            if not resolved_head or resolved_head != required_head:
                 refresh_status = "review_head_unavailable"
+                source = "approved finalization head" if finalizing else "submitted review head"
                 message = (
                     f"Cannot lease isolated worker worktree for {workspace_task_id}: "
-                    "submitted review head is unavailable locally; refusing to create a "
-                    "review checkout at the cycle base."
+                    f"{source} is unavailable locally; refusing to create a "
+                    f"{'finalization' if finalizing else 'review'} checkout at the cycle base."
                 )
                 _record_worktree_lease_block(
                     config,
@@ -3131,7 +3139,7 @@ def prepare_worker_workspace(
                     **({"frozen_base": frozen_base} if frozen_base is not None else {}),
                 )
                 return False, message
-            creation_sha = resolved_review_head
+            creation_sha = resolved_head
         # Unprotected tasks keep the original call shape; protection is
         # passed only when the canonical record carries it.
         created, error = _create_worker_worktree(
@@ -3158,7 +3166,7 @@ def prepare_worker_workspace(
                 },
             )
             return False, message
-        if branch_preexisted or required_review_head:
+        if branch_preexisted or required_head:
             # A branch without a currently registered checkout is still an
             # existing task branch, not a new task.  Apply the same exact-SHA
             # relation check before handing it to a worker.
@@ -3169,7 +3177,7 @@ def prepare_worker_workspace(
                 branch,
                 network_timeout_seconds=float(settings["git_network_timeout_seconds"]),
                 materialized_paths=materialized_paths,
-                required_head=required_review_head,
+                required_head=required_head,
                 protected_paths=protected_paths,
                 **({"frozen_base": frozen_base} if frozen_base is not None else {}),
             )
@@ -3192,25 +3200,35 @@ def prepare_worker_workspace(
                 return False, message
             if refresh_status.startswith("review_head_pinned_at_"):
                 base_relation = "review_head_pinned"
-                request.metadata.update(
-                    {
-                        "review_head_immutable": True,
-                        "review_head": required_review_head,
-                        "worktree_refresh_status": refresh_status,
-                    }
-                )
             elif refresh_status.startswith("ff_to_"):
                 base_relation = "fast_forwarded"
             elif refresh_status.startswith("base_present_at_"):
                 base_relation = "contains_base"
             elif refresh_status.startswith("base_advance_rebase_required:"):
                 base_relation = "diverged"
-                request.metadata.update(
-                    {
-                        "base_advance_required": True,
-                        "worktree_refresh_status": refresh_status,
-                    }
-                )
+                if finalizing:
+                    request.metadata.update(
+                        {
+                            "approved_head_immutable": True,
+                            "base_advance_deferred_to_merge_queue": True,
+                            "worktree_refresh_status": refresh_status,
+                        }
+                    )
+                else:
+                    request.metadata.update(
+                        {
+                            "base_advance_required": True,
+                            "worktree_refresh_status": refresh_status,
+                        }
+                    )
+
+    if base_relation == "review_head_pinned":
+        request.metadata["worktree_refresh_status"] = refresh_status
+        if finalizing:
+            base_relation = "approved_head_pinned"
+            request.metadata["approved_head_immutable"] = True
+        else:
+            request.metadata.update({"review_head_immutable": True, "review_head": required_head})
 
     if frozen_evidence:
         rc, _ = _git_output(worktree_path, "merge-base", "--is-ancestor", base.sha, "HEAD")

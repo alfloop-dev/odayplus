@@ -1,0 +1,54 @@
+{
+  "checks": [
+    {
+      "detail": "database_target readback bound: digest=62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb",
+      "name": "database-target:identity",
+      "ok": true
+    },
+    {
+      "detail": "pinned DSN host/database/user equal the database_target (value redacted)",
+      "name": "database-target:session_bridge",
+      "ok": true
+    },
+    {
+      "detail": "every Cloud Run resource attached to the instance is oday-prod-*",
+      "name": "database-target:cloud_run_writers",
+      "ok": true
+    },
+    {
+      "detail": "instance DB users are the target user, permitted users and Cloud SQL built-ins",
+      "name": "database-target:db_users",
+      "ok": true
+    },
+    {
+      "detail": "database_target digest equals the required digest",
+      "name": "database-target:expected_digest",
+      "ok": true
+    }
+  ],
+  "cloud_run_writers": [],
+  "database_target": {
+    "connection_name": "odayplus-prod-20260826:asia-east1:oday-prod-foundation-sql",
+    "database": "oday_r1783",
+    "db_user": "oday_r1783",
+    "dsn_secret": "projects/365886461656/secrets/oday-prod-database-url",
+    "dsn_secret_version": "3",
+    "instance": "oday-prod-foundation-sql",
+    "instance_create_time": "2026-11-25T06:49:40.785Z",
+    "project_id": "odayplus-prod-20260826",
+    "project_number": "365886461656",
+    "region": "asia-east1",
+    "schema": "odp.database_target.v1"
+  },
+  "database_target_digest": "62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb",
+  "database_target_read_at": "2026-12-02T07:10:00Z",
+  "db_users": [
+    "oday_app",
+    "oday_r1783",
+    "postgres"
+  ],
+  "generated_at": "2026-12-02T07:12:22Z",
+  "ok": true,
+  "schema_version": 1,
+  "secret_values_redacted": true
+}

@@ -979,7 +979,7 @@ def load_native_score_parents(
     lock_mode: int = 0,
     document_store: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any], CandidateSiteDraft]:
-    """Load and verify native SQL intake/promotion/candidate parents in canonical lock order."""
+    """Read the promotion's recorded Intake lineage and the live candidate draft."""
     from modules.listing.application.intake_score_delivery import ScoreDeliveryDenied
 
     clean_tenant = _ensure_tenant_context(engine, tenant)
@@ -1004,6 +1004,10 @@ def load_native_score_parents(
     gate_snapshot = _json_value(promo_row.get("gate_snapshot"))
     if not isinstance(gate_snapshot, dict):
         raise ScoreDeliveryDenied("SITESCORE_PARENT_BINDING_DENIED")
+    original_revision_id = _valid_uuid(gate_snapshot.get("listing_revision_id"))
+    original_snapshot_id = _valid_uuid(gate_snapshot.get("source_snapshot_id"))
+    if original_revision_id is None or original_snapshot_id is None:
+        raise ScoreDeliveryDenied("SITESCORE_PARENT_BINDING_DENIED")
     try:
         candidate = reconstruct_native_candidate_draft(
             engine, clean_tenant, cid, document_store=document_store, lock_mode=lock_mode
@@ -1012,12 +1016,20 @@ def load_native_score_parents(
         raise ScoreDeliveryDenied("SITESCORE_PARENT_BINDING_DENIED") from exc
     if candidate is None or str(candidate.candidate_site.listing_id) != str(promo_row["listing_id"]):
         raise ScoreDeliveryDenied("SITESCORE_PARENT_BINDING_DENIED")
+    # A current revision can belong to a later Intake. Its source evidence must
+    # never be projected as part of the original promotion's Intake.
     revision_row = engine.query_one(
-        "SELECT r.* FROM expansion.listings l JOIN expansion.listing_revisions r "
-        "ON r.tenant_id=l.tenant_id AND r.listing_id=l.listing_id AND r.listing_revision_id=l.current_revision_id "
-        "WHERE l.tenant_id=? AND l.listing_id=? FOR SHARE",
-        (clean_tenant, promo_row["listing_id"]),
+        "SELECT source_snapshot_id,parser_run_id FROM expansion.listing_revisions "
+        "WHERE tenant_id=? AND listing_id=? AND listing_revision_id=? FOR SHARE",
+        (clean_tenant, promo_row["listing_id"], original_revision_id),
     )
+    if (
+        revision_row is None
+        or _valid_uuid(revision_row["source_snapshot_id"]) != original_snapshot_id
+        or (str(revision_row["parser_run_id"]) if revision_row["parser_run_id"] is not None else None)
+        != gate_snapshot.get("parser_run_id")
+    ):
+        raise ScoreDeliveryDenied("SITESCORE_PARENT_BINDING_DENIED")
     try:
         intake = load_native_intake_projection(
             engine, clean_tenant, iid, gate_snapshot=gate_snapshot, revision_row=revision_row, lock_mode=lock_mode

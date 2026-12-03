@@ -157,9 +157,11 @@ def _site_business_state(context):
     }
 
 
-def _site_request(context, channel, *, action="GO", key="synthetic-site-go"):
+def _site_request(context, channel, *, action="GO", key="synthetic-site-go", include_correlation=True):
     headers = {**_headers("site-reviewer"), "x-operator-role": "siteReviewer",
                "idempotency-key": key, "if-actor-match": "site-reviewer"}
+    if not include_correlation:
+        headers.pop("x-correlation-id", None)
     if channel == "operator":
         return context.client.post("/api/v1/network-reviews/" + context.decision.decision_id + "/decide",
             headers=headers, json={"decision": action, "reason": "Explicit synthetic review rationale",
@@ -214,9 +216,13 @@ def test_actual_sitescore_go_and_native_approve_share_admin_owned_flag(tmp_path,
 def test_sitescore_non_go_keeps_its_original_workflow_with_flag_disabled(tmp_path, monkeypatch, action):
     with _site_case(tmp_path, monkeypatch, "operator") as case:
         assert case.owner.is_enabled(SITE_FLAG) is False
-        response = _site_request(case, "operator", action=action)
+        response = _site_request(case, "operator", action=action, include_correlation=False)
         assert response.status_code == 200
-        assert case.decisions.get_decision(case.decision.decision_id).network_action == action
+        decision = case.decisions.get_decision(case.decision.decision_id)
+        assert decision.network_action == action
+        event = case.audit.get_event(response.json()["records"]["auditId"], tenant_id=TENANT)
+        assert event is not None
+        assert event.correlation_id == decision.history[-1].correlation_id == "synthetic-domain-flags"
 
 
 @pytest.mark.parametrize("binding", ["missing", "RAM-enabled", "other-engine", "queue-owner", "queue-engine"])

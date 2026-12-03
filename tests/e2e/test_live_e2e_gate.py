@@ -605,12 +605,14 @@ def disabled_config(**overrides: Any) -> Any:
     return config(**values)
 
 
+LOGIN_LANDING = "/login?returnTo=%2Foperator"
+
+
 def passing_web_http() -> Any:
     return FakeHttp(
         {
-            "anon GET /operator": response(
-                302, location=f"{WEB_URL}/login?returnTo=%2Foperator"
-            )
+            "anon GET /operator": response(302, location=f"{WEB_URL}{LOGIN_LANDING}"),
+            f"anon GET {LOGIN_LANDING}": response(200),
         }
     )
 
@@ -946,6 +948,115 @@ def test_web_client_never_receives_the_api_transport_token(
     assert "authorization" not in headers
 
 
+class _RedirectingWebOpener:
+    """urllib opener double: /operator redirects, any other path answers 200."""
+
+    def __init__(self, sink: list[Any], location: str) -> None:
+        self.sink = sink
+        self.location = location
+
+    def open(self, request: Any, timeout: float) -> Any:
+        import io
+        import urllib.error
+        from email.message import Message
+
+        self.sink.append(request)
+        if gate.urllib.parse.urlsplit(request.full_url).path == "/operator":
+            headers = Message()
+            headers["Location"] = self.location
+            raise urllib.error.HTTPError(
+                request.full_url, 302, "Found", headers, io.BytesIO(b"")
+            )
+        return _CapturingOpener([]).open(request, timeout)
+
+
+def _capture_web_login(monkeypatch: pytest.MonkeyPatch, location: str) -> list[Any]:
+    sink: list[Any] = []
+    monkeypatch.setattr(
+        gate.urllib.request,
+        "build_opener",
+        lambda *handlers: _RedirectingWebOpener(sink, location),
+    )
+    return sink
+
+
+def _transport_web_client() -> Any:
+    return gate.UrllibHttpClient(
+        WEB_URL,
+        timeout=1.0,
+        bearer_token="",
+        operator_role="",
+        operator_subject="",
+        operator_tenant="",
+        correlation_id=CORRELATION_ID,
+        transport_token=TRANSPORT_TOKEN,
+    )
+
+
+def test_login_landing_reuses_only_the_transport_identity_on_the_approved_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _capture_web_login(monkeypatch, f"{WEB_URL}{LOGIN_LANDING}")
+    checks: list[Any] = []
+
+    gate._check_web_login(http=_transport_web_client(), web_url=WEB_URL, checks=checks)
+
+    assert [check.ok for check in checks] == [True], checks
+    assert [request.full_url for request in sent] == [
+        f"{WEB_URL}/operator",
+        f"{WEB_URL}{LOGIN_LANDING}",
+    ]
+    for request in sent:
+        headers = {key.lower(): value for key, value in request.header_items()}
+        assert headers["x-serverless-authorization"] == f"Bearer {TRANSPORT_TOKEN}"
+        assert "authorization" not in headers
+        assert "x-operator-role" not in headers
+        assert "cookie" not in headers
+
+
+def test_cross_origin_login_destination_never_receives_the_transport_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _capture_web_login(
+        monkeypatch, "https://login.example.net/login?returnTo=%2Foperator"
+    )
+    checks: list[Any] = []
+
+    gate._check_web_login(http=_transport_web_client(), web_url=WEB_URL, checks=checks)
+
+    assert [(check.ok, check.detail) for check in checks] == [
+        (False, "operator status=302 redirect=cross_origin")
+    ]
+    assert [request.full_url for request in sent] == [f"{WEB_URL}/operator"]
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        pytest.param(f"{WEB_URL}{LOGIN_LANDING}", (True, ""), id="same-origin"),
+        pytest.param(
+            "https://login.example.net/login?returnTo=%2Foperator",
+            (False, "operator status=302 redirect=cross_origin"),
+            id="other-origin",
+        ),
+    ],
+)
+def test_staging_lifecycle_web_readback_runs_the_same_login_landing_check(
+    monkeypatch: pytest.MonkeyPatch, location: str, expected: tuple[bool, str]
+) -> None:
+    from product_ops.deployment import staging_lifecycle as lifecycle
+
+    sent = _capture_web_login(monkeypatch, location)
+
+    result = lifecycle._live_web_operator_requires_login(
+        WEB_URL, transport_token=TRANSPORT_TOKEN, correlation_id=CORRELATION_ID
+    )
+
+    assert result == expected
+    paths = [gate.urllib.parse.urlsplit(request.full_url).path for request in sent]
+    assert paths == (["/operator", "/login"] if expected[0] else ["/operator"])
+
+
 def test_main_wires_the_transport_token_to_the_api_client_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1189,26 +1300,181 @@ def test_operator_envelope_declaring_fixture_mode_under_meta_blocks() -> None:
     assert "data_mode=fixture" in blocker["detail"]
 
 
-def run_gate_with_web(web_response: Any) -> dict[str, Any]:
-    _, report = run_gate(web_http=FakeHttp({"anon GET /operator": web_response}))
-    return report
+class RecordingWebHttp(FakeHttp):
+    """Web double that also records how each request was issued."""
+
+    def __init__(self, routes: dict[str, Any]) -> None:
+        super().__init__(routes)
+        self.options: list[tuple[str, bool, bool]] = []
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        self.options.append(
+            (
+                f"{method} {path}",
+                kwargs.get("authenticated", True),
+                kwargs.get("follow_redirects", True),
+            )
+        )
+        return super().request(method, path, **kwargs)
 
 
-def test_protected_web_operator_route_passes() -> None:
-    report = run_gate_with_web(
-        response(302, location=f"{WEB_URL}/login?returnTo=%2Foperator")
+def run_gate_with_web(
+    web_response: Any, *, landing: Any = None, landing_path: str = LOGIN_LANDING
+) -> tuple[dict[str, Any], RecordingWebHttp]:
+    web = RecordingWebHttp(
+        {
+            "anon GET /operator": web_response,
+            f"anon GET {landing_path}": response(200) if landing is None else landing,
+        }
+    )
+    _, report = run_gate(web_http=web)
+    return report, web
+
+
+def web_login_blocker(report: dict[str, Any]) -> dict[str, Any]:
+    return next(
+        b for b in report["blockers"] if b["check"] == "auth:web_operator_requires_login"
+    )
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        pytest.param(f"{WEB_URL}{LOGIN_LANDING}", id="absolute-same-origin"),
+        pytest.param(LOGIN_LANDING, id="relative"),
+    ],
+)
+def test_protected_web_operator_route_lands_on_a_working_login_page(
+    location: str,
+) -> None:
+    report, web = run_gate_with_web(response(302, location=location))
+
+    assert report["ok"] is True, report["blockers"]
+    # The landing is requested on the same client, anonymously, and a further
+    # redirect from it is judged rather than followed.
+    assert web.options == [
+        ("GET /operator", False, False),
+        (f"GET {LOGIN_LANDING}", False, False),
+    ]
+
+
+def test_login_landing_keeps_a_legitimate_additional_query_parameter() -> None:
+    landing_path = "/login?returnTo=%2Foperator&lang=zh-TW"
+    report, web = run_gate_with_web(
+        response(307, location=f"{WEB_URL}{landing_path}"), landing_path=landing_path
     )
 
     assert report["ok"] is True, report["blockers"]
+    assert web.calls == ["anon GET /operator", f"anon GET {landing_path}"]
 
 
-def test_web_operator_route_served_without_login_blocks() -> None:
-    report = run_gate_with_web(response(200))
-
-    blocker = next(
-        b for b in report["blockers"] if b["check"] == "auth:web_operator_requires_login"
+@pytest.mark.parametrize(
+    ("landing", "expected"),
+    [
+        pytest.param(response(502), "login=status=502 (expected 200)", id="bad-gateway"),
+        pytest.param(response(503), "login=status=503 (expected 200)", id="unavailable"),
+        pytest.param(
+            response(302, location=f"{WEB_URL}/login?returnTo=%2Foperator"),
+            "login=status=302 (expected 200)",
+            id="login-redirects-again",
+        ),
+        pytest.param(
+            response(0, error="URLError for /login?returnTo=%2Foperator"),
+            "login=transport_failed (expected 200)",
+            id="transport-failure",
+        ),
+    ],
+)
+def test_unavailable_login_landing_blocks(landing: Any, expected: str) -> None:
+    report, web = run_gate_with_web(
+        response(302, location=f"{WEB_URL}{LOGIN_LANDING}"), landing=landing
     )
+
+    blocker = web_login_blocker(report)
     assert blocker["dependency"] == "auth"
+    assert blocker["detail"] == f"operator status=302 {expected}"
+    assert web.calls == ["anon GET /operator", f"anon GET {LOGIN_LANDING}"]
+
+
+@pytest.mark.parametrize(
+    ("location", "reason"),
+    [
+        pytest.param(
+            "https://login.example.net/login?returnTo=%2Foperator",
+            "cross_origin",
+            id="other-host",
+        ),
+        pytest.param(
+            "//login.example.net/login?returnTo=%2Foperator",
+            "cross_origin",
+            id="protocol-relative-other-host",
+        ),
+        pytest.param(
+            f"{WEB_URL.replace('https://', 'http://')}/login?returnTo=%2Foperator",
+            "cross_origin",
+            id="downgraded-scheme",
+        ),
+        pytest.param(
+            f"{WEB_URL}:8443/login?returnTo=%2Foperator",
+            "cross_origin",
+            id="other-port",
+        ),
+        pytest.param(
+            f"https://user:pw@{WEB_URL.removeprefix('https://')}/login?returnTo=%2Foperator",
+            "credentials_in_location",
+            id="userinfo",
+        ),
+        pytest.param(
+            f"{WEB_URL}/signin?returnTo=%2Foperator", "wrong_login_path", id="other-page"
+        ),
+        pytest.param(
+            f"{WEB_URL}/login/?returnTo=%2Foperator", "wrong_login_path", id="trailing-slash"
+        ),
+        pytest.param(f"{WEB_URL}/login", "wrong_returnTo", id="missing-returnTo"),
+        pytest.param(
+            f"{WEB_URL}/login?returnTo=%2Foperator%3Fview%3Dadmin",
+            "wrong_returnTo",
+            id="other-returnTo",
+        ),
+        pytest.param(
+            f"{WEB_URL}/login?returnTo=%2Foperator&returnTo=%2Foperator",
+            "wrong_returnTo",
+            id="duplicate-returnTo",
+        ),
+        pytest.param("", "missing_location", id="missing-location"),
+    ],
+)
+def test_rejected_login_destination_blocks_without_another_request(
+    location: str, reason: str
+) -> None:
+    report, web = run_gate_with_web(response(302, location=location))
+
+    blocker = web_login_blocker(report)
+    assert blocker["dependency"] == "auth"
+    assert blocker["detail"] == f"operator status=302 redirect={reason}"
+    assert web.calls == ["anon GET /operator"]
+
+
+def test_rejected_login_destination_detail_never_echoes_the_location() -> None:
+    report, _ = run_gate_with_web(
+        response(302, location="https://login.example.net/login?returnTo=%2Fop&t=secret-value")
+    )
+
+    detail = web_login_blocker(report)["detail"]
+    assert "example.net" not in detail
+    assert "secret-value" not in detail
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, 404, 502])
+def test_web_operator_route_served_without_login_redirect_blocks(status: int) -> None:
+    report, web = run_gate_with_web(response(status))
+
+    blocker = web_login_blocker(report)
+    assert blocker["dependency"] == "auth"
+    assert blocker["detail"] == (
+        f"operator status={status} (expected redirect to /login)"
+    )
+    assert web.calls == ["anon GET /operator"]
 
 
 # ---------------------------------------------------------------------------

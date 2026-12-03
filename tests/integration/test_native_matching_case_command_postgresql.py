@@ -182,6 +182,65 @@ def matching_case(completed_parser, case_api, request):
     return case, parsed, repo, boundary, credentials, policy_id, options.get("decision_type", mode)
 
 
+@pytest.mark.parametrize("matching_case", ["REVISION"], indirect=True)
+def test_revision_planning_authorizes_existing_native_candidate_when_legacy_listing_id_is_null(
+    matching_case, canonical_graph, case_api,
+):
+    from modules.listing.application.intake_authorization import (
+        intake_resource_in_scope,
+        native_intake_authorization_resource,
+    )
+    from shared.auth import Principal, Role
+    from tests.integration.test_assisted_listing_identity import _add_candidate
+
+    case, _, repo, _, _, _, _ = matching_case
+    ids, database = case[1], case[2]
+    tenant = ids["tenant"]
+    with database.connect() as connection:
+        property_id, = connection.execute(
+            "SELECT property_id FROM expansion.listings WHERE tenant_id=%s AND listing_id=%s",
+            (tenant, ids["listing"]),
+        ).fetchone()
+        candidate_column, = connection.execute(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema='expansion' "
+            "AND table_name='candidate_sites' AND column_name='listing_id'",
+        ).fetchone()
+        assert candidate_column == 1
+        region_id = str(uuid4())
+        connection.execute(
+            "UPDATE identity.properties SET region_id=%s WHERE tenant_id=%s AND property_id=%s",
+            (region_id, tenant, property_id),
+        )
+    property_key = next(key for key in ("source", "target", "split_target") if ids[key] == str(property_id))
+    candidate_id = _add_candidate(canonical_graph, property_key=property_key)
+    proposed = _match(matching_case)
+    client, caller, _ = case_api
+    reviewer = Principal(ids["reviewer"], frozenset({Role.SITE_REVIEWER}),
+        Scope(tenant_id=tenant, modules=frozenset({"listing"}), clearance=DataClassification.CONFIDENTIAL))
+    caller["principal"] = reviewer
+    path = f"/api/v1/match-cases/{proposed['match_case_id']}/identity-context"
+    response = client.get(path)
+    assert response.status_code == 200, response.text
+    assert response.json()["candidate_sites"] == [{
+        "candidate_site_id": candidate_id, "property_id": str(property_id), "version": 41, "status": "NEW",
+        "target_format_code": "SYNTHETIC",
+    }]
+    with repo.graph.transaction(tenant):
+        row = repo.graph._one("SELECT * FROM expansion.candidate_sites WHERE tenant_id=? AND candidate_site_id=?",
+            (tenant, candidate_id))
+        assert row["listing_id"] is None and row["source_listing_id"] == ids["listing"]
+        resource = native_intake_authorization_resource(row, graph=repo.graph)
+        assert resource["id"] == candidate_id and resource["tenant_id"] == tenant
+        assert resource["region_id"] == region_id
+        regional_reviewer = replace(reviewer, scope=replace(reviewer.scope, region_ids=frozenset({region_id})))
+        assert intake_resource_in_scope(regional_reviewer, resource)
+        for restriction in ("region_ids", "store_ids"):
+            scoped = replace(reviewer, scope=replace(reviewer.scope, **{restriction: frozenset({str(uuid4())})}))
+            assert not intake_resource_in_scope(scoped, resource)
+    caller["principal"] = replace(reviewer, scope=replace(reviewer.scope, tenant_id=str(uuid4())))
+    assert client.get(path).status_code == 404
+
+
 def _match(fixture, **kwargs):
     case, parsed, repo, boundary, credentials, policy_id, _ = fixture
     return repo.match_parser_result(case[1]["tenant"], parsed["intake_id"], expected_intake_version=parsed["version"],

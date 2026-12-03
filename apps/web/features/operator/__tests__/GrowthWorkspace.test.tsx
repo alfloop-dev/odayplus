@@ -76,12 +76,12 @@ describe("Growth URL record ownership", () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
     const item = GROWTH_ITEMS[0];
     const { rerender } = render(<GrowthWorkspace searchParams={{ item: item.id }} apiData={data} />);
-    expect(screen.getByTestId("growth-item-detail")).toHaveTextContent(item.id);
+    expect(screen.getByTestId("growth-item-detail").querySelector("[data-growth-item-id]")).toHaveAttribute("data-growth-item-id", item.id);
     rerender(<GrowthWorkspace searchParams={{ item: item.id }} apiData={{ ...data, items: GROWTH_ITEMS.filter(row => row.id !== item.id) }} />);
     expect(screen.getByTestId("growth-action-unavailable")).toBeInTheDocument();
     expect(screen.queryByTestId("growth-item-detail")).not.toBeInTheDocument();
     rerender(<GrowthWorkspace searchParams={{ item: item.id }} apiData={data} />);
-    expect(screen.getByTestId("growth-item-detail")).toHaveTextContent(item.id);
+    expect(screen.getByTestId("growth-item-detail").querySelector("[data-growth-item-id]")).toHaveAttribute("data-growth-item-id", item.id);
   });
 });
 
@@ -1347,7 +1347,7 @@ describe("GrowthWorkspace API loading", () => {
     fireEvent.click(screen.getByTestId("growth-transition-action"));
     rerender(<GrowthWorkspace basePath="/operator" searchParams={{ item: second.id }} apiData={apiData} />);
     settle(new Response(JSON.stringify({ id: first.id, status: "SCHEDULED" })));
-    await waitFor(() => expect(screen.getByTestId("growth-item-detail")).toHaveTextContent(second.id));
+    await waitFor(() => expect(screen.getByTestId("growth-item-detail").querySelector("[data-growth-item-id]")).toHaveAttribute("data-growth-item-id", second.id));
     expect(screen.getByTestId("growth-item-detail")).toHaveTextContent("已核准");
     expect(screen.getByTestId("growth-transition-action")).toHaveTextContent("排程上線");
   });

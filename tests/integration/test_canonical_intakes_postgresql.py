@@ -942,6 +942,54 @@ def test_native_processing_evidence_is_opt_in_and_empty_is_an_actual_saved_read(
     assert _processing_evidence_state(canonical_graph) == before
 
 
+def test_processing_evidence_reads_intake_source_after_derived_geocoding(canonical_graph, native_api):
+    import base64
+
+    _, ids, _, db = canonical_graph
+    client, _, _ = native_api
+    receipt, snapshots, runs, _ = _retained_processing_evidence(canonical_graph, native_api)
+    geo_snapshot_id = str(uuid4())
+    with db.connect() as connection:
+        connection.execute(
+            "INSERT INTO intake.source_registry (source_id,display_name,canonicalization_rule_version,"
+            "retrieval_mode,policy_owner_subject_id) VALUES ('synthetic-geo-source','Synthetic Geo only',"
+            "'1','ASSISTED_ENTRY_ONLY',%s)", (ids["actor"],),
+        )
+        connection.execute(
+            "INSERT INTO intake.source_snapshots (source_snapshot_id,tenant_id,intake_id,source_id,raw_object_uri,"
+            "content_sha256,media_type,byte_length,captured_at,observed_at,stored_at,capture_method,retention_class,"
+            "encryption_key_ref,object_generation) SELECT %s,tenant_id,intake_id,'synthetic-geo-source',"
+            "'gs://PRIVATE_NATIVE_GEO/never-read',content_sha256,media_type,byte_length,captured_at,observed_at,stored_at,"
+            "'SERVER_RETRIEVAL',retention_class,encryption_key_ref,11 FROM intake.source_snapshots WHERE source_snapshot_id=%s",
+            (geo_snapshot_id, snapshots[0]),
+        )
+
+    before = _processing_evidence_state(canonical_graph)
+    path = f'/api/v1/canonical-intakes/{receipt["intake_id"]}'
+    detail = client.get(path, params={"include_evidence": "true"})
+    assert detail.status_code == 200, detail.text
+    items = detail.json()["processing_evidence"]["items"]
+    assert [(item["kind"], item["metadata"].get("parser_run_id") or item["metadata"]["source_snapshot_id"])
+            for item in items] == [("SNAPSHOT", snapshots[0]), ("PARSER_RUN", runs[0])]
+
+    path += "/processing-evidence"
+    first = client.get(path, params={"intake_version": receipt["version"], "page_size": 1})
+    assert first.status_code == 200
+    assert first.json()["items"] == items[:1]
+    cursor = first.json()["next_cursor"]
+    second = client.get(path, params={"intake_version": receipt["version"], "page_size": 1, "cursor": cursor})
+    assert second.status_code == 200
+    assert second.json()["items"] == items[1:]
+    assert second.json()["next_cursor"] is None
+    position = json.loads(base64.urlsafe_b64decode(cursor))
+    position["position_id"] = geo_snapshot_id
+    foreign_cursor = base64.urlsafe_b64encode(json.dumps(position).encode()).decode()
+    refused = client.get(path, params={"intake_version": receipt["version"], "cursor": foreign_cursor})
+    assert refused.status_code == 422
+    assert "PRIVATE_NATIVE_GEO" not in detail.text
+    assert _processing_evidence_state(canonical_graph) == before
+
+
 def test_processing_evidence_merges_real_sql_rows_in_both_directions_and_reads_no_payload(canonical_graph, native_api, monkeypatch):
     from modules.external_data.application.source_snapshots import SourceSnapshotService
     from modules.listing.application.native_intake_parser_runs import (

@@ -967,7 +967,7 @@ import re
 import sys
 from pathlib import Path
 
-from delivery_toolchain.release.release_manifest import validate_sources_off_probe_receipt
+from product_ops.deployment.release_manifest import validate_sources_off_probe_receipt
 
 
 def receipts(value):

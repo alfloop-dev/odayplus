@@ -1,0 +1,39 @@
+{
+  "action": "cleanup-restore-ab",
+  "release_id": "odp-c5ace8df081b",
+  "candidate_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+  "manifest_digest_prefix": "083bfa5c2c077f2e",
+  "success": true,
+  "timestamp": "2026-12-02T07:07:02Z",
+  "resources": [
+    {
+      "kind": "sql_backup",
+      "instance": "oday-rst-221809f5-a",
+      "backup_id": "1796194242155",
+      "status": "deleted"
+    },
+    {
+      "kind": "sql_instance",
+      "name": "oday-rst-221809f5-a",
+      "create_time": "2026-12-02T06:09:29.567Z",
+      "status": "deleted"
+    },
+    {
+      "kind": "sql_instance",
+      "name": "oday-rst-221809f5-b",
+      "create_time": "2026-12-02T06:09:29.619Z",
+      "status": "deleted"
+    }
+  ],
+  "errors": [],
+  "remediation_required": false,
+  "remediation_notes": "A/B restore rehearsal resources retired.",
+  "metadata": {
+    "dry_run": false,
+    "allowlist": [
+      "oday-rst-221809f5-a",
+      "oday-rst-221809f5-b"
+    ],
+    "secret_values_redacted": true
+  }
+}
