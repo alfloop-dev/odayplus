@@ -176,8 +176,10 @@ def web_routes(**overrides: Any) -> dict[str, Any]:
     denied = base.response(401, {"error": {"code": "WEB_SESSION_REQUIRED"}})
     routes: dict[str, Any] = {
         "anon GET /operator": base.response(
-            302, location=f"{base.WEB_URL}/login?returnTo=%2Foperator"
+            302, location=f"{base.WEB_URL}{base.LOGIN_LANDING}"
         ),
+        # The login landing the anonymous /operator redirect names must open.
+        f"anon GET {base.LOGIN_LANDING}": base.response(200),
         "anon GET /auth/session": denied,
         "anon GET /api/v1/operator/bootstrap": denied,
         # apps/web/src/app/auth/session/route.ts returns the account UUID.

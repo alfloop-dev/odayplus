@@ -243,6 +243,8 @@ def test_http_write_scoped_read_today_and_restart_share_the_committed_state(case
     assert case["legacy_documents"].get("opsboard.store_ops.state", "default") == case["global_state"]
     read = _client(case["bundle"]).get(f"{BASE}/issues/{case['issue']}", headers=case["headers"])
     assert read.json()["issue"]["severity"] == "critical"
+    assert read.json()["issue"]["tenantId"] == case["tenant"]
+    assert "tenantId" not in case["repo"].get_state()["issues"][0]
     state = OperatorLiveRepository(case["bundle"]).load_state(
         tenant_id=case["tenant"], store_ids=(case["store"],)
     )
@@ -268,6 +270,7 @@ def test_http_write_scoped_read_today_and_restart_share_the_committed_state(case
         after = _client(reopened).get(f"{BASE}/issues/{case['issue']}", headers=case["headers"])
         assert after.status_code == 200
         assert after.json()["issue"]["status"] == "triaged"
+        assert after.json()["issue"]["tenantId"] == case["tenant"]
     finally:
         reopened.engine.close()
 
@@ -276,6 +279,8 @@ def test_current_scope_denies_foreign_issue_and_preserves_all_business_state(cas
     original, foreign = case["repo"].get_state(), case["foreign_repo"].get_state()
     client = _client(case["bundle"])
     for issue in (case["hidden_issue"], case["foreign_issue"]):
+        read = client.get(f"{BASE}/issues/{issue}", headers=case["headers"])
+        assert read.status_code == 404, read.text
         response = client.post(
             f"{BASE}/issues/{issue}/triage", json={"severity": "critical"}, headers=case["headers"]
         )
