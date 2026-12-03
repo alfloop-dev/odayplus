@@ -283,6 +283,18 @@ def _validate_metadata(value: Any) -> dict[str, Any] | None:
     return result
 
 
+def _canonical_metadata_numbers(value: Any) -> Any:
+    """Use the same JSON number for values that JSONB stores as an integer."""
+    if isinstance(value, Mapping):
+        return {key: _canonical_metadata_numbers(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_canonical_metadata_numbers(item) for item in value]
+    if type(value) is float and value.is_integer():
+        # Use the submitted JSON decimal, not the binary float's integer expansion.
+        return int(Decimal(str(value)))
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class FormatConversionEvent:
     """Validated store format conversion event (12 required + 13 optional fields)."""
@@ -457,10 +469,12 @@ class FormatConversionEvent:
 
         ``recorded_at`` is compared as an instant (UTC), because a database
         returns the stored timestamp in its session time zone rather than the
-        submitted offset.
+        submitted offset. Compare exact JSON numbers in metadata regardless of
+        whether JSONB returns an integer or float spelling for the same value.
         """
         payload = self.to_dict()
         payload["recorded_at"] = self.recorded_at.astimezone(UTC).isoformat()
+        payload["metadata"] = _canonical_metadata_numbers(payload["metadata"])
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     def secondary_dedup_fingerprint(self) -> dict[str, Any]:
@@ -641,8 +655,8 @@ def validate_format_conversion_event(
         ) from exc
 
 
-def validate_conversion_ramp_curve(curve: Any) -> str:
-    """Validate an explicit conversion ramp curve and return its ``spec_id``."""
+def validate_conversion_ramp_curve(curve: Any, *, ramp_months: int | None = None) -> str:
+    """Validate the curve and its coverage when the event's duration is known."""
     if not isinstance(curve, RampCurveSpec):
         raise FormatConversionValidationError(
             "CONVERSION_RAMP_INVALID: curve must be a RampCurveSpec"
@@ -657,6 +671,13 @@ def validate_conversion_ramp_curve(curve: Any) -> str:
         if type(mult) not in (int, float) or not math.isfinite(float(mult)) or float(mult) < 0.0:
             raise FormatConversionValidationError(
                 f"CONVERSION_RAMP_INVALID: curve '{spec_id}' has invalid multiplier {mult!r}"
+            )
+    if ramp_months is not None:
+        declared_months = _require_nonnegative_int(ramp_months, "ramp_months")
+        if len(curve.monthly_multipliers) < declared_months:
+            raise FormatConversionValidationError(
+                f"CONVERSION_RAMP_INVALID: curve '{spec_id}' has {len(curve.monthly_multipliers)} "
+                f"multipliers for {declared_months} declared ramp months"
             )
     return spec_id
 

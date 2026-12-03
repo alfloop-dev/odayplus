@@ -1113,6 +1113,38 @@ def test_conversion_ramp_override_uses_shared_curve_rule_not_padding(
         service.simulate_event(event, params, conversion_ramp_spec=mismatched)
 
 
+def test_conversion_ramp_curve_must_cover_declared_months() -> None:
+    event = _official_case1_event_with_downtime(0)
+    params = _flagship_operating_params()
+    short = RampCurveSpec(
+        spec_id=event.ramp_curve_id, version="1", monthly_multipliers=(0.65,)
+    )
+    service = FormatConversionService(
+        InMemoryFormatConversionRepository(), format_registry=synthetic_g2_registry()
+    )
+    service.register_ramp_curve(short)
+    direct = ConversionSimulationInput.from_event(
+        event,
+        target_format_spec=service.format_registry.get(event.to_format_code),
+        operating_params=params,
+        conversion_ramp_spec=short,
+    )
+    with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_INVALID"):
+        service.simulate_event(event, params)
+    with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_INVALID"):
+        service.simulate_event(event, params, conversion_ramp_spec=short)
+    with pytest.raises(FormatConversionValidationError, match="CONVERSION_RAMP_INVALID"):
+        SiteEconomicsSimulator().simulate_conversion(direct)
+
+    for ramp_months, expected in [(1, [0.65, 1.0]), (0, [1.0, 1.0])]:
+        result = service.simulate_event(replace(event, ramp_months=ramp_months), params)
+        assert result.is_fully_quantified is True
+        assert [month.ramp_multiplier for month in result.monthly_schedule[:2]] == expected
+    unknown = service.simulate_event(replace(event, ramp_months=None), params)
+    assert unknown.is_fully_quantified is False
+    assert "ramp_months" in unknown.unquantified_fields
+
+
 # ---------------------------------------------------------------------------
 # Validation, Format Registry, Trust Boundaries & Migration Contract Tests
 # ---------------------------------------------------------------------------
@@ -1476,6 +1508,36 @@ def test_pg_money_precision_and_replay_comparison_survive_numeric_roundtrip(
         if field != "remodeling_capex":
             with pytest.raises(FormatConversionConflictError):
                 service.ingest_event(dict(zero_payload, **{field: None}))
+
+
+@pytest.mark.requires_live_env
+def test_pg_event_replay_respects_nested_jsonb_numeric_equality(format_conversion_pg):
+    database, engines = format_conversion_pg
+    first_service, replay_service = (
+        FormatConversionService(SqlFormatConversionRepository(engine)) for engine in engines
+    )
+    payload = _make_event_dict()
+    payload["metadata"] = {"audit": {"values": [-0.0, 1.234567890123456e20, 1e20, 1.25, 1]}}
+    first = first_service.ingest_event(payload)
+    assert first.created is True
+    persisted = _pg_rows(
+        database,
+        "SELECT metadata_json->'audit'->'values' FROM core.store_format_conversions",
+    )[0][0]
+    assert persisted == [0.0, 123456789012345600000, 100000000000000000000, 1.25, 1]
+    assert type(persisted[1]) is int
+
+    for values in (payload["metadata"]["audit"]["values"], persisted):
+        replay = replay_service.ingest_event(dict(payload, metadata={"audit": {"values": values}}))
+        assert replay.created is False and replay.deduplicated_by == "event_id"
+        assert replay.event.event_id == first.event.event_id
+
+    for idx, different in [(1, persisted[1] + 1), (2, "100000000000000000000"), (4, True)]:
+        changed = list(persisted)
+        changed[idx] = different
+        with pytest.raises(FormatConversionConflictError):
+            replay_service.ingest_event(dict(payload, metadata={"audit": {"values": changed}}))
+    assert _pg_rows(database, "SELECT count(*) FROM core.store_format_conversions") == [(1,)]
 
 
 @pytest.mark.requires_live_env

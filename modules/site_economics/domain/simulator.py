@@ -978,7 +978,9 @@ class SiteEconomicsSimulator:
         # service override or a direct ConversionSimulationInput) passes the same
         # shared curve rule as the registry; missing multipliers are never padded.
         if conv_input.conversion_ramp_spec is not None:
-            validate_conversion_ramp_curve(conv_input.conversion_ramp_spec)
+            validate_conversion_ramp_curve(
+                conv_input.conversion_ramp_spec, ramp_months=conv_input.ramp_months
+            )
 
         if conv_input.ramp_curve_id is not None:
             if (
