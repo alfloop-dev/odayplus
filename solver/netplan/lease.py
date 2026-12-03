@@ -25,7 +25,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +55,8 @@ _DATE_RANGE_RE = re.compile(
 def _parse_date(value: date | str | None, *, field_name: str) -> date | None:
     if value is None:
         return None
+    if isinstance(value, datetime):
+        raise ValueError(f"{field_name} must be a date, not datetime: {value!r}")
     if isinstance(value, date):
         return value
     raw = str(value).strip()
@@ -64,6 +66,45 @@ def _parse_date(value: date | str | None, *, field_name: str) -> date | None:
         return date.fromisoformat(raw)
     except ValueError as exc:
         raise ValueError(f"invalid ISO date for {field_name}: {value!r}") from exc
+
+
+def _validate_evaluation_window(evaluation_date: date, horizon_end: date) -> None:
+    if isinstance(evaluation_date, datetime) or not isinstance(evaluation_date, date):
+        raise ValueError(
+            "evaluation_date must be a datetime.date (not datetime), "
+            f"got {evaluation_date!r} ({type(evaluation_date).__name__})"
+        )
+    if isinstance(horizon_end, datetime) or not isinstance(horizon_end, date):
+        raise ValueError(
+            "horizon_end must be a datetime.date (not datetime), "
+            f"got {horizon_end!r} ({type(horizon_end).__name__})"
+        )
+    if evaluation_date > horizon_end:
+        raise ValueError(
+            f"evaluation_date ({evaluation_date.isoformat()}) cannot be after "
+            f"horizon_end ({horizon_end.isoformat()})"
+        )
+
+
+def _earliest_contractual_exit_date(
+    store: StoreLeaseContract,
+    *,
+    evaluation_date: date,
+) -> date:
+    """Return the earliest exit date permitted by ``store`` as of ``evaluation_date``.
+
+    When ``break_clause_allowed`` is True, the tenant may exercise the early
+    break clause after ``break_notice_months`` even if natural expiry also
+    falls within the planning horizon; whichever occurs first governs the
+    earliest feasible exit. When ``break_clause_allowed`` is False, only
+    natural expiry at ``lease_expiry_date`` is permitted.
+    """
+    if store.break_clause_allowed:
+        earliest_break = evaluation_date + timedelta(
+            days=store.break_notice_months * 30
+        )
+        return min(store.lease_expiry_date, earliest_break)
+    return store.lease_expiry_date
 
 
 def _require_date(value: date | str, *, field_name: str) -> date:
@@ -526,6 +567,7 @@ class LeaseAdmissibilityChecker:
         entity_id: str | None = None,
         base_improve_cost: float = 0.0,
     ) -> LeaseAdmissibilityResult:
+        _validate_evaluation_window(evaluation_date, horizon_end)
         resolved_id = entity_id or (store.store_id if store is not None else "unknown-store")
         if action not in {NetworkAction.KEEP, NetworkAction.IMPROVE, NetworkAction.EXIT}:
             raise ValueError(
@@ -796,23 +838,24 @@ class LeaseAdmissibilityChecker:
                 is_simulated=sim,
             )
 
-        if not naturally_expiring:
-            earliest_exit = evaluation_date + timedelta(days=store.break_notice_months * 30)
-            if earliest_exit > horizon_end:
-                return LeaseAdmissibilityResult(
-                    entity_id=store.store_id,
-                    action=NetworkAction.EXIT,
-                    status=LeaseAdmissibilityStatus.INFEASIBLE_WINDOW,
-                    fail_closed_triggered=True,
-                    adjusted_budget_cost=None,
-                    overlap_window_days=None,
-                    reason=(
-                        f"Break notice ({store.break_notice_months} months -> earliest exit "
-                        f"{earliest_exit.isoformat()}) exceeds horizon end {horizon_end.isoformat()}."
-                    ),
-                    evidence_snapshot_id=snap,
-                    is_simulated=sim,
-                )
+        earliest_exit = _earliest_contractual_exit_date(
+            store, evaluation_date=evaluation_date
+        )
+        if earliest_exit > horizon_end:
+            return LeaseAdmissibilityResult(
+                entity_id=store.store_id,
+                action=NetworkAction.EXIT,
+                status=LeaseAdmissibilityStatus.INFEASIBLE_WINDOW,
+                fail_closed_triggered=True,
+                adjusted_budget_cost=None,
+                overlap_window_days=None,
+                reason=(
+                    f"Break notice ({store.break_notice_months} months -> earliest exit "
+                    f"{earliest_exit.isoformat()}) exceeds horizon end {horizon_end.isoformat()}."
+                ),
+                evidence_snapshot_id=snap,
+                is_simulated=sim,
+            )
 
         total_exit_cost = round(
             store.early_termination_penalty + store.restoration_cost_estimate, 2
@@ -821,6 +864,11 @@ class LeaseAdmissibilityChecker:
             LeaseAdmissibilityStatus.PENALTY_REQUIRED
             if total_exit_cost > 0.0
             else LeaseAdmissibilityStatus.FEASIBLE
+        )
+        exit_mode = (
+            "early break clause"
+            if earliest_exit < store.lease_expiry_date
+            else "natural expiry"
         )
         return LeaseAdmissibilityResult(
             entity_id=store.store_id,
@@ -833,7 +881,7 @@ class LeaseAdmissibilityChecker:
                 f"Measured exit cost TWD {total_exit_cost:.2f} "
                 f"(penalty={store.early_termination_penalty:.2f}, "
                 f"restoration={store.restoration_cost_estimate:.2f}; "
-                f"{'natural expiry' if naturally_expiring else 'early break clause'})."
+                f"{exit_mode})."
             ),
             evidence_snapshot_id=snap,
             is_simulated=sim,
@@ -849,6 +897,7 @@ class LeaseAdmissibilityChecker:
         entity_id: str | None = None,
         base_open_cost: float = 0.0,
     ) -> LeaseAdmissibilityResult:
+        _validate_evaluation_window(evaluation_date, horizon_end)
         resolved_id = entity_id or (
             site.candidate_site_id if site is not None else "unknown-candidate"
         )
@@ -983,6 +1032,7 @@ class LeaseAdmissibilityChecker:
         base_move_cost: float = 0.0,
         max_overlap_days: int | None = None,
     ) -> LeaseAdmissibilityResult:
+        _validate_evaluation_window(evaluation_date, horizon_end)
         overlap_cap = (
             self.max_overlap_days if max_overlap_days is None else max_overlap_days
         )
@@ -1064,13 +1114,9 @@ class LeaseAdmissibilityChecker:
         assert source.early_termination_penalty is not None
         assert source.restoration_cost_estimate is not None
 
-        if source.lease_expiry_date <= horizon_end:
-            source_exit_date = source.lease_expiry_date
-        else:
-            source_exit_date = min(
-                source.lease_expiry_date,
-                evaluation_date + timedelta(days=source.break_notice_months * 30),
-            )
+        source_exit_date = _earliest_contractual_exit_date(
+            source, evaluation_date=evaluation_date
+        )
 
         # Destination handover (acquisition / move-in) date: the earliest day
         # the site can be taken over and not before the evaluation date. The

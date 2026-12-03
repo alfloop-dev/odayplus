@@ -33,6 +33,7 @@ from modules.netplan import (
     LandlordConsentStatus,
     LeaseAdmissibilityChecker,
     LeaseAdmissibilityStatus,
+    LeaseDataset,
     NetPlanConstraints,
     NetPlanProductionExecutionError,
     NetPlanProductionExecutor,
@@ -2293,3 +2294,524 @@ class TestReviewRegressionR11SharedSnapshotLineage:
         stripped = strip_lease_admissibility_from_options({"STR-TPE-001": (legacy,)})
         assert stripped["STR-TPE-001"][0].source_snapshot_ids == (self.SHARED,)
         assert stripped["STR-TPE-001"][0].lease_admissibility is None
+
+
+class TestReviewRegressionR12EvaluationDatePersistence:
+    """R12: an explicit evaluation_date must persist on NetPlanScenario across durable
+    roundtrips and partial-entity/constraint/horizon updates instead of silently
+    falling back to horizon_start. All inputs SIMULATED."""
+
+    TENANT = "tenant-r12-eval-date"
+    EVAL_NOV_1 = date(2026, 11, 1)
+
+    @staticmethod
+    def _candidate() -> CandidateSiteInput:
+        return CandidateSiteInput(
+            candidate_site_id="CND-TPE-NORTH-01",
+            expected_gross_margin=260_000.0,
+            open_cost=150_000.0,
+            risk_score=0.2,
+            source_snapshot_ids=("snap-r12-cand",),
+        )
+
+    @staticmethod
+    def _store() -> ExistingStoreInput:
+        return ExistingStoreInput(
+            store_id="STR-TPE-001",
+            baseline_gross_margin=100_000.0,
+            source_snapshot_ids=("snap-r12-store",),
+        )
+
+    @pytest.mark.parametrize("engine_kind", ["mip", "cpsat"])
+    def test_r12_partial_entity_updates_preserve_evaluation_date_durable(
+        self,
+        engine_kind: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        engine = SqliteEngine(tmp_path / f"r12_{engine_kind}.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        service = (
+            NetPlanService(
+                repository=repo,
+                production_executor=NetPlanProductionExecutor(),
+                runtime_mode="production",
+            )
+            if engine_kind == "cpsat"
+            else NetPlanService(repository=repo, runtime_mode="dev")
+        )
+        service.load_lease_dataset(self.TENANT, PILOT_LEASE_DATASET_PATH)
+
+        constraints = NetPlanConstraints(
+            max_budget=1_000_000.0,
+            min_action_counts={NetworkAction.OPEN: 1},
+            enforce_lease_admissibility=True,
+        )
+        # CND-TPE-NORTH-01 signing_deadline is 2026-10-31 < evaluation_date 2026-11-01.
+        created = service.create_scenario(
+            tenant_id=self.TENANT,
+            scenario_name=f"R12 {engine_kind}",
+            planning_horizon="2026Q4",
+            evaluation_date=self.EVAL_NOV_1,
+            constraints=constraints,
+            candidate_sites=(self._candidate(),),
+            correlation_id=f"corr-r12-{engine_kind}",
+        )
+        assert created.evaluation_date == self.EVAL_NOV_1
+        assert created.to_dict()["evaluation_date"] == "2026-11-01"
+        reread_created = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            created.scenario_id
+        )
+        assert reread_created is not None
+        assert reread_created.evaluation_date == self.EVAL_NOV_1
+
+        solve_initial = service.solve(created.scenario_id, alternative_limit=0)
+        assert solve_initial.result.solver_status == STATUS_INFEASIBLE
+        open_initial = next(
+            o for o in created.options_by_entity["CND-TPE-NORTH-01"] if o.action is NetworkAction.OPEN
+        )
+        assert open_initial.lease_admissibility is not None
+        assert open_initial.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+        assert "2026-10-31" in open_initial.lease_admissibility.reason
+        assert "2026-11-01" in open_initial.lease_admissibility.reason
+
+        # Reviewer repro: update ONLY candidate_sites without repeating evaluation_date.
+        updated_cand = service.update_scenario(
+            created.scenario_id,
+            candidate_sites=(self._candidate(),),
+        )
+        assert updated_cand.evaluation_date == self.EVAL_NOV_1
+        reread_cand = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            created.scenario_id
+        )
+        assert reread_cand is not None
+        assert reread_cand.evaluation_date == self.EVAL_NOV_1
+        open_after_cand = next(
+            o
+            for o in reread_cand.options_by_entity["CND-TPE-NORTH-01"]
+            if o.action is NetworkAction.OPEN
+        )
+        assert open_after_cand.lease_admissibility is not None
+        assert open_after_cand.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+        assert "2026-11-01" in open_after_cand.lease_admissibility.reason
+        solve_after_cand = service.solve(created.scenario_id, alternative_limit=0)
+        assert solve_after_cand.result.solver_status == STATUS_INFEASIBLE
+
+        # Partial existing_stores update without evaluation_date also keeps 2026-11-01.
+        updated_store = service.update_scenario(
+            created.scenario_id,
+            existing_stores=(self._store(),),
+        )
+        assert updated_store.evaluation_date == self.EVAL_NOV_1
+        open_after_store = next(
+            o
+            for o in updated_store.options_by_entity["CND-TPE-NORTH-01"]
+            if o.action is NetworkAction.OPEN
+        )
+        assert open_after_store.lease_admissibility is not None
+        assert open_after_store.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+        assert service.solve(created.scenario_id, alternative_limit=0).result.solver_status == (
+            STATUS_INFEASIBLE
+        )
+        engine.close()
+
+    def test_r12_lease_constraint_updates_and_http_put_preserve_evaluation_date(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        engine = SqliteEngine(tmp_path / "r12_constraints_http.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            runtime_mode="production",
+        )
+        service.load_lease_dataset(self.TENANT, PILOT_LEASE_DATASET_PATH)
+
+        off = NetPlanConstraints(
+            max_budget=1_000_000.0,
+            min_action_counts={NetworkAction.OPEN: 1},
+            enforce_lease_admissibility=False,
+        )
+        on = replace(off, enforce_lease_admissibility=True)
+        # Create with lease enforcement OFF and explicit evaluation_date=2026-11-01.
+        scenario = service.create_scenario(
+            tenant_id=self.TENANT,
+            scenario_name="R12 constraint toggle",
+            planning_horizon="2026Q4",
+            evaluation_date=self.EVAL_NOV_1,
+            constraints=off,
+            candidate_sites=(self._candidate(),),
+            correlation_id="corr-r12-toggle",
+        )
+        assert scenario.evaluation_date == self.EVAL_NOV_1
+
+        # Enabling lease enforcement without passing evaluation_date honors persisted 2026-11-01.
+        enabled = service.update_scenario(scenario.scenario_id, constraints=on)
+        assert enabled.evaluation_date == self.EVAL_NOV_1
+        assert service.solve(scenario.scenario_id, alternative_limit=0).result.solver_status == (
+            STATUS_INFEASIBLE
+        )
+
+        # Updating lease overlap cap preserves 2026-11-01.
+        tightened = service.update_scenario(
+            scenario.scenario_id,
+            constraints=replace(on, max_lease_overlap_days=45),
+        )
+        assert tightened.evaluation_date == self.EVAL_NOV_1
+        assert service.solve(scenario.scenario_id, alternative_limit=0).result.solver_status == (
+            STATUS_INFEASIBLE
+        )
+
+        # Toggling off -> on preserves 2026-11-01 across durable roundtrips.
+        disabled = service.update_scenario(scenario.scenario_id, constraints=off)
+        assert disabled.evaluation_date == self.EVAL_NOV_1
+        re_enabled = service.update_scenario(scenario.scenario_id, constraints=on)
+        assert re_enabled.evaluation_date == self.EVAL_NOV_1
+        assert service.solve(scenario.scenario_id, alternative_limit=0).result.solver_status == (
+            STATUS_INFEASIBLE
+        )
+
+        # HTTP PUT updating candidate_sites (payload carries no evaluation_date) keeps 2026-11-01.
+        client = TestClient(
+            create_app(netplan_repository=repo),
+            headers=auth_headers(Role.EXECUTIVE),
+        )
+        put_resp = client.put(
+            f"/api/v1/netplan/scenarios/{scenario.scenario_id}",
+            json={
+                "candidate_sites": [
+                    {
+                        "candidate_site_id": "CND-TPE-NORTH-01",
+                        "expected_gross_margin": 260_000.0,
+                        "open_cost": 150_000.0,
+                        "risk_score": 0.2,
+                        "source_snapshot_ids": ["snap-r12-cand"],
+                    }
+                ]
+            },
+        )
+        assert put_resp.status_code == 200, put_resp.text
+        assert put_resp.json()["evaluation_date"] == "2026-11-01"
+        solve_resp = client.post(
+            f"/api/v1/netplan/scenarios/{scenario.scenario_id}/solve",
+            json={},
+        )
+        assert solve_resp.status_code == 200, solve_resp.text
+        assert solve_resp.json()["result"]["solver_status"] == STATUS_INFEASIBLE
+        engine.close()
+
+    def test_r12_explicit_horizon_and_evaluation_date_change_semantics(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        engine = SqliteEngine(tmp_path / "r12_horizon_semantics.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            runtime_mode="production",
+        )
+        service.load_lease_dataset(self.TENANT, PILOT_LEASE_DATASET_PATH)
+
+        constraints = NetPlanConstraints(
+            max_budget=1_000_000.0,
+            min_action_counts={NetworkAction.OPEN: 1},
+            enforce_lease_admissibility=True,
+        )
+
+        # 1. Unpinned scenario (evaluation_date=None) derives from horizon_start on horizon changes.
+        unpinned = service.create_scenario(
+            tenant_id=self.TENANT,
+            scenario_name="R12 unpinned",
+            planning_horizon="2026Q4",
+            constraints=constraints,
+            candidate_sites=(self._candidate(),),
+            correlation_id="corr-r12-unpinned",
+        )
+        assert unpinned.evaluation_date is None
+        assert service.solve(unpinned.scenario_id, alternative_limit=0).result.solver_status == (
+            STATUS_OPTIMAL
+        )
+        moved_unpinned = service.update_scenario(
+            unpinned.scenario_id,
+            planning_horizon="2027Q1",
+        )
+        assert moved_unpinned.evaluation_date is None
+        assert service.solve(unpinned.scenario_id, alternative_limit=0).result.solver_status == (
+            STATUS_INFEASIBLE
+        )
+
+        # 2. Pinned scenario (evaluation_date=2026-11-01): extending horizon never rewinds date.
+        pinned = service.create_scenario(
+            tenant_id=self.TENANT,
+            scenario_name="R12 pinned",
+            planning_horizon="2026Q4",
+            evaluation_date=self.EVAL_NOV_1,
+            constraints=constraints,
+            candidate_sites=(self._candidate(),),
+            correlation_id="corr-r12-pinned",
+        )
+        extended = service.update_scenario(
+            pinned.scenario_id,
+            planning_horizon="2026-10-01..2027-03-31",
+        )
+        assert extended.evaluation_date == self.EVAL_NOV_1
+        assert service.solve(pinned.scenario_id, alternative_limit=0).result.solver_status == (
+            STATUS_INFEASIBLE
+        )
+
+        # Moving to an earlier horizon whose end precedes the pinned date fails closed.
+        with pytest.raises(ValueError, match="cannot be after planning_horizon end"):
+            service.update_scenario(pinned.scenario_id, planning_horizon="2026Q3")
+        unchanged = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            pinned.scenario_id
+        )
+        assert unchanged is not None
+        assert unchanged.planning_horizon == "2026-10-01..2027-03-31"
+        assert unchanged.evaluation_date == self.EVAL_NOV_1
+
+        # Explicitly updating evaluation_date to 2026-10-15 replaces the pinned date and re-evaluates.
+        explicit_date = service.update_scenario(
+            pinned.scenario_id,
+            planning_horizon="2026Q4",
+            evaluation_date=date(2026, 10, 15),
+        )
+        assert explicit_date.evaluation_date == date(2026, 10, 15)
+        reread_explicit = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            pinned.scenario_id
+        )
+        assert reread_explicit is not None
+        assert reread_explicit.evaluation_date == date(2026, 10, 15)
+        solved_explicit = service.solve(pinned.scenario_id, alternative_limit=0)
+        assert solved_explicit.result.solver_status == STATUS_OPTIMAL
+        assert solved_explicit.result.budget_usage == pytest.approx(555_000.0, abs=0.01)
+
+        # Reject datetime passed where date is required.
+        with pytest.raises(ValueError, match="datetime.date"):
+            service.update_scenario(
+                pinned.scenario_id,
+                evaluation_date=datetime(2026, 10, 15, 12, 0, tzinfo=UTC),  # type: ignore[arg-type]
+            )
+        engine.close()
+
+
+class TestReviewRegressionR13BreakClauseExitWithinHorizon:
+    """R13: when natural lease expiry falls inside the planning horizon but
+    break_clause_allowed=True permits an earlier exit, MOVE must use the earlier
+    contractual exit date while preserving fail-closed boundaries when break is
+    disallowed or exit penalty is unmeasured. All inputs SIMULATED."""
+
+    TENANT = "tenant-r13-break-exit"
+
+    @staticmethod
+    def _store_input() -> ExistingStoreInput:
+        return ExistingStoreInput(
+            store_id="STR-TPE-001",
+            baseline_gross_margin=100_000.0,
+            move_gross_margin_uplift=120_000.0,
+            move_cost=50_000.0,
+            source_snapshot_ids=("snap-r13-store",),
+            move_destination_site_id="CND-TPE-NORTH-01",
+        )
+
+    @staticmethod
+    def _build_pair(
+        *,
+        expiry: date,
+        break_clause_allowed: bool = True,
+        break_notice_months: int = 1,
+        early_termination_penalty: float | None = 240_000.0,
+    ) -> tuple[StoreLeaseContract, CandidateSiteLeaseTerms]:
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        source = replace(
+            dataset.stores_by_id["STR-TPE-001"],
+            lease_expiry_date=expiry,
+            break_clause_allowed=break_clause_allowed,
+            break_notice_months=break_notice_months,
+            early_termination_penalty=early_termination_penalty,
+        )
+        dest = replace(
+            dataset.candidates_by_id["CND-TPE-NORTH-01"],
+            available_from=date(2026, 10, 1),
+            available_to=date(2026, 10, 31),
+            signing_deadline=date(2026, 10, 1),
+        )
+        return source, dest
+
+    def test_r13_move_uses_early_break_clause_within_horizon_dual_solver_parity(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        source_in_horizon, dest = self._build_pair(expiry=date(2026, 12, 31))
+        source_after_horizon, _ = self._build_pair(expiry=date(2027, 1, 1))
+
+        # Direct checker parity: expiry 2026-12-31 vs 2027-01-01 share identical break rights.
+        checker = LeaseAdmissibilityChecker(max_overlap_days=60)
+        eval_in = checker.evaluate_move(
+            source_in_horizon,
+            dest,
+            evaluation_date=EVAL_DATE,
+            horizon_end=HORIZON_END,
+            base_move_cost=50_000.0,
+        )
+        eval_after = checker.evaluate_move(
+            source_after_horizon,
+            dest,
+            evaluation_date=EVAL_DATE,
+            horizon_end=HORIZON_END,
+            base_move_cost=50_000.0,
+        )
+        assert eval_in.is_admissible, eval_in.reason
+        assert eval_in.overlap_window_days == 30
+        assert eval_in.adjusted_budget_cost == pytest.approx(845_000.0, abs=0.01)
+        assert "exit=2026-10-31" in eval_in.reason
+        assert eval_in.overlap_window_days == eval_after.overlap_window_days
+        assert eval_in.adjusted_budget_cost == eval_after.adjusted_budget_cost
+
+        # Dual-solver service path (Library MIP + Production CP-SAT) with durable SQLite.
+        engine = SqliteEngine(tmp_path / "r13_dual_solver.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        mip_service = NetPlanService(repository=repo, runtime_mode="dev")
+        cpsat_service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            runtime_mode="production",
+        )
+        mip_service.load_lease_dataset(
+            self.TENANT,
+            LeaseDataset(
+                existing_stores=(source_in_horizon,),
+                candidate_sites=(dest,),
+                dataset_id="R13-IN-HORIZON-BREAK",
+                is_simulated=True,
+            ),
+        )
+        constraints = NetPlanConstraints(
+            max_budget=2_000_000.0,
+            min_action_counts={NetworkAction.MOVE: 1},
+            enforce_lease_admissibility=True,
+            max_lease_overlap_days=60,
+        )
+        in_results = []
+        after_results = []
+        for label, svc in (("mip", mip_service), ("cpsat", cpsat_service)):
+            scenario = svc.create_scenario(
+                tenant_id=self.TENANT,
+                scenario_name=f"R13 {label}",
+                planning_horizon=HORIZON,
+                evaluation_date=EVAL_DATE,
+                constraints=constraints,
+                existing_stores=(self._store_input(),),
+                correlation_id=f"corr-r13-{label}",
+            )
+            solved_in = svc.solve(scenario.scenario_id, alternative_limit=0)
+            assert solved_in.result.solver_status == STATUS_OPTIMAL, label
+            assert solved_in.result.budget_usage == pytest.approx(845_000.0, abs=0.01)
+            move_opt = next(
+                o for o in scenario.options_by_entity["STR-TPE-001"] if o.action is NetworkAction.MOVE
+            )
+            assert move_opt.lease_admissibility is not None
+            assert move_opt.lease_admissibility.overlap_window_days == 30
+            in_results.append(solved_in.result)
+
+            # Counterfactual: extending source expiry by 1 day to 2027-01-01 produces identical outcome.
+            updated = svc.update_scenario(
+                scenario.scenario_id,
+                store_leases={"STR-TPE-001": source_after_horizon},
+            )
+            solved_after = svc.solve(updated.scenario_id, alternative_limit=0)
+            assert solved_after.result.solver_status == STATUS_OPTIMAL, label
+            assert solved_after.result.budget_usage == pytest.approx(845_000.0, abs=0.01)
+            after_results.append(solved_after.result)
+
+        _assert_dual_solver_parity(in_results[0], in_results[1])
+        _assert_dual_solver_parity(after_results[0], after_results[1])
+        assert in_results[0].budget_usage == pytest.approx(after_results[0].budget_usage, abs=0.01)
+        engine.close()
+
+    def test_r13_counterfactual_boundaries_no_break_and_unmeasured_penalty_dual_solver(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        checker = LeaseAdmissibilityChecker(max_overlap_days=60)
+        constraints = NetPlanConstraints(
+            max_budget=2_000_000.0,
+            min_action_counts={NetworkAction.MOVE: 1},
+            enforce_lease_admissibility=True,
+            max_lease_overlap_days=60,
+        )
+
+        # 1. break_clause_allowed=False with expiry=2026-12-31 -> forced 91-day overlap -> INFEASIBLE_WINDOW.
+        no_break, dest = self._build_pair(
+            expiry=date(2026, 12, 31),
+            break_clause_allowed=False,
+        )
+        no_break_eval = checker.evaluate_move(
+            no_break, dest, evaluation_date=EVAL_DATE, horizon_end=HORIZON_END, base_move_cost=50_000.0
+        )
+        assert not no_break_eval.is_admissible
+        assert no_break_eval.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+        assert no_break_eval.overlap_window_days == 91
+        opts_no_break = build_scenario_options(
+            existing_stores=(self._store_input(),),
+            store_leases={"STR-TPE-001": no_break},
+            candidate_leases={"CND-TPE-NORTH-01": dest},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+            max_overlap_days=60,
+        )
+        mip_nb, cpsat_nb, _ = _solve_both(opts_no_break, constraints)
+        _assert_dual_solver_parity(mip_nb, cpsat_nb)
+        assert mip_nb.solver_status == STATUS_INFEASIBLE
+
+        # 2. break_clause_allowed=True with unmeasured penalty=None -> fail-closed UNMEASURED.
+        unmeasured, _ = self._build_pair(
+            expiry=date(2026, 12, 31),
+            break_clause_allowed=True,
+            early_termination_penalty=None,
+        )
+        unmeasured_eval = checker.evaluate_move(
+            unmeasured, dest, evaluation_date=EVAL_DATE, horizon_end=HORIZON_END, base_move_cost=50_000.0
+        )
+        assert not unmeasured_eval.is_admissible
+        assert unmeasured_eval.status is LeaseAdmissibilityStatus.UNMEASURED
+        opts_unmeasured = build_scenario_options(
+            existing_stores=(self._store_input(),),
+            store_leases={"STR-TPE-001": unmeasured},
+            candidate_leases={"CND-TPE-NORTH-01": dest},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+            max_overlap_days=60,
+        )
+        mip_um, cpsat_um, _ = _solve_both(opts_unmeasured, constraints)
+        _assert_dual_solver_parity(mip_um, cpsat_um)
+        assert mip_um.solver_status == STATUS_INFEASIBLE
+
+        # 3. Natural expiry earlier than break notice (2026-10-15 < 2026-10-31) uses natural expiry.
+        early_natural, _ = self._build_pair(
+            expiry=date(2026, 10, 15),
+            break_clause_allowed=True,
+            break_notice_months=1,
+            early_termination_penalty=0.0,
+        )
+        early_nat_eval = checker.evaluate_move(
+            early_natural,
+            dest,
+            evaluation_date=EVAL_DATE,
+            horizon_end=HORIZON_END,
+            base_move_cost=50_000.0,
+        )
+        assert early_nat_eval.is_admissible, early_nat_eval.reason
+        assert early_nat_eval.overlap_window_days == 14
+        assert "exit=2026-10-15" in early_nat_eval.reason

@@ -162,6 +162,17 @@ class CandidateSiteInput:
         )
 
 
+def _validate_evaluation_date(value: date | None) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime) or not isinstance(value, date):
+        raise ValueError(
+            "evaluation_date must be a datetime.date (not datetime), "
+            f"got {value!r} ({type(value).__name__})"
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class NetPlanScenario:
     scenario_id: str
@@ -182,6 +193,15 @@ class NetPlanScenario:
     # selected candidate must be durable state rather than an Operator-only
     # display flag.
     selected_candidate_id: str | None = None
+    # Explicit as-of evaluation date for lease admissibility. ``None`` means
+    # derive the effective evaluation date from ``planning_horizon``'s start;
+    # an explicit date is persisted across durable roundtrips and preserved on
+    # subsequent partial-entity, constraint, lease, or horizon updates unless
+    # explicitly replaced.
+    evaluation_date: date | None = None
+
+    def __post_init__(self) -> None:
+        _validate_evaluation_date(self.evaluation_date)
 
     @classmethod
     def create(
@@ -195,6 +215,7 @@ class NetPlanScenario:
         correlation_id: str,
         scenario_id: str | None = None,
         created_at: datetime | None = None,
+        evaluation_date: date | None = None,
     ) -> NetPlanScenario:
         return cls(
             scenario_id=scenario_id or f"netplan-scenario-{uuid4()}",
@@ -206,6 +227,7 @@ class NetPlanScenario:
             status=NetPlanScenarioStatus.DRAFT,
             created_at=created_at or datetime.now(UTC),
             correlation_id=correlation_id,
+            evaluation_date=_validate_evaluation_date(evaluation_date),
         )
 
     def transition(
@@ -241,6 +263,11 @@ class NetPlanScenario:
             "tenant_id": self.tenant_id,
             "scenario_name": self.scenario_name,
             "planning_horizon": self.planning_horizon,
+            "evaluation_date": (
+                self.evaluation_date.isoformat()
+                if self.evaluation_date is not None
+                else None
+            ),
             "status": self.status.value,
             "constraints": self.constraints.to_dict(),
             "options_by_entity": {
@@ -719,9 +746,15 @@ def apply_lease_admissibility_to_options(
     ``NetPlanService.update_scenario`` so horizon, constraint, or partial-entity
     updates never reuse stale lease evaluations or double-count lease surcharges.
     """
+    _validate_evaluation_date(evaluation_date)
     if planning_horizon:
         horizon_start, horizon_end = parse_planning_horizon(planning_horizon)
         eval_date = evaluation_date or horizon_start
+        if eval_date > horizon_end:
+            raise ValueError(
+                f"evaluation_date ({eval_date.isoformat()}) cannot be after "
+                f"planning_horizon end ({horizon_end.isoformat()})"
+            )
     elif evaluation_date is not None:
         eval_date = evaluation_date
         horizon_end = evaluation_date

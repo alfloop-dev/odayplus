@@ -35,6 +35,7 @@ from modules.netplan.domain.planning import (
     OutcomeRecord,
     ScenarioSolveRecord,
     _is_candidate_entity,
+    _validate_evaluation_date,
     apply_lease_admissibility_to_options,
     build_outcome_record,
     build_scenario_options,
@@ -102,6 +103,7 @@ class ScenarioBuildRequest:
     candidate_sites: Sequence[CandidateSiteInput | Mapping[str, Any]] = ()
     scenario_id: str | None = None
     correlation_id: str = "netplan-correlation"
+    evaluation_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -296,6 +298,7 @@ class NetPlanService:
             if isinstance(constraints, NetPlanConstraints)
             else NetPlanConstraints.from_mapping(constraints)
         )
+        validated_evaluation_date = _validate_evaluation_date(evaluation_date)
         if parsed_constraints.lease_constraint_active:
             resolved_stores, resolved_candidates = self._resolve_lease_inputs(
                 tenant_id,
@@ -308,7 +311,7 @@ class NetPlanService:
                 store_leases=resolved_stores,
                 candidate_leases=resolved_candidates,
                 planning_horizon=planning_horizon,
-                evaluation_date=evaluation_date,
+                evaluation_date=validated_evaluation_date,
                 enforce_lease_admissibility=True,
                 max_overlap_days=(
                     parsed_constraints.max_lease_overlap_days
@@ -330,6 +333,7 @@ class NetPlanService:
             correlation_id=correlation_id,
             scenario_id=scenario_id,
             created_at=created_at,
+            evaluation_date=validated_evaluation_date,
         )
         return self.repository.save_scenario(scenario)
 
@@ -372,8 +376,20 @@ class NetPlanService:
                 else NetPlanConstraints.from_mapping(constraints)
             )
         updated_horizon = planning_horizon or scenario.planning_horizon
+        supplied_evaluation_date = _validate_evaluation_date(evaluation_date)
+        # Preserve an explicitly pinned scenario evaluation_date across partial
+        # entity, constraint, lease, and horizon updates so omitted evaluation_date
+        # never rewinds back to horizon_start. When no explicit evaluation_date was
+        # ever set (None), horizon changes continue to derive from the new horizon
+        # start; an explicit evaluation_date argument replaces the persisted date.
+        updated_evaluation_date = (
+            supplied_evaluation_date
+            if supplied_evaluation_date is not None
+            else scenario.evaluation_date
+        )
         entities_changed = existing_stores is not None or candidate_sites is not None
         horizon_changed = updated_horizon != scenario.planning_horizon
+        evaluation_date_changed = updated_evaluation_date != scenario.evaluation_date
         lease_active_before = scenario.constraints.lease_constraint_active
         lease_active_after = updated_constraints.lease_constraint_active
         lease_config_changed = (
@@ -382,7 +398,7 @@ class NetPlanService:
             != scenario.constraints.max_lease_overlap_days
         )
         lease_inputs_supplied = (
-            evaluation_date is not None
+            supplied_evaluation_date is not None
             or store_leases is not None
             or candidate_leases is not None
         )
@@ -424,6 +440,7 @@ class NetPlanService:
             if (
                 entities_changed
                 or horizon_changed
+                or evaluation_date_changed
                 or lease_config_changed
                 or lease_inputs_supplied
                 or has_unevaluated
@@ -438,7 +455,7 @@ class NetPlanService:
                     store_leases=resolved_stores,
                     candidate_leases=resolved_candidates,
                     planning_horizon=updated_horizon,
-                    evaluation_date=evaluation_date,
+                    evaluation_date=updated_evaluation_date,
                     max_overlap_days=(
                         updated_constraints.max_lease_overlap_days
                         if updated_constraints.max_lease_overlap_days is not None
@@ -460,6 +477,7 @@ class NetPlanService:
             scenario,
             scenario_name=scenario_name or scenario.scenario_name,
             planning_horizon=updated_horizon,
+            evaluation_date=updated_evaluation_date,
             constraints=updated_constraints,
             options_by_entity=updated_options,
             selected_candidate_id=None,
