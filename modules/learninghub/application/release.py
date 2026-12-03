@@ -682,12 +682,20 @@ class LearningHubService:
                     "rollback command version must equal current production: "
                     f"command={version}, production={current_production.version}"
                 )
-            rollback_target = rollback_target or current_production.rollback_target
-            if not rollback_target or rollback_target == version:
+            rollback_version = self.repository.get_alias(
+                model_name, ModelAlias.PREVIOUS_PRODUCTION
+            )
+            if (
+                rollback_version is None
+                or rollback_version.version == version
+                or (rollback_target and rollback_target != rollback_version.version)
+            ):
                 raise LearningHubError(
-                    "rollback requires an approved prior production version"
+                    "rollback requires the approved previous production version"
                 )
-            rollback_version = self._require_model_version(model_name, rollback_target)
+            if rollback_version.stage is ModelStage.BLOCKED:
+                raise LearningHubError("rollback target is blocked")
+            rollback_target = rollback_version.version
             rollback_card = self._require_model_card(model_name, rollback_target)
             if not rollback_card.is_approved:
                 raise LearningHubError("rollback target requires approved model card")
@@ -2233,12 +2241,6 @@ class LearningHubService:
                 validation_run=validation_run,
                 release_type=release_type,
             )
-        if release_type is ReleaseType.ROLLBACK:
-            target = rollback_target or model_version.rollback_target
-            if not target:
-                raise LearningHubError("rollback requires rollback target")
-            if self.repository.get_model_version(model_version.model_name, target) is None:
-                raise LearningHubError(f"unknown rollback target {target}")
 
     def _assert_backtest_gate(
         self,
