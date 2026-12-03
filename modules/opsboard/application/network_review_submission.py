@@ -55,7 +55,7 @@ class NetworkReviewSubmissionOwner:
             raise NetworkReviewRoleError('operator module outside actor scope' if module == 'operator_console'
                                          else 'sitescore module outside actor scope')
         repository = c._listing_repository
-        candidate = repository._store.get(repository._CANDIDATES, candidate_id)
+        candidate = repository.get_candidate(candidate_id)
         if candidate is None:
             raise NetworkReviewNotFound('candidate not found')
         listing = repository.get_listing(candidate.listing.listing_id)

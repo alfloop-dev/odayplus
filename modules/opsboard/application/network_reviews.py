@@ -1193,8 +1193,7 @@ class NetworkReviewService:
         # transition additionally compares it under the report/candidate locks.
         if expected_target is not None:
             from .network_review_submission import candidate_digest
-            candidate = self._candidate_workflow_service._listing_repository._store.get(
-                self._candidate_workflow_service._listing_repository._CANDIDATES, existing.candidate_site_id)
+            candidate = self._candidate_workflow_service._listing_repository.get_candidate(existing.candidate_site_id)
             current_target = {"expectedCandidateId": existing.candidate_site_id,
                 "expectedCandidateDigest": candidate_digest(candidate) if candidate is not None else None,
                 "expectedDecisionVersion": existing.version, "expectedReportId": existing.report_id,
