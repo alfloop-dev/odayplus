@@ -753,23 +753,26 @@ export function GovernanceWorkspace({
       );
     };
     const verified = createCanonicalMonitoringReadGuard?.(isCurrent);
+    const verifyCurrentRead = async () => {
+      if (!isCurrent()) return false;
+      const canRead = hintsMatch() && (!verified || await verified());
+      if (!isCurrent()) return false;
+      if (!canRead || !hintsMatch()) {
+        setExternalDqState({ status: "error", reason: "無法確認目前登入作用域" });
+        return false;
+      }
+      return true;
+    };
     setExternalDqContext(expectedContext);
     setExternalDqState({ status: "loading" });
 
-    if (!isCurrent() || !hintsMatch() || (verified && !(await verified()))) {
-      return false;
-    }
+    if (!(await verifyCurrentRead())) return false;
     const result = await fetchExternalDataQualityReadback({
       roleId,
       signal: controller.signal,
       fixturesAllowed,
     });
-    if (!isCurrent() || !hintsMatch() || (verified && !(await verified()))) {
-      return false;
-    }
-    if (result.status === "superseded") {
-      return false;
-    }
+    if (!(await verifyCurrentRead()) || result.status === "superseded") return false;
     setExternalDqContext(expectedContext);
     setExternalDqState(result);
     return result.status === "ready" || result.status === "empty";
@@ -1792,6 +1795,12 @@ export function GovernanceWorkspace({
                   </button>
                 </div>
 
+                {activeExternalDq.status === "history_limited" ||
+                (activeExternalDq.status === "ready" && !activeExternalDq.historyComplete) ? (
+                  <div className={styles.statusRow} data-testid="governance-external-dq-history-limited">
+                    <span className={styles.statusNote}>顯示已查到的近期紀錄，早期歷史尚未核對。</span>
+                  </div>
+                ) : null}
                 {activeExternalDq.status === "loading" || activeExternalDq.status === "idle" ? (
                   <div className={styles.statusRow} role="status">
                     <span className={styles.statusNote}>正在讀取同租戶外部來源匯入與隔離紀錄…</span>
@@ -2133,20 +2142,21 @@ function externalDqOutcomeBadge(outcome: ExternalDataQualityOutcomeKind): {
 }
 
 function formatExternalDqNote(provider: ExternalDataQualityProviderSummary): string {
-  const parts: string[] = [`${provider.status} / ${provider.dataStatus}`, provider.latestTime];
-  if (provider.outcome === "source_refused_no_quarantine") {
-    parts.push(
-      `拒收 ${provider.refusedRunCount} 次 · 隔離列 0 筆（接受 ${provider.acceptedCount}／總計 ${provider.totalCount}）`,
-    );
-  } else if (provider.outcome === "row_quarantined") {
-    const quarantinedRows = Math.max(provider.quarantinedCount, provider.quarantineRecordCount);
-    parts.push(
-      `隔離列 ${quarantinedRows} 筆（接受 ${provider.acceptedCount}／隔離 ${provider.quarantinedCount}／總計 ${provider.totalCount}）`,
-    );
+  const parts: string[] = [provider.latestTime];
+  if (provider.status === null || provider.dataStatus === null) {
+    parts.push(`未讀到匯入狀態 · 隔離紀錄 ${provider.quarantineRecordCount} 筆`);
   } else {
-    parts.push(
-      `接受 ${provider.acceptedCount}／隔離 ${provider.quarantinedCount}／總計 ${provider.totalCount}`,
-    );
+    parts.unshift(`${provider.status} / ${provider.dataStatus}`);
+    if (provider.outcome === "source_refused_no_quarantine") {
+      parts.push(`拒收 ${provider.refusedRunCount} 次 · 隔離列 0 筆（接受 ${provider.acceptedCount}／總計 ${provider.totalCount}）`);
+    } else if (provider.outcome === "row_quarantined") {
+      parts.push(`隔離列 ${provider.quarantinedCount} 筆（接受 ${provider.acceptedCount}／隔離 ${provider.quarantinedCount}／總計 ${provider.totalCount}）`);
+    } else {
+      parts.push(`接受 ${provider.acceptedCount}／隔離 ${provider.quarantinedCount}／總計 ${provider.totalCount}`);
+    }
+    if (provider.quarantineRecordCount > 0) {
+      parts.push(`近期隔離紀錄 ${provider.quarantineRecordCount} 筆`);
+    }
   }
   if (provider.refusalReasonCodes.length > 0) {
     const label = provider.outcome === "healthy" ? "歷史拒收原因碼" : "拒收原因碼";

@@ -10,6 +10,7 @@ Acceptance covered:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -601,7 +602,7 @@ def test_durable_persisted_refusal_summary_omits_sensitive_evidence_and_preserve
             headers=EXTERNAL_DATA_HEADERS,
         )
         assert summary_q.status_code == 200, summary_q.text
-        assert summary_q.json() == {"items": [], "count": 0}
+        assert summary_q.json() == {"items": [], "count": 0, "history_complete": True}
 
         # Existing full caller keeps the complete controlled evidence record.
         full_runs = client.get(
@@ -745,11 +746,11 @@ def test_external_data_readback_enforces_rbac_tenant_isolation_empty_and_limits(
         assert client.get(
             "/api/v1/external-data/ingestion-runs?summary=true",
             headers=tenant_b_headers,
-        ).json() == {"items": [], "count": 0}
+        ).json() == {"items": [], "count": 0, "history_complete": True}
         assert client.get(
             "/api/v1/external-data/quarantine?summary=true",
             headers=tenant_b_headers,
-        ).json() == {"items": [], "count": 0}
+        ).json() == {"items": [], "count": 0, "history_complete": True}
         assert (
             client.get(
                 f"/api/v1/external-data/ingestion-runs/{first.record.run_id}",
@@ -777,26 +778,51 @@ def test_external_data_readback_enforces_rbac_tenant_isolation_empty_and_limits(
         assert client.get(
             "/api/v1/external-data/ingestion-runs?limit=0&summary=true",
             headers=EXTERNAL_DATA_HEADERS,
-        ).json() == {"items": [], "count": 0}
+        ).json() == {"items": [], "count": 0, "history_complete": False}
         assert client.get(
             "/api/v1/external-data/quarantine?limit=0&summary=true",
             headers=EXTERNAL_DATA_HEADERS,
-        ).json() == {"items": [], "count": 0}
+        ).json() == {"items": [], "count": 0, "history_complete": False}
 
         for invalid_limit in (-1, 101):
             assert (
                 client.get(
-                    f"/api/v1/external-data/ingestion-runs?limit={invalid_limit}",
+                    f"/api/v1/external-data/ingestion-runs?summary=true&limit={invalid_limit}",
                     headers=EXTERNAL_DATA_HEADERS,
                 ).status_code
                 == 422
             )
             assert (
                 client.get(
-                    f"/api/v1/external-data/quarantine?limit={invalid_limit}",
+                    f"/api/v1/external-data/quarantine?summary=true&limit={invalid_limit}",
                     headers=EXTERNAL_DATA_HEADERS,
                 ).status_code
                 == 422
             )
+
+        # Existing callers can read complete records with explicit full limits.
+        assert first.record.quarantined_count == second.record.quarantined_count == 1
+        tenant_store = bundle.ingestion_run_store_for_tenant("tenant-a")
+        for ordinal in range(99):
+            tenant_store.save(
+                replace(
+                    first.record,
+                    run_id=f"compatibility-fixture-{ordinal}",
+                    idempotency_key=f"compatibility-window-{ordinal}",
+                )
+            )
+        for full_limit in (-1, 101):
+            full_runs = client.get(
+                f"/api/v1/external-data/ingestion-runs?limit={full_limit}",
+                headers=EXTERNAL_DATA_HEADERS,
+            )
+            assert full_runs.status_code == 200
+            assert full_runs.json()["count"] == 101
+        full_quarantine = client.get(
+            "/api/v1/external-data/quarantine",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert full_quarantine.status_code == 200
+        assert full_quarantine.json()["count"] == 101
     finally:
         bundle.engine.close()

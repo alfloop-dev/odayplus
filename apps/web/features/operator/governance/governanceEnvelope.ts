@@ -401,8 +401,8 @@ export type ExternalDataQualityOutcomeKind =
 export type ExternalDataQualityProviderSummary = {
   providerId: string;
   outcome: ExternalDataQualityOutcomeKind;
-  status: "SUCCEEDED" | "FAILED";
-  dataStatus: "FRESH" | "STALE" | "BLOCKED";
+  status: ExternalDataIngestionSummaryItem["status"] | null;
+  dataStatus: ExternalDataIngestionSummaryItem["dataStatus"] | null;
   latestTime: string;
   runCount: number;
   refusedRunCount: number;
@@ -734,8 +734,6 @@ export function summarizeExternalDataQuality(
         outcome = "row_quarantined";
       } else if (latestRun.status === "FAILED" || latestRun.dataStatus === "BLOCKED") {
         outcome = "source_refused_no_quarantine";
-      } else if (quarantineRecordCount > 0) {
-        outcome = "row_quarantined";
       } else if (latestRun.dataStatus === "STALE") {
         outcome = "stale";
       } else {
@@ -762,8 +760,8 @@ export function summarizeExternalDataQuality(
       summaries.push({
         providerId,
         outcome: "row_quarantined",
-        status: "SUCCEEDED",
-        dataStatus: "FRESH",
+        status: null,
+        dataStatus: null,
         latestTime: latestQuarantineTime || "未提供",
         runCount: 0,
         refusedRunCount: 0,

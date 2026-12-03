@@ -972,7 +972,7 @@ describe("Governance Data Quality external source readback", () => {
   });
 
   it("distinguishes 403 unauthorized, 401 expired session, true zero, timeout, and read errors", async () => {
-    let mode: "403" | "401" | "empty" | "timeout" | "error" | "malformed" = "403";
+    let mode: "403" | "401" | "empty" | "window" | "timeout" | "error" | "malformed" = "403";
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/operator/governance/snapshot") {
@@ -980,7 +980,9 @@ describe("Governance Data Quality external source readback", () => {
       }
       if (mode === "403") return reply({ detail: "forbidden" }, 403);
       if (mode === "401") return reply({ detail: "unauthorized" }, 401);
-      if (mode === "empty") return reply({ items: [], count: 0 }, 200);
+      if (mode === "empty" || mode === "window") {
+        return reply({ items: [], count: 0, history_complete: mode === "empty" }, 200);
+      }
       if (mode === "timeout") return reply({ error: { code: "WEB_API_UPSTREAM_TIMEOUT" } }, 504);
       if (mode === "error") return reply({ detail: "upstream failure" }, 503);
       return reply({ items: [{ provider_id: "listing.partner_feed" }], count: 99 }, 200);
@@ -1005,6 +1007,12 @@ describe("Governance Data Quality external source readback", () => {
     await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "empty"));
     expect(screen.getByTestId("governance-external-dq-empty")).toHaveTextContent("真實零筆");
 
+    mode = "window";
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "history_limited"));
+    expect(screen.getByTestId("governance-external-dq-history-limited")).toHaveTextContent("早期歷史尚未核對");
+    expect(screen.queryByTestId("governance-external-dq-empty")).toBeNull();
+
     mode = "timeout";
     fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
     await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "timeout"));
@@ -1022,6 +1030,49 @@ describe("Governance Data Quality external source readback", () => {
     expect(screen.getByTestId("governance-external-dq-error")).toHaveTextContent("格式無法驗證");
   });
 
+  it("lets the user retry if the same-scope authenticated DQ read guard refuses the completed read", async () => {
+    let declineAfterNextRead = false;
+    let refuseGuard = false;
+    const guardDeclined = vi.fn();
+    const guardFactory = (current: () => boolean) => async () => {
+      if (!current()) return false;
+      if (!refuseGuard) return true;
+      refuseGuard = false;
+      guardDeclined();
+      return false;
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path === "/api/v1/operator/governance/snapshot") return reply(canonicalStatusSnapshot);
+      if (path === "/api/v1/external-data/ingestion-runs") {
+        if (declineAfterNextRead) {
+          declineAfterNextRead = false;
+          refuseGuard = true;
+        }
+        return reply({ items: [], count: 0, history_complete: true });
+      }
+      if (path === "/api/v1/external-data/quarantine") return reply({ items: [], count: 0, history_complete: true });
+      return reply({ detail: "unexpected" }, 503);
+    });
+    stubAuthenticatedFetch(fetchMock);
+    render(<GovernanceWorkspace
+      roleId="ops-lead" canDecide={false} viewState={statusBoardView}
+      canonicalMonitoringScopeKey="same-signed-read-scope"
+      createCanonicalMonitoringReadGuard={guardFactory}
+    />);
+    const panel = await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "empty"));
+    const retry = screen.getByTestId("governance-external-dq-refresh");
+    declineAfterNextRead = true;
+    fireEvent.click(retry);
+    await waitFor(() => expect(guardDeclined).toHaveBeenCalledOnce());
+    expect(panel).not.toHaveAttribute("data-dq-state", "empty");
+    expect(screen.queryByTestId("governance-external-dq-empty")).not.toBeInTheDocument();
+    await waitFor(() => expect(retry).toBeEnabled());
+    fireEvent.click(retry);
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "empty"));
+  });
+
   it("drops stale external DQ results immediately when switching tenant/account scope or re-logging in", async () => {
     let settleTenantARuns!: (response: Response) => void;
     let activeScope = "tenant-a";
@@ -1036,10 +1087,10 @@ describe("Governance Data Quality external source readback", () => {
             settleTenantARuns = resolve;
           });
         }
-        return Promise.resolve(reply({ items: [], count: 0 }));
+        return Promise.resolve(reply({ items: [], count: 0, history_complete: true }));
       }
       if (url.pathname === "/api/v1/external-data/quarantine") {
-        return Promise.resolve(reply({ items: [], count: 0 }));
+        return Promise.resolve(reply({ items: [], count: 0, history_complete: true }));
       }
       return Promise.resolve(reply({ detail: "unexpected" }, 503));
     });
@@ -1136,7 +1187,7 @@ describe("Governance Data Quality external source readback", () => {
         }
         if (url.pathname === "/api/v1/external-data/quarantine") {
           return actor === "unit-account-A"
-            ? reply({ items: [], count: 0 })
+            ? reply({ items: [], count: 0, history_complete: true })
             : reply({ detail: "forbidden for account B" }, 403);
         }
         return undefined;

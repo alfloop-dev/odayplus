@@ -52,7 +52,7 @@ def _fixture_freshness_enabled() -> bool:
 
 
 try:
-    from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+    from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
     from pydantic import BaseModel
 except ModuleNotFoundError:  # pragma: no cover - optional API dependency
     APIRouter = None  # type: ignore[assignment]
@@ -197,14 +197,18 @@ else:
             payload["has_unrecognized_reason"] = True
         return payload
 
-    def _summarize_quarantine_records(runs: list[Any]) -> list[dict[str, Any]]:
+    def _summarize_quarantine_records(
+        runs: list[Any], limit: int
+    ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for run in runs:
+        for run in reversed(runs):
             provider_id = _vetted_provider_id(getattr(run, "provider_id", ""))
             recorded_at = _iso_dt(
                 getattr(run, "completed_at", None) or getattr(run, "ingested_at", None)
             )
-            for item in getattr(run, "quarantine", ()) or ():
+            for item in reversed(getattr(run, "quarantine", ()) or ()):
+                if len(rows) >= limit:
+                    return list(reversed(rows))
                 raw_reasons = (
                     item.get("quarantine_reasons", ())
                     if isinstance(item, dict)
@@ -221,7 +225,7 @@ else:
                 if has_unrecognized:
                     row["has_unrecognized_reason"] = True
                 rows.append(row)
-        return rows
+        return list(reversed(rows))
 
     def _full_quarantine_records(runs: list[Any]) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -233,7 +237,16 @@ else:
                 rows.append(payload)
         return rows
 
+    def _validate_summary_limit(limit: int) -> None:
+        if not 0 <= limit <= MAX_EXTERNAL_DATA_LIMIT:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"summary limit must be between 0 and {MAX_EXTERNAL_DATA_LIMIT}",
+            )
+
     def _apply_limit(items: list[Any], limit: int) -> list[Any]:
+        if limit < 0:
+            return items
         return items[-limit:] if limit else []
 
     class IngestionRunPayload(BaseModel):
@@ -401,13 +414,21 @@ else:
             return str(getattr(active_store, "tenant_id", "") or "").strip() == tid
 
         def _tenant_runs(
-            active_store: Any, tid: str, *, provider_id: str | None = None
-        ) -> list[Any]:
-            return [
-                run
-                for run in active_store.list_runs(provider_id=provider_id)
-                if _run_visible_to_tenant(run, active_store, tid)
-            ]
+            active_store: Any, tid: str, *, provider_id: str | None = None,
+            limit: int | None = None,
+        ) -> tuple[list[Any], bool]:
+            # Only an already partitioned store can limit before the record-level
+            # check. The in-memory fixture store may hold multiple tenants.
+            partition_matches = getattr(active_store, "tenant_id", None) == tid
+            options: dict[str, Any] = {"provider_id": provider_id}
+            if limit is not None and partition_matches:
+                options["limit"] = limit + 1
+            records = active_store.list_runs(**options)
+            visible = [run for run in records if _run_visible_to_tenant(run, active_store, tid)]
+            if limit is None:
+                return visible, True
+            scanned = len(records) if partition_matches else len(visible)
+            return _apply_limit(visible, limit), scanned <= limit
 
         @router.get("/freshness", dependencies=[view_guard])
         def list_external_data_freshness(request: Request) -> dict[str, Any]:
@@ -468,20 +489,22 @@ else:
         def list_ingestion_runs(
             request: Request,
             provider_id: str | None = None,
-            limit: int = Query(
-                default=DEFAULT_EXTERNAL_DATA_LIMIT, ge=0, le=MAX_EXTERNAL_DATA_LIMIT
-            ),
+            limit: int = DEFAULT_EXTERNAL_DATA_LIMIT,
             summary: bool = False,
         ) -> dict[str, Any]:
+            if summary:
+                _validate_summary_limit(limit)
             active_store, tid = store_for_request_with_tenant(request)
-            runs = _apply_limit(
-                _tenant_runs(active_store, tid, provider_id=provider_id), limit
-            )
-            items = (
-                [_summarize_ingestion_run(run) for run in runs]
-                if summary
-                else [run.to_dict() for run in runs]
-            )
+            if summary:
+                if not limit:
+                    return {"items": [], "count": 0, "history_complete": False}
+                runs, complete = _tenant_runs(
+                    active_store, tid, provider_id=provider_id, limit=limit
+                )
+                items = [_summarize_ingestion_run(run) for run in runs]
+                return {"items": items, "count": len(items), "history_complete": complete}
+            runs, _ = _tenant_runs(active_store, tid, provider_id=provider_id)
+            items = [run.to_dict() for run in _apply_limit(runs, limit)]
             return {"items": items, "count": len(items)}
 
         @router.get("/ingestion-runs/{run_id}", dependencies=[view_guard])
@@ -498,19 +521,27 @@ else:
         def list_quarantine(
             request: Request,
             provider_id: str | None = None,
-            limit: int = Query(
-                default=DEFAULT_EXTERNAL_DATA_LIMIT, ge=0, le=MAX_EXTERNAL_DATA_LIMIT
-            ),
+            limit: int = DEFAULT_EXTERNAL_DATA_LIMIT,
             summary: bool = False,
         ) -> dict[str, Any]:
+            if summary:
+                _validate_summary_limit(limit)
             active_store, tid = store_for_request_with_tenant(request)
-            runs = _tenant_runs(active_store, tid, provider_id=provider_id)
-            rows = (
-                _summarize_quarantine_records(runs)
-                if summary
-                else _full_quarantine_records(runs)
-            )
-            rows = _apply_limit(rows, limit)
+            if summary:
+                if not limit:
+                    return {"items": [], "count": 0, "history_complete": False}
+                runs, complete = _tenant_runs(
+                    active_store, tid, provider_id=provider_id, limit=MAX_EXTERNAL_DATA_LIMIT
+                )
+                observed = _summarize_quarantine_records(runs, limit + 1)
+                items = _apply_limit(observed, limit)
+                return {
+                    "items": items,
+                    "count": len(items),
+                    "history_complete": complete and len(observed) <= limit,
+                }
+            runs, _ = _tenant_runs(active_store, tid, provider_id=provider_id)
+            rows = _full_quarantine_records(runs)
             return {"items": rows, "count": len(rows)}
 
         @router.post(

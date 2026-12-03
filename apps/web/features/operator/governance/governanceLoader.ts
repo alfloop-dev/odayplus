@@ -418,11 +418,12 @@ export async function editDecisionComment(params: {
 export type ExternalDataQualityReadResult =
   | {
       status: "ready";
+      historyComplete: boolean;
       runs: ExternalDataIngestionSummaryItem[];
       quarantine: ExternalDataQuarantineSummaryItem[];
       providers: ExternalDataQualityProviderSummary[];
     }
-  | { status: "empty" }
+  | { status: "empty" | "history_limited" }
   | { status: "unauthorized"; httpStatus: 401 | 403 }
   | { status: "timeout" }
   | { status: "error"; httpStatus?: number; reason: string }
@@ -565,12 +566,17 @@ export async function fetchExternalDataQualityReadback(options: {
     return { status: "error", reason: "外部來源回傳格式無法驗證" };
   }
 
+  const historyComplete = [runsPayload, quarantinePayload].every(
+    (value) => value !== null && typeof value === "object" &&
+      "history_complete" in value && value.history_complete === true,
+  );
   if (runs.length === 0 && quarantine.length === 0) {
-    return { status: "empty" };
+    return { status: historyComplete ? "empty" : "history_limited" };
   }
 
   return {
     status: "ready",
+    historyComplete,
     runs,
     quarantine,
     providers: summarizeExternalDataQuality(runs, quarantine),

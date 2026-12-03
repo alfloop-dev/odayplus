@@ -267,12 +267,29 @@ class SqliteDocumentStore:
             return None
         return pickle.loads(row["data"]), int(row["seq"] or 0)
 
-    def list_all(self, collection: str) -> list[Any]:
-        rows = self._engine.query(
-            "SELECT data FROM durable_documents WHERE collection = ? ORDER BY ordinal",
-            (collection,),
-        )
-        return [pickle.loads(r["data"]) for r in rows]
+    def _list_ordered(
+        self, collection: str, *, group_key: str | None, limit: int | None
+    ) -> list[Any]:
+        query = "SELECT data FROM durable_documents WHERE collection = ?"
+        parameters: tuple[Any, ...] = (collection,)
+        oldest_first, newest_first = "ordinal", "ordinal DESC"
+        if group_key is not None:
+            query += " AND group_key = ?"
+            parameters += (group_key,)
+            oldest_first, newest_first = "seq, ordinal", "seq DESC, ordinal DESC"
+        if limit is None:
+            rows = self._engine.query(f"{query} ORDER BY {oldest_first}", parameters)
+        else:
+            if limit <= 0:
+                return []
+            rows = self._engine.query(
+                f"{query} ORDER BY {newest_first} LIMIT ?", (*parameters, limit)
+            )
+            rows.reverse()
+        return [pickle.loads(row["data"]) for row in rows]
+
+    def list_all(self, collection: str, *, limit: int | None = None) -> list[Any]:
+        return self._list_ordered(collection, group_key=None, limit=limit)
 
     def list_items(self, collection: str) -> list[tuple[str, Any]]:
         """Read persisted keys with their aggregates in the same observation."""
@@ -282,13 +299,10 @@ class SqliteDocumentStore:
         )
         return [(row["doc_id"], pickle.loads(row["data"])) for row in rows]
 
-    def list_by_group(self, collection: str, group_key: str) -> list[Any]:
-        rows = self._engine.query(
-            "SELECT data FROM durable_documents "
-            "WHERE collection = ? AND group_key = ? ORDER BY seq, ordinal",
-            (collection, group_key),
-        )
-        return [pickle.loads(r["data"]) for r in rows]
+    def list_by_group(
+        self, collection: str, group_key: str, *, limit: int | None = None
+    ) -> list[Any]:
+        return self._list_ordered(collection, group_key=group_key, limit=limit)
 
     def latest_in_group(self, collection: str, group_key: str) -> Any | None:
         row = self._engine.query_one(
