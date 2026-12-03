@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime
 from uuid import uuid4
 
 import pytest
@@ -451,13 +452,18 @@ def test_retry_failed_execution_uses_same_job_generation_and_preserves_candidate
     retried = delivery.retry_execution(request["executionRequestId"], principal=principal,
         expected_version=failed["actualVersion"], expected_job_version=failed["jobVersion"], reason="Synthetic local retry", idempotency_key=key, correlation_id=str(uuid4()))
     assert retried["jobId"] == request["jobId"] and retried["status"] == "QUEUED"
-    assert _physical(db, request["jobId"])["payload"]["generation"] == old["payload"]["generation"] + 1
+    retried_payload = _physical(db, request["jobId"])["payload"]
+    assert retried_payload["generation"] == old["payload"]["generation"] + 1
+    origin = old["payload"]["prediction_origin_time"]
+    assert retried_payload["prediction_origin_time"] == origin
     replay = delivery.retry_execution(request["executionRequestId"], principal=principal,
         expected_version=failed["actualVersion"], expected_job_version=failed["jobVersion"], reason="Synthetic local retry", idempotency_key=key, correlation_id=str(uuid4()))
     assert replay["jobVersion"] == retried["jobVersion"]
     runtime.infer = original_infer
     handle_score_execution(_claim(bundle, request["jobId"]), bundle, model_runtime=runtime, model_admission=authority)
     assert delivery.get_execution(request["executionRequestId"], principal=principal)["status"] == "SUCCEEDED"
+    report = delivery._reports(TENANT).latest(promotion["candidate_site_id"])
+    assert report is not None and report.prediction_origin_time == datetime.fromisoformat(origin)
     assert _physical(db, promotion["site_score_job_id"])["status"] == "SUCCEEDED"
 
 
