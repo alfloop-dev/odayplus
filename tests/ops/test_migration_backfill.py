@@ -51,6 +51,7 @@ def test_migration_plan_indexes_revision_hashes_and_rollback() -> None:
         "0028",
         "0029",
         "0030",
+        "0031",
     ]
     assert len(plan.manifest_sha256) == 64
     assert all(len(step.sha256) == 64 for step in plan.steps)
@@ -508,18 +509,16 @@ def test_native_matching_proposal_kind_is_reachable_with_companion_sql_hash() ->
     assert alembic_assets[0].sha256 == sha256(Path(step.path).read_bytes()).hexdigest()
 
     scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
-    assert scripts.get_heads() == ["0030"]
     assert scripts.get_revision("0029").down_revision == "0028"
-    assert scripts.get_revision("0030").down_revision == "0029"
-    assert [revision.revision for revision in scripts.iterate_revisions("head", "0028")] == [
-        "0030",
-        "0029",
-    ]
+    assert [revision.revision for revision in scripts.iterate_revisions("0029", "0028")] == ["0029"]
 
 
 def test_brand_transfer_observations_ddl_is_reachable_with_companion_sql_hash() -> None:
     from hashlib import sha256
     from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
 
     plan = build_migration_plan(environment="dev")
     step = next(step for step in plan.steps if step.revision == "0030")
@@ -532,3 +531,35 @@ def test_brand_transfer_observations_ddl_is_reachable_with_companion_sql_hash() 
     assert len(alembic_assets) == 1
     assert alembic_assets[0].path == step.path
     assert alembic_assets[0].sha256 == sha256(Path(step.path).read_bytes()).hexdigest()
+
+    scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
+    assert scripts.get_revision("0030").down_revision == "0029"
+    assert [revision.revision for revision in scripts.iterate_revisions("0030", "0029")] == ["0030"]
+
+
+def test_store_format_conversions_ddl_is_reachable_from_alembic_head() -> None:
+    from hashlib import sha256
+    from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    plan = build_migration_plan(environment="dev")
+    step = next(step for step in plan.steps if step.revision == "0031")
+    assert step.path == "infra/db/migrations/versions/0031_store_format_conversions.py"
+    assets = [asset for asset in step.assets if asset.role == "sql"]
+    assert len(assets) == 1
+    assert assets[0].path == "infra/db/migrations/000038_store_format_conversions.sql"
+    assert assets[0].sha256 == sha256(Path(assets[0].path).read_bytes()).hexdigest()
+    alembic_assets = [asset for asset in step.assets if asset.role == "alembic"]
+    assert len(alembic_assets) == 1
+    assert alembic_assets[0].path == step.path
+    assert alembic_assets[0].sha256 == sha256(Path(step.path).read_bytes()).hexdigest()
+
+    scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
+    assert scripts.get_heads() == ["0031"]
+    assert scripts.get_revision("0031").down_revision == "0030"
+    assert [revision.revision for revision in scripts.iterate_revisions("head", "0029")] == [
+        "0031",
+        "0030",
+    ]

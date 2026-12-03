@@ -40,6 +40,7 @@ _SCHEMA_FILES = (
     "000026_canonical_measurement_nullable_sqlite.sql",
     "000031_durable_job_availability_sqlite.sql",
     "000037_brand_transfer_observations_sqlite.sql",
+    "000038_store_format_conversions_sqlite.sql",
 )
 
 
