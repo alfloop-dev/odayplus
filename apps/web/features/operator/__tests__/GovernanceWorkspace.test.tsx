@@ -1312,4 +1312,146 @@ describe("Governance Data Quality external source readback", () => {
     expect(screen.queryByText(/provider_mode_disabled/)).toBeNull();
     expect(screen.queryByText(/missing_credential/)).toBeNull();
   });
+
+  // Anonymous design fixture premise used by the original product E2E: no
+  // account exists and /auth/session is explicitly absent. Only the Console's
+  // own fixture admission may exempt the DQ read from the durable actor+tenant
+  // pin; a signed-in account in a fixture-allowed build never is.
+  function stubFixtureConsole(options: {
+    session: () => { status: 200; subject: string } | { status: 404 };
+    operatorContext: () => { status: 200; tenantId: string } | { status: 401 };
+    runs: () => Response | Promise<Response>;
+  }) {
+    const operatorContextCalls: string[] = [];
+    const externalReads: string[] = [];
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input instanceof Request ? input.url : input), "http://localhost");
+      if (url.pathname === "/auth/session") {
+        const session = options.session();
+        return session.status === 200
+          ? reply({ subject: session.subject, expiresAt })
+          : reply({ detail: "Anonymous design fixture; no authenticated session" }, 404);
+      }
+      if (url.pathname === "/auth/operator-context") {
+        operatorContextCalls.push(url.pathname);
+        const context = options.operatorContext();
+        const session = options.session();
+        return context.status === 200 && session.status === 200
+          ? reply({ actorSubjectId: session.subject, tenantId: context.tenantId, expiresAt })
+          : reply({ detail: "unauthorized" }, 401);
+      }
+      if (url.pathname === "/api/v1/operator/bootstrap") return reply(governEnvelope);
+      if (url.pathname === "/api/v1/operator/governance/snapshot") return reply(canonicalStatusSnapshot);
+      if (url.pathname === "/api/v1/external-data/ingestion-runs") {
+        externalReads.push(url.pathname);
+        return options.runs();
+      }
+      if (url.pathname === "/api/v1/external-data/quarantine") {
+        externalReads.push(url.pathname);
+        return reply({ items: [], count: 0, history_complete: true });
+      }
+      return reply({ detail: "not routed" }, 503);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return { operatorContextCalls, externalReads };
+  }
+
+  const fixtureRefusedRun = (reasonCode: string) => reply({
+    items: [{
+      provider_id: "listing.partner_feed",
+      status: "FAILED",
+      data_status: "BLOCKED",
+      completed_at: "2026-06-28T09:00:00+00:00",
+      accepted_count: 0,
+      quarantined_count: 0,
+      total_count: 0,
+      reason_codes: [reasonCode],
+      quarantine_reason_codes: [],
+    }],
+    count: 1,
+  });
+
+  it("reads DQ for the Console-admitted anonymous fixture without calling /auth/operator-context", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    nav.search = "ws=govern&tab=statusBoard";
+    window.sessionStorage.setItem("oday.operator.role", "ops-lead");
+    const { operatorContextCalls, externalReads } = stubFixtureConsole({
+      session: () => ({ status: 404 }),
+      operatorContext: () => ({ status: 401 }),
+      runs: () => fixtureRefusedRun("provider_mode_disabled"),
+    });
+
+    render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    const panel = await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "ready"));
+    expect(screen.getByTestId("governance-external-dq-row-listing.partner_feed")).toHaveTextContent("provider_mode_disabled");
+
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() => expect(externalReads.filter((path) => path.endsWith("/ingestion-runs")).length).toBe(2));
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "ready"));
+    expect(operatorContextCalls).toEqual([]);
+  });
+
+  it("drops a delayed anonymous fixture DQ read once an account signs in and then pins that account", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    nav.search = "ws=govern&tab=statusBoard";
+    window.sessionStorage.setItem("oday.operator.role", "ops-lead");
+    let signedIn = false;
+    const pendingAnonymousRuns: Array<(response: Response) => void> = [];
+    const { operatorContextCalls } = stubFixtureConsole({
+      session: () => (signedIn ? { status: 200, subject: "unit-signed-in" } : { status: 404 }),
+      operatorContext: () => ({ status: 200, tenantId: "tenant-signed-in" }),
+      runs: () => signedIn
+        ? fixtureRefusedRun("missing_credential")
+        : new Promise<Response>((resolve) => { pendingAnonymousRuns.push(resolve); }),
+    });
+
+    render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(pendingAnonymousRuns.length).toBeGreaterThan(0));
+    expect(operatorContextCalls).toEqual([]);
+
+    signedIn = true;
+    await act(async () => { pendingAnonymousRuns[pendingAnonymousRuns.length - 1](fixtureRefusedRun("provider_mode_disabled")); });
+
+    await waitFor(() => expect(operatorContextCalls.length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getByTestId("governance-external-dq")).toHaveAttribute("data-dq-state", "ready"));
+    expect(screen.getByTestId("governance-external-dq-row-listing.partner_feed")).toHaveTextContent("missing_credential");
+    expect(screen.queryByText(/provider_mode_disabled/)).toBeNull();
+  });
+
+  it("never lets fixture mode admit a signed-in Console account without its durable actor+tenant", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    nav.search = "ws=govern&tab=statusBoard";
+    window.sessionStorage.setItem("oday.operator.role", "ops-lead");
+    const { operatorContextCalls, externalReads } = stubFixtureConsole({
+      session: () => ({ status: 200, subject: "unit-signed-in" }),
+      operatorContext: () => ({ status: 401 }),
+      runs: () => fixtureRefusedRun("provider_mode_disabled"),
+    });
+
+    render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    const panel = await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "error"));
+    expect(screen.getByTestId("governance-external-dq-error")).toHaveTextContent("無法確認目前登入作用域");
+    expect(operatorContextCalls.length).toBeGreaterThan(0);
+    expect(externalReads).toEqual([]);
+    expect(screen.queryByText(/provider_mode_disabled/)).toBeNull();
+  });
+
+  it("does not treat a standalone fixture-mode mount as an anonymous Console admission", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    const { operatorContextCalls, externalReads } = stubFixtureConsole({
+      session: () => ({ status: 404 }),
+      operatorContext: () => ({ status: 401 }),
+      runs: () => fixtureRefusedRun("provider_mode_disabled"),
+    });
+
+    render(<GovernanceWorkspace roleId="ops-lead" canDecide={false} viewState={statusBoardView} anonymousFixtureSession />);
+    const panel = await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "error"));
+    expect(operatorContextCalls.length).toBeGreaterThan(0);
+    expect(externalReads).toEqual([]);
+  });
 });

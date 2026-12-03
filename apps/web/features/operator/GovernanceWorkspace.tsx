@@ -60,6 +60,8 @@ import type { GovernanceTab, GovernanceViewState } from "./governance/governance
  * a missing module, requestor, time, risk or status with a plausible value.
  */
 const FIELD_UNAVAILABLE = "未提供";
+/** Opaque pin for a Console-admitted anonymous fixture read; never an identity. */
+const ANONYMOUS_FIXTURE_DQ_SCOPE = "anonymous-fixture";
 
 export type GovernanceWorkspaceProps = {
   onStorageFailure?: (retryReadOrPreference: () => void) => void;
@@ -73,6 +75,14 @@ export type GovernanceWorkspaceProps = {
   roleId?: string;
   canonicalMonitoringScopeKey?: string;
   createCanonicalMonitoringReadGuard?: CanonicalMonitoringGuardFactory;
+  /**
+   * The Operator Console's explicit anonymous fixture admission
+   * (`fixturesAllowed && bootstrapAuthMode === "fixture"`). Only this, together
+   * with the Console read guard, lets the external Data Quality read skip the
+   * durable /auth/operator-context actor+tenant pin; local fixture mode alone
+   * never exempts a signed-in account.
+   */
+  anonymousFixtureSession?: boolean;
   /**
    * Caller-side ceiling on decision controls. It can only narrow: decision
    * controls also need the snapshot's server-verified `actionAuthority`
@@ -418,6 +428,7 @@ export function GovernanceWorkspace({
   roleId,
   canonicalMonitoringScopeKey,
   createCanonicalMonitoringReadGuard,
+  anonymousFixtureSession = false,
   canDecide: callerAllowsDecision = true,
   canComment = true,
   callbacks,
@@ -753,15 +764,20 @@ export function GovernanceWorkspace({
         (currentHints.tenant ?? "") === (initialHints.tenant ?? "")
       );
     };
+    const verified = createCanonicalMonitoringReadGuard?.(isCurrent);
     // Storage hints and the Console /auth/session guard only pin the subject.
     // The durable identity.sessions actor+tenant from /auth/operator-context
     // pins the tenant, so a same-subject tenant switch in another tab drops
     // this read instead of publishing tenant A rows under tenant B.
+    // A Console-admitted anonymous fixture has no account or tenant to pin;
+    // its Console guard re-reads /auth/session on every check and refuses the
+    // read as soon as any authenticated session appears.
+    const anonymousFixture = fixturesAllowed && anonymousFixtureSession && verified !== undefined;
     const readScopeIdentity = async () => {
+      if (anonymousFixture) return ANONYMOUS_FIXTURE_DQ_SCOPE;
       const identity = await readReviewDecisionIdentity(isCurrent);
       return identity ? JSON.stringify([identity.actorSubjectId, identity.tenantId]) : null;
     };
-    const verified = createCanonicalMonitoringReadGuard?.(isCurrent);
     setExternalDqContext(expectedContext);
     setExternalDqState({ status: "loading" });
 
@@ -769,7 +785,7 @@ export function GovernanceWorkspace({
     if (!isCurrent()) return false;
     const verifyCurrentRead = async () => {
       if (!isCurrent()) return false;
-      const canRead = (pinnedIdentity !== null || fixturesAllowed)
+      const canRead = pinnedIdentity !== null
         && hintsMatch()
         && (!verified || await verified())
         && (await readScopeIdentity()) === pinnedIdentity;
@@ -793,6 +809,7 @@ export function GovernanceWorkspace({
     return result.status === "ready" || result.status === "empty";
   }, [
     activeTab,
+    anonymousFixtureSession,
     browserStorageBlocked,
     createCanonicalMonitoringReadGuard,
     fixturesAllowed,
