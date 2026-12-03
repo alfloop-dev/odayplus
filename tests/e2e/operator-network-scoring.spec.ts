@@ -35,7 +35,7 @@ test.describe("ODP-OC-R4-006 Network SiteScore scoring", () => {
     await page.getByTestId("network-tab-2").click();
     await expect(page.getByTestId("network-panel-candidates")).toBeVisible();
     const table = page.getByTestId("network-candidate-table");
-    await expect(table).toContainText("CS-1001", { timeout: 15_000 });
+    await expect(table.locator('[data-candidate-id="CS-1001"]')).toBeVisible({ timeout: 15_000 });
     await expect(table).toContainText("SiteScore v2.3");
 
     // CS-1001 scored GO 82; CS-1003 gate-blocked ("缺資料 — 無法評分").

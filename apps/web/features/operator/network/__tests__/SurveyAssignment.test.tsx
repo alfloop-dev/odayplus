@@ -81,7 +81,13 @@ describe("Original Survey assignment preview and final confirmation", () => {
     render(<SurveyAssignmentDialog api={api} target={target} onClose={vi.fn()} />);
     await fillAndPreview();
     expect(api.create).not.toHaveBeenCalled();
-    expect(screen.getByRole("region", { name: "指派預覽" })).toHaveTextContent(target.id);
+    const preview = screen.getByRole("region", { name: "指派預覽" });
+    // The raw target id stays in title/data attributes; visible text names the entity kind.
+    expect(preview).not.toHaveTextContent(target.id);
+    expect(preview).toHaveTextContent("實體候選點");
+    expect(preview.querySelector(`[data-target-id="${target.id}"]`)).toHaveAttribute("title", target.id);
+    expect(screen.getByText("目前實體：候選點")).toHaveAttribute("data-target-id", target.id);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(target.id);
     fireEvent.click(screen.getByRole("button", { name: "確認指派" }));
     await screen.findByRole("status", { name: "已建立的現勘任務" });
     expect(api.create).toHaveBeenCalledOnce();
