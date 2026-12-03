@@ -835,3 +835,353 @@ describe("Governance native owner review handoff", () => {
     expect(writes).toEqual([]);
   });
 });
+
+describe("Governance Data Quality external source readback", () => {
+  const statusBoardView = readGovernanceViewState(new URLSearchParams("ws=govern&tab=statusBoard"));
+  const canonicalStatusSnapshot = {
+    approvals: [],
+    decisions: [],
+    auditRows: [],
+    evidencePackages: [],
+    source: "canonical",
+    statusBoard: [
+      { name: "SiteScore decisions", status: "live", count: 0 },
+      { name: "AVM cases", status: "live", count: 0 },
+    ],
+    actionAuthority: { verified: true, systemRoles: ["auditor", "data_owner"], decide: false, exportEvidence: false },
+  };
+
+  beforeEach(() => {
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem("oday.operator.role", "pm-audit");
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it("distinguishes source refusal without quarantine rows from real row quarantine and strips sensitive fields", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/operator/governance/snapshot") {
+        return reply(canonicalStatusSnapshot);
+      }
+      if (url.pathname === "/api/v1/external-data/ingestion-runs") {
+        return reply({
+          items: [
+            {
+              provider_id: "listing.partner_feed",
+              status: "FAILED",
+              data_status: "BLOCKED",
+              completed_at: "2026-06-28T09:00:00+00:00",
+              accepted_count: 0,
+              quarantined_count: 0,
+              total_count: 0,
+              reason_codes: ["provider_mode_disabled"],
+              quarantine_reason_codes: [],
+              // Extra raw fields must never cross the UI admission gate.
+              message: "SECRET_RAW_ERROR_TEXT",
+              raw_snapshot_id: "gs://secret-bucket/raw-1",
+              lineage: [{ source_record_id: "ROW-SECRET-99" }],
+              alerts: [{ reason_code: "provider_mode_disabled", message: "SECRET_ALERT_MESSAGE" }],
+            },
+            {
+              provider_id: "poi.commercial_api",
+              status: "SUCCEEDED",
+              data_status: "FRESH",
+              completed_at: "2026-06-28T09:15:00+00:00",
+              accepted_count: 4,
+              quarantined_count: 1,
+              total_count: 5,
+              reason_codes: [],
+              quarantine_reason_codes: ["missing_required_field"],
+            },
+          ],
+          count: 2,
+        });
+      }
+      if (url.pathname === "/api/v1/external-data/quarantine") {
+        return reply({
+          items: [
+            {
+              provider_id: "poi.commercial_api",
+              recorded_at: "2026-06-28T09:15:00+00:00",
+              quarantine_reasons: ["missing_required_field"],
+              source_record_id: "POI-ROW-SECRET-77",
+              canonical_target: "internal.poi_table",
+              issues: [{ field: "phone_number", message: "RAW_PII_ISSUE" }],
+            },
+          ],
+          count: 1,
+        });
+      }
+      return reply({ detail: "unexpected" }, 503);
+    });
+    stubAuthenticatedFetch(fetchMock);
+
+    render(<GovernanceWorkspace roleId="pm-audit" canDecide={false} viewState={statusBoardView} />);
+
+    const panel = await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "ready"));
+
+    const refusedRow = screen.getByTestId("governance-external-dq-row-listing.partner_feed");
+    expect(refusedRow).toHaveAttribute("data-dq-outcome", "source_refused_no_quarantine");
+    expect(refusedRow).toHaveTextContent("來源拒收（無隔離列）");
+    expect(refusedRow).toHaveTextContent("FAILED / BLOCKED");
+    expect(refusedRow).toHaveTextContent("2026-06-28T09:00:00+00:00");
+    expect(refusedRow).toHaveTextContent("隔離列 0 筆");
+    expect(refusedRow).toHaveTextContent("provider_mode_disabled");
+
+    const quarantinedRow = screen.getByTestId("governance-external-dq-row-poi.commercial_api");
+    expect(quarantinedRow).toHaveAttribute("data-dq-outcome", "row_quarantined");
+    expect(quarantinedRow).toHaveTextContent("列隔離");
+    expect(quarantinedRow).toHaveTextContent("2026-06-28T09:15:00+00:00");
+    expect(quarantinedRow).toHaveTextContent("隔離列 1 筆");
+    expect(quarantinedRow).toHaveTextContent("missing_required_field");
+
+    for (const forbidden of [
+      "SECRET_RAW_ERROR_TEXT",
+      "SECRET_ALERT_MESSAGE",
+      "gs://secret-bucket/raw-1",
+      "ROW-SECRET-99",
+      "POI-ROW-SECRET-77",
+      "internal.poi_table",
+      "phone_number",
+      "RAW_PII_ISSUE",
+    ]) {
+      expect(document.body.textContent).not.toContain(forbidden);
+    }
+
+    const runsCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes("/api/v1/external-data/ingestion-runs"),
+    );
+    const quarantineCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes("/api/v1/external-data/quarantine"),
+    );
+    expect(String(runsCall?.[0])).toBe("/api/v1/external-data/ingestion-runs?limit=25&summary=true");
+    expect(String(quarantineCall?.[0])).toBe("/api/v1/external-data/quarantine?limit=50&summary=true");
+    expect(runsCall?.[1]?.cache).toBe("no-store");
+    expect(runsCall?.[1]?.credentials).toBe("same-origin");
+    const headers = new Headers(runsCall?.[1]?.headers);
+    expect(headers.get("X-Roles")).toBeNull();
+    expect(headers.get("X-Tenant-Id")).toBeNull();
+  });
+
+  it("distinguishes 403 unauthorized, 401 expired session, true zero, timeout, and read errors", async () => {
+    let mode: "403" | "401" | "empty" | "timeout" | "error" | "malformed" = "403";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/operator/governance/snapshot") {
+        return reply(canonicalStatusSnapshot);
+      }
+      if (mode === "403") return reply({ detail: "forbidden" }, 403);
+      if (mode === "401") return reply({ detail: "unauthorized" }, 401);
+      if (mode === "empty") return reply({ items: [], count: 0 }, 200);
+      if (mode === "timeout") return reply({ error: { code: "WEB_API_UPSTREAM_TIMEOUT" } }, 504);
+      if (mode === "error") return reply({ detail: "upstream failure" }, 503);
+      return reply({ items: [{ provider_id: "listing.partner_feed" }], count: 99 }, 200);
+    });
+    stubAuthenticatedFetch(fetchMock);
+
+    render(<GovernanceWorkspace roleId="ops-lead" canDecide={false} viewState={statusBoardView} />);
+
+    const panel = await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "unauthorized"));
+    expect(screen.getByTestId("governance-external-dq-unauthorized")).toHaveTextContent("integration:VIEW");
+    expect(screen.queryByTestId("governance-external-dq-empty")).toBeNull();
+
+    mode = "401";
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() =>
+      expect(screen.getByTestId("governance-external-dq-unauthorized")).toHaveTextContent("重新登入"),
+    );
+
+    mode = "empty";
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "empty"));
+    expect(screen.getByTestId("governance-external-dq-empty")).toHaveTextContent("真實零筆");
+
+    mode = "timeout";
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "timeout"));
+    expect(screen.getByTestId("governance-external-dq-timeout")).toHaveTextContent("讀取逾時");
+    expect(screen.queryByTestId("governance-external-dq-empty")).toBeNull();
+
+    mode = "error";
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "error"));
+    expect(screen.getByTestId("governance-external-dq-error")).toHaveTextContent("讀取失敗");
+
+    mode = "malformed";
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "error"));
+    expect(screen.getByTestId("governance-external-dq-error")).toHaveTextContent("格式無法驗證");
+  });
+
+  it("drops stale external DQ results immediately when switching tenant/account scope or re-logging in", async () => {
+    let settleTenantARuns!: (response: Response) => void;
+    let activeScope = "tenant-a";
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/operator/governance/snapshot") {
+        return Promise.resolve(reply(canonicalStatusSnapshot));
+      }
+      if (url.pathname === "/api/v1/external-data/ingestion-runs") {
+        if (activeScope === "tenant-a") {
+          return new Promise<Response>((resolve) => {
+            settleTenantARuns = resolve;
+          });
+        }
+        return Promise.resolve(reply({ items: [], count: 0 }));
+      }
+      if (url.pathname === "/api/v1/external-data/quarantine") {
+        return Promise.resolve(reply({ items: [], count: 0 }));
+      }
+      return Promise.resolve(reply({ detail: "unexpected" }, 503));
+    });
+    stubAuthenticatedFetch(fetchMock);
+
+    const view = render(
+      <GovernanceWorkspace
+        roleId="pm-audit"
+        canDecide={false}
+        canonicalMonitoringScopeKey="scope:tenant-a:user-a"
+        viewState={statusBoardView}
+      />,
+    );
+
+    await waitFor(() => expect(settleTenantARuns).toBeTypeOf("function"));
+
+    // Switch account/tenant before tenant-a's in-flight response returns.
+    activeScope = "tenant-b";
+    view.rerender(
+      <GovernanceWorkspace
+        roleId="pm-audit"
+        canDecide={false}
+        canonicalMonitoringScopeKey="scope:tenant-b:user-b"
+        viewState={statusBoardView}
+      />,
+    );
+
+    const panel = await screen.findByTestId("governance-external-dq");
+    await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "empty"));
+
+    // Late response from tenant-a must be discarded and never overwrite tenant-b.
+    await act(async () => {
+      settleTenantARuns(
+        reply({
+          items: [
+            {
+              provider_id: "listing.partner_feed",
+              status: "FAILED",
+              data_status: "BLOCKED",
+              completed_at: "2026-06-28T09:00:00+00:00",
+              accepted_count: 0,
+              quarantined_count: 0,
+              total_count: 0,
+              reason_codes: ["provider_mode_disabled"],
+              quarantine_reason_codes: [],
+            },
+          ],
+          count: 1,
+        }),
+      );
+    });
+
+    expect(panel).toHaveAttribute("data-dq-state", "empty");
+    expect(screen.queryByText(/provider_mode_disabled/)).toBeNull();
+  });
+
+  it("clears prior account external DQ evidence on OperatorConsole re-login", async () => {
+    nav.search = "ws=govern&tab=statusBoard";
+    window.sessionStorage.setItem("oday.operator.role", "ops-lead");
+    let actor = "unit-account-A";
+    let finishAccountARefresh!: (response: Response) => void;
+    let accountAReads = 0;
+
+    stubConsoleGovernance(
+      canonicalStatusSnapshot,
+      false,
+      (url) => {
+        if (url.pathname === "/api/v1/external-data/ingestion-runs") {
+          if (actor === "unit-account-A") {
+            accountAReads += 1;
+            if (accountAReads === 1) {
+              return reply({
+                items: [
+                  {
+                    provider_id: "listing.partner_feed",
+                    status: "FAILED",
+                    data_status: "BLOCKED",
+                    completed_at: "2026-06-28T09:00:00+00:00",
+                    accepted_count: 0,
+                    quarantined_count: 0,
+                    total_count: 0,
+                    reason_codes: ["missing_credential"],
+                    quarantine_reason_codes: [],
+                  },
+                ],
+                count: 1,
+              });
+            }
+            return new Promise<Response>((resolve) => {
+              finishAccountARefresh = resolve;
+            });
+          }
+          return reply({ detail: "forbidden for account B" }, 403);
+        }
+        if (url.pathname === "/api/v1/external-data/quarantine") {
+          return actor === "unit-account-A"
+            ? reply({ items: [], count: 0 })
+            : reply({ detail: "forbidden for account B" }, 403);
+        }
+        return undefined;
+      },
+      () => ({ subject: actor, expiresAt: Math.floor(Date.now() / 1000) + 3600 }),
+    );
+
+    render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+
+    const rowA = await screen.findByTestId("governance-external-dq-row-listing.partner_feed");
+    expect(rowA).toHaveTextContent("missing_credential");
+
+    // Start a refresh under account A, then switch session to account B before it settles.
+    fireEvent.click(screen.getByTestId("governance-external-dq-refresh"));
+    await waitFor(() => expect(finishAccountARefresh).toBeTypeOf("function"));
+
+    actor = "unit-account-B";
+    await act(async () => {
+      finishAccountARefresh(
+        reply({
+          items: [
+            {
+              provider_id: "listing.partner_feed",
+              status: "FAILED",
+              data_status: "BLOCKED",
+              completed_at: "2026-06-28T10:00:00+00:00",
+              accepted_count: 0,
+              quarantined_count: 0,
+              total_count: 0,
+              reason_codes: ["provider_mode_disabled"],
+              quarantine_reason_codes: [],
+            },
+          ],
+          count: 1,
+        }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("governance-external-dq")).toHaveAttribute(
+        "data-dq-state",
+        "unauthorized",
+      ),
+    );
+    expect(screen.queryByText(/missing_credential/)).toBeNull();
+    expect(screen.queryByText(/provider_mode_disabled/)).toBeNull();
+  });
+});

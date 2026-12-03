@@ -52,13 +52,189 @@ def _fixture_freshness_enabled() -> bool:
 
 
 try:
-    from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+    from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
     from pydantic import BaseModel
 except ModuleNotFoundError:  # pragma: no cover - optional API dependency
     APIRouter = None  # type: ignore[assignment]
 else:
     from modules.external_data.application.ingestion_service import ExternalIngestionService
     from modules.external_data.application.ingestion_store import InMemoryIngestionRunStore
+
+    DEFAULT_EXTERNAL_DATA_LIMIT = 100
+    MAX_EXTERNAL_DATA_LIMIT = 100
+
+    # Vetted source/reason allowlists for the Governance Data Quality summary
+    # projection. Raw free-text messages, field-level issue details, source
+    # record IDs, storage/snapshot paths, and lineage stay in the full
+    # controlled evidence responses (summary=False / GET /ingestion-runs/{id}).
+    _VETTED_EXTERNAL_PROVIDERS = frozenset(
+        {
+            "listing.partner_feed",
+            "poi.commercial_api",
+            "geocode.primary_api",
+            "admin_boundary.official_dataset",
+            "competitor.manual_source",
+            "store_opening_authority",
+        }
+    )
+    _KNOWN_RUN_REASON_CODES = frozenset(
+        {
+            "provider_allowlist_required",
+            "provider_not_selected",
+            "provider_not_registered",
+            "provider_not_schedulable",
+            "provider_factory_missing",
+            "provider_mode_disabled",
+            "live_mode_required",
+            "missing_endpoint",
+            "missing_credential",
+            "circuit_open",
+            "rate_limited",
+            "unauthorized",
+            "timeout",
+            "server_error",
+            "provider_server_error",
+            "provider_failure",
+            "redirect_rejected",
+            "http_error",
+            "transport_error",
+            "stale",
+            "blocked",
+        }
+    )
+    _KNOWN_QUARANTINE_REASON_CODES = frozenset(
+        {
+            "missing_required_field",
+            "schema_mismatch",
+            "schema_violation",
+            "invalid_time",
+            "invalid_amount",
+            "duplicate_idempotency_key",
+        }
+    )
+    _KNOWN_RUN_STATUSES = frozenset({"SUCCEEDED", "FAILED"})
+    _KNOWN_DATA_STATUSES = frozenset({"FRESH", "STALE", "BLOCKED"})
+
+    def _iso_dt(value: Any) -> str | None:
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return None
+
+    def _vetted_provider_id(provider_id: Any) -> str:
+        text = str(provider_id or "").strip()
+        return text if text in _VETTED_EXTERNAL_PROVIDERS else "unregistered_source"
+
+    def _collect_vetted_codes(
+        raw_codes: list[Any], allowlist: frozenset[str]
+    ) -> tuple[list[str], bool]:
+        vetted: list[str] = []
+        has_unrecognized = False
+        for raw in raw_codes:
+            if raw is None:
+                continue
+            normalized = str(raw).strip().lower()
+            if not normalized:
+                continue
+            if normalized in allowlist:
+                if normalized not in vetted:
+                    vetted.append(normalized)
+            else:
+                has_unrecognized = True
+        return vetted, has_unrecognized
+
+    def _summarize_ingestion_run(run: Any) -> dict[str, Any]:
+        raw_run_reasons: list[Any] = []
+        for collection in (
+            getattr(run, "alerts", ()) or (),
+            getattr(run, "audit_events", ()) or (),
+        ):
+            for entry in collection:
+                if isinstance(entry, dict):
+                    raw_run_reasons.append(entry.get("reason_code"))
+                else:
+                    raw_run_reasons.append(getattr(entry, "reason_code", None))
+        freshness = getattr(run, "freshness", None)
+        if freshness is not None:
+            for flag in getattr(freshness, "quality_flags", ()) or ():
+                normalized_flag = str(flag or "").strip().lower()
+                if normalized_flag == "blocked" and raw_run_reasons:
+                    continue
+                raw_run_reasons.append(flag)
+
+        raw_quarantine_reasons: list[Any] = []
+        for item in getattr(run, "quarantine", ()) or ():
+            reasons = (
+                item.get("quarantine_reasons", ())
+                if isinstance(item, dict)
+                else getattr(item, "quarantine_reasons", ())
+            )
+            raw_quarantine_reasons.extend(reasons or ())
+
+        reason_codes, unrecognized_run = _collect_vetted_codes(
+            raw_run_reasons, _KNOWN_RUN_REASON_CODES
+        )
+        quarantine_reason_codes, unrecognized_quarantine = _collect_vetted_codes(
+            raw_quarantine_reasons, _KNOWN_QUARANTINE_REASON_CODES
+        )
+        run_status = str(getattr(run, "status", "") or "").strip().upper()
+        data_status = str(getattr(run, "data_status", "") or "").strip().upper()
+        payload: dict[str, Any] = {
+            "provider_id": _vetted_provider_id(getattr(run, "provider_id", "")),
+            "status": run_status if run_status in _KNOWN_RUN_STATUSES else "FAILED",
+            "data_status": data_status if data_status in _KNOWN_DATA_STATUSES else "BLOCKED",
+            "completed_at": _iso_dt(getattr(run, "completed_at", None)),
+            "ingested_at": _iso_dt(getattr(run, "ingested_at", None)),
+            "provider_observed_at": _iso_dt(getattr(run, "provider_observed_at", None)),
+            "accepted_count": max(0, int(getattr(run, "accepted_count", 0) or 0)),
+            "quarantined_count": max(0, int(getattr(run, "quarantined_count", 0) or 0)),
+            "total_count": max(0, int(getattr(run, "total_count", 0) or 0)),
+            "reason_codes": reason_codes,
+            "quarantine_reason_codes": quarantine_reason_codes,
+        }
+        if unrecognized_run or unrecognized_quarantine:
+            payload["has_unrecognized_reason"] = True
+        return payload
+
+    def _summarize_quarantine_records(runs: list[Any]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for run in runs:
+            provider_id = _vetted_provider_id(getattr(run, "provider_id", ""))
+            recorded_at = _iso_dt(
+                getattr(run, "completed_at", None) or getattr(run, "ingested_at", None)
+            )
+            for item in getattr(run, "quarantine", ()) or ():
+                raw_reasons = (
+                    item.get("quarantine_reasons", ())
+                    if isinstance(item, dict)
+                    else getattr(item, "quarantine_reasons", ())
+                )
+                vetted_reasons, has_unrecognized = _collect_vetted_codes(
+                    list(raw_reasons or ()), _KNOWN_QUARANTINE_REASON_CODES
+                )
+                row: dict[str, Any] = {
+                    "provider_id": provider_id,
+                    "recorded_at": recorded_at,
+                    "quarantine_reasons": vetted_reasons,
+                }
+                if has_unrecognized:
+                    row["has_unrecognized_reason"] = True
+                rows.append(row)
+        return rows
+
+    def _full_quarantine_records(runs: list[Any]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for run in runs:
+            for item in getattr(run, "quarantine", ()) or ():
+                payload = item.to_dict() if hasattr(item, "to_dict") else dict(item)
+                payload["run_id"] = run.run_id
+                payload["provider_id"] = run.provider_id
+                rows.append(payload)
+        return rows
+
+    def _apply_limit(items: list[Any], limit: int) -> list[Any]:
+        return items[-limit:] if limit else []
 
     class IngestionRunPayload(BaseModel):
         provider_id: str = "listing.partner_feed"
@@ -192,13 +368,13 @@ else:
         if require_provider is not None:
             ingestion_dependencies.append(Depends(require_provider))
 
-        def store_for_request(request: Request) -> Any:
+        def store_for_request_with_tenant(request: Request) -> tuple[Any, str]:
             tid = resolve_tenant_id(request)
             if ingestion_run_store_for_tenant is not None:
                 try:
                     scoped = ingestion_run_store_for_tenant(tid)
                     if scoped is not None:
-                        return scoped
+                        return scoped, tid
                 except HTTPException:
                     raise
                 except Exception as exc:
@@ -211,8 +387,27 @@ else:
                     detail="Failed to resolve tenant-scoped ingestion store",
                 )
             if hasattr(service, "_resolve_store"):
-                return service._resolve_store(tid)
-            return service.store
+                return service._resolve_store(tid), tid
+            return service.store, tid
+
+        def store_for_request(request: Request) -> Any:
+            active_store, _ = store_for_request_with_tenant(request)
+            return active_store
+
+        def _run_visible_to_tenant(run: Any, active_store: Any, tid: str) -> bool:
+            record_tid = str(getattr(run, "tenant_id", "") or "").strip()
+            if record_tid:
+                return record_tid == tid
+            return str(getattr(active_store, "tenant_id", "") or "").strip() == tid
+
+        def _tenant_runs(
+            active_store: Any, tid: str, *, provider_id: str | None = None
+        ) -> list[Any]:
+            return [
+                run
+                for run in active_store.list_runs(provider_id=provider_id)
+                if _run_visible_to_tenant(run, active_store, tid)
+            ]
 
         @router.get("/freshness", dependencies=[view_guard])
         def list_external_data_freshness(request: Request) -> dict[str, Any]:
@@ -271,28 +466,51 @@ else:
 
         @router.get("/ingestion-runs", dependencies=[view_guard])
         def list_ingestion_runs(
-            request: Request, provider_id: str | None = None, limit: int = 100
+            request: Request,
+            provider_id: str | None = None,
+            limit: int = Query(
+                default=DEFAULT_EXTERNAL_DATA_LIMIT, ge=0, le=MAX_EXTERNAL_DATA_LIMIT
+            ),
+            summary: bool = False,
         ) -> dict[str, Any]:
-            active_store = store_for_request(request)
-            runs = active_store.list_runs(provider_id=provider_id)
-            if limit >= 0:
-                runs = runs[-limit:] if limit else []
-            return {"items": [run.to_dict() for run in runs], "count": len(runs)}
+            active_store, tid = store_for_request_with_tenant(request)
+            runs = _apply_limit(
+                _tenant_runs(active_store, tid, provider_id=provider_id), limit
+            )
+            items = (
+                [_summarize_ingestion_run(run) for run in runs]
+                if summary
+                else [run.to_dict() for run in runs]
+            )
+            return {"items": items, "count": len(items)}
 
         @router.get("/ingestion-runs/{run_id}", dependencies=[view_guard])
         def get_ingestion_run(run_id: str, request: Request) -> dict[str, Any]:
-            active_store = store_for_request(request)
+            active_store, tid = store_for_request_with_tenant(request)
             run = active_store.get(run_id)
-            if run is None:
+            if run is None or not _run_visible_to_tenant(run, active_store, tid):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail="ingestion run not found"
                 )
             return run.to_dict()
 
         @router.get("/quarantine", dependencies=[view_guard])
-        def list_quarantine(request: Request, provider_id: str | None = None) -> dict[str, Any]:
-            active_store = store_for_request(request)
-            rows = active_store.quarantine_records(provider_id=provider_id)
+        def list_quarantine(
+            request: Request,
+            provider_id: str | None = None,
+            limit: int = Query(
+                default=DEFAULT_EXTERNAL_DATA_LIMIT, ge=0, le=MAX_EXTERNAL_DATA_LIMIT
+            ),
+            summary: bool = False,
+        ) -> dict[str, Any]:
+            active_store, tid = store_for_request_with_tenant(request)
+            runs = _tenant_runs(active_store, tid, provider_id=provider_id)
+            rows = (
+                _summarize_quarantine_records(runs)
+                if summary
+                else _full_quarantine_records(runs)
+            )
+            rows = _apply_limit(rows, limit)
             return {"items": rows, "count": len(rows)}
 
         @router.post(
