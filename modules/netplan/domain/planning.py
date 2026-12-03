@@ -677,14 +677,14 @@ def _strip_lease_from_option(option: ActionOption) -> ActionOption:
             f"cannot restore pre-lease budget cost for {option.entity_id}:"
             f"{option.action.value}; lease evaluation lacks base_budget_cost"
         )
-    prior_snaps = {
-        part.strip()
-        for part in prior.evidence_snapshot_id.split("+")
-        if part.strip()
-    }
-    base_snapshots = tuple(
-        snap for snap in option.source_snapshot_ids if snap not in prior_snaps
-    )
+    if prior.base_source_snapshot_ids is not None:
+        base_snapshots = prior.base_source_snapshot_ids
+    else:
+        # The pre-lease lineage was not recorded with this evaluation. The lease
+        # snapshot id can equal a snapshot the option already carried, so
+        # removing ids by name could delete original source lineage; keep the
+        # recorded lineage rather than guess which ids the lease appended.
+        base_snapshots = option.source_snapshot_ids
     return replace(
         option,
         budget_cost=base_cost,
@@ -765,7 +765,9 @@ def apply_lease_admissibility_to_options(
                             ),
                             source_snapshot_ids=site_snapshots,
                             lease_admissibility=replace(
-                                open_eval, base_budget_cost=opt.budget_cost
+                                open_eval,
+                                base_budget_cost=opt.budget_cost,
+                                base_source_snapshot_ids=opt.source_snapshot_ids,
                             ),
                         )
                     )
@@ -790,6 +792,7 @@ def apply_lease_admissibility_to_options(
                         ),
                         lease_cost_delta=0.0,
                         base_budget_cost=opt.budget_cost,
+                        base_source_snapshot_ids=opt.source_snapshot_ids,
                     )
                     updated_opts.append(
                         replace(
@@ -876,7 +879,9 @@ def apply_lease_admissibility_to_options(
                     ),
                     source_snapshot_ids=snapshots,
                     lease_admissibility=replace(
-                        lease_eval, base_budget_cost=opt.budget_cost
+                        lease_eval,
+                        base_budget_cost=opt.budget_cost,
+                        base_source_snapshot_ids=opt.source_snapshot_ids,
                     ),
                 )
             )

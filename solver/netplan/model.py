@@ -70,9 +70,20 @@ class LeaseAdmissibilityResult:
     # the exact pre-lease cost; EXIT replaces the option cost with the measured
     # lease exit cost, so the original cannot be recovered from the delta.
     base_budget_cost: float | None = None
+    # Option source snapshot lineage before this lease evaluation was applied.
+    # The lease snapshot may legitimately share an id with a snapshot the
+    # option already carried (one export can supply store and lease data), so
+    # stripping by name would delete original lineage; restore this instead.
+    base_source_snapshot_ids: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         _require_bool(self.fail_closed_triggered, field_name="fail_closed_triggered")
+        if self.base_source_snapshot_ids is not None:
+            object.__setattr__(
+                self,
+                "base_source_snapshot_ids",
+                tuple(str(item) for item in self.base_source_snapshot_ids),
+            )
         if self.base_budget_cost is not None and self.base_budget_cost < 0.0:
             raise ValueError(
                 f"base_budget_cost must be >= 0.0, got {self.base_budget_cost}"
@@ -121,6 +132,15 @@ class LeaseAdmissibilityResult:
         overlap = None if overlap_raw is None else int(overlap_raw)
         if overlap is not None and overlap < 0:
             raise ValueError(f"overlap_window_days must be >= 0, got {overlap}")
+        base_snaps_raw = data.get("base_source_snapshot_ids")
+        if base_snaps_raw is not None and (
+            isinstance(base_snaps_raw, (str, bytes))
+            or not isinstance(base_snaps_raw, (list, tuple))
+        ):
+            raise ValueError(
+                "base_source_snapshot_ids must be a list of snapshot ids, "
+                f"got {base_snaps_raw!r}"
+            )
         return cls(
             entity_id=str(data["entity_id"]),
             action=NetworkAction(str(data["action"]).upper()),
@@ -137,6 +157,11 @@ class LeaseAdmissibilityResult:
             ),
             lease_cost_delta=delta,
             base_budget_cost=base,
+            base_source_snapshot_ids=(
+                None
+                if base_snaps_raw is None
+                else tuple(str(item) for item in base_snaps_raw)
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -155,6 +180,8 @@ class LeaseAdmissibilityResult:
             payload["lease_cost_delta"] = self.lease_cost_delta
         if self.base_budget_cost is not None:
             payload["base_budget_cost"] = self.base_budget_cost
+        if self.base_source_snapshot_ids is not None:
+            payload["base_source_snapshot_ids"] = list(self.base_source_snapshot_ids)
         return payload
 
 

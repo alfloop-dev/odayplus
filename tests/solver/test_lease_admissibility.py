@@ -2069,3 +2069,227 @@ class TestReviewRegressionsR6ToR10:
         assert _lease_data_disclosure({}) is None
         assert _lease_data_disclosure(None) is None
         assert _lease_data_disclosure({"mode": "production_oss"}) is None
+
+
+class TestReviewRegressionR11SharedSnapshotLineage:
+    """R11: disabling lease enforcement must not delete source lineage the option
+    already carried when the lease snapshot shares its id. All inputs SIMULATED."""
+
+    TENANT = "tenant-r11-lineage"
+    SHARED = "SNAP-SIM-LEASE-20261201-01"
+    LEASE_B = "SNAP-SIM-LEASE-R11-B"
+
+    @classmethod
+    def _store(cls) -> ExistingStoreInput:
+        return ExistingStoreInput(
+            store_id="STR-TPE-001",
+            baseline_gross_margin=100_000.0,
+            source_snapshot_ids=(cls.SHARED,),
+        )
+
+    @staticmethod
+    def _lineage(scenario: NetPlanScenario) -> dict[str, tuple[str, ...]]:
+        return {
+            option.action.value: option.source_snapshot_ids
+            for option in scenario.options_by_entity["STR-TPE-001"]
+        }
+
+    def test_r11_toggle_with_shared_snapshot_keeps_lineage_service_durable_production(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        engine = SqliteEngine(tmp_path / "r11_lineage.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            runtime_mode="production",
+        )
+        dataset = service.load_lease_dataset(self.TENANT, PILOT_LEASE_DATASET_PATH)
+        assert dataset.stores_by_id["STR-TPE-001"].source_snapshot_id == self.SHARED
+
+        off = NetPlanConstraints(
+            max_budget=2_000_000.0, min_action_counts={NetworkAction.KEEP: 1}
+        )
+        on = replace(off, enforce_lease_admissibility=True)
+        scenario = service.create_scenario(
+            tenant_id=self.TENANT,
+            scenario_name="R11 shared lineage",
+            planning_horizon=HORIZON,
+            constraints=off,
+            existing_stores=(self._store(),),
+            correlation_id="corr-r11",
+        )
+        original_options = scenario.options_by_entity
+        original_lineage = self._lineage(scenario)
+        assert set(original_lineage) == {"KEEP", "IMPROVE", "MOVE", "EXIT"}
+        assert all(snaps == (self.SHARED,) for snaps in original_lineage.values())
+        baseline = service.solve(scenario.scenario_id, alternative_limit=0)
+        assert baseline.result.solver_status == STATUS_OPTIMAL
+
+        for _ in range(2):
+            enabled = service.update_scenario(scenario.scenario_id, constraints=on)
+            for option in enabled.options_by_entity["STR-TPE-001"]:
+                assert option.lease_admissibility is not None
+                assert option.lease_admissibility.base_source_snapshot_ids == (self.SHARED,)
+                assert self.SHARED in option.source_snapshot_ids
+            reread_on = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+                scenario.scenario_id
+            )
+            assert reread_on is not None
+            assert reread_on.options_by_entity == enabled.options_by_entity
+
+            disabled = service.update_scenario(scenario.scenario_id, constraints=off)
+            assert disabled.options_by_entity == original_options
+            assert self._lineage(disabled) == original_lineage
+            reread_off = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+                scenario.scenario_id
+            )
+            assert reread_off is not None
+            assert reread_off.options_by_entity == original_options
+            # The production lineage guard stays in force and is satisfied.
+            solved = service.solve(scenario.scenario_id, alternative_limit=0)
+            assert solved.result.solver_status == STATUS_OPTIMAL
+        engine.close()
+
+    def test_r11_lease_snapshot_a_to_b_keeps_original_a_lineage(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        engine = SqliteEngine(tmp_path / "r11_a_to_b.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            runtime_mode="production",
+        )
+        dataset = service.load_lease_dataset(self.TENANT, PILOT_LEASE_DATASET_PATH)
+        off = NetPlanConstraints(
+            max_budget=2_000_000.0, min_action_counts={NetworkAction.KEEP: 1}
+        )
+        on = replace(off, enforce_lease_admissibility=True)
+        scenario = service.create_scenario(
+            tenant_id=self.TENANT,
+            scenario_name="R11 A to B",
+            planning_horizon=HORIZON,
+            constraints=on,
+            existing_stores=(self._store(),),
+            correlation_id="corr-r11-ab",
+        )
+        keep_a = next(
+            o for o in scenario.options_by_entity["STR-TPE-001"] if o.action is NetworkAction.KEEP
+        )
+        assert keep_a.source_snapshot_ids == (self.SHARED,)
+
+        # The lease record is re-exported under snapshot B through the same ingestion path.
+        lease_b = replace(dataset.stores_by_id["STR-TPE-001"], source_snapshot_id=self.LEASE_B)
+        repo.save_store_lease(self.TENANT, lease_b)
+        updated = service.update_scenario(
+            scenario.scenario_id,
+            constraints=on,
+            store_leases={"STR-TPE-001": lease_b},
+        )
+        for option in updated.options_by_entity["STR-TPE-001"]:
+            # Original data source A stays; the stale lease evaluation is replaced by B.
+            assert option.source_snapshot_ids[:2] == (self.SHARED, self.LEASE_B)
+            assert option.lease_admissibility is not None
+            assert option.lease_admissibility.base_source_snapshot_ids == (self.SHARED,)
+            assert self.LEASE_B in option.lease_admissibility.evidence_snapshot_id
+
+        disabled = service.update_scenario(scenario.scenario_id, constraints=off)
+        for option in disabled.options_by_entity["STR-TPE-001"]:
+            assert option.source_snapshot_ids == (self.SHARED,)
+            assert option.lease_admissibility is None
+        reread = DurableNetPlanRepository(SqliteDocumentStore(engine)).get_scenario(
+            scenario.scenario_id
+        )
+        assert reread is not None
+        assert reread.options_by_entity == disabled.options_by_entity
+        assert service.solve(scenario.scenario_id, alternative_limit=0).result.solver_status == (
+            STATUS_OPTIMAL
+        )
+        engine.close()
+
+    def test_r11_http_toggle_with_shared_snapshot_keeps_lineage(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        engine = SqliteEngine(tmp_path / "r11_http.sqlite3")
+        repo = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        NetPlanService(repository=repo, runtime_mode="dev").load_lease_dataset(
+            self.TENANT, PILOT_LEASE_DATASET_PATH
+        )
+        client = TestClient(
+            create_app(netplan_repository=repo),
+            headers=auth_headers(Role.EXECUTIVE),
+        )
+        base_constraints = {"max_budget": 2_000_000.0, "min_action_counts": {"KEEP": 1}}
+        created = client.post(
+            "/api/v1/netplan/scenarios",
+            json={
+                "tenant_id": self.TENANT,
+                "scenario_name": "R11 HTTP lineage",
+                "planning_horizon": HORIZON,
+                "constraints": base_constraints,
+                "existing_stores": [
+                    {
+                        "store_id": "STR-TPE-001",
+                        "baseline_gross_margin": 100_000.0,
+                        "source_snapshot_ids": [self.SHARED],
+                    }
+                ],
+            },
+        )
+        assert created.status_code == 201, created.text
+        api_id = created.json()["scenario_id"]
+
+        def _lineage(payload: dict) -> dict[str, list[str]]:
+            return {
+                opt["action"]: opt["source_snapshot_ids"]
+                for opt in payload["options_by_entity"]["STR-TPE-001"]
+            }
+
+        original = _lineage(created.json())
+        assert all(snaps == [self.SHARED] for snaps in original.values())
+        put_on = client.put(
+            f"/api/v1/netplan/scenarios/{api_id}",
+            json={"constraints": {**base_constraints, "enforce_lease_admissibility": True}},
+        )
+        assert put_on.status_code == 200, put_on.text
+        for opt in put_on.json()["options_by_entity"]["STR-TPE-001"]:
+            assert opt["lease_admissibility"]["base_source_snapshot_ids"] == [self.SHARED]
+        put_off = client.put(
+            f"/api/v1/netplan/scenarios/{api_id}",
+            json={"constraints": base_constraints},
+        )
+        assert put_off.status_code == 200, put_off.text
+        assert _lineage(put_off.json()) == original
+        solve_off = client.post(f"/api/v1/netplan/scenarios/{api_id}/solve", json={})
+        assert solve_off.status_code == 200, solve_off.text
+        assert solve_off.json()["result"]["solver_status"] == STATUS_OPTIMAL
+        engine.close()
+
+    def test_r11_legacy_evaluation_without_base_lineage_never_drops_snapshots(self) -> None:
+        from modules.netplan.domain.planning import strip_lease_admissibility_from_options
+
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        options = build_scenario_options(
+            existing_stores=(self._store(),),
+            store_leases={"STR-TPE-001": dataset.stores_by_id["STR-TPE-001"]},
+            planning_horizon=HORIZON,
+            enforce_lease_admissibility=True,
+        )
+        keep = next(o for o in options["STR-TPE-001"] if o.action is NetworkAction.KEEP)
+        legacy = replace(
+            keep,
+            lease_admissibility=replace(keep.lease_admissibility, base_source_snapshot_ids=None),
+        )
+        stripped = strip_lease_admissibility_from_options({"STR-TPE-001": (legacy,)})
+        assert stripped["STR-TPE-001"][0].source_snapshot_ids == (self.SHARED,)
+        assert stripped["STR-TPE-001"][0].lease_admissibility is None
