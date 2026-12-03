@@ -553,21 +553,43 @@ describe("ModelReleaseController production data admission", () => {
     if (result.ok) expect(result.assessment.evaluated_by).toBe("verified-server-subject");
   });
 
-  it.each([0, 7])("submits an explicit production ROLLBACK with the real revision %s and shared governance fields", async (revision) => {
-    const model = { ...registeredModel(), stage: "production", release_revision: revision, rollback_target: "owned-prior-version" };
+  it.each([
+    { drawer: "emergency", revision: 0, verifiedTarget: "owned-prior-version" },
+    { drawer: "release", revision: 7, verifiedTarget: "owned-prior-version" },
+  ])("submits the previous_production alias from the $drawer drawer at revision $revision", async ({ drawer, revision, verifiedTarget }) => {
+    const model = { ...registeredModel(), stage: "production", aliases: ["production"], release_revision: revision, rollback_target: "stale-recovery-plan" };
+    const predecessor = {
+      ...model,
+      version: verifiedTarget,
+      stage: "retired",
+      aliases: ["previous_production"],
+      model_card: { ...model.model_card, model_version: verifiedTarget, is_complete: true, is_approved: true },
+    };
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "POST") return new Response(JSON.stringify({ release_id: "owned-rollback-result", audit_event_id: "owned-rollback-audit" }), { status: 201 });
-      return new Response(JSON.stringify({ items: String(input).includes("/releases") ? [] : [model] }), { status: 200 });
+      return new Response(JSON.stringify({ items: String(input).includes("/releases") ? [] : [model, predecessor] }), { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);
     render(<ModelReleaseController roleId="ops-lead" actor="DisplayPersona" />);
     await screen.findByTestId("model-release-controller");
-    fireEvent.click(screen.getByRole("button", { name: "開啟 Rollback Console" }));
-    expect(screen.getByText("owned-prior-version")).toBeInTheDocument();
+    fireEvent.click(within(screen.getByRole("row", { name: /owned-version-1/ })).getByRole("button", { name: /^發布$/ }));
+    const targetField = /Rollback Target Version:/;
+    fireEvent.change(screen.getByLabelText(targetField), { target: { value: "typed-recovery-plan" } });
+    const releaseType = screen.getByLabelText("Release Type (發布類型)");
+    fireEvent.change(releaseType, { target: { value: "CANARY" } });
+    expect(screen.getByLabelText(targetField)).toHaveValue("typed-recovery-plan");
+    expect(screen.getByLabelText(targetField)).not.toHaveAttribute("readonly");
+    if (drawer === "emergency") {
+      fireEvent.click(screen.getByRole("button", { name: "關閉" }));
+      fireEvent.click(screen.getByRole("button", { name: "開啟 Rollback Console" }));
+    } else {
+      fireEvent.change(releaseType, { target: { value: "ROLLBACK" } });
+    }
     expect(screen.getAllByLabelText(/Approver Principal/)).toHaveLength(1);
-    expect(screen.getByLabelText(/Rollback Target Version:/)).toHaveValue("");
+    expect(screen.getByLabelText(targetField)).toHaveValue(verifiedTarget);
+    expect(screen.getByLabelText(targetField)).toHaveAttribute("readonly");
     for (const [label, value] of [
-      [/Rollback Audit Reason/, "Unit-only rollback reason based on actual reviewed evidence"],
+      [drawer === "emergency" ? /Rollback Audit Reason/ : /Release Reason/, "Unit-only rollback reason based on actual reviewed evidence"],
       [/Approver Principal/, "UnitReviewer"],
       [/Approval ID:/, "owned-rollback-approval"],
       [/Monitoring Window:/, "unit-only-rollback-window"],
@@ -575,14 +597,14 @@ describe("ModelReleaseController production data admission", () => {
       [/Fail Criteria:/, "Unit-only rollback failure rule"],
       [/Affected Modules/, "Unit rollback module"],
     ] as const) fireEvent.change(screen.getByLabelText(label), { target: { value } });
-    fireEvent.click(screen.getByRole("button", { name: "確認執行緊急回滾 (Execute Rollback)" }));
+    fireEvent.click(screen.getByRole("button", { name: drawer === "emergency" ? /Execute Rollback/ : /送出發布/ }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === "POST")!;
     const body = JSON.parse(String(post[1]?.body));
     expect(String(post[0])).toBe("/api/v1/learninghub/releases");
     expect(body).toMatchObject({
       model_name: model.model_name, version: model.version, release_type: "ROLLBACK",
-      rollback_target: "owned-prior-version", expected_release_revision: revision,
+      rollback_target: verifiedTarget, expected_release_revision: revision,
       approved_by: "UnitReviewer", approval_id: "owned-rollback-approval",
       monitoring_window: "unit-only-rollback-window",
       success_criteria: ["Unit-only rollback success rule"],
@@ -592,8 +614,8 @@ describe("ModelReleaseController production data admission", () => {
     expect(await screen.findByText(/Release owned-rollback-result \(ROLLBACK\)/)).toBeInTheDocument();
   });
 
-  it("blocks a rollback without an actual target even after the release selector was SHADOW", async () => {
-    const model = { ...registeredModel(), rollback_target: null };
+  it("blocks an emergency rollback without previous_production even when the hydrated release plan names a target", async () => {
+    const model = { ...registeredModel(), stage: "production", aliases: ["production"], rollback_target: "misleading-prior-version" };
     const fetchMock = stubReads({ items: [model] });
     render(<ModelReleaseController roleId="ops-lead" />);
     await screen.findByTestId("model-release-controller");
@@ -608,7 +630,36 @@ describe("ModelReleaseController production data admission", () => {
     fireEvent.submit(screen.getByLabelText(/Rollback Audit Reason/).closest("form")!);
     expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
     expect(screen.getByLabelText(/Rollback Target Version:/)).toHaveValue("");
-    expect(screen.queryByText("v2.0.4")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Rollback Target Version:/)).toHaveAttribute("readonly");
+    expect(screen.queryByText("misleading-prior-version")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    "ambiguous", "blocked", "wrong-model", "unapproved", "missing-card", "missing-validation",
+  ])("blocks an explicit rollback with predecessor evidence: %s", async (condition) => {
+    const model = { ...registeredModel(), stage: "production", aliases: ["production"], rollback_target: "stale-recovery-plan" };
+    const predecessor = {
+      ...model,
+      model_name: condition === "wrong-model" ? "other-model" : model.model_name,
+      version: "prior-version",
+      stage: condition === "blocked" ? "blocked" : "retired",
+      aliases: ["previous_production"],
+      model_card: condition === "missing-card" ? undefined : {
+        ...model.model_card, model_version: "prior-version", is_complete: true, is_approved: condition !== "unapproved",
+      },
+      validation_run: condition === "missing-validation" ? undefined : model.validation_run,
+    };
+    const models = condition === "ambiguous" ? [model, predecessor, { ...predecessor, version: "second-prior-version" }] : [model, predecessor];
+    const fetchMock = stubReads({ items: models });
+    render(<ModelReleaseController roleId="ops-lead" />);
+    await screen.findByTestId("model-release-controller");
+    fireEvent.click(within(screen.getByRole("row", { name: /owned-version-1/ })).getByRole("button", { name: /^發布$/ }));
+    fireEvent.change(screen.getByLabelText("Release Type (發布類型)"), { target: { value: "ROLLBACK" } });
+    expect(screen.getByLabelText(/Rollback Target Version:/)).toHaveValue("");
+    expect(screen.getByRole("button", { name: /送出發布/ })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/Release Reason/), { target: { value: "This rollback must not ignore missing release evidence" } });
+    fireEvent.submit(screen.getByLabelText(/Release Reason/).closest("form")!);
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
   });
 
 
