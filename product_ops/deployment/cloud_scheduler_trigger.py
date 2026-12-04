@@ -274,6 +274,12 @@ def redact_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     norm_headers = {k: str(v) for k, v in sorted(headers.items())} if isinstance(headers, Mapping) else {}
     if not norm_headers and http_target.get("httpMethod", "POST").upper() == "POST":
         norm_headers = {"Content-Type": "application/json"}
+    # HttpTarget inserts this exact User-Agent in its read-back. Ignore it
+    # after applying the existing defaults so it cannot mask a missing header.
+    norm_headers = {
+        key: value for key, value in norm_headers.items()
+        if key.lower() != "user-agent" or value != "Google-Cloud-Scheduler"
+    }
 
     raw_body = http_target.get("body", "")
     body_text = decode_body(raw_body)
