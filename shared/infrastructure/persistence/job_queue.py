@@ -488,6 +488,7 @@ class DurableJobQueue:
         delivery_state: JobDeliveryState | None = None,
         expected_version: int | None = None,
         fence_token: int | None = None,
+        expected_status: JobStatus | None = None,
         error_message: str | None = None,
     ) -> None:
         """Write a job's outcome, and settle its delivery state alongside it.
@@ -526,6 +527,10 @@ class DurableJobQueue:
                 if fence_token is not None and curr_row["fence_token"] is not None and int(curr_row["fence_token"]) != fence_token:
                     raise JobFenceRejectedError(
                         f"Job {job_id} fence/version rejected: expected f{fence_token}, got f{curr_row['fence_token']}"
+                    )
+                if expected_status is not None and str(curr_row["status"]).strip().lower() != expected_status.value:
+                    raise JobFenceRejectedError(
+                        f"Job {job_id} fence/status rejected: expected {expected_status.value}, got {curr_row['status']}"
                     )
 
                 target_version = int(curr_row["version"])
@@ -591,6 +596,9 @@ class DurableJobQueue:
                 if fence_token is not None:
                     predicates.append("fence_token = ?")
                     params.append(fence_token)
+                if expected_status is not None:
+                    predicates.append("status = ?")
+                    params.append(expected_status.value)
 
                 # assignments/predicates hold only fixed literal fragments;
                 # every value is bound through ? placeholders in `params`.
@@ -604,18 +612,22 @@ class DurableJobQueue:
                 if int(getattr(result, "rowcount", 0)) == 1:
                     return
 
-                if expected_version is not None:
+                if expected_version is not None or expected_status is not None:
                     current = self._engine.query_one(
-                        "SELECT version, fence_token FROM durable_jobs WHERE job_id = ?",
+                        "SELECT version, fence_token, status FROM durable_jobs WHERE job_id = ?",
                         (job_id,),
                     )
                     if current is None:
                         raise ValueError(f"Job {job_id} not found")
-                    raise JobFenceRejectedError(
-                        f"Job {job_id} fence/version rejected: expected "
-                        f"v{expected_version} f{fence_token}, got "
-                        f"v{current['version']} f{current['fence_token']}"
-                    )
+                    if expected_version is not None or (
+                        expected_status is not None
+                        and str(current["status"]).strip().lower() != expected_status.value
+                    ):
+                        raise JobFenceRejectedError(
+                            f"Job {job_id} fence/version rejected: expected "
+                            f"v{expected_version} f{fence_token} s{expected_status.value if expected_status else None}, got "
+                            f"v{current['version']} f{current['fence_token']} s{current['status']}"
+                        )
                 # If caller did not provide expected_version, retry CAS loop
                 continue
 

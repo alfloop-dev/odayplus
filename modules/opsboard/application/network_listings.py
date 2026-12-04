@@ -1928,6 +1928,7 @@ class NetworkListingService:
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
         actor_name: str | None = None,
+        require_absent: bool = False,
     ) -> dict[str, Any]:
         """Land one batch-import row as an assisted-entry intake record.
 
@@ -1976,6 +1977,10 @@ class NetworkListingService:
             )
 
         if existing is not None:
+            if require_absent:
+                raise NetworkListingConflict(
+                    f"assisted intake record {intake_id} already exists; refusing to overwrite or silently reuse"
+                )
             # Crash replay / idempotency: reuse the existing intake without destructive
             # upsert, preserving any operator corrections and current stage.
             return _copy(existing)
@@ -2107,7 +2112,11 @@ class NetworkListingService:
         ]
         intake["auditEvents"].append(audit_evt)
 
-        stored_intake, _ = self._create_intake_if_absent(intake)
+        stored_intake, created = self._create_intake_if_absent(intake)
+        if require_absent and not created:
+            raise NetworkListingConflict(
+                f"assisted intake record {intake_id} already exists; refusing to overwrite or silently reuse"
+            )
         return _copy(stored_intake)
 
     @_atomic_intake_submission

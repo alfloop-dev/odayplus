@@ -231,24 +231,32 @@ stateDiagram-v2
 ### 4.5 `ODP-FR-SHARED-001`：工作狀態回報
 
 #### 成員：`PARTIAL`（部分成功狀態）
-- **處置狀態**：`BLOCKED_BY_EVIDENCE`（已確認實作方向 D19；A 階段工程準備已交付；前置 PR #1280 審查中；等待 H06 業務 job 選定）
+- **處置狀態**：`BLOCKED_BY_EVIDENCE`（`status: absent`；2026-12-01 修訂後 durable `batch-listing-intake` worker 改採單一交易全有或全無原子執行，現行預設 worker registry 無寫入新 `JobStatus.PARTIAL` 之生產者；歷史 `PARTIAL` 收據與資料唯讀保留，仍待部署前排空認可、線上環境證據與 H06 人類治理確認）
 - **Formal Handback Ref**: `docs/evidence/ODP_JOB_PARTIAL_DISPOSITION_2026-09-03.md#3-人類授權移交單human-authority-handback-package`
 - **Evidence Request Ref**: `docs/evidence/ODP_JOB_PARTIAL_PRODUCER_EVIDENCE_2026-09-03.md`
 - **Handback Package ID**: `HB-SHARED001-PARTIAL-001`
-- **2026-09-08 人工決策更新 (Decision D19)**:
-  使用者確認選擇「選項 A：實作 partial／receipt／retry」，不刪除需求、不建立 Waiver。
-- **A 階段交付成果 (Stage 33A)**:
-  `ODP-DURABLE-PARTIAL-CONTRACT-PREP-001` (PR [#1257](https://github.com/alfloop-dev/odayplus/pull/1257)，Approved HEAD `57019d8d94ab1df9111046061b4be04190dce7bf`，已合併入 `dev`)，交付目錄：[`docs/evidence/human-decisions/ODP-DURABLE-PARTIAL-CONTRACT-PREP-001/`](../evidence/human-decisions/ODP-DURABLE-PARTIAL-CONTRACT-PREP-001/)。
-  包含 `producer-inventory.json`、`partial-retry-contract-draft.json`、`human-input-request-H06.md` 與 `implementation-handoff.md`。
-- **前置佇列修復 (Prerequisite Task)**:
-  `ODP-JOB-DELIVERY-STATE-CLEAR-001` (PR #1280 · review)，修復 `PARTIAL`/`CANCELLED` 終態清除 `delivery_state` 之寫入語意。
-- **待確認證據 (Evidence Needed / H06 請求)**: 兩項非代碼庫可獨立判定之證據。(1) live production queue／scheduler／worker receipt inventory；(2) 產品裁決：核定至少一項業務長任務（工程推薦 `batch-listing-intake`）採用 PARTIAL 與成員重試契約。
+- **2026-12-01 修訂與適用路徑 (`ODP-SHARED001-DURABLE-ATOMIC-261201`)**:
+  - **Durable 批次 Worker 路徑（All-or-Nothing 原子執行）**：`/api/v1/jobs` → `build_default_registry()` → `apps/worker/oday_worker/handlers.py::handle_batch_listing_intake` → `modules/opsboard/application/network_listings.py::NetworkListingService.record_batch_assisted_entry`，於單一 SQL 交易單元（`engine.transaction()`）內執行。全成功時，所有業務 rows、既有稽核（`intake["auditEvents"]` 及 `durable_audit_events`／transactional WORM delivery）與終態 `SUCCEEDED` 一起 commit；任何項目錯誤、timeout、取消、lease 過期、fence 或 version loss 均觸發 outer transaction rollback，該嘗試的新業務寫入全數回滾，不於 outer transaction 內吞下失敗並 commit。
+  - **既有重試、取消與交付語意**：沿用原 `ODayWorker` retry owner（暫態失敗進入 `QUEUED` + `JobDeliveryState.RETRYING` 整批安全重試；永久失敗或重試耗盡進入 `FAILED` + `JobDeliveryState.DEAD_LETTER`）；公開回執不冒稱未落庫列成功（`succeeded_count == 0`、`result_ref == None`）；`POST /api/v1/jobs/{job_id}/retries` 維持原授權、租戶與逐項範圍驗證，不接受未授權項。
+  - **同步批次 API 路徑（維持 Per-Item 結果）**：`POST /api/v1/intake-batches`（HTTP 207 `BatchIntakeReceipt`）與 `POST /api/v1/intake-batches/xlsx/commit`（`XlsxCommitReceipt`）維持原逐筆接受／拒絕語意，非 durable queue job。
+  - **歷史資料與切換前排空處置**：既有 `PARTIAL` 收據維持可讀回（`GET /api/v1/jobs/{job_id}`、`TenantScopedJobReceiptStore.get_durable_receipt`），已完成業務資料不改寫、不刪除；切換前已開始（帶舊版非 atomic checkpoint）或可能已逐列落地的工作由 `handle_batch_listing_intake` 與 `POST /api/v1/jobs/{job_id}/retries` 拒走舊 writer 並以 `LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED`／`LEGACY_PARTIAL_DRAIN_REQUIRED` 阻擋重做，並透過既有已授權之租戶範圍介面（`GET /api/v1/jobs/{job_id}`、`TenantScopedJobReceiptStore.get_durable_receipt` 與 `GET /api/v1/audit/events` 之 `batch.legacy_cutover.drain_required` 稽核事件）供排空對帳。**正式部署前仍須人工核可排空證據**。
+- **當前實際證據（僅屬機器／自動化測試，非 Production 驗證）**:
+  - `tests/reliability/test_durable_partial_batch.py`（SQLite 與 in-memory：全成功原子提交、混合批次全批回滾與同步 HTTP 207／XLSX 逐項結果對照、timeout／取消／fence／version loss 回滾、整批暫態重試與授權／遮罩、歷史 `PARTIAL` 唯讀與切換前排空阻擋；in-memory 無 SQL 交易時，回滾只移除該嘗試自建之 intake 列，完成稽核與 `SUCCEEDED` 終態在同一 queue commit section 及同一程序內 `InMemoryAuditLog.commit_section` 內寫入（其他執行緒含 API 稽核寫入須等待；租約真實到期或終態未落地時移除未提交完成稽核且不寫入 WORM；已設定 WORM sink 寫入失敗時，沿原 sink 既有精確讀回／恢復區分三態：確認已寫入（local `lookup_audit_event` 吻合或 GCS conditional write 412 精確讀回）維持同一 `event_id`／序列／hash 並提交終態；確認未寫入回滾未提交終態、該 job 收件與未提交完成稽核後交由原 retry 流程重跑；未能判定不冒充成功亦不當成明確未寫，保留同一稽核尾端識別與待提交狀態待原重試精確讀回／恢復），兩個 `ODayWorker` 共用同一 bundle 之跨租戶交錯取消不回滾他租戶已完成資料、不留下被取消工作的成功稽核且稽核鏈完整）
+  - `tests/integration/test_assisted_listing_postgresql_runtime.py`（實際隔離 PostgreSQL：跨連線不可見未提交寫入、併發取消／fence／version loss 回滾、全成功重啟讀回與混合批次對照）
+  - `tests/governance/test_job_partial_disposition.py`、`tests/governance/test_remediation_truth_reconciliation.py`、`delivery_toolchain/governance/check_requirement_members.py`
+  - **邊界聲明**：上述皆為可重建合成資料上的離線 SQLite 與隔離 PostgreSQL 自動化測試，**不構成** live production 驗證、production 排空認可、或人類對 `ODP-FR-SHARED-001` 的治理簽核。
+- **歷史紀錄（保留）**:
+  - **2026-09-08 人工決策 (Decision D19)**：使用者確認選擇「選項 A：實作 partial／receipt／retry」，不刪除需求、不建立 Waiver。
+  - **Stage 33A (`ODP-DURABLE-PARTIAL-CONTRACT-PREP-001`)**：PR [#1257](https://github.com/alfloop-dev/odayplus/pull/1257)（Approved HEAD `57019d8d94ab1df9111046061b4be04190dce7bf`），交付目錄 [`docs/evidence/human-decisions/ODP-DURABLE-PARTIAL-CONTRACT-PREP-001/`](../evidence/human-decisions/ODP-DURABLE-PARTIAL-CONTRACT-PREP-001/)。
+  - **前置佇列修復 (`ODP-JOB-DELIVERY-STATE-CLEAR-001`)**：PR #1280，修復 `PARTIAL`/`CANCELLED` 終態清除 `delivery_state` 之寫入語意。
+  - **歷史實作 PR #1285 (`ODP-DURABLE-PARTIAL-IMPL-001`)**：合併 commit `b19513a1419497dce2ddd5054df5bbe0bd732a69`（merge `91dd050ad`），曾於 `handle_batch_listing_intake` 實作三階段逐項 checkpoint 與 `JobStatus.PARTIAL` 寫入；該逐項寫入器已於 2026-12-01 由 `ODP-SHARED001-DURABLE-ATOMIC-261201` 取代為單一交易原子執行。
+  - **歷史對帳 PR #1302 (`ODP-JOB-PARTIAL-PRODUCER-RECONCILIATION-001`)**：merge `84a024c34`，記錄 PR #1285 交付之 repo producer 並維持 `BLOCKED_BY_EVIDENCE`（見 [`docs/evidence/human-decisions/ODP-JOB-PARTIAL-PRODUCER-RECONCILIATION-001/README.md`](../evidence/human-decisions/ODP-JOB-PARTIAL-PRODUCER-RECONCILIATION-001/README.md)）。
+- **待確認證據 (Evidence Needed / H06 請求)**: (1) 切換前實際線上 `batch-listing-intake` 佇列之排空認可證據；(2) live production queue／scheduler／worker receipt inventory 與 queue policy 實證；(3) 具名人類治理裁決：確認是否另有業務長任務需寫入 `JobStatus.PARTIAL`（見 `human-input-request-H06.md` 第 1、4 節），或另由具名人類治理角色簽署正式修訂／豁免。
 - **證據／風險負責人 (Evidence & Risk Owner)**: `Platform Infrastructure Lead`
 - **下次檢視日期 (Next Review Date)**: `2026-10-01`
-- **B 階段接續實作任務 (Stage 33B)**: `ODP-DURABLE-PARTIAL-IMPL-001`（目前處於 `blocked`，待收到 H06 業務 job 選定後入場）。
-- **重啟條件 (Reopen Trigger)**: (1) Production worker registry 新增具備可達 `JobStatus.PARTIAL` 狀態轉移之多工作項目批次任務 handler；或 (2) 同步指令操作（批次房源寫入/外部資料攝取）正式排程昇格為具備成員明細收據與成員級重試契約之 durable jobs；或 (3) 線上執行期隊列/worker 審計日誌出現回報 `PARTIAL` 之部署任務。
+- **重啟條件 (Reopen Trigger)**: (1) 線上執行期隊列／worker 審計日誌在認可切換後實際出現合法回報 `JobStatus.PARTIAL` 之 durable job；或 (2) Product Lead、Architecture Board 或 Human/Ops 依 `human-input-request-H06.md` 正式核定需採 `PARTIAL` 之 durable 業務任務範圍（或簽署正式人類治理裁決），並完成線上排空與 queue policy 核准。
 - **裁決理由 (Rationale)**:
-  `JobStatus` 詞彙與 `JobDeliveryState` 交付狀態已完成型別分離，但代碼庫中現行 default worker registry 與所有模組 worker entry points 皆無任何寫入 `JobStatus.PARTIAL` 的生產者。批次房源 207 收據、XLSX commit 與外部資料攝取隔離計數皆屬同步指令或資料層品質標記，而非隊列任務成果；隊列的 `RETRYING` 與 `DEAD_LETTER` 亦屬傳遞狀態而非業務成果。嚴禁為湊齊成員而進行偽實作。已建立結構化人類授權移交單提報至 `Human/Ops`、`Architecture Board` 與 `Platform Infrastructure Lead`，並依 D19 完成 A 階段明細收據與重試契約準備。
+  `JobStatus` 詞彙與 `JobDeliveryState` 交付狀態維持型別分離，歷史 `PARTIAL` 收據維持可讀回且不篡改既有資料。2026-12-01 修訂後，`batch-listing-intake` durable worker 採單一 SQL 交易全有或全無原子執行，不再寫入新的 `JobStatus.PARTIAL`；同步 `POST /api/v1/intake-batches`（HTTP 207）與 `POST /api/v1/intake-batches/xlsx/commit` 保留逐筆部分成功語意但非 durable queue job。依 §3.2 嚴禁 AI 自簽豁免或將自動化測試冒充 production 驗證，因此 `ODP-FR-SHARED-001 / PARTIAL` 在 manifest 誠實回復為 `status: "absent"`，並維持 `BLOCKED_BY_EVIDENCE`（`HB-SHARED001-PARTIAL-001`）。
 
 ---
 
