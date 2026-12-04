@@ -754,35 +754,71 @@ def b_deploy_job(live, *, status="completed", started=True, readback=None, job="
               "started_at": "2026-07-27T14:56:00Z" if started else None,
               "completed_at": "2026-07-27T14:57:00Z" if status == "completed" else None}]
     if readback is not None:
-        steps.append({"name": auto.RESTORE_STEP, "status": "completed", "conclusion": readback})
+        steps.append({"name": auto.RESTORE_STEP, "status": "completed", "conclusion": readback,
+                      "started_at": "2026-07-27T14:57:00Z", "completed_at": "2026-07-27T14:57:06Z"})
     steps.append({"name": "Download the successfully deployed manifest", "conclusion": "skipped"})
     return [{"name": auto.DEPLOY_JOB, "status": "completed", "conclusion": job,
              "completed_at": "2026-07-27T14:58:00Z", "steps": steps}]
 
 
-def readback_zip(live_release, *, run_id=102, attempt=1, failed=B_SHA, kind=auto.RESTORE_KIND,
-                 name=auto.RESTORE_FILE):
+# Runner stamp of a line printed while the read-back step ran (14:57:00-14:57:06).
+IN_STEP = "2026-07-27T14:57:06.4123456Z"
+
+
+def receipt_line(live_release, *, run_id=102, attempt=1, failed=B_SHA, kind=auto.RESTORE_KIND):
+    return auto.RESTORE_LOG_MARKER + json.dumps({
+        "kind": kind, "environment": "dev", "failed_candidate_sha": failed,
+        "run_id": str(run_id), "run_attempt": str(attempt), "live_release": live_release,
+        "scheduler_baseline_sha256": "e" * 64}, sort_keys=True, separators=(",", ":"))
+
+
+def attempt_logs(*lines, job=auto.DEPLOY_JOB):
+    """GitHub's attempt log archive: one ``<n>_<job name>.txt`` per job."""
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as zipped:
-        zipped.writestr(name, json.dumps({
-            "kind": kind, "environment": "dev", "failed_candidate_sha": failed,
-            "run_id": str(run_id), "run_attempt": str(attempt), "live_release": live_release,
-            "scheduler_baseline_sha256": "e" * 64}))
+        zipped.writestr("1_Validate release phase inputs.txt",
+                        "\ufeff2026-07-27T14:30:00.0000000Z validate\n")
+        zipped.writestr(f"{job}/system.txt", "2026-07-27T14:40:00.0000000Z system\n")
+        zipped.writestr(f"2_{job}.txt", "\ufeff" + "".join(
+            f"{stamp} {text}\n" for stamp, text in (
+                ("2026-07-27T14:56:00.1000000Z", "##[group]Run ./product_ops/deployment/deploy_cloud_run_waji.sh"),
+                ("2026-07-27T14:57:00.2000000Z",
+                 "##[group]Run uv run python -m delivery_toolchain.release.automatic_dev live-readback"),
+                *lines,
+                ("2026-07-27T14:57:06.9000000Z", "Live dev read-back: release proven."))))
     return data.getvalue()
 
 
-def b_failed_api(job, *, with_a=True, receipt=None, artifact=None):
+def readback_log(live_release, *, stamp=IN_STEP, **receipt):
+    return attempt_logs((stamp, receipt_line(live_release, **receipt)))
+
+
+def b_failed_api(job, *, with_a=True, receipt=None, logs=None, rerun=False, seen=None):
+    """Failed B (run 102) after deployed A; ``receipt`` is B attempt 1's log archive.
+
+    ``rerun`` makes B a run whose attempt 2 was re-run: GitHub then lists no
+    artifact of attempt 1 at all, while attempt 1's logs stay readable.
+    """
     runs, run_jobs, manifests = a_then_b_runs()
     run_jobs[(102, 1)] = job
+    if rerun:
+        runs[0] = {**runs[0], "run_attempt": 2}
+        run_jobs[(102, 2)] = [{"name": "Validate release phase inputs", "conclusion": "failure"},
+                              {"name": auto.DEPLOY_JOB, "conclusion": "skipped"}]
     if not with_a:
         runs = runs[:1]
-    readbacks = [] if receipt is None else [
-        {"id": 5000, "name": f"{auto.RESTORE_ARTIFACT}-1", "expired": False, **(artifact or {})}]
     base = fake_api(manifests[101], runs=runs, run_jobs=run_jobs, run_manifests=manifests,
-                    unproven={102}, run_artifacts={102: readbacks})
+                    unproven={102}, run_artifacts={102: []}, seen=seen)
+    archives = {1: receipt if receipt is not None else attempt_logs(), **(logs or {})}
     def read(path, **kwargs):
-        if path == "actions/artifacts/5000/zip":
-            return receipt
+        if path.startswith("actions/runs/102/attempts/") and path.endswith("/logs"):
+            if seen is not None:
+                seen.append(path)
+            archive = archives.get(int(path.split("/")[4]))
+            if isinstance(archive, Exception):
+                raise archive
+            assert kwargs.get("raw") is True and archive is not None, path
+            return archive
         return base(path, **kwargs)
     return read
 
@@ -828,6 +864,7 @@ def test_unproven_failed_live_step_fails_closed_for_recovery_and_dedup(
 
 
 def test_readback_step_success_without_published_receipt_fails_closed(monkeypatch, context):
+    # The step succeeded but its log holds no receipt line.
     monkeypatch.setattr(auto, "api", b_failed_api(b_deploy_job("failure", readback="success")))
     with pytest.raises(auto.Refused, match="no live read-back proves"):
         auto.previous_deployment()
@@ -837,7 +874,7 @@ def test_positively_proven_rollback_keeps_predecessor_and_deduplicates(
     monkeypatch, context, tmp_path
 ):
     base = b_failed_api(b_deploy_job("failure", readback="success"),
-                        receipt=readback_zip(A_SHA[:16]))
+                        receipt=readback_log(A_SHA[:16]))
     monkeypatch.setattr(auto, "api", base)
     found_manifest, found_run = auto.previous_deployment()
     assert found_run["id"] == 101
@@ -853,29 +890,122 @@ def test_positively_proven_rollback_keeps_predecessor_and_deduplicates(
     assert "proceed=false" in Path(context["GITHUB_OUTPUT"]).read_text()
 
 
-@pytest.mark.parametrize("receipt,artifact", [
-    (readback_zip(A_SHA[:16], run_id=999), None),
-    (readback_zip(A_SHA[:16], attempt=2), None),
-    (readback_zip(A_SHA[:16], failed=C_SHA), None),
-    (readback_zip(A_SHA[:16], kind="something-else"), None),
-    (readback_zip(A_SHA[:16], kind="dev-failed-live-step-readback-v1"), None),
-    (readback_zip(A_SHA[:16], name="../outside.json"), None),
-    (readback_zip(B_SHA[:16]), None),
-    (readback_zip("A" * 16), None),
-    (readback_zip(A_SHA[:16]), {"expired": True}),
-    (readback_zip(A_SHA[:16]), {"name": f"{auto.RESTORE_ARTIFACT}-2"}),
-], ids=["other-run", "other-attempt", "other-candidate", "wrong-kind", "old-uri-only-proof", "path-escape",
-        "candidate-still-live", "malformed-release", "expired", "other-attempt-artifact"])
-def test_readback_receipt_must_bind_this_failed_attempt(monkeypatch, context, receipt, artifact):
+def test_rerun_keeps_prior_attempt_readback_proof(monkeypatch, context, tmp_path):
+    """Run 47127386695: a rerun deleted attempt 1's read-back artifact.
+
+    Attempt 1's job log, which the rerun keeps, still proves A was restored, so
+    the rerun neither strands automatic dev releases nor needs the artifact.
+    """
+    seen = []
+    base = b_failed_api(b_deploy_job("failure", readback="success"),
+                        receipt=readback_log(A_SHA[:16]), rerun=True, seen=seen)
+    monkeypatch.setattr(auto, "api", base)
+    found_manifest, found_run = auto.previous_deployment()
+    assert found_run["id"] == 101
+    assert found_manifest["candidate_sha"] == A_SHA
+    assert "actions/runs/102/attempts/1/logs" in seen
+    assert not any(path.startswith("actions/runs/102/artifacts") for path in seen)
+
+    assert run_action(monkeypatch, base, "recovery", C_SHA, tmp_path) == 0
+    assert json.loads((tmp_path / "previous-release.json").read_text())["candidate_sha"] == A_SHA
+
+
+@pytest.mark.parametrize("receipt", [
+    readback_log(A_SHA[:16], run_id=999),
+    readback_log(A_SHA[:16], attempt=2),
+    readback_log(A_SHA[:16], failed=C_SHA),
+    readback_log(A_SHA[:16], kind="something-else"),
+    readback_log(A_SHA[:16], kind="dev-failed-live-step-readback-v1"),
+    readback_log(B_SHA[:16]),
+    readback_log("A" * 16),
+    attempt_logs((IN_STEP, auto.RESTORE_LOG_MARKER + "{not json")),
+    attempt_logs((IN_STEP, auto.RESTORE_LOG_MARKER + json.dumps(A_SHA[:16]))),
+    attempt_logs((IN_STEP, receipt_line(A_SHA[:16])[:-12])),
+    # Printed by the failed live step (or any step but the read-back) instead.
+    readback_log(A_SHA[:16], stamp="2026-07-27T14:56:59.9000000Z"),
+    readback_log(A_SHA[:16], stamp="2026-07-27T14:57:07.0000000Z"),
+    readback_log(A_SHA[:16], stamp="not-a-runner-stamp"),
+    # A second receipt line anywhere in the job log makes both ambiguous.
+    attempt_logs(("2026-07-27T14:56:30.0000000Z", receipt_line(A_SHA[:16])),
+                 (IN_STEP, receipt_line(A_SHA[:16]))),
+    attempt_logs((IN_STEP, receipt_line(A_SHA[:16])), (IN_STEP, receipt_line(A_SHA[:16]))),
+    attempt_logs((IN_STEP, "echo " + receipt_line(A_SHA[:16]))),
+    # Only the deploy job's own log is read.
+    attempt_logs((IN_STEP, receipt_line(A_SHA[:16])), job="Validate release phase inputs"),
+    attempt_logs(),
+], ids=["other-run", "other-attempt", "other-candidate", "wrong-kind", "old-uri-only-proof",
+        "candidate-still-live", "malformed-release", "not-json", "not-an-object", "truncated",
+        "before-readback-step", "after-readback-step", "unstamped", "earlier-forged-line",
+        "duplicate-line", "embedded-marker", "other-job-log", "missing"])
+def test_readback_receipt_must_bind_this_failed_attempt(monkeypatch, context, receipt):
     monkeypatch.setattr(auto, "api", b_failed_api(
-        b_deploy_job("failure", readback="success"), receipt=receipt, artifact=artifact))
+        b_deploy_job("failure", readback="success"), receipt=receipt, rerun=True))
     with pytest.raises(auto.Refused, match="no live read-back proves"):
+        auto.previous_deployment()
+
+
+def test_readback_from_another_attempt_never_proves_this_one(monkeypatch, context):
+    # Attempt 1 failed with a successful read-back but printed no receipt;
+    # attempt 2's log holds a receipt for attempt 2, which is not attempt 1's proof.
+    monkeypatch.setattr(auto, "api", b_failed_api(
+        b_deploy_job("failure", readback="success"), rerun=True,
+        logs={2: readback_log(A_SHA[:16], attempt=2)}))
+    with pytest.raises(auto.Refused, match="no live read-back proves"):
+        auto.previous_deployment()
+
+
+@pytest.mark.parametrize("change", [
+    {"started_at": None}, {"completed_at": "2026-07-27T14:56:00Z"}, "twice",
+], ids=["unstamped-step", "inverted-step", "step-reported-twice"])
+def test_readback_step_without_one_readable_window_proves_nothing(monkeypatch, context, change):
+    job = b_deploy_job("failure", readback="success")
+    step = next(s for s in job[0]["steps"] if s["name"] == auto.RESTORE_STEP)
+    if change == "twice":
+        job[0]["steps"].append(dict(step))
+    else:
+        step.update(change)
+    monkeypatch.setattr(auto, "api", b_failed_api(job, receipt=readback_log(A_SHA[:16])))
+    with pytest.raises(auto.Refused, match="no live read-back proves"):
+        auto.previous_deployment()
+
+
+def test_failed_readback_log_read_refuses_instead_of_inferring(monkeypatch, context, tmp_path):
+    base = b_failed_api(b_deploy_job("failure", readback="success"), rerun=True,
+                        logs={1: auto.Refused("GitHub read/dispatch failed")})
+    monkeypatch.setattr(auto, "api", base)
+    with pytest.raises(auto.Refused, match="GitHub read/dispatch failed"):
+        auto.previous_deployment()
+    for action, candidate in (("recovery", C_SHA), ("preflight", A_SHA)):
+        assert run_action(monkeypatch, base, action, candidate, tmp_path) == 1
+    assert not Path(context["GITHUB_OUTPUT"]).exists()
+
+
+def test_old_readback_logs_are_read_only_when_the_decision_needs_them(monkeypatch, context):
+    """Logs expire with retention; an attempt the decision never consults must not block."""
+    expired = {1: auto.Refused("GitHub read/dispatch failed")}
+    seen = []
+    # A was redeployed after B's failed attempt, so B's read-back cannot change
+    # the decision and its (expired) log is never read.
+    base = b_failed_api(b_deploy_job("failure", readback="success"), logs=expired, seen=seen)
+    def a_redeployed_later(path, **kwargs):
+        if path == "actions/runs/101/attempts/1/jobs?per_page=100":
+            return {"jobs": [{"name": auto.DEPLOY_JOB, "conclusion": "success",
+                              "completed_at": "2026-07-28T10:00:00Z"}]}
+        return base(path, **kwargs)
+    monkeypatch.setattr(auto, "api", a_redeployed_later)
+    found_manifest, found_run = auto.previous_deployment()
+    assert found_run["id"] == 101 and found_manifest["candidate_sha"] == A_SHA
+    assert not any(path.endswith("/logs") for path in seen)
+
+    # The same unreadable log refuses once B's read-back is the newest event.
+    monkeypatch.setattr(auto, "api", base)
+    with pytest.raises(auto.Refused, match="GitHub read/dispatch failed"):
         auto.previous_deployment()
 
 
 def test_readback_naming_an_unretained_release_refuses(monkeypatch, context):
     monkeypatch.setattr(auto, "api", b_failed_api(
-        b_deploy_job("failure", readback="success"), receipt=readback_zip("f" * 16)))
+        b_deploy_job("failure", readback="success"), receipt=readback_log("f" * 16)))
     with pytest.raises(auto.Refused, match="no retained successful deployment"):
         auto.previous_deployment()
 
@@ -894,7 +1024,7 @@ def test_live_step_that_never_started_keeps_predecessor(monkeypatch, context, jo
 @pytest.mark.parametrize("job,receipt", [
     (b_deploy_job("failure"), None),
     (b_deploy_job(None, status="in_progress"), None),
-    (b_deploy_job("failure", readback="success"), readback_zip(None)),
+    (b_deploy_job("failure", readback="success"), readback_log(None)),
 ], ids=["unproven", "interrupted", "proven-empty"])
 def test_failed_first_release_falls_through_to_fresh_absence_readback(
     monkeypatch, context, tmp_path, job, receipt
@@ -914,7 +1044,7 @@ def test_proven_empty_target_is_a_first_release_even_after_an_older_release(monk
     # The read-back observed an empty target, so a first release (re-proven by
     # the build/admission absence read-backs) is the true state, not stale A.
     monkeypatch.setattr(auto, "api", b_failed_api(
-        b_deploy_job("failure", readback="success"), receipt=readback_zip(None)))
+        b_deploy_job("failure", readback="success"), receipt=readback_log(None)))
     assert auto.previous_deployment() is None
 
 
@@ -1002,7 +1132,8 @@ def capture_baseline(tmp_path, *, triggers=None, env=None):
 
 
 @pytest.mark.parametrize("state", ["ENABLED", "PAUSED"])
-def test_live_readback_proves_restored_predecessor_and_round_trips(monkeypatch, context, tmp_path, state):
+def test_live_readback_proves_restored_predecessor_and_round_trips(monkeypatch, context, tmp_path,
+                                                                  capsys, state):
     services = {"api": described("api", [("rev-a", 100)]), "web": described("web", [("rev-a", 100)])}
     triggers = {name: scheduler_description(name, trigger_uri(base, A_SHA), state=state)
                 for name, base in (("scheduler-trigger", "scheduler"), ("worker-trigger", "worker"))}
@@ -1016,13 +1147,16 @@ def test_live_readback_proves_restored_predecessor_and_round_trips(monkeypatch, 
     assert payload["live_release"] == A_SHA[:16]
     assert payload["failed_candidate_sha"] == B_SHA
 
-    # The published receipt is exactly what history accepts as restoration.
-    data = io.BytesIO()
-    with zipfile.ZipFile(data, "w") as zipped:
-        zipped.writestr(auto.RESTORE_FILE, receipt.read_text())
+    # The line the step prints into its log is exactly what history accepts
+    # as restoration, even after a rerun deleted the uploaded artifact.
+    printed = [line for line in capsys.readouterr().out.splitlines()
+               if line.startswith(auto.RESTORE_LOG_MARKER)]
+    assert len(printed) == 1
+    assert json.loads(printed[0][len(auto.RESTORE_LOG_MARKER):]) == payload
     monkeypatch.setenv("GITHUB_RUN_ID", "200")
     monkeypatch.setattr(auto, "api", b_failed_api(
-        b_deploy_job("failure", readback="success"), receipt=data.getvalue()))
+        b_deploy_job("failure", readback="success"), rerun=True,
+        receipt=attempt_logs((IN_STEP, printed[0]))))
     assert auto.previous_deployment()[0]["candidate_sha"] == A_SHA
 
 
@@ -1044,7 +1178,7 @@ def test_live_readback_proves_restored_predecessor_and_round_trips(monkeypatch, 
 ], ids=["mixed-traffic", "candidate-serving", "api-web-split", "unpinned-latest",
         "untagged-revision", "partial-traffic", "half-absent", "scheduler-on-candidate",
         "worker-trigger-missing"])
-def test_live_readback_refuses_unproven_or_mixed_state(monkeypatch, context, tmp_path,
+def test_live_readback_refuses_unproven_or_mixed_state(monkeypatch, context, tmp_path, capsys,
                                                        services, triggers):
     baseline = capture_baseline(tmp_path)
     monkeypatch.setattr(auto, "gcloud_json", fake_gcloud(services, triggers=triggers))
@@ -1053,6 +1187,7 @@ def test_live_readback_refuses_unproven_or_mixed_state(monkeypatch, context, tmp
     receipt = tmp_path / auto.RESTORE_FILE
     assert auto.main(["live-readback", "--baseline", str(baseline), "--output", str(receipt)]) == 1
     assert not receipt.exists()
+    assert auto.RESTORE_LOG_MARKER not in capsys.readouterr().out
 
 
 def test_serving_release_reads_per_attempt_candidate_tags():
