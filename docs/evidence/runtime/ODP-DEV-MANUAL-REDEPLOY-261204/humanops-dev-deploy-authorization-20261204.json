@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-deploy-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "approved_by": "Human/Ops",
+  "approval_id": "HUMANOPS-DEV-ADMISSION-20261204A",
+  "lease_approval_id": "HUMANOPS-DEV-LEASE-20261204A",
+  "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+  "manifest_digest": "sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86",
+  "manifest_run_id": "47251274335",
+  "release_profile": "dev-admin",
+  "target_environment": "dev",
+  "action": "deploy",
+  "rollback_release": "odp-c149044f866b (manifest sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61, deployed by automatic run 47102588022)",
+  "approved_at": "2026-12-04T03:01:44Z",
+  "request_record": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-go-request.json",
+  "authorization_basis": {
+    "user_reply": "四項都核准",
+    "context": "Reply (AskUserQuestion in the Claude Code conversation) to an exact-tuple request naming candidate 408521c85b9e (merge commit of PR #1860, dev tip), build run 47251274335, dev-admin manifest sha256:28aae7de...bbd86, rollback odp-c149044f866b, and decisions D1 dev GO, D2 gate-4 dev-only deviation (H01 + 6 moderate / 1 HIGH ws 8.21.1 via happy-dom, production audit 0), D3 gate-0 on merge group CI 47237557769 with the disclosed push CI 47243621635 product-node flake and gate-1 on contract-review-408521c85b9e.json, D4 one short-lived Supervisor lease. Earlier the same day the owner decided dev goes first and may temporarily take the canonical registry slot held by the c5ace8df081b production GO, restoring it byte-identical afterwards.",
+    "verified_before_asking": "c5-saved-* sha256 equal the canonical working-tree registry/manifest (69c5b6c3.../88d66947...); build 47251274335 success for 408521c85b9e; merge group CI 47237557769 success; push CI 47243621635 failed only NetworkFindAreasWorkspace.route-gate (1 of 3932 tests); ws 8.21.1 is dev=true in package-lock with sole dependent happy-dom (dev=true); no production Runtime Release run in progress; origin/dev == 408521c85b9e.",
+    "approver": "owner 蔡尚志",
+    "interpretation": "Approval of only the exact tuple and scope stated. Transcribed by Claude; not an external identity-system signature."
+  },
+  "authorized_scope": {
+    "max_release_requests": 1,
+    "max_short_lived_supervisor_leases": 1,
+    "runtime_release_deploy_phases": 1,
+    "allowed_environment": "dev",
+    "may_run_dev_database_migrations": true,
+    "database_reset_stamp_delete": false,
+    "external_sources_enabled": false,
+    "staging_or_production_changes": false
+  },
+  "accepted_deviations": [
+    "H01: the external authoritative LGPL receipt is still missing and is not claimed as passed.",
+    "Dev-only npm dependencies: full lockfile audit reports 6 moderate + 1 HIGH (ws 8.21.1 via happy-dom, GHSA-37g9-w4hg-h9qr, fixed in 8.23.0), 0 critical; ws is dev=true and only reachable in the test runner. Production npm audit of build 47251274335 reports 0 findings."
+  ],
+  "deviation_scope": "this dev candidate only; review_by 2026-12-18; any later candidate or environment needs a fresh disposition",
+  "registry_slot": "Temporarily replaces the c5ace8df081b production GO binding; restore byte-identical to c5-saved-RELEASE_GATE_REGISTRY.json / c5-saved-RELEASE_MANIFEST.json after the deploy ends.",
+  "recorded_by": "Claude (interactive user-response transcription; no external identity signature claimed)",
+  "evidence": {
+    "exact_ci": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/candidate-ci-408521c85b9e.json",
+    "contract_review": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/contract-review-408521c85b9e.json",
+    "npm_audit": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/npm-audit-408521c85b9e.json",
+    "build_npm_audit": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/build-npm-audit-receipt-47251274335.json",
+    "build_workflow_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47251274335"
+  }
+}

@@ -19,10 +19,15 @@
     "stage": "candidate-built",
     "environment": "dev",
     "admission_target": "dev",
-    "decision": "no-go",
+    "decision": "go",
     "decision_owner": "Human/Ops",
     "decision_date": "2026-12-04",
-    "decision_note": "NO-GO until Human/Ops approves the exact tuple in docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-go-request.json: candidate 408521c85b9ecd80088414ea54bb57c5c1241b0a, dev-admin manifest sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86, Runtime Release dev build 47251274335, rollback to odp-c149044f866b, gate-4 dev-only npm deviation (6 moderate + 1 high ws via happy-dom; production audit 0) and H01. No approval, GO or lease is recorded here."
+    "decision_note": "GO for one dev deploy only under HUMANOPS-DEV-ADMISSION-20261204A: candidate 408521c85b9ecd80088414ea54bb57c5c1241b0a, dev-admin manifest sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86, Runtime Release dev build 47251274335, rollback to the live release odp-c149044f866b. Gate-0 passes on merge group CI 47237557769 (push CI 47243621635 product-node flake disclosed), gate-1 on the exact contract review; gate-4 is passed-with-deviation for the two disclosed deviations recorded on it. Dev DB migrations may run; external sources stay disabled; staging and production are out of scope. This authorizes one release request, one short-lived Supervisor lease (HUMANOPS-DEV-LEASE-20261204A) and one Runtime Release deploy phase. This binding temporarily replaces the c5ace8df081b production GO, which is restored byte-identical after the deploy.",
+    "human_signoff": {
+      "approver": "Human/Ops (owner 蔡尚志, interactive approval in the Claude Code conversation transcribed by Claude; not an external identity-system signature)",
+      "date": "2026-12-04",
+      "approval_id": "HUMANOPS-DEV-ADMISSION-20261204A"
+    }
   },
   "gates": [
     {
@@ -702,7 +707,7 @@
       "scope": "All production or sensitive releases: secret scanning, dependency and SAST findings, RBAC/ABAC enforcement, sensitive export and audit controls, IAM/infrastructure review, and OSS licence compliance.",
       "owner": "Claude",
       "reviewer": "Antigravity2",
-      "status": "blocked",
+      "status": "passed-with-deviation",
       "status_date": "2026-12-04",
       "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
       "stage": "candidate-built",
@@ -731,12 +736,31 @@
           "kind": "ci-check",
           "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/candidate-ci-408521c85b9e.json",
           "description": "product-security (secret scan, SAST, pip-audit) passed on the exact candidate in merge group 47237557769 and push 47243621635."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-deploy-authorization-20261204.json",
+          "description": "Owner exact-tuple dev deploy authorization with the disclosed deviations and scope limits."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/build-npm-audit-receipt-47251274335.json",
+          "description": "Production npm audit receipt of build 47251274335 (0 findings)."
         }
       ],
-      "receipts": [],
-      "blockers": [
-        "408521c85b9e needs a fresh Human/Ops disposition: the H01 LGPL receipt is still missing and the dev-only npm audit now reports 6 moderate + 1 HIGH (ws 8.21.1 via happy-dom, GHSA-37g9-w4hg-h9qr; production audit 0). The last accepted disposition (HUMANOPS-DEV-ADMISSION-20261117B, be095f9f4, 6 moderate / 0 high) expired 2026-12-01 and does not cover this candidate."
+      "receipts": [
+        {
+          "receipt_id": "gate-4-408521c85b9e-20261204",
+          "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+          "result": "pass",
+          "recorded_at": "2026-12-04T03:01:44Z",
+          "recorded_by": "Claude (exact-candidate build evidence reconciliation; Human/Ops disposition HUMANOPS-DEV-ADMISSION-20261204A)",
+          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-deploy-authorization-20261204.json",
+          "gate_name": "Security and Privacy Gate",
+          "summary": "product-security passed on 408521c85b9e in merge group CI 47237557769 and push CI 47243621635; Runtime Release dev build 47251274335 production npm audit reports 0 findings. The H01 and dev-only npm deviations (6 moderate + 1 high ws via happy-dom) remain disclosed and are accepted for this dev candidate only."
+        }
       ],
+      "blockers": [],
       "historical_receipts": [
         {
           "receipt_id": "gate-4-6140d0ef633c-20261002T130206Z",
@@ -767,7 +791,13 @@
           "summary": "product-security passed on be095f9f4 in push CI 44001410032 and merge group CI 43994081518; Runtime Release dev build 44008824347 ran secret scan, SAST, SBOM and signed image build and its production npm audit reports 0 findings. The H01 and dev-only npm deviations remain disclosed and are accepted for this dev candidate only.",
           "superseded_by_candidate": "a060115fb3a348fdcad7e5f40a66a7e5ea4a35fc"
         }
-      ]
+      ],
+      "deviation": {
+        "description": "For candidate 408521c85b9e entering dev only: (1) H01 - the external authoritative LGPL receipt is still missing and is not claimed as passed; (2) dev-only npm dependencies report 6 moderate, 1 high (ws 8.21.1 via happy-dom, GHSA-37g9-w4hg-h9qr), 0 critical (full lockfile audit) and are not reclassified. Production npm audit of the build is clean. Any later candidate or environment needs a fresh disposition.",
+        "approver": "Human/Ops (owner 蔡尚志, 2026-12-04, HUMANOPS-DEV-ADMISSION-20261204A in the Claude Code conversation; transcribed by Claude)",
+        "review_by": "2026-12-18",
+        "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-deploy-authorization-20261204.json"
+      }
     },
     {
       "id": "gate-5",
