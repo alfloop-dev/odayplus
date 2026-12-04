@@ -95,6 +95,10 @@ class ApprovalBlockedError(RuntimeError):
     """Raised when approval would violate hard PriceOps safety gates."""
 
 
+class StalePricePlanStateError(ValueError):
+    """Raised when a command targets an earlier version of a price plan."""
+
+
 def _gate_scope_snapshot(gate: ExplorationGate) -> dict[str, Any]:
     """Return the immutable scope fields bound into optimization metadata."""
     return {
@@ -468,14 +472,22 @@ class PriceOpsService:
         actor: str = "system",
         reason: str = "submitted for pilot approval",
         occurred_at: datetime | None = None,
+        correlation_id: str | None = None,
+        expected_status_history_count: int | None = None,
     ) -> PricingPlan:
         plan = self._require_plan(plan_id)
+        if expected_status_history_count is not None and (
+            plan.status is not PlanStatus.OPTIMIZED
+            or len(plan.status_history) != expected_status_history_count
+        ):
+            raise StalePricePlanStateError("review the current plan before submitting")
         return self._advance(
             plan,
             PlanStatus.PENDING_APPROVAL,
             actor=actor,
             reason=reason,
             occurred_at=occurred_at,
+            correlation_id=correlation_id,
         )
 
     def approval_actor_blockers(self, plan_id: str, actor_id: str, *, decision: str = "approved") -> list[str]:
@@ -565,6 +577,7 @@ class PriceOpsService:
         selected_scenario_id: str | None = None,
         occurred_at: datetime | None = None,
         idempotency_key: str | None = None,
+        expected_status_history_count: int | None = None,
     ) -> DecisionWritebackRecord:
         plan = self._require_plan(plan_id)
         normalized_decision = (
@@ -588,6 +601,9 @@ class PriceOpsService:
                     ):
                         raise ValueError("decision idempotency key conflicts with the original intent")
                     return existing
+
+        if expected_status_history_count is not None and len(plan.status_history) != expected_status_history_count:
+            raise StalePricePlanStateError("review the current plan before writing a decision")
 
         scenario = None
         if selected_scenario_id:
@@ -726,7 +742,9 @@ class PriceOpsService:
         )
         return PricingPlanComparison(
             plan_id=plan.plan_id,
+            tenant_id=plan.tenant_id,
             plan_status=plan.status,
+            status_history_count=len(plan.status_history),
             generated_at=optimization.optimized_at,
             items=tuple(comparison_items),
             total_current_gross_margin=total_current_gross_margin,
@@ -1105,5 +1123,6 @@ __all__ = [
     "MissingRollbackPlanError",
     "PlanNotFoundError",
     "PriceOpsService",
+    "StalePricePlanStateError",
     "normalize_approval_decision",
 ]

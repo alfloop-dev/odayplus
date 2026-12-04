@@ -152,7 +152,7 @@ raise RuntimeError('crash was not exercised')
         reopened.close()
 
 
-@pytest.mark.parametrize("command", ["simulate", "simulate-scenario", "decision-writeback", "approve"])
+@pytest.mark.parametrize("command", ["simulate", "simulate-scenario", "submit", "decision-writeback", "approve"])
 def test_failed_final_receipt_rolls_back_transition_aggregate_and_audit(database, monkeypatch, command):
     open_engine, _ = database
     engine = open_engine()
@@ -166,8 +166,13 @@ def test_failed_final_receipt_rolls_back_transition_aggregate_and_audit(database
         body = {"reason": "authored transition"}
         if command == "simulate-scenario":
             body = {"candidate_prices": {"new-item": 80}}
+        elif command == "submit":
+            body["expected_status_history_count"] = 2
+            headers.update({"If-Actor-Match": "durable-pricer", "If-Tenant-Match": "tenant-a"})
         elif command == "decision-writeback":
-            body.update(actor="forged", decision="scenario_selected", selected_scenario_id=scenario["scenario_id"])
+            body.update(actor="forged", decision="scenario_selected", selected_scenario_id=scenario["scenario_id"],
+                        expected_status_history_count=2)
+            headers.update({"If-Actor-Match": "durable-pricer", "If-Tenant-Match": "tenant-a"})
         elif command == "approve":
             assert client.post("/priceops/plans/durable-plan/submit", json=body).status_code == 200
             body.update(actor_id="forged", decision="approved")
@@ -391,3 +396,231 @@ def test_eight_requests_replay_one_approval_and_verify_full_audit_chain(canonica
     assert len(repository.list_approvals("durable-plan")) == 1
     assert len([e for e in audit.list_events() if e.event_type == "priceops.approved.v1"]) == 1
     assert audit.verify_chain().ok
+
+
+def test_versioned_submit_and_writeback_preconditions_replay_and_rollback(database):
+    from shared.api.idempotency import request_fingerprint
+
+    open_engine, _ = database
+    engine = open_engine()
+    try:
+        client, repository, audit = http_context(engine)
+        assert client.post("/priceops/plans", headers={"Idempotency-Key": "v-create"},
+                           json=proposal("versioned-plan")).status_code == 201
+        for suffix in ("simulate", "optimize"):
+            assert client.post(f"/priceops/plans/versioned-plan/{suffix}",
+                               json={"reason": "prepare versioned plan"}).status_code == 200
+        comparison = client.get("/priceops/plans/versioned-plan/comparison").json()
+        assert comparison["tenant_id"] == "tenant-a"
+        assert comparison["status_history_count"] == 2
+        assert comparison["command_permissions"] == {"submit": True, "simulate": True, "writeback": True}
+
+        # Stale submit and captured-principal mismatch roll back cleanly with zero side effects.
+        before_submit = effects(engine)
+        stale_submit = client.post(
+            "/priceops/plans/versioned-plan/submit",
+            headers={"Idempotency-Key": "stale-submit-key", "If-Actor-Match": "durable-pricer", "If-Tenant-Match": "tenant-a"},
+            json={"actor": "forged", "reason": "stale submit", "expected_status_history_count": 1},
+        )
+        assert stale_submit.status_code == 409
+        assert stale_submit.json()["detail"] == "PRICEOPS_SUBMIT_PLAN_STATE_CHANGED"
+        assert effects(engine) == before_submit and audit.verify_chain().ok
+
+        wrong_actor = client.post(
+            "/priceops/plans/versioned-plan/submit",
+            headers={"Idempotency-Key": "wrong-actor-submit", "If-Actor-Match": "other-pricer", "If-Tenant-Match": "tenant-a"},
+            json={"actor": "forged", "reason": "wrong actor", "expected_status_history_count": 2},
+        )
+        assert wrong_actor.status_code == 409
+        assert wrong_actor.json()["detail"] == "PRICEOPS_SUBMIT_ACTOR_CONTEXT_CHANGED"
+        assert effects(engine) == before_submit
+
+        # Unversioned scenario writeback preserves original receipt fingerprint without expected_status_history_count.
+        scen = client.post("/priceops/plans/versioned-plan/simulate-scenario",
+                           headers={"Idempotency-Key": "v-scen"}, json={"candidate_prices": {"new-item": 80}})
+        assert scen.status_code == 200, scen.text
+        legacy_wb_body = {
+            "actor": "forged", "decision": "scenario_selected",
+            "reason": "legacy unversioned writeback", "selected_scenario_id": scen.json()["scenario_id"],
+        }
+        legacy_wb = client.post("/priceops/plans/versioned-plan/decision-writeback",
+                                headers={"Idempotency-Key": "legacy-wb-key"}, json=legacy_wb_body)
+        assert legacy_wb.status_code == 200, legacy_wb.text
+        receipt_row = engine.query_one(
+            "SELECT payload_json FROM durable_jobs WHERE idempotency_key LIKE ?",
+            ("%:legacy-wb-key",),
+        )
+        receipt_payload = (
+            json.loads(receipt_row["payload_json"])
+            if isinstance(receipt_row["payload_json"], str)
+            else receipt_row["payload_json"]
+        )
+        expected_legacy_fp = request_fingerprint({
+            "actor": "durable-pricer", "decision": "scenario_selected",
+            "reason": "legacy unversioned writeback",
+            "selected_scenario_id": scen.json()["scenario_id"], "occurred_at": None,
+        })
+        assert receipt_payload["request_fingerprint"] == expected_legacy_fp
+
+        # Valid versioned submit + same-key replay + captured-principal mismatch before replay.
+        submit_headers = {
+            "Idempotency-Key": "v-submit-key",
+            "If-Actor-Match": "durable-pricer",
+            "If-Tenant-Match": "tenant-a",
+            "x-correlation-id": "corr-durable-submit",
+        }
+        submit_body = {"actor": "forged", "reason": "durable submit", "expected_status_history_count": 2}
+        submitted = client.post("/priceops/plans/versioned-plan/submit", headers=submit_headers, json=submit_body)
+        assert submitted.status_code == 200, submitted.text
+        assert submitted.json()["status"] == "pending_approval"
+        assert submitted.json()["status_history"][-1]["correlation_id"] == "corr-durable-submit"
+        submit_replay = client.post("/priceops/plans/versioned-plan/submit", headers=submit_headers, json=submit_body)
+        assert submit_replay.status_code == 200 and submit_replay.json()["idempotent_replay"] is True
+        assert submit_replay.json()["audit_event_id"] == submitted.json()["audit_event_id"]
+        denied_submit_replay = client.post(
+            "/priceops/plans/versioned-plan/submit",
+            headers={**submit_headers, "If-Tenant-Match": "tenant-b"},
+            json=submit_body,
+        )
+        assert denied_submit_replay.status_code == 409
+        assert denied_submit_replay.json()["detail"] == "PRICEOPS_SUBMIT_TENANT_CONTEXT_CHANGED"
+
+        # Stale decision writeback and creator self-approval leave zero side effects.
+        before_approve = effects(engine)
+        stale_wb = client.post(
+            "/priceops/plans/versioned-plan/decision-writeback",
+            headers={"x-subject-id": "independent-reviewer", "Idempotency-Key": "stale-wb-key",
+                     "If-Actor-Match": "independent-reviewer", "If-Tenant-Match": "tenant-a"},
+            json={"actor": "forged", "decision": "approved", "reason": "stale review", "expected_status_history_count": 2},
+        )
+        assert stale_wb.status_code == 409
+        assert stale_wb.json()["detail"] == "PRICEOPS_WRITEBACK_PLAN_STATE_CHANGED"
+        assert effects(engine) == before_approve and audit.verify_chain().ok
+
+        self_wb = client.post(
+            "/priceops/plans/versioned-plan/decision-writeback",
+            headers={"x-subject-id": "durable-pricer", "Idempotency-Key": "self-wb-key",
+                     "If-Actor-Match": "durable-pricer", "If-Tenant-Match": "tenant-a"},
+            json={"actor": "forged", "decision": "approved", "reason": "self approve", "expected_status_history_count": 3},
+        )
+        assert self_wb.status_code == 403
+        assert self_wb.json()["detail"]["code"] == "PRICEOPS_APPROVAL_SEPARATION_REQUIRED"
+        assert effects(engine) == before_approve
+
+        # Valid independent versioned writeback approval + replay + mismatch rejection before replay.
+        wb_headers = {
+            "x-subject-id": "independent-reviewer",
+            "Idempotency-Key": "v-approve-key",
+            "If-Actor-Match": "independent-reviewer",
+            "If-Tenant-Match": "tenant-a",
+        }
+        wb_body = {"actor": "forged", "decision": "approved", "reason": "independent durable approval",
+                   "expected_status_history_count": 3}
+        approved = client.post("/priceops/plans/versioned-plan/decision-writeback", headers=wb_headers, json=wb_body)
+        assert approved.status_code == 200, approved.text
+        assert repository.get_plan("versioned-plan").status.value == "approved_for_pilot"
+        wb_replay = client.post("/priceops/plans/versioned-plan/decision-writeback", headers=wb_headers, json=wb_body)
+        assert wb_replay.status_code == 200 and wb_replay.json()["idempotent_replay"] is True
+        assert wb_replay.json()["decision_id"] == approved.json()["decision_id"]
+        assert wb_replay.json()["audit_event_id"] == approved.json()["audit_event_id"]
+        denied_wb_replay = client.post(
+            "/priceops/plans/versioned-plan/decision-writeback",
+            headers={**wb_headers, "If-Actor-Match": "other-reviewer"},
+            json=wb_body,
+        )
+        assert denied_wb_replay.status_code == 409
+        assert denied_wb_replay.json()["detail"] == "PRICEOPS_WRITEBACK_ACTOR_CONTEXT_CHANGED"
+        assert len(repository.list_approvals("versioned-plan")) == 1
+        assert audit.verify_chain().ok
+    finally:
+        engine.close()
+
+
+def test_concurrent_versioned_writebacks_serialize_under_plan_lock(canonical_case, monkeypatch):
+    client, repository, audit, _, open_engine = canonical_case
+    approval_written, release_approval, second_started = Event(), Event(), Event()
+    original = repository.save_approval
+
+    def pause_after_write(record):
+        result = original(record)
+        approval_written.set()
+        assert release_approval.wait(10)
+        return result
+
+    monkeypatch.setattr(repository, "save_approval", pause_after_write)
+    first_headers = {
+        "x-subject-id": "independent-reviewer-a",
+        "x-tenant-id": TENANT,
+        "If-Actor-Match": "independent-reviewer-a",
+        "If-Tenant-Match": TENANT,
+        "Idempotency-Key": "locked-versioned-wb-1",
+    }
+    first_body = {
+        "actor": "forged", "decision": "approved", "reason": "first concurrent decision",
+        "expected_status_history_count": 3,
+    }
+    second_headers = {
+        "x-subject-id": "independent-reviewer-b",
+        "x-tenant-id": TENANT,
+        "If-Actor-Match": "independent-reviewer-b",
+        "If-Tenant-Match": TENANT,
+        "Idempotency-Key": "locked-versioned-wb-2",
+    }
+    second_body = {
+        "actor": "forged", "decision": "approved", "reason": "second concurrent decision",
+        "expected_status_history_count": 3,
+    }
+
+    other = open_engine()
+    other_client, _, _ = http_context(
+        other,
+        store_repository=DurableStoreRepository(other),
+        brand_repository=DurableBrandRepository(other),
+    )
+
+    def run_second():
+        second_started.set()
+        return other_client.post(
+            "/priceops/plans/durable-plan/decision-writeback",
+            headers=second_headers,
+            json=second_body,
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(
+                client.post,
+                "/priceops/plans/durable-plan/decision-writeback",
+                headers=first_headers,
+                json=first_body,
+            )
+            assert approval_written.wait(10)
+            second = pool.submit(run_second)
+            assert second_started.wait(10)
+            try:
+                with pytest.raises(TimeoutError):
+                    second.result(timeout=0.15)
+            finally:
+                release_approval.set()
+            first_response = first.result(timeout=10)
+            second_response = second.result(timeout=10)
+
+        assert first_response.status_code == 200, first_response.text
+        assert second_response.status_code == 409, second_response.text
+        assert second_response.json()["detail"] == "PRICEOPS_WRITEBACK_PLAN_STATE_CHANGED"
+        assert len(repository.list_approvals("durable-plan")) == 1
+        approved_writebacks = [d for d in repository.list_decision_writebacks("durable-plan") if d.decision == "approved"]
+        assert len(approved_writebacks) == 1
+        assert approved_writebacks[0].actor == "independent-reviewer-a"
+        approved_events = [
+            e for e in audit.list_events()
+            if e.event_type == "priceops.decision_written_back.v1" and e.action == "approved"
+        ]
+        assert len(approved_events) == 1
+        assert audit.verify_chain().ok
+        stray = other.query("SELECT job_id FROM durable_jobs WHERE idempotency_key LIKE ?",
+                            ("%:locked-versioned-wb-2",))
+        assert stray == []
+    finally:
+        release_approval.set()
+        other.close()

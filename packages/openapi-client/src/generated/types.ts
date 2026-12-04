@@ -2382,6 +2382,7 @@ export type PriceOpsApprovalPayload = {
 export type PriceOpsDecisionWritebackPayload = {
   actor: string;
   decision: string;
+  expected_status_history_count?: number | null;
   occurred_at?: string | null;
   reason: string;
   selected_scenario_id?: string | null;
@@ -2492,6 +2493,18 @@ export type PriceOpsPlanPayload = {
 export type PriceOpsScenarioSimulationPayload = {
   actor?: string;
   candidate_prices?: Record<string, number>;
+  occurred_at?: string | null;
+  reason?: string;
+};
+
+/** PriceOpsSubmitPayload */
+export type PriceOpsSubmitPayload = {
+  actor?: string;
+  expected_status_history_count?: number | null;
+  exploration_algorithm?: string;
+  exploration_gate_id?: string | null;
+  exploration_history?: unknown[][] | null;
+  exploration_seed?: number | null;
   occurred_at?: string | null;
   reason?: string;
 };

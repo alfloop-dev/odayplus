@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from apps.api.app.routes.priceops import create_priceops_router
 from modules.priceops.application import PriceOpsService
+from modules.priceops.application.pricing import StalePricePlanStateError
 from modules.priceops.domain import PriceConstraints, PricingPlanItem
 from modules.priceops.domain.pricing import PriceElasticityEstimate
 from modules.priceops.infrastructure import InMemoryPriceOpsRepository
@@ -102,7 +103,9 @@ def test_unrelated_item_and_read_only_roles(context):
     denied = client.post("/priceops/plans/plan-a/decision-writeback", headers=auth_headers(Role.MARKETING_MANAGER), json={"actor": "forged", "decision": "rejected", "reason": "review"})
     assert denied.status_code == 403
     comparison = client.get("/priceops/plans/plan-a/comparison").json()
-    assert comparison["command_permissions"] == {"simulate": True, "writeback": True}
+    assert comparison["tenant_id"] == "tenant-a"
+    assert comparison["status_history_count"] == 3
+    assert comparison["command_permissions"] == {"submit": True, "simulate": True, "writeback": True}
     assert comparison["actor_id"] == "verified-pricer"
 
 
@@ -246,3 +249,252 @@ def test_existing_plan_and_creation_cannot_ignore_restricted_axes_or_clearance(c
     assert client.post("/priceops/plans/plan-a/simulate-scenario", headers=scoped, json={"candidate_prices": {"item-plan-a": 80}}).status_code == 404
     assert client.post("/priceops/plans", headers=scoped, json=proposal()).status_code == 403
     assert service.repository.get_plan("new-plan") is None
+
+
+def _seed_optimized_plan(service: PriceOpsService, plan_id: str = "plan-opt", *, created_by: str = "plan-author"):
+    item = PricingPlanItem.create(
+        item_id=f"item-{plan_id}", store_id="store-a", machine_type="dryer",
+        baseline_demand=40,
+        elasticity=PriceElasticityEstimate(elasticity_value=-1, confidence=0.8,
+                                         applicable_min_price=60, applicable_max_price=100),
+        constraints=PriceConstraints(unit_cost=30, current_price=80),
+    )
+    plan = service.create_plan(tenant_id="tenant-a", items=(item,), correlation_id="seed-opt",
+                               plan_id=plan_id, created_by=created_by)
+    service.simulate(plan.plan_id)
+    service.optimize(plan.plan_id)
+    return service.repository.get_plan(plan.plan_id)
+
+
+def test_comparison_submit_capability_and_captured_principal_submit_flow(context):
+    client, service, audit, headers = context
+    _seed_optimized_plan(service, "plan-opt")
+
+    comparison = client.get("/priceops/plans/plan-opt/comparison")
+    assert comparison.status_code == 200, comparison.text
+    snapshot = comparison.json()
+    assert snapshot["tenant_id"] == "tenant-a"
+    assert snapshot["status_history_count"] == 2
+    assert snapshot["command_permissions"] == {"submit": True, "simulate": True, "writeback": True}
+
+    # Cross-role denial happens before captured-principal checks.
+    cross_role = client.post(
+        "/priceops/plans/plan-opt/submit",
+        headers={**auth_headers(Role.MARKETING_MANAGER, subject="marketer"), "x-tenant-id": "tenant-a",
+                 "If-Actor-Match": "other-actor", "If-Tenant-Match": "other-tenant"},
+        json={"actor": "forged", "reason": "cross role", "expected_status_history_count": 2},
+    )
+    assert cross_role.status_code == 403
+
+    # Strict nonnegative validation on expected_status_history_count.
+    for invalid in (-1, "2", 2.0, True):
+        bad = client.post(
+            "/priceops/plans/plan-opt/submit",
+            headers={"If-Actor-Match": "verified-pricer", "If-Tenant-Match": "tenant-a"},
+            json={"actor": "forged", "reason": "invalid version", "expected_status_history_count": invalid},
+        )
+        assert bad.status_code == 422, (invalid, bad.text)
+
+    # Malformed captured-principal precondition is rejected with 422.
+    malformed = client.post(
+        "/priceops/plans/plan-opt/submit",
+        headers={"If-Actor-Match": " verified-pricer ", "If-Tenant-Match": "tenant-a"},
+        json={"actor": "forged", "reason": "whitespace actor", "expected_status_history_count": 2},
+    )
+    assert malformed.status_code == 422
+    assert malformed.json()["detail"] == "PRICEOPS_SUBMIT_ACTOR_PRECONDITION_INVALID"
+
+    # Mismatched captured actor or tenant is rejected with 409 before transition.
+    for header, value, code in (
+        ("If-Actor-Match", "other-pricer", "PRICEOPS_SUBMIT_ACTOR_CONTEXT_CHANGED"),
+        ("If-Tenant-Match", "tenant-b", "PRICEOPS_SUBMIT_TENANT_CONTEXT_CHANGED"),
+    ):
+        mismatch = client.post(
+            "/priceops/plans/plan-opt/submit",
+            headers={"If-Actor-Match": "verified-pricer", "If-Tenant-Match": "tenant-a", header: value},
+            json={"actor": "forged", "reason": "stale context", "expected_status_history_count": 2},
+        )
+        assert mismatch.status_code == 409
+        assert mismatch.json()["detail"] == code
+        assert mismatch.json()["error"]["code"] == "conflict"
+
+    # Stale plan version is rejected with PriceOps-shaped 409 before transition or audit.
+    stale = client.post(
+        "/priceops/plans/plan-opt/submit",
+        headers={"If-Actor-Match": "verified-pricer", "If-Tenant-Match": "tenant-a"},
+        json={"actor": "forged", "reason": "stale count", "expected_status_history_count": 1},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == "PRICEOPS_SUBMIT_PLAN_STATE_CHANGED"
+    assert stale.json()["error"]["code"] == "conflict"
+    assert service.repository.get_plan("plan-opt").status.value == "optimized"
+    assert not [e for e in audit.list_events() if e.event_type == "priceops.submitted.v1"]
+
+    # Valid versioned submit succeeds with authenticated actor, correlation_id, and audit reason.
+    submit_headers = {
+        "If-Actor-Match": "verified-pricer",
+        "If-Tenant-Match": "tenant-a",
+        "Idempotency-Key": "submit-opt-1",
+        "x-correlation-id": "corr-submit-opt",
+    }
+    body = {"actor": "forged", "reason": "ready for pilot review", "expected_status_history_count": 2}
+    submitted = client.post("/priceops/plans/plan-opt/submit", headers=submit_headers, json=body)
+    assert submitted.status_code == 200, submitted.text
+    payload = submitted.json()
+    assert payload["status"] == "pending_approval"
+    assert len(payload["status_history"]) == 3
+    assert payload["status_history"][-1]["actor"] == "verified-pricer"
+    assert payload["status_history"][-1]["reason"] == "ready for pilot review"
+    assert payload["status_history"][-1]["correlation_id"] == "corr-submit-opt"
+    events = [e for e in audit.list_events() if e.event_type == "priceops.submitted.v1"]
+    assert len(events) == 1
+    assert events[0].actor == "verified-pricer"
+    assert events[0].metadata["reason"] == "ready for pilot review"
+
+    # Same-key replay succeeds when captured principal matches, even after plan advanced.
+    replay = client.post("/priceops/plans/plan-opt/submit", headers=submit_headers, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["idempotent_replay"] is True
+    assert replay.json()["audit_event_id"] == payload["audit_event_id"]
+    assert len([e for e in audit.list_events() if e.event_type == "priceops.submitted.v1"]) == 1
+
+    # Mismatched captured actor or tenant is rejected BEFORE replay.
+    for header, value, code in (
+        ("If-Actor-Match", "other-pricer", "PRICEOPS_SUBMIT_ACTOR_CONTEXT_CHANGED"),
+        ("If-Tenant-Match", "tenant-b", "PRICEOPS_SUBMIT_TENANT_CONTEXT_CHANGED"),
+    ):
+        denied_replay = client.post(
+            "/priceops/plans/plan-opt/submit",
+            headers={**submit_headers, header: value},
+            json=body,
+        )
+        assert denied_replay.status_code == 409
+        assert denied_replay.json()["detail"] == code
+
+    # New key targeting the old version returns 409 after plan advanced.
+    advanced = client.post(
+        "/priceops/plans/plan-opt/submit",
+        headers={**submit_headers, "Idempotency-Key": "submit-opt-2"},
+        json=body,
+    )
+    assert advanced.status_code == 409
+    assert advanced.json()["detail"] == "PRICEOPS_SUBMIT_PLAN_STATE_CHANGED"
+
+
+def test_captured_principal_versioned_writeback_replay_stale_and_separation(context):
+    client, service, audit, headers = context
+    _seed_optimized_plan(service, "plan-wb", created_by="plan-author")
+    service.submit_for_approval("plan-wb", actor="plan-author", reason="submit for review")
+
+    # Strict nonnegative validation on expected_status_history_count.
+    for invalid in (-1, "3", 3.0, False):
+        bad = client.post(
+            "/priceops/plans/plan-wb/decision-writeback",
+            headers={"If-Actor-Match": "verified-pricer", "If-Tenant-Match": "tenant-a"},
+            json={"actor": "forged", "decision": "approved", "reason": "bad", "expected_status_history_count": invalid},
+        )
+        assert bad.status_code == 422, (invalid, bad.text)
+
+    # Cross-role denial happens before captured-principal checks.
+    cross_role = client.post(
+        "/priceops/plans/plan-wb/decision-writeback",
+        headers={**auth_headers(Role.MARKETING_MANAGER, subject="marketer"), "x-tenant-id": "tenant-a",
+                 "If-Actor-Match": "other-actor"},
+        json={"actor": "forged", "decision": "approved", "reason": "cross role", "expected_status_history_count": 3},
+    )
+    assert cross_role.status_code == 403
+
+    # Independent approval separation is preserved when captured principal matches creator.
+    self_approve = client.post(
+        "/priceops/plans/plan-wb/decision-writeback",
+        headers={**headers, "x-subject-id": "plan-author",
+                 "If-Actor-Match": "plan-author", "If-Tenant-Match": "tenant-a"},
+        json={"actor": "forged", "decision": "approved", "reason": "self approve", "expected_status_history_count": 3},
+    )
+    assert self_approve.status_code == 403
+    assert self_approve.json()["detail"]["code"] == "PRICEOPS_APPROVAL_SEPARATION_REQUIRED"
+
+    # Mismatched captured actor or tenant is rejected before writeback or transition.
+    for header, value, code in (
+        ("If-Actor-Match", "other-pricer", "PRICEOPS_WRITEBACK_ACTOR_CONTEXT_CHANGED"),
+        ("If-Tenant-Match", "tenant-b", "PRICEOPS_WRITEBACK_TENANT_CONTEXT_CHANGED"),
+    ):
+        mismatch = client.post(
+            "/priceops/plans/plan-wb/decision-writeback",
+            headers={"If-Actor-Match": "verified-pricer", "If-Tenant-Match": "tenant-a", header: value},
+            json={"actor": "forged", "decision": "approved", "reason": "mismatch", "expected_status_history_count": 3},
+        )
+        assert mismatch.status_code == 409
+        assert mismatch.json()["detail"] == code
+
+    # Stale expected_status_history_count returns PriceOps-shaped 409 with no writeback or approval.
+    stale = client.post(
+        "/priceops/plans/plan-wb/decision-writeback",
+        headers={"If-Actor-Match": "verified-pricer", "If-Tenant-Match": "tenant-a"},
+        json={"actor": "forged", "decision": "approved", "reason": "stale", "expected_status_history_count": 2},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == "PRICEOPS_WRITEBACK_PLAN_STATE_CHANGED"
+    assert stale.json()["error"]["code"] == "conflict"
+    assert service.repository.list_approvals("plan-wb") == []
+    assert service.repository.list_decision_writebacks("plan-wb") == []
+
+    # Valid versioned writeback succeeds and transitions plan.
+    wb_headers = {
+        "If-Actor-Match": "verified-pricer",
+        "If-Tenant-Match": "tenant-a",
+        "Idempotency-Key": "wb-approve-1",
+    }
+    body = {"actor": "forged", "decision": "approved", "reason": "independent approval", "expected_status_history_count": 3}
+    first = client.post("/priceops/plans/plan-wb/decision-writeback", headers=wb_headers, json=body)
+    assert first.status_code == 200, first.text
+    payload = first.json()
+    assert payload["actor"] == "verified-pricer"
+    assert service.repository.get_plan("plan-wb").status.value == "approved_for_pilot"
+    assert len(service.repository.get_plan("plan-wb").status_history) == 4
+
+    # Same-key replay succeeds with matching captured principal after state advanced.
+    replay = client.post("/priceops/plans/plan-wb/decision-writeback", headers=wb_headers, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["idempotent_replay"] is True
+    assert replay.json()["decision_id"] == payload["decision_id"]
+    assert replay.json()["audit_event_id"] == payload["audit_event_id"]
+
+    # Mismatched captured actor or tenant is rejected BEFORE replay.
+    for header, value, code in (
+        ("If-Actor-Match", "other-pricer", "PRICEOPS_WRITEBACK_ACTOR_CONTEXT_CHANGED"),
+        ("If-Tenant-Match", "tenant-b", "PRICEOPS_WRITEBACK_TENANT_CONTEXT_CHANGED"),
+    ):
+        denied_replay = client.post(
+            "/priceops/plans/plan-wb/decision-writeback",
+            headers={**wb_headers, header: value},
+            json=body,
+        )
+        assert denied_replay.status_code == 409
+        assert denied_replay.json()["detail"] == code
+
+    # Direct service exact writeback replay still works after plan advanced, while new key hits stale error.
+    direct_replay = service.writeback_decision(
+        "plan-wb", actor="verified-pricer", decision="approved", reason="independent approval",
+        idempotency_key="wb-approve-1", expected_status_history_count=3,
+    )
+    assert direct_replay.decision_id == payload["decision_id"]
+    with pytest.raises(StalePricePlanStateError):
+        service.writeback_decision(
+            "plan-wb", actor="verified-pricer", decision="approved", reason="independent approval",
+            idempotency_key="wb-approve-new", expected_status_history_count=3,
+        )
+
+    # Unversioned callers preserve persisted receipt fingerprints (omitted == explicit None).
+    _seed_optimized_plan(service, "plan-legacy", created_by="plan-author")
+    legacy_key = {"Idempotency-Key": "legacy-submit-1"}
+    legacy_first = client.post("/priceops/plans/plan-legacy/submit", headers=legacy_key, json={"reason": "legacy submit"})
+    assert legacy_first.status_code == 200, legacy_first.text
+    legacy_replay = client.post(
+        "/priceops/plans/plan-legacy/submit",
+        headers=legacy_key,
+        json={"reason": "legacy submit", "expected_status_history_count": None},
+    )
+    assert legacy_replay.status_code == 200, legacy_replay.text
+    assert legacy_replay.json()["idempotent_replay"] is True
+    assert legacy_replay.json()["audit_event_id"] == legacy_first.json()["audit_event_id"]

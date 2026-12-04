@@ -44,6 +44,7 @@ else:
         authorize_exploration,
         normalize_approval_decision,
     )
+    from modules.priceops.application.pricing import StalePricePlanStateError
     from modules.priceops.domain import (
         ExplorationBudgetExceededError,
         ExplorationGate,
@@ -207,6 +208,10 @@ else:
         exploration_history: list[tuple[float, float]] | None = None
 
 
+    class PriceOpsSubmitPayload(PriceOpsActorPayload):
+        expected_status_history_count: int | None = Field(default=None, ge=0, strict=True)
+
+
     class PriceOpsScenarioSimulationPayload(BaseModel):
         candidate_prices: dict[str, float] = Field(default_factory=dict)
         actor: str = Field(default="system", min_length=1)
@@ -220,6 +225,7 @@ else:
         reason: str = Field(min_length=1)
         selected_scenario_id: str | None = None
         occurred_at: str | None = None
+        expected_status_history_count: int | None = Field(default=None, ge=0, strict=True)
 
 
     class PriceOpsApprovalPayload(BaseModel):
@@ -299,7 +305,11 @@ else:
         brand_repository: Any = None,
     ) -> APIRouter:
         from apps.api.app.routes._common import runtime_binding_guard
-        from apps.api.oday_api.security.dependencies import build_engine, require_permission
+        from apps.api.oday_api.security.dependencies import (
+            build_engine,
+            check_captured_principal,
+            require_permission,
+        )
         from shared.auth import Action, DataClassification
 
         production_required = production_execution_required(runtime_mode)
@@ -767,6 +777,7 @@ else:
             payload = _run_read(lambda: service.get_plan_comparison(plan_id))
             principal = request.state.operator_principal
             payload["command_permissions"] = {
+                "submit": rbac_allows(principal, "priceops", Action.CREATE),
                 "simulate": rbac_allows(principal, "priceops", Action.EXECUTE),
                 "writeback": rbac_allows(principal, "priceops", Action.APPROVE),
             }
@@ -837,6 +848,13 @@ else:
             request: Request,
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
+            principal = request.state.operator_principal
+            check_captured_principal(
+                request,
+                actor=principal.subject_id,
+                tenant=principal.tenant_id,
+                error_prefix="PRICEOPS_WRITEBACK",
+            )
             require_independent_approval(plan_id, body.decision, request)
             return _run(
                 lambda: service.writeback_decision(
@@ -847,6 +865,7 @@ else:
                     selected_scenario_id=body.selected_scenario_id,
                     occurred_at=_parse_time(body.occurred_at),
                     idempotency_key=idempotency_key,
+                    expected_status_history_count=body.expected_status_history_count,
                 ),
                 active_audit_log,
                 request,
@@ -891,16 +910,25 @@ else:
         @router.post("/plans/{plan_id}/submit", dependencies=[Depends(require_plan_permission(Action.CREATE))])
         def submit(
             plan_id: str,
-            body: PriceOpsActorPayload,
+            body: PriceOpsSubmitPayload,
             request: Request,
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
+            principal = request.state.operator_principal
+            check_captured_principal(
+                request,
+                actor=principal.subject_id,
+                tenant=principal.tenant_id,
+                error_prefix="PRICEOPS_SUBMIT",
+            )
             return _run(
                 lambda: service.submit_for_approval(
                     plan_id,
                     actor=body.actor,
                     reason=body.reason or "submitted for pilot approval",
                     occurred_at=_parse_time(body.occurred_at),
+                    correlation_id=request.state.correlation_id,
+                    expected_status_history_count=body.expected_status_history_count,
                 ),
                 active_audit_log,
                 request,
@@ -1453,6 +1481,12 @@ else:
                 )
             try:
                 result = action()
+            except StalePricePlanStateError as exc:
+                command = "SUBMIT" if isinstance(body, PriceOpsSubmitPayload) else "WRITEBACK"
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"PRICEOPS_{command}_PLAN_STATE_CHANGED",
+                ) from exc
             except PlanNotFoundError as exc:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
             except InvalidScenarioError as exc:
@@ -1490,13 +1524,16 @@ else:
                     detail=f"PriceOps plan transition failed; correlation_id={correlation_id}",
                 ) from exc
             payload = result.to_dict()
+            submission_metadata = {}
+            if event_type == "priceops.submitted.v1":
+                submission_metadata["reason"] = payload["status_history"][-1]["reason"]
             audit_event = _record_audit(
                 audit_log,
                 request,
                 event_type,
                 audit_action,
                 f"priceops/plans/{plan_id}",
-                {"plan_id": plan_id, **{
+                {"plan_id": plan_id, **submission_metadata, **{
                     key: payload.get("solver_metadata", {})[key]
                     for key in ("gate_id", "decision_policy_version_id", "exploration_decision_ids", "exploration_budget_consumed")
                     if key in payload.get("solver_metadata", {})
@@ -1514,6 +1551,10 @@ else:
         if command_store is None:
             return _execute()
 
+        command_payload = body.model_dump(mode="json") if hasattr(body, "model_dump") else body
+        if isinstance(body, (PriceOpsSubmitPayload, PriceOpsDecisionWritebackPayload)) and body.expected_status_history_count is None:
+            # Preserve original receipt fingerprints when older callers omit the precondition.
+            command_payload.pop("expected_status_history_count")
         try:
             outcome = command_store.run(
                 tenant_id=tenant_id or "__local__",
@@ -1528,7 +1569,7 @@ else:
                 # the operation, so the differing body is seen as the conflict
                 # it is.
                 scope=f"priceops:{event_type}:{plan_id}",
-                payload=body.model_dump(mode="json") if hasattr(body, "model_dump") else body,
+                payload=command_payload,
                 correlation_id=request.state.correlation_id,
                 operation=lambda _receipt_id: _execute(),
             )
