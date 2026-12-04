@@ -15,7 +15,9 @@ Cloud Run IAM still decides access.
 
 Env: RAW_DB_URL, CLOUD_SQL_INSTANCE, MLFLOW_ID_TOKEN, MLFLOW_TRACKING_URI,
 ODP_MLFLOW_CLOUD_RUN_AUDIENCE, ODP_MODEL_ARTIFACT_ROOT, ODP_RELEASE_COMMIT_SHA,
-ODP_MODEL_TRAINING_ACTOR, MODEL_VERSION. No secrets are printed.
+ODP_MODEL_TRAINING_ACTOR, MODEL_VERSIONS, MODEL (default forecastops; "all" is
+valid only for ACTION=inventory), ACTION (train|inventory|promote|state|cleanup).
+No secrets are printed.
 """
 
 from __future__ import annotations
@@ -55,7 +57,7 @@ def _promote(release) -> int:
     for item in [p for p in os.environ["PROMOTIONS"].split(";") if p.strip()]:
         parts = item.strip().split(":")
         version, approval = parts[0], parts[1]
-        argv = ["promote", "--model", "forecastops", "--version", version,
+        argv = ["promote", "--model", os.environ.get("MODEL", "forecastops"), "--version", version,
                 "--approval-file", approval]
         if len(parts) > 2 and parts[2]:
             argv += ["--rollback-target", parts[2]]
@@ -222,7 +224,8 @@ def main() -> int:
         print("RESULT: FAILED (model-ready views not ready)", flush=True)
         return 1
 
-    rc, out, err = _run("INVENTORY forecastops", release.main, ["inventory", "--model", "forecastops"])
+    model = os.environ.get("MODEL", "forecastops").strip() or "forecastops"
+    rc, out, err = _run(f"INVENTORY {model}", release.main, ["inventory", "--model", model])
     try:
         inv = json.loads(out)
         for m in inv.get("models", []):
@@ -230,6 +233,9 @@ def main() -> int:
     except ValueError:
         print(out[:2000], err[-2000:], flush=True)
 
+    if os.environ.get("ACTION", "train") == "inventory":
+        print("RESULT: OK (inventory only)" if rc == 0 else "RESULT: FAILED (inventory)", flush=True)
+        return 0 if rc == 0 else 1
     if os.environ.get("ACTION", "train") == "promote":
         return _promote(release)
 
@@ -239,12 +245,15 @@ def main() -> int:
     end = os.environ.get("TRAIN_END", "").strip() or datetime.now(UTC).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
-    versions = [v.strip() for v in os.environ["MODEL_VERSIONS"].split(",") if v.strip()]
+    versions = [v.strip() for v in os.environ.get("MODEL_VERSIONS", "").split(",") if v.strip()]
+    if not versions:
+        print("RESULT: FAILED (no MODEL_VERSIONS given for training)", flush=True)
+        return 1
     for version in versions:
         rc, out, err = _run(
-            f"TRAIN forecastops {version}",
+            f"TRAIN {model} {version}",
             release.main,
-            ["train", "--model", "forecastops", "--version", version,
+            ["train", "--model", model, "--version", version,
              "--start", start, "--end", end],
         )
         if rc != 0:

@@ -1,14 +1,34 @@
 name: seed-dev-forecast-train
 
-# Dev only: train the governed forecastops candidate (forecast_revenue_interval)
-# with the real trainer and register it in the dev MLflow. Does NOT promote:
-# a release alias needs a separately signed approval (approver != actor).
+# Dev only: train a governed model candidate (default forecastops) with the real
+# trainer and register it in the dev MLflow. Does NOT promote: a release alias
+# needs a separately signed approval (approver != actor).
+# A push of this file runs a read-only inventory; training only runs when
+# dispatched with action=train.
 on:
   push:
     branches: [seed-dev-data-backfill]
     paths:
       - .github/workflows/seed-dev-forecast-train.yml
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      action:
+        description: inventory (read-only) or train
+        default: inventory
+        type: choice
+        options: [inventory, train]
+      model:
+        description: MODEL_SPECS key (forecastops, sitescore, heatzone, avm, ...); "all" for inventory
+        default: all
+      versions:
+        description: comma-separated model versions to register (train only)
+        default: ''
+      train_start:
+        description: training window start (train only)
+        default: '2025-10-13T00:00:00Z'
+      train_end:
+        description: training window end (train only)
+        default: '2026-01-14T00:00:00Z'
 
 permissions:
   contents: read
@@ -27,10 +47,12 @@ jobs:
       ODP_MLFLOW_CLOUD_RUN_AUDIENCE: ${{ vars.ODP_MLFLOW_CLOUD_RUN_AUDIENCE }}
       ODP_MODEL_ARTIFACT_ROOT: gs://odayplus-runtime-20260825-model-artifacts/dev-model-releases
       ODP_RELEASE_COMMIT_SHA: ${{ github.sha }}
-      ODP_MODEL_TRAINING_ACTOR: github-actions:dev-forecast-train
-      MODEL_VERSIONS: dev-forecast-20261115-1,dev-forecast-20261115-2
-      TRAIN_START: '2025-10-13T00:00:00Z'
-      TRAIN_END: '2026-01-14T00:00:00Z'
+      ODP_MODEL_TRAINING_ACTOR: github-actions:dev-model-train
+      ACTION: ${{ inputs.action || 'inventory' }}
+      MODEL: ${{ inputs.model || 'all' }}
+      MODEL_VERSIONS: ${{ inputs.versions }}
+      TRAIN_START: ${{ inputs.train_start || '2025-10-13T00:00:00Z' }}
+      TRAIN_END: ${{ inputs.train_end || '2026-01-14T00:00:00Z' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -76,7 +98,7 @@ jobs:
             sleep 1
           done
 
-      - name: Train and register forecastops candidate (no promotion)
+      - name: Inventory or train and register the model candidate (no promotion)
         env:
           MLFLOW_ID_TOKEN: ${{ steps.auth.outputs.id_token }}
         run: |
