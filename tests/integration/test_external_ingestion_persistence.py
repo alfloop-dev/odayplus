@@ -10,6 +10,7 @@ Acceptance covered:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -516,3 +517,312 @@ def test_per_request_resolver_failure_and_rotation() -> None:
         )
 
     assert len(calls) == 2
+
+
+# -- Governance Data Quality summary readback, isolation, RBAC & bounds -------
+
+_FORBIDDEN_SUMMARY_KEYS = {
+    "message",
+    "alerts",
+    "audit_events",
+    "lineage",
+    "quarantine",
+    "raw_snapshot_id",
+    "canonical_snapshot_id",
+    "source_snapshot_id",
+    "source_snapshot_ids",
+    "idempotency_key",
+    "api_idempotency_key",
+    "run_id",
+    "tenant_id",
+    "correlation_id",
+    "source_record_id",
+    "canonical_target",
+    "issues",
+}
+
+
+def test_durable_persisted_refusal_summary_omits_sensitive_evidence_and_preserves_full_caller(
+    tmp_path,
+) -> None:
+    db_path = str(tmp_path / "dq-refusal.sqlite3")
+    bundle = _durable_bundle(db_path)
+    try:
+        disabled_service = ExternalIngestionService(
+            store=bundle.ingestion_run_store,
+            ingestion_run_store_for_tenant=bundle.ingestion_run_store_for_tenant,
+            state_store=bundle.external_fetch_state_store,
+            audit_log=bundle.audit_log,
+            env={"ODP_EXTERNAL_PROVIDER_MODE": "disabled"},
+        )
+        outcome = disabled_service.ingest(
+            provider_id="listing.partner_feed",
+            schedule_id="governance-dq-probe",
+            trigger="scheduled",
+            window_start=datetime(2026, 6, 28, 8, 0, tzinfo=UTC),
+            window_end=datetime(2026, 6, 28, 9, 0, tzinfo=UTC),
+            correlation_id="corr-dq-refusal-001",
+            tenant_id="tenant-a",
+        )
+        assert outcome.created is True
+        assert outcome.record.status == "FAILED"
+        assert outcome.record.data_status == "BLOCKED"
+        assert outcome.record.quarantined_count == 0
+        run_id = outcome.record.run_id
+    finally:
+        bundle.engine.close()
+
+    reopened = _durable_bundle(db_path)
+    try:
+        client = TestClient(create_app(persistence=reopened))
+
+        summary_runs = client.get(
+            "/api/v1/external-data/ingestion-runs?limit=25&summary=true",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert summary_runs.status_code == 200, summary_runs.text
+        runs_body = summary_runs.json()
+        assert runs_body["count"] == 1
+        item = runs_body["items"][0]
+        assert item["provider_id"] == "listing.partner_feed"
+        assert item["status"] == "FAILED"
+        assert item["data_status"] == "BLOCKED"
+        assert item["completed_at"] == "2026-06-28T09:00:00+00:00"
+        assert item["accepted_count"] == 0
+        assert item["quarantined_count"] == 0
+        assert item["total_count"] == 0
+        assert item["reason_codes"] == ["provider_mode_disabled"]
+        assert item["quarantine_reason_codes"] == []
+        assert _FORBIDDEN_SUMMARY_KEYS.isdisjoint(item.keys())
+        assert "ExternalFetchProviderConfigurationError" not in summary_runs.text
+
+        # Source refusal with zero quarantined rows keeps quarantine summary empty.
+        summary_q = client.get(
+            "/api/v1/external-data/quarantine?limit=50&summary=true",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert summary_q.status_code == 200, summary_q.text
+        assert summary_q.json() == {"items": [], "count": 0, "history_complete": True}
+
+        # Existing full caller keeps the complete controlled evidence record.
+        full_runs = client.get(
+            "/api/v1/external-data/ingestion-runs?limit=100",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert full_runs.status_code == 200
+        assert full_runs.json()["count"] == 1
+        assert full_runs.json()["items"][0]["run_id"] == run_id
+        assert full_runs.json()["items"][0]["alerts"][0]["reason_code"] == "provider_mode_disabled"
+    finally:
+        reopened.engine.close()
+
+
+def test_durable_persisted_quarantine_summary_strips_record_ids_and_free_text(tmp_path) -> None:
+    db_path = str(tmp_path / "dq-quarantine.sqlite3")
+    bundle = _durable_bundle(db_path)
+    try:
+        dup_service = ExternalIngestionService(
+            store=bundle.ingestion_run_store,
+            ingestion_run_store_for_tenant=bundle.ingestion_run_store_for_tenant,
+            state_store=bundle.external_fetch_state_store,
+            audit_log=bundle.audit_log,
+            provider_factories={
+                "listing.partner_feed": lambda: ListingPartnerFeedProvider(
+                    mode="fixture", replay_fixture_path=_DUP_FIXTURE
+                )
+            },
+        )
+        outcome = dup_service.ingest(
+            provider_id="listing.partner_feed",
+            schedule_id="manual",
+            window_start=datetime(2026, 6, 28, 8, 0, tzinfo=UTC),
+            window_end=datetime(2026, 6, 28, 9, 0, tzinfo=UTC),
+            tenant_id="tenant-a",
+        )
+        assert outcome.record.quarantined_count == 1
+        source_record_id = outcome.record.quarantine[0].source_record_id
+        assert source_record_id
+    finally:
+        bundle.engine.close()
+
+    reopened = _durable_bundle(db_path)
+    try:
+        client = TestClient(create_app(persistence=reopened))
+
+        summary_runs = client.get(
+            "/api/v1/external-data/ingestion-runs?limit=25&summary=true",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert summary_runs.status_code == 200
+        run_item = summary_runs.json()["items"][0]
+        assert run_item["provider_id"] == "listing.partner_feed"
+        assert run_item["accepted_count"] == 1
+        assert run_item["quarantined_count"] == 1
+        assert run_item["total_count"] == 2
+        assert run_item["quarantine_reason_codes"] == ["duplicate_idempotency_key"]
+        assert _FORBIDDEN_SUMMARY_KEYS.isdisjoint(run_item.keys())
+        assert source_record_id not in summary_runs.text
+
+        summary_q = client.get(
+            "/api/v1/external-data/quarantine?limit=50&summary=true",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert summary_q.status_code == 200
+        q_body = summary_q.json()
+        assert q_body["count"] == 1
+        q_item = q_body["items"][0]
+        assert q_item["provider_id"] == "listing.partner_feed"
+        assert q_item["recorded_at"] == "2026-06-28T09:00:00+00:00"
+        assert q_item["quarantine_reasons"] == ["duplicate_idempotency_key"]
+        assert _FORBIDDEN_SUMMARY_KEYS.isdisjoint(q_item.keys())
+        assert source_record_id not in summary_q.text
+
+        # Existing full quarantine caller keeps row-level evidence intact.
+        full_q = client.get(
+            "/api/v1/external-data/quarantine",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert full_q.status_code == 200
+        assert full_q.json()["count"] == 1
+        assert full_q.json()["items"][0]["source_record_id"] == source_record_id
+    finally:
+        reopened.engine.close()
+
+
+def test_external_data_readback_enforces_rbac_tenant_isolation_empty_and_limits(tmp_path) -> None:
+    db_path = str(tmp_path / "dq-boundaries.sqlite3")
+    bundle = _durable_bundle(db_path)
+    try:
+        dup_service = ExternalIngestionService(
+            store=bundle.ingestion_run_store,
+            ingestion_run_store_for_tenant=bundle.ingestion_run_store_for_tenant,
+            state_store=bundle.external_fetch_state_store,
+            audit_log=bundle.audit_log,
+            provider_factories={
+                "listing.partner_feed": lambda: ListingPartnerFeedProvider(
+                    mode="fixture", replay_fixture_path=_DUP_FIXTURE
+                )
+            },
+        )
+        first = dup_service.ingest(
+            provider_id="listing.partner_feed",
+            window_start=datetime(2026, 6, 28, 7, 0, tzinfo=UTC),
+            window_end=datetime(2026, 6, 28, 8, 0, tzinfo=UTC),
+            tenant_id="tenant-a",
+        )
+        second = dup_service.ingest(
+            provider_id="listing.partner_feed",
+            window_start=datetime(2026, 6, 28, 8, 0, tzinfo=UTC),
+            window_end=datetime(2026, 6, 28, 9, 0, tzinfo=UTC),
+            tenant_id="tenant-a",
+        )
+
+        client = TestClient(create_app(persistence=bundle))
+
+        # 1. Roles with operator_console:VIEW but without integration:VIEW get 403.
+        for role in ("operations_manager", "auditor"):
+            underprivileged = {
+                "x-subject-id": f"user-{role}",
+                "x-roles": role,
+                "x-tenant-id": "tenant-a",
+            }
+            assert (
+                client.get(
+                    "/api/v1/external-data/ingestion-runs?summary=true",
+                    headers=underprivileged,
+                ).status_code
+                == 403
+            )
+            assert (
+                client.get(
+                    "/api/v1/external-data/quarantine?summary=true",
+                    headers=underprivileged,
+                ).status_code
+                == 403
+            )
+
+        # 2. Foreign tenant sees a true empty list and 404 on direct run lookup.
+        tenant_b_headers = {**EXTERNAL_DATA_HEADERS, "x-tenant-id": "tenant-b"}
+        assert client.get(
+            "/api/v1/external-data/ingestion-runs?summary=true",
+            headers=tenant_b_headers,
+        ).json() == {"items": [], "count": 0, "history_complete": True}
+        assert client.get(
+            "/api/v1/external-data/quarantine?summary=true",
+            headers=tenant_b_headers,
+        ).json() == {"items": [], "count": 0, "history_complete": True}
+        assert (
+            client.get(
+                f"/api/v1/external-data/ingestion-runs/{first.record.run_id}",
+                headers=tenant_b_headers,
+            ).status_code
+            == 404
+        )
+
+        # 3. Bounded limit enforcement on both endpoints.
+        bounded_runs = client.get(
+            "/api/v1/external-data/ingestion-runs?limit=1&summary=true",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert bounded_runs.status_code == 200
+        assert bounded_runs.json()["count"] == 1
+        assert bounded_runs.json()["items"][0]["completed_at"] == second.record.completed_at.isoformat()
+
+        bounded_q = client.get(
+            "/api/v1/external-data/quarantine?limit=1&summary=true",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert bounded_q.status_code == 200
+        assert bounded_q.json()["count"] == 1
+
+        assert client.get(
+            "/api/v1/external-data/ingestion-runs?limit=0&summary=true",
+            headers=EXTERNAL_DATA_HEADERS,
+        ).json() == {"items": [], "count": 0, "history_complete": False}
+        assert client.get(
+            "/api/v1/external-data/quarantine?limit=0&summary=true",
+            headers=EXTERNAL_DATA_HEADERS,
+        ).json() == {"items": [], "count": 0, "history_complete": False}
+
+        for invalid_limit in (-1, 101):
+            assert (
+                client.get(
+                    f"/api/v1/external-data/ingestion-runs?summary=true&limit={invalid_limit}",
+                    headers=EXTERNAL_DATA_HEADERS,
+                ).status_code
+                == 422
+            )
+            assert (
+                client.get(
+                    f"/api/v1/external-data/quarantine?summary=true&limit={invalid_limit}",
+                    headers=EXTERNAL_DATA_HEADERS,
+                ).status_code
+                == 422
+            )
+
+        # Existing callers can read complete records with explicit full limits.
+        assert first.record.quarantined_count == second.record.quarantined_count == 1
+        tenant_store = bundle.ingestion_run_store_for_tenant("tenant-a")
+        for ordinal in range(99):
+            tenant_store.save(
+                replace(
+                    first.record,
+                    run_id=f"compatibility-fixture-{ordinal}",
+                    idempotency_key=f"compatibility-window-{ordinal}",
+                )
+            )
+        for full_limit in (-1, 101):
+            full_runs = client.get(
+                f"/api/v1/external-data/ingestion-runs?limit={full_limit}",
+                headers=EXTERNAL_DATA_HEADERS,
+            )
+            assert full_runs.status_code == 200
+            assert full_runs.json()["count"] == 101
+        full_quarantine = client.get(
+            "/api/v1/external-data/quarantine",
+            headers=EXTERNAL_DATA_HEADERS,
+        )
+        assert full_quarantine.status_code == 200
+        assert full_quarantine.json()["count"] == 101
+    finally:
+        bundle.engine.close()
