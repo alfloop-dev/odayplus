@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "record_kind": "automatic-dev-preflight-readonly",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude2",
+  "phase": "before manual deploy (baseline)",
+  "window_utc": "2026-12-04T02:44:03Z..2026-12-04T02:49:49Z",
+  "entry_point": "delivery_toolchain.release.automatic_dev.previous_deployment() at 408521c85b9e, GITHUB_REPOSITORY=alfloop-dev/odayplus, gh api GETs only",
+  "outcome": "refused",
+  "message": "Latest dev deploy (run 47127386695 attempt 1) started its live step and did not succeed, and no live read-back proves the previous release was restored; the live release is unknown, so no predecessor is selected and nothing is reported as already deployed. Read back the dev Cloud Run traffic and scheduler targets, then run a signed manual dev deploy with an explicit rollback manifest for what is live.",
+  "expected_after_manual_deploy": "previous_deployment() selects the successful signed manual dev deploy (newest completed dev deploy) instead of refusing on 47127386695 attempt 1.",
+  "effects": "read-only"
+}
