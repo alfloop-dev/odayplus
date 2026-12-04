@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-dev-go-and-lease-request-unapproved",
+  "status": "requested",
+  "is_approval": false,
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "requested_by": "Claude2 (owner of the task; not an approver)",
+  "approver_required": "Human/Ops = project owner 蔡尚志. No field here is an approval; approved_by/approval_id/nonce are intentionally absent.",
+  "exact_tuple": {
+    "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+    "contains_pr_1860": "408521c85b9e is the merge commit of PR #1860 and origin/dev tip at build time",
+    "release_id": "odp-408521c85b9e",
+    "manifest_digest": "sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86",
+    "manifest_run_id": "47251274335",
+    "release_profile": "dev-admin",
+    "target_environment": "dev",
+    "action": "deploy",
+    "rollback_release": "odp-c149044f866b (manifest sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61, deployed by automatic run 47102588022); embedded in the built manifest",
+    "live_now": "odp-c149044f866b, read back 2026-12-04T02:23:11Z (dev-live-readback-20261204T0223Z.json); must be re-read right before the lease request"
+  },
+  "decisions_needed": [
+    {
+      "id": "D1-dev-go",
+      "what": "registry release.decision go (admission_target dev) for exactly the tuple above, one Runtime Release deploy phase, dev DB migrations allowed (additive Alembic 0031/0032), external sources stay disabled, no staging/production change."
+    },
+    {
+      "id": "D2-gate-4-disposition",
+      "what": "gate-4 passed-with-deviation for this dev candidate only, accepting: (a) H01 external LGPL receipt still missing; (b) dev-only npm audit 6 moderate + 1 HIGH (ws 8.21.1 via happy-dom test environment, GHSA-37g9-w4hg-h9qr; production audit of build 47251274335 = 0). The high is new compared with the expired be095f9f4 disposition (6 moderate / 0 high).",
+      "evidence": ["npm-audit-408521c85b9e.json", "build-npm-audit-receipt-47251274335.json", "candidate-ci-408521c85b9e.json"]
+    },
+    {
+      "id": "D3-gate-0-1-acceptance",
+      "what": "accept gate-0 on merge group CI 47237557769 (all lanes green) with the disclosed push CI 47243621635 product-node focus flake, and gate-1 on contract-review-408521c85b9e.json (no breaking change)."
+    },
+    {
+      "id": "D4-lease",
+      "what": "one short-lived Supervisor release lease: release_lease_request on ODP-DEV-MANUAL-REDEPLOY-261204 with kind runtime_release_deploy, status approved, approved_by Human/Ops, a new approval_id and nonce, approved_at/expires_at, and the exact tuple fields above (candidate_sha, manifest_digest, target_environment dev, action deploy, manifest_run_id 47251274335)."
+    }
+  ],
+  "already_prepared_on_task_branch": {
+    "docs/evidence/gates/RELEASE_MANIFEST.json": "byte-identical copy of the build artifact member (sha256 885a842b...)",
+    "docs/evidence/gates/RELEASE_GATE_REGISTRY.json": "rebound to 408521c85b9e: gate-0 and gate-1 passed with receipts; gate-4 blocked pending D2; decision no-go pending D1; candidate_rebind.build_run 47251274335. check_release_gate_registry.py passes. A temp-copy simulation with only D1 and D2 applied gives registry_admission_errors(dev) == [] and the issuer's _exact_binding_errors/_build_run_binding_errors == [] for the tuple above."
+  },
+  "sequence_after_approval": [
+    "1. Approver's session records the approval file and flips release.decision/human_signoff and gate-4 (status, deviation, receipt) on this branch; no worker writes them.",
+    "2. The evidence-only PR lands on dev (dev stays an evidence-only descendant of 408521c85b9e; any product commit landing first supersedes this candidate and needs a new build).",
+    "3. The canonical status-root working tree (/home/lupin/odayplus) gets the merged RELEASE_GATE_REGISTRY.json and RELEASE_MANIFEST.json, because the Supervisor issuer reads them from there.",
+    "4. Task back to in_progress with no waiting_for; re-read live dev; Human/Ops registers the lease request (D4); Supervisor signs and dispatches the deploy phase.",
+    "5. After the deploy ends (success or proven restore): restore both canonical files byte-identical to c5-saved-*.json (sha256 69c5b6c3... / 88d66947...) on dev and in the canonical working tree, and re-run automatic_dev.previous_deployment() read-only."
+  ],
+  "c5_slot": {
+    "saved": ["c5-saved-RELEASE_GATE_REGISTRY.json sha256 69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89", "c5-saved-RELEASE_MANIFEST.json sha256 88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7"],
+    "production_runs_in_progress_at_record_time": "none (latest Runtime Release production run 47246290903 completed/failure at 2026-12-04T01:46Z; ODP-PROD-DEPLOY-9DE70F949-002's request expired 2026-11-29 for a candidate no longer bound)"
+  }
+}

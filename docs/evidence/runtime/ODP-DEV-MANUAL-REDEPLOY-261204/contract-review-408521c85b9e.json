@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "record_kind": "exact-candidate-contract-review",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "gate": "gate-1",
+  "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+  "baseline_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+  "baseline_reason": "c149044f866b is the release live on dev (automatic deploy run 47102588022; re-read live at 2026-12-04T02:23:11Z, see dev-live-readback-20261204T0223Z.json). The review covers exactly what this deploy changes.",
+  "result": "pass",
+  "recorded_at": "2026-12-04T02:28:13Z",
+  "recorded_by": "Claude2 (exact-candidate contract diff review; owner of the Human/Ops acceptance of this receipt is the project owner)",
+  "range": {
+    "commits": 60,
+    "first_parent_merges": 12,
+    "files_changed": 77,
+    "merged_prs": [1848, 1849, 1850, 1853, 1852, 1854, 1846, 1803, 1858, 1859, 1804, 1860]
+  },
+  "checks": {
+    "openapi": {
+      "artifact": "packages/openapi-client/openapi.json",
+      "method": "python3 -I docs/evidence/runtime/ODP-DEV-ADMISSION-BE095F9F4-001/openapi_breaking_diff.py.txt <baseline openapi> <candidate openapi>",
+      "baseline_sha256": "1bb5d2192636fdec35490d072f2bd2d956ce814f922773819feca0c5d774726a",
+      "candidate_sha256": "1bb5d2192636fdec35490d072f2bd2d956ce814f922773819feca0c5d774726a",
+      "output": [
+        "ops a 403 b 403 removed 0 added 0",
+        "ISSUES 0"
+      ],
+      "finding": "byte-identical OpenAPI document; no API contract change in the range"
+    },
+    "events": {
+      "finding": "no AsyncAPI, event schema or model_ready/feature schema files changed in the range"
+    },
+    "data_contracts": {
+      "changed": [
+        "infra/db/migrations/000038_store_format_conversions.sql (+ _sqlite twin) via Alembic 0031 (down_revision 0030)",
+        "infra/db/migrations/000039_core_store_leases.sql (+ _sqlite twin) via Alembic 0032 (down_revision 0031)"
+      ],
+      "finding": "additive only: CREATE TABLE IF NOT EXISTS core.store_format_conversions (PR #1803), core.store_leases and expansion.candidate_site_lease_terms (PR #1804) plus their indexes; no ALTER or DROP of existing objects, no backfill. Each revision has a downgrade that drops only its own new tables. The rollback release c149044f866b does not read these tables and the runtime has no Alembic-head equality check (only product_ops/deployment/staging_lifecycle.py reads alembic_version), so a traffic rollback to c149 leaves the extra tables unused, not broken."
+    },
+    "model_io": {
+      "finding": "PR #1804 adds lease admissibility to the NetPlan solvers (solver/netplan/lease.py new; model.py/optimizer.py gain optional fields with defaults: lease_admissibility=None, enforce_lease_admissibility=False, max_lease_overlap_days=None). Existing inputs keep their meaning; enforcement is opt-in. PR #1803 adds the site_economics format-conversion domain/simulator as new modules. PRs #1849/#1853 tighten Learning Hub rollback/preview to approved production predecessors and protect the serving champion (modules/learninghub/application/release.py); no model input/output schema change."
+    },
+    "frontend_and_other": {
+      "finding": "Remaining non-test paths are operator web UI (ID display, command palette, rollback drawer contrast, Today queue de-dupe #1860), native intake claim commit lifetime (#1850) and two evidence-only recovery PRs (#1854, #1858); none changes an API, event, data or model contract."
+    },
+    "contract_tests": {
+      "finding": "product-api-contract passed on the exact candidate in merge group CI 47237557769 and push CI 47243621635 (see candidate-ci-408521c85b9e.json)."
+    }
+  },
+  "breaking_changes": [],
+  "migration_rollback_plan": "not required: no breaking change; downgrade 0032->0030 drops only the three new tables if ever needed"
+}

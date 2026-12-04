@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "record_kind": "exact-candidate-ci",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude2",
+  "recorded_at": "2026-12-04T02:28:13Z",
+  "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+  "source": "gh run view <id> --json databaseId,workflowName,event,headSha,headBranch,attempt,status,conclusion,createdAt,updatedAt,jobs (read 2026-12-04T02:2xZ)",
+  "runs": [
+    {
+      "run_id": 47237557769,
+      "workflow": "CI",
+      "event": "merge_group",
+      "head_branch": "gh-readonly-queue/dev/pr-1860-5849860379fd9bca97018bdf8a8f5c0aaadc56e5",
+      "head_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "attempt": 1,
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-12-04T00:37:17Z",
+      "updated_at": "2026-12-04T01:27:16Z",
+      "jobs": [
+        {
+          "job_id": 144720438217,
+          "name": "freeze-policy / select",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721478336,
+          "name": "change-scope",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721478342,
+          "name": "orchestrator",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721792595,
+          "name": "product-lint-unit",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721792598,
+          "name": "product-e2e-gate",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721792610,
+          "name": "product-node",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721792626,
+          "name": "product-api-contract",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721792632,
+          "name": "product-db",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721792640,
+          "name": "product-security",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144721792681,
+          "name": "performance-gate",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740235071,
+          "name": "product",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740393932,
+          "name": "Request automatic dev release after checks",
+          "conclusion": "skipped"
+        }
+      ]
+    },
+    {
+      "run_id": 47243621635,
+      "workflow": "CI",
+      "event": "push",
+      "head_branch": "dev",
+      "head_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "attempt": 1,
+      "status": "completed",
+      "conclusion": "failure",
+      "created_at": "2026-12-04T01:27:30Z",
+      "updated_at": "2026-12-04T02:04:32Z",
+      "jobs": [
+        {
+          "job_id": 144740530256,
+          "name": "freeze-policy / select",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740602852,
+          "name": "orchestrator",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740602881,
+          "name": "change-scope",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740816403,
+          "name": "product-api-contract",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740816659,
+          "name": "product-db",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740816661,
+          "name": "performance-gate",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740816682,
+          "name": "product-lint-unit",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740816724,
+          "name": "product-security",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740816843,
+          "name": "product-e2e-gate",
+          "conclusion": "success"
+        },
+        {
+          "job_id": 144740818253,
+          "name": "product-node",
+          "conclusion": "failure"
+        },
+        {
+          "job_id": 144758490819,
+          "name": "product",
+          "conclusion": "failure"
+        },
+        {
+          "job_id": 144758642097,
+          "name": "Request automatic dev release after checks",
+          "conclusion": "skipped"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "merge_group_47237557769": "exact SHA 408521c85b9e; every lane success (product-lint-unit, product-node, product-api-contract, product-db, product-e2e-gate, product-security, performance-gate, orchestrator, change-scope, freeze-policy); the dispatch-only 'Request automatic dev release after checks' job is skipped on merge_group by design.",
+    "push_47243621635": "exact SHA 408521c85b9e; 9 lanes success; product-node failed on one vitest case and the 'product' aggregate failed with it, so the automatic dev release request job was skipped (no automatic Runtime Release was dispatched for this SHA).",
+    "push_product_node_failure": {
+      "test": "apps/web features/operator/network/__tests__/NetworkFindAreasWorkspace.route-gate.test.tsx > NetworkFindAreasWorkspace route and gate behavior > keeps the actual Inbox invoker mounted across native add navigation and restores focus without a write",
+      "assertion": "expect(intake-url-input).toHaveFocus() received the dialog close button instead (line 258)",
+      "test_files": "1 failed | 166 passed (167)",
+      "classification": "timing-dependent focus assertion; the same test passed on the same SHA in merge group CI 47237557769 product-node (job 144721792610). Not claimed as fixed.",
+      "rerun": "Not rerun by this task: the worker's 'gh run rerun 47243621635 --failed' was refused by the local permission layer. A green push rerun is optional extra evidence, not a dependency of this record."
+    }
+  },
+  "gate_0_basis": "Exact merge group CI 47237557769 ran and passed every product lane on 408521c85b9e with zero scope skips. The push run's single product-node failure is disclosed above and is not hidden or relabelled."
+}
