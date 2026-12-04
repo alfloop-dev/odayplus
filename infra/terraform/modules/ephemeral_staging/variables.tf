@@ -35,6 +35,15 @@ variable "release_id" {
   }
 }
 
+variable "audit_worm" {
+  type = object({
+    foundation_sink_uri = string
+    recovery_get_role   = string
+  })
+  description = "Protected Full Staging Foundation audit outputs. Null keeps earlier Terraform state available for cleanup."
+  default     = null
+}
+
 variable "candidate_sha" {
   type        = string
   description = "Exact 40-character lowercase git SHA deployed in this staging release."

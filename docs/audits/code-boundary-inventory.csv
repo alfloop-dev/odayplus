@@ -177,6 +177,7 @@ apps/data_platform/geography_backfill.py,product_system,product_required,true,,e
 apps/data_platform/identifiers.py,product_system,product_required,true,,engineering;operations;production,false,Product capability is retired through a product migration.
 apps/data_platform/mapping.py,product_system,product_required,true,,engineering;operations;production,false,Product capability is retired through a product migration.
 apps/data_platform/pipeline.py,product_system,product_required,true,,engineering;operations;production,false,Product capability is retired through a product migration.
+apps/data_platform/schema.py,product_system,product_required,true,,engineering;operations;production,false,Product capability is retired through a product migration.
 apps/data_platform/selection.py,product_system,product_required,true,,engineering;operations;production,false,Product capability is retired through a product migration.
 apps/data_platform/serialization.py,product_system,product_required,true,,engineering;operations;production,false,Product capability is retired through a product migration.
 apps/data_platform/source.py,product_system,product_required,true,,engineering;operations;production,false,Product capability is retired through a product migration.
@@ -950,6 +951,7 @@ product_ops/deployment/egress_contract.py,product_operations_tooling,operations_
 product_ops/deployment/release_manifest.py,product_operations_tooling,operations_required,false,,engineering;operations,conditional,"Deployment, migration, recurring-job, and rollback support windows have ended."
 product_ops/deployment/release_redaction.py,product_operations_tooling,operations_required,false,,engineering;operations,conditional,"Deployment, migration, recurring-job, and rollback support windows have ended."
 product_ops/deployment/staging_lifecycle.py,product_operations_tooling,operations_required,false,,engineering;operations,conditional,"Deployment, migration, recurring-job, and rollback support windows have ended."
+product_ops/deployment/staging_snapshot.py,product_operations_tooling,operations_required,false,,engineering;operations,conditional,"Deployment, migration, recurring-job, and rollback support windows have ended."
 product_ops/deployment/validate_cloud_run_live_deployment.py,product_operations_tooling,operations_required,false,,engineering;operations,conditional,"Deployment, migration, recurring-job, and rollback support windows have ended."
 product_ops/external_data_backfill.py,product_operations_tooling,operations_required,false,,engineering;operations,conditional,"Deployment, migration, recurring-job, and rollback support windows have ended."
 product_ops/migrations/assisted_listing_intake/migrate.py,product_operations_tooling,operations_required,false,,engineering;operations,conditional,"Deployment, migration, recurring-job, and rollback support windows have ended."

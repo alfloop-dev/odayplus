@@ -30,6 +30,10 @@ from product_ops.deployment.egress_contract import validate_egress_contract  # n
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 CURRENT_SCHEMA_VERSION = 2
 SHA256_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+SNAPSHOT_GCS_URI_PATTERN = re.compile(
+    r"gs://[a-z0-9][a-z0-9._-]*/[^/?#*\[\]\x00-\x1f\x7f][^?#*\[\]\x00-\x1f\x7f]*"
+)
+ALEMBIC_REVISION_PATTERN = re.compile(r"^[0-9A-Za-z_]{1,32}$")
 IMAGE_DIGEST_PATTERN = re.compile(r"^.+@sha256:[0-9a-f]{64}$")
 RELEASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
 RELEASE_STATUSES = frozenset({"ready", "blocked"})
@@ -817,7 +821,7 @@ def is_valid_timestamp(value: Any) -> bool:
     return parsed.tzinfo is not None
 
 
-def _snapshot_errors(snapshot: Any, *, label: str) -> list[str]:
+def snapshot_pointer_errors(snapshot: Any, *, label: str) -> list[str]:
     """Validate a snapshot pointer that is embedded in a release identity."""
 
     if not isinstance(snapshot, dict):
@@ -2132,7 +2136,7 @@ def validate_manifest(
     # v1 keeps it optional so historical manifests remain auditable.
     data_snapshot = manifest.get("data_snapshot")
     if data_snapshot is not None:
-        errors.extend(_snapshot_errors(data_snapshot, label="manifest.data_snapshot"))
+        errors.extend(snapshot_pointer_errors(data_snapshot, label="manifest.data_snapshot"))
         if (
             isinstance(data_snapshot, dict)
             and is_sha256_digest(data_snapshot.get("data_contract_digest"))
@@ -2226,7 +2230,7 @@ def validate_manifest(
             )
             if snapshot_key is not None:
                 errors.extend(
-                    _snapshot_errors(
+                    snapshot_pointer_errors(
                         rollback_release[snapshot_key],
                         label="manifest.rollback_release.data_snapshot",
                     )
