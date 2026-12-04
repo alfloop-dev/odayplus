@@ -1810,14 +1810,33 @@ class PsycopgCanonicalStore:
                     """,  # nosec B608 -- SourceKind and schema identifiers are validated.
                     (run_id,),
                 ).fetchall()
-            canonical_rows = connection.execute(
-                f"""
+            # Lineage records the first projection, not the last replay. Count a
+            # prior projection only for an exact raw identity re-landed by this
+            # run, never for a row currently accounted for in quarantine.
+            canonical_query = f"""
                 SELECT DISTINCT source_snapshot_id::text, content_sha256
                 FROM {self._schema}.canonical_lineage
                 WHERE run_id = %s AND source_kind = %s
-                """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
-                (run_id, source_kind.value),
-            ).fetchall()
+            """  # nosec B608 -- DataPlaneConfig validates the schema identifier.
+            params = (run_id, source_kind.value)
+            if raw_rows:
+                canonical_query += f"""
+                    UNION
+                    SELECT l.source_snapshot_id::text, l.content_sha256
+                    FROM {raw_relation} AS r
+                    JOIN {self._schema}.canonical_lineage AS l
+                      ON l.source_snapshot_id = r.source_snapshot_id::uuid
+                     AND l.content_sha256 = r.content_sha256
+                     AND l.source_id = r.source_id AND l.source_kind = r.source_kind
+                    WHERE r.run_id = %s AND r.source_kind = %s
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {self._schema}.quarantined_records AS q
+                          WHERE q.run_id = %s AND q.source_kind = r.source_kind
+                            AND q.source_snapshot_id = l.source_snapshot_id AND q.resolved_at IS NULL
+                      )
+                """  # nosec B608 -- SourceKind and schema identifiers are validated.
+                params += (run_id, source_kind.value, run_id)
+            canonical_rows = connection.execute(canonical_query, params).fetchall()
             quarantine_rows = connection.execute(
                 f"""
                 SELECT reason_code, COUNT(*)
