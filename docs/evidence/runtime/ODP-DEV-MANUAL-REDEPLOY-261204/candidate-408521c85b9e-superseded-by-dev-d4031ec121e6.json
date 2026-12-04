@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-candidate-superseded-by-dev-advance",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude",
+  "reviewer": "Codex",
+  "recorded_at": "2026-12-04T04:28:38Z",
+  "approved_candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+  "approved_manifest_digest": "sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86",
+  "approved_build_run_id": "47251274335",
+  "origin_dev_now": "d4031ec121e696822e26e4397354456e3477686b",
+  "dev_commits_after_candidate_first_parent": [
+    "d4031ec121e696822e26e4397354456e3477686b 2026-12-04T03:25:06+00:00 Merge pull request #1861 from alfloop-dev/task/ODP-DEV-READBACK-SURVIVES-RERUN-261204"
+  ],
+  "check": "delivery_toolchain.e2e.check_release_gate_registry.check_candidate_ancestry(candidate, origin/dev tip) -- the same call deploy-dev.yml step 'Validate candidate ancestry against the dispatch event SHA' makes; dispatch ref is dev (automatic_dev.py dispatches ref=dev)",
+  "check_errors": [
+    "release.candidate_sha '408521c85b9ecd80088414ea54bb57c5c1241b0a' is an ancestor of expected SHA 'd4031ec121e696822e26e4397354456e3477686b', but intervening commits touch non-evidence paths: .github/workflows/deploy-dev.yml, delivery_toolchain/release/automatic_dev.py, tests/release/test_automatic_dev_deployment.py"
+  ],
+  "consequence": "A deploy dispatched on dev can no longer admit candidate 408521c85b9e: PR #1861 (d4031ec12) touched non-evidence paths after it. The owner approval HUMANOPS-DEV-ADMISSION-20261204A / HUMANOPS-DEV-LEASE-20261204A covers only that exact tuple (its deviation_scope says any later candidate needs a fresh disposition), so it is not reused for any new candidate.",
+  "next_required": [
+    "build-only dispatch of the current protected dev tip through deploy-dev.yml phase=build (the worker's dispatch was refused by the auto-mode permission layer at the time of this record; owner or Root must run it or allow it)",
+    "rebind registry/manifest to that build; gate-0 on its CI, gate-1 delta review, gate-4 from its build npm audit receipt",
+    "fresh Human/Ops decision on the new exact tuple"
+  ]
+}

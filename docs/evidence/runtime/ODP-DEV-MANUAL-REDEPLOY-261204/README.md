@@ -37,3 +37,12 @@ worker 不寫任何 approval、GO 或 lease。
 3. 登記 lease，由 Supervisor 簽發並部署。
 4. 部署結束後，把 c5 原檔逐位元組還回，用 sha256 證明。
 5. 唯讀重跑 `automatic_dev.previous_deployment()`。
+
+## 2026-12-04 更新：核准的 408521c85b9e 已無法部署
+
+PR #1861（`d4031ec121e6`，改了 `deploy-dev.yml`、`automatic_dev.py` 與其測試）在負責人核准之後才合進 dev。部署從 `ref=dev` 觸發，`deploy-dev.yml` 會檢查候選到觸發 SHA 之間只能有 evidence 變更。對 `408521c85b9e → d4031ec121e6` 跑同一個 `check_candidate_ancestry` 會被拒，完整輸出在 `candidate-408521c85b9e-superseded-by-dev-d4031ec121e6.json`。
+
+- 核准 `HUMANOPS-DEV-ADMISSION-20261204A`／`HUMANOPS-DEV-LEASE-20261204A` 只涵蓋原本那組精確組合，所以**不沿用**到任何新候選。
+- 新候選要重走一次：對目前的 dev tip 做 build-only dispatch → 換綁 → gate-0/1/4 → 負責人重新核准 → lease → 部署。
+- worker 在本機用同樣輸入對 `d4031ec121e6` 跑 `check_release_phase.py --phase build` 通過（exit 0）。但 `gh workflow run deploy-dev.yml ... -f phase=build` 被 auto mode 權限層拒絕，沒有送出。
+- canonical 工作樹的 registry／manifest 仍是 c5 原檔，task 沒有動過，也沒有登記 lease。
