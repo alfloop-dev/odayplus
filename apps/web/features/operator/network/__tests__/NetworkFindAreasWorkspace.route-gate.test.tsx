@@ -255,7 +255,7 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
     expect(screen.getByTestId("intake-add-button")).toBe(invoker);
     expect(screen.getByTestId("network-find-areas-workspace")).not.toHaveAttribute("data-intake-detail-open");
     expect(screen.getByRole("heading", { name: "展店與店網" })).toBeVisible();
-    expect(screen.getByTestId("intake-url-input")).toHaveFocus();
+    await waitFor(() => expect(screen.getByTestId("intake-url-input")).toHaveFocus());
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(screen.getByTestId("intake-add-button")).toBe(invoker);
