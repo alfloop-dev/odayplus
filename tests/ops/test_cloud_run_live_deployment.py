@@ -3729,6 +3729,91 @@ def test_scheduler_trigger_restore_deletes_absent_pre_deploy_trigger(tmp_path: P
     assert "scheduler jobs delete absent-trigger" not in call
 
 
+@pytest.mark.parametrize(
+    ("delete_outcome", "restored", "delete_calls"),
+    [
+        ("aborted_then_success", True, 2),
+        ("aborted_then_changed", False, 1),
+        ("aborted_twice", False, 2),
+        ("permission_denied", False, 1),
+        ("deleted_response_lost", True, 1),
+    ],
+)
+def test_scheduler_trigger_restore_verifies_aborted_candidate_delete(
+    tmp_path: Path, delete_outcome: str, restored: bool, delete_calls: int,
+) -> None:
+    snapshot = tmp_path / "before.json"
+    live = tmp_path / "live.json"
+    name = "projects/test-project/locations/test-region/jobs/candidate-trigger"
+    snapshot.write_text(json.dumps({"exists": False, "name": name}))
+    live.write_text(json.dumps({
+        "name": name,
+        "state": "PAUSED",
+        "schedule": "0 * * * *",
+        "timeZone": "UTC",
+        "userUpdateTime": "2026-12-04T02:02:21.702504Z",
+        "httpTarget": {
+            "uri": "https://run.googleapis.com/v2/projects/test-project/locations/test-region/jobs/scheduler-job:run",
+            "oauthToken": {"serviceAccountEmail": "scheduler@example.test"},
+        },
+    }))
+    cloud_env, state_path, _ = _scheduler_restore_spy(tmp_path, live)
+    command = f'source "{TRAFFIC_SHELL_HELPER}"\n' + r'''
+sleep() { return 0; }
+gcloud() {
+    if [[ "$*" != 'scheduler jobs delete candidate-trigger '* ]]; then
+        "$ODP_TEST_GCLOUD_BIN" "$@"
+        return
+    fi
+    local count=0
+    if [[ -f "${RELEASE_CLOUD_LOG}.deletes" ]]; then
+        read -r count <"${RELEASE_CLOUD_LOG}.deletes"
+    fi
+    count=$((count + 1))
+    printf '%s\n' "$count" >"${RELEASE_CLOUD_LOG}.deletes"
+    case "${DELETE_OUTCOME}" in
+        permission_denied)
+            echo 'ERROR: PERMISSION_DENIED' >&2
+            return 17 ;;
+        deleted_response_lost)
+            "$ODP_TEST_GCLOUD_BIN" "$@"
+            echo 'ERROR: response unavailable' >&2
+            return 17 ;;
+        aborted_then_changed)
+            python3 - "$RELEASE_CLOUD_STATE" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+state = json.loads(path.read_text())
+state["triggers"]["candidate-trigger"]["userUpdateTime"] = "2026-12-04T02:03:21Z"
+path.write_text(json.dumps(state))
+PY
+            ;;
+        aborted_then_success)
+            if [[ "$count" -eq 2 ]]; then
+                "$ODP_TEST_GCLOUD_BIN" "$@"
+                return
+            fi ;;
+    esac
+    echo 'ERROR: (gcloud.scheduler.jobs.delete) ABORTED: sync mutate calls cannot be queued' >&2
+    return 17
+}
+''' + f'restore_scheduler_trigger "candidate-trigger" "{snapshot}"\n'
+    result = subprocess.run(
+        ["bash", "-c", command], cwd=ROOT, check=False, capture_output=True, text=True,
+        env={
+            **os.environ, **cloud_env, "DELETE_OUTCOME": delete_outcome,
+            "GCP_PROJECT": "test-project", "GCP_REGION": "test-region",
+            "ODP_SCHEDULER_HELPER": str(SCHEDULER_HELPER_PATH),
+        },
+    )
+    assert (result.returncode == 0) is restored, result.stdout + result.stderr
+    assert Path(f"{cloud_env['RELEASE_CLOUD_LOG']}.deletes").read_text() == f"{delete_calls}\n"
+    assert ("candidate-trigger" not in json.loads(state_path.read_text())["triggers"]) is restored
+
+
 def test_scheduler_trigger_restore_partial_failure_continues_and_reports_diagnostics(
     tmp_path: Path,
 ) -> None:
@@ -4010,6 +4095,37 @@ def test_scheduler_describe_omitted_zero_and_default_fields_equal_explicit_defau
     assert compare_snapshots(observed, explicit)
     explicit["retryConfig"]["retryCount"] = 1
     assert not compare_snapshots(explicit, observed)
+
+
+def test_scheduler_first_create_readback_accepts_only_the_platform_user_agent() -> None:
+    from product_ops.deployment.cloud_scheduler_trigger import (
+        candidate_snapshot,
+        compare_snapshots,
+        verified_resume_state,
+    )
+
+    candidate = candidate_snapshot(
+        {"name": "projects/p/locations/r/jobs/worker-trigger", "exists": False},
+        trigger="worker-trigger", project="p", location="r", job="worker-r-c5",
+        cron="*/5 * * * *", time_zone="Asia/Taipei", service_account="worker@example.test",
+    )
+    observed = json.loads(json.dumps(candidate))
+    target = observed["httpTarget"]
+    target["headers"]["User-Agent"] = "Google-Cloud-Scheduler"
+
+    assert compare_snapshots(candidate, observed)
+    assert verified_resume_state(candidate, observed, "ENABLED") == "PAUSED"
+    observed["state"] = "ENABLED"
+    assert verified_resume_state(candidate, observed, "ENABLED") == "ENABLED"
+    assert not compare_snapshots(candidate, observed)
+    for headers in (
+        {"Content-Type": "application/json", "User-Agent": "custom-client"},
+        {"User-Agent": "Google-Cloud-Scheduler"},
+        {**target["headers"], "Content-Type": "application/octet-stream"},
+        {**target["headers"], "X-Custom": "unexpected"},
+    ):
+        drift = {**observed, "httpTarget": {**target, "headers": headers}}
+        assert not compare_snapshots(candidate, drift, expected_state="ENABLED")
 
 
 def test_web_image_carries_release_and_live_binding_metadata() -> None:
