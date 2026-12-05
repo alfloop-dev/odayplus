@@ -55,6 +55,16 @@
           "kind": "doc",
           "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
           "description": "The exact protected Dev push CI 47286069661 passed. Build 47352013068 published the immutable same-SHA Dev manifest."
+        },
+        {
+          "kind": "command",
+          "ref": "make ci",
+          "description": "Aggregate bootstrap/lint/security/test/smoke/node-check target that backs the Code Gate."
+        },
+        {
+          "kind": "ci-check",
+          "ref": "github:CI/ci",
+          "description": "GitHub Actions CI job that must be green on the exact release candidate commit."
         }
       ],
       "receipts": [
@@ -334,6 +344,11 @@
           "kind": "doc",
           "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
           "description": "The same release contract inputs compared to C149 have 403 operations and zero breaking issues. Contract job 144883052417 succeeded on this candidate."
+        },
+        {
+          "kind": "test",
+          "ref": "tests/contract",
+          "description": "Contract test suite covering API, event, and shared frontend domain contracts."
         }
       ],
       "receipts": [
@@ -455,7 +470,28 @@
         "point-in-time correctness checked for model-ready data",
         "backfill, retry, and quarantine paths tested where applicable"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/DURABLE_PERSISTENCE_WIRING.md",
+          "description": "Durable persistence wiring evidence for the transactional and analytical data path."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/data",
+          "description": "Data contract and canonical model documentation set."
+        },
+        {
+          "kind": "script",
+          "ref": "delivery_toolchain/e2e/check_live_production_data.py",
+          "description": "Fail-closed live data-plane gate that reconciles deployed data against a commit-bound manifest."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-STAGING-ADMISSION-C5ACE8DF0-1783/humanops-staging-admission-authorization-20261201-r1783.json",
+          "description": "Owner #1783 B-path staging admission authorization and Data Gate disposition for c5ace8df081b."
+        }
+      ],
       "receipts": [],
       "blockers": [
         "The staging gate awaits independent receipts for this exact candidate."
@@ -638,7 +674,23 @@
         "human approval and rollback path recorded",
         "solver hard constraints, feasibility, infeasibility diagnostics, and runtime report captured"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "kind": "doc",
+          "ref": "docs/design/ODP_CORE_OPS_RELEASE_PROFILE.md",
+          "description": "Core-ops release profile specification and §8 Gate-3 deviation contract."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/staging-verified-summary.json",
+          "description": "11-stage ephemeral staging rehearsal and #1783 W3 isolated A/B restore proof summary for odp-c5ace8df081b (run 46824916667)."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/humanops-production-go-authorization-20261202-r1783.json",
+          "description": "Owner HD-15 / HD-24 #1783 B-path Production GO authorization (HUMANOPS-PRODUCTION-GO-20261202-R1783) signing the core-ops Gate-3 deviation."
+        }
+      ],
       "receipts": [],
       "blockers": [
         "The production gate awaits independent receipts for this exact candidate."
@@ -792,7 +844,28 @@
         "UAT scope, data, and accounts prepared for affected roles",
         "P0/P1 UAT defects are zero and high-risk workflows are signed off"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/PRODUCT_E2E_READINESS_REPORT.md",
+          "description": "Deterministic product E2E readiness report mapping P0 scenarios to executable tests."
+        },
+        {
+          "kind": "script",
+          "ref": "delivery_toolchain/e2e/check_live_e2e_gate.py",
+          "description": "Fail-closed live E2E gate bound to exact release SHA and core-ops profile."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46824916667/runtime-release-staging-validation/remote-staging-proof/staging-46824916667.json",
+          "description": "Live 11-stage ephemeral staging rehearsal proof including live_e2e_gate for odp-c5ace8df081b (run 46824916667)."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/uat-signoff-core-ops-20261202-r1783.yaml",
+          "description": "Standing-authorization carry-forward UAT record for c5ace8df081b derived from #1783#issuecomment-7296676564 and prior interactive 9de70f949915 UAT sign-off (0 P0 / 0 P1 defects)."
+        }
+      ],
       "receipts": [],
       "blockers": [
         "The production gate awaits independent receipts for this exact candidate."
@@ -844,7 +917,43 @@
         "evidence IDs mapped to RTM rows and evidence manifest reproducible from its hash",
         "decision logs record actor, role, policy version, reason, override, and timestamp"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "kind": "doc",
+          "ref": "docs/runbooks/core-ops.md",
+          "description": "Approved core-ops operational runbook including release-identity verification and Decision D takedown procedure."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/release-notes-core-ops-odp-c5ace8df081b.md",
+          "description": "Owner-approved core-ops release notes for odp-c5ace8df081b targeting baseline DB oday_r1783 (HD-23)."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-EPHEMERAL-STAGING-ROLLOUT-001/hd21-first-release-takedown-rehearsal/hd21-staging-takedown-rehearsal-receipt.json",
+          "description": "Live staging rehearsal receipt proving first-release Web allUsers takedown (403) and restore (200) procedure (HD-21)."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46824916667/runtime-release-staging-lifecycle-receipts/staging-rehearsal-receipt.json",
+          "description": "#1783 W3 isolated ZONAL A->B Cloud SQL backup and restore SQL comparison proof (backup 1796194242155, 64 rows, exact SHA-256 match) in staging run 46824916667."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/prod-database-target-readback-20261202.json",
+          "description": "Live production database_target readback on odayplus-prod-20260826 confirming oday_r1783 / oday-prod-database-url:3 digest 62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/evidence-manifest-rtm-c5ace8df081b.json",
+          "description": "Hash-reproducible RTM and Gate 0-6 evidence manifest for candidate odp-c5ace8df081b (sha256:8f9f86acbd032961378217f1a56e101f897a570eec379b4e802cf3d28e798cd9)."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/AUDIT_EVIDENCE_RETENTION_PROOF.md",
+          "description": "Audit evidence retention and hash-chain proof backed by 7-year locked production WORM bucket."
+        }
+      ],
       "receipts": [],
       "blockers": [
         "The production gate awaits independent receipts for this exact candidate."
