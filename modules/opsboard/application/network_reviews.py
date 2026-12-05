@@ -481,9 +481,14 @@ class NetworkReviewService:
         }
 
     def submission_context(self, *, candidate_id: str, principal: Any, decision_id: str | None = None,
+                           report_id: str | None = None,
                            module: Literal['operator_console', 'sitescore'] = 'operator_console'):
         from .network_review_submission import NetworkReviewSubmissionOwner
-        return NetworkReviewSubmissionOwner(self).context(candidate_id=candidate_id, principal=principal, decision_id=decision_id, module=module)
+        context = NetworkReviewSubmissionOwner(self).context(
+            candidate_id=candidate_id, principal=principal, decision_id=decision_id, report_id=report_id, module=module)
+        if report_id is not None and context["target"]["expectedReportId"] != report_id:
+            raise NetworkReviewConflict("SUBMISSION_REPORT_CONTEXT_CONFLICT")
+        return context
 
     def authorize_native_report_candidate(self, *, candidate_id: str | None, principal: Any, report_repository: Any):
         """Authorize retained report reads without acquiring current model admission."""
@@ -509,10 +514,8 @@ class NetworkReviewService:
         report = self._sitescore_repository.get_report(report_id)
         if report is None:
             raise NetworkReviewNotFound("report not found")
-        context = self.submission_context(candidate_id=report.candidate_site_id, principal=principal, module='sitescore')
-        if context["target"]["expectedReportId"] != report_id:
-            raise NetworkReviewConflict("SUBMISSION_REPORT_CONTEXT_CONFLICT")
-        return context
+        return self.submission_context(candidate_id=report.candidate_site_id, principal=principal,
+                                       report_id=report_id, module='sitescore')
 
     def submit_native_report(self, *, report_id: str, principal: Any, request_payload: dict[str, Any],
                              idempotency_key: str | None, correlation_id: str | None):
@@ -1088,6 +1091,24 @@ class NetworkReviewService:
         ):
             raise NetworkReviewRoleError("proposer cannot approve own submission")
 
+    def read_native_realizations(self, *, principal: Any) -> dict[str, Any]:
+        from shared.auth import Action
+        from shared.infrastructure.persistence.repositories import DurableRealizedSiteStore
+
+        from .network_review_submission import NetworkReviewSubmissionOwner
+
+        self._require_canonical_dependencies()
+        owner = NetworkReviewSubmissionOwner(self)
+        store = DurableRealizedSiteStore(self._decision_repository._store)
+        items = []
+        for site in store.list_realized():
+            try:
+                owner._candidate(site.candidate_site_id, principal, action=Action.VIEW, module='sitescore')
+            except (NetworkReviewNotFound, NetworkReviewRoleError):
+                continue
+            items.append(site.to_dict())
+        return {"items": items, "count": len(items)}
+
     def read_native_review(self, *, review_id: str, principal: Any):
         from shared.auth import Action
 
@@ -1193,8 +1214,7 @@ class NetworkReviewService:
         # transition additionally compares it under the report/candidate locks.
         if expected_target is not None:
             from .network_review_submission import candidate_digest
-            candidate = self._candidate_workflow_service._listing_repository._store.get(
-                self._candidate_workflow_service._listing_repository._CANDIDATES, existing.candidate_site_id)
+            candidate = self._candidate_workflow_service._listing_repository.get_candidate(existing.candidate_site_id)
             current_target = {"expectedCandidateId": existing.candidate_site_id,
                 "expectedCandidateDigest": candidate_digest(candidate) if candidate is not None else None,
                 "expectedDecisionVersion": existing.version, "expectedReportId": existing.report_id,

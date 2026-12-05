@@ -586,8 +586,15 @@ else:
                 Depends(require_permission("sitescore", Action.VIEW, engine=authz_engine))
             ],
         )
-        def list_realized() -> dict[str, Any]:
+        def list_realized(request: Request) -> dict[str, Any]:
             require_runtime_binding()
+            if review_service_resolver is not None:
+                request.state.operator_tenant_id = resolve_tenant_id(request)
+                try:
+                    return review_service_resolver(request).read_native_realizations(
+                        principal=request.state.operator_principal)
+                except (NetworkReviewConflict, NetworkReviewRuntimeUnavailable) as exc:
+                    raise decision_error(exc) from exc
             realized = active_realization_hook.list_realized()
             return {
                 "items": [site.to_dict() for site in realized],

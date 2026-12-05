@@ -373,13 +373,14 @@ class SiteScoreDecisionWorkflow:
         self.hooks.append(hook)
 
     def _validate_previous_round(self, report: SiteScoreReport, previous_decision_id: str,
-                                 tenant_id: str) -> None:
-        """Require a retained, ordered chain rooted in an original approval.
-
-        A later round may be rejected without revoking the original opening.
-        An initial rejection has no approved predecessor and cannot use this
-        policy to reopen. This method reads records and performs no transition.
-        """
+                                 tenant_id: str) -> bool:
+        """Validate the retained rounds and report whether one was already approved."""
+        outcomes = {
+            DecisionStatus.APPROVED: ("approved", DecisionAction.APPROVE, (None, "GO", "WAIT")),
+            DecisionStatus.REJECTED: ("rejected", DecisionAction.REJECT, (None, "REJECT")),
+            DecisionStatus.DRAFT: ("returned", DecisionAction.REQUEST_REVISION, ("RETURN",)),
+        }
+        approved_round_exists = False
         seen: set[str] = set()
         next_report = report
         while previous_decision_id is not None:
@@ -395,7 +396,7 @@ class SiteScoreDecisionWorkflow:
             approval = (self._approval_store.get(previous.approval_id)
                         if self._approval_store is not None and previous.approval_id else None)
             if (previous.decision_id != previous_decision_id
-                    or previous.status not in {DecisionStatus.APPROVED, DecisionStatus.REJECTED}
+                    or previous.status not in outcomes
                     or previous.candidate_site_id != report.candidate_site_id
                     or previous.tenant_id != tenant_id
                     or type(previous.version) is not int or previous.version < 1
@@ -410,9 +411,10 @@ class SiteScoreDecisionWorkflow:
                     or (retained.candidate_site_id, retained.report_id, retained.report_version, retained.model_version)
                     != (report.candidate_site_id, previous.report_id, previous.report_version, previous.model_version)):
                 raise SiteScoreDecisionError("new review round requires a retained older decision for this candidate and tenant")
+            approval_status, terminal_action, allowed_network_actions = outcomes[previous.status]
             if (not isinstance(approval, Approval) or approval.approval_id != previous.approval_id
                     or approval.decision_id != previous.decision_id
-                    or approval.approval_status != ("approved" if previous.status is DecisionStatus.APPROVED else "rejected")
+                    or approval.approval_status != approval_status
                     or not previous.history or not isinstance(approval.approver_id, str) or not approval.approver_id.strip()
                     or approval.approver_id != previous.history[-1].actor
                     or not isinstance(approval.approved_at, datetime)
@@ -421,14 +423,16 @@ class SiteScoreDecisionWorkflow:
                     or approval.comment != previous.history[-1].reason):
                 raise SiteScoreDecisionError("previous review round requires its actual retained terminal approval")
             terminal = previous.history[-1]
-            allowed_network_actions = ((None, "GO", "WAIT") if previous.status is DecisionStatus.APPROVED
-                                       else (None, "REJECT"))
             if (previous.network_action not in allowed_network_actions
                     or previous.network_action == "WAIT" and (
                         not isinstance(previous.conditions, str) or not previous.conditions.strip())
+                    or previous.network_action == "RETURN" and (
+                        not isinstance(terminal.reason, str) or not terminal.reason.strip()
+                        or not isinstance(previous.required_data, (tuple, list)) or not previous.required_data
+                        or not all(isinstance(item, str) and item.strip() for item in previous.required_data))
                     or terminal.from_status is not DecisionStatus.PENDING_REVIEW
                     or type(terminal.version) is not int or type(terminal.report_version) is not int
-                    or terminal.action != ("APPROVE" if previous.status is DecisionStatus.APPROVED else "REJECT")
+                    or terminal.action != terminal_action.value
                     or (terminal.to_status, terminal.report_id, terminal.report_version, terminal.model_version,
                         terminal.tenant_id, terminal.version, terminal.approval_id, terminal.network_action,
                         terminal.conditions, terminal.required_data, terminal.override_ack, terminal.actor_role_id)
@@ -436,12 +440,14 @@ class SiteScoreDecisionWorkflow:
                         previous.tenant_id, previous.version, previous.approval_id, previous.network_action,
                         previous.conditions, previous.required_data, previous.override_ack, previous.actor_role_id)):
                 raise SiteScoreDecisionError("previous terminal transition must match its actual decision and retained report")
-            previous_decision_id = getattr(previous, "previous_decision_id", None)
-            if previous_decision_id is None and previous.status is not DecisionStatus.APPROVED:
-                raise SiteScoreDecisionError("new review round must retain an original approved decision")
+            if previous_link is None and previous.status is DecisionStatus.REJECTED:
+                raise SiteScoreDecisionError("new review round must retain an original approved or returned decision")
+            approved_round_exists = approved_round_exists or previous.status is DecisionStatus.APPROVED
+            previous_decision_id = previous_link
             next_report = retained
+        return approved_round_exists
 
-    def _validate_existing_round(self, decision: SiteScoreDecision) -> SiteScoreReport:
+    def _validate_existing_round(self, decision: SiteScoreDecision) -> tuple[SiteScoreReport, bool]:
         previous_id = getattr(decision, "previous_decision_id", None)
         if any(getattr(item, "previous_decision_id", None) != previous_id for item in decision.history):
             raise SiteScoreDecisionError("previous review round changed after submission")
@@ -453,7 +459,7 @@ class SiteScoreDecisionWorkflow:
                 != (decision.candidate_site_id, decision.report_id, decision.report_version, decision.model_version)):
             raise SiteScoreDecisionError("new review round requires its immutable current retained report")
         if previous_id is None:
-            return retained
+            return retained, False
         if decision.status is DecisionStatus.PENDING_REVIEW:
             tail = decision.history[-1] if decision.history else None
             approval = (self._approval_store.get(decision.approval_id)
@@ -476,8 +482,7 @@ class SiteScoreDecisionWorkflow:
                     or not isinstance(approval, Approval) or approval.approval_id != decision.approval_id
                     or approval.decision_id != decision.decision_id or approval.approval_status != "pending"):
                 raise SiteScoreDecisionError("new pending review requires its actual current submit transition and approval")
-        self._validate_previous_round(retained, previous_id, decision.tenant_id)
-        return retained
+        return retained, self._validate_previous_round(retained, previous_id, decision.tenant_id)
 
     def open_decision(
         self,
@@ -610,7 +615,7 @@ class SiteScoreDecisionWorkflow:
                 isinstance(item, str) and item.strip() for item in recorded_required_data
             )):
                 raise SiteScoreDecisionError("RETURN requires its recorded missing-data list")
-        report = self._validate_existing_round(decision)
+        report, approved_round_exists = self._validate_existing_round(decision)
         if explicit_network_action == "GO" and not report.has_financial_result:
             raise SiteScoreDecisionError("GO requires the retained report's complete financial inputs and payback")
         updated = self._transition(
@@ -629,8 +634,7 @@ class SiteScoreDecisionWorkflow:
         )
 
         realization_events: tuple[SiteScoreRealizationEvent, ...] = ()
-        if (target is DecisionStatus.APPROVED and explicit_network_action != "WAIT"
-                and getattr(updated, "previous_decision_id", None) is None):
+        if target is DecisionStatus.APPROVED and explicit_network_action != "WAIT" and not approved_round_exists:
             realization_events = self._realize(updated, actor=actor)
 
         self._decide_approval(updated, actor=actor, reason=reason)

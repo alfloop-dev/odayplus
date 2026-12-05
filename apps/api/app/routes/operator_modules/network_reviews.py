@@ -200,10 +200,12 @@ def create_network_review_sub_router(
 
     @router.get("/candidates/{candidate_id}/submission-context",
                 dependencies=[Depends(require_submit_permission_fn or require_decide_permission_fn)])
-    def submission_context(candidate_id: str, request: Request, decisionId: str | None = None):
+    def submission_context(candidate_id: str, request: Request, decisionId: str | None = None,
+                           reportId: str | None = None):
         try:
             return resolve_service(request, service, service_resolver).submission_context(
-                candidate_id=candidate_id, principal=request.state.operator_principal, decision_id=decisionId)
+                candidate_id=candidate_id, principal=request.state.operator_principal, decision_id=decisionId,
+                report_id=reportId)
         except (NetworkReviewNotFound, NetworkReviewRoleError, NetworkReviewConflict, NetworkReviewRuntimeUnavailable) as exc:
             raise submission_error(exc) from exc
 

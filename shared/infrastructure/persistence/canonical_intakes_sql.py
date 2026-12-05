@@ -752,10 +752,24 @@ def reconstruct_native_candidate_draft(
             if model_version is None and isinstance(result.get("model_version"), str):
                 model_version = result["model_version"]
     if document_store is not None:
-        for decision in document_store.list_all("sitescore.decisions"):
-            if getattr(decision, "candidate_site_id", None) == cid:
-                review_id = getattr(decision, "decision_id", None)
-                break
+        from shared.infrastructure.persistence.operator_network_listings import (
+            DurableAssistedIntakeRepository,
+        )
+        from shared.infrastructure.persistence.repositories import DurableDecisionStore
+
+        # The review owner writes this binding after its candidate CAS. The
+        # decision and report stay pinned while resubmission renews approval.
+        metadata = DurableAssistedIntakeRepository(document_store).get_candidate_metadata(cid)
+        review = metadata.get("reviewSubmission", metadata.get("reviewWorkflow"))
+        if review is not None:
+            recorded_id = review.get("decisionId") if isinstance(review, dict) else None
+            decision = (DurableDecisionStore(document_store).get_decision(recorded_id)
+                        if isinstance(recorded_id, str) and recorded_id else None)
+            if (decision is None or decision.decision_id != recorded_id or decision.tenant_id != clean_tenant
+                    or decision.candidate_site_id != cid or decision.report_id != review.get("reportId")
+                    or decision.report_version != review.get("reportVersion")):
+                raise DomainValidationError(DenialCode.WORKFLOW_STATE_DENIED, "NATIVE_CANDIDATE_REVIEW_BINDING_DENIED")
+            review_id = recorded_id
 
     draft = CandidateSiteDraft(
         listing=domain_listing,
