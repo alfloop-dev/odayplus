@@ -50,3 +50,15 @@ PR #1861（`d4031ec121e6`，改了 `deploy-dev.yml`、`automatic_dev.py` 與其�
 ## 2026-12-05 rebind to 8943bf817dba
 
 Dev tip moved past 408521c85b9e (#1861, #1864, #1865), so the 408521 approval no longer applies. The canonical registry/manifest on this branch are now bound to 8943bf817dba (build 47352013068, manifest sha256:1589e4f9..., file byte-identical to the build artifact), decision no-go and gate-4 blocked until the owner decides D1–D4 in `humanops-dev-go-request-8943bf817dba.json`. Gate-0/1 receipts and the 408521 history are preserved.
+
+## 2026-12-05 Human/Ops GO for 8943bf817dba
+
+Owner 蔡尚志 approved D1–D4 of `humanops-dev-go-request-8943bf817dba.json` in session ("全部核准"), recorded as `humanops-dev-deploy-authorization-20261205.json` (`HUMANOPS-DEV-ADMISSION-20261205A` / lease `HUMANOPS-DEV-LEASE-20261205A`). Transcribed by Claude; not an external identity signature. Registry now `decision: go`, gate-4 `passed-with-deviation` (H01 + dev-only `ws` HIGH, review_by 2026-12-19). Scope: 1 release request, 1 short-lived lease, 1 dev deploy phase; staging/production untouched.
+
+Still not done (this PR only lands the binding and approval record):
+
+1. Land this PR on dev. If dev moves past 8943bf817dba with non-evidence changes before deploy, this approval does not carry over (same as 408521).
+2. Re-read live dev Cloud Run traffic and scheduler targets (expect c149044f866b), confirm no production deploy run in progress, then `release_lease_request`; task stays in_progress while the lease is requested and issued.
+3. Signed manual dev deploy via the existing Runtime Release dev path; never rerun a failed deploy-dev run.
+4. Restore the c5 registry/manifest byte-identical from `c5-saved-*.json` and prove by sha256.
+5. Read-only `automatic_dev.previous_deployment()` to confirm preflight no longer refuses for unknown live release.
