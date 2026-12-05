@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-deploy-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "approved_by": "Human/Ops",
+  "approval_id": "HUMANOPS-DEV-ADMISSION-20261205A",
+  "lease_approval_id": "HUMANOPS-DEV-LEASE-20261205A",
+  "candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+  "manifest_digest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
+  "manifest_run_id": "47352013068",
+  "release_profile": "dev-admin",
+  "target_environment": "dev",
+  "action": "deploy",
+  "rollback_release": "odp-c149044f866b (manifest sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61, deployed by automatic run 47102588022)",
+  "approved_at": "2026-12-05T11:39:28Z",
+  "request_record": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-go-request-8943bf817dba.json",
+  "authorization_basis": {
+    "user_reply": "全部核准",
+    "context": "Reply in the Claude Code conversation to an exact-tuple request naming candidate 8943bf817dba (dev tip, merge of PR #1865), build run 47352013068, dev-admin manifest sha256:1589e4f9...f1cd, rollback odp-c149044f866b, and decisions D1 dev GO, D2 gate-4 dev-only deviation (H01 + 6 moderate / 1 HIGH ws 8.21.1 via happy-dom; production audit 0), D3 gate-0 on push CI 47286069661 and merge group CI 47279218044 and gate-1 on the c149..8943bf8 contract readback, D4 one short-lived Supervisor lease. The 408521 approval HUMANOPS-DEV-ADMISSION-20261204A is not reused.",
+    "verified_before_asking": "origin/dev == 8943bf817dba; manifest file sha256 164e96ce... equals artifact 15851382231 of run 47352013068; push CI 47286069661 and merge group CI 47279218044 success with no non-success jobs; check_release_gate_registry.py passes; issuer simulation refuses only on decision and gate-4; live dev API/Web 100% c149044f866b.",
+    "approver": "owner 蔡尚志",
+    "interpretation": "Approval of only the exact tuple and scope stated. Transcribed by Claude; not an external identity-system signature."
+  },
+  "authorized_scope": {
+    "max_release_requests": 1,
+    "max_short_lived_supervisor_leases": 1,
+    "runtime_release_deploy_phases": 1,
+    "allowed_environment": "dev",
+    "may_run_dev_database_migrations": true,
+    "database_reset_stamp_delete": false,
+    "external_sources_enabled": false,
+    "staging_or_production_changes": false
+  },
+  "accepted_deviations": [
+    "H01: the external authoritative LGPL receipt is still missing and is not claimed as passed.",
+    "Dev-only npm dependencies: full lockfile audit reports 6 moderate + 1 HIGH (ws 8.21.1 via happy-dom, GHSA-37g9-w4hg-h9qr, fixed in 8.23.0), 0 critical; ws is dev-only. Production npm audit of build 47352013068 reports 0 findings (artifact 15848509107)."
+  ],
+  "deviation_scope": "this dev candidate only; review_by 2026-12-19; any later candidate or environment needs a fresh disposition",
+  "registry_slot": "Temporarily replaces the c5ace8df081b production GO binding; restore byte-identical to c5-saved-RELEASE_GATE_REGISTRY.json / c5-saved-RELEASE_MANIFEST.json after the deploy ends.",
+  "recorded_by": "Claude (interactive user-response transcription; no external identity signature claimed)",
+  "evidence": {
+    "admission_gate_evidence": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
+    "build_artifacts": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-build-verified-artifacts.json",
+    "unsigned_rebind_readback": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-unsigned-rebind-readback.json",
+    "build_workflow_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47352013068"
+  }
+}

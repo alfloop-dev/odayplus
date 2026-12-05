@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "record_kind": "candidate-npm-audit-local",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude2",
+  "recorded_at": "2026-12-04T02:28:13Z",
+  "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+  "inputs": {
+    "package-lock.json_sha256": "208b0f72cf0bed49887bdd972d0b99c4ab0eceb95d37e0d1fc035316bad1edb1",
+    "package.json_sha256": "2467c124a92b5fcf4b8466aab4fbd4cc3f4fe4800c8ccd65040d593e1fc774e4",
+    "extracted_with": "git show 408521c85b9e:package-lock.json / package.json into an empty temp dir"
+  },
+  "npm_version": "10.9.9",
+  "full_lockfile": {
+    "command": "npm audit --package-lock-only --json",
+    "exit_code": 1,
+    "vulnerabilities": {
+      "info": 0,
+      "low": 0,
+      "moderate": 6,
+      "high": 1,
+      "critical": 0,
+      "total": 7
+    },
+    "findings": [
+      {
+        "package": "@typescript-eslint/eslint-plugin",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          "node_modules/@typescript-eslint/eslint-plugin"
+        ],
+        "advisories": [],
+        "via_packages": [
+          "@typescript-eslint/type-utils",
+          "@typescript-eslint/utils"
+        ]
+      },
+      {
+        "package": "@typescript-eslint/parser",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          "node_modules/@typescript-eslint/parser"
+        ],
+        "advisories": [],
+        "via_packages": [
+          "@typescript-eslint/typescript-estree"
+        ]
+      },
+      {
+        "package": "@typescript-eslint/type-utils",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          "node_modules/@typescript-eslint/type-utils"
+        ],
+        "advisories": [],
+        "via_packages": [
+          "@typescript-eslint/typescript-estree",
+          "@typescript-eslint/utils"
+        ]
+      },
+      {
+        "package": "@typescript-eslint/typescript-estree",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          "node_modules/@typescript-eslint/typescript-estree"
+        ],
+        "advisories": [],
+        "via_packages": [
+          "minimatch"
+        ]
+      },
+      {
+        "package": "@typescript-eslint/utils",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          "node_modules/@typescript-eslint/utils"
+        ],
+        "advisories": [],
+        "via_packages": [
+          "@typescript-eslint/typescript-estree"
+        ]
+      },
+      {
+        "package": "minimatch",
+        "severity": "moderate",
+        "range": "7.0.0 - 11.0.7",
+        "nodes": [
+          "node_modules/@typescript-eslint/typescript-estree/node_modules/minimatch"
+        ],
+        "advisories": [
+          {
+            "title": "minimatch has potential denial of service via globparts amplification",
+            "url": "https://github.com/advisories/GHSA-g3hv-75wg-m249",
+            "range": ">=7.0.0 <11.0.1"
+          },
+          {
+            "title": "minimatch: minimatch.escape() output matches more or less than the literal input",
+            "url": "https://github.com/advisories/GHSA-c859-jr93-m5j4",
+            "range": ">=7.4.0 <=11.0.7"
+          }
+        ],
+        "via_packages": []
+      },
+      {
+        "package": "ws",
+        "severity": "high",
+        "range": "8.0.0 - 8.22.2",
+        "nodes": [
+          "node_modules/ws"
+        ],
+        "advisories": [
+          {
+            "title": "ws: Memory exhaustion DoS via unbounded automatic pong responses",
+            "url": "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+            "range": ">=8.0.0 <8.23.0"
+          }
+        ],
+        "via_packages": []
+      }
+    ]
+  },
+  "production_only": {
+    "command": "npm audit --package-lock-only --omit=dev --json",
+    "exit_code": 0,
+    "vulnerabilities": {
+      "info": 0,
+      "low": 0,
+      "moderate": 0,
+      "high": 0,
+      "critical": 0,
+      "total": 0
+    }
+  },
+  "classification": {
+    "ws_8.21.1": "lockfile marks node_modules/ws dev=true; its only dependent is node_modules/happy-dom (dev=true, the vitest DOM environment). GHSA-37g9-w4hg-h9qr (memory exhaustion DoS via unbounded automatic pong responses, fixed in 8.23.0) is reachable only in the local/CI test runner, not in any built image.",
+    "typescript_eslint_and_minimatch": "lint-time toolchain (@typescript-eslint 6.16.0-8.72.2 via minimatch GHSA-g3hv-75wg-m249 / GHSA-c859-jr93-m5j4); dev-only.",
+    "change_vs_be095_disposition": "The last accepted dev-only npm deviation (HUMANOPS-DEV-ADMISSION-20261117B, be095f9f4, review_by 2026-12-01, now expired) disclosed 6 moderate / 0 high. This candidate has 6 moderate + 1 HIGH (ws). Not reclassified here; it needs a fresh Human/Ops disposition for gate-4."
+  },
+  "not_done": "No dependency was changed or upgraded by this task; findings are disclosed, not fixed."
+}

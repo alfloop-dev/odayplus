@@ -1,0 +1,53 @@
+{
+ "schema_version": 1,
+ "record_kind": "humanops-dev-go-and-lease-request-unapproved",
+ "status": "requested",
+ "is_approval": false,
+ "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+ "requested_by": "Claude (current owner of the task; not an approver)",
+ "requested_at": "2026-12-05",
+ "approver_required": "Human/Ops = project owner 蔡尚志. No field here is an approval; approved_by/approval_id/nonce are intentionally absent.",
+ "supersedes_request": "humanops-dev-go-request.json (408521c85b9e). Its approval HUMANOPS-DEV-ADMISSION-20261204A covers 408521c85b9e only and is not reused; see candidate-408521c85b9e-superseded-by-dev-d4031ec121e6.json.",
+ "exact_tuple": {
+  "candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+  "release_id": "odp-8943bf817dba",
+  "manifest_digest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
+  "manifest_file_sha256": "164e96ce974ff20e8b9c62399f20e54daf8d78fefc0688c1e5cb96fa3543bec3 (byte-identical to artifact runtime-release-manifest-8943bf8... id 15851382231 of run 47352013068, re-downloaded 2026-12-05)",
+  "manifest_run_id": "47352013068",
+  "release_profile": "dev-admin",
+  "target_environment": "dev",
+  "action": "deploy",
+  "rollback_release": "odp-c149044f866b (manifest sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61), embedded in the built manifest",
+  "live_now": "odp-c149044f866b (API/Web 100%); must be re-read right before the lease request"
+ },
+ "changes_since_408521_request": "PR #1861 (deploy-dev read-back survives rerun), #1864 (operator intake focus test), #1865 (production scheduler read-back recovery). OpenAPI unchanged (403 ops, 0 breaking), migrations unchanged (additive Alembic 0031/0032 already reviewed).",
+ "decisions_needed": [
+  {
+   "id": "D1-dev-go",
+   "what": "registry release.decision go (admission_target dev) for exactly the tuple above: one Runtime Release deploy phase, dev DB migrations allowed (additive Alembic 0031/0032), external sources stay disabled, no staging/production change."
+  },
+  {
+   "id": "D2-gate-4-disposition",
+   "what": "gate-4 passed-with-deviation for this dev candidate only, accepting: (a) H01 external LGPL receipt still missing; (b) dev-only npm audit 6 moderate + 1 HIGH (ws 8.21.1 via happy-dom test environment, GHSA-37g9-w4hg-h9qr). Production npm audit of build 47352013068 = 0 (artifact 15848509107). A ws 8.23.0 lockfile fix is verified locally only and lands on a later candidate.",
+   "evidence": [
+    "dec04-8943bf8-original-dev-admission-gate-evidence.json"
+   ]
+  },
+  {
+   "id": "D3-gate-0-1-acceptance",
+   "what": "accept gate-0 on push CI 47286069661 and merge group CI 47279218044 (both success, every job success), and gate-1 on the c149..8943bf8 contract readback (OpenAPI byte-identical 403 ops, 0 breaking)."
+  },
+  {
+   "id": "D4-lease",
+   "what": "one short-lived Supervisor release lease on ODP-DEV-MANUAL-REDEPLOY-261204 (kind runtime_release_deploy, approved_by Human/Ops, new approval_id and nonce) for the exact tuple above, manifest_run_id 47352013068."
+  }
+ ],
+ "simulation": "dec04-8943bf8-unsigned-rebind-readback.json: with this registry, the only dev admission and Supervisor issuance refusals are decision no-go and gate-4 blocked/no receipt, i.e. exactly D1 and D2.",
+ "sequence_after_approval": [
+  "1. Record the approval file and flip release.decision/human_signoff and gate-4 on this branch.",
+  "2. Evidence-only PR #1862 lands on dev (any product commit landing first supersedes this candidate).",
+  "3. Canonical working tree (/home/lupin/odayplus) gets the merged registry/manifest (issuer reads them there).",
+  "4. Task in_progress without waiting_for; re-read live dev; register the lease request; Supervisor signs and dispatches the deploy phase.",
+  "5. After the deploy ends: restore the c5 registry/manifest byte-identical (69c5b6c3... / 88d66947...) and re-run automatic_dev.previous_deployment() read-only."
+ ]
+}

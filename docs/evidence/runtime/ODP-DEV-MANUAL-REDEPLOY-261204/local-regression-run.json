@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "record_kind": "local-regression-run",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude2",
+  "head_under_test": "working tree of task branch at 5361ff2ca (registry/manifest rebound to 408521c85b9e)",
+  "command": "UV_PYTHON=3.12 uv run --frozen pytest -q -p no:cacheprovider tests/e2e/test_release_gate_registry.py tests/release/test_release_manifest.py tests/release/test_release_profile.py tests/release/test_runtime_admission.py tests/release/test_release_manifest_cli.py tests/release/test_first_release_staging_production.py tests/release/test_probe_release_target_absence.py tests/ops/test_release_receipts.py tests/ops/test_deploy_workflow_contract.py tests/ops/test_dev_rollout.py tests/ops/test_cloud_run_live_deployment.py",
+  "exit_code": 1,
+  "failed": [
+    "tests/e2e/test_release_gate_registry.py::test_product_gate_accepts_expected_sha",
+    "tests/e2e/test_release_gate_registry.py::test_dev_merge_gate_accepts_valid_registry_and_require_go_checks_packet"
+  ],
+  "failure_cause": "Playwright --list exited 1: Cannot find module '@playwright/test' (worker worktree has no node_modules)",
+  "ab_check": "Same two tests on a git-archive copy of origin/dev 408521c85b9e (c5 registry sha256 69c5b6c3..., manifest 88d66947...) fail with the same Playwright module error, so they do not depend on this rebind. CI with node_modules decides them.",
+  "other_tests": "all other selected tests passed",
+  "also": "python3 delivery_toolchain/e2e/check_release_gate_registry.py exit 0 (NO-GO, 2/7 cleared)"
+}

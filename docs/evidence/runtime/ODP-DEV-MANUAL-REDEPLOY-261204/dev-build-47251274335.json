@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-build-only-run",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude2",
+  "reviewer": "Codex",
+  "recorded_at": "2026-12-04T02:43:14Z",
+  "dispatch": {
+    "dispatched_by": "Claude2 via gh workflow run (token identity of the worker host)",
+    "dispatched_at_utc": "2026-12-04T02:23:59Z",
+    "command": "gh workflow run deploy-dev.yml -R alfloop-dev/odayplus --ref dev -f phase=build -f environment=dev -f release_sha=408521c85b9ecd80088414ea54bb57c5c1241b0a -f task_id=ODP-DEV-MANUAL-REDEPLOY-261204 -f release_profile=dev-admin -f rollback_manifest=docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
+    "local_precheck": "delivery_toolchain/release/check_release_phase.py with the same inputs at 408521c85b9e exited 0 before dispatch",
+    "origin_dev_at_dispatch": "408521c85b9ecd80088414ea54bb57c5c1241b0a"
+  },
+  "run": {
+    "run_id": 47251274335,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47251274335",
+    "workflow": "Runtime Release (.github/workflows/deploy-dev.yml)",
+    "event": "workflow_dispatch",
+    "head_branch": "dev",
+    "head_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+    "attempt": 1,
+    "conclusion": "success",
+    "created_at": "2026-12-04T02:24:01Z",
+    "updated_at": "2026-12-04T02:33:03Z",
+    "jobs": [
+      {
+        "name": "Validate release phase inputs",
+        "conclusion": "success"
+      },
+      {
+        "name": "Build once and publish the immutable artifact handoff",
+        "conclusion": "success"
+      },
+      {
+        "name": "Destroy a failed held or expired superseded verified staging release",
+        "conclusion": "skipped"
+      },
+      {
+        "name": "Verify standing dev authority and exact built manifest",
+        "conclusion": "skipped"
+      },
+      {
+        "name": "Verify the Supervisor lease authorises this deploy",
+        "conclusion": "skipped"
+      },
+      {
+        "name": "Deploy the admitted artifact by immutable digest",
+        "conclusion": "skipped"
+      },
+      {
+        "name": "Verify production watch and clean up ephemeral staging",
+        "conclusion": "skipped"
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "artifact_id": 15801911481,
+      "name": "runtime-release-manifest-408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "github_artifact_digest": "sha256:e30093a4c30af4a46fd64754e82bc97d67d5dd980595b6eab2a0d0c4def0d084",
+      "downloaded_zip_sha256": "e30093a4c30af4a46fd64754e82bc97d67d5dd980595b6eab2a0d0c4def0d084",
+      "zip_equals_github_digest": true,
+      "member": "RELEASE_MANIFEST.json",
+      "member_sha256": "885a842bf1bdac468aeee78621d8db8772b1a670f4cf2a249cd65512c40db334",
+      "expires_at": "2027-03-04T02:24:02Z"
+    },
+    {
+      "artifact_id": 15803007430,
+      "name": "runtime-release-images-408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "github_artifact_digest": "sha256:5c52772d6dc313311548e457626d04c6dd59dc8944226efae72980356e5dc644",
+      "downloaded_zip_sha256": "5c52772d6dc313311548e457626d04c6dd59dc8944226efae72980356e5dc644",
+      "zip_equals_github_digest": true,
+      "member": "runtime-release-images.json",
+      "member_sha256": "5c1451a1a7d2a2058ff8dc68907e0f0e43196bb31ffa3e361b841c8206eb5b2b",
+      "expires_at": "2027-03-04T02:24:02Z"
+    },
+    {
+      "artifact_id": 15802320782,
+      "name": "release-npm-audit-receipt-dev",
+      "github_artifact_digest": "sha256:71d84177cb50731b7ac0a546040a5810a90060bbbb443f57c484f2c255c972c5",
+      "downloaded_zip_sha256": "71d84177cb50731b7ac0a546040a5810a90060bbbb443f57c484f2c255c972c5",
+      "zip_equals_github_digest": true,
+      "member": "npm-audit-receipt.json",
+      "member_sha256": "3a716e32e8c7c57a0b47b1be18c46b5514fc9dd8b230fcb3bf8275e47d072a95",
+      "expires_at": "2027-03-04T02:24:02Z"
+    },
+    {
+      "artifact_id": 15803355215,
+      "name": "release-phase-receipt-dev-build",
+      "github_artifact_digest": "sha256:ac87c9393b0b0c328a444fb93837de1fa323eb64ec7a4a96096c90c8c5f18da5",
+      "downloaded_zip_sha256": "ac87c9393b0b0c328a444fb93837de1fa323eb64ec7a4a96096c90c8c5f18da5",
+      "zip_equals_github_digest": true,
+      "member": "release-phase-receipt.json",
+      "member_sha256": "2819aab7910f8a8167f6b5eac6db4a976302586ae03939dffef93219bf466bb7",
+      "expires_at": "2027-03-04T02:24:02Z"
+    },
+    {
+      "artifact_id": 15801805498,
+      "name": "release-environment-receipt-dev-build",
+      "github_artifact_digest": "sha256:bce157c8bb5a76de4bf465cd90085701dfdb2b0f6fc6d2dc3d31460283701472",
+      "downloaded_zip_sha256": "bce157c8bb5a76de4bf465cd90085701dfdb2b0f6fc6d2dc3d31460283701472",
+      "zip_equals_github_digest": true,
+      "member": "release-environment-receipt.json",
+      "member_sha256": "ed29839eb74c1bb9f228adbd17e0cf47b580828d1bb966831c7334cd6a6e9eb7",
+      "expires_at": "2027-03-04T02:24:02Z"
+    }
+  ],
+  "manifest": {
+    "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+    "release_id": "odp-408521c85b9e",
+    "manifest_digest": "sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86",
+    "release_profile": {
+      "model_readiness": "not_claimed",
+      "name": "dev-admin",
+      "target_environment": "dev"
+    },
+    "components": {
+      "api": {
+        "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:644b110f8447cff781f0858731430f9fbe4c4dd5850c2ac3f6e71ad87cdead44"
+      },
+      "migration": {
+        "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:6b9190dc0522b9647cb5fd6ff130628eeee0cfbcb336900016f100baa4d76d0c",
+        "shares_image_with": "worker"
+      },
+      "scheduler": {
+        "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:206c4230f8b2bb0207295c2f1c27558931075a94abd93adceb3651cb2eb04f82"
+      },
+      "web": {
+        "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:b9817beed7a68c64c6f41d00b415ef6eb45d04bdf9b17d7f64a21ed083fcc4a2"
+      },
+      "worker": {
+        "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:6b9190dc0522b9647cb5fd6ff130628eeee0cfbcb336900016f100baa4d76d0c"
+      }
+    },
+    "rollback_release": {
+      "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+      "release_id": "odp-c149044f866b",
+      "manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61"
+    },
+    "rollback_equals_c149_binding": true,
+    "committed_copies": {
+      "docs/evidence/gates/RELEASE_MANIFEST.json": "885a842bf1bdac468aeee78621d8db8772b1a670f4cf2a249cd65512c40db334",
+      "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/built-RELEASE_MANIFEST-408521c85b9e.json": "885a842bf1bdac468aeee78621d8db8772b1a670f4cf2a249cd65512c40db334",
+      "byte_identical_to_artifact_member": true
+    }
+  },
+  "receipts": {
+    "phase_receipt_task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+    "phase_receipt_admitted": true,
+    "environment_receipt_task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+    "environment_receipt_admitted": true,
+    "npm_audit_production": "0 findings (omit dev); copied verbatim as build-npm-audit-receipt-47251274335.json"
+  },
+  "effects": "build only: images published to oday-plus-dev Artifact Registry by the existing build job; all deploy jobs skipped (no lease); nothing live changed."
+}

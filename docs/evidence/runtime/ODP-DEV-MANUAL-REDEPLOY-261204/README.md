@@ -1,0 +1,64 @@
+# ODP-DEV-MANUAL-REDEPLOY-261204：簽章手動部署 dev 408521c85b9e
+
+目標是真的把 dev tip `408521c85b9e`（含 PR #1860）部署到 dev，讓自動 dev 部署恢復。
+
+自動部署目前全部在 preflight 被拒。原因是 run 47127386695 attempt 1 的 live step 失敗後，該 run 在 2026-12-03T15:07Z 被 rerun，讀回收據 artifact 因此消失，線上版本被判為未知。
+
+## 已完成
+
+| 項目 | 結果 | 檔案 |
+|---|---|---|
+| 線上讀回（02:23:11Z） | api/web 100% 在 c149044f866b，兩個 Scheduler trigger 指向 c149 job | `dev-live-readback-20261204T0223Z.json` |
+| Build-only dispatch | Runtime Release run [47251274335](https://github.com/alfloop-dev/odayplus/actions/runs/47251274335) 成功；所有 deploy job 都 skip | `dev-build-47251274335.json` |
+| Manifest | `sha256:28aae7de…bbd86`，dev-admin，rollback 為 `odp-c149044f866b`；與 artifact 位元組相同 | `built-RELEASE_MANIFEST-408521c85b9e.json` |
+| c5 原檔備份 | registry `69c5b6c3…`、manifest `88d66947…` | `c5-saved-*.json` |
+| gate-0 | merge group CI 47237557769 全部 lane 成功；push CI 47243621635 有一支 product-node focus flake（已揭露，未重跑） | `candidate-ci-408521c85b9e.json` |
+| gate-1 | c149..408521c8：OpenAPI 完全相同；只新增 3 張表；solver 新欄位皆為選填 | `contract-review-408521c85b9e.json` |
+| gate-4 證據 | production npm audit 0；dev-only 6 moderate＋1 high（ws，經 happy-dom） | `npm-audit-408521c85b9e.json`、`build-npm-audit-receipt-47251274335.json` |
+| Registry 換綁 | 已套用在 task branch，`decision: no-go`；gate-0/1 passed，gate-4 blocked | `docs/evidence/gates/*` |
+
+模擬結果：在暫存副本上只補 GO 簽核與 gate-4 處置，`registry_admission_errors(dev)` 回傳空清單，簽發器的兩項綁定檢查也是空清單。
+
+## 等待負責人（Human/Ops）
+
+完整的精確組合寫在 `humanops-dev-go-request.json`：
+
+1. **D1**：dev GO。
+2. **D2**：gate-4 偏差處置。H01 仍缺；dev-only 的 `ws` high 是新出現的。
+3. **D3**：接受 gate-0／gate-1。
+4. **D4**：一張 lease。
+
+worker 不寫任何 approval、GO 或 lease。
+
+## 之後的步驟
+
+1. PR 合進 dev。
+2. 更新 canonical 工作樹的兩個 registry 檔。
+3. 登記 lease，由 Supervisor 簽發並部署。
+4. 部署結束後，把 c5 原檔逐位元組還回，用 sha256 證明。
+5. 唯讀重跑 `automatic_dev.previous_deployment()`。
+
+## 2026-12-04 更新：核准的 408521c85b9e 已無法部署
+
+PR #1861（`d4031ec121e6`，改了 `deploy-dev.yml`、`automatic_dev.py` 與其測試）在負責人核准之後才合進 dev。部署從 `ref=dev` 觸發，`deploy-dev.yml` 會檢查候選到觸發 SHA 之間只能有 evidence 變更。對 `408521c85b9e → d4031ec121e6` 跑同一個 `check_candidate_ancestry` 會被拒，完整輸出在 `candidate-408521c85b9e-superseded-by-dev-d4031ec121e6.json`。
+
+- 核准 `HUMANOPS-DEV-ADMISSION-20261204A`／`HUMANOPS-DEV-LEASE-20261204A` 只涵蓋原本那組精確組合，所以**不沿用**到任何新候選。
+- 新候選要重走一次：對目前的 dev tip 做 build-only dispatch → 換綁 → gate-0/1/4 → 負責人重新核准 → lease → 部署。
+- worker 在本機用同樣輸入對 `d4031ec121e6` 跑 `check_release_phase.py --phase build` 通過（exit 0）。但 `gh workflow run deploy-dev.yml ... -f phase=build` 被 auto mode 權限層拒絕，沒有送出。
+- canonical 工作樹的 registry／manifest 仍是 c5 原檔，task 沒有動過，也沒有登記 lease。
+
+## 2026-12-05 rebind to 8943bf817dba
+
+Dev tip moved past 408521c85b9e (#1861, #1864, #1865), so the 408521 approval no longer applies. The canonical registry/manifest on this branch are now bound to 8943bf817dba (build 47352013068, manifest sha256:1589e4f9..., file byte-identical to the build artifact), decision no-go and gate-4 blocked until the owner decides D1–D4 in `humanops-dev-go-request-8943bf817dba.json`. Gate-0/1 receipts and the 408521 history are preserved.
+
+## 2026-12-05 Human/Ops GO for 8943bf817dba
+
+Owner 蔡尚志 approved D1–D4 of `humanops-dev-go-request-8943bf817dba.json` in session ("全部核准"), recorded as `humanops-dev-deploy-authorization-20261205.json` (`HUMANOPS-DEV-ADMISSION-20261205A` / lease `HUMANOPS-DEV-LEASE-20261205A`). Transcribed by Claude; not an external identity signature. Registry now `decision: go`, gate-4 `passed-with-deviation` (H01 + dev-only `ws` HIGH, review_by 2026-12-19). Scope: 1 release request, 1 short-lived lease, 1 dev deploy phase; staging/production untouched.
+
+Still not done (this PR only lands the binding and approval record):
+
+1. Land this PR on dev. If dev moves past 8943bf817dba with non-evidence changes before deploy, this approval does not carry over (same as 408521).
+2. Re-read live dev Cloud Run traffic and scheduler targets (expect c149044f866b), confirm no production deploy run in progress, then `release_lease_request`; task stays in_progress while the lease is requested and issued.
+3. Signed manual dev deploy via the existing Runtime Release dev path; never rerun a failed deploy-dev run.
+4. Restore the c5 registry/manifest byte-identical from `c5-saved-*.json` and prove by sha256.
+5. Read-only `automatic_dev.previous_deployment()` to confirm preflight no longer refuses for unknown live release.
