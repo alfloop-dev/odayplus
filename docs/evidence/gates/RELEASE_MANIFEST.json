@@ -1,30 +1,30 @@
 {
-  "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+  "candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
   "components": {
     "api": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:644b110f8447cff781f0858731430f9fbe4c4dd5850c2ac3f6e71ad87cdead44"
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:5136c2ae575206f0e21c456a2512d9acce1d68b95e2ebafd3422b1e3e8b5af96"
     },
     "migration": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:6b9190dc0522b9647cb5fd6ff130628eeee0cfbcb336900016f100baa4d76d0c",
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:27462828c961997f4a9d2f20d5e8d7eb07b176081715ea04574667fb39631156",
       "shares_image_with": "worker"
     },
     "scheduler": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:206c4230f8b2bb0207295c2f1c27558931075a94abd93adceb3651cb2eb04f82"
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:c826692c6b6b24de6beee31afa7e2af137bf52baf442005a118f411e8572c3b8"
     },
     "web": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:b9817beed7a68c64c6f41d00b415ef6eb45d04bdf9b17d7f64a21ed083fcc4a2"
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:0de40785fcd47035c5296f2f2bd639c86b7f94ad773a404e03347aac10468baa"
     },
     "worker": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:6b9190dc0522b9647cb5fd6ff130628eeee0cfbcb336900016f100baa4d76d0c"
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:27462828c961997f4a9d2f20d5e8d7eb07b176081715ea04574667fb39631156"
     }
   },
-  "created_at": "2026-12-04T00:34:39+00:00",
-  "created_by_workflow": "github://alfloop-dev/odayplus/.github/workflows/deploy-dev.yml@408521c85b9ecd80088414ea54bb57c5c1241b0a",
+  "created_at": "2026-12-04T06:09:47+00:00",
+  "created_by_workflow": "github://alfloop-dev/odayplus/.github/workflows/deploy-dev.yml@8943bf817dba14d73281d3ab24eeac7753acc9b2",
   "data_contract_digest": "sha256:7325bcd08bdecdc88345713ff3ce94071c736b5a9a40d268efe826baf51f69cb",
   "external_sources_expected_enabled": [],
-  "manifest_digest": "sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86",
+  "manifest_digest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
   "migration_digest": "sha256:9e00e68611213de74d851045aa88255108d8b4e56838a9e7b7b41f1fa47e8cc6",
-  "release_id": "odp-408521c85b9e",
+  "release_id": "odp-8943bf817dba",
   "release_profile": {
     "model_readiness": "not_claimed",
     "name": "dev-admin",
@@ -58,25 +58,25 @@
     }
   },
   "sbom_refs": [
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:5c6fcb9485f800c33712a8e87fbe06f4dc0ca14204438dd2671ae170b87a43dd",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:63cc5a1a693c8723749c4b0e2e7d3759f18be3590326c339f6f8735dc4457782",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:054e1ded1f7b5895f7329ec4fe4fe570c98285d86fcac4efa0eafd1021e85f77",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:7efea3caf66e88d0992df593ae1b116400f8bba6a424be725ea4daf3f399e260"
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:8de54f7217cc3ab82784ca2d0fcbb79701174548290759bd3140da0ba96dd9f5",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:dc42341bcdce7c9c4188a115705ed7038318ef4e2fa78f61fbbb08baf650419b",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:46b4cd171d72a96bac94f6d522fdc52b41b2e1b70a243e719832c9a5830c713f",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:27cd4277e85d3ac09c9fc74d22571305ce00c9d70e2029cb7cfbb2e738adba08"
   ],
   "schema_version": 2,
   "signature_refs": [
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:95cb7794ee870e30fd872cf7ba3df4cb7f59ce6eaabff01022880cb7ba1c6f80",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:5af0001d5bff3189ddcfb4ae81791194e9b3009d7b106a455eb04c7513765418",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:5586aa283839586a3c85399c7bb638ee89067c98ad7485a06dbf0525c6f73303",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:08c67ec97078efc0fcd50c8cf9cce054e45ea6cad4582229a38bf349fa6c5aee"
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:210031c2068d301636adc2f13997a2a07d121df5505584ca00bb978640e8a8aa",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:8b2d03a0c88696a2a4d21140516d448837442355468ac560c3cb735a1f34f2e9",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:6425f8d65cb87a6bdc068ee2048e2956cddd1d29542c54353b022f028fbd08d6",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:9020e1180b4b8a77cf7d47358c00911c4662c508c57c4f6877134e70da14f6a5"
   ],
   "source_policy_digest": "sha256:a1db5266a96174ebd995d97f71ad526980bf8c8e6248e459479722f71a03a037",
   "sources_off_attestation": {
     "all_sources_disabled": true,
-    "binding_digest": "sha256:98bbe72d4765f830d312c730e4e997dc2246c2bb9fef216a76fd22c121c164cc",
+    "binding_digest": "sha256:487ed58d0240474f4066bc2b2f31682328c97a811f499fc382c15b74735d5eac",
     "egress_evidence": {
       "cloud_run_egress": "ALL_TRAFFIC",
-      "contract_digest": "sha256:bad7bc2d4138c3ff18dbb6c4e20e4ef1bda35fa1aff74a834d42016a0472be34",
+      "contract_digest": "sha256:2ce2b5adae60a3ca8d6bb314e849ef9b2e908866f67c05827e172f749cb67d31",
       "deploy_entrypoint_vpc_binding": "verified",
       "firewall_egress": "default-deny",
       "kind": "runtime-release-egress-contract",

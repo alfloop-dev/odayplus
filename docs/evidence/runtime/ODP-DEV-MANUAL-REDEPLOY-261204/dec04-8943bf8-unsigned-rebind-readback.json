@@ -1,0 +1,66 @@
+{
+  "checked_at": "2026-12-04T22:13:18.954110+00:00",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "candidate": {
+    "candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+    "manifest_digest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
+    "target_environment": "dev",
+    "action": "deploy",
+    "manifest_run_id": 47352013068
+  },
+  "rollback": {
+    "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61"
+  },
+  "checks": {
+    "manifest_errors": [],
+    "registry_integrity_errors": [],
+    "admission_refusals": {
+      "dev": [
+        "registry decision is 'no-go', expected 'go'",
+        "gate-4 status is 'blocked', which does not clear the gate",
+        "gate-4 has no release receipt"
+      ],
+      "staging": [
+        "registry decision is 'no-go', expected 'go'",
+        "registry admits 'dev', not 'staging'; the release has not reached the stage that admits this environment",
+        "gate-2 status is 'blocked', which does not clear the gate",
+        "gate-2 has no release receipt"
+      ],
+      "production": [
+        "registry decision is 'no-go', expected 'go'",
+        "registry admits 'dev', not 'production'; the release has not reached the stage that admits this environment",
+        "gate-3 status is 'blocked', which does not clear the gate",
+        "gate-3 has no release receipt",
+        "gate-5 status is 'blocked', which does not clear the gate",
+        "gate-5 has no release receipt",
+        "gate-6 status is 'blocked', which does not clear the gate",
+        "gate-6 has no release receipt"
+      ]
+    },
+    "old_pr_approval_replayed": {
+      "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "manifest_digest": "sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86",
+      "refusals": [
+        "registry release.manifest_digest does not match the manifest committed at the release SHA; the registry and the artifact identity disagree",
+        "release.candidate_sha '408521c85b9ecd80088414ea54bb57c5c1241b0a' is an ancestor of expected SHA '8943bf817dba14d73281d3ab24eeac7753acc9b2', but intervening commits touch non-evidence paths: .github/workflows/deploy-dev.yml, apps/web/features/operator/network/__tests__/NetworkFindAreasWorkspace.route-gate.test.tsx, delivery_toolchain/release/automatic_dev.py, product_ops/deployment/cloud_run_release_traffic.sh, product_ops/deployment/cloud_scheduler_trigger.py, tests/ops/test_cloud_run_live_deployment.py, tests/release/test_automatic_dev_deployment.py"
+      ]
+    },
+    "supervisor_lease_issuance_refusals": [
+      "registry decision is 'no-go', expected 'go'",
+      "gate-4 status is 'blocked', which does not clear the gate",
+      "gate-4 has no release receipt"
+    ],
+    "pinned_rollback_manifest_errors": []
+  },
+  "sha256": {
+    "draft_registry": "d87190088d910f756ee0b20d9140676f416486c80fc6ce670ab198474d9a32f5",
+    "official_manifest": "164e96ce974ff20e8b9c62399f20e54daf8d78fefc0688c1e5cb96fa3543bec3",
+    "official_manifest_artifact_zip": "2ae98913fa56b8fbb93400b9142a0d1d66e612f2aa291c98fae66395f9942e86",
+    "canonical_c5_registry": "69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89",
+    "canonical_c5_manifest": "88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7"
+  },
+  "human_approval_recorded": false,
+  "lease_requested": false,
+  "deployment_triggered": false
+}

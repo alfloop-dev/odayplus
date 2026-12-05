@@ -1,0 +1,80 @@
+{
+  "record_kind": "original_dev_release_rebind_evidence",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "is_approval": false,
+  "observed_at": "2026-12-04T14:30:49.594052+00:00",
+  "profile": "dev-admin",
+  "exact_tuple": {
+    "candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+    "manifest_digest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
+    "target_environment": "dev",
+    "action": "deploy",
+    "manifest_run_id": 47352013068
+  },
+  "build_evidence": ".odp_data/release/full-uat-current-dev-20261203/dec04-8943bf8-original-dev-build-verified-artifacts.json",
+  "still_serving": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+  "rollback": {
+    "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61"
+  },
+  "gate_0": {
+    "ci_run_id": 47286069661,
+    "attempt": 1,
+    "product_job": 144906877717,
+    "observed": "success"
+  },
+  "gate_1": {
+    "baseline_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "openapi_sha256": "1bb5d2192636fdec35490d072f2bd2d956ce814f922773819feca0c5d774726a",
+    "operations": 403,
+    "added_operations": 0,
+    "removed_operations": 0,
+    "breaking_issues": 0,
+    "api_contract_job": 144883052417,
+    "additive_migration_paths": [
+      "infra/db/migrations/000038_store_format_conversions.sql",
+      "infra/db/migrations/000038_store_format_conversions_sqlite.sql",
+      "infra/db/migrations/000039_core_store_leases.sql",
+      "infra/db/migrations/000039_core_store_leases_sqlite.sql",
+      "infra/db/migrations/versions/0031_store_format_conversions.py",
+      "infra/db/migrations/versions/0032_core_store_leases.py"
+    ],
+    "migration_and_model_paths_changed_since_previous_reviewed_candidate": false,
+    "contract_comparison_source_candidate": "d4031ec121e696822e26e4397354456e3477686b",
+    "contract_inputs_unchanged_between_candidates": true
+  },
+  "gate_4": {
+    "security_job": 144883052326,
+    "production_npm_artifact": 15848509107,
+    "production_npm_findings": 0,
+    "current_dev_npm_counts": {
+      "info": 0,
+      "low": 0,
+      "moderate": 6,
+      "high": 1,
+      "critical": 0,
+      "total": 7
+    },
+    "one_high_dev_dependency": {
+      "package": "ws",
+      "version": "8.21.1",
+      "advisory": "GHSA-37g9-w4hg-h9qr",
+      "devOnly": true
+    },
+    "h01_disposition": "Recorded outstanding in the original request; fresh disposition remains with Human/Ops",
+    "dev_npm_scan_source_candidate": "d4031ec121e696822e26e4397354456e3477686b",
+    "dev_npm_verified_lockfile_unchanged": true,
+    "dev_npm_scan_observation_source": "Previous same-lockfile scan in the original evidence",
+    "production_npm_scan_scope": "Verified workflow receipt: omit_dev=true, all five severity counts zero",
+    "new_local_dev_only_scan": {
+      "status": "blocked_by_automatic_permission_review",
+      "reason": "The command would send private lockfile-derived dependency data to the npm registry."
+    }
+  },
+  "authorization": "Original release owner must rebind the canonical registry, obtain the signed Human/Ops decision for the tuple, then request the single-use Supervisor lease.",
+  "human_decisions_pending": [
+    "Dev GO for the exact build and manifest, with the verified C149 rollback binding.",
+    "Gate 4 disposition for the original H01 receipt and the previously observed dev-only npm findings.",
+    "Review the exact protected-push and contract receipts before the original release lease is issued."
+  ]
+}

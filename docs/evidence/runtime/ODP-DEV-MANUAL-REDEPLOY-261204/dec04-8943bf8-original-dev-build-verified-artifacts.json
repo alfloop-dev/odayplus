@@ -1,0 +1,70 @@
+{
+  "run": 47352013068,
+  "candidateSha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+  "phase": "build",
+  "observedAt": "2026-12-04T14:29:39.544404+00:00",
+  "workflowStatus": "completed",
+  "workflowConclusion": "success",
+  "verifiedArtifacts": {
+    "phase": {
+      "id": 15848179534,
+      "name": "release-phase-receipt-dev-build",
+      "file": "release-phase-receipt.json",
+      "zipDigest": "sha256:395bc3b0020d64981ab3333b4ce14cd95ea4f9fecb2988121f825178e9631ab0",
+      "contentSha256": "bf067ce46b58e1f9d5e286124d31289601a6f0347405d64f27929c1ea5303960",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+      "environment": "dev",
+      "phase": "build",
+      "lease_supplied": false
+    },
+    "environment": {
+      "id": 15849018635,
+      "name": "release-environment-receipt-dev-build",
+      "file": "release-environment-receipt.json",
+      "zipDigest": "sha256:5e08938e158f2d7720a3707680ee9aeabcfbf30caea931e2e1b0ebcb4e3f8d28",
+      "contentSha256": "56faa2d224ba478e665610d49690e214bcba2607ecda2ce1029f7e39c79c1ade",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+      "environment": "dev"
+    },
+    "npm": {
+      "id": 15848509107,
+      "name": "release-npm-audit-receipt-dev",
+      "file": "npm-audit-receipt.json",
+      "zipDigest": "sha256:53886b272b8670818fa97c4e0614e364fd190397e2089737c35baa1f862e0287",
+      "contentSha256": "1996b67ae87c06ff44e37e65bafada9cee34a471eb40b3ffd570c8d1da3789ca",
+      "candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+      "status": "passed"
+    },
+    "images": {
+      "id": 15851990572,
+      "name": "runtime-release-images-8943bf817dba14d73281d3ab24eeac7753acc9b2",
+      "file": "runtime-release-images.json",
+      "zipDigest": "sha256:194abdda0d5f150806bf71debf935235e961957c98e3a4271e6946769dec74c5",
+      "contentSha256": "287f82ca3c13236f8fe26a4ebbeb88dfc59db42b85c6d625c4fae29bc137f971"
+    },
+    "manifest": {
+      "id": 15851382231,
+      "name": "runtime-release-manifest-8943bf817dba14d73281d3ab24eeac7753acc9b2",
+      "file": "RELEASE_MANIFEST.json",
+      "zipDigest": "sha256:2ae98913fa56b8fbb93400b9142a0d1d66e612f2aa291c98fae66395f9942e86",
+      "contentSha256": "164e96ce974ff20e8b9c62399f20e54daf8d78fefc0688c1e5cb96fa3543bec3",
+      "candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2"
+    }
+  },
+  "immutableManifest": {
+    "manifestDigest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
+    "candidateSha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+    "rollbackSha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "images": {
+      "api": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:5136c2ae575206f0e21c456a2512d9acce1d68b95e2ebafd3422b1e3e8b5af96",
+      "web": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:0de40785fcd47035c5296f2f2bd639c86b7f94ad773a404e03347aac10468baa",
+      "worker": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:27462828c961997f4a9d2f20d5e8d7eb07b176081715ea04574667fb39631156",
+      "scheduler": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:c826692c6b6b24de6beee31afa7e2af137bf52baf442005a118f411e8572c3b8",
+      "migration": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:27462828c961997f4a9d2f20d5e8d7eb07b176081715ea04574667fb39631156"
+    },
+    "schemaValidated": true,
+    "admissionFindings": []
+  },
+  "currentProtectedDevHead": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+  "candidateIsCurrentDev": true
+}

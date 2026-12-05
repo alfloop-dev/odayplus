@@ -46,3 +46,7 @@ PR #1861（`d4031ec121e6`，改了 `deploy-dev.yml`、`automatic_dev.py` 與其�
 - 新候選要重走一次：對目前的 dev tip 做 build-only dispatch → 換綁 → gate-0/1/4 → 負責人重新核准 → lease → 部署。
 - worker 在本機用同樣輸入對 `d4031ec121e6` 跑 `check_release_phase.py --phase build` 通過（exit 0）。但 `gh workflow run deploy-dev.yml ... -f phase=build` 被 auto mode 權限層拒絕，沒有送出。
 - canonical 工作樹的 registry／manifest 仍是 c5 原檔，task 沒有動過，也沒有登記 lease。
+
+## 2026-12-05 rebind to 8943bf817dba
+
+Dev tip moved past 408521c85b9e (#1861, #1864, #1865), so the 408521 approval no longer applies. The canonical registry/manifest on this branch are now bound to 8943bf817dba (build 47352013068, manifest sha256:1589e4f9..., file byte-identical to the build artifact), decision no-go and gate-4 blocked until the owner decides D1–D4 in `humanops-dev-go-request-8943bf817dba.json`. Gate-0/1 receipts and the 408521 history are preserved.

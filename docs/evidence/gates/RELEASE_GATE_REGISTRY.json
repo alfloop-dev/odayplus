@@ -3,7 +3,7 @@
   "registry_id": "ODP-RELEASE-GATE-REGISTRY",
   "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
   "generated_at": "2026-12-04",
-  "description": "TEMPORARY dev loan of the single canonical slot (owner decision 2026-12-04 on ODP-DEV-MANUAL-REDEPLOY-261204). Candidate 408521c85b9ecd80088414ea54bb57c5c1241b0a (dev tip incl. PR #1860) from Runtime Release dev build 47251274335, dev-admin manifest sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86, rollback to the live release odp-c149044f866b. The c5ace8df081b production GO (HUMANOPS-PRODUCTION-GO-20261202-R1783) is saved byte-identical in docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/c5-saved-RELEASE_GATE_REGISTRY.json (sha256 69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89) and in docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/c5-saved-RELEASE_MANIFEST.json (sha256 88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7); both files are restored byte-identical after the dev deploy ends (success or proven restore).",
+  "description": "Unsigned Dev-only preparation for the existing single manual recovery task.",
   "migration": {
     "from_schema_version": "1.0.0",
     "source_registry_id": "ODP-RELEASE-GATE-REGISTRY",
@@ -12,22 +12,17 @@
     "re_attestation_required": true
   },
   "release": {
-    "candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+    "candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
     "candidate_ref": "refs/heads/dev",
     "manifest_ref": "docs/evidence/gates/RELEASE_MANIFEST.json",
-    "manifest_digest": "sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86",
+    "manifest_digest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
     "stage": "candidate-built",
     "environment": "dev",
     "admission_target": "dev",
-    "decision": "go",
-    "decision_owner": "Human/Ops",
+    "decision": "no-go",
+    "decision_owner": "Human/Ops (decision pending)",
     "decision_date": "2026-12-04",
-    "decision_note": "GO for one dev deploy only under HUMANOPS-DEV-ADMISSION-20261204A: candidate 408521c85b9ecd80088414ea54bb57c5c1241b0a, dev-admin manifest sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86, Runtime Release dev build 47251274335, rollback to the live release odp-c149044f866b. Gate-0 passes on merge group CI 47237557769 (push CI 47243621635 product-node flake disclosed), gate-1 on the exact contract review; gate-4 is passed-with-deviation for the two disclosed deviations recorded on it. Dev DB migrations may run; external sources stay disabled; staging and production are out of scope. This authorizes one release request, one short-lived Supervisor lease (HUMANOPS-DEV-LEASE-20261204A) and one Runtime Release deploy phase. This binding temporarily replaces the c5ace8df081b production GO, which is restored byte-identical after the deploy.",
-    "human_signoff": {
-      "approver": "Human/Ops (owner 蔡尚志, interactive approval in the Claude Code conversation transcribed by Claude; not an external identity-system signature)",
-      "date": "2026-12-04",
-      "approval_id": "HUMANOPS-DEV-ADMISSION-20261204A"
-    }
+    "decision_note": "Preparation only. The exact Dev candidate requires Gate 4 disposition and a new Human/Ops GO. A single Supervisor deployment lease can follow the recorded GO."
   },
   "gates": [
     {
@@ -39,7 +34,7 @@
       "reviewer": "Claude",
       "status": "passed",
       "status_date": "2026-12-04",
-      "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
       "stage": "candidate-built",
       "environment": "dev",
       "admission_target": "dev",
@@ -52,31 +47,21 @@
       ],
       "evidence": [
         {
-          "kind": "command",
-          "ref": "make ci",
-          "description": "Aggregate bootstrap/lint/security/test/smoke/node-check target that backs the Code Gate."
-        },
-        {
-          "kind": "ci-check",
-          "ref": "github:CI/ci",
-          "description": "GitHub Actions CI job that must be green on the exact release candidate commit."
-        },
-        {
-          "kind": "ci-check",
-          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/candidate-ci-408521c85b9e.json",
-          "description": "Per-job CI records for exact candidate 408521c85b9e (merge group 47237557769 all lanes green; push 47243621635 one disclosed product-node focus flake)."
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
+          "description": "The exact protected Dev push CI 47286069661 passed. Build 47352013068 published the immutable same-SHA Dev manifest."
         }
       ],
       "receipts": [
         {
-          "receipt_id": "gate-0-408521c85b9e-ci",
-          "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+          "receipt_id": "gate-0-8943bf817dba-readback",
+          "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
           "result": "pass",
-          "recorded_at": "2026-12-04T02:42:31Z",
-          "recorded_by": "Claude2 (exact candidate CI reconciliation)",
-          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/candidate-ci-408521c85b9e.json",
+          "recorded_at": "2026-12-04T22:13:18.954110+00:00",
+          "recorded_by": "Codex (build and CI readback)",
+          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
           "gate_name": "Code Gate",
-          "summary": "Exact merge group CI 47237557769 on 408521c85b9ecd80088414ea54bb57c5c1241b0a ran and passed every lane (product-lint-unit, product-node, product-api-contract, product-db, product-e2e-gate, product-security, performance-gate, orchestrator, change-scope, freeze-policy; zero scope skips). Push CI 47243621635 on the same SHA passed 9 lanes and failed product-node on one timing-dependent focus assertion that passed in the merge group run; disclosed, not relabelled. Runtime Release dev build 47251274335 produced the immutable digests in the canonical manifest."
+          "summary": "The exact protected Dev push CI 47286069661 passed. Build 47352013068 published the immutable same-SHA Dev manifest."
         }
       ],
       "blockers": [],
@@ -306,6 +291,16 @@
           "gate_name": "Code Gate",
           "summary": "Exact push CI 46756321205 and merge group CI 46746154078 on c5ace8df081bad585bdd837aecd5b87a5a8dd274 both ran and succeeded in every lane: product-lint-unit, product-node, product-api-contract, product-db, product-e2e-gate, product-security, performance-gate, orchestrator, change-scope and freeze-policy (zero scope skips). Runtime Release staging build 46756644358 produced the immutable digests recorded in the canonical manifest.",
           "superseded_by_candidate": "408521c85b9ecd80088414ea54bb57c5c1241b0a"
+        },
+        {
+          "receipt_id": "gate-0-408521c85b9e-ci",
+          "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+          "result": "pass",
+          "recorded_at": "2026-12-04T02:42:31Z",
+          "recorded_by": "Claude2 (exact candidate CI reconciliation)",
+          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/candidate-ci-408521c85b9e.json",
+          "gate_name": "Code Gate",
+          "summary": "Exact merge group CI 47237557769 on 408521c85b9ecd80088414ea54bb57c5c1241b0a ran and passed every lane (product-lint-unit, product-node, product-api-contract, product-db, product-e2e-gate, product-security, performance-gate, orchestrator, change-scope, freeze-policy; zero scope skips). Push CI 47243621635 on the same SHA passed 9 lanes and failed product-node on one timing-dependent focus assertion that passed in the merge group run; disclosed, not relabelled. Runtime Release dev build 47251274335 produced the immutable digests in the canonical manifest."
         }
       ]
     },
@@ -318,7 +313,7 @@
       "reviewer": "Codex2",
       "status": "passed",
       "status_date": "2026-12-04",
-      "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
       "stage": "candidate-built",
       "environment": "dev",
       "admission_target": "dev",
@@ -331,26 +326,21 @@
       ],
       "evidence": [
         {
-          "kind": "test",
-          "ref": "tests/contract",
-          "description": "Contract test suite covering API, event, and shared frontend domain contracts."
-        },
-        {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/contract-review-408521c85b9e.json",
-          "description": "Contract diff review of c149044f866b..408521c85b9e (live dev release to candidate)."
+          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
+          "description": "The same release contract inputs compared to C149 have 403 operations and zero breaking issues. Contract job 144883052417 succeeded on this candidate."
         }
       ],
       "receipts": [
         {
-          "receipt_id": "gate-1-408521c85b9e-review",
-          "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+          "receipt_id": "gate-1-8943bf817dba-readback",
+          "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
           "result": "pass",
-          "recorded_at": "2026-12-04T02:42:31Z",
-          "recorded_by": "Claude2 (exact-candidate contract diff review)",
-          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/contract-review-408521c85b9e.json",
+          "recorded_at": "2026-12-04T22:13:18.954110+00:00",
+          "recorded_by": "Codex (build and CI readback)",
+          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
           "gate_name": "Contract Gate",
-          "summary": "c149044f866b..408521c85b9e (60 commits, 12 merges): OpenAPI byte-identical (403 ops, 0 issues); no event or model_ready schema change; Alembic 0031/0032 only CREATE new tables (core.store_format_conversions, core.store_leases, expansion.candidate_site_lease_terms) with drop-only downgrades; NetPlan lease constraints are opt-in optional fields. No breaking change; rollback to c149 leaves the new tables unused."
+          "summary": "The same release contract inputs compared to C149 have 403 operations and zero breaking issues. Contract job 144883052417 succeeded on this candidate."
         }
       ],
       "blockers": [],
@@ -426,6 +416,16 @@
           "gate_name": "Contract Gate",
           "summary": "Reviewed 60cf78695..be095f9f4 (114 commits; 60cf78695 is live on dev). OpenAPI: 396 -> 402 operations, 0 removed, 0 newly required request fields or parameters, 0 narrowed enums or type changes, 0 removed response fields; 326 -> 328 schemas, none removed or narrowed. No event schema change. Data: assisted_listing_intake migration 007 adds a nullable column with a NULL-tolerant CHECK (additive, rollback-compatible); model_ready view SQL unchanged. Model I/O: #1714 binds forecastops on the canonical training schema; rollback fails closed. product-api-contract passed on the candidate. No breaking change, so no migration/rollback plan is required.",
           "superseded_by_candidate": "a060115fb3a348fdcad7e5f40a66a7e5ea4a35fc"
+        },
+        {
+          "receipt_id": "gate-1-408521c85b9e-review",
+          "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+          "result": "pass",
+          "recorded_at": "2026-12-04T02:42:31Z",
+          "recorded_by": "Claude2 (exact-candidate contract diff review)",
+          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/contract-review-408521c85b9e.json",
+          "gate_name": "Contract Gate",
+          "summary": "c149044f866b..408521c85b9e (60 commits, 12 merges): OpenAPI byte-identical (403 ops, 0 issues); no event or model_ready schema change; Alembic 0031/0032 only CREATE new tables (core.store_format_conversions, core.store_leases, expansion.candidate_site_lease_terms) with drop-only downgrades; NetPlan lease constraints are opt-in optional fields. No breaking change; rollback to c149 leaves the new tables unused."
         }
       ]
     },
@@ -438,7 +438,7 @@
       "reviewer": "Claude",
       "status": "blocked",
       "status_date": "2026-12-04",
-      "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
       "stage": "dev-verified",
       "environment": "dev",
       "admission_target": "staging",
@@ -450,31 +450,10 @@
         "point-in-time correctness checked for model-ready data",
         "backfill, retry, and quarantine paths tested where applicable"
       ],
-      "evidence": [
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/DURABLE_PERSISTENCE_WIRING.md",
-          "description": "Durable persistence wiring evidence for the transactional and analytical data path."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/data",
-          "description": "Data contract and canonical model documentation set."
-        },
-        {
-          "kind": "script",
-          "ref": "delivery_toolchain/e2e/check_live_production_data.py",
-          "description": "Fail-closed live data-plane gate that reconciles deployed data against a commit-bound manifest."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-STAGING-ADMISSION-C5ACE8DF0-1783/humanops-staging-admission-authorization-20261201-r1783.json",
-          "description": "Owner #1783 B-path staging admission authorization and Data Gate disposition for c5ace8df081b."
-        }
-      ],
+      "evidence": [],
       "receipts": [],
       "blockers": [
-        "Temporarily rebound to dev candidate 408521c85b9ecd80088414ea54bb57c5c1241b0a for one signed manual dev deploy (ODP-DEV-MANUAL-REDEPLOY-261204). The c5ace8df081b Data Gate disposition and receipts are not transferable and are preserved byte-identical in docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/c5-saved-RELEASE_GATE_REGISTRY.json; the c5 binding is restored after the dev deploy ends."
+        "The staging gate awaits independent receipts for this exact candidate."
       ],
       "historical_receipts": [
         {
@@ -642,7 +621,7 @@
       "reviewer": "Antigravity2",
       "status": "blocked",
       "status_date": "2026-12-04",
-      "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
       "stage": "staging-verified",
       "environment": "staging",
       "admission_target": "production",
@@ -654,26 +633,10 @@
         "human approval and rollback path recorded",
         "solver hard constraints, feasibility, infeasibility diagnostics, and runtime report captured"
       ],
-      "evidence": [
-        {
-          "kind": "doc",
-          "ref": "docs/design/ODP_CORE_OPS_RELEASE_PROFILE.md",
-          "description": "Core-ops release profile specification and §8 Gate-3 deviation contract."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/staging-verified-summary.json",
-          "description": "11-stage ephemeral staging rehearsal and #1783 W3 isolated A/B restore proof summary for odp-c5ace8df081b (run 46824916667)."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/humanops-production-go-authorization-20261202-r1783.json",
-          "description": "Owner HD-15 / HD-24 #1783 B-path Production GO authorization (HUMANOPS-PRODUCTION-GO-20261202-R1783) signing the core-ops Gate-3 deviation."
-        }
-      ],
+      "evidence": [],
       "receipts": [],
       "blockers": [
-        "Temporarily rebound to dev candidate 408521c85b9ecd80088414ea54bb57c5c1241b0a for one signed manual dev deploy (ODP-DEV-MANUAL-REDEPLOY-261204). The c5ace8df081b Model and Solver Gate disposition and receipts are not transferable and are preserved byte-identical in docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/c5-saved-RELEASE_GATE_REGISTRY.json; the c5 binding is restored after the dev deploy ends."
+        "The production gate awaits independent receipts for this exact candidate."
       ],
       "historical_receipts": [
         {
@@ -707,9 +670,9 @@
       "scope": "All production or sensitive releases: secret scanning, dependency and SAST findings, RBAC/ABAC enforcement, sensitive export and audit controls, IAM/infrastructure review, and OSS licence compliance.",
       "owner": "Claude",
       "reviewer": "Antigravity2",
-      "status": "passed-with-deviation",
+      "status": "blocked",
       "status_date": "2026-12-04",
-      "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
       "stage": "candidate-built",
       "environment": "dev",
       "admission_target": "dev",
@@ -723,44 +686,21 @@
       ],
       "evidence": [
         {
-          "kind": "command",
-          "ref": "make security",
-          "description": "Dependency and static security scan target invoked by make ci."
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
+          "description": "Exact candidate security CI, the dependency findings, and the unresolved H01 disposition."
         },
         {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/npm-audit-408521c85b9e.json",
-          "description": "npm audit of the candidate lockfile: production 0 findings; full lockfile 6 moderate + 1 high (ws via happy-dom, dev-only)."
-        },
-        {
-          "kind": "ci-check",
-          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/candidate-ci-408521c85b9e.json",
-          "description": "product-security (secret scan, SAST, pip-audit) passed on the exact candidate in merge group 47237557769 and push 47243621635."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-deploy-authorization-20261204.json",
-          "description": "Owner exact-tuple dev deploy authorization with the disclosed deviations and scope limits."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/build-npm-audit-receipt-47251274335.json",
-          "description": "Production npm audit receipt of build 47251274335 (0 findings)."
+          "ref": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-build-verified-artifacts.json",
+          "description": "The candidate's build production dependency audit receipt reported zero production findings."
         }
       ],
-      "receipts": [
-        {
-          "receipt_id": "gate-4-408521c85b9e-20261204",
-          "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
-          "result": "pass",
-          "recorded_at": "2026-12-04T03:01:44Z",
-          "recorded_by": "Claude (exact-candidate build evidence reconciliation; Human/Ops disposition HUMANOPS-DEV-ADMISSION-20261204A)",
-          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-deploy-authorization-20261204.json",
-          "gate_name": "Security and Privacy Gate",
-          "summary": "product-security passed on 408521c85b9e in merge group CI 47237557769 and push CI 47243621635; Runtime Release dev build 47251274335 production npm audit reports 0 findings. The H01 and dev-only npm deviations (6 moderate + 1 high ws via happy-dom) remain disclosed and are accepted for this dev candidate only."
-        }
+      "receipts": [],
+      "blockers": [
+        "The H01 OSS Legal/Security authoritative receipt or an explicit exact-Dev release disposition is pending.",
+        "This built candidate still contains the scanned dev-only dependency versions. A separate ws lockfile fix has local evidence and needs its own hosted verification on a later candidate."
       ],
-      "blockers": [],
       "historical_receipts": [
         {
           "receipt_id": "gate-4-6140d0ef633c-20261002T130206Z",
@@ -790,14 +730,18 @@
           "gate_name": "Security and Privacy Gate",
           "summary": "product-security passed on be095f9f4 in push CI 44001410032 and merge group CI 43994081518; Runtime Release dev build 44008824347 ran secret scan, SAST, SBOM and signed image build and its production npm audit reports 0 findings. The H01 and dev-only npm deviations remain disclosed and are accepted for this dev candidate only.",
           "superseded_by_candidate": "a060115fb3a348fdcad7e5f40a66a7e5ea4a35fc"
+        },
+        {
+          "receipt_id": "gate-4-408521c85b9e-20261204",
+          "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+          "result": "pass",
+          "recorded_at": "2026-12-04T03:01:44Z",
+          "recorded_by": "Claude (exact-candidate build evidence reconciliation; Human/Ops disposition HUMANOPS-DEV-ADMISSION-20261204A)",
+          "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-deploy-authorization-20261204.json",
+          "gate_name": "Security and Privacy Gate",
+          "summary": "product-security passed on 408521c85b9e in merge group CI 47237557769 and push CI 47243621635; Runtime Release dev build 47251274335 production npm audit reports 0 findings. The H01 and dev-only npm deviations (6 moderate + 1 high ws via happy-dom) remain disclosed and are accepted for this dev candidate only."
         }
-      ],
-      "deviation": {
-        "description": "For candidate 408521c85b9e entering dev only: (1) H01 - the external authoritative LGPL receipt is still missing and is not claimed as passed; (2) dev-only npm dependencies report 6 moderate, 1 high (ws 8.21.1 via happy-dom, GHSA-37g9-w4hg-h9qr), 0 critical (full lockfile audit) and are not reclassified. Production npm audit of the build is clean. Any later candidate or environment needs a fresh disposition.",
-        "approver": "Human/Ops (owner 蔡尚志, 2026-12-04, HUMANOPS-DEV-ADMISSION-20261204A in the Claude Code conversation; transcribed by Claude)",
-        "review_by": "2026-12-18",
-        "artifact": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-deploy-authorization-20261204.json"
-      }
+      ]
     },
     {
       "id": "gate-5",
@@ -808,7 +752,7 @@
       "reviewer": "Human/Ops",
       "status": "blocked",
       "status_date": "2026-12-04",
-      "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
       "stage": "staging-verified",
       "environment": "staging",
       "admission_target": "production",
@@ -819,31 +763,10 @@
         "UAT scope, data, and accounts prepared for affected roles",
         "P0/P1 UAT defects are zero and high-risk workflows are signed off"
       ],
-      "evidence": [
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/PRODUCT_E2E_READINESS_REPORT.md",
-          "description": "Deterministic product E2E readiness report mapping P0 scenarios to executable tests."
-        },
-        {
-          "kind": "script",
-          "ref": "delivery_toolchain/e2e/check_live_e2e_gate.py",
-          "description": "Fail-closed live E2E gate bound to exact release SHA and core-ops profile."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46824916667/runtime-release-staging-validation/remote-staging-proof/staging-46824916667.json",
-          "description": "Live 11-stage ephemeral staging rehearsal proof including live_e2e_gate for odp-c5ace8df081b (run 46824916667)."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/uat-signoff-core-ops-20261202-r1783.yaml",
-          "description": "Standing-authorization carry-forward UAT record for c5ace8df081b derived from #1783#issuecomment-7296676564 and prior interactive 9de70f949915 UAT sign-off (0 P0 / 0 P1 defects)."
-        }
-      ],
+      "evidence": [],
       "receipts": [],
       "blockers": [
-        "Temporarily rebound to dev candidate 408521c85b9ecd80088414ea54bb57c5c1241b0a for one signed manual dev deploy (ODP-DEV-MANUAL-REDEPLOY-261204). The c5ace8df081b E2E, Performance and UAT Gate disposition and receipts are not transferable and are preserved byte-identical in docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/c5-saved-RELEASE_GATE_REGISTRY.json; the c5 binding is restored after the dev deploy ends."
+        "The production gate awaits independent receipts for this exact candidate."
       ],
       "historical_receipts": [
         {
@@ -879,7 +802,7 @@
       "reviewer": "Human/Ops",
       "status": "blocked",
       "status_date": "2026-12-04",
-      "release_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "release_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
       "stage": "staging-verified",
       "environment": "staging",
       "admission_target": "production",
@@ -892,46 +815,10 @@
         "evidence IDs mapped to RTM rows and evidence manifest reproducible from its hash",
         "decision logs record actor, role, policy version, reason, override, and timestamp"
       ],
-      "evidence": [
-        {
-          "kind": "doc",
-          "ref": "docs/runbooks/core-ops.md",
-          "description": "Approved core-ops operational runbook including release-identity verification and Decision D takedown procedure."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/release-notes-core-ops-odp-c5ace8df081b.md",
-          "description": "Owner-approved core-ops release notes for odp-c5ace8df081b targeting baseline DB oday_r1783 (HD-23)."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-EPHEMERAL-STAGING-ROLLOUT-001/hd21-first-release-takedown-rehearsal/hd21-staging-takedown-rehearsal-receipt.json",
-          "description": "Live staging rehearsal receipt proving first-release Web allUsers takedown (403) and restore (200) procedure (HD-21)."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/hosted-artifacts/run-46824916667/runtime-release-staging-lifecycle-receipts/staging-rehearsal-receipt.json",
-          "description": "#1783 W3 isolated ZONAL A->B Cloud SQL backup and restore SQL comparison proof (backup 1796194242155, 64 rows, exact SHA-256 match) in staging run 46824916667."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/prod-database-target-readback-20261202.json",
-          "description": "Live production database_target readback on odayplus-prod-20260826 confirming oday_r1783 / oday-prod-database-url:3 digest 62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/evidence-manifest-rtm-c5ace8df081b.json",
-          "description": "Hash-reproducible RTM and Gate 0-6 evidence manifest for candidate odp-c5ace8df081b (sha256:8f9f86acbd032961378217f1a56e101f897a570eec379b4e802cf3d28e798cd9)."
-        },
-        {
-          "kind": "doc",
-          "ref": "docs/evidence/AUDIT_EVIDENCE_RETENTION_PROOF.md",
-          "description": "Audit evidence retention and hash-chain proof backed by 7-year locked production WORM bucket."
-        }
-      ],
+      "evidence": [],
       "receipts": [],
       "blockers": [
-        "Temporarily rebound to dev candidate 408521c85b9ecd80088414ea54bb57c5c1241b0a for one signed manual dev deploy (ODP-DEV-MANUAL-REDEPLOY-261204). The c5ace8df081b Ops, Release and Audit Gate disposition and receipts are not transferable and are preserved byte-identical in docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/c5-saved-RELEASE_GATE_REGISTRY.json; the c5 binding is restored after the dev deploy ends."
+        "The production gate awaits independent receipts for this exact candidate."
       ],
       "historical_receipts": [
         {
@@ -962,30 +849,29 @@
   "candidate_rebind": {
     "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
     "from_candidate_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
-    "to_candidate_sha": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+    "to_candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
     "from_manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
-    "to_manifest_digest": "sha256:28aae7de09110d886a404e54c0b72d3caa307f5b778629bab0ca318b473bbd86",
+    "to_manifest_digest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
     "re_attestation_required": true,
-    "reason": "Temporary dev loan of the canonical slot per owner decision 2026-12-04: every automatic dev release refuses in preflight because run 47127386695 attempt 1 failed its live step and its read-back artifact disappeared when the run was rerun at 2026-12-03T15:07Z, so the live release reads as unknown. Recovery is one signed manual dev deploy of the dev tip 408521c85b9ecd80088414ea54bb57c5c1241b0a with an explicit rollback manifest for the live release odp-c149044f866b. The c5ace8df081b production binding is saved byte-identical in docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/c5-saved-*.json and restored afterwards.",
+    "reason": "Prepare the original manual Dev recovery against the current protected tip and observed C149 rollback.",
     "build_run": {
       "workflow": "Runtime Release",
-      "run_id": "47251274335",
-      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47251274335",
+      "run_id": "47352013068",
+      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47352013068",
       "event": "workflow_dispatch",
       "phase": "build",
       "environment": "dev",
       "release_profile": "dev-admin",
       "conclusion": "success",
-      "release_sha_input": "408521c85b9ecd80088414ea54bb57c5c1241b0a",
+      "release_sha_input": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
       "rollback_manifest_input": "docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
-      "deploy_jobs": "skipped; no lease supplied, nothing deployed",
-      "evidence": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dev-build-47251274335.json"
+      "deploy_jobs": "skipped during build-only run",
+      "evidence": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-build-verified-artifacts.json"
     },
     "candidate_ci_runs": [
-      47237557769,
-      47243621635
+      47286069661
     ],
-    "candidate_ci_evidence": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/candidate-ci-408521c85b9e.json",
+    "candidate_ci_evidence": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
     "approval_id": null,
     "approval_status": "not-requested"
   }
