@@ -27,7 +27,7 @@ jobs:
       CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
       DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
-      MODE: dry-run
+      MODE: dry-run  # rerun after adding snapshot_id
       MERCHANT_SOURCE_ID: ODP-DEMO-FONGNIAO-001
     steps:
       - name: Checkout

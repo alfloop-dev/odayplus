@@ -56,6 +56,7 @@ def main() -> int:
             continue
         records.append({
             "source_id": "store_opening_authority",
+            "snapshot_id": str(snapshot_id),
             "tenant_id": str(tenant_id),
             "store_id": str(store_id_for_place(str(place["_id"]))),
             "opened_on": created.date().isoformat(),
