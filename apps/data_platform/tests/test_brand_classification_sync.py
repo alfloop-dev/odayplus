@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -138,7 +139,7 @@ def _pg_admin_params():
 
 
 @pytest.fixture
-def live_store(_pg_admin_params):
+def live_store(_pg_admin_params, request):
     """A canonical store over a disposable PostgreSQL database with control schema."""
     psycopg, admin = _pg_admin_params
     dbname = f"dp_brand_{uuid.uuid4().hex[:12]}"
@@ -161,7 +162,12 @@ def live_store(_pg_admin_params):
 
     try:
         with connect() as connection:
-            connection.execute(_MINIMAL_CORE_SCHEMA)
+            if getattr(request, "param", None) == "canonical":
+                migrations = Path(__file__).resolve().parents[3] / "infra/db/migrations"
+                for name in ("000001_baseline_canonical_schema.sql", "000002_data_domain_canonical_entities.sql"):
+                    connection.execute((migrations / name).read_text(encoding="utf-8"))
+            else:
+                connection.execute(_MINIMAL_CORE_SCHEMA)
         build_store().install()
         yield SimpleNamespace(build=build_store, connect=connect, store=build_store())
     finally:

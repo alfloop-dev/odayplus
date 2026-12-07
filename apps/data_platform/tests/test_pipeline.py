@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -11,6 +11,7 @@ import pytest
 
 from apps.data_platform.config import DataPlaneConfig
 from apps.data_platform.contracts import (
+    ORDERS_BUSINESS_TIMEZONE,
     BackfillWindow,
     ProjectionBatchResult,
     QuarantineReason,
@@ -19,14 +20,17 @@ from apps.data_platform.contracts import (
     SourceKind,
 )
 from apps.data_platform.dlt_runtime import RawLoadResult
+from apps.data_platform.identifiers import store_id_for_place, tenant_id_for_merchant
 from apps.data_platform.mapping import SourceContractError, project_merchant
 from apps.data_platform.pipeline import DataPlaneRunner
 from apps.data_platform.serialization import aggregate_checksum
 from apps.data_platform.source import SNAPSHOT_SOURCE_KINDS, MongoSource, envelope_for_document
 from apps.data_platform.tests.test_brand_classification_sync import (  # noqa: F401 -- reuse owned PG fixtures
+    _merchant_doc,
     _pg_admin_params,
     live_store,
 )
+from product_ops.modeling.install_views import MODEL_READY_SQL_PATH
 
 
 def _config() -> DataPlaneConfig:
@@ -336,11 +340,12 @@ def test_retry_resumes_after_last_durable_checkpoint() -> None:
 def test_runner_persists_only_bounds_applied_by_the_original_source(kind: SourceKind) -> None:
     # Exercise the real MongoSource query builder through the runner, not a
     # copied source-kind classifier or a fake which discards window arguments.
-    collection = MagicMock()
+    database = MagicMock()
+    collection = database.__getitem__.return_value
     cursor = collection.find.return_value.sort.return_value.limit.return_value.batch_size.return_value
     cursor.__iter__.return_value = iter(())
     config = _config()
-    source = MongoSource(config, database={kind.value: collection})
+    source = MongoSource(config, database=database)
     store = FakeCanonicalStore()
     window = BackfillWindow(
         datetime(2026, 7, 23, 4, tzinfo=UTC),
@@ -352,6 +357,15 @@ def test_runner_persists_only_bounds_applied_by_the_original_source(kind: Source
     )
     summary = runner.run_partition(kind, window)
     query = collection.find.call_args.args[0]
+    if kind in {SourceKind.PLACE, SourceKind.DEVICE}:
+        database.client.start_session.assert_called_once_with(snapshot=True)
+        session_manager = database.client.start_session.return_value
+        assert collection.find.call_args.kwargs["session"] is session_manager.__enter__.return_value
+        session_manager.__exit__.assert_called_once()
+    else:
+        database.client.start_session.assert_not_called()
+        assert collection.find.call_args.kwargs.get("session") is None
+    cursor.close.assert_called_once()
     if kind in SNAPSHOT_SOURCE_KINDS:
         assert query == {}
         assert store.run_windows[summary.run_id] is None
@@ -364,6 +378,236 @@ def test_runner_persists_only_bounds_applied_by_the_original_source(kind: Source
         assert store.checkpoint_windows == [window]
     assert summary.processed_count == 0
     assert store.completed[0][1]["partition_complete"] is True
+
+
+@pytest.mark.parametrize("fail_loading", [False, True])
+def test_reference_source_closes_snapshot_after_sentinel_or_failed_batch(fail_loading: bool) -> None:
+    database = MagicMock()
+    collection = database.__getitem__.return_value
+    cursor = collection.find.return_value.sort.return_value.limit.return_value.batch_size.return_value
+    cursor.__iter__.return_value = iter(({"_id": "place-1"}, {"_id": "place-2"}))
+    events: list[str] = []
+    cursor.close.side_effect = lambda: events.append("cursor")
+    session_manager = database.client.start_session.return_value
+    session_manager.__exit__.side_effect = lambda *_: events.append("session")
+    config = _config()
+    store = FakeCanonicalStore()
+
+    def account_for_batch(kind, envelopes, *, partition_key):
+        assert kind is SourceKind.PLACE and partition_key == _window().partition_key
+        for envelope in envelopes:
+            store.run_quarantine[envelope.run_id][envelope.source_snapshot_id] = "fixture"
+        return ProjectionBatchResult((), {"fixture": len(envelopes)})
+
+    store.apply_batch = account_for_batch
+    raw = FakeRawLoader(fail_on_call=1 if fail_loading else None)
+    runner = DataPlaneRunner(
+        config, source=MongoSource(config, database=database), raw_loader=raw, canonical_store=store,
+    )
+
+    if fail_loading:
+        with pytest.raises(TimeoutError, match="retryable raw destination timeout"):
+            runner.run_partition(SourceKind.PLACE, _window(), resume=False, limit=1)
+        assert not store.completed
+    else:
+        runner.run_partition(SourceKind.PLACE, _window(), resume=False, limit=1)
+        assert store.completed[0][1]["partition_complete"] is False
+    assert events == ["cursor", "session"]
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("live_store", ["canonical"], indirect=True)
+def test_postgresql_unchanged_reference_snapshots_still_reconcile(live_store) -> None:  # noqa: F811
+    from psycopg import sql
+
+    with live_store.connect() as connection:
+        connection.execute("CREATE SCHEMA fongniao_raw")
+
+    references = {
+        SourceKind.MERCHANT: _merchant_doc("merchant-1"),
+        SourceKind.PLACE: {
+            "_id": "place-1", "title": "Source Place", "operation": "active",
+            "publish": True, "type": "laundry", "createdAt": "2022-01-02T00:00:00Z",
+            "merchant": {"_id": "merchant-1"},
+            "geolocation": {"coordinates": [121.5, 25.04]},
+        },
+        SourceKind.DEVICE: {
+            "_id": "device-1", "hwid": "HW-1", "enable": True,
+            "model": "WASH-1", "createdAt": "2022-01-03T00:00:00Z",
+            "merchant": {"_id": "merchant-1"}, "place": {"_id": "place-1"},
+            "product": {"_id": "product-1"},
+        },
+    }
+    with live_store.connect() as connection:
+        for kind in references:
+            connection.execute(sql.SQL(
+                "CREATE TABLE {} (source_snapshot_id TEXT PRIMARY KEY, "
+                "content_sha256 TEXT NOT NULL, run_id TEXT NOT NULL)"
+            ).format(sql.Identifier("fongniao_raw", f"raw_{kind.value}")))
+
+    def land_raw(kind, envelopes):
+        with live_store.connect() as connection:
+            statement = sql.SQL(
+                "INSERT INTO {} VALUES (%s, %s, %s) "
+                "ON CONFLICT (source_snapshot_id) DO UPDATE SET "
+                "run_id = EXCLUDED.run_id, content_sha256 = EXCLUDED.content_sha256"
+            ).format(sql.Identifier("fongniao_raw", f"raw_{kind.value}"))
+            for envelope in envelopes:
+                connection.execute(statement, (
+                    envelope.source_snapshot_id, envelope.content_sha256, envelope.run_id,
+                ))
+        return RawLoadResult(kind, len(envelopes), ())
+
+    config = _config()
+    raw = MagicMock(spec=FakeRawLoader)
+    raw.load.side_effect = land_raw
+    window = _window()
+    following = BackfillWindow(
+        window.end, window.end + timedelta(days=1), window.end.date().isoformat(),
+    )
+    runners = {
+        kind: DataPlaneRunner(config, source=FakeSource([document]), raw_loader=raw, canonical_store=live_store.store)
+        for kind, document in references.items()
+    }
+    original = {kind: runner.run_partition(kind, window) for kind, runner in runners.items()}
+    repeats = {kind: runner.run_partition(kind, following) for kind, runner in runners.items()}
+    for kind, repeated in repeats.items():
+        assert repeated.reconciliation.canonical_count == 1
+        assert repeated.reconciliation.reconciled
+        with live_store.connect() as connection:
+            [(first_run, snapshot_id)] = connection.execute(
+                "SELECT DISTINCT run_id::text, source_snapshot_id FROM data_plane.canonical_lineage "
+                "WHERE source_kind = %s",
+                (kind.value,),
+            ).fetchall()
+            assert first_run == original[kind].run_id
+            for run in (original[kind], repeated):
+                membership = ([snapshot_id], run.finished_at) if kind != SourceKind.MERCHANT else (None, None)
+                assert connection.execute(
+                    "SELECT partition_complete, reconciled, reference_snapshot_ids, "
+                    "reference_snapshot_finished_at FROM data_plane.ingestion_runs WHERE run_id = %s",
+                    (run.run_id,),
+                ).fetchone() == (True, True, *membership)
+
+    with live_store.connect() as connection:
+        connection.execute("UPDATE fongniao_raw.raw_device SET content_sha256 = %s", ("f" * 64,))
+    device_run = repeats[SourceKind.DEVICE]
+    tampered = live_store.store.reconcile(
+        device_run.run_id, SourceKind.DEVICE, device_run.processed_count,
+        device_run.reconciliation.source_checksum, device_run.reconciliation.valid_checksum,
+    )
+    assert tampered.canonical_count == 0
+    assert not tampered.reconciled
+
+    with live_store.connect() as connection:
+        connection.execute("UPDATE core.stores SET source_store_id = 'unmapped-place'")
+    rejected = runners[SourceKind.DEVICE].run_partition(SourceKind.DEVICE, following, resume=False)
+    assert rejected.reconciliation.reconciled
+    assert rejected.reconciliation.canonical_count == 0
+    assert rejected.reconciliation.quarantine_reason_counts == {"MISSING_PLACE_MAPPING": 1}
+    with live_store.connect() as connection:
+        assert connection.execute(
+            "SELECT reference_snapshot_ids, reference_snapshot_finished_at FROM data_plane.ingestion_runs "
+            "WHERE run_id = %s",
+            (rejected.run_id,),
+        ).fetchone() == (None, None)
+
+    with pytest.raises(ValueError, match="sealed reference snapshot"):
+        runners[SourceKind.DEVICE].run_partition(
+            SourceKind.DEVICE, following, resume=False, run_id=device_run.run_id,
+        )
+    live_store.store.fail_run(
+        device_run.run_id, source_kind=SourceKind.DEVICE, partition_key=following.partition_key,
+        source_snapshot_ids=(), error=RuntimeError("late writer"), retryable=False,
+    )
+    with live_store.connect() as connection:
+        assert connection.execute(
+            "SELECT status, reference_snapshot_finished_at FROM data_plane.ingestion_runs WHERE run_id = %s",
+            (device_run.run_id,),
+        ).fetchone() == ("SUCCEEDED", device_run.finished_at)
+
+        connection.execute("UPDATE core.stores SET source_store_id = 'place-1'")
+    device = references[SourceKind.DEVICE]
+    second_device = {**device, "_id": "device-2", "hwid": "HW-2"}
+    paged = DataPlaneRunner(
+        config,
+        source=FakeSource([device, second_device]),
+        raw_loader=raw,
+        canonical_store=live_store.store,
+    )
+    first_page = paged.run_partition(SourceKind.DEVICE, following, resume=False, limit=1)
+    last_page = paged.run_partition(SourceKind.DEVICE, following, limit=1)
+    assert last_page.resumed_from == "device-1"
+    with live_store.connect() as connection:
+        for run, at_eof in ((first_page, False), (last_page, True)):
+            assert connection.execute(
+                "SELECT partition_complete, reference_snapshot_ids FROM data_plane.ingestion_runs WHERE run_id = %s",
+                (run.run_id,),
+            ).fetchone() == (at_eof, None)
+
+        # A pre-upgrade lineage row can learn its parent from the same content,
+        # without changing the first projection clock or inventing old coverage.
+        legacy_run, legacy_clock = connection.execute(
+            "UPDATE data_plane.canonical_lineage SET reference_store_id = NULL "
+            "WHERE source_kind = 'device' AND source_id = 'device-2' "
+            "RETURNING run_id::text, projected_at",
+        ).fetchone()
+    full = paged.run_partition(SourceKind.DEVICE, following, resume=False)
+    with live_store.connect() as connection:
+        assert connection.execute(
+            "SELECT run_id::text, projected_at, reference_store_id FROM data_plane.canonical_lineage "
+            "WHERE source_kind = 'device' AND source_id = 'device-2'",
+        ).fetchone() == (legacy_run, legacy_clock, store_id_for_place("place-1"))
+        old_ids = connection.execute(
+            "SELECT reference_snapshot_ids FROM data_plane.ingestion_runs WHERE run_id = %s",
+            (full.run_id,),
+        ).fetchone()[0]
+        assert len(old_ids) == 2
+
+    place = references[SourceKind.PLACE]
+    places = DataPlaneRunner(
+        config, source=FakeSource([place, {**place, "_id": "place-2", "title": "Other Place"}]),
+        raw_loader=raw, canonical_store=live_store.store,
+    )
+    reference_day = datetime.now(ORDERS_BUSINESS_TIMEZONE).date() - timedelta(days=1)
+    reference_window = BackfillWindow(following.start, following.end, reference_day.isoformat())
+    place_run = places.run_partition(SourceKind.PLACE, reference_window, resume=False)
+    moved = DataPlaneRunner(
+        config,
+        source=FakeSource([{**device, "place": {"_id": "place-2"}}, second_device]),
+        raw_loader=raw,
+        canonical_store=live_store.store,
+    ).run_partition(SourceKind.DEVICE, reference_window, resume=False)
+    with live_store.connect() as connection:
+        new_ids = connection.execute(
+            "SELECT reference_snapshot_ids FROM data_plane.ingestion_runs WHERE run_id = %s",
+            (moved.run_id,),
+        ).fetchone()[0]
+        assert len(new_ids) == 2 and len(set(old_ids).intersection(new_ids)) == 1
+        assert connection.execute(
+            "SELECT reference_snapshot_ids FROM data_plane.ingestion_runs WHERE run_id = %s",
+            (full.run_id,),
+        ).fetchone() == (old_ids,)
+        assert set(connection.execute(
+            "SELECT source_snapshot_id, reference_store_id FROM data_plane.canonical_lineage "
+            "WHERE source_kind = 'device' AND source_id = 'device-1'",
+        ).fetchall()) == {
+            (next(iter(set(old_ids).difference(new_ids))), store_id_for_place("place-1")),
+            (next(iter(set(new_ids).difference(old_ids))), store_id_for_place("place-2")),
+        }
+        connection.execute(MODEL_READY_SQL_PATH.read_text(encoding="utf-8"))
+        tenant = tenant_id_for_merchant("merchant-1")
+        cutoff = moved.finished_at + timedelta(microseconds=1)
+        rows = connection.execute(
+            "SELECT store_id, place_run_id::text, device_run_id::text, reference_ready_at "
+            "FROM model_ready.forecast_reference_days WHERE tenant_id = %s AND business_date = %s "
+            "AND reference_ready_at < %s AND %s < reference_effective_until",
+            (tenant, reference_day, cutoff, cutoff),
+        ).fetchall()
+        assert set(rows) == {
+            (store_id_for_place(store), place_run.run_id, moved.run_id, moved.finished_at)
+            for store in ("place-1", "place-2")
+        }
 
 
 @pytest.mark.requires_live_env

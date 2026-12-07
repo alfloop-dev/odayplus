@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from apps.data_platform.config import DataPlaneConfig
 from apps.data_platform.contracts import (
+    REFERENCE_SNAPSHOT_SOURCE_KINDS,
     BackfillWindow,
     ProjectionBatchResult,
     QuarantineReason,
@@ -320,6 +321,7 @@ class PsycopgCanonicalStore:
                   AND existing.window_start IS NOT DISTINCT FROM EXCLUDED.window_start
                   AND existing.window_end IS NOT DISTINCT FROM EXCLUDED.window_end
                   AND existing.resumed_from IS NOT DISTINCT FROM EXCLUDED.resumed_from
+                  AND existing.reference_snapshot_ids IS NULL
                 RETURNING run_id
                 """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
                 (
@@ -329,7 +331,7 @@ class PsycopgCanonicalStore:
                 ),
             ).fetchone()
             if row is None:
-                raise ValueError("Run ID already belongs to a different extraction identity")
+                raise ValueError("Run ID already belongs to a different extraction identity or a sealed reference snapshot")
 
     def apply_batch(
         self,
@@ -1054,6 +1056,7 @@ class PsycopgCanonicalStore:
                 projection.tenant_id,
                 "core.machines",
                 projection.machine_id,
+                reference_store_id=projection.store_id,
             )
         elif source_kind in {
             SourceKind.ORDERS,
@@ -1738,17 +1741,33 @@ class PsycopgCanonicalStore:
         tenant_id: UUID,
         canonical_table: str,
         canonical_id: UUID,
+        *,
+        reference_store_id: UUID | None = None,
     ) -> None:
         version = envelope_version(envelope)
-        connection.execute(
+        resolve_conflict = "DO NOTHING"
+        if reference_store_id is not None:
+            # A fresh identical projection may fill an old NULL without
+            # changing the original run, identity, or projection clock.
+            resolve_conflict = """
+                DO UPDATE SET reference_store_id = EXCLUDED.reference_store_id
+                WHERE existing.source_kind = EXCLUDED.source_kind
+                  AND existing.source_id = EXCLUDED.source_id
+                  AND existing.content_sha256 = EXCLUDED.content_sha256
+                  AND existing.tenant_id = EXCLUDED.tenant_id
+                  AND (existing.reference_store_id IS NULL
+                       OR existing.reference_store_id = EXCLUDED.reference_store_id)
+                RETURNING source_snapshot_id
+            """
+        cursor = connection.execute(
             f"""
-            INSERT INTO {self._schema}.canonical_lineage (
+            INSERT INTO {self._schema}.canonical_lineage AS existing (
                 source_snapshot_id, source_kind, source_id, content_sha256,
-                run_id, tenant_id, canonical_table, canonical_id, source_version
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                run_id, tenant_id, canonical_table, canonical_id, source_version, reference_store_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (source_snapshot_id, canonical_table, canonical_id)
-            DO NOTHING
-            """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
+            {resolve_conflict}
+            """,  # nosec B608 -- Validated schema and fixed conflict clauses.
             (
                 envelope.source_snapshot_id,
                 envelope.source_kind.value,
@@ -1759,8 +1778,11 @@ class PsycopgCanonicalStore:
                 canonical_table,
                 canonical_id,
                 version,
+                reference_store_id,
             ),
         )
+        if reference_store_id is not None and cursor.fetchone() is None:
+            raise ValueError("Device snapshot conflicts with its recorded reference lineage")
 
     def get_checkpoint(
         self,
@@ -1857,11 +1879,43 @@ class PsycopgCanonicalStore:
                 ).fetchall()
             canonical_rows = connection.execute(
                 f"""
-                SELECT DISTINCT source_snapshot_id::text, content_sha256
-                FROM {self._schema}.canonical_lineage
-                WHERE run_id = %s AND source_kind = %s
+                WITH matched_lineage AS (
+                    SELECT source_snapshot_id, content_sha256, source_kind,
+                           canonical_table, reference_store_id
+                    FROM {self._schema}.canonical_lineage
+                    WHERE run_id = %s AND source_kind = %s
+                    UNION ALL
+                    SELECT lineage.source_snapshot_id, lineage.content_sha256, lineage.source_kind,
+                           lineage.canonical_table, lineage.reference_store_id
+                    FROM unnest(%s::uuid[], %s::text[]) AS raw(snapshot_id, content_sha256)
+                    INNER JOIN {self._schema}.canonical_lineage AS lineage
+                        ON lineage.source_snapshot_id = raw.snapshot_id
+                       AND lineage.content_sha256 = raw.content_sha256
+                    INNER JOIN {self._schema}.ingestion_runs AS original
+                        ON original.run_id = lineage.run_id
+                       AND original.source_kind = lineage.source_kind
+                    WHERE lineage.source_kind = %s
+                      AND lineage.source_kind IN ('merchant', 'place', 'device')
+                      AND original.source_database = 'fongniao_prod'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {self._schema}.quarantined_records AS quarantine
+                          WHERE quarantine.run_id = %s
+                            AND quarantine.source_kind = lineage.source_kind
+                            AND quarantine.source_snapshot_id = lineage.source_snapshot_id
+                            AND quarantine.resolved_at IS NULL
+                      )
+                )
+                SELECT source_snapshot_id::text, content_sha256,
+                       bool_or(
+                           (source_kind = 'place' AND canonical_table = 'core.stores')
+                           OR (source_kind = 'device' AND canonical_table = 'core.machines'
+                               AND reference_store_id IS NOT NULL)
+                       ) AS reference_member
+                FROM matched_lineage
+                GROUP BY source_snapshot_id, content_sha256
                 """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
-                (run_id, source_kind.value),
+                (run_id, source_kind.value, [row[0] for row in raw_rows],
+                 [row[1] for row in raw_rows], source_kind.value, run_id),
             ).fetchall()
             quarantine_rows = connection.execute(
                 f"""
@@ -1889,6 +1943,9 @@ class PsycopgCanonicalStore:
             ).fetchone()
         raw_checksum = aggregate_checksum([f"{row[0]}:{row[1]}" for row in raw_rows])
         canonical_checksum = aggregate_checksum([f"{row[0]}:{row[1]}" for row in canonical_rows])
+        reference_ids = None
+        if source_kind in REFERENCE_SNAPSHOT_SOURCE_KINDS and all(row[2] for row in canonical_rows):
+            reference_ids = tuple(sorted({UUID(row[0]) for row in canonical_rows}))
         return ReconciliationResult(
             source_total=source_count,
             valid_loaded=len(canonical_rows),
@@ -1901,6 +1958,7 @@ class PsycopgCanonicalStore:
             canonical_checksum=canonical_checksum,
             quarantine_reason_counts={str(row[0]): int(row[1]) for row in quarantine_rows},
             sink_delete_drift=0 if drift_row is None else int(drift_row[0]),
+            reference_snapshot_ids=reference_ids,
         )
 
     def complete_run(
@@ -1913,39 +1971,66 @@ class PsycopgCanonicalStore:
         partition_complete: bool,
         finished_at: datetime,
     ) -> None:
-        status = "SUCCEEDED" if reconciliation.reconciled else "RECONCILIATION_FAILED"
+        reconciled = reconciliation.reconciled
+        status = "SUCCEEDED" if reconciled else "RECONCILIATION_FAILED"
+        reference_ids = reconciliation.reference_snapshot_ids
+        if not (
+            partition_complete and reconciled and not reconciliation.quarantined_count
+            and reference_ids is not None
+            and len(reference_ids) == processed_count == reconciliation.valid_loaded
+        ):
+            reference_ids = None
         with self._connect() as connection:
-            connection.execute(
+            updated = connection.execute(
                 f"""
-                UPDATE {self._schema}.ingestion_runs
-                SET status = %s,
-                    final_cursor = %s,
-                    processed_count = %s,
-                    valid_loaded = %s,
-                    quarantined_count = %s,
-                    reconciled = %s,
-                    partition_complete = %s,
-                    source_checksum = %s,
-                    raw_checksum = %s,
-                    canonical_checksum = %s,
-                    finished_at = %s
-                WHERE run_id = %s
+                WITH closure AS (
+                    SELECT run_id,
+                           CASE WHEN source_kind IN ('place', 'device')
+                                     AND status = 'RUNNING' AND resumed_from IS NULL
+                                     AND window_start IS NULL AND window_end IS NULL
+                                     AND started_at <= %(finished_at)s
+                                THEN %(reference_ids)s::uuid[] END AS reference_ids
+                    FROM {self._schema}.ingestion_runs
+                    WHERE run_id = %(run_id)s
+                )
+                UPDATE {self._schema}.ingestion_runs AS run
+                SET status = %(status)s,
+                    final_cursor = %(final_cursor)s,
+                    processed_count = %(processed_count)s,
+                    valid_loaded = %(valid_loaded)s,
+                    quarantined_count = %(quarantined_count)s,
+                    reconciled = %(reconciled)s,
+                    partition_complete = %(partition_complete)s,
+                    source_checksum = %(source_checksum)s,
+                    raw_checksum = %(raw_checksum)s,
+                    canonical_checksum = %(canonical_checksum)s,
+                    finished_at = %(finished_at)s,
+                    reference_snapshot_ids = closure.reference_ids,
+                    reference_snapshot_finished_at = CASE WHEN closure.reference_ids IS NOT NULL
+                                                           THEN %(finished_at)s END
+                FROM closure
+                WHERE run.run_id = closure.run_id AND run.reference_snapshot_ids IS NULL
+                  AND (closure.reference_ids IS NULL OR run.status = 'RUNNING')
+                RETURNING run.run_id
                 """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
-                (
-                    status,
-                    final_cursor,
-                    processed_count,
-                    reconciliation.valid_loaded,
-                    reconciliation.quarantined_count,
-                    reconciliation.reconciled,
-                    partition_complete,
-                    reconciliation.source_checksum,
-                    reconciliation.raw_checksum,
-                    reconciliation.canonical_checksum,
-                    finished_at,
-                    run_id,
-                ),
-            )
+                {
+                    "status": status,
+                    "final_cursor": final_cursor,
+                    "processed_count": processed_count,
+                    "valid_loaded": reconciliation.valid_loaded,
+                    "quarantined_count": reconciliation.quarantined_count,
+                    "reconciled": reconciled,
+                    "partition_complete": partition_complete,
+                    "source_checksum": reconciliation.source_checksum,
+                    "raw_checksum": reconciliation.raw_checksum,
+                    "canonical_checksum": reconciliation.canonical_checksum,
+                    "finished_at": finished_at,
+                    "run_id": run_id,
+                    "reference_ids": list(reference_ids) if reference_ids is not None else None,
+                },
+            ).fetchone()
+            if updated is None:
+                raise ValueError("Cannot complete a missing run or replace a sealed reference snapshot")
 
     def fail_run(
         self,
@@ -1959,17 +2044,20 @@ class PsycopgCanonicalStore:
     ) -> None:
         with self._connect() as connection:
             with connection.transaction():
-                connection.execute(
+                updated = connection.execute(
                     f"""
                     UPDATE {self._schema}.ingestion_runs
                     SET status = 'FAILED',
                         error_type = %s,
                         error_message = %s,
                         finished_at = %s
-                    WHERE run_id = %s
+                    WHERE run_id = %s AND reference_snapshot_ids IS NULL
+                    RETURNING run_id
                     """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
                     (type(error).__name__, str(error), datetime.now(UTC), run_id),
-                )
+                ).fetchone()
+                if updated is None:
+                    return
                 connection.execute(
                     f"""
                     INSERT INTO {self._schema}.projection_failures (
