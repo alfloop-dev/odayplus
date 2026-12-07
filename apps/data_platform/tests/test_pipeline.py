@@ -5,7 +5,7 @@ from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -759,3 +759,264 @@ def test_production_constructor_has_no_fixture_or_synthetic_fallback() -> None:
     assert "PsycopgCanonicalStore(config)" in source
     assert "fixture" not in source.lower()
     assert "synthetic" not in source.lower()
+
+
+class _WindowedCollection:
+    """A Mongo collection double that evaluates the original window query.
+
+    It applies the exact ``$or``/``$and``/``$gte``/``$lt``/``$gt`` predicates
+    MongoSource emits, so an order whose createdAt and updatedAt fall in
+    adjacent windows is selected by both, as it is by the real source.
+    """
+
+    def __init__(self, documents: Sequence[dict[str, Any]]) -> None:
+        self.documents = list(documents)
+        self.queries: list[dict[str, Any]] = []
+
+    @classmethod
+    def _matches(cls, document: dict[str, Any], query: dict[str, Any]) -> bool:
+        for key, condition in query.items():
+            if key == "$and":
+                if not all(cls._matches(document, part) for part in condition):
+                    return False
+            elif key == "$or":
+                if not any(cls._matches(document, part) for part in condition):
+                    return False
+            else:
+                value = document.get(key)
+                if value is None:
+                    return False
+                for operator, bound in condition.items():
+                    bound = str(bound) if key == "_id" else bound
+                    if not {
+                        "$gte": lambda v, b: v >= b,
+                        "$lt": lambda v, b: v < b,
+                        "$gt": lambda v, b: v > b,
+                    }[operator](value, bound):
+                        return False
+        return True
+
+    def find(self, query: dict[str, Any], projection: Any = None, **_: Any) -> _WindowedCursor:
+        del projection
+        self.queries.append(query)
+        return _WindowedCursor(
+            sorted((d for d in self.documents if self._matches(d, query)), key=lambda d: str(d["_id"]))
+        )
+
+
+class _WindowedCursor:
+    def __init__(self, documents: list[dict[str, Any]]) -> None:
+        self._documents = documents
+
+    def sort(self, *_: Any) -> _WindowedCursor:
+        return self
+
+    def limit(self, count: int) -> _WindowedCursor:
+        self._documents = self._documents[:count]
+        return self
+
+    def batch_size(self, _: int) -> _WindowedCursor:
+        return self
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return iter([dict(document) for document in self._documents])
+
+    def close(self) -> None:
+        return None
+
+
+def _orders_plane(live_store, places: Sequence[str]):  # noqa: F811 -- imported pytest fixture
+    """Load the merchant/place references and land raw rows like the original loader."""
+    from psycopg import sql
+
+    with live_store.connect() as connection:
+        connection.execute("CREATE SCHEMA fongniao_raw")
+        for kind in (SourceKind.MERCHANT, SourceKind.PLACE, SourceKind.ORDERS):
+            connection.execute(sql.SQL(
+                "CREATE TABLE {} (source_snapshot_id TEXT PRIMARY KEY, "
+                "content_sha256 TEXT NOT NULL, run_id TEXT NOT NULL)"
+            ).format(sql.Identifier("fongniao_raw", f"raw_{kind.value}")))
+
+    def land_raw(kind, envelopes):
+        with live_store.connect() as connection:
+            statement = sql.SQL(
+                "INSERT INTO {} VALUES (%s, %s, %s) "
+                "ON CONFLICT (source_snapshot_id) DO UPDATE SET "
+                "run_id = EXCLUDED.run_id, content_sha256 = EXCLUDED.content_sha256"
+            ).format(sql.Identifier("fongniao_raw", f"raw_{kind.value}"))
+            for envelope in envelopes:
+                connection.execute(statement, (
+                    envelope.source_snapshot_id, envelope.content_sha256, envelope.run_id,
+                ))
+        return RawLoadResult(kind, len(envelopes), ())
+
+    raw = MagicMock(spec=FakeRawLoader)
+    raw.load.side_effect = land_raw
+    config = _config()
+    references = {
+        SourceKind.MERCHANT: [_merchant_doc("merchant-1"), _merchant_doc("merchant-2", name="Other")],
+        SourceKind.PLACE: [
+            {
+                "_id": place, "title": f"Source {place}", "operation": "active",
+                "publish": True, "type": "laundry", "createdAt": "2022-01-02T00:00:00Z",
+                "merchant": {"_id": "merchant-1"},
+                "geolocation": {"coordinates": [121.5, 25.04]},
+            }
+            for place in places
+        ],
+    }
+    for kind, documents in references.items():
+        summary = DataPlaneRunner(
+            config, source=FakeSource(documents), raw_loader=raw, canonical_store=live_store.store,
+        ).run_partition(kind, _window())
+        assert summary.reconciliation.reconciled, summary.reconciliation
+    return config, raw
+
+
+def _order(order_id: str, place: str, created: datetime, updated: datetime, amount: int = 50) -> dict[str, Any]:
+    return {
+        "_id": order_id, "state": "TRADE_SUCCESS", "merchant": "merchant-1", "place": place,
+        "amount": amount, "currency": "TWD", "payment": {"payGateway": "card"},
+        "createdAt": created, "updatedAt": updated,
+    }
+
+
+def _taipei(day: Any, hour: int, minute: int = 0) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=ORDERS_BUSINESS_TIMEZONE).astimezone(UTC)
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("live_store", ["canonical"], indirect=True)
+def test_postgresql_order_selected_by_adjacent_windows_reconciles_on_first_lineage(live_store) -> None:  # noqa: F811
+    """SIMULATED single order: created 23:59 Taipei on D, updated 00:01 on D+1.
+
+    Both original window predicates select it. The second run projects the
+    identical content-addressed snapshot, whose immutable lineage belongs to
+    the first run; it must reconcile against that record, not fail as
+    raw=1 canonical=0 (receipt d4031ec-original-orders-cross-day-...).
+    """
+    from datetime import date
+
+    config, raw = _orders_plane(live_store, ["place-1"])
+    first_day, next_day = date(2026, 5, 24), date(2026, 5, 25)
+    document = _order(
+        "order-cross-day", "place-1", _taipei(first_day, 23, 59), _taipei(next_day, 0, 1),
+    )
+    collection = _WindowedCollection([document])
+    runner = DataPlaneRunner(
+        config, source=MongoSource(config, database={"orders": collection}),
+        raw_loader=raw, canonical_store=live_store.store,
+    )
+    windows = [BackfillWindow.for_orders_business_day(day) for day in (first_day, next_day)]
+    first = runner.run_partition(SourceKind.ORDERS, windows[0])
+    with live_store.connect() as connection:
+        [owner] = connection.execute(
+            "SELECT run_id::text, projected_at, tenant_id FROM data_plane.canonical_lineage "
+            "WHERE source_kind = 'orders'"
+        ).fetchall()
+    second = runner.run_partition(SourceKind.ORDERS, windows[1])
+
+    for summary in (first, second):
+        assert summary.processed_count == 1
+        assert summary.status == "SUCCEEDED"
+        assert summary.reconciliation.reconciled, summary.reconciliation
+        assert summary.reconciliation.raw_count == summary.reconciliation.canonical_count == 1
+        assert summary.reconciliation.quarantined_count == 0
+    assert second.reconciliation.canonical_checksum == first.reconciliation.canonical_checksum
+    with live_store.connect() as connection:
+        # The first run stays the immutable lineage owner; nothing is rewritten.
+        assert connection.execute(
+            "SELECT run_id::text, projected_at, tenant_id FROM data_plane.canonical_lineage "
+            "WHERE source_kind = 'orders'"
+        ).fetchall() == [owner]
+        assert owner[0] == first.run_id
+        assert connection.execute("SELECT count(*) FROM core.transactions").fetchone() == (1,)
+        assert connection.execute(
+            "SELECT run_id, status, partition_complete, reconciled FROM data_plane.ingestion_runs "
+            "WHERE source_kind = 'orders' ORDER BY window_start"
+        ).fetchall() == [
+            (UUID(first.run_id), "SUCCEEDED", True, True),
+            (UUID(second.run_id), "SUCCEEDED", True, True),
+        ]
+
+    # Fail closed: a raw row whose content no longer matches any canonical
+    # record is still unreconciled, even with a prior lineage for its snapshot.
+    with live_store.connect() as connection:
+        connection.execute("UPDATE fongniao_raw.raw_orders SET content_sha256 = %s", ("f" * 64,))
+    tampered = live_store.store.reconcile(
+        second.run_id, SourceKind.ORDERS, second.processed_count,
+        second.reconciliation.source_checksum, second.reconciliation.valid_checksum,
+    )
+    assert tampered.canonical_count == 0
+    assert not tampered.reconciled
+
+    # Fail closed on tenant scope: the same snapshot recorded for another
+    # tenant is not "the identical record for this tenant".
+    other_tenant = tenant_id_for_merchant("merchant-2")
+    with live_store.connect() as connection:
+        connection.execute(
+            "UPDATE data_plane.canonical_lineage SET tenant_id = %s WHERE source_kind = 'orders'",
+            (other_tenant,),
+        )
+    with pytest.raises(ValueError, match="conflicts with its recorded canonical lineage"):
+        runner.run_partition(SourceKind.ORDERS, windows[1], resume=False)
+    with live_store.connect() as connection:
+        assert connection.execute(
+            "SELECT run_id::text, projected_at, tenant_id FROM data_plane.canonical_lineage "
+            "WHERE source_kind = 'orders'"
+        ).fetchall() == [(owner[0], owner[1], other_tenant)]
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("live_store", ["canonical"], indirect=True)
+def test_postgresql_multi_day_taipei_backfill_passes_day_five(live_store) -> None:  # noqa: F811
+    """SIMULATED six Taipei business days, two stores, a boundary order every night.
+
+    Receipt forecast-798f30bf-native-196-day-... stopped on day five with
+    raw=25 canonical=24. Every day must now reconcile, every order lands once,
+    and each boundary order keeps its earlier day's run as lineage owner.
+    """
+    from datetime import date
+
+    places = ["place-1", "place-2"]
+    config, raw = _orders_plane(live_store, places)
+    days = [date(2026, 5, 21) + timedelta(days=offset) for offset in range(6)]
+    documents: list[dict[str, Any]] = []
+    boundary: dict[str, date] = {}
+    for day in days:
+        for place in places:
+            for index, hour in enumerate((1, 9, 15)):
+                at = _taipei(day, hour)
+                documents.append(_order(f"{place}-ORD-{day:%Y%m%d}-{index}", place, at, at, amount=10 + index))
+            created, updated = _taipei(day, 23, 59), _taipei(day + timedelta(days=1), 0, 1)
+            order_id = f"{place}-ORD-{day:%Y%m%d}-cross"
+            documents.append(_order(order_id, place, created, updated, amount=7))
+            boundary[order_id] = day
+    runner = DataPlaneRunner(
+        config, source=MongoSource(config, database={"orders": _WindowedCollection(documents)}),
+        raw_loader=raw, canonical_store=live_store.store,
+    )
+    summaries = [
+        runner.run_partition(SourceKind.ORDERS, BackfillWindow.for_orders_business_day(day)) for day in days
+    ]
+    for index, summary in enumerate(summaries):
+        # Day one has no prior night; every later day re-reads one boundary order per store.
+        expected = 8 + (2 if index else 0)
+        assert summary.partition_key == f"{days[index]}@Asia/Taipei"
+        assert summary.processed_count == expected
+        assert summary.status == "SUCCEEDED", (index + 1, summary.reconciliation)
+        assert summary.reconciliation.canonical_count == expected
+    assert summaries[4].reconciliation.reconciled
+    with live_store.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM core.transactions").fetchone() == (len(documents),)
+        owners = dict(connection.execute(
+            "SELECT source_id, run_id::text FROM data_plane.canonical_lineage "
+            "WHERE source_kind = 'orders' AND source_id LIKE '%%-cross'"
+        ).fetchall())
+        assert owners == {order_id: summaries[days.index(day)].run_id for order_id, day in boundary.items()}
+        assert connection.execute(
+            "SELECT count(*) FROM data_plane.canonical_lineage WHERE source_kind = 'orders'"
+        ).fetchone() == (len(documents),)
+        assert {tenant for (tenant,) in connection.execute(
+            "SELECT DISTINCT tenant_id FROM data_plane.canonical_lineage WHERE source_kind = 'orders'"
+        ).fetchall()} == {tenant_id_for_merchant("merchant-1")}

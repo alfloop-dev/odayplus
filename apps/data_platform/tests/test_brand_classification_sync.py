@@ -163,6 +163,16 @@ def live_store(_pg_admin_params, request):
     try:
         with connect() as connection:
             if getattr(request, "param", None) == "canonical":
+                # The canonical baseline needs uuid-ossp, which the bundled
+                # pgserver build lacks. Only that fallback skips; a configured
+                # INTAKE_TEST_DATABASE_URL server must provide the extension.
+                if not os.environ.get("INTAKE_TEST_DATABASE_URL") and connection.execute(
+                    "SELECT 1 FROM pg_available_extensions WHERE name = 'uuid-ossp'"
+                ).fetchone() is None:
+                    pytest.skip(
+                        "canonical baseline needs uuid-ossp; bundled pgserver lacks it. "
+                        "Set INTAKE_TEST_DATABASE_URL to a PostgreSQL 16 server with uuid-ossp."
+                    )
                 migrations = Path(__file__).resolve().parents[3] / "infra/db/migrations"
                 for name in ("000001_baseline_canonical_schema.sql", "000002_data_domain_canonical_entities.sql"):
                     connection.execute((migrations / name).read_text(encoding="utf-8"))

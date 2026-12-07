@@ -8,12 +8,14 @@ import pytest
 from dagster import TimeWindowPartitionMapping, build_schedule_context
 
 from apps.data_platform.config import DataPlaneConfig
-from apps.data_platform.contracts import SourceKind
+from apps.data_platform.contracts import ORDERS_BUSINESS_TIMEZONE, SourceKind
 from apps.data_platform.definitions import (
+    _window,
     authoritative_orders,
     authoritative_transaction_job,
     authoritative_transaction_schedule,
     bounded_device_log,
+    daily_partitions,
     defs,
     dimension_job,
     device_log_job,
@@ -122,6 +124,42 @@ def test_native_orders_and_explicit_backfill_use_one_taipei_window(monkeypatch) 
     assert utc_window.start == datetime(2026, 12, 1, tzinfo=UTC)
     assert utc_window.end == datetime(2026, 12, 2, tzinfo=UTC)
     assert utc_window.partition_key == "2026-12-01__2026-12-02"
+
+
+def test_taipei_business_day_cuts_0100_orders_and_the_0759_0800_cutover() -> None:
+    """A Taipei business day D is [D-1 16:00Z, D 16:00Z), not the UTC day D.
+
+    01:00 Taipei on D (D-1 17:00Z) belongs to D; 01:00 on D+1 (D 17:00Z)
+    belongs to D+1. The former UTC bounds missed the first and took the second.
+    """
+    taipei = ORDERS_BUSINESS_TIMEZONE
+    day, following = _window("2026-12-01", SourceKind.ORDERS), _window("2026-12-02", SourceKind.ORDERS)
+    one_am, next_one_am = datetime(2026, 12, 1, 1, tzinfo=taipei), datetime(2026, 12, 2, 1, tzinfo=taipei)
+    assert (day.start, day.end) == (datetime(2026, 11, 30, 16, tzinfo=UTC), datetime(2026, 12, 1, 16, tzinfo=UTC))
+    assert day.start <= one_am < day.end
+    assert not day.start <= next_one_am < day.end
+    assert following.start <= next_one_am < following.end
+    utc_day = _window("2026-12-01", SourceKind.PLACE)
+    assert not utc_day.start <= one_am < utc_day.end and utc_day.start <= next_one_am < utc_day.end
+    for when in (one_am, next_one_am):
+        for window in (day, following):
+            selected = MongoSource._window_query(SourceKind.ORDERS, window, None)["$or"]
+            bounds = [predicate["createdAt"] for predicate in selected if "createdAt" in predicate]
+            assert (bounds[0]["$gte"] <= when < bounds[0]["$lt"]) is (window.start <= when < window.end)
+
+    # 08:00 Taipei is UTC midnight: the latest complete logical day advances only
+    # then, and the Taipei orders window of that key has already closed.
+    for when, expected in (
+        (datetime(2026, 12, 1, 7, 59, tzinfo=taipei), "2026-11-29"),
+        (datetime(2026, 12, 1, 8, 0, tzinfo=taipei), "2026-11-30"),
+    ):
+        key = daily_partitions.get_partition_keys(current_time=when)[-1]
+        assert key == expected
+        orders = _window(key, SourceKind.ORDERS)
+        assert orders.partition_key == f"{key}@Asia/Taipei"
+        assert orders.end <= when
+        assert _window(key, SourceKind.PLACE).end <= when
+    assert _window("2026-11-30", SourceKind.ORDERS).end == datetime(2026, 12, 1, 0, tzinfo=taipei)
 
 
 def test_dimension_job_rereads_reference_snapshots_from_the_start(monkeypatch) -> None:

@@ -1000,14 +1000,14 @@ class PsycopgCanonicalStore:
                 ],
             )
             self._upsert_merchant(connection, projection)
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
                 "core.tenants",
                 projection.tenant_id,
             )
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1026,14 +1026,14 @@ class PsycopgCanonicalStore:
             self._upsert_place(connection, projection)
             self._upsert_place_geography(connection, envelope, projection)
             if projection.address_id is not None:
-                self._lineage(
+                self._record_lineage(
                     connection,
                     envelope,
                     projection.tenant_id,
                     "core.address_locations",
                     projection.address_id,
                 )
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1050,7 +1050,7 @@ class PsycopgCanonicalStore:
                 canonical_targets=[("core.machines", projection.machine_id)],
             )
             self._upsert_device(connection, projection)
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1072,7 +1072,7 @@ class PsycopgCanonicalStore:
                 canonical_targets=[("core.transactions", projection.transaction_id)],
             )
             self._upsert_transaction(connection, envelope, projection)
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1083,7 +1083,7 @@ class PsycopgCanonicalStore:
             projection = project_daily_statistic(envelope, lookup)
             self._guard_deleted(connection, projection.tenant_id, source_kind, envelope)
             self._upsert_daily_statistic(connection, envelope, projection)
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1094,7 +1094,7 @@ class PsycopgCanonicalStore:
             projection = project_forecast_input(envelope, lookup)
             self._guard_deleted(connection, projection.tenant_id, source_kind, envelope)
             self._upsert_forecast_input(connection, envelope, projection)
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1105,7 +1105,7 @@ class PsycopgCanonicalStore:
             projection = project_learning_import(envelope, lookup)
             self._guard_deleted(connection, projection.tenant_id, source_kind, envelope)
             self._upsert_learning_import(connection, envelope, projection)
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1122,7 +1122,7 @@ class PsycopgCanonicalStore:
                 canonical_targets=[("core.machine_status_events", projection.status_event_id)],
             )
             self._upsert_machine_status_event(connection, envelope, projection)
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1138,7 +1138,7 @@ class PsycopgCanonicalStore:
             projection = project_domain_input(envelope, lookup)
             self._guard_deleted(connection, projection.tenant_id, source_kind, envelope)
             self._upsert_domain_input(connection, envelope, projection)
-            self._lineage(
+            self._record_lineage(
                 connection,
                 envelope,
                 projection.tenant_id,
@@ -1784,6 +1784,42 @@ class PsycopgCanonicalStore:
         if reference_store_id is not None and cursor.fetchone() is None:
             raise ValueError("Device snapshot conflicts with its recorded reference lineage")
 
+    def _record_lineage(
+        self,
+        connection: Any,
+        envelope: SourceEnvelope,
+        tenant_id: UUID,
+        canonical_table: str,
+        canonical_id: UUID,
+        *,
+        reference_store_id: UUID | None = None,
+    ) -> None:
+        """Write lineage, then fail closed unless the row is this exact snapshot for this tenant.
+
+        The same content-addressed snapshot may already have been projected,
+        usually by an earlier run whose window also selected it (an order
+        created in one window and updated in the next). That first row stays
+        the immutable owner and is never rewritten; reconciliation may count it
+        for a later run only because it is the identical record for the same
+        tenant, which this check proves at projection time.
+        """
+        self._lineage(
+            connection, envelope, tenant_id, canonical_table, canonical_id,
+            reference_store_id=reference_store_id,
+        )
+        row = connection.execute(
+            f"""
+            SELECT source_kind, source_id, content_sha256, tenant_id
+            FROM {self._schema}.canonical_lineage
+            WHERE source_snapshot_id = %s AND canonical_table = %s AND canonical_id = %s
+            """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
+            (envelope.source_snapshot_id, canonical_table, canonical_id),
+        ).fetchone()
+        if row is None or (str(row[0]), str(row[1]), str(row[2]), str(row[3])) != (
+            envelope.source_kind.value, envelope.source_id, envelope.content_sha256, str(tenant_id)
+        ):
+            raise ValueError("Source snapshot conflicts with its recorded canonical lineage")
+
     def get_checkpoint(
         self,
         source_kind: SourceKind,
@@ -1895,7 +1931,6 @@ class PsycopgCanonicalStore:
                         ON original.run_id = lineage.run_id
                        AND original.source_kind = lineage.source_kind
                     WHERE lineage.source_kind = %s
-                      AND lineage.source_kind IN ('merchant', 'place', 'device')
                       AND original.source_database = 'fongniao_prod'
                       AND NOT EXISTS (
                           SELECT 1 FROM {self._schema}.quarantined_records AS quarantine
