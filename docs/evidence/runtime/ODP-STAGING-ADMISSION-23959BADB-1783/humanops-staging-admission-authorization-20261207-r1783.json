@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-staging-admission-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-STAGING-ADMISSION-23959BADB-1783",
+  "approved_by": "Human/Ops",
+  "approval_id": "HUMANOPS-STAGING-ADMISSION-20261207-R1783",
+  "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+  "manifest_run_id": "47731508110",
+  "target_environment": "staging",
+  "release_profile": "core-ops",
+  "approved_at": "2026-12-06T14:08:16Z",
+  "authorization_basis": {
+    "standing_issue_authorization": "https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7296676564",
+    "driver_contract": "https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7297226869",
+    "prior_production_go": "HUMANOPS-PRODUCTION-GO-20261202-R1783",
+    "owner_rebind_approval": "2026-12-06T14:08:16Z owner 蔡尚志 approved option-for-fresh-dev-tip-candidate + multi-lease lineage_recovery + full staging->production rollout ('依照你的建議都同意') in Antigravity conversation 22399345-f387-4dca-9438-6dcf570c24ea",
+    "conversation_id": "22399345-f387-4dca-9438-6dcf570c24ea",
+    "context": "Candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b (odp-23959badb6e5) builds cleanly on origin/dev tip incorporating PR #1865 (Scheduler UA drift readback), PR #1866 (filelock 4.3.0 pip-audit CVE remediation), and PR #1867 (multi-lease lineage_recovery.superseded_leases supporting all 4 pre-cutover consumed production leases). Exact merge_group CI 47725503527 and push CI 47731336081 passed every lane cleanly, and Runtime Release staging build 47731508110 sealed immutable core-ops manifest sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882 with 5 absent staging targets.",
+    "hard_stops_preserved": [
+      "Old production DB oday, user oday_app, and secret versions 1/2 untouched",
+      "Old staging odp-9de70f949915 untouched (no cleanup of odp-9de70f949915)",
+      "Prior incident evidence, historical receipts, and all 6 existing production GCS lease records preserved untouched",
+      "Total isolated A/B rehearsal lifecycle cost <= USD 30 (stop new actions at USD 25; 4h window)"
+    ]
+  }
+}
