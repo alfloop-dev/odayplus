@@ -1,0 +1,23 @@
+{
+  "release_id": "odp-23959badb6e5",
+  "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+  "phase": "final",
+  "status": "verified",
+  "run_attempt": "47775487887-1",
+  "secret_values_redacted": true,
+  "objects": [
+    {
+      "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-23959badb6e5/bundle/hold-47775487887-1-odp-23959badb6e5-feead05d.lifecycle.json",
+      "generation": "1796631826670057",
+      "content_sha256": "93f2ca4a8ba72606c49c2434f1f8da36c2854c80151d5bbbaffdec6b9bd41327",
+      "size_bytes": 6818,
+      "verified_at": "2026-12-07T08:23:51Z"
+    }
+  ],
+  "initial_lifecycle": {
+    "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-23959badb6e5/bundle/odp-23959badb6e5-feead05d.lifecycle.json",
+    "generation": "1796630594684353",
+    "content_sha256": "a41fd0184f8e78d11aa27af692adb2260fd65484c6b1e54ad9eedff210cb6af3"
+  }
+}
