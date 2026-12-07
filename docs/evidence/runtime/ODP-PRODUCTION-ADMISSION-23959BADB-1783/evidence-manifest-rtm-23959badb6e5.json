@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "kind": "core-ops-reproducible-evidence-manifest",
+  "release_id": "odp-23959badb6e5",
+  "release_profile": "core-ops",
+  "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "release_manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+  "database_target_digest": "62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb",
+  "rtm_reference": "docs/rtm/ODAY_PLUS_EXECUTION_RTM.md",
+  "rtm_gate_mappings": [
+    {
+      "gate_id": "gate-0",
+      "rtm_domain": "CI / Code / Static & Unit Verification",
+      "evidence_paths": [
+        "docs/evidence/runtime/ODP-STAGING-ADMISSION-23959BADB-1783/candidate-ci-23959badb.json",
+        "docs/evidence/gates/RELEASE_MANIFEST.json"
+      ]
+    },
+    {
+      "gate_id": "gate-2",
+      "rtm_domain": "Persistence / Canonical Mapping / Disabled External Providers",
+      "evidence_paths": [
+        "docs/evidence/runtime/ODP-STAGING-ADMISSION-23959BADB-1783/humanops-staging-admission-authorization-20261207-r1783.json",
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-lifecycle-receipts/staging-rehearsal-receipt.json"
+      ]
+    },
+    {
+      "gate_id": "gate-3",
+      "rtm_domain": "Core-Ops Truthful Model Refusal & Deviation Governance",
+      "evidence_paths": [
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/humanops-production-go-authorization-20261207-r1783.json",
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-validation/remote-staging-proof/staging-47775487887.json"
+      ]
+    },
+    {
+      "gate_id": "gate-5",
+      "rtm_domain": "Live E2E Gate / Ephemeral Staging Rehearsal / Role-Based UAT Sign-Off",
+      "evidence_paths": [
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/staging-verified-summary.json",
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/uat-signoff-core-ops-20261207-r1783.yaml"
+      ]
+    },
+    {
+      "gate_id": "gate-6",
+      "rtm_domain": "Release Notes / Runbook / Rollback Rehearsal / W3 Isolated A-B Restore Proof / Database Target Readback / WORM Audit",
+      "evidence_paths": [
+        "docs/runbooks/core-ops.md",
+        "docs/evidence/AUDIT_EVIDENCE_RETENTION_PROOF.md",
+        "docs/evidence/runtime/ODP-EPHEMERAL-STAGING-ROLLOUT-001/hd21-first-release-takedown-rehearsal/hd21-staging-takedown-rehearsal-receipt.json",
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/production-dr-drill/production-dr-drill-receipt.json",
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-lifecycle-receipts/staging-cleanup-restore-ab.json",
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/prod-database-target-readback-20261207.json",
+        "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/release-notes-core-ops-odp-23959badb6e5.md"
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "docs/evidence/gates/RELEASE_MANIFEST.json",
+      "sha256": "sha256:df226f310a7da49bd0313c845681337e03868ffac14b104abd16246f971b3e9f"
+    },
+    {
+      "path": "docs/runbooks/core-ops.md",
+      "sha256": "sha256:17ddd388f77e92090fade4846bf6602a1f2a69510a79890741418246dc04da0c"
+    },
+    {
+      "path": "docs/evidence/AUDIT_EVIDENCE_RETENTION_PROOF.md",
+      "sha256": "sha256:ec09ea48df9e6dc9d4d4dd8623794188cdad8519334b9e14d239f754ffd34421"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-STAGING-ADMISSION-23959BADB-1783/candidate-ci-23959badb.json",
+      "sha256": "sha256:3613a0e34d7a33ef50a501c1bb496276136b4bd05dcf19eb20893acc1078d319"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-STAGING-ADMISSION-23959BADB-1783/humanops-staging-admission-authorization-20261207-r1783.json",
+      "sha256": "sha256:cf33a9ae7fd046d9d4492dcc52b3b8a2b75979f8374413326e482a5529f80266"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-EPHEMERAL-STAGING-ROLLOUT-001/hd21-first-release-takedown-rehearsal/hd21-staging-takedown-rehearsal-receipt.json",
+      "sha256": "sha256:e0d38b1200a25a7ec5dbf22d5f97ad6c663bd7c447453801e4de4ab579d7fdac"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/production-dr-drill/production-dr-drill-receipt.json",
+      "sha256": "sha256:9498ed91676e150fc06642d1738a8200d2c4d55b0488f503a6602bcced47998b"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/staging-verified-summary.json",
+      "sha256": "sha256:acc37dc6da2bcc9fadd3262fefe52825a5cbdb4420f77616891597e5c1b414c5"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/post-cleanup-sql-instances-readback.json",
+      "sha256": "sha256:e26f22a17db4cbaa58a6f867c8b63ecb9d6312f09a64ce0d82f0b8b179aa765f"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/prod-database-target-readback-20261207.json",
+      "sha256": "sha256:fdc780ca959fcb9b08b66c6d4d0ff95ef0e2049b7ea7c6e5f4e5a3e378d1a725"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/humanops-production-go-authorization-20261207-r1783.json",
+      "sha256": "sha256:a7ba85ff4822e85f6ec54295d601f06eabc354ef2349381e4b9ca432022c7e7b"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/uat-signoff-core-ops-20261207-r1783.yaml",
+      "sha256": "sha256:79675192f68aeae148070d112c9703bdf1e226e077aac20c924039487842bc7b"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/release-notes-core-ops-odp-23959badb6e5.md",
+      "sha256": "sha256:412d5baaf57bd08fc02977c0af08a0ef0975c158c869854326a998871fc796dd"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-lifecycle-receipts/staging-rehearsal-receipt.json",
+      "sha256": "sha256:b00e8ca6360ea1719131ab9b6abfedd46a64e925d9d5a56296b3418d67f10b1f"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-lifecycle-receipts/staging-cleanup-restore-ab.json",
+      "sha256": "sha256:c5d10d7e9e8e30bc6def99abc5a574bc3fe9cc045a83bef91c1d4a4126ac523f"
+    },
+    {
+      "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-validation/remote-staging-proof/staging-47775487887.json",
+      "sha256": "sha256:1fbb3eea3df80e41290cef81b874b69403e7bbea4adf62310282c0ec8b8768c1"
+    }
+  ]
+}

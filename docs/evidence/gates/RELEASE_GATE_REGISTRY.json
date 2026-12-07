@@ -1,9 +1,9 @@
 {
   "schema_version": "2.0.0",
   "registry_id": "ODP-RELEASE-GATE-REGISTRY",
-  "task_id": "ODP-STAGING-ADMISSION-23959BADB-1783",
+  "task_id": "ODP-PRODUCTION-ADMISSION-23959BADB-1783",
   "generated_at": "2026-12-07",
-  "description": "Rebind staging admission to #1783 B-path candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b (PR #1867 on top of PR #1866 filelock 4.3.0 security fix and PR #1865 scheduler UA readback fix; Runtime Release staging build 47731508110, core-ops manifest sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882) at the dev-verified staging admission boundary. Exact push CI 47731336081 and merge_group CI 47725503527 passed cleanly across all 7 product lanes and orchestrator. Old production DB oday, old user oday_app, old staging odp-9de70f949915, and all 6 existing GCS lease records remain preserved untouched.",
+  "description": "Candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b (Runtime Release staging build 47731508110, core-ops manifest sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882) is staging-verified by the 11-stage ephemeral staging rehearsal 47775487887 (including #1783 W3 isolated ZONAL A->B backup/restore SQL proof oday-rst-feead05d-a -> oday-rst-feead05d-b, backup 1796631149118, 64-row checksum 09501483637e061ab5263fb5b59d568e3ee067a6d1170b4436b6048debed2985, and cleanup-restore-ab retirement), live production database_target readback on new baseline DB oday_r1783 (62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb), HD-21 Web allUsers takedown/restore rehearsal, HD-20 production Cloud SQL DR drill, and owner UAT/GO standing #1783 B-path authorization + 2026-12-06 rebind approval (HUMANOPS-PRODUCTION-GO-20261207-R1783). Gates 3, 5, and 6 are passed-with-deviation for core-ops production admission; dev-boundary gates 1 and 4 remain recorded as open historical dev-boundary dispositions pending HD-07.",
   "migration": {
     "from_schema_version": "1.0.0",
     "source_registry_id": "ODP-RELEASE-GATE-REGISTRY",
@@ -16,17 +16,17 @@
     "candidate_ref": "refs/heads/dev",
     "manifest_ref": "docs/evidence/gates/RELEASE_MANIFEST.json",
     "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
-    "stage": "dev-verified",
-    "environment": "dev",
-    "admission_target": "staging",
+    "stage": "staging-verified",
+    "environment": "staging",
+    "admission_target": "production",
     "decision": "go",
     "decision_owner": "Human/Ops",
     "decision_date": "2026-12-07",
-    "decision_note": "GO for staging admission only under HUMANOPS-STAGING-ADMISSION-20261207-R1783 (owner 蔡尚志 standing #1783 B-path authorization & 2026-12-06 rebind approval): candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b, core-ops staging manifest sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882, build 47731508110, push CI 47731336081, merge_group CI 47725503527. Authorizes ephemeral staging rehearsal plus #1783 W3 isolated ZONAL A/B restore proof (retiring via cleanup-restore-ab) using multi-lease lineage_recovery.",
+    "decision_note": "PRODUCTION GO for #1783 B-path core-ops release odp-23959badb6e5 under HUMANOPS-PRODUCTION-GO-20261207-R1783 (owner 蔡尚志 standing #1783 B-path authorization #issuecomment-7296676564, #issuecomment-7297226869, HUMANOPS-PRODUCTION-GO-20261202-R1783, and 2026-12-06T14:08:16Z approval): candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b, staging-sealed immutable manifest sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882 from build 47731508110, verified across exact CI (47731336081, 47725503527), full 11-stage ephemeral staging rehearsal + 73/73 live E2E + W3 isolated A/B restore proof + cleanup 47775487887, and live production database_target readback on oday_r1783 (62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb). Gates 3, 5, and 6 are cleared as passed-with-deviation for core-ops with review_by 2027-02-25. Authorizes one single-use Supervisor production deploy lease carrying 4-lease lineage_recovery onto oday_r1783 while preserving old DB oday, old user oday_app, old staging odp-9de70f949915, and all 6 historical production GCS lease records untouched.",
     "human_signoff": {
-      "approver": "Human/Ops (owner 蔡尚志, standing #1783 B-path authorization + 2026-12-06T14:08:16Z rebind approval in Antigravity conversation 22399345-f387-4dca-9438-6dcf570c24ea)",
+      "approver": "Human/Ops (owner 蔡尚志, standing #1783 B-path Production GO authorization + 2026-12-06T14:08:16Z approval in Antigravity conversation 22399345-f387-4dca-9438-6dcf570c24ea)",
       "date": "2026-12-07",
-      "approval_id": "HUMANOPS-STAGING-ADMISSION-20261207-R1783"
+      "approval_id": "HUMANOPS-PRODUCTION-GO-20261207-R1783"
     }
   },
   "gates": [
@@ -646,7 +646,7 @@
       "scope": "Model or decision-model promotion and optimization releases: dataset snapshots, baseline/segment/calibration metrics, model cards, hard-constraint feasibility, infeasibility diagnostics, and rollback paths.",
       "owner": "Codex2",
       "reviewer": "Antigravity2",
-      "status": "blocked",
+      "status": "passed-with-deviation",
       "status_date": "2026-12-07",
       "release_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
       "stage": "staging-verified",
@@ -668,19 +668,28 @@
         },
         {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-EPHEMERAL-STAGING-ROLLOUT-001/staging-verified-summary.json",
-          "description": "11-stage ephemeral staging rehearsal and HD-21 first-release takedown rehearsal summary for 9de70f949915."
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/staging-verified-summary.json",
+          "description": "11-stage ephemeral staging rehearsal and W3 A/B restore proof summary for odp-23959badb6e5 (run 47775487887)."
         },
         {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/humanops-production-go-authorization-20261128.json",
-          "description": "Owner HD-15 / HD-24 Production GO authorization signing the core-ops Gate-3 deviation."
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/humanops-production-go-authorization-20261207-r1783.json",
+          "description": "Owner #1783 B-path Production GO authorization (HUMANOPS-PRODUCTION-GO-20261207-R1783) signing the core-ops Gate-3 deviation."
         }
       ],
-      "receipts": [],
-      "blockers": [
-        "No Model and Evaluation Gate receipt is bound to 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b; staging rehearsal pending."
+      "receipts": [
+        {
+          "receipt_id": "gate-3-23959badb6e5-core-ops-20261207",
+          "release_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+          "result": "pass",
+          "recorded_at": "2026-12-07T08:40:00Z",
+          "recorded_by": "Antigravity (live core-ops model-refusal verification in staging run 47775487887 & Human/Ops #1783 B-path sign-off)",
+          "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/humanops-production-go-authorization-20261207-r1783.json",
+          "gate_name": "Model and Solver Gate",
+          "summary": "Core-ops release 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b claims no model or solver readiness; live staging rehearsal 47775487887 verified truthful refusal and first-release rollback/takedown readiness."
+        }
       ],
+      "blockers": [],
       "historical_receipts": [
         {
           "receipt_id": "gate-3-c5ace8df081b-core-ops-20261202",
@@ -704,7 +713,13 @@
           "summary": "Core-ops release 9de70f949915706d1bad1bc25c24b681eeb902e9 claims no model or solver readiness (manifest.release_profile.name=core-ops, model_readiness=not_claimed). Compensating controls verified live in dev deploy 45996059587 and 11-stage staging rehearsal 46024230572: runtime reports productionBindingsReady=false and PRODUCTION_MODEL_BINDINGS_UNVERIFIED, Learning Hub registry refuses with 503, no surrogate predictions exist, and admin UI renders OperatorReleaseNotice. Human approval and first-release rollback/takedown path (HD-21) are recorded and rehearsed on staging.",
           "superseded_by_candidate": "c5ace8df081bad585bdd837aecd5b87a5a8dd274"
         }
-      ]
+      ],
+      "deviation": {
+        "description": "Applies exclusively to core-ops candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b (manifest.release_profile.name=core-ops, model_readiness=not_claimed): dataset snapshot hash, baseline/segment metrics, calibration/coverage, model/decision cards, and solver runtime diagnostics are deviated because all model-dependent and solver surfaces (ForecastOps, AVM, HeatZone, SiteScore, Learning Hub, NetPlan) remain truthfully refused in production without surrogate predictions. Reopen trigger: if any model acquires an approved production alias or productionBindingsReady=true, this deviation immediately expires and requires full Gate-3 evaluation under release_profile=full.",
+        "approver": "Human/Ops (owner 蔡尚志 as risk_owner, Product Owner & ML Risk Authority, #1783#issuecomment-7296676564 & HUMANOPS-PRODUCTION-GO-20261128A)",
+        "review_by": "2027-02-25",
+        "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/humanops-production-go-authorization-20261207-r1783.json"
+      }
     },
     {
       "id": "gate-4",
@@ -792,7 +807,7 @@
       "scope": "Domain and integration releases and user-visible release candidates: business-critical flow evidence, API P95 / batch window / render runtime budgets, and role-based UAT sign-off with zero open P0/P1 defects.",
       "owner": "Codex2",
       "reviewer": "Human/Ops",
-      "status": "blocked",
+      "status": "passed-with-deviation",
       "status_date": "2026-12-07",
       "release_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
       "stage": "staging-verified",
@@ -818,19 +833,28 @@
         },
         {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-EPHEMERAL-STAGING-ROLLOUT-001/hosted-artifacts/run-46024230572/runtime-release-staging-validation/remote-staging-proof/staging-46024230572.json",
-          "description": "Live 11-stage ephemeral staging rehearsal proof including live_e2e_gate on console-staging.oday-plus.com.tw."
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-validation/remote-staging-proof/staging-47775487887.json",
+          "description": "Live 11-stage ephemeral staging rehearsal proof including live_e2e_gate for odp-23959badb6e5 (run 47775487887)."
         },
         {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/uat-signoff-core-ops-20261128.yaml",
-          "description": "Owner-signed core-ops ephemeral staging UAT acceptance record (0 P0 / 0 P1 defects)."
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/uat-signoff-core-ops-20261207-r1783.yaml",
+          "description": "Standing-authorization carry-forward UAT record for 23959badb6e5 (0 P0 / 0 P1 defects)."
         }
       ],
-      "receipts": [],
-      "blockers": [
-        "No E2E, Performance and UAT Gate receipt is bound to 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b; 11-stage ephemeral staging rehearsal and W3 isolated A/B restore proof pending."
+      "receipts": [
+        {
+          "receipt_id": "gate-5-23959badb6e5-core-ops-20261207",
+          "release_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+          "result": "pass",
+          "recorded_at": "2026-12-07T08:40:00Z",
+          "recorded_by": "Antigravity (exact-SHA CI E2E/perf, live staging E2E gate 47775487887, and standing-authorization UAT carry-forward)",
+          "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/uat-signoff-core-ops-20261207-r1783.yaml",
+          "gate_name": "E2E, Performance and UAT Gate",
+          "summary": "product-e2e-gate and performance-gate passed directly on 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b (push CI 47731336081, merge_group CI 47725503527); live_e2e_gate passed on ephemeral staging 47775487887 (73/73 checks, 11/11 rehearsal stages); core-ops UAT carried forward with 0 open P0/P1 defects."
+        }
       ],
+      "blockers": [],
       "historical_receipts": [
         {
           "receipt_id": "gate-5-c5ace8df081b-core-ops-20261202",
@@ -854,7 +878,13 @@
           "summary": "product-e2e-gate and performance-gate passed directly on 9de70f949915706d1bad1bc25c24b681eeb902e9 (push CI 45989131033, merge_group CI 45981989694); live_e2e_gate passed on both dev (45996059587, 83/83) and ephemeral staging (46024230572, 11/11 rehearsal stages on console-staging.oday-plus.com.tw); 4 core-ops role invitations were issued on ephemeral staging and UAT was signed off by owner 蔡尚志 with 0 open P0/P1 defects (docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/uat-signoff-core-ops-20261128.yaml). Post-deploy runtime NFR observation and core-ops scope boundaries are recorded in the deviation.",
           "superseded_by_candidate": "c5ace8df081bad585bdd837aecd5b87a5a8dd274"
         }
-      ]
+      ],
+      "deviation": {
+        "description": "For core-ops candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b: (1) canonical Playwright specs include fixture-driven model surfaces in CI, which prove spec execution integrity only and are not claimed as live model readiness (models are refused in core-ops), and static PRODUCT_E2E_EXECUTION_RECEIPT.json is not re-generated per SHA; (2) ODP-NFR-BATCH-002 daily batch cutoff is not-applicable in core-ops (HD-14), while in-process CI performance-gate passed and Cloud Monitoring api p95 > 3000ms alerting is active, with live 24h production API P95 (ODP-NFR-PERF-001-PROD), monthly availability (ODP-NFR-AVAIL-003), and render budget observations tracked post-cutover under ODP-POSTDEPLOY-WATCH-CLOSEOUT-001; (3) UAT excludes PriceOps, AdLift, Growth, and Franchisee from core-ops and covers UAT-CO-11 cross-tenant isolation via exact-SHA automated and live-gate checks due to single-tenant ephemeral staging (HD-13 / A3).",
+        "approver": "Human/Ops (owner 蔡尚志, #1783#issuecomment-7296676564 & HUMANOPS-PRODUCTION-GO-20261128A)",
+        "review_by": "2027-02-25",
+        "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/humanops-production-go-authorization-20261207-r1783.json"
+      }
     },
     {
       "id": "gate-6",
@@ -863,7 +893,7 @@
       "scope": "Production release and high-risk or subsidy-committing decisions: release note, deployment and rollback plans, monitoring watch window and on-call route, backup/DR review, decision-log export, and a reproducible evidence manifest.",
       "owner": "Claude",
       "reviewer": "Human/Ops",
-      "status": "blocked",
+      "status": "passed-with-deviation",
       "status_date": "2026-12-07",
       "release_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
       "stage": "staging-verified",
@@ -886,8 +916,8 @@
         },
         {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/release-notes-core-ops-odp-9de70f949915.md",
-          "description": "Owner-approved core-ops release notes for odp-9de70f949915 (HD-23)."
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/release-notes-core-ops-odp-23959badb6e5.md",
+          "description": "Core-ops release notes for odp-23959badb6e5 targeting baseline DB oday_r1783."
         },
         {
           "kind": "doc",
@@ -896,13 +926,18 @@
         },
         {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/production-dr-drill/production-dr-drill-receipt.json",
-          "description": "Production Cloud SQL backup and restore DR drill receipt on oday-prod-foundation-sql (RTO 4.93m <= 240m, PITR=true, HD-20)."
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-lifecycle-receipts/staging-rehearsal-receipt.json",
+          "description": "#1783 W3 isolated ZONAL A->B Cloud SQL backup/restore SQL comparison proof (backup 1796631149118, 64 rows, exact SHA-256 match) in staging run 47775487887."
         },
         {
           "kind": "doc",
-          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/evidence-manifest-rtm-9de70f949915.json",
-          "description": "Hash-reproducible RTM and Gate 0-6 evidence manifest for candidate 9de70f949915."
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/prod-database-target-readback-20261207.json",
+          "description": "Live production database_target readback on odayplus-prod-20260826 confirming oday_r1783 / oday-prod-database-url:3 digest 62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb."
+        },
+        {
+          "kind": "doc",
+          "ref": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/evidence-manifest-rtm-23959badb6e5.json",
+          "description": "Hash-reproducible RTM and Gate 0-6 evidence manifest for candidate odp-23959badb6e5 (sha256:e810e24c4013e9c9248f9730435fa227c8e9de8238da709831cb27896e99b3d2)."
         },
         {
           "kind": "doc",
@@ -910,10 +945,19 @@
           "description": "Audit evidence retention and hash-chain proof backed by 7-year locked production WORM bucket."
         }
       ],
-      "receipts": [],
-      "blockers": [
-        "No Ops, Release and Audit Gate receipt is bound to 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b; production admission awaits 23959badb6e5 staging rehearsal and W3 A/B restore proof."
+      "receipts": [
+        {
+          "receipt_id": "gate-6-23959badb6e5-core-ops-20261207",
+          "release_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+          "result": "pass",
+          "recorded_at": "2026-12-07T08:40:00Z",
+          "recorded_by": "Antigravity (#1783 W3 isolated A/B restore proof 47775487887, oday_r1783 database_target readback, and Human/Ops GO)",
+          "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/evidence-manifest-rtm-23959badb6e5.json",
+          "gate_name": "Ops, Release and Audit Gate",
+          "summary": "Completed and approved for 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b: core-ops release notes targeting oday_r1783, live staging rollback_rehearsal (47775487887), HD-21 takedown rehearsal, W3 isolated ZONAL A->B backup/restore SQL proof (oday-rst-feead05d-a backup 1796631149118 -> oday-rst-feead05d-b, 64 rows, checksum 09501483637e061ab5263fb5b59d568e3ee067a6d1170b4436b6048debed2985, retired via cleanup-restore-ab), live production database_target readback on oday_r1783 (62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb), and reproducible SHA-256 RTM manifest (sha256:e810e24c4013e9c9248f9730435fa227c8e9de8238da709831cb27896e99b3d2)."
+        }
       ],
+      "blockers": [],
       "historical_receipts": [
         {
           "receipt_id": "gate-6-c5ace8df081b-core-ops-20261202",
@@ -937,7 +981,13 @@
           "summary": "Completed and approved for 9de70f949915706d1bad1bc25c24b681eeb902e9: core-ops release notes (HD-23), deployment & rollback plans with live staging rollback_rehearsal (46024230572) and HD-21 Web allUsers takedown/restore rehearsal, promoted docs/runbooks/core-ops.md, 6 active Cloud Monitoring alert policies + owner email on-call route + 30-min watch window with PR #1771 real Cloud Run metrics watch receipt & configured ODP_PRODUCTION_WATCH_CLOSEOUT_URI (HD-22), 7-year locked audit WORM bucket + HD-20 Cloud SQL DR drill (backup 1795819475472 restored to RUNNABLE in 4.93m; post-billing automated backup 1795802400000 SUCCESSFUL), and reproducible SHA-256 RTM evidence manifest (sha256:61ae9694d655cbe057d5e4ec4308fa5685427b3cc0b456f4155ddff45db15c74).",
           "superseded_by_candidate": "c5ace8df081bad585bdd837aecd5b87a5a8dd274"
         }
-      ]
+      ],
+      "deviation": {
+        "description": "For core-ops first production cutover 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b onto baseline DB oday_r1783 (#1783 B-path): (1) legacy PV-008 docs/evidence/PRODUCT_RELEASE_GO_NO_GO.md intentionally remains conditional for full-profile model release while RELEASE_GATE_REGISTRY.json is the sole authoritative GO record for core-ops; (2) Cloud Monitoring (6 policies + email channel + Web uptime check) is the authoritative alerting plane while in-app AlertRouter remains unwired to paging, and oday-prod-api Cloud Monitoring uptime check enables immediately after first deploy creates oday-prod-api; (3) isolated SQL restore verification is proven end-to-end by #1783 W3 A->B restore rehearsal in staging run 47775487887 alongside HD-20 production DR drill; live production WORM decision-log export sample, Terraform cloud_run_api_service_deployed lock, and 30-minute post-deploy watch window closeout are executed immediately post-cutover under ODP-POSTDEPLOY-WATCH-CLOSEOUT-001.",
+        "approver": "Human/Ops (owner 蔡尚志, #1783#issuecomment-7296676564 & HUMANOPS-PRODUCTION-GO-20261128A)",
+        "review_by": "2027-02-25",
+        "artifact": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/humanops-production-go-authorization-20261207-r1783.json"
+      }
     }
   ],
   "candidate_rebind": {
