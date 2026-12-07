@@ -4,18 +4,14 @@ name: seed-dev-store-opening
 # through the official StoreOpeningBackfillEngine, so the SiteScore/HeatZone
 # training views (which require core.stores.opened_on) can be inventoried and
 # trained on simulated history (owner decision 2026-12-01,
-# ODP-PRODUCTION-MODEL-REGISTRY-001). Manual only; dry-run unless mode=apply.
+# ODP-PRODUCTION-MODEL-REGISTRY-001). Runs on a push of this file; it writes only
+# when MODE below is apply.
 on:
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: dry-run or apply
-        default: dry-run
-        type: choice
-        options: [dry-run, apply]
-      merchant:
-        description: synthetic merchant source id
-        default: ODP-DEMO-FONGNIAO-001
+  push:
+    branches: [seed-dev-data-backfill]
+    paths:
+      - .github/workflows/seed-dev-store-opening.yml
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -31,8 +27,8 @@ jobs:
       CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
       DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
-      MODE: ${{ inputs.mode }}
-      MERCHANT_SOURCE_ID: ${{ inputs.merchant }}
+      MODE: dry-run
+      MERCHANT_SOURCE_ID: ODP-DEMO-FONGNIAO-001
     steps:
       - name: Checkout
         uses: actions/checkout@v4
