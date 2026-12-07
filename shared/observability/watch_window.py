@@ -670,7 +670,18 @@ def _compute_distributions_p95_ms(
 
     for dist in distributions:
         finite_bounds, overflow_low = _extract_bucket_bounds(dist.get("bucketOptions"))
+        declared_raw = dist.get("count")
+        declared = (
+            _parse_non_negative_number(declared_raw, context="distribution.count")
+            if declared_raw is not None
+            else None
+        )
         raw_counts = dist.get("bucketCounts")
+        if raw_counts is None:
+            if declared is None or declared == 0.0:
+                # Cloud Monitoring REST API protobuf3 JSON omits count/bucketCounts on zero-count points.
+                continue
+            raise ValueError("Distribution point missing bucketCounts list. Fail-closed gate enforced.")
         if not isinstance(raw_counts, list):
             raise ValueError("Distribution point missing bucketCounts list. Fail-closed gate enforced.")
 
@@ -690,8 +701,7 @@ def _compute_distributions_p95_ms(
                     f"Distribution bucketCounts index {idx} exceeds bucketOptions bounds ({len(finite_bounds) + 1}). Fail-closed gate enforced."
                 )
 
-        if "count" in dist and dist["count"] is not None:
-            declared = _parse_non_negative_number(dist["count"], context="distribution.count")
+        if declared is not None:
             if abs(declared - dist_sum) > 1e-6 and dist_sum > declared:
                 raise ValueError(
                     f"Distribution bucketCounts sum ({dist_sum}) exceeds declared count ({declared}). Fail-closed gate enforced."
