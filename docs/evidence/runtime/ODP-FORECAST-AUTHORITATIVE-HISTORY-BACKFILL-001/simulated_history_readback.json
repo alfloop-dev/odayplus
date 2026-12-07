@@ -1,0 +1,160 @@
+{
+  "canonical": {
+    "every_order_landed_once": true,
+    "order_lineage_distinct_sources": 4789,
+    "order_lineage_owner_runs": 182,
+    "order_lineage_rows": 4789,
+    "stores": 10,
+    "tenants": 1,
+    "transactions": 4789
+  },
+  "cli": [
+    {
+      "argv": [
+        "--kind",
+        "merchant",
+        "--kind",
+        "place",
+        "--kind",
+        "device",
+        "--start",
+        "2026-12-01T00:00:00+00:00",
+        "--end",
+        "2026-12-02T00:00:00+00:00",
+        "--partition-days",
+        "1",
+        "--max-partitions",
+        "400"
+      ],
+      "exit_code": 0,
+      "runs": 3,
+      "status": "SUCCEEDED"
+    },
+    {
+      "argv": [
+        "--kind",
+        "orders",
+        "--start",
+        "2026-06-03T16:00:00+00:00",
+        "--end",
+        "2026-12-03T16:00:00+00:00",
+        "--partition-days",
+        "1",
+        "--max-partitions",
+        "400"
+      ],
+      "exit_code": 0,
+      "runs": 183,
+      "status": "SUCCEEDED"
+    }
+  ],
+  "disposable_database_dropped": true,
+  "doubles": [
+    "in-process Mongo collection evaluating MongoSource's emitted query",
+    "raw landing writes the original raw_<kind> shape",
+    "disposable PostgreSQL database on loopback PostGIS, dropped afterwards"
+  ],
+  "elapsed_seconds": 71.944,
+  "forecast_store_days_utc": {
+    "per_store_continuity": {
+      "{\"count\": 171, \"duplicates\": 0, \"first\": \"2026-06-04\", \"gaps\": 10, \"last\": \"2026-12-01\"}": 1,
+      "{\"count\": 177, \"duplicates\": 0, \"first\": \"2026-06-04\", \"gaps\": 4, \"last\": \"2026-12-01\"}": 1,
+      "{\"count\": 178, \"duplicates\": 0, \"first\": \"2026-06-04\", \"gaps\": 3, \"last\": \"2026-12-01\"}": 1,
+      "{\"count\": 180, \"duplicates\": 0, \"first\": \"2026-06-04\", \"gaps\": 1, \"last\": \"2026-12-01\"}": 1,
+      "{\"count\": 181, \"duplicates\": 0, \"first\": \"2026-06-04\", \"gaps\": 0, \"last\": \"2026-12-01\"}": 6
+    },
+    "stores": 10,
+    "wrong_tenant_rows": 0
+  },
+  "forecast_training_view": {
+    "eligible_per_store_continuity": {
+      "{\"count\": 124, \"duplicates\": 0, \"first\": \"2026-07-02\", \"gaps\": 1, \"last\": \"2026-12-01\"}": 1,
+      "{\"count\": 153, \"duplicates\": 0, \"first\": \"2026-07-02\", \"gaps\": 0, \"last\": \"2026-12-01\"}": 6,
+      "{\"count\": 39, \"duplicates\": 0, \"first\": \"2026-07-02\", \"gaps\": 2, \"last\": \"2026-11-25\"}": 1,
+      "{\"count\": 74, \"duplicates\": 0, \"first\": \"2026-07-02\", \"gaps\": 1, \"last\": \"2026-12-01\"}": 1,
+      "{\"count\": 89, \"duplicates\": 0, \"first\": \"2026-07-02\", \"gaps\": 2, \"last\": \"2026-12-01\"}": 1
+    },
+    "eligible_rows": 1244,
+    "exclusion_reasons": {
+      "INSUFFICIENT_28_DAY_HISTORY": 548
+    },
+    "rows": 1792,
+    "stores_with_eligible_rows": 10
+  },
+  "generator": {
+    "config": {
+      "as_of": "2026-12-02T00:00:00+00:00",
+      "devices_per_store": 2,
+      "merchant_source_id": "ODP-DEMO-FONGNIAO-001",
+      "order_history_days": 180,
+      "orders_per_store_per_day": 2,
+      "seed": 20261111,
+      "store_count": 10,
+      "years_of_history": 3
+    },
+    "seed_commit": "181f614275c2d85a104898fd787116eee6457fc5",
+    "sha256": {
+      "product_ops/data_platform/seed_sample_mongo.py": "3c374ffe55b1e7e8a9626035f80dd6d332d069a330a5d653f9da2e63bd8d0210",
+      "product_ops/data_platform/synthetic_source.py": "86560e9419dcde011d2a0aeb5d4683bf4cd94f60ce25557661cdb86afae5a44d"
+    }
+  },
+  "head_sha": "5fa9b4433480b8b027debdc1bd9b45946c250315",
+  "label": "SIMULATED",
+  "native_origin": "product_ops.data_platform.backfill.main -> DataPlaneRunner -> MongoSource -> PsycopgCanonicalStore -> ModelReadyViewInstaller -> PostgresModelReadySource.load -> expand_forecast_horizon_rows",
+  "order_runs": {
+    "count": 183,
+    "durable_states": [
+      [
+        "SUCCEEDED",
+        "True",
+        "True",
+        "183"
+      ]
+    ],
+    "first_partition_key": "2026-06-04@Asia/Taipei",
+    "last_partition_key": "2026-12-03@Asia/Taipei",
+    "processed_total": 4799,
+    "statuses": {
+      "SUCCEEDED": 183
+    }
+  },
+  "proves_training_or_model_quality": false,
+  "source": {
+    "first_taipei_order_day": "2026-06-04",
+    "last_taipei_order_day": "2026-12-02",
+    "orders": 4789,
+    "orders_selected_by_two_taipei_windows": 10,
+    "stores": 10
+  },
+  "statement": "Validated on SIMULATED data only. Not real-data, live, cloud or production validation.",
+  "training_contract": {
+    "daily_rows": 1244,
+    "horizon_rows": 2062,
+    "horizon_rows_by_weeks": {
+      "12": 447,
+      "4": 934,
+      "8": 681
+    },
+    "horizon_weeks": [
+      4,
+      8,
+      12,
+      24
+    ],
+    "minimum_rows": 90,
+    "minimum_rows_met": true,
+    "minimum_segment_rows": 7,
+    "query_sha256": "50dbdc379ea3d62fcf42ef3b2cf1b2b3d67f10a2b1a1fab3e1ebddc8aa88a161",
+    "relation": "model_ready.forecast_training_view",
+    "status": "loaded",
+    "stores": 10,
+    "stores_below_minimum_segment_rows": 1,
+    "tenants": 1
+  },
+  "views": {
+    "forecast_view_version": "forecast-training-view-v2",
+    "installed_sql_sha256": "e3ccdac1bd4df4666970e8eb34874e599cdc215a92995cccb4f015d3afdd050c",
+    "sql_sha256": "e3ccdac1bd4df4666970e8eb34874e599cdc215a92995cccb4f015d3afdd050c"
+  },
+  "worktree_clean": true
+}

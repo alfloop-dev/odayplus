@@ -134,13 +134,18 @@ changes are needed.
     `reconciled`. 4 789 source orders give 4 789 canonical transactions and
     4 789 lineage rows, so every order landed once. One tenant, ten stores.
     No UTC store-day belongs to a wrong tenant.
-  * `forecast_training_view` has 1 244 eligible rows over 10 stores,
-    2026-07-02 → 2026-12-01. The only exclusion reason is
-    `INSUFFICIENT_28_DAY_HISTORY`, for the first 28 days.
+  * `forecast_training_view` has 1 792 UTC store-day rows. 1 244 of them are
+    eligible, over 10 stores, 2026-07-02 → 2026-12-01. Six stores have 153
+    consecutive eligible days. The only exclusion reason is
+    `INSUFFICIENT_28_DAY_HISTORY`, on 548 rows: 280 are each store's first 28
+    days, and the other 268 follow the failed-only gap days described below.
   * The forecastops training contract loads, and horizon expansion gives
     2 062 rows: 4 w 934, 8 w 681, 12 w 447. That meets `minimum_rows = 90`.
-    The 24 w horizon has no rows, because 180 order days leave about 153
-    eligible consecutive days, fewer than 168.
+    The 24 w horizon has no rows, because 180 order days leave at most 153
+    eligible consecutive days, fewer than 168. One store, with 39 gapped
+    eligible days, has fewer horizon rows than `minimum_segment_rows = 7`.
+  * The receipt does not prove training, model quality or promotion
+    (`proves_training_or_model_quality: false`).
 
 ### Observations (not changed in this task)
 
