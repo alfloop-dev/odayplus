@@ -2912,3 +2912,62 @@ def test_request_fingerprint_is_unchanged_without_lineage_recovery(harness: dict
     bound = dict(request, lineage_recovery=_lineage_recovery())
     other = dict(request, lineage_recovery=_lineage_recovery(superseded_run_id="33003734002"))
     assert len({legacy, bridge.request_fingerprint(TASK_ID, bound), bridge.request_fingerprint(TASK_ID, other)}) == 3
+
+
+def test_multi_lease_lineage_recovery_is_signed(
+    harness: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from delivery_toolchain.release.release_lease import verify_lease
+
+    _use_first_release(harness, monkeypatch, "production")
+    extra = [
+        {
+            "lease_id": "lease-" + "b" * 32,
+            "manifest_digest": "sha256:" + "e" * 64,
+            "run_id": "33003734002",
+        }
+    ]
+    valid_binding = _lineage_recovery(superseded_leases=extra)
+    request = dict(harness["request"], lineage_recovery=valid_binding)
+    _set_request(harness, request)
+
+    dispatched: list[dict] = []
+    assert _run(
+        harness,
+        lambda **kwargs: dispatched.append(kwargs) or "https://github.com/org/repo/actions/runs/9",
+    )
+    assert len(dispatched) == 1
+    leases = harness["store"].list_records()
+    assert len(leases) == 1
+    lease = leases[0]["lease"]
+    assert lease["lineage_recovery"] == valid_binding
+    assert verify_lease(
+        lease,
+        public_key=harness["private_key"].public_key(),
+        state_store=harness["store"],
+        expected_task_id=TASK_ID,
+        expected_candidate_sha=request["candidate_sha"],
+        expected_manifest_digest=request["manifest_digest"],
+        expected_environment=request["target_environment"],
+        now=NOW,
+    ) == []
+
+
+def test_malformed_superseded_leases_blocks_before_key_or_dispatch(
+    harness: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_first_release(harness, monkeypatch, "production")
+    bad_req = dict(
+        harness["request"],
+        lineage_recovery=_lineage_recovery(superseded_leases=[]),
+    )
+    _set_request(harness, bad_req)
+    assert _run(
+        harness,
+        lambda **_: pytest.fail("malformed superseded_leases must never dispatch"),
+        loader=lambda _: pytest.fail("malformed superseded_leases must stop before Secret Manager"),
+    )
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert "release_lease_request.lineage_recovery is invalid" in record["receipt"]["errors"]
+    assert harness["store"].list_records() == []
