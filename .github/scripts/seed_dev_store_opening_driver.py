@@ -10,12 +10,21 @@ generator modelled for the store (product_ops/data_platform/synthetic_source.py)
 each record says so in authority_type/provenance_note, so it cannot be mistaken
 for a real registry entry.
 
-Env: RAW_DB_URL, ODP_DATA_MONGO_URI, MERCHANT_SOURCE_ID, MODE (dry-run|apply).
+The engine only accepts a snapshot bound to an enabled, approved
+intake.source_registry entry. With the owner's explicit dev-only approval
+(2026-12-04), MODE register-dry-run|apply first records, in dev only and
+idempotently, that registry entry, an APPROVED_FEED intake and the source
+snapshot for this simulated record set. The approval reference states that it
+is the owner's simulated-data decision, not a legal or licence approval.
+
+Env: RAW_DB_URL, ODP_DATA_MONGO_URI, MERCHANT_SOURCE_ID,
+MODE (dry-run|register-dry-run|apply).
 No secrets are printed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -32,6 +41,56 @@ def _proxy_dsn(raw: str) -> str:
     pw = urllib.parse.quote(urllib.parse.unquote(u.password or ""), safe="")
     db = (u.path or "/").lstrip("/") or "postgres"
     return f"postgresql://{user}:{pw}@127.0.0.1:5432/{db}"
+
+
+SOURCE_ID = "store_opening_authority"
+APPROVAL_REF = (
+    "SIMULATED-DEV-ONLY: owner 蔡尚志 simulated-data decision 2026-12-01, dev-only registration "
+    "approved 2026-12-04; NOT a legal or licence approval"
+)
+
+
+def _register_simulated_source(merchant: str, tenant_id, snapshot_id, payload: bytes) -> None:
+    import psycopg
+
+    owner = uuid5(NAMESPACE_URL, "odayplus/simulated-data-owner/2026-12-01")
+    intake_id = uuid5(NAMESPACE_URL, f"odayplus/simulated-store-opening-intake/{merchant}/v1")
+    sha = hashlib.sha256(payload).hexdigest()
+    with psycopg.connect(_proxy_dsn(os.environ["RAW_DB_URL"]), connect_timeout=30) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT retrieval_mode, legal_approval_ref, license_approval_ref, production_enabled, kill_switch "
+            "FROM intake.source_registry WHERE source_id = %s", (SOURCE_ID,))
+        print("REGISTRY before:", cur.fetchone(), flush=True)
+        cur.execute(
+            """INSERT INTO intake.source_registry (
+                   source_id, display_name, canonicalization_rule_version, retrieval_mode,
+                   license_approval_ref, policy_owner_subject_id, kill_switch, production_enabled)
+               VALUES (%s, %s, 'v1', 'APPROVED_RETRIEVAL', %s, %s, FALSE, TRUE)
+               ON CONFLICT (source_id) DO NOTHING""",
+            (SOURCE_ID, "SIMULATED dev store opening dates (owner decision 2026-12-01)", APPROVAL_REF, str(owner)))
+        cur.execute(
+            """INSERT INTO intake.intakes (
+                   intake_id, tenant_id, submitter_subject_id, intake_method,
+                   source_id, source_policy_state, processing_state, correlation_id)
+               VALUES (%s, %s, %s, 'APPROVED_FEED', %s, 'APPROVED_RETRIEVAL', 'READY', %s)
+               ON CONFLICT (intake_id) DO NOTHING""",
+            (str(intake_id), str(tenant_id), str(owner), SOURCE_ID, str(intake_id)))
+        cur.execute(
+            """INSERT INTO intake.source_snapshots (
+                   source_snapshot_id, tenant_id, intake_id, source_id, raw_object_uri,
+                   content_sha256, media_type, byte_length, captured_at, observed_at,
+                   capture_method, retention_class, encryption_key_ref)
+               VALUES (%s, %s, %s, %s, %s, %s, 'application/json', %s, now(), now(),
+                       'APPROVED_FEED', 'BUSINESS_5Y', 'none:simulated-dev-seed')
+               ON CONFLICT (source_snapshot_id) DO NOTHING""",
+            (str(snapshot_id), str(tenant_id), str(intake_id), SOURCE_ID,
+             f"simulated://seed-dev-data/store-opening/{merchant}/v1", sha, len(payload)))
+        conn.commit()
+        cur.execute(
+            "SELECT retrieval_mode, license_approval_ref IS NOT NULL, production_enabled, kill_switch "
+            "FROM intake.source_registry WHERE source_id = %s", (SOURCE_ID,))
+        print("REGISTRY after:", cur.fetchone(), flush=True)
 
 
 def main() -> int:
@@ -71,6 +130,10 @@ def main() -> int:
     if not records:
         print("RESULT: FAILED (no synthetic places found)", flush=True)
         return 1
+
+    payload = json.dumps(records, sort_keys=True).encode()
+    if mode in ("register-dry-run", "apply"):
+        _register_simulated_source(merchant, tenant_id, snapshot_id, payload)
 
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
         json.dump(records, fh)
