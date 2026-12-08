@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-candidate-superseded-by-dev-advance",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude",
+  "reviewer": "Antigravity",
+  "recorded_at": "2026-12-08T04:55:00Z",
+  "approved_candidate_sha": "8534083988b147048f6527419e3c7192120bb29e",
+  "approved_manifest_digest": "sha256:f0fcbeb7 (see dev-build-47948600990.json / built-RELEASE_MANIFEST-8534083988b1.json)",
+  "approved_build_run_id": "47948600990",
+  "approval_ids": [
+    "HUMANOPS-DEV-ADMISSION-20261208A",
+    "HUMANOPS-DEV-LEASE-20261208A"
+  ],
+  "origin_dev_now": "f7b19a5e40d2ba132eee9f91f5926124d9d4fa7f",
+  "dev_commits_after_candidate_first_parent": [
+    "cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61 2026-12-07T23:35:50+00:00 Merge pull request #1870 (ODP-PROD-WATCH-AND-API-PROBE-1783)",
+    "f2a97f4308908d14b8d3217841381b8abeb0e7b0 2026-12-08T02:44:34+00:00 Merge pull request #1873 (ODP-STORE-OPENING-LINEAGE-MIGRATION-261208)",
+    "f7b19a5e40d2ba132eee9f91f5926124d9d4fa7f 2026-12-08T03:07:55+00:00 Merge pull request #1874 (ODP-STAGING-ADMISSION-CAC8EC6A3-1783)"
+  ],
+  "stale_at_build_time": "#1870 (cac8ec6a3) was already on dev at 2026-12-07T23:35:50Z, before build 47948600990 started at 23:53:03Z. The bound candidate 8534083988b1 was therefore not the protected dev tip at build time, and the 12-08 approval was requested for a candidate that could already not be admitted from ref=dev. Worker error, disclosed here.",
+  "check": "delivery_toolchain.e2e.check_release_gate_registry.check_candidate_ancestry(candidate, origin/dev tip), same call as deploy-dev.yml 'Validate candidate ancestry against the dispatch event SHA'",
+  "check_errors": [
+    "release.candidate_sha '8534083988b147048f6527419e3c7192120bb29e' is an ancestor of expected SHA 'f7b19a5e40d2ba132eee9f91f5926124d9d4fa7f', but intervening commits touch non-evidence paths: infra/db/migrations/000010_store_opening_authority_lineage.sql, infra/db/migrations/versions/0033_store_opening_authority_lineage.py, infra/terraform/README.md, infra/terraform/env/prod.tfvars.example, infra/terraform/main.tf, infra/terraform/monitoring.tf, infra/terraform/tests/test_contract.py, infra/terraform/validate_contract.py, product_ops/modeling/store_opening_backfill.py, shared/observability/watch_window.py, tests/integration/test_store_opening_backfill.py, tests/ops/test_migration_backfill.py, tests/reliability/test_runtime_observability.py"
+  ],
+  "consequence": "The 12-08 approval covers only the exact 8534083988b1 tuple and is not reused. The task branch drops its dev binding: docs/evidence/gates/RELEASE_GATE_REGISTRY.json and RELEASE_MANIFEST.json now equal origin/dev f7b19a5e4 (staging admission cac8ec6a3ba8, ODP-STAGING-ADMISSION-CAC8EC6A3-1783). Nothing was deployed, no lease was requested.",
+  "slot_state": {
+    "dev_branch_slot": "ODP-STAGING-ADMISSION-CAC8EC6A3-1783 staging admission for cac8ec6a3ba8 (build 47954084663); a further Runtime Release staging build 47982790380 for f2a97f4308908 ran at 2026-12-08T03:57Z, so the core-ops staging lane is active",
+    "canonical_working_tree_slot": "unchanged c5ace8df081b bytes (registry sha256 69c5b6c3..., manifest sha256 88d66947..., identical to c5-saved-*.json)",
+    "restore_needed": "none: this task never landed a binding on dev and never touched the canonical working tree"
+  },
+  "automatic_dev_still_refuses": {
+    "run": "47960763633 (Runtime Release dev auto cac8ec6a3ba8, 2026-12-08T01:13Z)",
+    "message": "Automatic dev release refused: Latest dev deploy (run 47127386695 attempt 1) started its live step and did not succeed, and no live read-back proves the previous release was restored; the live release is unknown ..."
+  },
+  "next_required": [
+    "Owner sequencing decision: the 2026-12-04 decision allowed dev to borrow the slot from the c5 production GO; the slot now carries an active staging admission (cac8ec6a3, with a newer staging build for f2a97f43). Taking it would void that admission, so dev needs a fresh go-ahead on order (dev first vs. after the staging/production run).",
+    "A merge hold on non-evidence dev changes from the build-only dispatch until the deploy dispatch; without it every rebind has been superseded within hours (408521 -> d4031ec, 8943bf8 -> #1866/#1867, 8534083 -> #1870/#1873).",
+    "Then: build-only dispatch of the protected dev tip at that moment (verify tip immediately before and after), rebind, gate-0/1/4, fresh Human/Ops D1-D4, land, lease, signed deploy."
+  ]
+}

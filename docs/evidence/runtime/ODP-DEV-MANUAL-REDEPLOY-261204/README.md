@@ -81,3 +81,18 @@ The dev branch slot carried the `23959badb6e5` production GO before this merge; 
 Owner 蔡尚志 approved D1–D4 of `humanops-dev-go-request-8534083988b1.json` in session ("四項都核准"), recorded as `humanops-dev-deploy-authorization-20261208.json` (`HUMANOPS-DEV-ADMISSION-20261208A` / lease `HUMANOPS-DEV-LEASE-20261208A`). Transcribed by Claude; not an external identity signature. Registry `decision: go`, gate-4 `passed-with-deviation` (review_by 2026-12-22). Scope: 1 release request, 1 short-lived lease, 1 dev deploy phase; staging/production untouched.
 
 Still to do: land this PR on dev (no non-evidence commit may land on dev before the deploy dispatch); copy the two gate files into the canonical working tree; re-read live dev (expect c149044f866b); `release_lease_request`; signed deploy; restore the canonical c5 bytes and, by a follow-up evidence-only PR, the dev-branch 23959badb6e5 binding; read-only `automatic_dev.previous_deployment()`.
+
+## 2026-12-08 8534083988b1 superseded; dev binding withdrawn
+
+Dev moved to `f7b19a5e40d2` with non-evidence changes: #1870 (`cac8ec6a3`, watch p95 and terraform API probe) and #1873 (`f2a97f430`, migration 0033). The same `check_candidate_ancestry` call that `deploy-dev.yml` makes now refuses `8534083988b1`, so `HUMANOPS-DEV-ADMISSION-20261208A` / `HUMANOPS-DEV-LEASE-20261208A` are not reused. Full output is in `candidate-8534083988b1-superseded-by-dev-f7b19a5e40d2.json`.
+
+Worker error: #1870 was already on dev at 23:35:50Z, before build 47948600990 started at 23:53Z. That means `8534083988b1` was not the dev tip at build time, and the 12-08 approval was requested for a candidate that was already stale.
+
+- This branch's `docs/evidence/gates/*` now equal origin/dev, which carries the staging admission `cac8ec6a3ba8` for ODP-STAGING-ADMISSION-CAC8EC6A3-1783. This PR now carries evidence only.
+- The canonical working tree still holds the c5 bytes. This task never landed a binding on dev, so nothing needs restoring.
+- Automatic dev still refuses for the same reason (run 47960763633, 01:13Z). Nothing was deployed and no lease was requested.
+
+Before any new attempt, the owner has two decisions:
+
+1. **Order.** The 12-04 decision lent dev the slot holding the c5 production GO. The slot now holds an active staging admission, and a newer staging build 47982790380 (`f2a97f43`) also exists. Taking the slot would void that admission.
+2. **Merge hold.** Non-evidence changes to dev must be held from the build-only dispatch until the deploy dispatch. Without a hold, all three rebinds so far were superseded within hours.
