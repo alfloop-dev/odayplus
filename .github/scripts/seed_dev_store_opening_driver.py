@@ -69,6 +69,8 @@ def _register_simulated_source(merchant: str, tenant_id, snapshot_id, payload: b
                VALUES (%s, %s, 'v1', 'APPROVED_RETRIEVAL', %s, %s, FALSE, TRUE)
                ON CONFLICT (source_id) DO NOTHING""",
             (SOURCE_ID, "SIMULATED dev store opening dates (owner decision 2026-12-01)", APPROVAL_REF, str(owner)))
+        # intake.* is tenant-scoped by row-level security on app.tenant_id.
+        cur.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
         cur.execute(
             """INSERT INTO intake.intakes (
                    intake_id, tenant_id, submitter_subject_id, intake_method,

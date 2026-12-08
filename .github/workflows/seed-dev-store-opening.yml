@@ -27,7 +27,7 @@ jobs:
       CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
       DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
-      MODE: register-dry-run
+      MODE: register-dry-run  # with tenant RLS context
       MERCHANT_SOURCE_ID: ODP-DEMO-FONGNIAO-001
     steps:
       - name: Checkout
