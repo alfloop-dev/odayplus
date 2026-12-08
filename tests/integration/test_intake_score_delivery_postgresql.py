@@ -1361,6 +1361,66 @@ def test_native_sql_job_receipt_and_retry_routes_use_native_score_owner(intake_d
         bundle.engine.close()
 
 
+@pytest.mark.parametrize(
+    ("feature", "value", "expected_error"),
+    [
+        ("prior_90d_cell_transaction_count", None, "SITESCORE_FEATURES_MISSING"),
+        ("feature_snapshot_time", "2000-01-01T00:00:00Z", "SITESCORE_FEATURE_SNAPSHOT_STALE"),
+    ],
+)
+def test_native_worker_records_unusable_input_before_inference(
+    intake_db, tmp_path, monkeypatch, feature, value, expected_error,
+):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion_fixtures
+
+    seed_native_ready_intake = promotion_fixtures._seed_native_ready_intake
+
+    def seed_unusable_input(db, **kwargs):
+        ids = seed_native_ready_intake(db, **kwargs)
+        with db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            conn.execute(
+                "UPDATE expansion.listing_revisions SET effective_values=effective_values || %s::jsonb "
+                "WHERE tenant_id=%s AND listing_revision_id=%s",
+                (json.dumps({feature: value}), TENANT, ids["revision_id"]),
+            )
+        return ids
+
+    monkeypatch.setattr(promotion_fixtures, "_seed_native_ready_intake", seed_unusable_input)
+    bundle = promotion_fixtures._native_bundle(intake_db, tmp_path / "synthetic-input-validation-worm")
+    try:
+        _, receipt = _approve_native_score(intake_db, bundle, retrieved=True)
+        job_id, candidate_id = receipt["site_score_job_id"], receipt["candidate_site_id"]
+        assert _physical(intake_db, job_id)["status"] == "QUEUED"
+
+        runtime = RecordingRuntime()
+        job = promotion_fixtures._claim_native_score_job(bundle, job_id)
+        handle_intake_score(job, bundle, model_runtime=runtime)
+
+        failed = _physical(intake_db, job_id)
+        assert failed["status"] == "FAILED"
+        assert runtime.calls == []
+        _assert_no_result(bundle, candidate_id)
+        assert failed["last_error"] == {"code": expected_error, "retryable": False}
+
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            events = conn.execute(
+                "SELECT correlation_id::text, payload->'payload' FROM workflow.outbox_events "
+                "WHERE tenant_id=%s AND event_type='sitescore.failed'",
+                (TENANT,),
+            ).fetchall()
+        assert len(events) == 1
+        correlation, event = events[0]
+        assert correlation == str(failed["correlation_id"])
+        assert event["site_score_job_id"] == job_id
+        assert event["attempt"] == failed["attempt"]
+        assert event["error_code"] == expected_error
+    finally:
+        bundle.engine.close()
+
+
 def test_native_sql_pre_acceptance_failure_and_retry_keep_promotion_reads_provable(intake_db, tmp_path):
     """SCORE_FAILED and its retry each commit a canonical promotion audit read by the original routes."""
     from modules.sitescore.application.intake_score_worker import handle_intake_score
