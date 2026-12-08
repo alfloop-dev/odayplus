@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS model_ready.view_contracts (
 COMMENT ON TABLE model_ready.view_contracts IS
     'Fail-closed registry for versioned model-ready relations and outcome readiness.';
 
-CREATE OR REPLACE VIEW model_ready.forecast_training_view AS
+CREATE OR REPLACE VIEW model_ready.order_run_settlements AS
 WITH RECURSIVE clean_order_runs AS (
     -- One reconciliation rule for EOF candidates, bounded predecessors and
     -- the historical bad-run veto below. No per-chunk EOF requirement.
@@ -44,25 +44,19 @@ WITH RECURSIVE clean_order_runs AS (
       AND ingestion.processed_count = ingestion.valid_loaded
       AND ingestion.finished_at IS NOT NULL
 ),
-reread AS (
-    -- The same cursor-linked suffix proves both bounded-chunk settlement and
-    -- empty-failure recovery. Keep this proof shared, including its source,
-    -- exact partition and non-overlapping run intervals.
-    SELECT completion.run_id AS completion_run_id, completion.run_id,
-           completion.source_database, completion.partition_key,
-           completion.window_start, completion.window_end,
-           completion.resumed_from, completion.started_at
-    FROM clean_order_runs AS completion
-    WHERE completion.partition_complete
-      AND completion.window_start < completion.window_end
-      AND completion.started_at <= completion.finished_at
-    UNION
-    SELECT successor.completion_run_id, predecessor.run_id,
-           predecessor.source_database, predecessor.partition_key,
-           predecessor.window_start, predecessor.window_end,
-           predecessor.resumed_from, predecessor.started_at
-    FROM clean_order_runs AS predecessor
-    INNER JOIN reread AS successor
+closed_order_segments AS (
+    SELECT run_id, source_database, partition_key, window_start, window_end,
+           resumed_from, final_cursor, started_at, finished_at, partition_complete
+    FROM clean_order_runs
+    WHERE window_start < window_end
+      AND started_at >= window_end
+      AND started_at <= finished_at
+),
+order_cursor_edges AS (
+    -- Both traversals use the same source, physical scope and cursor boundary.
+    SELECT predecessor.run_id AS predecessor_run_id, successor.run_id AS successor_run_id
+    FROM closed_order_segments AS predecessor
+    INNER JOIN closed_order_segments AS successor
         ON predecessor.source_database = successor.source_database
        AND predecessor.partition_key = successor.partition_key
        AND predecessor.window_start = successor.window_start
@@ -70,7 +64,34 @@ reread AS (
        AND predecessor.final_cursor = successor.resumed_from
        AND predecessor.finished_at <= successor.started_at
        AND predecessor.started_at < successor.started_at
-    WHERE predecessor.started_at <= predecessor.finished_at
+),
+rooted_order_segments AS (
+    SELECT run_id FROM closed_order_segments WHERE resumed_from IS NULL
+    UNION
+    SELECT edge.successor_run_id
+    FROM rooted_order_segments AS prefix
+    INNER JOIN order_cursor_edges AS edge ON edge.predecessor_run_id = prefix.run_id
+),
+closed_order_eofs AS (
+    SELECT segment.run_id
+    FROM closed_order_segments AS segment
+    INNER JOIN rooted_order_segments AS rooted ON rooted.run_id = segment.run_id
+    WHERE segment.partition_complete
+),
+reread AS (
+    -- A segment must be reachable both from a closed-window start and from
+    -- this EOF. Another branch with the same final cursor is not sufficient.
+    SELECT completion.run_id AS completion_run_id, completion.run_id,
+           completion.resumed_from, completion.started_at
+    FROM closed_order_segments AS completion
+    INNER JOIN closed_order_eofs AS eof ON eof.run_id = completion.run_id
+    UNION
+    SELECT successor.completion_run_id, predecessor.run_id,
+           predecessor.resumed_from, predecessor.started_at
+    FROM reread AS successor
+    INNER JOIN order_cursor_edges AS edge ON edge.successor_run_id = successor.run_id
+    INNER JOIN rooted_order_segments AS prefix ON prefix.run_id = edge.predecessor_run_id
+    INNER JOIN closed_order_segments AS predecessor ON predecessor.run_id = prefix.run_id
 ),
 order_run_settlement AS (
     -- One per-run recovery relation, consumed by partition validation and by
@@ -84,10 +105,8 @@ order_run_settlement AS (
     INNER JOIN clean_order_runs AS completion
         ON chunk.source_database = completion.source_database
        AND chunk.source_kind = completion.source_kind
-    WHERE completion.partition_complete
-      AND completion.window_start < completion.window_end
-      AND completion.started_at <= completion.finished_at
-      AND chunk.started_at <= chunk.finished_at
+    INNER JOIN closed_order_eofs AS eof ON eof.run_id = completion.run_id
+    WHERE chunk.started_at <= chunk.finished_at
       AND (
           EXISTS (SELECT 1 FROM clean_order_runs AS clean WHERE clean.run_id = chunk.run_id)
           OR (
@@ -111,7 +130,7 @@ order_run_settlement AS (
               AND chunk.window_start = completion.window_start
               AND chunk.window_end = completion.window_end
               AND (
-                  (chunk.status = 'SUCCEEDED' AND chunk.partition_complete)
+                  EXISTS (SELECT 1 FROM closed_order_eofs AS own_eof WHERE own_eof.run_id = chunk.run_id)
                   OR EXISTS (
                       SELECT 1 FROM reread
                       WHERE reread.completion_run_id = completion.run_id
@@ -147,8 +166,8 @@ order_run_settlement AS (
                       -- for a new covering reread, never historical bounds.
                       AND chunk.partition_key
                           ~ '^([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}__[0-9]{4}-[0-9]{2}-[0-9]{2})$'
-                      AND to_char(completion.window_start AT TIME ZONE 'UTC', 'YYYY-MM-DD')
-                          <= split_part(chunk.partition_key, '__', 1)
+                      AND to_char(completion.window_start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')
+                          <= (split_part(chunk.partition_key, '__', 1) || ' 00:00:00.000000')
                       AND to_char(completion.window_end AT TIME ZONE 'UTC', 'YYYY-MM-DD')
                           > split_part(chunk.partition_key, '__',
                               CASE WHEN position('__' IN chunk.partition_key) > 0 THEN 2 ELSE 1 END)
@@ -165,10 +184,8 @@ authoritative_order_partitions AS (
     SELECT completion.run_id, completion.source_database, completion.partition_key,
            completion.window_start, completion.window_end, completion.finished_at
     FROM clean_order_runs AS completion
-    WHERE completion.partition_complete
-      AND completion.window_start < completion.window_end
-      AND completion.started_at <= completion.finished_at
-      AND NOT EXISTS (
+    INNER JOIN closed_order_eofs AS eof ON eof.run_id = completion.run_id
+    WHERE NOT EXISTS (
           SELECT 1 FROM data_plane.ingestion_runs AS chunk
           WHERE chunk.source_database = completion.source_database
             AND chunk.source_kind = completion.source_kind
@@ -183,14 +200,149 @@ authoritative_order_partitions AS (
                   AND settlement.completion_run_id = completion.run_id
             )
       )
+)
+SELECT settlement.run_id, settlement.finished_at,
+       proof.run_id AS eof_run_id, proof.finished_at AS eof_finished_at,
+       proof.source_database, proof.window_start, proof.window_end
+FROM order_run_settlement AS settlement
+INNER JOIN authoritative_order_partitions AS proof
+    ON proof.run_id = settlement.completion_run_id;
+
+CREATE OR REPLACE VIEW model_ready.order_calendar_day_proofs AS
+WITH authoritative_order_partitions AS (
+    SELECT eof_run_id, eof_finished_at, source_database, window_start, window_end
+    FROM model_ready.order_run_settlements
+    WHERE run_id = eof_run_id
 ),
 settled_order_runs AS (
-    -- Reuse the same recovery rule, but only with independently valid EOFs.
-    SELECT settlement.run_id, min(settlement.finished_at) AS finished_at
-    FROM order_run_settlement AS settlement
-    INNER JOIN authoritative_order_partitions AS proof
-        ON proof.run_id = settlement.completion_run_id
-    GROUP BY settlement.run_id
+    SELECT run_id, min(finished_at) AS finished_at
+    FROM model_ready.order_run_settlements
+    GROUP BY run_id
+),
+calendar_windows AS (
+    SELECT proof.*,
+           (window_start AT TIME ZONE 'UTC')::date AS utc_start_date,
+           (window_end AT TIME ZONE 'UTC')::date AS utc_end_date,
+           (window_start AT TIME ZONE 'Asia/Taipei')::date AS taipei_start_date
+    FROM authoritative_order_partitions AS proof
+),
+taipei_days AS (
+    SELECT * FROM calendar_windows
+    WHERE window_start = taipei_start_date::timestamp AT TIME ZONE 'Asia/Taipei'
+      AND window_end = (taipei_start_date + 1)::timestamp AT TIME ZONE 'Asia/Taipei'
+),
+calendar_day_witnesses AS (
+    SELECT source_database, utc_start_date AS partition_date,
+           ARRAY[eof_run_id::text] AS run_ids, eof_finished_at AS finished_at,
+           FALSE AS taipei_pair, 'UTC'::text AS calendar_timezone
+    FROM calendar_windows
+    WHERE window_start = utc_start_date::timestamp AT TIME ZONE 'UTC'
+      AND window_end = (utc_start_date + 1)::timestamp AT TIME ZONE 'UTC'
+    UNION ALL
+    SELECT preceding.source_database, preceding.utc_end_date,
+           ARRAY[preceding.eof_run_id::text, following.eof_run_id::text],
+           greatest(preceding.eof_finished_at, following.eof_finished_at), TRUE, 'UTC'
+    FROM taipei_days AS preceding
+    INNER JOIN taipei_days AS following
+        ON following.source_database = preceding.source_database
+       AND following.window_start = preceding.window_end
+    WHERE preceding.window_start <= preceding.utc_end_date::timestamp AT TIME ZONE 'UTC'
+      AND preceding.window_end > preceding.utc_end_date::timestamp AT TIME ZONE 'UTC'
+      AND following.window_end >= (preceding.utc_end_date + 1)::timestamp AT TIME ZONE 'UTC'
+    UNION ALL
+    SELECT source_database, taipei_start_date,
+           ARRAY[eof_run_id::text], eof_finished_at, FALSE, 'Asia/Taipei'
+    FROM taipei_days
+),
+calendar_day_bounds AS (
+    SELECT witness.*,
+           partition_date::timestamp AT TIME ZONE calendar_timezone AS day_start,
+           (partition_date + 1)::timestamp AT TIME ZONE calendar_timezone AS day_end
+    FROM calendar_day_witnesses AS witness
+),
+settled_calendar_days AS (
+    -- Exact calendar windows and paired UTC proofs use the same overlap veto.
+    -- Preserve the EOF clock of bounded work which needed its own settlement.
+    SELECT witness.source_database, witness.partition_date, witness.run_ids,
+           greatest(witness.finished_at, overlap.finished_at) AS finished_at,
+           witness.taipei_pair, witness.day_start AS window_start, witness.day_end AS window_end,
+           witness.calendar_timezone
+    FROM calendar_day_bounds AS witness
+    LEFT JOIN LATERAL (
+        SELECT bool_and(settled.run_id IS NOT NULL) AS complete,
+               max(settled.finished_at) FILTER (WHERE own_eof.eof_run_id IS NULL) AS finished_at
+        FROM data_plane.ingestion_runs AS chunk
+        LEFT JOIN settled_order_runs AS settled ON settled.run_id = chunk.run_id
+        LEFT JOIN authoritative_order_partitions AS own_eof ON own_eof.eof_run_id = chunk.run_id
+        WHERE chunk.source_database = witness.source_database
+          AND chunk.source_kind = 'orders'
+          AND (
+              (chunk.window_start < witness.day_end AND chunk.window_end > witness.day_start)
+              OR (
+                  chunk.window_start IS NULL
+                  -- Historical date-only labels are conservative UTC spans.
+                  AND split_part(chunk.partition_key, '__', 1)
+                      <= ((witness.day_end - interval '1 microsecond') AT TIME ZONE 'UTC')::date::text
+                  AND split_part(chunk.partition_key, '__',
+                          CASE WHEN position('__' IN chunk.partition_key) > 0 THEN 2 ELSE 1 END)
+                      >= (witness.day_start AT TIME ZONE 'UTC')::date::text
+              )
+          )
+    ) AS overlap ON TRUE
+    WHERE coalesce(overlap.complete, FALSE)
+)
+SELECT DISTINCT ON (source_database, calendar_timezone, partition_date, taipei_pair)
+       source_database, partition_date, run_ids, finished_at, taipei_pair,
+       window_start, window_end, calendar_timezone
+FROM settled_calendar_days
+ORDER BY source_database, calendar_timezone, partition_date, taipei_pair, finished_at, run_ids;
+
+CREATE OR REPLACE VIEW model_ready.order_utc_day_proofs AS
+SELECT source_database, partition_date, run_ids, finished_at, taipei_pair, window_start, window_end
+FROM model_ready.order_calendar_day_proofs
+WHERE calendar_timezone = 'UTC';
+
+CREATE OR REPLACE VIEW model_ready.geographic_order_utc_days AS
+WITH historical_utc_days AS (
+    -- Keep the date-only compatibility rule for geographic v2 history. Once
+    -- recorded bounds touch that day, trust only the common window proof.
+    SELECT ingestion.partition_key::date AS partition_date,
+           max(ingestion.finished_at) AS finished_at,
+           array_agg(DISTINCT ingestion.run_id::text ORDER BY ingestion.run_id::text) AS run_ids
+    FROM data_plane.ingestion_runs AS ingestion
+    WHERE ingestion.source_database = 'fongniao_prod'
+      AND ingestion.source_kind = 'orders'
+      AND ingestion.status = 'SUCCEEDED'
+      AND ingestion.reconciled
+      AND ingestion.partition_complete
+      AND ingestion.quarantined_count = 0
+      AND ingestion.processed_count = ingestion.valid_loaded
+      AND ingestion.finished_at IS NOT NULL
+      AND ingestion.partition_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+      AND ingestion.window_start IS NULL AND ingestion.window_end IS NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM data_plane.ingestion_runs AS bounded
+          WHERE bounded.source_database = ingestion.source_database
+            AND bounded.source_kind = ingestion.source_kind
+            AND bounded.window_start < (ingestion.partition_key::date + 1)::timestamp AT TIME ZONE 'UTC'
+            AND bounded.window_end > ingestion.partition_key::date::timestamp AT TIME ZONE 'UTC'
+      )
+    GROUP BY ingestion.partition_key::date
+),
+modern_utc_days AS (
+    SELECT DISTINCT ON (partition_date) partition_date, finished_at, run_ids
+    FROM model_ready.order_utc_day_proofs
+    ORDER BY partition_date, finished_at, taipei_pair, run_ids
+)
+SELECT partition_date, finished_at, run_ids FROM historical_utc_days
+UNION ALL
+SELECT partition_date, finished_at, run_ids FROM modern_utc_days;
+
+CREATE OR REPLACE VIEW model_ready.forecast_store_days AS
+WITH settled_order_runs AS (
+    SELECT run_id, min(finished_at) AS finished_at
+    FROM model_ready.order_run_settlements
+    GROUP BY run_id
 ),
 orders_scope AS (
     -- Mongo orders windows on createdAt OR updatedAt in global _id order.
@@ -198,17 +350,19 @@ orders_scope AS (
     -- scope. Absence of target lineage cannot prove it unrelated. Fail closed
     -- across this original source authority until the SAME settlement proof
     -- qualifies every partition; another day/source EOF cannot settle it.
-    -- This is a veto, not an all-history clock: once genuinely unrelated work
-    -- is accounted for, only contributing record/partition clocks flow below.
-    SELECT NOT EXISTS (
-        SELECT 1 FROM data_plane.ingestion_runs AS ingestion
-        WHERE ingestion.source_database = 'fongniao_prod'
-          AND ingestion.source_kind = 'orders'
-          AND NOT EXISTS (
-              SELECT 1 FROM settled_order_runs AS proof
-              WHERE proof.run_id = ingestion.run_id
-          )
-    ) AS settled
+    -- The current veto leaves unrelated work out of store-level label clocks.
+    -- Taipei scoring also needs the historical veto at its prediction cutoff:
+    -- a run starting at the cutoff is outside its inputs, and a settlement
+    -- exactly at that cutoff was not available before it.
+    SELECT coalesce(bool_and(proof.finished_at IS NOT NULL), TRUE) AS settled,
+           coalesce(
+               range_agg(tstzrange(ingestion.started_at, proof.finished_at, '(]')),
+               '{}'::tstzmultirange
+           ) AS unsettled_during
+    FROM data_plane.ingestion_runs AS ingestion
+    LEFT JOIN settled_order_runs AS proof USING (run_id)
+    WHERE ingestion.source_database = 'fongniao_prod'
+      AND ingestion.source_kind = 'orders'
 ),
 transaction_source AS (
     SELECT
@@ -241,7 +395,8 @@ transaction_source AS (
             )
         ) AS source_run_complete,
         source.source_run_finished_at,
-        source.source_partition_finished_at
+        source.source_partition_finished_at,
+        source.source_projected_at
     FROM core.transactions AS txn
     INNER JOIN core.stores AS store
         ON store.store_id = txn.store_id
@@ -302,27 +457,18 @@ transaction_source AS (
     -- the correction's updatedAt partition reaches EOF. Retain its identity,
     -- lineage, completion proof and real availability in the daily verdict.
 ),
-daily_source_ids AS (
-    SELECT
-        transaction_source.tenant_id,
-        transaction_source.store_id,
-        (transaction_source.event_time AT TIME ZONE 'UTC')::date AS date,
-        array_agg(DISTINCT source_snapshot_id ORDER BY source_snapshot_id)
-            AS source_snapshot_ids
+calendar_transactions AS (
+    SELECT transaction_source.*, calendar.calendar_timezone,
+           (event_time AT TIME ZONE calendar.calendar_timezone)::date AS date
     FROM transaction_source
-    CROSS JOIN LATERAL unnest(
-        coalesce(transaction_source.source_snapshot_ids, ARRAY[]::text[])
-    ) AS source_snapshot_id
-    GROUP BY
-        transaction_source.tenant_id,
-        transaction_source.store_id,
-        (transaction_source.event_time AT TIME ZONE 'UTC')::date
+    CROSS JOIN (VALUES ('UTC'::text), ('Asia/Taipei')) AS calendar(calendar_timezone)
 ),
 transaction_daily AS (
     SELECT
+        source_txn.calendar_timezone,
         source_txn.tenant_id,
         source_txn.store_id,
-        (source_txn.event_time AT TIME ZONE 'UTC')::date AS date,
+        source_txn.date,
         sum(source_txn.net_amount) FILTER (WHERE source_txn.contributes_revenue)
             ::double precision AS daily_net_revenue,
         count(*) FILTER (WHERE source_txn.contributes_revenue)::bigint AS transaction_count,
@@ -330,7 +476,9 @@ transaction_daily AS (
             greatest(
                 source_txn.observation_time,
                 source_txn.ingested_at,
-                source_txn.source_partition_finished_at
+                source_txn.source_partition_finished_at,
+                CASE WHEN source_txn.calendar_timezone = 'Asia/Taipei'
+                    THEN source_txn.source_projected_at END
             )
         ) AS source_available_at,
         -- bool_and ignores NULL, so a transaction without lineage rows must
@@ -351,80 +499,230 @@ transaction_daily AS (
             ),
             FALSE
         ) AS transaction_runs_complete,
-        daily_source_ids.source_snapshot_ids,
+        -- Source snapshot IDs are UUIDs, so commas can safely separate them.
+        -- Flatten after grouping to keep one authority read per transaction.
+        string_agg(array_to_string(source_txn.source_snapshot_ids, ','), ',')
+            AS encoded_snapshot_ids,
         max(source_txn.source_run_finished_at) AS source_run_finished_at
-    FROM transaction_source AS source_txn
-    LEFT JOIN daily_source_ids
-        ON daily_source_ids.tenant_id = source_txn.tenant_id
-       AND daily_source_ids.store_id = source_txn.store_id
-       AND daily_source_ids.date =
-            (source_txn.event_time AT TIME ZONE 'UTC')::date
+    FROM calendar_transactions AS source_txn
     GROUP BY
-        source_txn.tenant_id,
-        source_txn.store_id,
-        (source_txn.event_time AT TIME ZONE 'UTC')::date,
-        daily_source_ids.source_snapshot_ids
+        source_txn.calendar_timezone, source_txn.tenant_id, source_txn.store_id, source_txn.date
     -- Preserve the original revenue-day domain: an all-nonrevenue day is a
     -- real gap, not a manufactured zero label or a zero-filled feature day.
     HAVING count(*) FILTER (WHERE source_txn.contributes_revenue) > 0
 ),
 daily_partition_proof AS (
-    -- Actual UTC-day bounds establish full-day coverage, not the scheduling
-    -- label: the original backfill CLI uses start__end even for whole days.
-    -- Separately account for overlapping work through the same
-    -- settlement proof, carrying a bounded overlapping EOF's actual clock.
-    -- A fully accounted unrelated window only removes the global veto; it
-    -- cannot replace missing day coverage or rewrite contributing clocks.
-    SELECT
-        transaction_daily.tenant_id,
-        transaction_daily.store_id,
-        transaction_daily.date,
-        greatest(min(proof.finished_at), max(overlap.finished_at)) AS finished_at
-    FROM transaction_daily
-    INNER JOIN authoritative_order_partitions AS proof
-        ON proof.window_start = transaction_daily.date::timestamp AT TIME ZONE 'UTC'
-       AND proof.window_end = (transaction_daily.date + 1)::timestamp AT TIME ZONE 'UTC'
-    LEFT JOIN LATERAL (
-        SELECT bool_and(settled.run_id IS NOT NULL) AS complete,
-               max(settled.finished_at) FILTER (
-                   WHERE NOT chunk.partition_complete OR chunk.status <> 'SUCCEEDED'
-               ) AS finished_at
-        FROM data_plane.ingestion_runs AS chunk
-        LEFT JOIN settled_order_runs AS settled ON settled.run_id = chunk.run_id
-        WHERE chunk.source_database = proof.source_database
-          AND chunk.source_kind = 'orders'
-          AND (
-              (chunk.window_start < proof.window_end AND chunk.window_end > proof.window_start)
-              OR (chunk.window_start IS NULL AND transaction_daily.date::text
-                  BETWEEN split_part(chunk.partition_key, '__', 1)
-                      AND split_part(chunk.partition_key, '__',
-                          CASE WHEN position('__' IN chunk.partition_key) > 0 THEN 2 ELSE 1 END))
-          )
-    ) AS overlap ON TRUE
-    WHERE coalesce(overlap.complete, FALSE)
-    GROUP BY
-        transaction_daily.tenant_id,
-        transaction_daily.store_id,
-        transaction_daily.date
+    SELECT calendar_timezone, partition_date, window_start, window_end, min(finished_at) AS finished_at
+    FROM model_ready.order_calendar_day_proofs
+    GROUP BY calendar_timezone, partition_date, window_start, window_end
 ),
 mature_daily AS (
     SELECT
-        transaction_daily.*,
+        transaction_daily.calendar_timezone,
+        transaction_daily.tenant_id,
+        transaction_daily.store_id,
+        transaction_daily.date AS business_date,
+        transaction_daily.date::timestamp AT TIME ZONE transaction_daily.calendar_timezone AS window_start,
+        (transaction_daily.date + 1)::timestamp AT TIME ZONE transaction_daily.calendar_timezone AS window_end,
+        transaction_daily.daily_net_revenue,
+        transaction_daily.transaction_count,
+        day_lineage.source_snapshot_ids,
+        transaction_daily.lineage_complete,
         (
             transaction_daily.transaction_runs_complete
-            AND partition_proof.finished_at IS NOT NULL
+            AND proof.finished_at IS NOT NULL
         ) AS source_run_complete,
+        orders_scope.settled AS source_scope_settled,
         greatest(
             transaction_daily.source_available_at,
             transaction_daily.source_run_finished_at,
-            partition_proof.finished_at,
-            (transaction_daily.date + 1)::timestamp AT TIME ZONE 'UTC'
-        ) AS label_maturity_time
+            proof.finished_at,
+            (transaction_daily.date + 1)::timestamp AT TIME ZONE transaction_daily.calendar_timezone
+        ) AS label_maturity_time,
+        orders_scope.unsettled_during AS source_scope_unsettled_during
     FROM transaction_daily
-    LEFT JOIN daily_partition_proof AS partition_proof
-        ON partition_proof.tenant_id = transaction_daily.tenant_id
-       AND partition_proof.store_id = transaction_daily.store_id
-       AND partition_proof.date = transaction_daily.date
+    LEFT JOIN LATERAL (
+        SELECT array_agg(DISTINCT snapshot_id ORDER BY snapshot_id) AS source_snapshot_ids
+        FROM unnest(string_to_array(transaction_daily.encoded_snapshot_ids, ','))
+            AS lineage(snapshot_id)
+    ) AS day_lineage ON TRUE
+    LEFT JOIN daily_partition_proof AS proof
+        ON proof.calendar_timezone = transaction_daily.calendar_timezone
+       AND proof.partition_date = transaction_daily.date
+       AND proof.window_start = transaction_daily.date::timestamp AT TIME ZONE transaction_daily.calendar_timezone
+       AND proof.window_end = (transaction_daily.date + 1)::timestamp AT TIME ZONE transaction_daily.calendar_timezone
+    CROSS JOIN orders_scope
+),
+ready_daily AS (
+    SELECT mature_daily.*,
+           CASE WHEN lineage_complete AND source_run_complete AND source_scope_settled
+               THEN label_maturity_time END AS orders_ready_at
+    FROM mature_daily
+)
+SELECT calendar_timezone, tenant_id, store_id, business_date, window_start, window_end,
+       daily_net_revenue, transaction_count, source_snapshot_ids, lineage_complete,
+       source_run_complete, source_scope_settled, label_maturity_time, orders_ready_at,
+       (CASE WHEN orders_ready_at IS NULL THEN 0.0 ELSE 1.0 END)::double precision AS data_quality_score,
+       source_scope_unsettled_during
+FROM ready_daily;
+
+COMMENT ON VIEW model_ready.forecast_store_days IS
+    'Tenant/store revenue by UTC or Taipei business day. orders_ready_at attests transaction proof only; it does not attest reference-data freshness.';
+
+CREATE OR REPLACE VIEW model_ready.forecast_reference_days AS
+WITH latest_attempts AS (
+    -- These are unbounded full snapshots. A newer attempt can change any
+    -- reference, including when it was invoked with a different partition key.
+    SELECT DISTINCT ON (source_kind) *
+    FROM data_plane.ingestion_runs
+    WHERE source_database = 'fongniao_prod' AND source_kind IN ('place', 'device')
+    ORDER BY source_kind, started_at DESC, run_id
+),
+reference_runs AS (
+    SELECT attempt.*
+    FROM latest_attempts AS attempt
+    WHERE attempt.status = 'SUCCEEDED'
+      AND attempt.reconciled AND attempt.partition_complete
+      AND attempt.resumed_from IS NULL
+      AND attempt.window_start IS NULL AND attempt.window_end IS NULL
+      AND attempt.quarantined_count = 0
+      AND attempt.processed_count = attempt.valid_loaded
+      AND cardinality(attempt.reference_snapshot_ids) = attempt.processed_count
+      AND array_position(attempt.reference_snapshot_ids, NULL) IS NULL
+      AND attempt.reference_snapshot_finished_at = attempt.finished_at
+      AND attempt.started_at <= attempt.finished_at
+      AND NOT EXISTS (
+          SELECT 1
+          FROM data_plane.ingestion_runs AS other
+          WHERE other.source_database = attempt.source_database
+            AND other.source_kind = attempt.source_kind
+            AND other.run_id <> attempt.run_id
+            AND (
+                other.started_at = attempt.started_at
+                OR other.status = 'RUNNING'
+                OR other.finished_at IS NULL
+                OR other.finished_at > attempt.started_at
+            )
+      )
+),
+reference_pairs AS (
+    SELECT place.run_id AS place_run_id, device.run_id AS device_run_id,
+           place.finished_at AS place_finished_at, device.finished_at AS device_finished_at,
+           business_day.business_date
+    FROM reference_runs AS place
+    CROSS JOIN reference_runs AS device
+    CROSS JOIN LATERAL (
+        SELECT (place.started_at AT TIME ZONE 'Asia/Taipei')::date - 1 AS business_date
+    ) AS business_day
+    WHERE place.source_kind = 'place' AND device.source_kind = 'device'
+      AND place.partition_key = to_char(business_day.business_date, 'YYYY-MM-DD')
+      AND device.partition_key = place.partition_key
+      AND device.started_at >= (business_day.business_date + 1)::timestamp AT TIME ZONE 'Asia/Taipei'
+),
+reference_members AS NOT MATERIALIZED (
+    SELECT member.*,
+           (
+               original.source_database = reference.source_database
+               AND original.source_kind = reference.source_kind
+               AND member.projected_at <= reference.finished_at
+               AND NOT EXISTS (
+                   SELECT 1 FROM data_plane.quarantined_records AS quarantine
+                   WHERE quarantine.source_kind = member.source_kind
+                     AND quarantine.source_id = member.source_id
+                     AND quarantine.resolved_at IS NULL
+                     AND quarantine.quarantined_at >= member.projected_at
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM data_plane.tombstones AS tombstone
+                   WHERE tombstone.tenant_id = member.tenant_id
+                     AND tombstone.entity_type = member.source_kind
+                     AND tombstone.entity_id = member.source_id
+                     AND (member.source_version IS NULL OR tombstone.source_version >= member.source_version)
+               )
+           ) AS member_valid
+    FROM reference_runs AS reference
+    INNER JOIN data_plane.canonical_lineage AS member
+        ON member.source_snapshot_id = ANY(reference.reference_snapshot_ids)
+       AND member.source_kind = reference.source_kind
+       AND member.canonical_table = CASE reference.source_kind
+            WHEN 'place' THEN 'core.stores' ELSE 'core.machines' END
+    LEFT JOIN data_plane.ingestion_runs AS original ON original.run_id = member.run_id
+)
+SELECT proof.business_date, store.tenant_id, store.store_id,
+       proof.place_run_id, proof.device_run_id,
+       greatest(proof.place_finished_at, proof.device_finished_at) AS reference_ready_at,
+       least(store.effective_to, devices.effective_to) AS reference_effective_until,
+       ARRAY(
+           SELECT snapshot_id
+           FROM unnest(array_prepend(place.snapshot_id, devices.snapshot_ids)) AS snapshot(snapshot_id)
+           ORDER BY snapshot_id
+       ) AS reference_snapshot_ids
+FROM reference_pairs AS proof
+CROSS JOIN core.stores AS store
+INNER JOIN LATERAL (
+    SELECT min(member.source_snapshot_id::text) AS snapshot_id
+    FROM reference_members AS member
+    WHERE member.source_kind = 'place'
+      AND member.tenant_id = store.tenant_id
+      AND member.canonical_id = store.store_id
+      AND member.source_id = store.source_store_id
+    HAVING count(*) = 1 AND bool_and(coalesce(member.member_valid, FALSE))
+) AS place ON TRUE
+INNER JOIN LATERAL (
+    SELECT array_agg(member.source_snapshot_id::text) AS snapshot_ids,
+           array_agg(member.canonical_id) AS machine_ids,
+           min(machine.effective_to) FILTER (WHERE current_machine.effective)
+               AS effective_to
+    FROM reference_members AS member
+    LEFT JOIN core.machines AS machine ON machine.machine_id = member.canonical_id
+    CROSS JOIN LATERAL (
+        SELECT machine.machine_status <> 'retired'
+            AND machine.effective_from <= proof.device_finished_at
+            AND proof.device_finished_at < machine.effective_to AS effective
+    ) AS current_machine
+    WHERE member.source_kind = 'device'
+      AND member.tenant_id = store.tenant_id
+      AND member.reference_store_id = store.store_id
+    HAVING count(*) FILTER (WHERE current_machine.effective) > 0
+       AND count(*) = count(DISTINCT member.canonical_id)
+       AND bool_and(coalesce(
+           member.member_valid AND machine.store_id = store.store_id
+           AND machine.source_machine_id = member.source_id
+           AND machine.updated_at <= proof.device_finished_at
+           AND machine.machine_status IN ('active', 'inactive', 'maintenance', 'retired'),
+           FALSE
+       ))
+) AS devices ON TRUE
+WHERE store.is_current
+  AND store.updated_at <= proof.place_finished_at
+  AND store.effective_from <= proof.place_finished_at
+  AND greatest(proof.place_finished_at, proof.device_finished_at)
+      < least(store.effective_to, devices.effective_to)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM core.machines AS expected
+      WHERE expected.store_id = store.store_id
+        AND expected.machine_status <> 'retired'
+        AND proof.device_finished_at < expected.effective_to
+        AND (
+            expected.updated_at > proof.device_finished_at
+            OR (
+                expected.effective_from <= proof.device_finished_at
+                AND NOT (expected.machine_id = ANY(devices.machine_ids))
+            )
+        )
+  );
+
+COMMENT ON VIEW model_ready.forecast_reference_days IS
+    'Current Taipei reference admission. Join on tenant, store and business_date; require reference_ready_at < scoring cutoff < reference_effective_until.';
+
+CREATE OR REPLACE VIEW model_ready.forecast_training_view AS
+WITH mature_daily AS (
+    SELECT tenant_id, store_id, business_date AS date, daily_net_revenue, source_snapshot_ids,
+           lineage_complete, source_run_complete, source_scope_settled, label_maturity_time,
+           data_quality_score
+    FROM model_ready.forecast_store_days
+    WHERE calendar_timezone = 'UTC'
 ),
 point_in_time AS (
     SELECT
@@ -493,10 +791,7 @@ SELECT
     rolling_mean_7,
     rolling_mean_28,
     lineage_window_snapshot_ids AS source_snapshot_ids,
-    CASE
-        WHEN lineage_complete AND source_run_complete AND orders_scope.settled THEN 1.0
-        ELSE 0.0
-    END::double precision AS data_quality_score,
+    data_quality_score,
     1.0::double precision AS confidence,
     (
         lineage_complete
@@ -504,7 +799,7 @@ SELECT
         AND cardinality(lineage_window_snapshot_ids) > 0
         AND prior_day_count_28 = 28
         AND prior_complete_day_count_28 = 28
-        AND orders_scope.settled
+        AND source_scope_settled
         AND revenue_lag_1 IS NOT NULL
         AND revenue_lag_7 IS NOT NULL
         AND rolling_mean_7 IS NOT NULL
@@ -527,37 +822,22 @@ SELECT
         WHEN label_maturity_time > CURRENT_TIMESTAMP THEN 'LABEL_NOT_MATURE'
         -- Keep known target/prior defects precise before reporting unknown
         -- source scope; do not relabel a known bad prior input as target failure.
-        WHEN NOT orders_scope.settled THEN 'SOURCE_RUN_NOT_COMPLETE'
+        WHEN NOT source_scope_settled THEN 'SOURCE_RUN_NOT_COMPLETE'
         ELSE NULL
     END AS exclusion_reason
-FROM point_in_time
-CROSS JOIN orders_scope;
+FROM point_in_time;
 
 COMMENT ON VIEW model_ready.forecast_training_view IS
     'v2: tenant/store daily revenue labels from core.transactions; all features use only prior dates.';
 
 CREATE OR REPLACE VIEW model_ready.candidate_site_view AS
 WITH authoritative_order_days AS (
-    SELECT
-        tenant.tenant_id,
-        ingestion.partition_key::date AS partition_date,
-        max(ingestion.finished_at) AS finished_at,
-        array_agg(DISTINCT ingestion.run_id::text ORDER BY ingestion.run_id::text)
-            AS run_ids
-    FROM data_plane.ingestion_runs AS ingestion
+    SELECT tenant.tenant_id, day.partition_date, day.finished_at, day.run_ids
+    FROM model_ready.geographic_order_utc_days AS day
     CROSS JOIN (
         SELECT DISTINCT tenant_id
         FROM core.stores
     ) AS tenant
-    WHERE ingestion.source_kind = 'orders'
-      AND ingestion.status = 'SUCCEEDED'
-      AND ingestion.reconciled
-      AND ingestion.partition_complete
-      AND ingestion.quarantined_count = 0
-      AND ingestion.processed_count = ingestion.valid_loaded
-      AND ingestion.finished_at IS NOT NULL
-      AND ingestion.partition_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-    GROUP BY tenant.tenant_id, ingestion.partition_key::date
 ),
 transaction_source AS (
     SELECT
@@ -976,26 +1256,12 @@ COMMENT ON VIEW model_ready.candidate_site_view IS
 
 CREATE OR REPLACE VIEW model_ready.heatzone_training_view AS
 WITH authoritative_order_days AS (
-    SELECT
-        tenant.tenant_id,
-        ingestion.partition_key::date AS partition_date,
-        max(ingestion.finished_at) AS finished_at,
-        array_agg(DISTINCT ingestion.run_id::text ORDER BY ingestion.run_id::text)
-            AS run_ids
-    FROM data_plane.ingestion_runs AS ingestion
+    SELECT tenant.tenant_id, day.partition_date, day.finished_at, day.run_ids
+    FROM model_ready.geographic_order_utc_days AS day
     CROSS JOIN (
         SELECT DISTINCT tenant_id
         FROM core.stores
     ) AS tenant
-    WHERE ingestion.source_kind = 'orders'
-      AND ingestion.status = 'SUCCEEDED'
-      AND ingestion.reconciled
-      AND ingestion.partition_complete
-      AND ingestion.quarantined_count = 0
-      AND ingestion.processed_count = ingestion.valid_loaded
-      AND ingestion.finished_at IS NOT NULL
-      AND ingestion.partition_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-    GROUP BY tenant.tenant_id, ingestion.partition_key::date
 ),
 store_source AS (
     SELECT

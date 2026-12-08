@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Any
 from uuid import uuid4
 
@@ -24,18 +24,32 @@ from apps.data_platform.cdc import (
     ScopedCdcProjector,
     cdc_policy,
 )
-from apps.data_platform.contracts import BackfillWindow, SourceKind
+from apps.data_platform.contracts import (
+    ORDERS_BUSINESS_TIMEZONE,
+    REFERENCE_SNAPSHOT_SOURCE_KINDS,
+    BackfillWindow,
+    SourceKind,
+)
 from apps.data_platform.pipeline import DataPlaneRunner
 from apps.data_platform.selection import read_limit_for
 from apps.data_platform.source import MongoSource
 from apps.data_platform.store import PsycopgCanonicalStore
 from apps.data_platform.config import DataPlaneConfig
 
-daily_partitions = DailyPartitionsDefinition(start_date="2022-03-23", timezone="UTC")
+FIRST_PARTITION_DAY = "2022-03-23"
+daily_partitions = DailyPartitionsDefinition(start_date=FIRST_PARTITION_DAY, timezone="UTC")
+# Keep the existing logical UTC keys. The three dimensions read full
+# snapshots, so their matching key can be used along with orders as soon as
+# the Taipei orders window has closed, before the corresponding UTC day ends.
+orders_and_snapshot_partitions = DailyPartitionsDefinition(
+    start_date=FIRST_PARTITION_DAY, timezone="UTC", end_offset=1,
+)
 
 
-def _window(partition_key: str) -> BackfillWindow:
+def _window(partition_key: str, source_kind: SourceKind) -> BackfillWindow:
     day = date.fromisoformat(partition_key)
+    if source_kind is SourceKind.ORDERS:
+        return BackfillWindow.for_orders_business_day(day)
     start = datetime.combine(day, time.min, tzinfo=UTC)
     return BackfillWindow(start, start + timedelta(days=1), partition_key)
 
@@ -45,20 +59,22 @@ def _run(context: AssetExecutionContext, source_kind: SourceKind) -> dict[str, A
     configured = DataPlaneConfig.from_env().max_records_per_run
     summary = runner.run_partition(
         source_kind,
-        _window(context.partition_key),
+        _window(context.partition_key, source_kind),
+        # Scheduled and sensor-triggered reference assets need a whole snapshot.
+        resume=source_kind not in REFERENCE_SNAPSHOT_SOURCE_KINDS,
         limit=read_limit_for(source_kind, configured),
     )
     context.add_output_metadata(summary.as_dict())
     return summary.as_dict()
 
 
-@asset(partitions_def=daily_partitions, group_name="fongniao_dimensions")
+@asset(partitions_def=orders_and_snapshot_partitions, group_name="fongniao_dimensions")
 def merchant_dimension(context: AssetExecutionContext) -> dict[str, Any]:
     return _run(context, SourceKind.MERCHANT)
 
 
 @asset(
-    partitions_def=daily_partitions,
+    partitions_def=orders_and_snapshot_partitions,
     group_name="fongniao_dimensions",
     deps=[merchant_dimension],
 )
@@ -67,7 +83,7 @@ def place_dimension(context: AssetExecutionContext) -> dict[str, Any]:
 
 
 @asset(
-    partitions_def=daily_partitions,
+    partitions_def=orders_and_snapshot_partitions,
     group_name="fongniao_dimensions",
     deps=[place_dimension],
 )
@@ -85,7 +101,7 @@ def device_daily_statistics_fact(context: AssetExecutionContext) -> dict[str, An
 
 
 @asset(
-    partitions_def=daily_partitions,
+    partitions_def=orders_and_snapshot_partitions,
     group_name="fongniao_operations",
     deps=[place_dimension],
 )
@@ -209,18 +225,25 @@ device_log_job = define_asset_job(
 )
 
 
-def _previous_day_partition(context: Any) -> RunRequest:
+def _previous_day_key(now: datetime, timezone: tzinfo) -> str:
+    return (now.astimezone(timezone).date() - timedelta(days=1)).isoformat()
+
+
+def _previous_day_partition(context: Any, *, timezone: tzinfo = UTC) -> RunRequest:
     scheduled = context.scheduled_execution_time or datetime.now(UTC)
-    partition_key = (scheduled.astimezone(UTC) - timedelta(days=1)).date().isoformat()
-    return RunRequest(partition_key=partition_key)
+    return RunRequest(partition_key=_previous_day_key(scheduled, timezone))
+
+
+def _previous_taipei_day_partition(context: Any) -> RunRequest:
+    return _previous_day_partition(context, timezone=ORDERS_BUSINESS_TIMEZONE)
 
 
 dimension_schedule = ScheduleDefinition(
     name="fongniao_dimensions_daily_schedule",
     job=dimension_job,
     cron_schedule="0 1 * * *",
-    execution_timezone="UTC",
-    execution_fn=_previous_day_partition,
+    execution_timezone=ORDERS_BUSINESS_TIMEZONE.key,
+    execution_fn=_previous_taipei_day_partition,
 )
 operations_schedule = ScheduleDefinition(
     name="fongniao_operations_daily_schedule",
@@ -233,8 +256,8 @@ authoritative_transaction_schedule = ScheduleDefinition(
     name="fongniao_authoritative_transactions_daily_schedule",
     job=authoritative_transaction_job,
     cron_schedule="30 2 * * *",
-    execution_timezone="UTC",
-    execution_fn=_previous_day_partition,
+    execution_timezone=ORDERS_BUSINESS_TIMEZONE.key,
+    execution_fn=_previous_taipei_day_partition,
 )
 forecast_schedule = ScheduleDefinition(
     name="fongniao_forecast_inputs_daily_schedule",
@@ -269,6 +292,8 @@ def _sensor_tick(
     context: SensorEvaluationContext,
     source_kinds: tuple[SourceKind, ...],
     prefix: str,
+    *,
+    timezone: tzinfo = UTC,
 ) -> RunRequest | None:
     now = datetime.now(UTC)
     since = (
@@ -279,7 +304,7 @@ def _sensor_tick(
     if not _changed(source_kinds, since):
         context.update_cursor(now.isoformat())
         return None
-    partition_key = (now - timedelta(days=1)).date().isoformat()
+    partition_key = _previous_day_key(now, timezone)
     context.update_cursor(now.isoformat())
     return RunRequest(
         run_key=f"{prefix}:{partition_key}:{now.strftime('%Y%m%d%H')}",
@@ -297,6 +322,7 @@ def dimension_change_sensor(context: SensorEvaluationContext) -> RunRequest | No
         context,
         (SourceKind.MERCHANT, SourceKind.PLACE, SourceKind.DEVICE),
         "dimensions",
+        timezone=ORDERS_BUSINESS_TIMEZONE,
     )
 
 
@@ -325,6 +351,7 @@ def authoritative_transaction_change_sensor(
         context,
         (SourceKind.ORDERS,),
         "authoritative-transactions",
+        timezone=ORDERS_BUSINESS_TIMEZONE,
     )
 
 

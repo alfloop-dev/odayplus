@@ -18,21 +18,52 @@ def _view_body(sql: str, relation: str, next_marker: str) -> str:
     return sql[start:end]
 
 
+def _assert_geographic_order_days_are_shared(sql: str, body: str) -> None:
+    """Geographic views read order days from one shared EOF-proven relation."""
+    assert "FROM model_ready.geographic_order_utc_days AS day" in body
+    assert "FROM data_plane.ingestion_runs AS ingestion" not in body.split(
+        "authoritative_order_days AS (", 1
+    )[1].split("),", 1)[0]
+    shared = _view_body(
+        sql,
+        "model_ready.geographic_order_utc_days",
+        "CREATE OR REPLACE VIEW model_ready.forecast_store_days",
+    )
+    assert "ingestion.source_kind = 'orders'" in shared
+    assert "ingestion.status = 'SUCCEEDED'" in shared
+    assert "ingestion.reconciled" in shared
+    assert "ingestion.partition_complete" in shared
+    assert "ingestion.quarantined_count = 0" in shared
+    assert "ingestion.processed_count = ingestion.valid_loaded" in shared
+    assert "AND ingestion.finished_at IS NOT NULL" in shared
+    # Recorded bounds take over from date-only labels via the common proof.
+    assert "FROM model_ready.order_utc_day_proofs" in shared
+
+
 def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days() -> None:
     sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
+    # The order proofs and Forecast store-day labels are shared views that
+    # forecast_training_view reads; the contract spans all of them.
     body = _view_body(
+        sql,
+        "model_ready.order_run_settlements",
+        "CREATE OR REPLACE VIEW model_ready.candidate_site_view",
+    )
+    training_view = _view_body(
         sql,
         "model_ready.forecast_training_view",
         "CREATE OR REPLACE VIEW model_ready.candidate_site_view",
     )
+    # The training contract keeps UTC store-days; Taipei days are an input.
+    assert "FROM model_ready.forecast_store_days\n    WHERE calendar_timezone = 'UTC'" in training_view
 
     assert "ingestion.source_kind = 'orders'" in body
     assert "FROM clean_order_runs AS completion" in body
-    assert "FROM clean_order_runs AS predecessor" in body
+    assert "INNER JOIN closed_order_segments AS predecessor ON predecessor.run_id = prefix.run_id" in body
     assert "FROM clean_order_runs AS clean" in body
     assert "completion.partition_key," in body
     assert "ingestion.reconciled" in body
-    assert "completion.partition_complete" in body
+    assert "WHERE segment.partition_complete" in body
     assert "ingestion.quarantined_count = 0" in body
     assert "ingestion.processed_count = ingestion.valid_loaded" in body
     assert "chunk.partition_key = completion.partition_key" in body
@@ -53,7 +84,11 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "chunk.status = 'FAILED'" in body
     assert "AND chunk.window_start = completion.window_start" in body
     assert "AND chunk.window_end = completion.window_end" in body
-    assert "AND completion.started_at <= completion.finished_at" in body
+    # Only closed windows read after their end can prove EOF or recovery.
+    closed_segments = body.split("closed_order_segments AS (", 1)[1].split("order_cursor_edges AS (", 1)[0]
+    assert "FROM clean_order_runs\n" in closed_segments
+    assert "AND started_at >= window_end" in closed_segments
+    assert "AND started_at <= finished_at" in closed_segments
     assert "WITH RECURSIVE clean_order_runs AS" in body
     assert body.count("reread AS (") == 1
     assert "reread.completion_run_id = completion.run_id" in body
@@ -62,29 +97,30 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "predecessor.source_database = successor.source_database" in body
     assert "predecessor.finished_at <= successor.started_at" in body
     assert "predecessor.started_at < successor.started_at" in body
-    assert "predecessor.started_at <= predecessor.finished_at" in body
+    assert "FROM closed_order_segments AS predecessor\n    INNER JOIN closed_order_segments AS successor" in body
     assert "reread.resumed_from IS NULL" in body
     assert "AND reread.resumed_from = chunk.resumed_from" in body
-    assert "AND chunk.started_at <= chunk.finished_at" in body
+    assert "WHERE chunk.started_at <= chunk.finished_at" in body
     assert "chunk.finished_at < reread.started_at" in body
     assert "failed_lineage.run_id = chunk.run_id" in body
     assert "failed_quarantine.run_id = chunk.run_id" in body
     # The orders source reads every store in one _id order, so a clean bounded
     # chunk of the day finishing at or after the proof leaves records of any
     # store unread and revokes the older EOF until a later run reaches EOF.
-    assert "WHERE NOT chunk.partition_complete OR chunk.status <> 'SUCCEEDED'" in body
+    assert "max(settled.finished_at) FILTER (WHERE own_eof.eof_run_id IS NULL) AS finished_at" in body
     assert "settlement.completion_run_id = completion.run_id" in body
     assert "reread.run_id = chunk.run_id" in body
     assert "ingestion.source_database = 'fongniao_prod'" in body
     assert "chunk.source_database = completion.source_database" in body
     assert "proof.run_id = ingestion.run_id" in body
     scope = body.split("orders_scope AS (", 1)[1].split("transaction_source AS (", 1)[0]
-    assert "FROM settled_order_runs AS proof" in scope
-    assert "proof.run_id = ingestion.run_id" in scope
-    assert "tenant_id" not in scope.split("SELECT NOT EXISTS (", 1)[1]
-    assert "AND orders_scope.settled" in body
-    assert body.index("THEN 'PRIOR_SOURCE_NOT_COMPLETE'") < body.index(
-        "WHEN NOT orders_scope.settled THEN 'SOURCE_RUN_NOT_COMPLETE'"
+    assert "LEFT JOIN settled_order_runs AS proof USING (run_id)" in scope
+    assert "bool_and(proof.finished_at IS NOT NULL)" in scope
+    assert "tenant_id" not in scope.split("SELECT coalesce(", 1)[1]
+    assert "orders_scope.settled AS source_scope_settled" in body
+    assert "AND source_scope_settled" in training_view
+    assert training_view.index("THEN 'PRIOR_SOURCE_NOT_COMPLETE'") < training_view.index(
+        "WHEN NOT source_scope_settled THEN 'SOURCE_RUN_NOT_COMPLETE'"
     )
     # Exact-window suffixes cannot alias by date labels. Whole-day coverage
     # and overlapping bounded work reuse the one per-run settlement relation.
@@ -93,12 +129,12 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert body.count("order_run_settlement AS (") == 1
     assert "FROM order_run_settlement AS settlement" in body
     assert "INNER JOIN authoritative_order_partitions AS proof" in body
-    assert "completion.window_start < completion.window_end" in body
+    assert "WHERE window_start < window_end" in closed_segments
     assert "completion.window_start <= chunk.window_start" in body
     assert "completion.window_end >= chunk.window_end" in body
     assert "chunk.window_start IS NULL AND chunk.window_end IS NULL" in body
     assert "bool_and(settled.run_id IS NOT NULL)" in body
-    assert "chunk.window_start < proof.window_end AND chunk.window_end > proof.window_start" in body
+    assert "chunk.window_start < witness.day_end AND chunk.window_end > witness.day_start" in body
     assert "LEFT JOIN data_plane.transaction_authority AS authority" in body
     assert "authority.source_kind = 'orders'" in body
     assert "lineage.source_snapshot_id = authority.source_snapshot_id" in body
@@ -123,7 +159,7 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     # Revenue exits must keep their source-partition and clock evidence. Filter
     # only the revenue aggregates; retain real gaps rather than zero-fill days.
     transaction_source = body.split("transaction_source AS (", 1)[1].split(
-        "daily_source_ids AS (", 1
+        "calendar_transactions AS (", 1
     )[0]
     assert "WHERE txn.transaction_status" not in transaction_source
     assert "AS contributes_revenue" in transaction_source
@@ -131,19 +167,26 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "sum(source_txn.net_amount) FILTER (WHERE source_txn.contributes_revenue)" in body
     assert "HAVING count(*) FILTER (WHERE source_txn.contributes_revenue) > 0" in body
     assert "proof.finished_at >= transaction_daily.source_run_finished_at" not in body
-    assert "partition_proof.finished_at,\n" in body
+    assert "            proof.finished_at,\n" in body
     assert "AND prior_complete_day_count_28 = 28" in body
     assert "'PRIOR_SOURCE_NOT_COMPLETE'" in body
     # Full-day coverage comes from actual bounds, not lossy partition labels.
     # Whole-day CLI backfills qualify; sub-day and unproven windows do not.
-    daily_proof = body.split("daily_partition_proof AS (", 1)[1].split("mature_daily AS (", 1)[0]
+    daily_proof = body.split("daily_partition_proof AS (", 1)[1].split("ready_daily AS (", 1)[0]
     assert "proof.partition_key = transaction_daily.date::text" not in daily_proof
-    assert "proof.window_start = transaction_daily.date::timestamp AT TIME ZONE 'UTC'" in daily_proof
-    assert "proof.window_end = (transaction_daily.date + 1)::timestamp AT TIME ZONE 'UTC'" in daily_proof
+    assert "proof.calendar_timezone = transaction_daily.calendar_timezone" in daily_proof
+    assert (
+        "proof.window_start = transaction_daily.date::timestamp AT TIME ZONE transaction_daily.calendar_timezone"
+        in daily_proof
+    )
+    assert (
+        "proof.window_end = (transaction_daily.date + 1)::timestamp AT TIME ZONE transaction_daily.calendar_timezone"
+        in daily_proof
+    )
     assert "split_part(completion.partition_key, '__'" not in body
     # A per-chunk completion flag would reject legitimately resumed partitions.
     assert "bool_and(ingestion.partition_complete" not in body
-    assert "'forecast-training-view-v2'::text AS view_version" in body
+    assert "'forecast-training-view-v2'::text AS view_version" in training_view
 
 
 def test_sitescore_sql_has_fixed_mature_horizon_and_strict_prior_features() -> None:
@@ -168,10 +211,7 @@ def test_sitescore_sql_has_fixed_mature_horizon_and_strict_prior_features() -> N
     assert "place.valid_from <=" in body
     assert "INNER JOIN data_plane.transaction_authority AS authority" in body
     assert "authority.source_kind = 'orders'" in body
-    assert "ingestion.reconciled" in body
-    assert "ingestion.partition_complete" in body
-    assert "ingestion.quarantined_count = 0" in body
-    assert "ingestion.processed_count = ingestion.valid_loaded" in body
+    _assert_geographic_order_days_are_shared(sql, body)
     assert "prior_covered_days = 90" in body
     assert "label_covered_days = 90" in body
     assert "identity_available_at < feature_cutoff_time" in body
@@ -208,8 +248,7 @@ def test_heatzone_sql_has_forward_cell_label_and_no_feature_leakage() -> None:
     assert "place.valid_from <= txn.event_time" in body
     assert "INNER JOIN data_plane.transaction_authority AS authority" in body
     assert "authority.source_kind = 'orders'" in body
-    assert "ingestion.reconciled" in body
-    assert "ingestion.partition_complete" in body
+    _assert_geographic_order_days_are_shared(sql, body)
     assert "prior_covered_days = 90" in body
     assert "label_covered_days = 28" in body
     assert "identity_available_at < feature_cutoff_time" in body
@@ -352,7 +391,7 @@ AUDITED_LITERALS: list[LiteralAuditEntry] = [
     LiteralAuditEntry("dbt", "matched_control_view", "data_quality_score", "Derived Rule", False, "The output score is 1.0 only when both treated and control store identifiers are present."),
     LiteralAuditEntry("dbt", "matched_control_view", "match_score", "Benchmark Constant", False, "Synthetic matching similarity benchmark baseline."),
     # PostgreSQL product views
-    LiteralAuditEntry("postgresql", "model_ready.forecast_training_view", "data_quality_score", "Derived Rule", False, "Full canonical lineage and ingestion completion audit rule."),
+    LiteralAuditEntry("postgresql", "model_ready.forecast_store_days", "data_quality_score", "Derived Rule", False, "Full canonical lineage and ingestion completion audit rule."),
     LiteralAuditEntry("postgresql", "model_ready.forecast_training_view", "confidence", "Derived Contract", False, "The production view filters succeeded TWD transactions and requires canonical lineage and completed ingestion runs before the contract score is emitted."),
     LiteralAuditEntry("postgresql", "model_ready.candidate_site_view", "data_quality_score", "Derived Rule", False, "90-day prior/label partition completeness audit rule."),
     LiteralAuditEntry("postgresql", "model_ready.candidate_site_view", "confidence", "Measurement", True, "Empirical geocode confidence bounded by 1.0 max; NULL when unmeasured."),

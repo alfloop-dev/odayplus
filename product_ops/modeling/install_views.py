@@ -35,6 +35,20 @@ REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
         "store_format_code",
         "opened_on",
         "address_id",
+        "source_store_id",
+        "effective_from",
+        "effective_to",
+        "is_current",
+        "updated_at",
+    ),
+    "core.machines": (
+        "machine_id",
+        "store_id",
+        "source_machine_id",
+        "machine_status",
+        "effective_from",
+        "effective_to",
+        "updated_at",
     ),
     "data_plane.place_geography": (
         "source_snapshot_id",
@@ -62,6 +76,8 @@ REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
         "canonical_table",
         "canonical_id",
         "projected_at",
+        "source_version",
+        "reference_store_id",
     ),
     "data_plane.ingestion_runs": (
         "run_id",
@@ -80,6 +96,8 @@ REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
         "window_end",
         "started_at",
         "finished_at",
+        "reference_snapshot_ids",
+        "reference_snapshot_finished_at",
     ),
     "data_plane.quarantined_records": (
         "run_id",
@@ -88,12 +106,28 @@ REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
         "quarantined_at",
         "resolved_at",
     ),
+    "data_plane.tombstones": (
+        "tenant_id",
+        "entity_type",
+        "entity_id",
+        "source_version",
+    ),
 }
 
 ACTIVE_VIEW_CONTRACTS: Mapping[str, str] = {
     "model_ready.forecast_training_view": "forecast-training-view-v2",
     "model_ready.candidate_site_view": "candidate-site-view-v2",
     "model_ready.heatzone_training_view": "heatzone-training-view-v2",
+}
+FORECAST_INPUT_RELATIONS: Mapping[str, tuple[str, ...]] = {
+    "model_ready.forecast_store_days": (
+        "calendar_timezone", "tenant_id", "store_id", "business_date",
+        "daily_net_revenue", "orders_ready_at", "source_snapshot_ids", "source_scope_unsettled_during",
+    ),
+    "model_ready.forecast_reference_days": (
+        "tenant_id", "store_id", "business_date", "place_run_id", "device_run_id",
+        "reference_ready_at", "reference_effective_until", "reference_snapshot_ids",
+    ),
 }
 INSTALL_VIEW_RELATIONS = (
     "model_ready.forecast_training_view",
@@ -378,6 +412,12 @@ class ModelReadyViewInstaller:
             self.client.execute("SET LOCAL lock_timeout = '10s'")
             self.client.execute("SET LOCAL statement_timeout = '5min'")
             self.client.execute(sql)
+            missing_inputs, missing_columns = self._inspect_prerequisites(FORECAST_INPUT_RELATIONS)
+            if missing_inputs or missing_columns:
+                raise ModelReadyViewInstallError(
+                    "installed Forecast input views are incomplete: "
+                    + json.dumps({"missing_relations": missing_inputs, "missing_columns": missing_columns}, sort_keys=True)
+                )
             self.client.execute(
                 "UPDATE model_ready.view_contracts "
                 "SET installer_sha256 = ?, installed_at = CURRENT_TIMESTAMP, "
