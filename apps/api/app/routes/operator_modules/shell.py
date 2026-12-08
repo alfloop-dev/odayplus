@@ -25,11 +25,12 @@ resource with its own grants.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from apps.api.oday_api.security.dependencies import (
     OPERATOR_NETWORK_READ_RESOURCE,
@@ -148,12 +149,66 @@ class FranchiseeAcknowledgeRequest(BaseModel):
     storeId: str | None = None
 
 
+class FranchiseeReportAttachmentInput(BaseModel):
+    """Bounded photo attachment uploaded with a franchisee field report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(min_length=1, max_length=255)
+    fileType: str = Field(min_length=1, max_length=128)
+    contentBase64: SecretStr
+
+
 class FranchiseeReportRequest(BaseModel):
     """Franchisee field report."""
 
     category: str = Field(min_length=1)
     message: str = Field(min_length=1)
     storeId: str | None = None
+    attachments: list[FranchiseeReportAttachmentInput] | None = None
+
+
+_SAFE_FILENAME_CHAR = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _safe_content_disposition_filename(filename: str, attachment_id: str) -> str:
+    cleaned = _SAFE_FILENAME_CHAR.sub("_", filename).lstrip(".")
+    if not cleaned or cleaned in {".", ".."}:
+        return f"attachment-{attachment_id}.bin"
+    return cleaned[:128]
+
+
+def _verify_if_actor_match(
+    request: Request,
+    *,
+    principal: Principal,
+    if_actor_match: str | None,
+    required: bool,
+) -> None:
+    raw_headers = request.headers.getlist("if-actor-match")
+    if len(raw_headers) > 1:
+        raise HTTPException(
+            status_code=422,
+            detail="duplicate If-Actor-Match header is not allowed",
+        )
+    expected = (if_actor_match or "").strip()
+    if not expected:
+        if required:
+            raise HTTPException(
+                status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+                detail="If-Actor-Match header is required when uploading report attachments",
+            )
+        if if_actor_match is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="If-Actor-Match header must not be blank",
+            )
+        return
+    if expected != principal.subject_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="If-Actor-Match does not match current authenticated actor",
+        )
 
 
 def _context(
@@ -733,6 +788,40 @@ def create_shell_sub_router(
         except _SHELL_ERRORS as exc:
             raise _translate(exc) from exc
 
+    @router.get(
+        "/shell/franchisee/reports/{report_id}/attachments/{attachment_id}/content",
+        dependencies=[Depends(require_view_permission_fn)],
+    )
+    def shell_supervisor_franchisee_report_attachment_content(
+        report_id: str,
+        attachment_id: str,
+        request: Request,
+    ) -> Response:
+        """Download verified attachment bytes for a current authorized report."""
+        try:
+            payload = shell_for(request).get_supervisor_report_attachment_content(
+                report_id,
+                attachment_id,
+            )
+        except OperatorLiveRepositoryError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "SUPERVISOR_REPORT_OWNER_UNAVAILABLE"},
+            ) from exc
+        except _SHELL_ERRORS as exc:
+            raise _translate(exc) from exc
+        safe_name = _safe_content_disposition_filename(payload["filename"], attachment_id)
+        return Response(
+            content=payload["content"],
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_name}"',
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Content-SHA256": payload["sha256"],
+            },
+        )
+
     @router.post(
         "/shell/franchisee/reports",
     )
@@ -740,6 +829,7 @@ def create_shell_sub_router(
         body: FranchiseeReportRequest,
         request: Request,
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        if_actor_match: str | None = Header(default=None, alias="If-Actor-Match"),
         principal: Principal = Depends(require_franchisee_write_fn),  # noqa: B008
         x_correlation_id: str | None = Header(default=None, alias="X-Correlation-Id"),
     ) -> dict[str, Any]:
@@ -751,12 +841,32 @@ def create_shell_sub_router(
                 Action.CREATE,
                 body.storeId,
             )
+            has_attachments = bool(body.attachments)
+            _verify_if_actor_match(
+                request,
+                principal=principal,
+                if_actor_match=if_actor_match,
+                required=has_attachments,
+            )
+            attachment_inputs = (
+                [
+                    {
+                        "filename": item.filename,
+                        "fileType": item.fileType,
+                        "contentBase64": item.contentBase64.get_secret_value(),
+                    }
+                    for item in body.attachments
+                ]
+                if body.attachments is not None
+                else None
+            )
             return shell_for(
                 request,
                 effective_store_id=effective_store_id,
             ).franchisee_report(
                 category=body.category,
                 message=body.message,
+                attachments=attachment_inputs,
                 subject_id=principal.subject_id,
                 store_id=effective_store_id,
                 idempotency_key=idempotency_key,

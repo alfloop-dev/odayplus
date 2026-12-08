@@ -1387,8 +1387,16 @@ export type FranchiseeAcknowledgeRequest = {
   storeId?: string | null;
 };
 
+/** Bounded photo attachment uploaded with a franchisee field report. */
+export type FranchiseeReportAttachmentInput = {
+  contentBase64: string;
+  fileType: string;
+  filename: string;
+};
+
 /** Franchisee field report. */
 export type FranchiseeReportRequest = {
+  attachments?: FranchiseeReportAttachmentInput[] | null;
   category: string;
   message: string;
   storeId?: string | null;
@@ -3578,6 +3586,7 @@ export const API_PATHS = {
   "/api/v1/operator/shell/franchisee/acknowledgement": ["POST"],
   "/api/v1/operator/shell/franchisee/reports": ["POST"],
   "/api/v1/operator/shell/franchisee/reports/{report_id}": ["GET"],
+  "/api/v1/operator/shell/franchisee/reports/{report_id}/attachments/{attachment_id}/content": ["GET"],
   "/api/v1/operator/shell/home": ["GET"],
   "/api/v1/operator/shell/notifications": ["GET"],
   "/api/v1/operator/shell/notifications/preferences": ["GET", "PUT"],

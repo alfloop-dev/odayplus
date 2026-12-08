@@ -7522,9 +7522,54 @@
         "title": "FranchiseeAcknowledgeRequest",
         "type": "object"
       },
+      "FranchiseeReportAttachmentInput": {
+        "additionalProperties": false,
+        "description": "Bounded photo attachment uploaded with a franchisee field report.",
+        "properties": {
+          "contentBase64": {
+            "format": "password",
+            "title": "Contentbase64",
+            "type": "string",
+            "writeOnly": true
+          },
+          "fileType": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Filetype",
+            "type": "string"
+          },
+          "filename": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Filename",
+            "type": "string"
+          }
+        },
+        "required": [
+          "filename",
+          "fileType",
+          "contentBase64"
+        ],
+        "title": "FranchiseeReportAttachmentInput",
+        "type": "object"
+      },
       "FranchiseeReportRequest": {
         "description": "Franchisee field report.",
         "properties": {
+          "attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/FranchiseeReportAttachmentInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attachments"
+          },
           "category": {
             "minLength": 1,
             "title": "Category",
@@ -55314,6 +55359,22 @@
           },
           {
             "in": "header",
+            "name": "If-Actor-Match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Actor-Match"
+            }
+          },
+          {
+            "in": "header",
             "name": "X-Correlation-Id",
             "required": false,
             "schema": {
@@ -55528,6 +55589,116 @@
           }
         },
         "summary": "Shell Supervisor Franchisee Report",
+        "tags": [
+          "operator"
+        ]
+      }
+    },
+    "/api/v1/operator/shell/franchisee/reports/{report_id}/attachments/{attachment_id}/content": {
+      "get": {
+        "description": "Download verified attachment bytes for a current authorized report.",
+        "operationId": "shell_supervisor_franchisee_report_attachment_content_api_v1_operator_shell_franchisee_reports__report_id__attachments__attachment_id__content_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "report_id",
+            "required": true,
+            "schema": {
+              "title": "Report Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attachment_id",
+            "required": true,
+            "schema": {
+              "title": "Attachment Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid identity"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server-derived authorization denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflicting state or idempotency replay conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation failed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected server error"
+          }
+        },
+        "summary": "Shell Supervisor Franchisee Report Attachment Content",
         "tags": [
           "operator"
         ]

@@ -67,3 +67,54 @@ it("sends no report request on a refused current session pin", async () => {
   await act(async () => {}); expect(fetcher).not.toHaveBeenCalled();
   expect(screen.queryByText("Saved result actual-form")).not.toBeInTheDocument();
 });
+
+const VALID_ATTACHMENT = {
+  id: "ATT-SAFE01",
+  filename: "cooler-check.jpg",
+  fileType: "image/jpeg",
+  sizeBytes: 1024,
+  sha256: "a".repeat(64),
+};
+
+it("renders safe same-origin download anchors for validated report attachments without inline images", async () => {
+  const withPhoto = {
+    ...report("actual-form"),
+    report: {
+      ...report("actual-form").report,
+      attachments: [VALID_ATTACHMENT],
+    },
+  };
+  vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(response(withPhoto))));
+  const { container } = render(<ShellSupervisorReport {...props()} />);
+  const link = await screen.findByRole("link", { name: "cooler-check.jpg" });
+  expect(link).toHaveAttribute(
+    "href",
+    "/api/v1/operator/shell/franchisee/reports/actual-form/attachments/ATT-SAFE01/content",
+  );
+  expect(link).toHaveAttribute("download", "cooler-check.jpg");
+  expect(container.querySelector("img")).toBeNull();
+  expect(container.innerHTML).not.toContain("data:image");
+});
+
+it.each([
+  ["raw contentBase64", [{ ...VALID_ATTACHMENT, contentBase64: "/9j/4AAQ" }]],
+  ["bad digest", [{ ...VALID_ATTACHMENT, sha256: "not-hex" }]],
+  ["duplicate id", [VALID_ATTACHMENT, { ...VALID_ATTACHMENT, filename: "second.jpg" }]],
+  ["unsupported mime", [{ ...VALID_ATTACHMENT, fileType: "image/svg+xml" }]],
+  ["traversal filename", [{ ...VALID_ATTACHMENT, filename: "../evil.jpg" }]],
+  ["empty array", []],
+  ["oversize", [{ ...VALID_ATTACHMENT, sizeBytes: 4 * 1024 * 1024 }]],
+])("refuses malformed or raw attachment descriptors (%s)", async (_label, badAttachments) => {
+  const bad = {
+    ...report("actual-form"),
+    report: {
+      ...report("actual-form").report,
+      attachments: badAttachments,
+    },
+  };
+  vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(response(bad))));
+  render(<ShellSupervisorReport {...props()} />);
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByTestId("supervisor-report-attachments")).not.toBeInTheDocument();
+  expect(screen.queryByText("Saved result actual-form")).not.toBeInTheDocument();
+});
