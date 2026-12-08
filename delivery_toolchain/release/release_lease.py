@@ -41,8 +41,10 @@ import os
 import re
 import secrets
 import stat
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -1269,6 +1271,7 @@ def admit_and_consume(
     expected_environment: str | None = None,
     expected_action: str | None = DEFAULT_ACTION,
     now: datetime | None = None,
+    before_consumption: Callable[[], list[str]] | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Verify a lease and, only if it is fully valid, consume it exactly once.
 
@@ -1276,11 +1279,13 @@ def admit_and_consume(
     (the staged gate registry, for example). They block consumption, so a
     single-use lease is not burned by a release that could never have been
     admitted.
+    `before_consumption` runs only after the signed authorization is verified.
 
     Returns `(admitted, errors, receipt)`.
     """
 
     verified_at = (now or _utc_now()).astimezone(UTC)
+    started = monotonic() if before_consumption is not None else 0.0
     errors = list(extra_errors or [])
     errors.extend(
         verify_lease(
@@ -1295,6 +1300,12 @@ def admit_and_consume(
             now=verified_at,
         )
     )
+    if not errors and before_consumption is not None:
+        errors.extend(_validity_window_errors(lease, verified_at + timedelta(seconds=monotonic() - started)))
+        if not errors:
+            errors.extend(before_consumption())
+            verified_at += timedelta(seconds=monotonic() - started)
+            errors.extend(_validity_window_errors(lease, verified_at))
     if errors:
         return False, errors, build_receipt(
             lease,

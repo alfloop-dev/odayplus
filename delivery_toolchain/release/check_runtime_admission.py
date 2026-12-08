@@ -81,6 +81,7 @@ import json
 import os
 import sys
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -113,13 +114,16 @@ from delivery_toolchain.release.release_manifest import (  # noqa: E402
     IMAGE_PROMOTION_ENVIRONMENTS,
     INITIAL_RELEASE_LINEAGE_ENVIRONMENTS,
     INITIAL_RELEASE_LINEAGE_TARGET,
+    RELEASE_PROFILE_FULL,
     component_binding_errors,
+    compute_manifest_digest,
     initial_release_lineage_errors,
     initial_release_verification_errors,
     is_sha256_digest,
     load_manifest,
     manifest_release_profile,
     release_profile_errors,
+    snapshot_pointer_errors,
     validate_release_admission,
 )
 
@@ -132,6 +136,53 @@ DEPLOYABLE_ENVIRONMENTS = ("dev", "staging", "production")
 PASSING_RECEIPT_RESULT = "pass"
 NOT_APPLICABLE_STATUS = "not-applicable"
 VERIFIER_NAME = "delivery_toolchain/release/check_runtime_admission.py"
+
+
+def _staging_snapshot_source_errors(manifest: dict[str, Any]) -> list[str]:
+    snapshot = manifest.get("data_snapshot")
+    if snapshot is None:
+        if manifest_release_profile(manifest) == RELEASE_PROFILE_FULL:
+            return ["Full Staging admission requires an approved frozen data snapshot"]
+        return []
+
+    from product_ops.deployment.staging_lifecycle import derive_release_tenant_id
+    from product_ops.deployment.staging_snapshot import (
+        StagingSnapshotValidationError,
+        staging_snapshot_uri_error,
+        validate_staging_snapshot_sql,
+    )
+    from shared.infrastructure.object_store.client import check_bucket_residency, parse_gs_uri
+
+    errors = snapshot_pointer_errors(snapshot, label="Staging snapshot")
+    if errors:
+        return errors
+    uri = snapshot["uri"]
+    uri_error = staging_snapshot_uri_error(uri)
+    if uri_error:
+        return [uri_error]
+    bucket, key = parse_gs_uri(uri)
+    try:
+        check_bucket_residency("TW_ONLY", bucket)
+    except ValueError:
+        return ["Staging snapshot bucket is outside the approved residency scope"]
+
+    try:
+        from google.cloud import storage
+
+        generation = int(snapshot["object_generation"])
+        blob = storage.Client().bucket(bucket).blob(key, generation=generation)
+        with blob.open("rb", raw_download=True, if_generation_match=generation) as stream:
+            validate_staging_snapshot_sql(
+                stream, tenant_id=derive_release_tenant_id(manifest["release_id"]),
+                content_sha256=snapshot["content_sha256"],
+                require_forecast=manifest_release_profile(manifest) == RELEASE_PROFILE_FULL,
+            )
+    except StagingSnapshotValidationError as exc:
+        return [str(exc)]
+    except Exception:
+        # Neither source data nor a provider error body belongs in the receipt.
+        return ["Staging snapshot generation is unavailable to the admission identity"]
+    return []
 
 
 def registry_admission_errors(
@@ -487,7 +538,12 @@ def admit_release(
         if isinstance(candidate, str) and SHA_PATTERN.fullmatch(candidate):
             expected_candidate_sha = candidate
 
-    return admit_and_consume(
+    staging_manifest = manifest if environment == "staging" and isinstance(manifest, dict) else None
+    if not extra and staging_manifest and staging_manifest.get("data_snapshot") is not None and (
+        not manifest_digest or manifest_digest != compute_manifest_digest(staging_manifest)
+    ):
+        extra.append("Staging snapshot read requires the lease-bound manifest digest")
+    admitted, errors, receipt = admit_and_consume(
         lease,
         public_key=public_key,
         state_store=state_store,
@@ -500,7 +556,15 @@ def admit_release(
         expected_environment=environment,
         expected_action=allowed_action,
         now=now,
+        before_consumption=partial(_staging_snapshot_source_errors, staging_manifest) if staging_manifest else None,
     )
+    if admitted and staging_manifest and staging_manifest.get("data_snapshot"):
+        snapshot = staging_manifest["data_snapshot"]
+        receipt["snapshot_source_readback"] = {
+            "snapshot_id": snapshot["id"], "object_generation": snapshot["object_generation"],
+            "content_sha256": snapshot["content_sha256"], "data_contract_digest": snapshot["data_contract_digest"],
+        }
+    return admitted, errors, receipt
 
 
 def _consumer_label(environment: str, release_sha: str) -> str:

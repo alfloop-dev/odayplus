@@ -93,6 +93,11 @@ output "staging_worker_job_name" {
   description = "Release-scoped worker Cloud Run Job name."
 }
 
+output "staging_audit_worm" {
+  value       = local.audit_runtime_env
+  description = "Full Staging audit endpoint and two scoped identities for live readback."
+}
+
 output "staging_admin_bootstrap_job_name" {
   value       = google_cloud_run_v2_job.staging_admin_bootstrap.name
   description = "Release-scoped first-administrator bootstrap Cloud Run Job name."
@@ -115,7 +120,7 @@ output "staging_scheduler_job_name" {
 }
 
 output "staging_cloud_sql_instance" {
-  value       = var.cloud_sql_instance_name
+  value       = google_sql_database.staging.instance
   description = "Long-lived Cloud SQL foundation instance hosting the isolated database."
 }
 
@@ -152,10 +157,13 @@ output "ownership_manifest" {
 output "release_id" {
   value       = var.release_id
   description = "The release_id that scopes this ephemeral staging instance."
+
+  # Keep this output in the targeted migration apply used before snapshot import.
+  depends_on = [terraform_data.staging_ownership]
 }
 
 output "staging_project_id" {
-  value       = var.project_id
+  value       = google_sql_database.staging.project
   description = "The GCP project that owns this release-scoped staging instance."
 }
 
@@ -172,4 +180,6 @@ output "expires_at" {
 output "staging_tenant_id" {
   value       = local.tenant_id
   description = "Release-scoped staging tenant identifier."
+
+  depends_on = [terraform_data.staging_ownership]
 }

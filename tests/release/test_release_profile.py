@@ -13,7 +13,10 @@ import copy
 import json
 import re
 import subprocess
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -697,22 +700,95 @@ def test_a_dev_admin_manifest_with_a_valid_staging_lease_is_refused_unconsumed(
     assert store.get(lease["lease_id"])["state"] == STATE_ISSUED
 
 
+def _staging_snapshot_sql(*, include_forecast: bool) -> bytes:
+    from product_ops.deployment.staging_lifecycle import derive_release_tenant_id
+    from product_ops.deployment.staging_snapshot import _FORECAST_COPY_COLUMNS
+
+    tenant = derive_release_tenant_id(RELEASE_ID).encode()
+    if not include_forecast:
+        return (
+            b"COPY core.tenants (tenant_id) FROM stdin;\n" + tenant + b"\n\\.\n"
+            b"COPY core.stores (tenant_id) FROM stdin;\n" + (tenant + b"\n") * 10 + b"\\.\n"
+            b"COPY odp_runtime.durable_documents (doc_id) FROM stdin;\nnative-document\n\\.\n"
+        )
+    fields = (
+        b"tenant_id, store_id, source_store_id, store_status, opened_on, closed_on, "
+        b"effective_from, effective_to, is_current, updated_at"
+    )
+    row = tenant + b"\tlocal-value" * 9 + b"\n"
+    sql = (
+        b"COPY core.tenants (tenant_id) FROM stdin;\n" + tenant + b"\n\\.\n"
+        b"COPY core.stores (" + fields + b") FROM stdin;\n" + row * 10 + b"\\.\n"
+        b"COPY odp_runtime.durable_documents (doc_id) FROM stdin;\nnative-document\n\\.\n"
+    )
+    for table, column_names in _FORECAST_COPY_COLUMNS.items():
+        columns = column_names.split()
+        sql += b"COPY " + table.encode() + b" (" + b", ".join(columns) + b") FROM stdin;\n"
+        if table not in {"data_plane.tombstones", "data_plane.quarantined_records"}:
+            kinds = (b"orders", b"place", b"device") if table == "data_plane.ingestion_runs" else (b"orders",)
+            for kind in kinds:
+                values = {
+                    b"tenant_id": tenant,
+                    b"source_kind": kind,
+                    b"source_database": b"fongniao_prod",
+                    b"reference_snapshot_ids": b"{" + tenant + b"}" if kind != b"orders" else b"\\N",
+                }
+                sql += b"\t".join(values.get(column, b"local-value") for column in columns) + b"\n"
+        sql += b"\\.\n"
+    return sql
+
+
+def _with_staging_snapshot(manifest: dict, *, key: str, raw: bytes) -> dict:
+    updated = copy.deepcopy(manifest)
+    updated["data_snapshot"]["uri"] = f"gs://odayplus-snapshots/{key}"
+    updated["data_snapshot"]["content_sha256"] = "sha256:" + sha256(raw).hexdigest()
+    return sealed(updated)
+
+
 @pytest.mark.parametrize(
     ("target", "environment"), [("dev", "dev"), ("staging", "staging"), ("staging", "production")]
 )
 def test_core_ops_admission_matches_full_on_its_promotion_path(
-    tmp_path: Path, target: str, environment: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, environment: str
 ) -> None:
     """On its promotion path core-ops is admitted wherever full is, lease consumed."""
 
     (tmp_path / "full").mkdir()
     (tmp_path / "core-ops").mkdir()
+    full_manifest = base_manifest()
+    core_ops_manifest = base_manifest(release_profile=core_ops(target))
+    if environment == "staging":
+        from google.cloud import storage
+
+        blobs = {
+            "masked/snap-full-001.sql": _staging_snapshot_sql(include_forecast=True),
+            "masked/snap-core-ops-001.sql": _staging_snapshot_sql(include_forecast=False),
+        }
+        full_manifest = _with_staging_snapshot(
+            full_manifest, key="masked/snap-full-001.sql", raw=blobs["masked/snap-full-001.sql"]
+        )
+        core_ops_manifest = _with_staging_snapshot(
+            core_ops_manifest,
+            key="masked/snap-core-ops-001.sql",
+            raw=blobs["masked/snap-core-ops-001.sql"],
+        )
+
+        def _blob(name: str, *, generation: int | None = None) -> Mock:
+            assert generation == 123
+            blob = Mock()
+            blob.open.side_effect = lambda *_a, **_kw: BytesIO(blobs[name])
+            return blob
+
+        client = Mock()
+        client.bucket.return_value.blob.side_effect = _blob
+        monkeypatch.setattr(storage, "Client", Mock(return_value=client))
+        monkeypatch.setenv("ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY", "odayplus-snapshots")
+
     full_code, full_receipt, _, _ = _admit(
-        tmp_path / "full", base_manifest(), environment=environment
+        tmp_path / "full", full_manifest, environment=environment
     )
     code, receipt, lease, store = _admit(
-        tmp_path / "core-ops", base_manifest(release_profile=core_ops(target)),
-        environment=environment,
+        tmp_path / "core-ops", core_ops_manifest, environment=environment
     )
 
     assert full_code == 0, full_receipt.get("errors")

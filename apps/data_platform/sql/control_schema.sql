@@ -67,10 +67,15 @@ CREATE TABLE IF NOT EXISTS {{control_schema}}.checkpoints (
     source_cursor TEXT NOT NULL,
     source_updated_at TIMESTAMPTZ,
     run_id UUID NOT NULL REFERENCES {{control_schema}}.ingestion_runs(run_id),
+    closed_orders_run_id UUID,
     processed_count BIGINT NOT NULL CHECK (processed_count >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (source_kind, partition_key)
 );
+-- Old writers may change run_id without this column. Leave old cursors
+-- unproven and bind the new proof to the specific run that saved the cursor.
+ALTER TABLE {{control_schema}}.checkpoints
+    ADD COLUMN IF NOT EXISTS closed_orders_run_id UUID;
 
 CREATE TABLE IF NOT EXISTS {{control_schema}}.canonical_lineage (
     source_snapshot_id UUID NOT NULL,

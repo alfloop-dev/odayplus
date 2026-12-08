@@ -527,6 +527,126 @@ def test_real_migration_entrypoint_passes_on_the_approved_session_target(
 
 
 @_requires_postgis
+def test_native_staging_policy_digest_matches_the_release_migration(
+    intake_blank_db, monkeypatch, capsys,
+) -> None:
+    from product_ops.deployment.staging_snapshot import (
+        StagingSnapshotValidationError,
+        verify_staging_seeded_policies,
+    )
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    _session_target_env(monkeypatch, intake_blank_db, deploy_env="staging")
+    monkeypatch.setenv("ODP_RELEASE_PROFILE", "full")
+    assert entrypoint.run_migration() == 0, capsys.readouterr().out
+
+    tenant = "b7860230-d250-4144-9d93-5049ee19fa76"
+    engine = PostgresEngine(intake_blank_db.url(), bootstrap=False, validate_schema=False)
+    try:
+        with engine.transaction():
+            engine.execute("SET LOCAL TIME ZONE 'UTC'")
+            engine.execute(
+                "INSERT INTO core.tenants (tenant_id, tenant_name) VALUES (?::uuid, ?)",
+                (tenant, "Native policy test tenant"),
+            )
+            verify_staging_seeded_policies(engine, tenant_id=tenant)
+            engine.execute(
+                "UPDATE workflow.decision_policies SET parameters = '{}'::jsonb "
+                "WHERE tenant_id = ?::uuid AND policy_label = 'four-light-policy-v1'",
+                (tenant,),
+            )
+            with pytest.raises(StagingSnapshotValidationError, match="differ from the native tenant defaults"):
+                verify_staging_seeded_policies(engine, tenant_id=tenant)
+    finally:
+        engine.close()
+
+
+def test_full_snapshot_readback_requires_forecast_before_connecting(monkeypatch, capsys) -> None:
+    from product_ops.deployment.release_manifest import compute_data_contract_digest
+    from shared.infrastructure.persistence import postgresql
+
+    tenant = "b7860230-d250-4144-9d93-5049ee19fa76"
+    candidate_sha = "d" * 40
+    monkeypatch.setenv("ODP_DEPLOY_ENV", "staging")
+    monkeypatch.setenv("ODP_RELEASE_PROFILE", "full")
+    monkeypatch.setenv("ODP_STAGING_RELEASE_ID", "odp-snapshot-test")
+    monkeypatch.setenv("ODP_TENANT_ID", tenant)
+    monkeypatch.setenv("ODAY_RELEASE_SHA", candidate_sha)
+    monkeypatch.setenv("ODAY_DATABASE_URL", "postgresql://reader@127.0.0.1:5432/disposable")
+
+    def reject_connection(*_args, **_kwargs):
+        pytest.fail("Full snapshot readback must validate the projection before connecting")
+
+    monkeypatch.setattr(postgresql, "PostgresEngine", reject_connection)
+    code = entrypoint.main([
+        "snapshot-readback", "--release-id=odp-snapshot-test", f"--candidate-sha={candidate_sha}",
+        "--project-id=oday-staging-project", "--runtime-service-account=synthetic@invalid",
+        f"--data-contract-digest={compute_data_contract_digest()}", "--database=disposable",
+        "--database-user=reader", f"--tenant={tenant}", "--rows=core.tenants=1",
+        "--rows=core.stores=10", "--rows=odp_runtime.durable_documents=1",
+    ])
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert code == entrypoint.EXIT_FAILED
+    assert receipt["status"] == "failed"
+    assert receipt["stage"] == "configuration"
+
+
+@_requires_postgis
+def test_native_full_snapshot_verifies_the_existing_audit_chain_and_delivery_scope(
+    intake_blank_db, monkeypatch, capsys,
+) -> None:
+    from product_ops.deployment.staging_snapshot import (
+        StagingSnapshotValidationError,
+        verify_staging_snapshot_audit,
+    )
+    from shared.audit.durable_delivery import COLLECTION as DURABLE_DELIVERY
+    from shared.audit.events import AuditEvent
+    from shared.audit.platform_flag_delivery import COLLECTION as PLATFORM_DELIVERY
+    from shared.audit.retained_delivery import COLLECTION as RETAINED_DELIVERY
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.postgresql import PostgresDocumentStore, PostgresEngine
+
+    _session_target_env(monkeypatch, intake_blank_db, deploy_env="staging")
+    monkeypatch.setenv("ODP_RELEASE_PROFILE", "full")
+    assert entrypoint.run_migration() == 0, capsys.readouterr().out
+
+    engine = PostgresEngine(intake_blank_db.url(), bootstrap=False, validate_schema=False)
+    try:
+        event = DurableAuditLog(engine).record(AuditEvent(
+            event_type="snapshot.test", actor="local-fixture", action="record",
+            resource="snapshot", outcome="ok", correlation_id="native-audit-check",
+        ))
+        with engine.transaction():
+            engine.execute("SET TRANSACTION READ ONLY")
+            verify_staging_snapshot_audit(engine)
+        store = PostgresDocumentStore(engine)
+        for collection in (PLATFORM_DELIVERY, DURABLE_DELIVERY + ".tenant.fixture",
+                           RETAINED_DELIVERY + ".tenant.fixture"):
+            with engine.transaction():
+                store.put(collection, "orphan-intent", {})
+                with pytest.raises(StagingSnapshotValidationError, match="depends on source delivery state"):
+                    verify_staging_snapshot_audit(engine)
+                engine.execute("DELETE FROM odp_runtime.durable_documents WHERE collection = ?", (collection,))
+        DurableAuditLog(engine).record(AuditEvent(
+            event_type="snapshot.test", actor="local-fixture", action="record",
+            resource="feature_flag:local", outcome="ok", correlation_id="native-linked-audit-check",
+            metadata={"audit_delivery_job_type": "durable-audit-delivery"},
+        ))
+        with engine.transaction():
+            engine.execute("SET TRANSACTION READ ONLY")
+            with pytest.raises(StagingSnapshotValidationError, match="depends on source delivery state"):
+                verify_staging_snapshot_audit(engine)
+        engine.execute("UPDATE odp_runtime.durable_audit_events SET action = ? WHERE event_id = ?",
+                       ("mutated", event.event_id))
+        with engine.transaction():
+            engine.execute("SET TRANSACTION READ ONLY")
+            with pytest.raises(StagingSnapshotValidationError, match="valid audit chain"):
+                verify_staging_snapshot_audit(engine)
+    finally:
+        engine.close()
+
+
+@_requires_postgis
 @pytest.mark.parametrize("mismatch", ["database", "user"])
 def test_real_migration_entrypoint_refuses_wrong_session_target_before_any_write(
     intake_blank_db, monkeypatch, capsys, mismatch,
