@@ -699,3 +699,98 @@ def test_the_receipt_states_the_lease_s_binding(keys, store) -> None:
     assert build_receipt(
         ordinary, errors=[], admitted=False, verified_at=NOW, verifier="test"
     )["lineage_recovery"] is None
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_a_multi_lease_recovery_binding_is_signed_and_verified(keys, store, environment) -> None:
+    private_key, public_key = keys
+    binding = recovery_binding(
+        superseded_leases=[
+            {
+                "lease_id": "lease-" + "a" * 32,
+                "manifest_digest": "sha256:" + "1" * 64,
+                "run_id": "46250084829",
+            },
+            {
+                "lease_id": "lease-" + "b" * 32,
+                "manifest_digest": "sha256:" + "1" * 64,
+                "run_id": "46250084830",
+            },
+        ]
+    )
+    lease = issued(
+        private_key, store, target_environment=environment, lineage_recovery=binding
+    )
+    assert lease["lineage_recovery"] == binding
+    assert verify_lease(
+        lease, public_key=public_key, state_store=store,
+        **expectations(expected_environment=environment),
+    ) == []
+
+    lease["lineage_recovery"]["superseded_leases"][0]["run_id"] = "999"
+    errors = verify_lease(
+        lease, public_key=public_key, state_store=store,
+        **expectations(expected_environment=environment),
+    )
+    assert any("signature does not verify" in error for error in errors), errors
+
+
+def _malformed_multi_lease_bindings() -> list[tuple[str, object, str]]:
+    valid_extra = {
+        "lease_id": "lease-" + "a" * 32,
+        "manifest_digest": "sha256:" + "1" * 64,
+        "run_id": "46250084829",
+    }
+    return [
+        ("empty-list", recovery_binding(superseded_leases=[]), "superseded_leases must be a non-empty list"),
+        ("not-list", recovery_binding(superseded_leases="lease-x"), "superseded_leases must be a non-empty list"),
+        ("item-not-object", recovery_binding(superseded_leases=["lease-x"]), "superseded_leases[0] must be an object"),
+        (
+            "item-missing-key",
+            recovery_binding(superseded_leases=[{"lease_id": valid_extra["lease_id"], "manifest_digest": valid_extra["manifest_digest"]}]),
+            "superseded_leases[0] is missing ['run_id']",
+        ),
+        (
+            "item-unknown-key",
+            recovery_binding(superseded_leases=[{**valid_extra, "note": "extra"}]),
+            "superseded_leases[0] carries unknown keys ['note']",
+        ),
+        (
+            "item-bad-lease-id",
+            recovery_binding(superseded_leases=[{**valid_extra, "lease_id": "lease-bad"}]),
+            "superseded_leases[0].lease_id must be",
+        ),
+        (
+            "item-bad-digest",
+            recovery_binding(superseded_leases=[{**valid_extra, "manifest_digest": "1" * 64}]),
+            "superseded_leases[0].manifest_digest must be",
+        ),
+        (
+            "item-bad-run-id",
+            recovery_binding(superseded_leases=[{**valid_extra, "run_id": "0"}]),
+            "superseded_leases[0].run_id must be",
+        ),
+        (
+            "duplicate-primary",
+            recovery_binding(superseded_leases=[{**valid_extra, "lease_id": "lease-" + "c" * 32}]),
+            "duplicates superseded lease",
+        ),
+        (
+            "duplicate-extra",
+            recovery_binding(superseded_leases=[valid_extra, dict(valid_extra, run_id="46250084830")]),
+            "duplicates superseded lease",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    range(len(_malformed_multi_lease_bindings())),
+    ids=[name for name, _, _ in _malformed_multi_lease_bindings()],
+)
+def test_malformed_superseded_leases_refuses_issuance(keys, case) -> None:
+    private_key, _ = keys
+    _name, binding, fragment = _malformed_multi_lease_bindings()[case]
+    with pytest.raises(LeaseIssuanceError) as excinfo:
+        make_lease(private_key, target_environment="production", lineage_recovery=binding)
+    assert any(fragment in error for error in excinfo.value.errors), excinfo.value.errors

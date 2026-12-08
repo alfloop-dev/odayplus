@@ -37,6 +37,10 @@ export type RebalancePanelProps = {
 
 const stepLabels = ["低效確認", "AVM 估值", "NetPlan 三案", "送審", "核准"];
 
+/** Shown on every plan whose lease hard constraints ran on simulated pilot data. */
+const LEASE_SIMULATED_COPY =
+  "租約限制僅以模擬資料驗證（SIMULATED）；非真實資料或 live 驗證";
+
 const lightTone: Record<string, string> = {
   G: "#2e9e63",
   A: "#d08700",
@@ -415,6 +419,12 @@ export function RebalancePanel({
                         )}
                       </div>
 
+                      {scenario.leaseDataProvenance?.simulatedDataOnly ? (
+                        <span className={styles.staleBadge} data-testid={`scenario-lease-simulated-${scenarioId}`}>
+                          {LEASE_SIMULATED_COPY}
+                        </span>
+                      ) : null}
+
                       {scenario.diagnostics && scenario.diagnostics.length > 0 ? (
                         <div className={styles.infeasibilityDiagnostics} data-testid={`scenario-diagnostics-${scenarioId}`}>
                           <strong>不可行性診斷 (Infeasibility Diagnostics)</strong>
@@ -444,6 +454,11 @@ export function RebalancePanel({
           {selected.selectedScenarioId ? (
             <section className={styles.rebalanceSelection} data-testid={`rebalance-selection-${selected.id}`}>
               <strong>Selected: {selectedScenario?.name ?? selected.selectedScenarioId}</strong>
+              {selectedScenario?.leaseDataProvenance?.simulatedDataOnly ? (
+                <span data-testid="rebalance-selection-lease-simulated" role="note">
+                  {LEASE_SIMULATED_COPY}
+                </span>
+              ) : null}
               <span>
                 Owner {selected.selectedScenarioOwner?.actorName ?? "—"} · Evidence{" "}
                 {selected.selectedScenarioEvidenceId ?? "—"}

@@ -33,6 +33,7 @@ mutual exclusion) remain separate responsibilities and are not replaced here.
 
 from __future__ import annotations
 
+import copy
 import fcntl
 import hashlib
 import json
@@ -104,6 +105,13 @@ LINEAGE_RECOVERY_KEYS = (
     "database_target_digest",
     "approval_id",
 )
+LINEAGE_RECOVERY_SUPERSEDED_LEASES_KEY = "superseded_leases"
+LINEAGE_RECOVERY_SUPERSEDED_LEASE_KEYS = (
+    "lease_id",
+    "manifest_digest",
+    "run_id",
+)
+LINEAGE_RECOVERY_OPTIONAL_KEYS = (LINEAGE_RECOVERY_SUPERSEDED_LEASES_KEY,)
 LINEAGE_RECOVERY_ENVIRONMENTS = ("staging", "production")
 
 # The bound identity of a lease. Every field is signed; none may be supplied by
@@ -824,7 +832,7 @@ def build_lease(
     if approval_nonce_digest is not None:
         lease["approval_nonce_digest"] = approval_nonce_digest
     if lineage_recovery is not None:
-        lease[LINEAGE_RECOVERY_FIELD] = dict(lineage_recovery)
+        lease[LINEAGE_RECOVERY_FIELD] = copy.deepcopy(lineage_recovery)
     lease["signature"] = sign_lease(lease, private_key=private_key)
     return lease
 
@@ -879,23 +887,43 @@ def _issuance_field_errors(
     return errors
 
 
+def _pattern_field_errors(
+    value: dict[str, Any],
+    checks: tuple[tuple[str, re.Pattern[str], str], ...],
+    *,
+    label: str,
+) -> list[str]:
+    """Validate regex-constrained string fields in a dictionary."""
+    errors: list[str] = []
+    for key, pattern, expected in checks:
+        if key not in value:
+            continue
+        candidate = value.get(key)
+        if not isinstance(candidate, str) or not pattern.fullmatch(candidate):
+            errors.append(f"{label}.{key} must be {expected}")
+    return errors
+
+
 def lineage_recovery_errors(
     value: Any, *, target_environment: Any, label: str = LINEAGE_RECOVERY_FIELD
 ) -> list[str]:
     """Return why *value* is not a well-formed lineage-recovery binding.
 
-    Shape only: exactly the six keys, the one incident this exception exists
-    for, and identifiers in the formats the lease store and Runtime Release use.
-    ``database_target_digest`` is opaque here (64 lowercase hex); its meaning
-    belongs to the database-target readback. Whether the binding matches a
-    consumed record is decided by the lineage reader at admission.
+    Shape only: the six required keys (plus optional ``superseded_leases`` when
+    multiple pre-cutover consumed records belong to #1783), the one incident
+    this exception exists for, and identifiers in the formats the lease store
+    and Runtime Release use. ``database_target_digest`` is opaque here (64
+    lowercase hex); its meaning belongs to the database-target readback. Whether
+    each bound record matches a consumed record is decided by the lineage reader
+    at admission.
     """
 
     if not isinstance(value, dict):
         return [f"{label} must be an object with exactly {list(LINEAGE_RECOVERY_KEYS)}"]
     errors: list[str] = []
+    allowed_keys = set(LINEAGE_RECOVERY_KEYS) | set(LINEAGE_RECOVERY_OPTIONAL_KEYS)
     missing = [key for key in LINEAGE_RECOVERY_KEYS if key not in value]
-    unknown = sorted(str(key) for key in value if key not in LINEAGE_RECOVERY_KEYS)
+    unknown = sorted(str(key) for key in value if key not in allowed_keys)
     if missing:
         errors.append(f"{label} is missing {missing}")
     if unknown:
@@ -907,22 +935,67 @@ def lineage_recovery_errors(
         )
     if "incident" in value and value.get("incident") != LINEAGE_RECOVERY_INCIDENT:
         errors.append(f"{label}.incident must be {LINEAGE_RECOVERY_INCIDENT!r}")
-    checks = (
-        ("superseded_lease_id", LEASE_ID_PATTERN, "lease-<32 lowercase hex>"),
-        ("superseded_manifest_digest", SHA256_DIGEST_PATTERN, "a sha256:<64 lowercase hex> digest"),
-        ("superseded_run_id", RUN_ID_PATTERN, "a positive GitHub Actions run id string"),
-        ("database_target_digest", DATABASE_TARGET_DIGEST_PATTERN, "64 lowercase hex"),
+    errors.extend(
+        _pattern_field_errors(
+            value,
+            (
+                ("superseded_lease_id", LEASE_ID_PATTERN, "lease-<32 lowercase hex>"),
+                ("superseded_manifest_digest", SHA256_DIGEST_PATTERN, "a sha256:<64 lowercase hex> digest"),
+                ("superseded_run_id", RUN_ID_PATTERN, "a positive GitHub Actions run id string"),
+                ("database_target_digest", DATABASE_TARGET_DIGEST_PATTERN, "64 lowercase hex"),
+            ),
+            label=label,
+        )
     )
-    for key, pattern, expected in checks:
-        if key not in value:
-            continue
-        candidate = value.get(key)
-        if not isinstance(candidate, str) or not pattern.fullmatch(candidate):
-            errors.append(f"{label}.{key} must be {expected}")
     if "approval_id" in value:
         approval_id = value.get("approval_id")
         if not isinstance(approval_id, str) or not approval_id.strip():
             errors.append(f"{label}.approval_id must be a non-empty string")
+    if LINEAGE_RECOVERY_SUPERSEDED_LEASES_KEY in value:
+        extra = value.get(LINEAGE_RECOVERY_SUPERSEDED_LEASES_KEY)
+        extra_label = f"{label}.{LINEAGE_RECOVERY_SUPERSEDED_LEASES_KEY}"
+        if not isinstance(extra, list) or not extra:
+            errors.append(f"{extra_label} must be a non-empty list")
+        else:
+            seen_ids: set[str] = set()
+            primary_id = value.get("superseded_lease_id")
+            if isinstance(primary_id, str) and LEASE_ID_PATTERN.fullmatch(primary_id):
+                seen_ids.add(primary_id)
+            for idx, entry in enumerate(extra):
+                entry_label = f"{extra_label}[{idx}]"
+                if not isinstance(entry, dict):
+                    errors.append(
+                        f"{entry_label} must be an object with exactly "
+                        f"{list(LINEAGE_RECOVERY_SUPERSEDED_LEASE_KEYS)}"
+                    )
+                    continue
+                entry_missing = [
+                    key for key in LINEAGE_RECOVERY_SUPERSEDED_LEASE_KEYS if key not in entry
+                ]
+                entry_unknown = sorted(
+                    str(key) for key in entry if key not in LINEAGE_RECOVERY_SUPERSEDED_LEASE_KEYS
+                )
+                if entry_missing:
+                    errors.append(f"{entry_label} is missing {entry_missing}")
+                if entry_unknown:
+                    errors.append(f"{entry_label} carries unknown keys {entry_unknown}")
+                errors.extend(
+                    _pattern_field_errors(
+                        entry,
+                        (
+                            ("lease_id", LEASE_ID_PATTERN, "lease-<32 lowercase hex>"),
+                            ("manifest_digest", SHA256_DIGEST_PATTERN, "a sha256:<64 lowercase hex> digest"),
+                            ("run_id", RUN_ID_PATTERN, "a positive GitHub Actions run id string"),
+                        ),
+                        label=entry_label,
+                    )
+                )
+                entry_id = entry.get("lease_id")
+                if isinstance(entry_id, str) and LEASE_ID_PATTERN.fullmatch(entry_id):
+                    if entry_id in seen_ids:
+                        errors.append(f"{entry_label}.lease_id duplicates superseded lease {entry_id!r}")
+                    else:
+                        seen_ids.add(entry_id)
     return errors
 
 
@@ -1299,6 +1372,9 @@ __all__ = [
     "LINEAGE_RECOVERY_FIELD",
     "LINEAGE_RECOVERY_INCIDENT",
     "LINEAGE_RECOVERY_KEYS",
+    "LINEAGE_RECOVERY_OPTIONAL_KEYS",
+    "LINEAGE_RECOVERY_SUPERSEDED_LEASES_KEY",
+    "LINEAGE_RECOVERY_SUPERSEDED_LEASE_KEYS",
     "MAX_TTL_SECONDS",
     "NOT_BEFORE_SKEW_SECONDS",
     "STATE_CONSUMED",

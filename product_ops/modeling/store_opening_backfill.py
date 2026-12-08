@@ -90,7 +90,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             import psycopg
             db_conn = psycopg.connect(db_url)
+            _bind_tenant_context(db_conn, args.tenant_id)
         except Exception as exc:
+            if db_conn is not None:
+                db_conn.close()
+                db_conn = None
             db_err = str(exc)
 
     if not args.dry_run and db_conn is None:
@@ -101,6 +105,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    try:
+        return _run(db_conn, args, records, eligible_store_ids)
+    finally:
+        if db_conn is not None:
+            db_conn.close()
+
+
+def _bind_tenant_context(db_conn, tenant_id: str) -> None:
+    """Scope the session to the requested tenant before the engine reads.
+
+    Intake tables enforce row-level security on ``app.tenant_id``; without it
+    the approved-source lookup sees no snapshot and the backfill fails closed
+    even for an approved source. The setting is session-wide and committed so
+    the engine's own rollback cannot clear it. It only narrows visibility:
+    an unapproved or other-tenant source still fails closed in the engine.
+    """
+    db_conn.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
+    db_conn.commit()
+
+
+def _run(db_conn, args, records, eligible_store_ids) -> int:
     engine = StoreOpeningBackfillEngine(db_conn=db_conn)
 
     try:

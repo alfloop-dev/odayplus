@@ -2369,3 +2369,166 @@ def test_the_lineage_reader_skips_only_the_bound_record() -> None:
             lineage_recovery={"superseded_lease_id": "lease-x"},
         )
     )
+
+
+def _hex_record(state: str, environment: str, digest: str, hex_char: str) -> dict:
+    rec = _record(state, environment, digest)
+    lease_id = f"lease-{hex_char * 32}"
+    rec["lease_id"] = lease_id
+    rec["lease"]["lease_id"] = lease_id
+    return rec
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_the_bound_multi_lease_recovery_admits_across_multiple_superseded_records(
+    tmp_path: Path, staging_manifest: dict, environment: str, production_dirs
+) -> None:
+    extra_digest = "sha256:" + "5" * 64
+    prior_two = _hex_record(STATE_CONSUMED, "production", extra_digest, "a")
+    prior_three = _hex_record(STATE_CONSUMED, "production", extra_digest, "b")
+    snapshot: dict[str, bytes] = {}
+
+    def multi_binding(prior: dict | None) -> dict:
+        assert prior is not None
+        snapshot.update(_prior_record_bytes(prior))
+        return _binding(
+            superseded_leases=[
+                {
+                    "lease_id": prior_two["lease_id"],
+                    "manifest_digest": extra_digest,
+                    "run_id": "47147278457",
+                },
+                {
+                    "lease_id": prior_three["lease_id"],
+                    "manifest_digest": extra_digest,
+                    "run_id": "47152743298",
+                },
+            ]
+        )(prior)
+
+    code, result, lease, store = _admit(
+        tmp_path,
+        staging_manifest,
+        environment=environment,
+        receipt=_fresh(staging_manifest, environment),
+        prior_production_digest=OTHER,
+        production_records=[prior_two, prior_three],
+        lineage_recovery=multi_binding,
+    )
+
+    assert code == 0, result.get("errors")
+    assert result["admitted"] is True
+    assert store.get(lease["lease_id"])["state"] == STATE_CONSUMED
+    assert result["database_target_digest"] == DATABASE_TARGET
+    assert len(result["lineage_recovery"]["superseded_leases"]) == 2
+    _assert_prior_untouched(snapshot)
+    if environment == "production":
+        by_id = {record["lease_id"]: record for record in store.list_records()}
+        for rec in (prior_two, prior_three):
+            assert by_id[rec["lease_id"]] == rec
+        assert json.loads((tmp_path / "leases" / "lease-00000000000000000000000000000000.json").read_text(encoding="utf-8")) == prior_two
+        assert json.loads((tmp_path / "leases" / "lease-00000000000000000000000000000001.json").read_text(encoding="utf-8")) == prior_three
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_multi_lease_recovery_still_refuses_missing_wrong_state_or_extra_consumed(
+    tmp_path: Path, staging_manifest: dict, environment: str
+) -> None:
+    extra_digest = "sha256:" + "5" * 64
+    prior_two = _hex_record(STATE_CONSUMED, "production", extra_digest, "a")
+    unlisted = _hex_record(STATE_CONSUMED, "production", UNRELATED, "c")
+    issued_rec = _hex_record(STATE_ISSUED, "production", extra_digest, "d")
+    candidate_consumed = _hex_record(
+        STATE_CONSUMED, "production", staging_manifest["manifest_digest"], "e"
+    )
+
+    cases = [
+        (
+            "extra-unlisted-consumed",
+            [prior_two, unlisted],
+            [
+                {
+                    "lease_id": prior_two["lease_id"],
+                    "manifest_digest": extra_digest,
+                    "run_id": "47147278457",
+                }
+            ],
+            "production already admitted release",
+        ),
+        (
+            "missing-extra-lease",
+            [prior_two],
+            [
+                {
+                    "lease_id": prior_two["lease_id"],
+                    "manifest_digest": extra_digest,
+                    "run_id": "47147278457",
+                },
+                {
+                    "lease_id": "lease-" + "f" * 32,
+                    "manifest_digest": extra_digest,
+                    "run_id": "47152743298",
+                },
+            ],
+            "which is not in production's lease store",
+        ),
+        (
+            "issued-extra-lease",
+            [prior_two, issued_rec],
+            [
+                {
+                    "lease_id": prior_two["lease_id"],
+                    "manifest_digest": extra_digest,
+                    "run_id": "47147278457",
+                },
+                {
+                    "lease_id": issued_rec["lease_id"],
+                    "manifest_digest": extra_digest,
+                    "run_id": "47152743298",
+                },
+            ],
+            "is 'issued', not consumed",
+        ),
+        (
+            "wrong-digest-extra-lease",
+            [prior_two],
+            [
+                {
+                    "lease_id": prior_two["lease_id"],
+                    "manifest_digest": UNRELATED,
+                    "run_id": "47147278457",
+                }
+            ],
+            "not the bound superseded_manifest_digest",
+        ),
+        (
+            "extra-matches-candidate-manifest",
+            [candidate_consumed],
+            [
+                {
+                    "lease_id": candidate_consumed["lease_id"],
+                    "manifest_digest": staging_manifest["manifest_digest"],
+                    "run_id": "47152743298",
+                }
+            ],
+            "which is the manifest being admitted",
+        ),
+    ]
+
+    for case_name, records, extra_entries, expected_err in cases:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        code, refused, lease, store = _admit(
+            case_dir,
+            staging_manifest,
+            environment=environment,
+            receipt=_fresh(staging_manifest, environment),
+            prior_production_digest=OTHER,
+            production_records=records,
+            lineage_recovery=_binding(superseded_leases=extra_entries),
+        )
+        assert code != 0, case_name
+        assert refused["admitted"] is False, case_name
+        assert any(expected_err in err for err in refused["errors"]), (case_name, refused["errors"])
+        assert store.get(lease["lease_id"])["state"] == STATE_ISSUED, case_name
+        assert refused["database_target_digest"] is None, case_name

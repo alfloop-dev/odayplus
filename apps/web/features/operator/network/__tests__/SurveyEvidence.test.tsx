@@ -412,7 +412,7 @@ describe("Survey actual native work in the existing assignment dialog", () => {
     const work = workApi({ submit: vi.fn<SurveyEvidenceApi["submit"]>(() => old.promise) });
     const api: SurveyAssignmentApi = { work, read: vi.fn<SurveyAssignmentApi["read"]>(async () => ({ ok: true, value: {
       items: [assignment()], assignees: [{ subjectId: "surveyor-a", displayName: "Actual surveyor" }], canAssign: true, assigneeError: null } })), create: vi.fn<SurveyAssignmentApi["create"]>() };
-    render(<SurveyAssignmentDialog api={api} target={target} onClose={vi.fn()} />);
+    render(<SurveyAssignmentDialog api={api} target={target} targetName="信義路候選點甲" onClose={vi.fn()} />);
     expect(screen.queryByRole("region", { name: "現勘回報與附件" })).not.toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: "現勘回報／附件 asgn-owned" }));
     await fillSubmission(); fireEvent.click(screen.getByRole("button", { name: "確認提交回報" }));

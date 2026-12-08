@@ -9,10 +9,12 @@ import type { SurveyAssignmentApi, SurveyCreated, SurveyRead, SurveyTarget } fro
 const STATUS: Record<string, string> = { UNASSIGNED: "待指派", ASSIGNED: "已指派", CLAIMED: "已領取",
   IN_PROGRESS: "現勘中", SUBMITTED: "已提交回報", EXPIRED: "已逾期", CANCELLED: "已取消" };
 
-export function SurveyAssignmentDialog({ api, target, onClose }: {
-  api: SurveyAssignmentApi; target: SurveyTarget; onClose: () => void;
+export function SurveyAssignmentDialog({ api, target, targetName, onClose }: {
+  /** Human name of the exact target (candidate title / heat-zone label); the raw id stays in title/data attributes. */
+  api: SurveyAssignmentApi; target: SurveyTarget; targetName: string; onClose: () => void;
 }) {
   const context = useMemo(() => ({ api, kind: target.kind, id: target.id }), [api, target.kind, target.id]);
+  const targetLabel = `${target.kind === "HEAT_ZONE" ? "熱區" : "候選點"} · ${targetName}`;
   const latest = useRef(context); latest.current = context;
   const mounted = useRef(false);
   const readSequence = useRef(0);
@@ -99,7 +101,7 @@ export function SurveyAssignmentDialog({ api, target, onClose }: {
   }
 
   return <Modal open onClose={onClose} closeDisabled={visible && (pending || workPending)} title={target.kind === "HEAT_ZONE" ? "指派熱區任務" : "指派現勘"}>
-    <p>目前實體：<code>{target.id}</code></p>
+    <p data-target-id={target.id} title={target.id}>目前實體：{targetLabel}</p>
     {visible && reading ? <p role="status">讀取現勘任務中…</p> : null}
     {visible && readError ? <p role="alert">{readError}</p> : null}
     {visible && error ? <p role="alert">{error}</p> : null}
@@ -120,7 +122,7 @@ export function SurveyAssignmentDialog({ api, target, onClose }: {
         {api.work ? <Button disabled={pending || workPending || reading} onClick={() => setSelectedWork(row.assignment_id)}>現勘回報／附件 {row.assignment_id}</Button> : null}
       </li>)}</ul> : <p>目前沒有已保存的現勘任務。</p>}
       {!success ? <form className="odp-form" onSubmit={event => { event.preventDefault(); if (current(context) && !pending && !workBusy.current && !reading && value.canAssign && !success && input()) setPreview(true); }}>
-        <section className="odp-form__affected"><h3>即將影響的實體</h3><code>{target.id}</code></section>
+        <section className="odp-form__affected"><h3>即將影響的實體</h3><span data-target-id={target.id} title={target.id}>{targetLabel}</span></section>
         <fieldset className="odp-form" disabled={pending || workPending || reading || !value.canAssign || preview}>
           <label className="odp-field"><span className={styles.reviewDialogFieldLabel}>指派帳號</span>
             <select className={styles.inputField} value={assignedTo} onChange={event => setAssignedTo(event.target.value)} required>
@@ -134,7 +136,7 @@ export function SurveyAssignmentDialog({ api, target, onClose }: {
           <Button type="submit" disabled={!input()}>預覽指派</Button>
         </fieldset>
         {preview ? <section aria-label="指派預覽"><dl>
-          <div><dt>實體</dt><dd>{target.id}</dd></div><div><dt>指派帳號</dt><dd>{assignedTo}</dd></div>
+          <div><dt>實體</dt><dd data-target-id={target.id} title={target.id}>{targetLabel}</dd></div><div><dt>指派帳號</dt><dd>{assignedTo}</dd></div>
           <div><dt>期限</dt><dd>{input()?.expiresAt}</dd></div><div><dt>理由</dt><dd>{reason.trim()}</dd></div>
         </dl><div className="odp-actions">
           <Button disabled={pending || workPending || reading} onClick={() => setPreview(false)}>返回修改</Button>

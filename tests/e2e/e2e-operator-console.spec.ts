@@ -379,12 +379,12 @@ test("ODP-OC-FE-04 Network tabs preserve fixture Candidate navigation and review
   await expect(page).toHaveURL((url) => url.searchParams.get("ws") === "network"
     && url.searchParams.get("tab") === "radar");
   await expect(page.getByTestId("network-panel-listings")).toBeVisible();
-  await expect(page.getByTestId("network-listing-table")).toContainText(
-    "L-2024",
-  );
-  await expect(page.getByTestId("network-listing-table")).toContainText(
-    "L-2030",
-  );
+  await expect(
+    page.getByTestId("network-listing-table").locator('[data-listing-id="L-2024"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByTestId("network-listing-table").locator('[data-listing-id="L-2030"]'),
+  ).toBeVisible();
   // Explicit fixture-only setup retains the legacy API compatibility check.
   // The following Radar click must only navigate to this existing candidate.
   const converted = await request.post(
@@ -430,9 +430,9 @@ test("ODP-OC-FE-04 Network tabs preserve fixture Candidate navigation and review
 
   // 候選點 / Candidates
   await expect(page.getByTestId("network-panel-candidates")).toBeVisible();
-  await expect(page.getByTestId("network-candidate-table")).toContainText(
-    "CS-1001",
-  );
+  await expect(
+    page.getByTestId("network-candidate-table").locator('[data-candidate-id="CS-1001"]'),
+  ).toBeVisible();
   await expect(page.getByTestId("candidate-row-CS-1001")).toHaveAttribute("data-active", "true");
   await page.reload();
   await expect(page).toHaveURL((url) => url.searchParams.get("candidate") === "CS-1001");
@@ -493,9 +493,9 @@ test("ODP-OC-FE-04 Network tabs preserve fixture Candidate navigation and review
   // CS-1003 is gate-blocked ("缺資料 — 無法評分") so scoring is locked.
   await page.getByTestId("network-tab-2").click();
   await expect(page.getByTestId("network-panel-candidates")).toBeVisible();
-  await expect(page.getByTestId("network-candidate-table")).toContainText(
-    "CS-1001",
-  );
+  await expect(
+    page.getByTestId("network-candidate-table").locator('[data-candidate-id="CS-1001"]'),
+  ).toBeVisible();
   await expect(page.getByTestId("candidate-gate-block-CS-1003")).toContainText(
     "缺資料 — 無法評分",
   );

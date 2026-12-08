@@ -20,6 +20,7 @@ from shared.infrastructure.persistence.factory import (
     PersistenceBundle,
     build_persistence,
 )
+from shared.infrastructure.persistence.format_conversions import SqlFormatConversionRepository
 from shared.infrastructure.persistence.job_queue import DurableJobQueue
 from shared.infrastructure.persistence.migrations import (
     MigrationAsset,
@@ -153,6 +154,7 @@ __all__ = [
     "SnapshotSink",
     "SqliteDocumentStore",
     "SqlDecisionPolicyRepository",
+    "SqlFormatConversionRepository",
     "SqliteEngine",
     "build_lineage_manifest",
     "build_migration_manifest_checksum",

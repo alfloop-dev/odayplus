@@ -1788,6 +1788,58 @@ def initial_release_verification_errors(
     return errors
 
 
+def _superseded_lease_map(lineage_recovery: Any) -> tuple[dict[str, str], list[str]]:
+    """Extract {lease_id: expected_manifest_digest} from a verified recovery binding."""
+
+    if lineage_recovery is None:
+        return {}, []
+    if not isinstance(lineage_recovery, dict):
+        return {}, ["lineage_recovery binding is not an object; refusing to skip any record"]
+    superseded_lease_id = lineage_recovery.get("superseded_lease_id")
+    superseded_digest = lineage_recovery.get("superseded_manifest_digest")
+    if (
+        not isinstance(superseded_lease_id, str)
+        or not superseded_lease_id
+        or not is_sha256_digest(superseded_digest)
+    ):
+        return {}, [
+            "lineage_recovery binding does not name a superseded lease id and "
+            "manifest digest; refusing to skip any record"
+        ]
+    bound_digests: dict[str, str] = {superseded_lease_id: superseded_digest}
+    if "superseded_leases" in lineage_recovery:
+        extra_leases = lineage_recovery.get("superseded_leases")
+        if not isinstance(extra_leases, list) or not extra_leases:
+            return {}, [
+                "lineage_recovery.superseded_leases must be a non-empty list; "
+                "refusing to skip any record"
+            ]
+        for entry in extra_leases:
+            if not isinstance(entry, dict):
+                return {}, [
+                    "lineage_recovery.superseded_leases entry is not an object; "
+                    "refusing to skip any record"
+                ]
+            entry_id = entry.get("lease_id")
+            entry_digest = entry.get("manifest_digest")
+            if (
+                not isinstance(entry_id, str)
+                or not entry_id
+                or not is_sha256_digest(entry_digest)
+            ):
+                return {}, [
+                    "lineage_recovery.superseded_leases entry must name a lease_id and "
+                    "sha256 manifest_digest; refusing to skip any record"
+                ]
+            if entry_id in bound_digests:
+                return {}, [
+                    f"lineage_recovery names duplicate superseded lease {entry_id!r}; "
+                    "refusing to skip any record"
+                ]
+            bound_digests[entry_id] = entry_digest
+    return bound_digests, []
+
+
 def initial_release_lineage_errors(
     lease_records: Any,
     *,
@@ -1819,13 +1871,14 @@ def initial_release_lineage_errors(
 
     ``lineage_recovery`` is the admitting lease's Supervisor-signed binding
     (alfloop-dev/odayplus#1783), passed only once its signature verified. It
-    skips exactly one consumed production record: the one whose lease id *and*
-    manifest digest it names, and only for a manifest other than that one.
-    The bound record has to be in this store, ``consumed``, and a production
-    lease; otherwise the binding names nothing that happened and the admission
-    is refused. Every other consumed record still refuses, so once the recovery
-    release itself is consumed the next release must bind it as
-    ``rollback_release`` again. Records are only read, never rewritten.
+    skips only the exact consumed production record(s) whose lease id *and*
+    manifest digest it explicitly names (the primary bound lease plus any entries
+    listed in optional ``superseded_leases``), and only for a manifest other
+    than those superseded manifests. Every bound record has to be in this store,
+    ``consumed``, and a production lease; otherwise the binding is refused.
+    Every other consumed record still refuses, so once the recovery release
+    itself is consumed the next release must bind it as ``rollback_release``
+    again. Records are only read, never rewritten.
     """
 
     if environment not in INITIAL_RELEASE_LINEAGE_ENVIRONMENTS:
@@ -1836,18 +1889,10 @@ def initial_release_lineage_errors(
             f"{INITIAL_RELEASE_LINEAGE_TARGET} has never admitted a release"
         ]
     errors: list[str] = []
-    superseded_lease_id: str | None = None
-    superseded_digest: str | None = None
-    if lineage_recovery is not None:
-        if not isinstance(lineage_recovery, dict):
-            return ["lineage_recovery binding is not an object; refusing to skip any record"]
-        superseded_lease_id = lineage_recovery.get("superseded_lease_id")
-        superseded_digest = lineage_recovery.get("superseded_manifest_digest")
-        if not isinstance(superseded_lease_id, str) or not is_sha256_digest(superseded_digest):
-            return [
-                "lineage_recovery binding does not name a superseded lease id and "
-                "manifest digest; refusing to skip any record"
-            ]
+    bound_digests, binding_errors = _superseded_lease_map(lineage_recovery)
+    if binding_errors:
+        return binding_errors
+    for superseded_lease_id, superseded_digest in bound_digests.items():
         if superseded_digest == manifest_digest:
             errors.append(
                 "lineage_recovery supersedes manifest "
@@ -1889,12 +1934,13 @@ def initial_release_lineage_errors(
             )
             continue
         lease = record["lease"]
-        if superseded_lease_id is not None and record["lease_id"] == superseded_lease_id:
-            problem = _superseded_record_problem(record, superseded_digest)
+        record_lease_id = record["lease_id"]
+        if record_lease_id in bound_digests:
+            problem = _superseded_record_problem(record, bound_digests[record_lease_id])
             if problem is None:
                 continue
             errors.append(
-                f"lineage_recovery names lease {superseded_lease_id!r}, but that "
+                f"lineage_recovery names lease {record_lease_id!r}, but that "
                 f"record {problem}; refusing to skip it"
             )
             continue

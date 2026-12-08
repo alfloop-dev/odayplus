@@ -674,6 +674,10 @@ class LearningHubService:
         rollback_target = command.get("rollback_target")
         current_production = self.repository.get_alias(model_name, ModelAlias.PRODUCTION)
         from_version = current_production.version if current_production else None
+        if release_type in {ReleaseType.SHADOW, ReleaseType.CANARY} and version == from_version:
+            raise LearningHubError(
+                f"{release_type.value} release requires a version other than current production"
+            )
         if release_type is ReleaseType.ROLLBACK:
             if current_production is None:
                 raise LearningHubError("rollback requires a current production model")

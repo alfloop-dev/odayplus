@@ -52,6 +52,7 @@ class NetPlanSolverWorker:
                 candidate_sites=request.candidate_sites,
                 scenario_id=request.scenario_id,
                 correlation_id=request.correlation_id,
+                evaluation_date=request.evaluation_date,
             )
             solve = self.service.solve(scenario.scenario_id, solved_at=moment)
             if solve.result.infeasible:
