@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "verified_after_pr": 1870,
+  "scheduler_probe_job": "oday-prod-api-health-probe",
+  "scheduler_attempt_logs": [
+    {
+      "jsonPayload": {
+        "@type": "type.googleapis.com/google.cloud.scheduler.logging.AttemptStarted",
+        "jobName": "projects/odayplus-prod-20260826/locations/asia-east1/jobs/oday-prod-api-health-probe",
+        "scheduledTime": "2026-12-08T03:15:20.972452Z",
+        "targetType": "HTTP",
+        "url": "https://api.oday-plus.com.tw/platform/health"
+      },
+      "severity": "INFO",
+      "timestamp": "2026-12-08T03:15:27.684962232Z"
+    },
+    {
+      "jsonPayload": {
+        "@type": "type.googleapis.com/google.cloud.scheduler.logging.AttemptFinished",
+        "debugInfo": "URL_CRAWLED. Original HTTP response code number = 200",
+        "jobName": "projects/odayplus-prod-20260826/locations/asia-east1/jobs/oday-prod-api-health-probe",
+        "targetType": "HTTP",
+        "url": "https://api.oday-plus.com.tw/platform/health"
+      },
+      "severity": "INFO",
+      "timestamp": "2026-12-08T03:15:27.567389964Z"
+    },
+    {
+      "jsonPayload": {
+        "@type": "type.googleapis.com/google.cloud.scheduler.logging.AttemptFinished",
+        "debugInfo": "URL_CRAWLED. Original HTTP response code number = 200",
+        "jobName": "projects/odayplus-prod-20260826/locations/asia-east1/jobs/oday-prod-api-health-probe",
+        "targetType": "HTTP",
+        "url": "https://api.oday-plus.com.tw/platform/health"
+      },
+      "severity": "INFO",
+      "timestamp": "2026-12-08T03:15:04.541062827Z"
+    },
+    {
+      "jsonPayload": {
+        "@type": "type.googleapis.com/google.cloud.scheduler.logging.AttemptStarted",
+        "jobName": "projects/odayplus-prod-20260826/locations/asia-east1/jobs/oday-prod-api-health-probe",
+        "scheduledTime": "2026-12-08T03:15:00.852456Z",
+        "targetType": "HTTP",
+        "url": "https://api.oday-plus.com.tw/platform/health"
+      },
+      "severity": "INFO",
+      "timestamp": "2026-12-08T03:15:04.524153171Z"
+    }
+  ],
+  "cloud_run_api_request_logs": [
+    {
+      "httpRequest": {
+        "latency": "0.152989666s",
+        "protocol": "HTTP/1.1",
+        "remoteIp": "107.178.198.169",
+        "requestMethod": "GET",
+        "requestSize": "1308",
+        "requestUrl": "https://api.oday-plus.com.tw/platform/health",
+        "responseSize": "4891",
+        "serverIp": "34.110.254.149",
+        "status": 200,
+        "userAgent": "Google-Cloud-Scheduler"
+      },
+      "resource": {
+        "labels": {
+          "revision_name": "oday-prod-api-23959badb6e5-r47809053296-a1"
+        }
+      },
+      "severity": "INFO",
+      "timestamp": "2026-12-08T03:15:20.986060Z"
+    },
+    {
+      "httpRequest": {
+        "latency": "0.131366711s",
+        "protocol": "HTTP/1.1",
+        "remoteIp": "107.178.198.169",
+        "requestMethod": "GET",
+        "requestSize": "1301",
+        "requestUrl": "https://api.oday-plus.com.tw/platform/health",
+        "responseSize": "4891",
+        "serverIp": "34.110.254.149",
+        "status": 200,
+        "userAgent": "Google-Cloud-Scheduler"
+      },
+      "resource": {
+        "labels": {
+          "revision_name": "oday-prod-api-23959badb6e5-r47809053296-a1"
+        }
+      },
+      "severity": "INFO",
+      "timestamp": "2026-12-08T03:15:00.902336Z"
+    }
+  ]
+}

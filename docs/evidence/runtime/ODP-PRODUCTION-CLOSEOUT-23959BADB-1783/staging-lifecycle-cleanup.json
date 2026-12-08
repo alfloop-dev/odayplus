@@ -1,0 +1,431 @@
+{
+  "action": "cleanup",
+  "release_id": "odp-23959badb6e5",
+  "candidate_sha": "",
+  "manifest_digest_prefix": "",
+  "success": true,
+  "timestamp": "2026-12-08T08:01:10Z",
+  "resources": [
+    {
+      "id": "projects/odayplus-runtime-20260825/instances/oday-staging-foundation-sql/databases/stg_odp_23959badb6e5_feead05d",
+      "type": "google_sql_database",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/instances/oday-staging-foundation-sql/users/stg_odp_23959badb6e5_feead05d_app",
+      "type": "google_sql_user",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/secrets/stg-odp-23959badb6e5-feead05d-database-url",
+      "type": "google_secret_manager_secret",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/secrets/stg-odp-23959badb6e5-feead05d-cursor-signing-key",
+      "type": "google_secret_manager_secret",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/secrets/stg-odp-23959badb6e5-feead05d-web-session",
+      "type": "google_secret_manager_secret",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/secrets/stg-odp-23959badb6e5-feead05d-identity-signing-key",
+      "type": "google_secret_manager_secret",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/secrets/stg-odp-23959badb6e5-feead05d-admin-initial",
+      "type": "google_secret_manager_secret",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/secrets/stg-odp-23959badb6e5-feead05d-admin-sign-in",
+      "type": "google_secret_manager_secret",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "gs://stg-odp-23959bad-feead05d-data-odayplus-runtime-20260825",
+      "type": "google_storage_bucket",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/serviceAccounts/stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "type": "google_service_account",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/serviceAccounts/stg-odp-23959badb-feead05d-web@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "type": "google_service_account",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/serviceAccounts/stg-odp-23959badb-feead05d-wkr@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "type": "google_service_account",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/topics/stg-odp-23959badb6e5-feead05d-jobs",
+      "type": "google_pubsub_topic",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/topics/stg-odp-23959badb6e5-feead05d-jobs-dlq",
+      "type": "google_pubsub_topic",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/subscriptions/stg-odp-23959badb6e5-feead05d-jobs",
+      "type": "google_pubsub_subscription",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/subscriptions/stg-odp-23959badb6e5-feead05d-jobs-dlq",
+      "type": "google_pubsub_subscription",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/locations/asia-east1/services/stg-odp-23959badb6e5-feead05d-api",
+      "type": "google_cloud_run_v2_service",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/locations/asia-east1/services/stg-odp-23959badb6e5-feead05d-web",
+      "type": "google_cloud_run_v2_service",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/locations/asia-east1/jobs/stg-odp-23959badb6e5-feead05d-migration",
+      "type": "google_cloud_run_v2_job",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/locations/asia-east1/jobs/stg-odp-23959badb6e5-feead05d-worker",
+      "type": "google_cloud_run_v2_job",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/locations/asia-east1/jobs/stg-odp-23959badb6e5-feead05d-scheduler",
+      "type": "google_cloud_run_v2_job",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/locations/asia-east1/jobs/stg-odp-23959badb6e5-feead05d-admin-bootstrap",
+      "type": "google_cloud_run_v2_job",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    },
+    {
+      "id": "projects/odayplus-runtime-20260825/locations/asia-east1/jobs/stg-odp-23959badb6e5-feead05d-worker-trigger",
+      "type": "google_cloud_scheduler_job",
+      "status": "deleted",
+      "labels": {
+        "app": "oday-plus",
+        "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+        "created_at": "2026-12-07-07-58-03",
+        "environment": "staging",
+        "ephemeral": "true",
+        "expires_at": "2026-12-08-07-58-03",
+        "managed_by": "terraform",
+        "manifest_digest_prefix": "db712a6c87071b89",
+        "owner_task": "odp-core-ops-pre-cutover-recovery-1783",
+        "release_id": "odp-23959badb6e5-feead05d",
+        "tenant": "18e1a462-5f8f-5960-bd90-c6434efb374f"
+      }
+    }
+  ],
+  "errors": [],
+  "remediation_required": false,
+  "remediation_notes": "",
+  "metadata": {
+    "dry_run": false,
+    "matched_count": 23
+  }
+}

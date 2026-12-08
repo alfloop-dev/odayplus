@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "incident_issue": "alfloop-dev/odayplus#1783",
+  "closeout_strategy": "Owner-approved Option 1 direct closeout on live production odp-23959badb6e5",
+  "task_id": "ODP-PRODUCTION-CLOSEOUT-23959BADB-1783",
+  "source_recovery_task_id": "ODP-CORE-OPS-PRE-CUTOVER-RECOVERY-1783",
+  "release_id": "odp-23959badb6e5",
+  "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+  "production_cutover": {
+    "workflow_run_id": "47809053296",
+    "workflow_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296",
+    "lease_id": "lease-9f5fe763837cafd2a5503dc76c257207",
+    "approval_id": "HUMANOPS-PRODUCTION-GO-20261207-R1783",
+    "target_environment": "production",
+    "cloud_sql_instance": "odayplus-prod-20260826:asia-east1:oday-prod-foundation-sql",
+    "baseline_database": "oday_r1783",
+    "secret_versions": {
+      "database_url": "oday-prod-database-url:3",
+      "auth_principal_map": "oday-prod-auth-principal-map:2"
+    },
+    "predeploy_backup": {
+      "backup_id": "1796642859399",
+      "status": "SUCCESSFUL",
+      "end_time": "2026-12-07T11:29:10.847Z"
+    },
+    "promoted_images": {
+      "api": {
+        "digest": "sha256:ebda04983a6c5e4fee3fdec8f1eb6b69116bce37eac7f71ce8f755f2ddc59422",
+        "promoted_image": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-api@sha256:ebda04983a6c5e4fee3fdec8f1eb6b69116bce37eac7f71ce8f755f2ddc59422",
+        "sbom_ref": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-api@sha256:9d237eba2c790e36e964216ee8cbfd62ffe0e81a88fbe54c463ab5d936be441d",
+        "signature_ref": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-api@sha256:63e1715b54b2a9ec8716d336f9db2f2693794476ae3c613b104756a70e56c323",
+        "signature_verified_by": "delivery_toolchain/security/sign_images.sh verify",
+        "source_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:ebda04983a6c5e4fee3fdec8f1eb6b69116bce37eac7f71ce8f755f2ddc59422"
+      },
+      "scheduler": {
+        "digest": "sha256:be26e2f7263385fd424c1b304ff43ef6f9b625375c5e200c313297dbcb5c8282",
+        "promoted_image": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-scheduler@sha256:be26e2f7263385fd424c1b304ff43ef6f9b625375c5e200c313297dbcb5c8282",
+        "sbom_ref": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-scheduler@sha256:2626f5343fd13bf1606106c4c7d2f428609c4b5a7c871f38fd49a6444f903dd0",
+        "signature_ref": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-scheduler@sha256:fed82cd326be5769222674eb92602354993d5774ddbad8b6fb66167604a64148",
+        "signature_verified_by": "delivery_toolchain/security/sign_images.sh verify",
+        "source_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:be26e2f7263385fd424c1b304ff43ef6f9b625375c5e200c313297dbcb5c8282"
+      },
+      "web": {
+        "digest": "sha256:6217998d1be61354f2f4bad11595bd061e7c40b597261223cb04e2a1240b30f6",
+        "promoted_image": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-web@sha256:6217998d1be61354f2f4bad11595bd061e7c40b597261223cb04e2a1240b30f6",
+        "sbom_ref": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-web@sha256:cb0b205b9080ed32cae5971485e1db047d54afc7054f66d9a6aa27f19fef0d49",
+        "signature_ref": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-web@sha256:5e0e033416947897e8f802d6d5fbe3845fc675cbc91b86e208b4b256e56449dd",
+        "signature_verified_by": "delivery_toolchain/security/sign_images.sh verify",
+        "source_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:6217998d1be61354f2f4bad11595bd061e7c40b597261223cb04e2a1240b30f6"
+      },
+      "worker": {
+        "digest": "sha256:b8fe03a9353e2927f3c713c9e4843e1e4f654d4c648f692b4d680836ad2ad9f9",
+        "promoted_image": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-worker@sha256:b8fe03a9353e2927f3c713c9e4843e1e4f654d4c648f692b4d680836ad2ad9f9",
+        "sbom_ref": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-worker@sha256:f989e83a1539edac9f92070b72074f7aac8b80e4946e96618ebe2637019b525c",
+        "signature_ref": "asia-east1-docker.pkg.dev/odayplus-prod-20260826/oday-plus/oday-staging-worker@sha256:ee8fc35aefeff620132e0fd47be432871c96dd00fcb3097cf7512962aa657e6e",
+        "signature_verified_by": "delivery_toolchain/security/sign_images.sh verify",
+        "source_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:b8fe03a9353e2927f3c713c9e4843e1e4f654d4c648f692b4d680836ad2ad9f9"
+      }
+    },
+    "smoke_gate_checks_passed": 16,
+    "live_e2e_checks_passed": 47,
+    "live_e2e_blockers": [],
+    "public_console_login_http": 200
+  },
+  "observability_and_probe_fix": {
+    "pr_number": 1870,
+    "merge_commit_sha": "cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61",
+    "terraform_apply_zero_destroy": true,
+    "scheduler_job": "projects/odayplus-prod-20260826/locations/asia-east1/jobs/oday-prod-api-health-probe",
+    "probe_target": "https://api.oday-plus.com.tw/platform/health"
+  },
+  "production_watch_closeout": {
+    "status": "WATCH_PASSED",
+    "start_time": "2026-12-08T03:20:00+00:00",
+    "end_time": "2026-12-08T04:00:00+00:00",
+    "canonical_receipt_hash": "bbbf4b40ce9e5eec87c77e298783bb44de9a78a5ccc7364100e6c010616e034b",
+    "gcs_closeout_uri": "gs://odayplus-prod-20260826-recovery/watch-closeout/production-watch-window-receipt.json",
+    "services": {
+      "api": {
+        "service_name": "oday-prod-api",
+        "revision_name": "oday-prod-api-23959badb6e5-r47809053296-a1",
+        "traffic_percent": 100,
+        "digest_matched": true,
+        "metrics": {
+          "error_5xx_requests": 0,
+          "error_rate_percent": 0.0,
+          "p95_latency_ms": 17.1251,
+          "p95_latency_seconds": 0.017125,
+          "request_count_coverage_seconds": 2340.0,
+          "request_count_distinct_timestamps": 40,
+          "request_count_points": 160,
+          "request_latencies_coverage_seconds": 2340.0,
+          "request_latencies_distinct_timestamps": 40,
+          "request_latencies_points": 160,
+          "total_requests": 42
+        }
+      },
+      "web": {
+        "service_name": "oday-prod-web",
+        "revision_name": "oday-prod-web-23959badb6e5-r47809053296-a1",
+        "traffic_percent": 100,
+        "digest_matched": true,
+        "metrics": {
+          "error_5xx_requests": 0,
+          "error_rate_percent": 0.0,
+          "p95_latency_ms": 9.5,
+          "p95_latency_seconds": 0.0095,
+          "request_count_coverage_seconds": 2340.0,
+          "request_count_distinct_timestamps": 40,
+          "request_count_points": 240,
+          "request_latencies_coverage_seconds": 2340.0,
+          "request_latencies_distinct_timestamps": 40,
+          "request_latencies_points": 240,
+          "total_requests": 245
+        }
+      }
+    }
+  },
+  "ephemeral_staging_cleanup": {
+    "cleanup_workflow_run_id": "48015386038",
+    "cleanup_workflow_url": "https://github.com/alfloop-dev/odayplus/actions/runs/48015386038",
+    "cleanup_timestamp": "2026-12-08T08:01:10Z",
+    "success": true,
+    "deleted_resource_count": 23
+  },
+  "preserved_legacy_resources": {
+    "production_sql_database_preserved": "oday",
+    "production_sql_user_preserved": "oday_app",
+    "production_secret_versions_preserved": [
+      "oday-prod-database-url:1",
+      "oday-prod-database-url:2",
+      "oday-prod-auth-principal-map:1"
+    ],
+    "staging_release_preserved": "odp-9de70f949915 (stg_odp_9de70f949915_5c64b623, stg-odp-9de70f949915-5c64b623-{api,web})",
+    "production_gcs_lease_records_preserved": "gs://odayplus-prod-20260826-release-leases/leases/ (7 objects untouched)"
+  }
+}
