@@ -16,6 +16,7 @@ on:
 jobs:
   freeze-policy:
     permissions:
+      contents: read
       pull-requests: read
     uses: ./.github/workflows/frozen-review-policy.yml
   change-scope:

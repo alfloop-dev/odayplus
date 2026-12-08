@@ -10,9 +10,6 @@ on:
       pr_head:
         value: ${{ jobs.select.outputs.pr_head }}
 
-permissions:
-  pull-requests: read
-
 jobs:
   select:
     runs-on: ubuntu-latest
@@ -34,6 +31,7 @@ jobs:
           import re
           import subprocess
 
+          # Callers grant read-only access; queue and Dev CI also grant contents:read.
           frozen_branches = {
               "task/ODP-SUPERVISOR-FROZEN-REVIEW-261121",
               "task/ODP-WORKER-SANDBOX-MOUNT-SCALE-261123",
@@ -52,41 +50,117 @@ jobs:
               "task/ODP-OSS-POLICY-D01-AMENDMENT-261123",
               "task/ODP-NPM-CROSS-SPAWN-AUDIT-261201",
               "task/ODP-MLFLOW-SECURITY-AUDIT-261201",
+              "task/ODP-SITESCORE-ATTEMPT-RETRY-CONVERGENCE-261203",
+              "task/ODP-POSTGRES-INITIALIZATION-POOL-CLEANUP-261203",
+              "task/ODP-NATIVE-CAPTURE-POSTGRES-CI-RETRY-261203",
+              "task/ODP-PRICEOPS-CAPTURED-PLAN-COMMAND-261203",
+              "task/ODP-SITESCORE-INPUT-VALIDATION-261203",
+              "task/ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001",
+              "task/ODP-CI-FROZEN-QUEUE-DEV-PUSH-261203",
           }
           event_name = os.environ["GITHUB_EVENT_NAME"]
           repository = os.environ["GITHUB_REPOSITORY"]
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+
+          def sha(value):
+              if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value) or value == "0" * 40:
+                  raise SystemExit("Unrecognized Git commit identity")
+              return value
+
+          def github(path, *, paginate=False):
+              args = ["gh", "api", f"repos/{repository}/{path}"]
+              if paginate:
+                  args += ["--paginate", "--slurp"]
+              return json.loads(subprocess.check_output(args, text=True, timeout=15))
+
+          def targets(pr, base):
+              return pr["base"]["repo"]["full_name"] == repository and pr["base"]["ref"] == base
+
+          def frozen(pr):
+              source = pr["head"]
+              return source["repo"]["full_name"] == repository and source["ref"] in frozen_branches
+
+          def associated_pr(commit, source, base, *, merged):
+              lookup = commit if merged else source
+              pages = github(f"commits/{lookup}/pulls?per_page=100", paginate=True)
+              candidates = [
+                  pr for page in pages for pr in page
+                  if targets(pr, base) and pr["head"]["sha"] == source
+                  and (
+                      (pr["merged_at"] and pr["merge_commit_sha"] == commit) if merged
+                      else (pr["state"] == "open" or bool(pr["merged_at"] and pr["merge_commit_sha"] == commit))
+                  )
+              ]
+              if len(candidates) != 1:
+                  raise SystemExit("Cannot bind every commit to a unique PR for frozen checkout")
+              return candidates[0]
+
+          def first_parent_prs(head, stop, base, *, merged, expected_parent=None):
+              """Walk the Git Data API only. No file bodies or patches are fetched."""
+              if head == stop:
+                  raise SystemExit("No verifiable first-parent range for frozen checkout")
+              prs = []
+              found = set()
+              while head != stop:
+                  if head in found:
+                      raise SystemExit("Invalid first-parent range for frozen checkout")
+                  found.add(head)
+                  data = github(f"git/commits/{head}")
+                  parents = [sha(parent["sha"]) for parent in data["parents"]]
+                  # Protected Dev uses a MERGE queue. An unrecognized topology does
+                  # not establish that the commit came from an ordinary task branch.
+                  if data["sha"] != head or len(parents) != 2:
+                      raise SystemExit("Expected a two-parent merge commit for frozen checkout")
+                  if expected_parent is not None and parents[0] != expected_parent:
+                      raise SystemExit("Merge queue base differs from the head's first parent")
+                  expected_parent = None
+                  prs.append(associated_pr(head, parents[1], base, merged=merged))
+                  head = parents[0]
+              return prs
+
           number = ""
           head = ""
           frozen_path = ""
 
-          if event_name in {"pull_request", "merge_group"}:
-              if event_name == "merge_group":
-                  group = event["merge_group"]
-                  base_ref = group["base_ref"]
-                  if not base_ref.startswith("refs/heads/"):
-                      raise SystemExit("Unrecognized merge queue base ref")
-                  base = base_ref.removeprefix("refs/heads/")
-                  prefix = f"refs/heads/gh-readonly-queue/{base}/"
-                  ref = group["head_ref"]
-                  match = re.fullmatch(r"pr-([1-9][0-9]*)-[0-9a-f]{40}", ref.removeprefix(prefix))
-                  if not ref.startswith(prefix) or not match:
-                      raise SystemExit("Unrecognized merge queue head ref")
-                  number = match[1]
-                  pr = json.loads(subprocess.check_output(
-                      ["gh", "api", f"repos/{repository}/pulls/{number}"], text=True, timeout=30,
-                  ))
-                  if str(pr["number"]) != number or pr["base"]["ref"] != base:
-                      raise SystemExit("Merge queue PR identity differs from the event")
-              else:
-                  pr = event["pull_request"]
-              source = pr["head"]
+          if event_name == "pull_request":
+              pr = event["pull_request"]
               if pr["base"]["repo"]["full_name"] != repository:
                   raise SystemExit("PR targets a different repository")
-              head = source["sha"]
-              if not re.fullmatch(r"[0-9a-f]{40}", head):
-                  raise SystemExit("Unrecognized PR head SHA")
-              if source["repo"]["full_name"] == repository and source["ref"] in frozen_branches:
+              head = sha(pr["head"]["sha"])
+              if frozen(pr):
+                  frozen_path = ".orchestrator/test_supervisor.py"
+          elif event_name == "merge_group":
+              group = event["merge_group"]
+              base_ref = group["base_ref"]
+              if not base_ref.startswith("refs/heads/"):
+                  raise SystemExit("Unrecognized merge queue base ref")
+              base = base_ref.removeprefix("refs/heads/")
+              prefix = f"refs/heads/gh-readonly-queue/{base}/"
+              ref = group["head_ref"]
+              match = re.fullmatch(r"pr-([1-9][0-9]*)-([0-9a-f]{40})", ref.removeprefix(prefix))
+              if not ref.startswith(prefix) or not match or match[2] != sha(group["base_sha"]):
+                  raise SystemExit("Unrecognized merge queue head ref")
+              number = match[1]
+              pr = github(f"pulls/{number}")
+              if str(pr["number"]) != number or not targets(pr, base):
+                  raise SystemExit("Merge queue PR identity differs from the event")
+              head = sha(pr["head"]["sha"])
+              tip = github(f"branches/{base}")
+              if tip["name"] != base or tip["protected"] is not True:
+                  raise SystemExit("Merge queue requires a protected base branch")
+              prs = first_parent_prs(sha(group["head_sha"]), sha(tip["commit"]["sha"]), base,
+                                    merged=False, expected_parent=match[2])
+              if not prs or prs[0]["number"] != pr["number"] or prs[0]["head"]["sha"] != head:
+                  raise SystemExit("Merge queue head does not contain the verified PR")
+              if any(frozen(entry) for entry in prs):
+                  frozen_path = ".orchestrator/test_supervisor.py"
+          elif event_name == "push" and event["ref"] == "refs/heads/dev":
+              after = sha(event["after"])
+              if (event["repository"]["full_name"] != repository or event.get("forced") or event.get("deleted")
+                      or os.environ.get("GITHUB_REF_PROTECTED") != "true" or os.environ.get("GITHUB_SHA") != after):
+                  raise SystemExit("Unrecognized protected Dev push")
+              prs = first_parent_prs(after, sha(event["before"]), "dev", merged=True)
+              if any(frozen(entry) for entry in prs):
                   frozen_path = ".orchestrator/test_supervisor.py"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
