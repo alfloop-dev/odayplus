@@ -1612,7 +1612,7 @@ def process_release_lease_issuance(
                         approval_id=str(request.get("approval_id") or ""),
                         approval_nonce_digest=_safe_digest(request.get("nonce")),
                         lineage_recovery=(
-                            dict(request[LINEAGE_RECOVERY_FIELD])
+                            deepcopy(request[LINEAGE_RECOVERY_FIELD])
                             if isinstance(request.get(LINEAGE_RECOVERY_FIELD), dict)
                             else request.get(LINEAGE_RECOVERY_FIELD)
                         ),

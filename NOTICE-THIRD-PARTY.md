@@ -821,7 +821,7 @@ File-level copyleft: source of any modified MPL file must be offered.
 - `duckdb` 1.5.4 (pypi)
 - `execnet` 2.1.2 (pypi)
 - `fastapi` 0.138.1 (pypi)
-- `filelock` 4.2.1 (pypi)
+- `filelock` 4.3.0 (pypi)
 - `flask-cors` 6.0.5 (pypi)
 - `fonttools` 4.63.0 (pypi)
 - `formulaic` 1.2.2 (pypi)
