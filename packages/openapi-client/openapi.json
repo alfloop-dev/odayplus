@@ -51698,6 +51698,22 @@
               ],
               "title": "Decisionid"
             }
+          },
+          {
+            "in": "query",
+            "name": "reportId",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reportid"
+            }
           }
         ],
         "responses": {
