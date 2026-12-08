@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "kind": "ephemeral-staging-verified-summary",
+  "task_id": "ODP-PRODUCTION-ADMISSION-23959BADB-1783",
+  "incident": "alfloop-dev/odayplus#1783",
+  "release_id": "odp-23959badb6e5",
+  "release_profile": "core-ops",
+  "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+  "staging_build_run_id": 47731508110,
+  "staging_deploy_run_id": 47775487887,
+  "staging_deploy_run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47775487887",
+  "dispatch_ref": "dev",
+  "dispatch_event_sha": "9bb55d7bc1641d70e316a5800a1d24f4a793d6b7",
+  "staging_lease_id": "lease-76c2f223fc1a358c4211a0b5a6fe011d",
+  "lineage_recovery_verified": true,
+  "rehearsal_stages_passed": 11,
+  "rehearsal_stages_expected": 11,
+  "rehearsal_success": true,
+  "live_e2e_checks_passed": 73,
+  "live_e2e_checks_total": 73,
+  "remote_staging_authority_proof": {
+    "path": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-validation/remote-staging-proof/staging-47775487887.json",
+    "verified": true
+  },
+  "w3_isolated_restore_ab_proof": {
+    "schema": "odp.restore_rehearsal_ab.v1",
+    "source_instance": "oday-rst-feead05d-a",
+    "target_instance": "oday-rst-feead05d-b",
+    "alembic_revision": "0032",
+    "marker": "odp-rst-feead05d-d31af83d1ffb43da",
+    "backup_id": "1796631149118",
+    "source_readback": {
+      "rows_returned": 1,
+      "database": "odp_restore_ab",
+      "alembic_revision": "0032",
+      "marker_rows": 64,
+      "row_count": 64,
+      "checksum": "09501483637e061ab5263fb5b59d568e3ee067a6d1170b4436b6048debed2985"
+    },
+    "target_readback": {
+      "rows_returned": 1,
+      "database": "odp_restore_ab",
+      "alembic_revision": "0032",
+      "marker_rows": 64,
+      "row_count": 64,
+      "checksum": "09501483637e061ab5263fb5b59d568e3ee067a6d1170b4436b6048debed2985"
+    },
+    "binding_sha256": "ad755fbb925dbf2a3f24af27a1ece4ed6179c32118d75c34ea757fceaba0f743",
+    "cleanup_receipt": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-lifecycle-receipts/staging-cleanup-restore-ab.json",
+    "cleanup_success": true,
+    "retired_resources": [
+      {
+        "kind": "sql_backup",
+        "instance": "oday-rst-feead05d-a",
+        "backup_id": "1796631149118",
+        "status": "deleted"
+      },
+      {
+        "kind": "sql_instance",
+        "name": "oday-rst-feead05d-a",
+        "create_time": "2026-12-07T07:48:19.773Z",
+        "status": "deleted"
+      },
+      {
+        "kind": "sql_instance",
+        "name": "oday-rst-feead05d-b",
+        "create_time": "2026-12-07T07:48:29.819Z",
+        "status": "deleted"
+      }
+    ],
+    "post_cleanup_sql_instances_readback": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/post-cleanup-sql-instances-readback.json"
+  },
+  "recovery_bundle": {
+    "release_id": "odp-23959badb6e5",
+    "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+    "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+    "phase": "final",
+    "status": "verified",
+    "run_attempt": "47775487887-1",
+    "secret_values_redacted": true,
+    "objects": [
+      {
+        "object_uri": "gs://oday-staging-recovery-odayplus-runtime-20260825/oday-plus/ephemeral-staging/odp-23959badb6e5/bundle/hold-47775487887-1-odp-23959badb6e5-feead05d.lifecycle.json",
+        "generation": "1796631826670057",
+        "content_sha256": "93f2ca4a8ba72606c49c2434f1f8da36c2854c80151d5bbbaffdec6b9bd41327",
+        "size_bytes": 6818,
+        "verified_at": "2026-12-07T08:23:51Z"
+      }
+    ]
+  },
+  "preserved_prior_resources_untouched": {
+    "old_staging_release": "odp-9de70f949915",
+    "old_production_database": "oday",
+    "old_production_db_user": "oday_app",
+    "preserved_gcs_production_leases_count": 6
+  }
+}

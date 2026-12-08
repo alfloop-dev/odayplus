@@ -161,6 +161,7 @@ from shared.domain.models import (
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.workflow.sitescore import RealizedSite, SiteScoreDecision
+from solver.netplan import CandidateSiteLeaseTerms, StoreLeaseContract
 
 
 class TenantScopeRequiredError(ValueError):
@@ -2208,6 +2209,246 @@ class DurableNetPlanRepository:
 
     def get_outcome(self, scenario_id: str) -> NetPlanOutcomeRecord | None:
         return self._store.get(self._OUTCOMES, scenario_id)
+
+    def _lease_tenant(self, tenant_id: str) -> str:
+        """Resolve the tenant for a lease read/write and enforce the bound scope.
+
+        The lease tables are queried directly on the engine rather than through
+        the (partitioned) document store, so a repository built on a
+        ``TenantScopedDocumentStore`` must refuse any other tenant explicitly.
+        Lease rows are business data: a blank tenant is never a wildcard.
+        """
+        request = str(tenant_id or "").strip()
+        if not request:
+            raise TenantScopeRequiredError("tenant_id is required for lease records")
+        bound = getattr(self._store, "tenant_id", None)
+        if bound is not None:
+            _assert_tenant_scope(bound, request)
+        return request
+
+    def _lease_tables(self) -> tuple[str, str]:
+        if getattr(self._store.engine, "dialect", None) == "postgresql":
+            return "core.store_leases", "expansion.candidate_site_lease_terms"
+        return "store_leases", "candidate_site_lease_terms"
+
+    def _sql_bool(self, value: bool) -> bool | int:
+        if getattr(self._store.engine, "dialect", None) == "postgresql":
+            return bool(value)
+        return 1 if value else 0
+
+    def _from_sql_bool(self, value: Any, *, field_name: str) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        raise ValueError(
+            f"invalid persisted boolean for {field_name}: {value!r} ({type(value).__name__})"
+        )
+
+    def _row_to_store_lease(self, row: Any) -> StoreLeaseContract:
+        return StoreLeaseContract.from_mapping(
+            {
+                "store_id": row["store_id"],
+                "lease_contract_id": row["lease_contract_id"],
+                "lease_start_date": row["lease_start_date"],
+                "lease_expiry_date": row["lease_expiry_date"],
+                "monthly_rent": row["monthly_rent"],
+                "deposit_amount": row["deposit_amount"],
+                "break_clause_allowed": self._from_sql_bool(
+                    row["break_clause_allowed"], field_name="break_clause_allowed"
+                ),
+                "break_notice_months": row["break_notice_months"],
+                "early_termination_penalty": row["early_termination_penalty"],
+                "restoration_cost_estimate": row["restoration_cost_estimate"],
+                "renewal_option_flag": self._from_sql_bool(
+                    row["renewal_option_flag"], field_name="renewal_option_flag"
+                ),
+                "renewal_notice_deadline_days": row["renewal_notice_deadline_days"],
+                "rent_escalation_cap_rate": row["rent_escalation_cap_rate"],
+                "landlord_consent_status": row["landlord_consent_status"],
+                "alteration_permitted": self._from_sql_bool(
+                    row["alteration_permitted"], field_name="alteration_permitted"
+                ),
+                "source_system": row["source_system"],
+                "source_snapshot_id": row["source_snapshot_id"],
+                "is_simulated": self._from_sql_bool(
+                    row["is_simulated"], field_name="is_simulated"
+                ),
+            }
+        )
+
+    def _row_to_candidate_lease(self, row: Any) -> CandidateSiteLeaseTerms:
+        return CandidateSiteLeaseTerms.from_mapping(
+            {
+                "candidate_site_id": row["candidate_site_id"],
+                "listing_id": row["listing_id"],
+                "available_from": row["available_from"],
+                "available_to": row["available_to"],
+                "signing_deadline": row["signing_deadline"],
+                "target_lease_term_years": row["target_lease_term_years"],
+                "expected_monthly_rent": row["expected_monthly_rent"],
+                "security_deposit": row["security_deposit"],
+                "fitout_grace_days": row["fitout_grace_days"],
+                "zoning_commercial_permitted": self._from_sql_bool(
+                    row["zoning_commercial_permitted"],
+                    field_name="zoning_commercial_permitted",
+                ),
+                "source_feed_id": row["source_feed_id"],
+                "source_snapshot_id": row["source_snapshot_id"],
+                "is_simulated": self._from_sql_bool(
+                    row["is_simulated"], field_name="is_simulated"
+                ),
+            }
+        )
+
+    def save_store_lease(
+        self, tenant_id: str, contract: StoreLeaseContract
+    ) -> StoreLeaseContract:
+        store_table, _ = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
+        now = datetime.now(UTC).isoformat()
+        self._store.engine.execute(
+            f"INSERT INTO {store_table} ("  # nosec B608 -- table name from fixed dialect pair
+            "  tenant_id, store_id, lease_contract_id, lease_start_date, lease_expiry_date, "
+            "  monthly_rent, deposit_amount, break_clause_allowed, break_notice_months, "
+            "  early_termination_penalty, restoration_cost_estimate, renewal_option_flag, "
+            "  renewal_notice_deadline_days, rent_escalation_cap_rate, landlord_consent_status, "
+            "  alteration_permitted, source_system, source_snapshot_id, is_simulated, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(tenant_id, store_id) DO UPDATE SET "
+            "  lease_contract_id = excluded.lease_contract_id, "
+            "  lease_start_date = excluded.lease_start_date, "
+            "  lease_expiry_date = excluded.lease_expiry_date, "
+            "  monthly_rent = excluded.monthly_rent, "
+            "  deposit_amount = excluded.deposit_amount, "
+            "  break_clause_allowed = excluded.break_clause_allowed, "
+            "  break_notice_months = excluded.break_notice_months, "
+            "  early_termination_penalty = excluded.early_termination_penalty, "
+            "  restoration_cost_estimate = excluded.restoration_cost_estimate, "
+            "  renewal_option_flag = excluded.renewal_option_flag, "
+            "  renewal_notice_deadline_days = excluded.renewal_notice_deadline_days, "
+            "  rent_escalation_cap_rate = excluded.rent_escalation_cap_rate, "
+            "  landlord_consent_status = excluded.landlord_consent_status, "
+            "  alteration_permitted = excluded.alteration_permitted, "
+            "  source_system = excluded.source_system, "
+            "  source_snapshot_id = excluded.source_snapshot_id, "
+            "  is_simulated = excluded.is_simulated, "
+            "  updated_at = excluded.updated_at",
+            (
+                tenant_id,
+                contract.store_id,
+                contract.lease_contract_id,
+                contract.lease_start_date.isoformat(),
+                contract.lease_expiry_date.isoformat(),
+                contract.monthly_rent,
+                contract.deposit_amount,
+                self._sql_bool(contract.break_clause_allowed),
+                contract.break_notice_months,
+                contract.early_termination_penalty,
+                contract.restoration_cost_estimate,
+                self._sql_bool(contract.renewal_option_flag),
+                contract.renewal_notice_deadline_days,
+                contract.rent_escalation_cap_rate,
+                contract.landlord_consent_status.value,
+                self._sql_bool(contract.alteration_permitted),
+                contract.source_system,
+                contract.source_snapshot_id,
+                self._sql_bool(contract.effective_is_simulated),
+                now,
+            ),
+        )
+        return contract
+
+    def get_store_lease(
+        self, tenant_id: str, store_id: str
+    ) -> StoreLeaseContract | None:
+        store_table, _ = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
+        row = self._store.engine.query_one(
+            f"SELECT * FROM {store_table} WHERE tenant_id = ? AND store_id = ?",  # nosec B608
+            (tenant_id, store_id),
+        )
+        return self._row_to_store_lease(row) if row is not None else None
+
+    def list_store_leases(self, tenant_id: str) -> list[StoreLeaseContract]:
+        store_table, _ = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
+        rows = self._store.engine.query(
+            f"SELECT * FROM {store_table} WHERE tenant_id = ? ORDER BY store_id ASC",  # nosec B608
+            (tenant_id,),
+        )
+        return [self._row_to_store_lease(row) for row in rows]
+
+    def save_candidate_lease_terms(
+        self, tenant_id: str, terms: CandidateSiteLeaseTerms
+    ) -> CandidateSiteLeaseTerms:
+        _, candidate_table = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
+        now = datetime.now(UTC).isoformat()
+        self._store.engine.execute(
+            f"INSERT INTO {candidate_table} ("  # nosec B608 -- table name from fixed dialect pair
+            "  tenant_id, candidate_site_id, listing_id, available_from, available_to, "
+            "  signing_deadline, target_lease_term_years, expected_monthly_rent, "
+            "  security_deposit, fitout_grace_days, zoning_commercial_permitted, "
+            "  source_feed_id, source_snapshot_id, is_simulated, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(tenant_id, candidate_site_id) DO UPDATE SET "
+            "  listing_id = excluded.listing_id, "
+            "  available_from = excluded.available_from, "
+            "  available_to = excluded.available_to, "
+            "  signing_deadline = excluded.signing_deadline, "
+            "  target_lease_term_years = excluded.target_lease_term_years, "
+            "  expected_monthly_rent = excluded.expected_monthly_rent, "
+            "  security_deposit = excluded.security_deposit, "
+            "  fitout_grace_days = excluded.fitout_grace_days, "
+            "  zoning_commercial_permitted = excluded.zoning_commercial_permitted, "
+            "  source_feed_id = excluded.source_feed_id, "
+            "  source_snapshot_id = excluded.source_snapshot_id, "
+            "  is_simulated = excluded.is_simulated, "
+            "  updated_at = excluded.updated_at",
+            (
+                tenant_id,
+                terms.candidate_site_id,
+                terms.listing_id,
+                terms.available_from.isoformat() if terms.available_from is not None else None,
+                terms.available_to.isoformat() if terms.available_to is not None else None,
+                terms.signing_deadline.isoformat() if terms.signing_deadline is not None else None,
+                terms.target_lease_term_years,
+                terms.expected_monthly_rent,
+                terms.security_deposit,
+                terms.fitout_grace_days,
+                self._sql_bool(terms.zoning_commercial_permitted),
+                terms.source_feed_id,
+                terms.source_snapshot_id,
+                self._sql_bool(terms.effective_is_simulated),
+                now,
+            ),
+        )
+        return terms
+
+    def get_candidate_lease_terms(
+        self, tenant_id: str, candidate_site_id: str
+    ) -> CandidateSiteLeaseTerms | None:
+        _, candidate_table = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
+        row = self._store.engine.query_one(
+            f"SELECT * FROM {candidate_table} "  # nosec B608
+            "WHERE tenant_id = ? AND candidate_site_id = ?",
+            (tenant_id, candidate_site_id),
+        )
+        return self._row_to_candidate_lease(row) if row is not None else None
+
+    def list_candidate_lease_terms(
+        self, tenant_id: str
+    ) -> list[CandidateSiteLeaseTerms]:
+        _, candidate_table = self._lease_tables()
+        tenant_id = self._lease_tenant(tenant_id)
+        rows = self._store.engine.query(
+            f"SELECT * FROM {candidate_table} "  # nosec B608
+            "WHERE tenant_id = ? ORDER BY candidate_site_id ASC",
+            (tenant_id,),
+        )
+        return [self._row_to_candidate_lease(row) for row in rows]
 
 
 class DurableArtifactStore:

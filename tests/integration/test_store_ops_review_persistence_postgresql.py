@@ -127,7 +127,7 @@ def test_native_review_routes_reopen_exact_audit_receipts_and_recheck_current_sc
         repo = DurableStoreOpsRepository(TenantScopedDocumentStore(PostgresDocumentStore(reopened.engine), case["tenant"]))
         read = client.get(f"{BASE}/issues/{case['issue']}", headers=case["headers"])
         assert read.status_code == 200, read.text
-        assert read.json()["issue"] == saved_issue
+        assert read.json()["issue"] == {**saved_issue, "tenantId": case["tenant"]}
         for action, payload, key in (("reply-review", reply_payload, "native-reply"),
                                      ("outcome", outcome_payload, "native-outcome")):
             replay = _post(client, case, action, payload, key)

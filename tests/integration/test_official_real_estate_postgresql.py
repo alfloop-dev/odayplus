@@ -909,6 +909,26 @@ def _create_model_view_prerequisites(database: Any) -> None:
                 opened_on DATE,
                 address_id UUID
             );
+            -- The stamped baseline already created core.stores, so the
+            -- Forecast reference columns are added rather than declared.
+            ALTER TABLE core.stores
+                ADD COLUMN IF NOT EXISTS source_store_id TEXT,
+                ADD COLUMN IF NOT EXISTS effective_from TIMESTAMPTZ NOT NULL
+                    DEFAULT '2024-01-01 00:00:00Z',
+                ADD COLUMN IF NOT EXISTS effective_to TIMESTAMPTZ NOT NULL
+                    DEFAULT '9999-12-31 23:59:59Z',
+                ADD COLUMN IF NOT EXISTS is_current BOOLEAN NOT NULL DEFAULT TRUE,
+                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL
+                    DEFAULT '2024-01-01 00:00:00Z';
+            CREATE TABLE core.machines (
+                machine_id UUID PRIMARY KEY,
+                store_id UUID NOT NULL,
+                source_machine_id TEXT,
+                machine_status TEXT NOT NULL DEFAULT 'active',
+                effective_from TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z',
+                effective_to TIMESTAMPTZ NOT NULL DEFAULT '9999-12-31 23:59:59Z',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z'
+            );
             CREATE TABLE core.transactions (
                 transaction_id UUID PRIMARY KEY,
                 store_id UUID NOT NULL,
@@ -935,7 +955,9 @@ def _create_model_view_prerequisites(database: Any) -> None:
                 window_start TIMESTAMPTZ,
                 window_end TIMESTAMPTZ,
                 started_at TIMESTAMPTZ NOT NULL,
-                finished_at TIMESTAMPTZ
+                finished_at TIMESTAMPTZ,
+                reference_snapshot_ids UUID[],
+                reference_snapshot_finished_at TIMESTAMPTZ
             );
             CREATE TABLE data_plane.canonical_lineage (
                 source_snapshot_id UUID NOT NULL,
@@ -945,7 +967,16 @@ def _create_model_view_prerequisites(database: Any) -> None:
                 tenant_id UUID NOT NULL,
                 canonical_table TEXT NOT NULL,
                 canonical_id UUID NOT NULL,
-                projected_at TIMESTAMPTZ NOT NULL
+                projected_at TIMESTAMPTZ NOT NULL,
+                source_version BIGINT,
+                reference_store_id UUID
+            );
+            CREATE TABLE data_plane.tombstones (
+                tenant_id UUID NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                source_version BIGINT NOT NULL,
+                PRIMARY KEY (tenant_id, entity_type, entity_id)
             );
             CREATE TABLE data_plane.quarantined_records (
                 source_snapshot_id UUID PRIMARY KEY,

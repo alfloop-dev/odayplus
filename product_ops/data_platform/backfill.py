@@ -115,6 +115,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy_limit = read_limit_for(kind, config.max_records_per_run)
         limit = min(args.max_records or policy_limit, policy_limit)
         for window in windows:
+            if kind is SourceKind.ORDERS:
+                window = window.with_orders_business_day_key()
             summary = runner.run_partition(
                 kind,
                 window,

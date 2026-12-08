@@ -92,8 +92,10 @@ def general_retained_document_bytes(record: RetainedEvidence) -> bytes:
             source_selector["expected_decision_version"], tuple(source_selector["sections"]))
         selection = GeneralDecisionEvidenceSelection(selector, selected["reason"], selected_scope,
                                                       selected["program_label"])
+        # JSONB may reorder object keys. The selection array and export_scope
+        # still bind the requested section order.
         if (selected_scope.format != "json" or selected_scope.destination != "authenticated-response"
-                or tuple(document["sections"]) != selector.sections or record.program_id != selector.decision_id
+                or set(document["sections"]) != set(selector.sections) or record.program_id != selector.decision_id
                 or record.purpose != selection.reason
                 or record.period_start != selected_scope.period_start or record.period_end != selected_scope.period_end):
             raise ValueError("Stored scope/actor differs")

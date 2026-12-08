@@ -25,8 +25,8 @@ vi.mock("next/navigation", () => ({
 vi.mock("../HeatZoneMap", () => ({ HeatZoneMap: () => <div data-testid="heat-zone-map-stub" /> }));
 // The original Survey dialog stays the only assignment entry; capture its target.
 vi.mock("../SurveyAssignmentDialog", () => ({
-  SurveyAssignmentDialog: ({ target }: { target: { kind: string; id: string } }) => (
-    <div data-testid="survey-dialog-target" data-kind={target.kind} data-id={target.id} />
+  SurveyAssignmentDialog: ({ target, targetName }: { target: { kind: string; id: string }; targetName: string }) => (
+    <div data-testid="survey-dialog-target" data-kind={target.kind} data-id={target.id} data-name={targetName} />
   ),
 }));
 
@@ -107,14 +107,25 @@ describe("exact Task Center HeatZone target on Find Areas", () => {
     const detail = await screen.findByTestId("find-areas-zone-detail");
     expect(detail).toHaveTextContent(TARGET_ZONE.label);
     expect(detail).not.toHaveTextContent(DEFAULT_ZONE.label);
+    expect(detail).not.toHaveTextContent(OPAQUE_ID);
+    const detailSummary = within(detail).getByText(/HeatZone 綜合/);
+    expect(detailSummary).toHaveTextContent("Lens：需求熱度");
+    expect(detailSummary).toHaveAttribute("data-detail-zone-id", OPAQUE_ID);
+    expect(detailSummary).toHaveAttribute("title", OPAQUE_ID);
     expect(listingArguments(fetchMock)).toEqual([OPAQUE_ID]);
-    expect(screen.getByTestId("find-areas-tray").querySelector(`[aria-current="true"]`)).toHaveAttribute("data-zone-id", OPAQUE_ID);
+    const selectedCard = screen.getByTestId("find-areas-tray").querySelector('[aria-current="true"]');
+    expect(selectedCard).toHaveTextContent(TARGET_ZONE.label);
+    expect(selectedCard).toHaveTextContent("候選點 0");
+    expect(selectedCard).not.toHaveTextContent(OPAQUE_ID);
+    expect(selectedCard).toHaveAttribute("data-zone-id", OPAQUE_ID);
+    expect(selectedCard).toHaveAttribute("title", OPAQUE_ID);
     expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
     // Original Survey entry and HEAT_ZONE target remain the only assignment path.
     fireEvent.click(within(screen.getByTestId("find-areas-zone-actions")).getByRole("button", { name: "指派找點任務" }));
     const survey = await screen.findByTestId("survey-dialog-target");
     expect(survey).toHaveAttribute("data-kind", "HEAT_ZONE");
     expect(survey).toHaveAttribute("data-id", OPAQUE_ID);
+    expect(survey).toHaveAttribute("data-name", TARGET_ZONE.label);
     expect(nav.push).not.toHaveBeenCalled();
   });
 
@@ -288,6 +299,7 @@ describe("exact Task Center HeatZone target on Find Areas", () => {
       const survey = await screen.findByTestId("survey-dialog-target");
       expect(survey).toHaveAttribute("data-kind", "HEAT_ZONE");
       expect(survey).toHaveAttribute("data-id", OPAQUE_ID);
+      expect(survey).toHaveAttribute("data-name", FRESH_TARGET_ZONE.label);
     } else {
       if (outcome === "forbidden") await waitFor(() => expect(gate()).toHaveAttribute("data-failure-kind", "forbidden"));
       else expect(screen.getByTestId("operator-data-unavailable-technical")).toHaveTextContent("找不到");

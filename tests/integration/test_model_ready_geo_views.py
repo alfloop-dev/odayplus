@@ -119,9 +119,25 @@ def _install_minimal_authoritative_schema(connection) -> None:
         CREATE TABLE core.stores (
             store_id UUID PRIMARY KEY,
             tenant_id UUID NOT NULL,
+            store_status TEXT NOT NULL DEFAULT 'open',
             store_format_code TEXT,
             opened_on DATE,
-            address_id UUID
+            address_id UUID,
+            source_store_id TEXT,
+            effective_from TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z',
+            effective_to TIMESTAMPTZ NOT NULL DEFAULT '9999-12-31 23:59:59Z',
+            is_current BOOLEAN NOT NULL DEFAULT TRUE,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z'
+        );
+
+        CREATE TABLE core.machines (
+            machine_id UUID PRIMARY KEY,
+            store_id UUID NOT NULL,
+            source_machine_id TEXT,
+            machine_status TEXT NOT NULL DEFAULT 'active',
+            effective_from TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z',
+            effective_to TIMESTAMPTZ NOT NULL DEFAULT '9999-12-31 23:59:59Z',
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z'
         );
 
         CREATE TABLE core.transactions (
@@ -151,7 +167,9 @@ def _install_minimal_authoritative_schema(connection) -> None:
             window_start TIMESTAMPTZ,
             window_end TIMESTAMPTZ,
             started_at TIMESTAMPTZ NOT NULL,
-            finished_at TIMESTAMPTZ
+            finished_at TIMESTAMPTZ,
+            reference_snapshot_ids UUID[],
+            reference_snapshot_finished_at TIMESTAMPTZ
         );
 
         CREATE TABLE data_plane.canonical_lineage (
@@ -163,7 +181,21 @@ def _install_minimal_authoritative_schema(connection) -> None:
             canonical_table TEXT NOT NULL,
             canonical_id UUID NOT NULL,
             projected_at TIMESTAMPTZ NOT NULL,
+            source_version BIGINT,
+            reference_store_id UUID,
             PRIMARY KEY (source_snapshot_id, canonical_table, canonical_id)
+        );
+
+        CREATE TABLE data_plane.tombstones (
+            tenant_id UUID NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            source_version BIGINT NOT NULL,
+            run_id UUID,
+            purged_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
+            first_observed_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (tenant_id, entity_type, entity_id)
         );
 
         CREATE TABLE data_plane.quarantined_records (
@@ -248,7 +280,7 @@ def _insert_run(
             partition_complete,
             resumed_from,
             final_cursor,
-            started_at or (finished_at - timedelta(days=1) if finished_at else _at(ORIGIN, 0)),
+            started_at or finished_at or _at(ORIGIN, 0),
             finished_at,
             None if window is None else window.start,
             None if window is None else window.end,
@@ -444,12 +476,15 @@ def _seed_point_in_time_history(
     first_day = ORIGIN - timedelta(days=90)
     for offset in range(180):
         day = first_day + timedelta(days=offset)
+        # This is the date-only geographic v2 history fixture. Its simulated
+        # 23:00 receipt is not a completed, physically bounded UTC read.
         daily_runs[day] = _insert_run(
             connection,
             name=f"orders:{day.isoformat()}",
             source_kind="orders",
             partition_key=day.isoformat(),
             finished_at=_at(day, 23),
+            legacy_window=True,
         )
 
     tenant_a, prior_a, _ = _insert_store(
@@ -908,12 +943,14 @@ def _seed_forecast_history(connection) -> tuple[UUID, UUID, dict[date, UUID]]:
     daily_runs: dict[date, UUID] = {}
     for offset in range(29):
         day = FORECAST_FIRST_DAY + timedelta(days=offset)
+        closed_at = _at(day + timedelta(days=1), 0)
         daily_runs[day] = _insert_run(
             connection,
             name=f"forecast-orders:{day.isoformat()}",
             source_kind="orders",
             partition_key=day.isoformat(),
-            finished_at=_at(day, 23),
+            started_at=closed_at,
+            finished_at=closed_at + timedelta(minutes=2),
             processed_count=1,
             valid_loaded=1,
             final_cursor=f"forecast-cursor:{day.isoformat()}",
@@ -958,6 +995,630 @@ def _set_run(connection, run_id: UUID, assignment: str) -> None:
     )
 
 
+def _replace_utc_order_day_with_taipei_left(connection, day: date, run_id: UUID) -> None:
+    start = _at(day - timedelta(days=1), 16)
+    end = _at(day, 16)
+    connection.execute(
+        "UPDATE data_plane.ingestion_runs SET partition_key = %s, window_start = %s, "
+        "window_end = %s, started_at = %s, finished_at = %s WHERE run_id = %s",
+        (f"{day}@Asia/Taipei", start, end, end, end + timedelta(hours=1), run_id),
+    )
+
+
+def _insert_taipei_right(connection, day: date, finished_at: datetime) -> UUID:
+    next_day = day + timedelta(days=1)
+    key = f"{next_day}@Asia/Taipei"
+    start = _at(day, 16)
+    end = _at(next_day, 16)
+    return _insert_run(
+        connection, name=f"taipei-right:{day}", source_kind="orders", partition_key=key,
+        window=BackfillWindow(start, end, key), started_at=end, finished_at=finished_at,
+    )
+
+
+def test_postgresql_forecast_store_days_require_exact_taipei_eof_and_actual_readiness(
+    intake_blank_db,
+) -> None:
+    day = FORECAST_TARGET_DAY
+    next_day = day + timedelta(days=1)
+    start = _at(day - timedelta(days=1), 16)
+    end = _at(day, 16)
+    cutoff = _at(next_day, 0)
+    finished_at = end + timedelta(hours=2)
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, _ = _insert_store(
+            connection, tenant="taipei", store="revenue", opened_on=date(2024, 1, 1),
+        )
+        _, empty_store_id, _ = _insert_store(
+            connection, tenant="taipei", store="empty", opened_on=date(2024, 1, 1),
+        )
+        other_tenant_id, other_store_id, _ = _insert_store(
+            connection, tenant="other", store="revenue", opened_on=date(2024, 1, 1),
+        )
+        key = f"{day}@Asia/Taipei"
+        run = _insert_run(
+            connection, name="taipei-store-day", source_kind="orders", partition_key=key,
+            window=BackfillWindow(start, end, key), started_at=end, finished_at=finished_at,
+            processed_count=6, valid_loaded=6,
+        )
+        next_run = _insert_taipei_right(connection, day, cutoff + timedelta(hours=17))
+        _set_run(connection, next_run, "processed_count = 1, valid_loaded = 1")
+        runs = {start.date(): run, day: run}
+        for tenant, store, instant, amount, name, source in (
+            (tenant_id, store_id, start, 10, "start-at-midnight", runs),
+            (tenant_id, store_id, end - timedelta(hours=1), 20, "before-midnight", runs),
+            (tenant_id, store_id, end, 100, "next-day-at-midnight", {day: next_run}),
+            (other_tenant_id, other_store_id, start, 500, "other-tenant", runs),
+            (tenant_id, empty_store_id, start, 99, "non-revenue-only", runs),
+            (tenant_id, store_id, start, 999, "voided-with-lineage", runs),
+        ):
+            _insert_transaction(
+                connection, tenant_id=tenant, store_id=store, name=name,
+                event_time=instant, amount=amount, daily_runs=source,
+            )
+        _insert_lineage(
+            connection, name="before-midnight-correction", run_id=run, tenant_id=tenant_id,
+            table="core.transactions", entity_id=_id("transaction:before-midnight"),
+            projected_at=finished_at,
+        )
+        connection.execute(
+            """
+            UPDATE core.transactions SET transaction_status = 'voided'
+            WHERE store_id = %s OR transaction_id = %s
+            """,
+            (empty_store_id, _id("transaction:voided-with-lineage")),
+        )
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+
+        def eligible_at(latest: datetime, tenant: UUID = tenant_id, store: UUID = store_id):
+            return _rows_as_dicts(
+                connection,
+                """
+                SELECT business_date, window_start, window_end, orders_ready_at,
+                       daily_net_revenue, transaction_count, source_snapshot_ids
+                FROM model_ready.forecast_store_days
+                WHERE calendar_timezone = 'Asia/Taipei' AND tenant_id = %s AND store_id = %s
+                  AND business_date >= %s AND business_date < %s AND orders_ready_at < %s
+                """,
+                (tenant, store, day, next_day, latest),
+            )
+
+        (actual,) = eligible_at(cutoff)
+        assert actual == {
+            "business_date": day,
+            "window_start": start,
+            "window_end": end,
+            "orders_ready_at": finished_at,
+            "daily_net_revenue": 30.0,
+            "transaction_count": 2,
+            "source_snapshot_ids": sorted(
+                str(_id(f"snapshot:{name}"))
+                for name in (
+                    "start-at-midnight", "before-midnight",
+                    "before-midnight-correction", "voided-with-lineage",
+                )
+            ),
+        }
+        assert eligible_at(finished_at) == []
+        assert eligible_at(cutoff, other_tenant_id, store_id) == []
+        assert eligible_at(cutoff, tenant_id, empty_store_id) == []
+        (other,) = eligible_at(cutoff, other_tenant_id, other_store_id)
+        assert other["daily_net_revenue"] == 500.0
+
+        with connection.transaction(force_rollback=True):
+            _set_run(connection, run, "started_at = window_end - interval '1 microsecond'")
+            assert eligible_at(cutoff) == []
+        with connection.transaction(force_rollback=True):
+            _set_run(connection, run, "window_start = window_start + interval '1 microsecond'")
+            assert eligible_at(cutoff) == []
+        with connection.transaction(force_rollback=True):
+            _set_run(connection, run, "finished_at = window_end + interval '9 hours'")
+            assert eligible_at(cutoff) == []
+        with connection.transaction(force_rollback=True):
+            _insert_quarantine(
+                connection, name="taipei-order-update", source_id="before-midnight",
+                run_id=next_run, partition_key=f"{next_day}@Asia/Taipei",
+                quarantined_at=cutoff + timedelta(hours=17),
+            )
+            assert eligible_at(cutoff) == []
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                """
+                DELETE FROM data_plane.canonical_lineage
+                WHERE canonical_table = 'core.transactions' AND tenant_id = %s AND run_id = %s
+                """,
+                (tenant_id, run),
+            )
+            assert eligible_at(cutoff) == []
+            assert connection.execute(
+                """
+                SELECT source_snapshot_ids, lineage_complete, orders_ready_at,
+                       daily_net_revenue, transaction_count
+                FROM model_ready.forecast_store_days
+                WHERE calendar_timezone = 'Asia/Taipei' AND tenant_id = %s
+                  AND store_id = %s AND business_date = %s
+                """,
+                (tenant_id, store_id, day),
+            ).fetchone() == (None, False, None, 30.0, 2)
+
+
+
+def test_postgresql_forecast_reference_requires_latest_exact_scoped_snapshots(
+    intake_blank_db,
+) -> None:
+    day = FORECAST_TARGET_DAY
+    start, end = _at(day - timedelta(days=1), 16), _at(day, 16)
+    cutoff = _at(day + timedelta(days=1), 0)
+    place_finished = end + timedelta(hours=2)
+    device_finished = end + timedelta(hours=3)
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant, store, _ = _insert_store(
+            connection, tenant="reference", store="owned", opened_on=date(2024, 1, 1),
+        )
+        _, sibling, _ = _insert_store(
+            connection, tenant="reference", store="sibling", opened_on=date(2024, 1, 1),
+        )
+        foreign_tenant, _, _ = _insert_store(
+            connection, tenant="foreign", store="foreign", opened_on=date(2024, 1, 1),
+        )
+        place_source = "reference:owned:core.stores"
+        place_snapshot = _id(f"snapshot:{place_source}")
+        connection.execute(
+            "UPDATE core.stores SET source_store_id = %s WHERE store_id = %s",
+            (place_source, store),
+        )
+        old_device = _insert_run(
+            connection, name="old-reference-device", source_kind="device",
+            partition_key=(day - timedelta(days=1)).isoformat(), finished_at=start,
+        )
+        machines = {name: _id(f"machine:{name}") for name in ("washer", "dryer")}
+        device_snapshots = [_id(f"snapshot:{name}") for name in machines]
+        for name, machine_id in machines.items():
+            connection.execute(
+                "INSERT INTO core.machines (machine_id, store_id, source_machine_id) VALUES (%s, %s, %s)",
+                (machine_id, store, name),
+            )
+            _insert_lineage(
+                connection, name=name, run_id=old_device, tenant_id=tenant,
+                table="core.machines", entity_id=machine_id, projected_at=start,
+            )
+            connection.execute(
+                """
+                UPDATE data_plane.canonical_lineage SET reference_store_id = %s, source_version = 1
+                WHERE canonical_table = 'core.machines' AND canonical_id = %s
+                """,
+                (store, machine_id),
+            )
+
+        place_run = _insert_run(
+            connection, name="today-place", source_kind="place", partition_key=day.isoformat(),
+            started_at=end + timedelta(hours=1), finished_at=place_finished, processed_count=1,
+            valid_loaded=1,
+        )
+        device_run = _insert_run(
+            connection, name="today-device", source_kind="device", partition_key=day.isoformat(),
+            started_at=place_finished, finished_at=device_finished, processed_count=2,
+            valid_loaded=2,
+        )
+        for run, snapshots in ((place_run, [place_snapshot]), (device_run, device_snapshots)):
+            connection.execute(
+                """
+                UPDATE data_plane.ingestion_runs
+                SET reference_snapshot_ids = %s, reference_snapshot_finished_at = finished_at
+                WHERE run_id = %s
+                """,
+                (snapshots, run),
+            )
+        order_key = f"{day}@Asia/Taipei"
+        order_run = _insert_run(
+            connection, name="reference-test-order", source_kind="orders", partition_key=order_key,
+            window=BackfillWindow(start, end, order_key), started_at=end,
+            finished_at=end + timedelta(hours=1), processed_count=1, valid_loaded=1,
+        )
+        _insert_transaction(
+            connection, tenant_id=tenant, store_id=store, name="reference-test-revenue",
+            event_time=_at(day, 8), amount=90, daily_runs={day: order_run},
+        )
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+
+        def admitted(at: datetime = cutoff, for_tenant: UUID = tenant):
+            return connection.execute(
+                """
+                SELECT revenue.daily_net_revenue, refs.place_run_id, refs.device_run_id,
+                       refs.reference_ready_at, refs.reference_snapshot_ids
+                FROM model_ready.forecast_store_days AS revenue
+                INNER JOIN model_ready.forecast_reference_days AS refs
+                    USING (tenant_id, store_id, business_date)
+                WHERE revenue.calendar_timezone = 'Asia/Taipei'
+                  AND revenue.tenant_id = %s AND revenue.store_id = %s AND revenue.business_date = %s
+                  AND revenue.orders_ready_at < %s
+                  AND refs.reference_ready_at < %s AND %s < refs.reference_effective_until
+                """,
+                (for_tenant, store, day, at, at, at),
+            ).fetchone()
+
+        assert admitted() == (
+            90.0, place_run, device_run, device_finished,
+            sorted(str(snapshot) for snapshot in [place_snapshot, *device_snapshots]),
+        )
+        assert admitted(device_finished) is None
+        assert admitted(for_tenant=foreign_tenant) is None
+        for assignment in (
+            "reference_snapshot_ids = NULL",
+            "reference_snapshot_ids = reference_snapshot_ids[1:1]",
+            "reference_snapshot_finished_at = NULL",
+            "finished_at = finished_at + interval '1 microsecond'",
+            "resumed_from = 'old-cursor'",
+            "quarantined_count = 1",
+            "source_database = 'different-source'",
+            "partition_key = '2025-01-01'",
+        ):
+            with connection.transaction(force_rollback=True):
+                _set_run(connection, device_run, assignment)
+                assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            _insert_run(
+                connection, name="other-day-newer-partial", source_kind="device",
+                partition_key="2024-01-01", started_at=device_finished + timedelta(minutes=1),
+                finished_at=None, status="RUNNING",
+            )
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            _insert_run(
+                connection, name="overlapping-unsettled", source_kind="device",
+                partition_key="2024-01-01", started_at=place_finished - timedelta(minutes=1),
+                finished_at=None, status="RUNNING",
+            )
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            # A rolling old begin_run can reopen an old row while retaining
+            # its previous finished_at, so RUNNING is unbounded in any case.
+            _set_run(connection, old_device, "status = 'RUNNING'")
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET started_at = %s WHERE run_id = %s",
+                (end - timedelta(microseconds=1), device_run),
+            )
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE core.machines SET store_id = %s WHERE machine_id = %s",
+                (sibling, machines["washer"]),
+            )
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE core.machines SET updated_at = %s WHERE machine_id = %s",
+                (cutoff, machines["washer"]),
+            )
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                """
+                UPDATE data_plane.canonical_lineage SET reference_store_id = NULL
+                WHERE canonical_table = 'core.machines' AND canonical_id = %s
+                """,
+                (machines["washer"],),
+            )
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE core.machines SET effective_to = %s WHERE machine_id = %s",
+                (cutoff, machines["washer"]),
+            )
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            _insert_quarantine(
+                connection, name="device-correction", source_id="washer", run_id=device_run,
+                partition_key=day.isoformat(), quarantined_at=cutoff, source_kind="device",
+            )
+            assert admitted() is None
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "INSERT INTO data_plane.tombstones (tenant_id, entity_type, entity_id, source_version) "
+                "VALUES (%s, 'device', 'washer', 1)",
+                (tenant,),
+            )
+            assert admitted() is None
+
+
+
+def test_postgresql_forecast_utc_day_can_use_adjacent_taipei_order_windows(intake_blank_db) -> None:
+    day = FORECAST_TARGET_DAY
+    eof = _at(day + timedelta(days=1), 18)
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, runs = _seed_forecast_history(connection)
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+        baseline = _forecast_rows(connection, tenant_id, store_id)[day]
+        assert baseline["is_training_eligible"] is True
+
+        _replace_utc_order_day_with_taipei_left(connection, day, runs[day])
+        assert _forecast_target(connection, tenant_id, store_id) == (False, "SOURCE_RUN_NOT_COMPLETE")
+        right = _insert_taipei_right(connection, day, eof)
+        with connection.transaction(force_rollback=True):
+            _set_run(connection, right, "window_start = window_start + interval '1 microsecond'")
+            assert _forecast_target(connection, tenant_id, store_id) == (False, "SOURCE_RUN_NOT_COMPLETE")
+        with connection.transaction(force_rollback=True):
+            _set_run(connection, right, "source_database = 'another_source'")
+            assert _forecast_target(connection, tenant_id, store_id) == (False, "SOURCE_RUN_NOT_COMPLETE")
+
+        recovered = _forecast_rows(connection, tenant_id, store_id)[day]
+        assert recovered["is_training_eligible"] is True
+        assert recovered["label_maturity_time"] == eof
+        assert recovered["daily_net_revenue"] == baseline["daily_net_revenue"]
+        assert recovered["source_snapshot_ids"] == baseline["source_snapshot_ids"]
+
+
+def test_postgresql_geographic_utc_labels_use_adjacent_taipei_order_windows(intake_blank_db) -> None:
+    day = ORIGIN + timedelta(days=2)
+    eof = _at(ORIGIN + timedelta(days=91), 2)
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, _, _, runs = _seed_point_in_time_history(connection)
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+
+        def geo_rows():
+            return (
+                connection.execute(
+                    "SELECT is_training_eligible, feature_cutoff_time, label_maturity_time, label_run_ids "
+                    "FROM model_ready.candidate_site_view WHERE tenant_id = %s AND store_id = %s",
+                    (tenant_id, store_id),
+                ).fetchone(),
+                connection.execute(
+                    "SELECT is_training_eligible, feature_cutoff_time, label_maturity_time, label_run_ids "
+                    "FROM model_ready.heatzone_training_view "
+                    "WHERE tenant_id = %s AND h3_index = %s AND origin_date = %s",
+                    (tenant_id, H3_INDEX, ORIGIN),
+                ).fetchone(),
+            )
+
+        for eligible, cutoff, _, _ in geo_rows():
+            assert eligible is True
+            assert cutoff == _at(ORIGIN, 0)
+        with connection.transaction(force_rollback=True):
+            # A date-only legacy witness cannot cover over an observed but
+            # premature modern EOF. A real closed UTC read settles both.
+            modern = _insert_run(
+                connection, name="geo-modern-utc-eof", source_kind="orders",
+                partition_key=day.isoformat(), finished_at=_at(day, 23),
+            )
+            assert all(row[0] is False for row in geo_rows())
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET started_at = %s, finished_at = %s WHERE run_id = %s",
+                (_at(day + timedelta(days=1), 1), eof, modern),
+            )
+            for eligible, cutoff, maturity, labels in geo_rows():
+                assert eligible is True
+                assert cutoff == _at(ORIGIN, 0)
+                assert maturity == eof
+                assert str(modern) in labels
+                assert str(runs[day]) not in labels
+
+        _replace_utc_order_day_with_taipei_left(connection, day, runs[day])
+        assert all(row[0] is False for row in geo_rows())
+        with connection.transaction(force_rollback=True):
+            # A date-shaped scheduling key does not make the shifted bounds UTC.
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET partition_key = %s WHERE run_id = %s",
+                (day.isoformat(), runs[day]),
+            )
+            assert all(row[0] is False for row in geo_rows())
+        right = _insert_taipei_right(connection, day, eof)
+        # The Taipei windows touch the previous and next UTC days as well.
+        # Those neighbors need affirmative UTC coverage beyond their old labels.
+        for neighbor in (day - timedelta(days=1), day + timedelta(days=1)):
+            _insert_run(
+                connection, name=f"geo-settle-legacy-neighbor:{neighbor}", source_kind="orders",
+                partition_key=neighbor.isoformat(), finished_at=_at(neighbor + timedelta(days=1), 1),
+            )
+        with connection.transaction(force_rollback=True):
+            _set_run(connection, right, "window_start = window_start + interval '1 microsecond'")
+            assert all(row[0] is False for row in geo_rows())
+        with connection.transaction(force_rollback=True):
+            key = f"{day}__{day}"
+            _insert_run(
+                connection, name="taipei-pair-unsettled-overlap", source_kind="orders", partition_key=key,
+                window=BackfillWindow(_at(day, 10), _at(day, 12), key),
+                finished_at=eof + timedelta(hours=1), partition_complete=False,
+            )
+            assert all(row[0] is False for row in geo_rows())
+        for eligible, cutoff, maturity, labels in geo_rows():
+            assert eligible is True
+            assert cutoff == _at(ORIGIN, 0)
+            assert maturity == eof
+            assert {str(runs[day]), str(right)} <= set(labels)
+
+        # The pair for the day immediately before the UTC origin is complete
+        # today, but its right-hand EOF was unavailable at the original cutoff.
+        prior = ORIGIN - timedelta(days=1)
+        _replace_utc_order_day_with_taipei_left(connection, prior, runs[prior])
+        _insert_taipei_right(connection, prior, _at(ORIGIN, 18))
+        site, heat = geo_rows()
+        assert site[0] is False
+        assert heat is None
+
+        # Once the origin date itself has an actual UTC proof, HeatZone can
+        # emit the row, but the prior pair was still unavailable at midnight.
+        _insert_run(
+            connection, name="geo-settle-legacy-origin", source_kind="orders",
+            partition_key=ORIGIN.isoformat(), finished_at=_at(ORIGIN + timedelta(days=1), 1),
+        )
+        for eligible, cutoff, _, _ in geo_rows():
+            assert eligible is False
+            assert cutoff == _at(ORIGIN, 0)
+
+
+@pytest.mark.parametrize("old_proof", ("open-eof", "missing-root", "open-root"))
+def test_postgresql_forecast_eof_requires_a_closed_root(intake_blank_db, old_proof) -> None:
+    day = FORECAST_TARGET_DAY
+    window_end = _at(day + timedelta(days=1), 0)
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, runs = _seed_forecast_history(connection)
+        fixture_run = runs[day]
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+        assert _forecast_target(connection, tenant_id, store_id) == (True, None)
+
+        if old_proof in ("open-eof", "open-root"):
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET started_at = %s, partition_complete = %s WHERE run_id = %s",
+                (window_end - timedelta(seconds=1), old_proof == "open-eof", fixture_run),
+            )
+        if old_proof == "missing-root":
+            _set_run(connection, fixture_run, "resumed_from = 'unproven-order-cursor'")
+        if old_proof == "open-root":
+            _insert_run(
+                connection, name="historical-resume-after-open", source_kind="orders",
+                partition_key=day.isoformat(), resumed_from=f"forecast-cursor:{day}",
+                finished_at=window_end + timedelta(hours=1),
+            )
+        assert _forecast_target(connection, tenant_id, store_id) == (False, "SOURCE_RUN_NOT_COMPLETE")
+
+        # A real closed-window reread can settle the former runs without
+        # changing original lineage or declaring their old EOF authoritative.
+        recovered_at = window_end + timedelta(hours=2)
+        _insert_run(
+            connection, name="closed-forecast-reread", source_kind="orders",
+            partition_key=day.isoformat(), finished_at=recovered_at,
+        )
+        recovered = _forecast_rows(connection, tenant_id, store_id)[day]
+        assert recovered["is_training_eligible"] is True
+        assert recovered["label_maturity_time"] == recovered_at
+        assert connection.execute(
+            "SELECT count(*) FROM data_plane.canonical_lineage WHERE run_id = %s", (fixture_run,),
+        ).fetchone() == (1,)
+
+
+def test_postgresql_forecast_overlapping_premature_eof_waits_for_recovery(intake_blank_db) -> None:
+    day = FORECAST_TARGET_DAY
+    full_day_end = _at(day + timedelta(days=1), 0)
+    window = BackfillWindow(_at(day, 3), _at(day, 8), f"{day}__{day}")
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, _ = _seed_forecast_history(connection)
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+        _insert_run(
+            connection, name="historical-open-overlap", source_kind="orders",
+            partition_key=window.partition_key, window=window,
+            started_at=window.end - timedelta(minutes=1),
+            finished_at=full_day_end + timedelta(hours=1),
+        )
+        assert _forecast_target(connection, tenant_id, store_id) == (False, "SOURCE_RUN_NOT_COMPLETE")
+
+        recovered_at = full_day_end + timedelta(hours=2)
+        _insert_run(
+            connection, name="recovered-overlap", source_kind="orders",
+            partition_key=window.partition_key, window=window, finished_at=recovered_at,
+        )
+        recovered = _forecast_rows(connection, tenant_id, store_id)[day]
+        assert recovered["is_training_eligible"] is True
+        assert recovered["label_maturity_time"] == recovered_at
+
+
+def test_postgresql_forecast_overlap_requires_independently_settled_eof(intake_blank_db) -> None:
+    day = FORECAST_TARGET_DAY
+    legacy_day = day + timedelta(days=2)
+    subwindow = BackfillWindow(_at(day, 3), _at(day, 8), legacy_day.isoformat())
+    covering_end = _at(legacy_day + timedelta(days=1), 0)
+    covering_window = BackfillWindow(subwindow.start, covering_end, f"{day}__{covering_end.date()}")
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, _ = _seed_forecast_history(connection)
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+        _insert_run(
+            connection, name="historical-overlap-before-legacy", source_kind="orders",
+            partition_key=subwindow.partition_key, window=subwindow,
+            finished_at=_at(day + timedelta(days=1), 1),
+        )
+        # Same key with no physical bounds is unresolved in the subwindow's
+        # proof. Its apparent date is outside the event day it could affect.
+        _insert_run(
+            connection, name="historical-overlap-legacy", source_kind="orders",
+            partition_key=subwindow.partition_key, legacy_window=True,
+            finished_at=covering_end + timedelta(hours=1),
+        )
+        assert _forecast_target(connection, tenant_id, store_id) == (False, "SOURCE_RUN_NOT_COMPLETE")
+
+        recovered_at = covering_end + timedelta(hours=2)
+        _insert_run(
+            connection, name="closed-covering-reread", source_kind="orders",
+            partition_key=covering_window.partition_key, window=covering_window,
+            finished_at=recovered_at,
+        )
+        recovered = _forecast_rows(connection, tenant_id, store_id)[day]
+        assert recovered["is_training_eligible"] is True
+        assert recovered["label_maturity_time"] == recovered_at
+
+
+@pytest.mark.parametrize("legacy_status", ("SUCCEEDED", "FAILED"))
+def test_postgresql_forecast_legacy_coverage_includes_start_midnight(intake_blank_db, legacy_status) -> None:
+    day = FORECAST_TARGET_DAY
+    window_end = _at(day + timedelta(days=1), 0)
+    afternoon = BackfillWindow(_at(day, 12), window_end, f"{day}__{window_end.date()}")
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, _ = _seed_forecast_history(connection)
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+        _insert_run(
+            connection, name="legacy-unknown-start", source_kind="orders", partition_key=f"{day}__{day}",
+            legacy_window=True, partition_complete=False, status=legacy_status,
+            reconciled=legacy_status == "SUCCEEDED", finished_at=window_end + timedelta(hours=1),
+        )
+        _insert_run(
+            connection, name="afternoon-cannot-cover-legacy", source_kind="orders",
+            partition_key=afternoon.partition_key, window=afternoon,
+            finished_at=window_end + timedelta(hours=2),
+        )
+        assert _forecast_target(connection, tenant_id, store_id) == (False, "SOURCE_RUN_NOT_COMPLETE")
+
+        covered_at = window_end + timedelta(hours=3)
+        _insert_run(
+            connection, name="midnight-covering-reread", source_kind="orders", partition_key=day.isoformat(),
+            finished_at=covered_at,
+        )
+        recovered = _forecast_rows(connection, tenant_id, store_id)[day]
+        assert recovered["is_training_eligible"] is True
+        assert recovered["label_maturity_time"] == covered_at
+
+
+def test_postgresql_forecast_only_settles_segments_on_a_rooted_eof_path(intake_blank_db) -> None:
+    day = FORECAST_TARGET_DAY
+    window_end = _at(day + timedelta(days=1), 0)
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_id, store_id, _ = _seed_forecast_history(connection)
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+        _insert_run(
+            connection, name="forecast-rooted-prefix", source_kind="orders",
+            partition_key=day.isoformat(), final_cursor="shared-end", partition_complete=False,
+            finished_at=window_end + timedelta(hours=1),
+        )
+        _insert_run(
+            connection, name="forecast-rootless-side-branch", source_kind="orders",
+            partition_key=day.isoformat(), resumed_from="unproven-prefix", final_cursor="shared-end",
+            partition_complete=False, finished_at=window_end + timedelta(hours=2),
+        )
+        _insert_run(
+            connection, name="forecast-rooted-eof-with-side-branch", source_kind="orders",
+            partition_key=day.isoformat(), resumed_from="shared-end",
+            finished_at=window_end + timedelta(hours=3),
+        )
+        assert _forecast_target(connection, tenant_id, store_id) == (False, "SOURCE_RUN_NOT_COMPLETE")
+
+        recovered_at = window_end + timedelta(hours=4)
+        _insert_run(
+            connection, name="forecast-fresh-after-side-branch", source_kind="orders",
+            partition_key=day.isoformat(), finished_at=recovered_at,
+        )
+        recovered = _forecast_rows(connection, tenant_id, store_id)[day]
+        assert recovered["is_training_eligible"] is True
+        assert recovered["label_maturity_time"] == recovered_at
+
+
 def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partitions(
     intake_blank_db,
 ) -> None:
@@ -1000,7 +1661,7 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
         assert target["daily_net_revenue"] == pytest.approx(128.0)
         assert target["label_maturity_time"] == _at(
             FORECAST_TARGET_DAY + timedelta(days=1), 0
-        )
+        ) + timedelta(minutes=2)
         assert len(target["source_snapshot_ids"]) == 29
         assert [day for day, row in baseline.items() if row["is_training_eligible"]] == [
             FORECAST_TARGET_DAY
@@ -1447,6 +2108,7 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
             # Other source kinds leave the proof intact. An earlier bounded
             # same-day chunk needs a matching cursor suffix to R0; another
             # orders extraction date alone cannot prove an unrelated tail.
+            earlier_chunk_end = _at(day + timedelta(days=1), 0) + timedelta(minutes=1)
             unrelated_chunks = (
                 ("transaction", day.isoformat(), cross_chunk_at),
                 ("orders", (FORECAST_TARGET_DAY + timedelta(days=1)).isoformat(), cross_chunk_at),
@@ -1456,7 +2118,7 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
                     f"{(FORECAST_FIRST_DAY - timedelta(days=1)).isoformat()}",
                     cross_chunk_at,
                 ),
-                ("orders", day.isoformat(), _at(day, 22)),
+                ("orders", day.isoformat(), earlier_chunk_end),
             )
             for index, (source_kind, partition_key, finished_at) in enumerate(
                 unrelated_chunks
@@ -1480,7 +2142,7 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
                         connection.execute(
                             "UPDATE data_plane.ingestion_runs SET resumed_from = %s, "
                             "started_at = %s WHERE run_id = %s",
-                            ("earlier-chunk-cursor", _at(day, 22) + timedelta(minutes=1), run),
+                            ("earlier-chunk-cursor", earlier_chunk_end + timedelta(seconds=1), run),
                         )
                     (unrelated_chunk_row,) = source.load(spec, bounds).rows
                     assert unrelated_chunk_row["label_maturity_time"] == (
@@ -2227,8 +2889,9 @@ def test_postgresql_forecast_unread_update_scope_requires_exact_settlement(
         _at(FORECAST_FIRST_DAY, 0), _at(FORECAST_TARGET_DAY + timedelta(days=1), 0), 10,
     )
     update_day = FORECAST_TARGET_DAY + timedelta(days=3)
-    start, partial_end = _at(update_day, 4), _at(update_day, 5)
-    eof_start, eof_end = _at(update_day, 9), _at(update_day, 10)
+    read_day = update_day + timedelta(days=1)
+    start, partial_end = _at(read_day, 4), _at(read_day, 5)
+    eof_start, eof_end = _at(read_day, 9), _at(read_day, 10)
     cursor_a, cursor_b = "000000000000000000000001", "000000000000000000000002"
     with intake_blank_db.connect() as connection:
         _install_minimal_authoritative_schema(connection)
@@ -2257,7 +2920,7 @@ def test_postgresql_forecast_unread_update_scope_requires_exact_settlement(
         )
         _insert_transaction(
             connection, tenant_id=other_id, store_id=other_store, name="unread-prefix-order",
-            event_time=start, amount=11, daily_runs={update_day: partial},
+            event_time=_at(update_day, 4), amount=11, daily_runs={update_day: partial},
         )
 
         def assert_refused(reason: str = "SOURCE_RUN_NOT_COMPLETE") -> None:
@@ -2283,12 +2946,15 @@ def test_postgresql_forecast_unread_update_scope_requires_exact_settlement(
             assert_refused("PRIOR_SOURCE_NOT_COMPLETE")
         # Neither the event-day's old checkpoint EOF nor arbitrary source/day
         # completion can settle U. Wrong-cursor same-U EOF is refused too.
-        for index, (kind, key, cursor, finished) in enumerate((
-            ("orders", day.isoformat(), cursor_a, eof_end),
-            ("orders", (update_day + timedelta(days=1)).isoformat(), cursor_a, eof_end),
-            ("trade", update_day.isoformat(), cursor_a, eof_end),
-            ("orders", update_day.isoformat(), "wrong-cursor", eof_end),
-            ("orders", update_day.isoformat(), cursor_a, start - timedelta(seconds=1)),
+        unknown_scope = "SOURCE_RUN_NOT_COMPLETE"
+        event_day_incomplete = unknown_scope if day == FORECAST_TARGET_DAY else "PRIOR_SOURCE_NOT_COMPLETE"
+        for index, (kind, key, cursor, finished, reason) in enumerate((
+            ("orders", day.isoformat(), f"forecast-cursor:{day}", eof_end, unknown_scope),
+            ("orders", day.isoformat(), cursor_a, eof_end, event_day_incomplete),
+            ("orders", read_day.isoformat(), None, eof_end + timedelta(days=1), unknown_scope),
+            ("trade", update_day.isoformat(), cursor_a, eof_end, unknown_scope),
+            ("orders", update_day.isoformat(), "wrong-cursor", eof_end, unknown_scope),
+            ("orders", update_day.isoformat(), cursor_a, start - timedelta(seconds=1), unknown_scope),
         )):
             with connection.transaction(force_rollback=True):
                 _insert_run(
@@ -2296,7 +2962,7 @@ def test_postgresql_forecast_unread_update_scope_requires_exact_settlement(
                     partition_key=key, resumed_from=cursor, final_cursor=cursor,
                     started_at=finished - timedelta(minutes=1), finished_at=finished,
                 )
-                assert_refused()
+                assert_refused(reason)
 
         eof = _insert_run(
             connection, name="unread-real-eof", source_kind="orders",
@@ -2311,7 +2977,7 @@ def test_postgresql_forecast_unread_update_scope_requires_exact_settlement(
         if tail == "unrelated":
             _insert_transaction(
                 connection, tenant_id=other_id, store_id=other_store, name="unread-other-tail",
-                event_time=eof_start, amount=19, daily_runs={update_day: eof},
+                event_time=_at(update_day, 9), amount=19, daily_runs={update_day: eof},
             )
         elif tail in ("increase", "exit"):
             txn_name = f"forecast:{day.isoformat()}"
@@ -2445,11 +3111,12 @@ def test_postgresql_forecast_corrections_require_the_actual_source_partition_eof
             _at(update_day, 4), _at(update_day, 12), partition_days=1, max_partitions=1,
         )
         update_key = window.partition_key
-    start = _at(update_day, 4)
-    partial_end = _at(update_day, 6)
-    event_eof_end = _at(update_day, 8)
-    eof_start = _at(update_day, 9)
-    eof_end = _at(update_day, 10)
+    read_day = update_day + timedelta(days=1)
+    start = _at(read_day, 4)
+    partial_end = _at(read_day, 6)
+    event_eof_end = _at(read_day, 8)
+    eof_start = _at(read_day, 9)
+    eof_end = _at(read_day, 10)
     cursor_a, cursor_b = "000000000000000000000001", "000000000000000000000002"
     reason = (
         "SOURCE_RUN_NOT_COMPLETE" if day == FORECAST_TARGET_DAY
@@ -2535,7 +3202,7 @@ def test_postgresql_forecast_corrections_require_the_actual_source_partition_eof
         _insert_run(
             connection, name=f"correction-event-day-empty-eof:{day}", source_kind="orders",
             partition_key=day.isoformat(), resumed_from=cursor_b, final_cursor=cursor_b,
-            started_at=_at(update_day, 7), finished_at=event_eof_end,
+            started_at=_at(read_day, 7), finished_at=event_eof_end,
         )
         assert connection.execute(
             "SELECT count(*) FROM data_plane.quarantined_records"
@@ -3235,6 +3902,7 @@ def test_postgresql_forecast_view_refuses_unresolved_later_update_quarantine(
         ).encode()
     ).hexdigest()
     update_day = FORECAST_TARGET_DAY + timedelta(days=3)
+    read_day = update_day + timedelta(days=1)
 
     with intake_blank_db.connect() as connection:
         _install_minimal_authoritative_schema(connection)
@@ -3292,14 +3960,14 @@ def test_postgresql_forecast_view_refuses_unresolved_later_update_quarantine(
                     source_id=order_id,
                     run_id=failed_update_run,
                     partition_key=update_day.isoformat(),
-                    quarantined_at=_at(update_day, 4),
+                    quarantined_at=_at(read_day, 4),
                 )
                 _insert_run(
                     connection,
                     name=f"forecast-later-update-eof:{day.isoformat()}",
                     source_kind="orders",
                     partition_key=update_day.isoformat(),
-                    finished_at=_at(update_day, 6),
+                    finished_at=_at(read_day, 6),
                 )
                 assert_target_refused(reason)
 
@@ -3313,7 +3981,7 @@ def test_postgresql_forecast_view_refuses_unresolved_later_update_quarantine(
                     WHERE source_snapshot_id = %s
                     """,
                     (
-                        _at(update_day, 8),
+                        _at(read_day, 8),
                         _id(f"quarantine-snapshot:later-update:{day.isoformat()}"),
                     ),
                 )
@@ -3396,17 +4064,17 @@ def test_postgresql_forecast_view_refuses_unresolved_later_update_quarantine(
             with connection.transaction(force_rollback=True):
                 completed = _insert_run(
                     connection, name=f"forecast-accounted-update:{day}", source_kind="orders",
-                    partition_key=update_day.isoformat(), finished_at=_at(update_day, 6),
+                    partition_key=update_day.isoformat(), finished_at=_at(read_day, 6),
                 )
                 _insert_quarantine(
                     connection, name=f"accounted-quarantine:{day}", source_id=order_id,
                     run_id=completed, partition_key=update_day.isoformat(),
-                    quarantined_at=_at(update_day, 4),
+                    quarantined_at=_at(read_day, 4),
                 )
                 assert_target_refused(reason)
                 connection.execute(
                     "UPDATE data_plane.quarantined_records SET resolved_at = %s "
-                    "WHERE run_id = %s", (_at(update_day, 8), completed),
+                    "WHERE run_id = %s", (_at(read_day, 8), completed),
                 )
                 assert_target_admitted()
 

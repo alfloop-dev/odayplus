@@ -156,7 +156,7 @@ test("Today queue selection opens the queue target workspace, entity, and tab", 
   await page.goto("/operator");
   await expect(page.getByTestId("operator-today-workspace")).toBeVisible();
 
-  await page.getByTestId("operator-today-queue").getByRole("button", { name: /ISS-1021/ }).click();
+  await page.getByTestId("operator-today-queue").locator('[data-today-item-id="ISS-1021"]').click();
 
   await expect(page).toHaveURL(/\/operator\?ws=store&entity=ISS-1021&tab=assign/);
   const storeWorkspace = page.locator('[data-screen-label="Store Ops 門市營運"]');

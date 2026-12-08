@@ -1,11 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from apps.data_platform.config import DataPlaneConfig
-from apps.data_platform.contracts import BackfillWindow, SourceEnvelope, SourceKind
+from apps.data_platform.contracts import (
+    REFERENCE_SNAPSHOT_SOURCE_KINDS,
+    BackfillWindow,
+    SourceEnvelope,
+    SourceKind,
+)
 from apps.data_platform.identifiers import snapshot_id_for_content
 from apps.data_platform.serialization import json_safe, parse_datetime, sha256_json
 
@@ -266,6 +272,9 @@ class MongoCollection(Protocol):
 
 
 class MongoDatabase(Protocol):
+    @property
+    def client(self) -> Any: ...
+
     def __getitem__(self, name: str) -> MongoCollection: ...
 
 
@@ -334,7 +343,7 @@ class MongoSource:
     ) -> None:
         config.validate()
         self._config = config
-        self._database = database or self._connect(config)
+        self._database = self._connect(config) if database is None else database
 
     @staticmethod
     def _connect(config: DataPlaneConfig) -> MongoDatabase:
@@ -407,32 +416,39 @@ class MongoSource:
         run_id: str,
         resume_after: str | None,
         limit: int,
-    ) -> Iterator[SourceEnvelope]:
+    ) -> Generator[SourceEnvelope, None, None]:
         # The runner may request one extra row as a non-projected sentinel to
         # prove that a partition was not truncated at the processing bound.
         if limit <= 0 or limit > self._config.max_records_per_run + 1:
             raise ValueError("limit is outside the configured production bound")
         collection = self._database[kind.value]
         query = self._window_query(kind, window, resume_after)
-        cursor = (
-            collection.find(
-                query,
-                SOURCE_PROJECTIONS[kind],
-                no_cursor_timeout=False,
-                allow_disk_use=True,
+        # Only a whole collection scan can seal reference membership. Keep its
+        # cursor on one majority-committed snapshot across every batch and EOF.
+        needs_snapshot = kind in REFERENCE_SNAPSHOT_SOURCE_KINDS and resume_after is None
+        session_scope = self._database.client.start_session(snapshot=True) if needs_snapshot else nullcontext()
+        with session_scope as session:
+            cursor = (
+                collection.find(
+                    query,
+                    SOURCE_PROJECTIONS[kind],
+                    no_cursor_timeout=False,
+                    allow_disk_use=True,
+                    session=session,
+                )
+                .sort("_id", 1)
+                .limit(limit)
+                .batch_size(self._config.batch_size)
             )
-            .sort("_id", 1)
-            .limit(limit)
-            .batch_size(self._config.batch_size)
-        )
-        observed_at = datetime.now(UTC)
-        for document in cursor:
-            yield envelope_for_document(
-                kind,
-                document,
-                run_id=run_id,
-                observed_at=observed_at,
-            )
+            observed_at = datetime.now(UTC)
+            with closing(cursor):
+                for document in cursor:
+                    yield envelope_for_document(
+                        kind,
+                        document,
+                        run_id=run_id,
+                        observed_at=observed_at,
+                    )
 
     def count(self, kind: SourceKind, window: BackfillWindow) -> int:
         return int(

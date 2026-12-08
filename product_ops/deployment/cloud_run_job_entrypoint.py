@@ -185,6 +185,30 @@ def _verify_runtime_schema(database_url: str, outcome: TransactionOutcome) -> No
         engine.close()
 
 
+def _install_model_ready_schema(database_url: str, outcome: TransactionOutcome) -> str:
+    from apps.data_platform.schema import install_control_schema
+    from product_ops.modeling.install_views import ModelReadyViewInstaller
+    from shared.infrastructure.persistence.postgresql import (
+        PostgresEngine,
+        expected_session_target,
+        verify_session_target,
+    )
+
+    if expected_session_target() is None:
+        raise ValueError("Full model-ready schema installation requires the admitted database and role")
+    engine = PostgresEngine(database_url, bootstrap=False, validate_schema=False)
+    try:
+        with engine.transaction(), engine._connection() as connection:
+            verify_session_target(connection)
+            install_control_schema(connection)
+            report = ModelReadyViewInstaller(engine).install()
+            outcome.state = TransactionOutcome.UNKNOWN
+        outcome.state = TransactionOutcome.COMMITTED
+        return report["sql_sha256"]
+    finally:
+        engine.close()
+
+
 class TrackingJobQueue:
     """Delegate queue operations while retaining worker/scheduler receipts."""
 
@@ -228,6 +252,8 @@ def run_migration() -> int:
     original_database_url = os.environ.get("ODAY_DATABASE_URL", "")
     stage = "configuration"
     bootstrap_outcome = TransactionOutcome()
+    model_ready_outcome = TransactionOutcome()
+    model_ready_sha256 = None
     try:
         sqlalchemy_url, psycopg_url = _database_urls(original_database_url)
         os.environ["ODAY_DATABASE_URL"] = sqlalchemy_url
@@ -241,6 +267,10 @@ def run_migration() -> int:
         stage = "runtime_bootstrap"
         os.environ["ODAY_DATABASE_URL"] = psycopg_url
         _verify_runtime_schema(psycopg_url, bootstrap_outcome)
+        if (os.environ.get("ODP_RELEASE_PROFILE") == "full"
+                and os.environ.get("ODP_DEPLOY_ENV") in {"staging", "production"}):
+            stage = "model_ready_install"
+            model_ready_sha256 = _install_model_ready_schema(psycopg_url, model_ready_outcome)
     except Exception as exc:
         # Each stage commits on its own, and a stage may fail after its own
         # commit (readback/validation). Report what each transaction owner
@@ -250,6 +280,10 @@ def run_migration() -> int:
         if stage == "runtime_bootstrap":
             outcome = stage_commit_outcome(
                 _MIGRATION_STAGES, stage, bootstrap_outcome.state
+            )
+        elif stage == "model_ready_install":
+            outcome = stage_commit_outcome(
+                (*_MIGRATION_STAGES, "runtime_bootstrap"), stage, model_ready_outcome.state
             )
         else:
             outcome = {
@@ -290,6 +324,104 @@ def run_migration() -> int:
             "verified",
         ),
         runtime_schema_verified=True,
+        **({"model_ready_sql_sha256": model_ready_sha256} if model_ready_sha256 else {}),
+    )
+    return 0
+
+
+def run_snapshot_readback(args: argparse.Namespace) -> int:
+    """Prove the installed snapshot with the existing release database identity."""
+    from product_ops.deployment.release_manifest import compute_data_contract_digest
+    from product_ops.deployment.staging_lifecycle import (
+        _staging_audit_runtime_env,
+        staging_audit_worm_readback_verified,
+    )
+    from product_ops.deployment.staging_snapshot import (
+        STAGING_SNAPSHOT_FORECAST_TABLES,
+        STAGING_SNAPSHOT_STORE_SCOPE_TABLES,
+        STAGING_SNAPSHOT_TENANT_TABLES,
+        valid_staging_snapshot_counts,
+        verify_staging_forecast_scope,
+        verify_staging_seeded_policies,
+        verify_staging_snapshot_audit,
+        verify_staging_snapshot_schema,
+        verify_staging_snapshot_tenant,
+    )
+    from shared.audit.worm import build_audit_worm_sink_from_env
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+    from shared.runtime_config import get_release_identity
+
+    stage = "configuration"
+    try:
+        counts = {}
+        for entry in args.rows:
+            table, count = entry.split("=", 1)
+            if table in counts:
+                raise ValueError("Duplicate snapshot table")
+            counts[table] = int(count)
+        require_forecast = os.environ.get("ODP_RELEASE_PROFILE") == "full"
+        if (
+            os.environ.get("ODP_DEPLOY_ENV") != "staging"
+            or os.environ.get("ODP_STAGING_RELEASE_ID") != args.release_id
+            or os.environ.get("ODP_TENANT_ID") != args.tenant
+            or get_release_identity() != args.candidate_sha
+            or not valid_staging_snapshot_counts(counts, require_forecast=require_forecast)
+            or compute_data_contract_digest() != args.data_contract_digest
+        ):
+            raise ValueError("Snapshot readback does not match the admitted release identity or contract")
+        if require_forecast:
+            stage = "audit_configuration"
+            expected_env = _staging_audit_runtime_env(args.release_id, args.project_id)
+            live_env = {name: os.environ.get(name) for name in expected_env}
+            if not staging_audit_worm_readback_verified(
+                live_env, release_id=args.release_id, staging_runtime_sa=args.runtime_service_account,
+            ) or live_env != expected_env:
+                raise ValueError("Full Staging readback requires its release-scoped audit WORM sink and identities")
+            audit_sink = build_audit_worm_sink_from_env()
+        _, database_url = _database_urls(os.environ.get("ODAY_DATABASE_URL", ""))
+        engine = PostgresEngine(database_url, bootstrap=False, validate_schema=False)
+        try:
+            with engine.transaction():
+                engine.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                stage = "session_target"
+                identity = engine.query_one("SELECT current_database() AS db, current_user AS username")
+                if identity != {"db": args.database, "username": args.database_user}:
+                    raise RuntimeError("Snapshot readback is connected to a different database or role")
+                stage = "schema"
+                expected_head = verify_staging_snapshot_schema(engine)
+                stage = "data"
+                verify_staging_snapshot_tenant(engine, tenant_id=args.tenant)
+                # Counts come from the same finite table set checked before import.
+                for table, count in sorted(counts.items()):
+                    if table in STAGING_SNAPSHOT_TENANT_TABLES:
+                        actual = engine.query_one(f"SELECT COUNT(*) AS rows FROM {table} WHERE tenant_id = ?", (args.tenant,))
+                    elif table in STAGING_SNAPSHOT_STORE_SCOPE_TABLES:
+                        actual = engine.query_one(
+                            f"SELECT COUNT(*) AS rows FROM {table} AS item "
+                            "JOIN core.stores AS store USING (store_id) WHERE store.tenant_id = ?", (args.tenant,),
+                        )
+                    else:
+                        actual = engine.query_one(f"SELECT COUNT(*) AS rows FROM {table}")
+                    if actual is None or actual["rows"] < count:
+                        raise RuntimeError("Snapshot row count is below the admitted source count")
+                    if table in STAGING_SNAPSHOT_FORECAST_TABLES and actual["rows"] != count:
+                        raise RuntimeError("Staging Forecast row count differs from the admitted source count")
+                if require_forecast:
+                    verify_staging_forecast_scope(engine, tenant_id=args.tenant)
+                    if "workflow.decision_policies" not in counts:
+                        engine.execute("SET LOCAL TIME ZONE 'UTC'")
+                        verify_staging_seeded_policies(engine, tenant_id=args.tenant)
+                    stage = "audit_snapshot"
+                    verify_staging_snapshot_audit(engine, runtime_sink_id=audit_sink.sink_id)
+        finally:
+            engine.close()
+    except Exception as exc:
+        _emit_receipt("snapshot-readback", "failed", stage=stage, error_class=type(exc).__name__)
+        return EXIT_FAILED
+
+    _emit_receipt(
+        "snapshot-readback", "succeeded", release_id=args.release_id, alembic_revision=expected_head,
+        data_contract_digest=args.data_contract_digest, tables_verified=len(counts),
     )
     return 0
 
@@ -556,6 +688,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("migrate")
+    snapshot = subparsers.add_parser("snapshot-readback")
+    snapshot.add_argument("--release-id", required=True)
+    snapshot.add_argument("--project-id", required=True)
+    snapshot.add_argument("--runtime-service-account", required=True)
+    snapshot.add_argument("--candidate-sha", required=True)
+    snapshot.add_argument("--data-contract-digest", required=True)
+    snapshot.add_argument("--database", required=True)
+    snapshot.add_argument("--database-user", required=True)
+    snapshot.add_argument("--tenant", required=True)
+    snapshot.add_argument("--rows", action="append", required=True)
     subparsers.add_parser("scheduler")
     worker = subparsers.add_parser("worker")
     worker.add_argument("--max-jobs", type=int, default=100)
@@ -569,6 +711,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO)
     if args.command == "migrate":
         return run_migration()
+    if args.command == "snapshot-readback":
+        return run_snapshot_readback(args)
     if args.command == "scheduler":
         return run_scheduler()
     if args.command == "public-egress-probe":

@@ -4,6 +4,7 @@ No program/purpose/retention approval registry or source licence is fabricated.
 The existing SiteScore producer fixture is explicitly engineering data; these
 controls cover real command/transaction/receipt behavior only.
 """
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -28,7 +29,7 @@ from shared.api.idempotency import IdempotencyConflictError
 from shared.audit.backlog import AuditBacklogUnavailable, DurableAuditBacklog
 from shared.audit.durable_delivery import COLLECTION as AUDIT_COLLECTION
 from shared.audit.durable_delivery import DurableAuditDelivery
-from shared.audit.integrity import sha256_hex
+from shared.audit.integrity import canonical_json, sha256_hex
 from shared.audit.persistence import RetainedEvidence
 from shared.audit.retained_backlog import RetainedEvidenceBacklog
 from shared.audit.retained_delivery import COLLECTION, RetainedEvidenceDelivery
@@ -86,6 +87,9 @@ def test_general_export_commits_real_reason_export_audit_bytes_and_pending_witho
     assert record.retention_class == "audit-5y"
     content = general_retained_document_bytes(record)
     assert retained_document_bytes(record) == content
+    reordered_bundle = json.loads(canonical_json(record.bundle))
+    assert tuple(reordered_bundle["document"]["sections"]) != request.selector.sections
+    assert general_retained_document_bytes(replace(record, bundle=reordered_bundle)) == content
     assert result["artifact_bytes"] == len(content) and result["artifact_sha256"] == sha256_hex(record.bundle["document"])
     assert result["download_ready"] is False and result["delivery_status"] == "pending"
     assert result["external_acknowledged"] is False and delivery.inspect().pending == 1

@@ -1,0 +1,244 @@
+{
+  "schema_version": 1,
+  "record_kind": "exact-candidate-ci-reconciliation",
+  "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "result": "pass",
+  "recorded_at": "2026-12-07T02:50:00Z",
+  "recorded_by": "Antigravity (exact candidate CI and Runtime Release run reconciliation via GitHub Actions API)",
+  "runs": [
+    {
+      "databaseId": 47731336081,
+      "displayTitle": "Merge pull request #1867 from alfloop-dev/task/ODP-CORE-OPS-MULTI-LIN…",
+      "name": "CI",
+      "event": "push",
+      "headSha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+      "status": "completed",
+      "conclusion": "success",
+      "createdAt": "2026-12-07T01:47:53Z",
+      "updatedAt": "2026-12-07T02:42:12Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081",
+      "jobs": [
+        {
+          "name": "freeze-policy / select",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341174586"
+        },
+        {
+          "name": "change-scope",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341203077"
+        },
+        {
+          "name": "orchestrator",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341203106"
+        },
+        {
+          "name": "product-api-contract",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341299370"
+        },
+        {
+          "name": "product-lint-unit",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341299381"
+        },
+        {
+          "name": "product-security",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341299403"
+        },
+        {
+          "name": "product-node",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341299428"
+        },
+        {
+          "name": "product-db",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341299440"
+        },
+        {
+          "name": "performance-gate",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341299452"
+        },
+        {
+          "name": "product-e2e-gate",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146341299526"
+        },
+        {
+          "name": "product",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146360237349"
+        },
+        {
+          "name": "Request automatic dev release after checks",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731336081/job/146360366528"
+        }
+      ]
+    },
+    {
+      "databaseId": 47725503527,
+      "displayTitle": "CI",
+      "name": "CI",
+      "event": "merge_group",
+      "headSha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+      "status": "completed",
+      "conclusion": "success",
+      "createdAt": "2026-12-07T00:54:40Z",
+      "updatedAt": "2026-12-07T01:47:39Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527",
+      "jobs": [
+        {
+          "name": "freeze-policy / select",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322738117"
+        },
+        {
+          "name": "orchestrator",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322758692"
+        },
+        {
+          "name": "change-scope",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322758727"
+        },
+        {
+          "name": "product-security",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322893715"
+        },
+        {
+          "name": "product-e2e-gate",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322893731"
+        },
+        {
+          "name": "product-api-contract",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322893769"
+        },
+        {
+          "name": "product-db",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322893781"
+        },
+        {
+          "name": "product-node",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322893810"
+        },
+        {
+          "name": "performance-gate",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322893841"
+        },
+        {
+          "name": "product-lint-unit",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146322893843"
+        },
+        {
+          "name": "product",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146340985409"
+        },
+        {
+          "name": "Request automatic dev release after checks",
+          "status": "completed",
+          "conclusion": "skipped",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47725503527/job/146341093896"
+        }
+      ]
+    },
+    {
+      "databaseId": 47731508110,
+      "displayTitle": "Runtime Release staging build 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+      "name": "Deploy Dev",
+      "event": "workflow_dispatch",
+      "headSha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+      "status": "completed",
+      "conclusion": "success",
+      "createdAt": "2026-12-07T01:49:31Z",
+      "updatedAt": "2026-12-07T01:59:47Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731508110",
+      "jobs": [
+        {
+          "name": "Validate release phase inputs",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731508110/job/146341725802"
+        },
+        {
+          "name": "Build once and publish the immutable artifact handoff",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731508110/job/146341827894"
+        },
+        {
+          "name": "Destroy a failed held or expired superseded verified staging release",
+          "status": "completed",
+          "conclusion": "skipped",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731508110/job/146341828909"
+        },
+        {
+          "name": "Verify standing dev authority and exact built manifest",
+          "status": "completed",
+          "conclusion": "skipped",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731508110/job/146345119183"
+        },
+        {
+          "name": "Verify the Supervisor lease authorises this deploy",
+          "status": "completed",
+          "conclusion": "skipped",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731508110/job/146345119312"
+        },
+        {
+          "name": "Verify production watch and clean up ephemeral staging",
+          "status": "completed",
+          "conclusion": "skipped",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731508110/job/146345120532"
+        },
+        {
+          "name": "Deploy the admitted artifact by immutable digest",
+          "status": "completed",
+          "conclusion": "skipped",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47731508110/job/146345120581"
+        }
+      ]
+    }
+  ],
+  "dev_auto_observation": {
+    "run_id": 47737376163,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47737376163",
+    "conclusion": "failure",
+    "reason": "Preflight refused auto dev deploy because earlier dev deploy 47127386695 failed mid-live-step (tracked separately by ODP-DEV-MANUAL-REDEPLOY-261204 / PR #1862); does not gate ephemeral staging admission."
+  }
+}

@@ -274,14 +274,16 @@ export function ListingRadarPanel({
                     <article
                       className={styles.radarRow}
                       data-active={selectedRow?.id === row.id ? "true" : undefined}
+                      data-listing-id={row.id}
                       data-testid={`listing-row-${row.id}`}
                       data-tone={row.tone}
                       key={row.id}
                       onClick={() => setSelectedListingId(row.id)}
+                      title={row.id}
                     >
                       <div className={styles.radarRowHead}>
                         <span>{sourceShortLabel(row.sourceName)}</span>
-                        <strong>{row.id} · {listingTitle(row)}</strong>
+                        <strong>{listingTitle(row)}</strong>
                         <ToneBadge tone={row.tone}>{row.statusLabel}</ToneBadge>
                       </div>
                       <div className={styles.radarRowMeta}>
@@ -360,8 +362,7 @@ export function ListingRadarPanel({
             {selectedRow ? (
               <>
                 <div>
-                  <div className={styles.detailIdLine}>
-                    <span>{selectedRow.id}</span>
+                  <div className={styles.detailIdLine} data-listing-id={selectedRow.id} title={selectedRow.id}>
                     <ToneBadge tone={selectedRow.tone}>{selectedRow.statusLabel}</ToneBadge>
                   </div>
                   <h3>{listingTitle(selectedRow)}</h3>

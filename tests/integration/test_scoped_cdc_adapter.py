@@ -900,6 +900,20 @@ def test_recovery_covers_at_least_the_oplog_retention_floor() -> None:
     assert earliest <= INGESTED_AT - OPLOG_RETENTION_FLOOR
 
 
+@pytest.mark.parametrize(
+    ("kind", "first_day", "latest_day"),
+    ((SourceKind.ORDERS, "2026-09-17", "2026-09-18"), (SourceKind.DEVICE_LOG, "2026-09-16", "2026-09-17")),
+)
+def test_recovery_dates_follow_the_batch_source_day(kind, first_day, latest_day) -> None:
+    now = datetime(2026, 9, 17, 16, 5, tzinfo=UTC)
+    expired = expire_checkpoint(
+        _checkpoint(source_kind=kind, last_server_timestamp=now - timedelta(minutes=5)),
+        at=now, detail="closed day boundary",
+    )
+    plan = plan_snapshot_recovery(expired, now=now)
+    assert (plan.partition_keys[0], plan.partition_keys[-1]) == (first_day, latest_day)
+
+
 def test_a_new_baseline_token_requires_a_completed_recovery_run() -> None:
     expired = expire_checkpoint(_checkpoint(), at=INGESTED_AT, detail="history lost")
     envelope = _envelope(token="token-fresh", sequence_number=9)
