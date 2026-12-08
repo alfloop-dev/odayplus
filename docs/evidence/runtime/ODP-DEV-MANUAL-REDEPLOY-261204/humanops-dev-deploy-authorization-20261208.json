@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-deploy-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "approved_by": "Human/Ops",
+  "approval_id": "HUMANOPS-DEV-ADMISSION-20261208A",
+  "lease_approval_id": "HUMANOPS-DEV-LEASE-20261208A",
+  "candidate_sha": "8534083988b147048f6527419e3c7192120bb29e",
+  "manifest_digest": "sha256:f0fcbeb7e0c2723f41de0ad9c03582fcfafdecff72af6ec8e6eb78dfca0e7eed",
+  "manifest_run_id": "47948600990",
+  "release_profile": "dev-admin",
+  "target_environment": "dev",
+  "action": "deploy",
+  "rollback_release": "odp-c149044f866b (embedded in the built manifest; deployed by automatic run 47102588022)",
+  "approved_at": "2026-12-08T00:23:39Z",
+  "request_record": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/humanops-dev-go-request-8534083988b1.json",
+  "authorization_basis": {
+    "user_reply": "四項都核准 (Recommended)",
+    "context": "Answer in the Claude Code conversation to an exact-tuple question naming candidate 853408398 (incl. #1860), manifest sha256:f0fcbeb7…7eed, build run 47948600990, dev-admin, rollback c149044f, and D1 dev GO (one deploy, dev migrations 0031/0032, staging/production untouched), D2 gate-4 deviation (H01 missing; dev-only npm 11 moderate + 1 high: ws as before, 5 new moderate from glob advisory via eslint; lockfile unchanged; production audit 0), D3 gate-0 on merge group CI 47802010835 and push CI 47808865883 (green on rerun, one vitest flake on attempt 1) and gate-1 OpenAPI byte-identical, D4 one short-lived lease, plus restoring the canonical c5 bytes and the dev-branch 23959bad binding afterwards. HUMANOPS-DEV-ADMISSION-20261205A is not reused.",
+    "verified_before_asking": "origin/dev == 853408398; committed manifest sha256 67b48868… equals the run 47948600990 artifact; merge group CI 47802010835 and push CI 47808865883 (attempt 2) success with no non-success jobs; check_release_gate_registry.py exit 0; issuer simulation refuses only on decision and gate-4. Live dev not re-read yet (local gcloud token expired); required before the lease request.",
+    "approver": "owner 蔡尚志",
+    "interpretation": "Approval of only the exact tuple and scope stated. Transcribed by Claude; not an external identity-system signature."
+  },
+  "authorized_scope": {
+    "max_release_requests": 1,
+    "max_short_lived_supervisor_leases": 1,
+    "runtime_release_deploy_phases": 1,
+    "allowed_environment": "dev",
+    "may_run_dev_database_migrations": true,
+    "database_reset_stamp_delete": false,
+    "external_sources_enabled": false,
+    "staging_or_production_changes": false
+  },
+  "accepted_deviations": [
+    "H01: the external authoritative LGPL receipt is still missing and is not claimed as passed.",
+    "Dev-only npm dependencies: full lockfile audit reports 11 moderate + 1 HIGH (ws 8.21.1 via happy-dom, GHSA-37g9-w4hg-h9qr; glob 7.2.3 GHSA-c6wh-w8c3-cv3g chain via eslint/flat-cache/rimraf; @typescript-eslint/minimatch), 0 critical; all dev-only. Production npm audit of build 47948600990 reports 0 findings."
+  ],
+  "deviation_scope": "this dev candidate only; review_by 2026-12-22; any later candidate or environment needs a fresh disposition",
+  "registry_slot": "Canonical working tree: temporarily replaces the c5ace8df081b bytes; restore byte-identical to c5-saved-RELEASE_GATE_REGISTRY.json / c5-saved-RELEASE_MANIFEST.json. Dev branch: replaces the 23959badb6e5 production GO binding; restore it byte-identical from git (853408398) by an evidence-only PR after the deploy.",
+  "recorded_by": "Claude (interactive user-response transcription; no external identity signature claimed)",
+  "evidence": {
+    "candidate_ci": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/candidate-ci-8534083988b1.json",
+    "contract_review": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/contract-review-8534083988b1.json",
+    "npm_audit": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/npm-audit-8534083988b1.json",
+    "build": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dev-build-47948600990.json",
+    "unsigned_rebind_readback": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/rebind-8534083988b1-readback.json",
+    "build_workflow_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47948600990"
+  }
+}

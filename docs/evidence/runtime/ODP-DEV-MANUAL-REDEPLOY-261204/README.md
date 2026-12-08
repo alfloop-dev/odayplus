@@ -75,3 +75,9 @@ Dev moved past 8943bf817dba with non-evidence changes (#1867 release-lease tooli
 - Owner decisions D1–D4: `humanops-dev-go-request-8534083988b1.json`.
 
 The dev branch slot carried the `23959badb6e5` production GO before this merge; the canonical working tree still carries the c5 bytes. Both are restored after the deploy.
+
+## 2026-12-08 Human/Ops GO for 8534083988b1
+
+Owner 蔡尚志 approved D1–D4 of `humanops-dev-go-request-8534083988b1.json` in session ("四項都核准"), recorded as `humanops-dev-deploy-authorization-20261208.json` (`HUMANOPS-DEV-ADMISSION-20261208A` / lease `HUMANOPS-DEV-LEASE-20261208A`). Transcribed by Claude; not an external identity signature. Registry `decision: go`, gate-4 `passed-with-deviation` (review_by 2026-12-22). Scope: 1 release request, 1 short-lived lease, 1 dev deploy phase; staging/production untouched.
+
+Still to do: land this PR on dev (no non-evidence commit may land on dev before the deploy dispatch); copy the two gate files into the canonical working tree; re-read live dev (expect c149044f866b); `release_lease_request`; signed deploy; restore the canonical c5 bytes and, by a follow-up evidence-only PR, the dev-branch 23959badb6e5 binding; read-only `automatic_dev.previous_deployment()`.
