@@ -1094,14 +1094,35 @@ class NetworkReviewService:
     def read_native_realizations(self, *, principal: Any) -> dict[str, Any]:
         from shared.auth import Action
         from shared.infrastructure.persistence.repositories import DurableRealizedSiteStore
+        from shared.workflow.sitescore import CandidateSiteRealizationHook
 
         from .network_review_submission import NetworkReviewSubmissionOwner
 
         self._require_canonical_dependencies()
         owner = NetworkReviewSubmissionOwner(self)
+        seen: set[str] = set()
+        candidates: list[tuple[Any, bool]] = []
         store = DurableRealizedSiteStore(self._decision_repository._store)
-        items = []
         for site in store.list_realized():
+            if site.candidate_site_id not in seen:
+                seen.add(site.candidate_site_id)
+                candidates.append((site, True))
+        for hook in getattr(self._decision_workflow, "hooks", ()):
+            if not isinstance(hook, CandidateSiteRealizationHook):
+                continue
+            for site in hook.list_realized():
+                if site.candidate_site_id not in seen:
+                    seen.add(site.candidate_site_id)
+                    candidates.append((site, False))
+        items = []
+        for site, is_tenant_scoped in candidates:
+            if not is_tenant_scoped:
+                decision = self._decision_repository.get_decision(site.decision_id)
+                if (decision is None or decision.decision_id != site.decision_id
+                        or decision.candidate_site_id != site.candidate_site_id
+                        or decision.tenant_id != self._decision_repository.tenant_id
+                        or decision.status is not DecisionStatus.APPROVED):
+                    continue
             try:
                 owner._candidate(site.candidate_site_id, principal, action=Action.VIEW, module='sitescore')
             except (NetworkReviewNotFound, NetworkReviewRoleError):
