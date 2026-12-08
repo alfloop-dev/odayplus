@@ -633,7 +633,7 @@ def test_postgresql_manual_correction_readback_and_rollback(
 def test_runtime_bootstrap_refuses_wrong_session_target_before_runtime_ddl(
     intake_blank_db: Any, monkeypatch: pytest.MonkeyPatch, mismatch: str,
 ) -> None:
-    from shared.infrastructure.persistence.postgresql import SessionTargetError
+    from shared.infrastructure.persistence import postgresql
 
     user = str(intake_blank_db.server.admin_params.get("user") or "postgres")
     monkeypatch.setenv(
@@ -641,10 +641,24 @@ def test_runtime_bootstrap_refuses_wrong_session_target_before_runtime_ddl(
     )
     monkeypatch.setenv("ODAY_EXPECTED_DB_USER", "oday_r1783" if mismatch == "user" else user)
 
-    with pytest.raises(SessionTargetError, match=f"Session {mismatch}"):
-        PostgresEngine(intake_blank_db.url(), validate_schema=False)
-    with intake_blank_db.connect() as connection:
-        assert connection.execute("SELECT to_regnamespace('odp_runtime')").fetchone() == (None,)
+    created_pools = []
+    build_pool = postgresql._build_pool
+
+    def capture_pool(*args: Any, **kwargs: Any) -> Any:
+        pool = build_pool(*args, **kwargs)
+        created_pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(postgresql, "_build_pool", capture_pool)
+    try:
+        with pytest.raises(postgresql.SessionTargetError, match=f"Session {mismatch}"):
+            PostgresEngine(intake_blank_db.url(), validate_schema=False)
+        assert len(created_pools) == 1 and created_pools[0].closed
+        with intake_blank_db.connect() as connection:
+            assert connection.execute("SELECT to_regnamespace('odp_runtime')").fetchone() == (None,)
+    finally:
+        for pool in created_pools:
+            pool.close()
 
 
 def test_runtime_bootstrap_proceeds_on_the_approved_session_target(

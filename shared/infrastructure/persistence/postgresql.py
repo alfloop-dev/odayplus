@@ -327,10 +327,14 @@ class PostgresEngine:
             max_pool_size=max_pool_size,
         )
         self._lock = _TransactionalLock(self)
-        if bootstrap:
-            self.apply_runtime_migration()
-        if validate_schema:
-            self.validate_schema()
+        try:
+            if bootstrap:
+                self.apply_runtime_migration()
+            if validate_schema:
+                self.validate_schema()
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def database_url(self) -> str:
