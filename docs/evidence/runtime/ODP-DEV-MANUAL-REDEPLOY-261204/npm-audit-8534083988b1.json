@@ -1,0 +1,250 @@
+{
+  "schema_version": 1,
+  "record_kind": "candidate-npm-audit-local",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude",
+  "recorded_at": "2026-12-08T00:03:19Z",
+  "candidate_sha": "8534083988b147048f6527419e3c7192120bb29e",
+  "inputs": {
+    "package-lock.json_sha256": "208b0f72cf0bed49887bdd972d0b99c4ab0eceb95d37e0d1fc035316bad1edb1",
+    "package.json_sha256": "2467c124a92b5fcf4b8466aab4fbd4cc3f4fe4800c8ccd65040d593e1fc774e4",
+    "extracted_with": "git show 853408398:package-lock.json / package.json into an empty temp dir",
+    "lockfile_unchanged_since": "408521c85b9e and 8943bf817dba (same sha256)"
+  },
+  "npm_version": "10.9.9",
+  "full_lockfile": {
+    "command": "npm audit --package-lock-only --json",
+    "exit_code": 1,
+    "vulnerabilities": {
+      "info": 0,
+      "low": 0,
+      "moderate": 11,
+      "high": 1,
+      "critical": 0,
+      "total": 12
+    },
+    "all_findings_dev_only": true,
+    "findings": [
+      {
+        "package": "@typescript-eslint/eslint-plugin",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          {
+            "path": "node_modules/@typescript-eslint/eslint-plugin",
+            "version": "8.65.0",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "@typescript-eslint/type-utils",
+          "@typescript-eslint/utils"
+        ]
+      },
+      {
+        "package": "@typescript-eslint/parser",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          {
+            "path": "node_modules/@typescript-eslint/parser",
+            "version": "8.65.0",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "@typescript-eslint/typescript-estree"
+        ]
+      },
+      {
+        "package": "@typescript-eslint/type-utils",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          {
+            "path": "node_modules/@typescript-eslint/type-utils",
+            "version": "8.65.0",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "@typescript-eslint/typescript-estree",
+          "@typescript-eslint/utils"
+        ]
+      },
+      {
+        "package": "@typescript-eslint/typescript-estree",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          {
+            "path": "node_modules/@typescript-eslint/typescript-estree",
+            "version": "8.65.0",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "minimatch"
+        ]
+      },
+      {
+        "package": "@typescript-eslint/utils",
+        "severity": "moderate",
+        "range": "6.16.0 - 8.72.2",
+        "nodes": [
+          {
+            "path": "node_modules/@typescript-eslint/utils",
+            "version": "8.65.0",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "@typescript-eslint/typescript-estree"
+        ]
+      },
+      {
+        "package": "eslint",
+        "severity": "moderate",
+        "range": "5.14.0 - 9.0.0-rc.0",
+        "nodes": [
+          {
+            "path": "node_modules/eslint",
+            "version": "8.57.1",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "file-entry-cache"
+        ]
+      },
+      {
+        "package": "file-entry-cache",
+        "severity": "moderate",
+        "range": "4.0.0 - 7.0.2",
+        "nodes": [
+          {
+            "path": "node_modules/file-entry-cache",
+            "version": "6.0.1",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "flat-cache"
+        ]
+      },
+      {
+        "package": "flat-cache",
+        "severity": "moderate",
+        "range": "1.3.4 - 4.0.0",
+        "nodes": [
+          {
+            "path": "node_modules/flat-cache",
+            "version": "3.2.0",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "rimraf"
+        ]
+      },
+      {
+        "package": "glob",
+        "severity": "moderate",
+        "range": "<=14.0.5",
+        "nodes": [
+          {
+            "path": "node_modules/glob",
+            "version": "7.2.3",
+            "dev": true
+          }
+        ],
+        "advisories": [
+          {
+            "url": "https://github.com/advisories/GHSA-c6wh-w8c3-cv3g",
+            "title": "Glob: Absolute `ignore` pattern silently bypassed when `root`/`cwd` path contains braces"
+          }
+        ],
+        "via_packages": []
+      },
+      {
+        "package": "minimatch",
+        "severity": "moderate",
+        "range": "7.0.0 - 11.0.7",
+        "nodes": [
+          {
+            "path": "node_modules/@typescript-eslint/typescript-estree/node_modules/minimatch",
+            "version": "10.2.5",
+            "dev": true
+          }
+        ],
+        "advisories": [
+          {
+            "url": "https://github.com/advisories/GHSA-g3hv-75wg-m249",
+            "title": "minimatch has potential denial of service via globparts amplification"
+          },
+          {
+            "url": "https://github.com/advisories/GHSA-c859-jr93-m5j4",
+            "title": "minimatch: minimatch.escape() output matches more or less than the literal input"
+          }
+        ],
+        "via_packages": []
+      },
+      {
+        "package": "rimraf",
+        "severity": "moderate",
+        "range": "2.3.0 - 3.0.2 || 4.2.0 - 6.1.3",
+        "nodes": [
+          {
+            "path": "node_modules/rimraf",
+            "version": "3.0.2",
+            "dev": true
+          }
+        ],
+        "advisories": [],
+        "via_packages": [
+          "glob"
+        ]
+      },
+      {
+        "package": "ws",
+        "severity": "high",
+        "range": "8.0.0 - 8.22.2",
+        "nodes": [
+          {
+            "path": "node_modules/ws",
+            "version": "8.21.1",
+            "dev": true
+          }
+        ],
+        "advisories": [
+          {
+            "url": "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+            "title": "ws: Memory exhaustion DoS via unbounded automatic pong responses"
+          }
+        ],
+        "via_packages": []
+      }
+    ]
+  },
+  "production": {
+    "source": "Runtime Release build 47948600990 npm audit receipt (omit_dev)",
+    "counts": {
+      "critical": 0,
+      "high": 0,
+      "info": 0,
+      "low": 0,
+      "moderate": 0
+    },
+    "result": "pass"
+  },
+  "delta_vs_8943bf817dba": "lockfile identical; 5 new moderate findings (eslint, file-entry-cache, flat-cache, glob, rimraf) come from advisory GHSA-c6wh-w8c3-cv3g on glob 7.2.3 published after the 8943bf8 review; the ws 8.21.1 HIGH (GHSA-37g9-w4hg-h9qr, via happy-dom test env) is unchanged; all dev-only",
+  "ci_cross_check": "product-security in merge group CI 47802010835 reports '12 vulnerabilities (11 moderate, 1 high)' at npm ci and passes"
+}

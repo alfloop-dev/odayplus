@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "record_kind": "exact-candidate-contract-review",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "gate": "gate-1",
+  "candidate_sha": "8534083988b147048f6527419e3c7192120bb29e",
+  "baseline_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+  "baseline_reason": "c149044f866b is the release live on dev (automatic deploy run 47102588022); live re-read is required again right before the lease request.",
+  "result": "pass",
+  "recorded_at": "2026-12-08T00:03:19Z",
+  "recorded_by": "Claude (exact-candidate contract diff review)",
+  "range": {
+    "commits": 74,
+    "first_parent_merges": 19,
+    "files_changed": 141,
+    "merged_prs": [
+      1848,
+      1849,
+      1850,
+      1852,
+      1853,
+      1854,
+      1846,
+      1803,
+      1858,
+      1859,
+      1804,
+      1860,
+      1861,
+      1864,
+      1865,
+      1866,
+      1867,
+      1868,
+      1869
+    ]
+  },
+  "checks": {
+    "openapi": {
+      "artifact": "packages/openapi-client/openapi.json",
+      "baseline_sha256": "1bb5d2192636fdec35490d072f2bd2d956ce814f922773819feca0c5d774726a",
+      "candidate_sha256": "1bb5d2192636fdec35490d072f2bd2d956ce814f922773819feca0c5d774726a",
+      "finding": "byte-identical OpenAPI document; no API contract change"
+    },
+    "events": {
+      "finding": "no AsyncAPI, event schema or model_ready/feature schema file changed in the range"
+    },
+    "data_contracts": {
+      "changed": [
+        "infra/db/migrations/000038_store_format_conversions.sql (+ _sqlite) via Alembic 0031",
+        "infra/db/migrations/000039_core_store_leases.sql (+ _sqlite) via Alembic 0032"
+      ],
+      "finding": "same additive-only migrations as reviewed for 408521c85b9e (contract-review-408521c85b9e.json); no migration added after it"
+    },
+    "since_8943bf817dba": {
+      "non_evidence_files": [
+        ".orchestrator/release_lease_integration.py",
+        ".orchestrator/test_release_lease_integration.py",
+        "NOTICE-THIRD-PARTY.md",
+        "delivery_toolchain/release/check_runtime_admission.py",
+        "delivery_toolchain/release/release_lease.py",
+        "product_ops/deployment/release_manifest.py",
+        "tests/release/test_first_release_staging_production.py",
+        "tests/release/test_release_lease.py",
+        "uv.lock"
+      ],
+      "finding": "release tooling (#1867 multi-lineage superseded_leases rules) and filelock 4.3.0 (#1866, pip-audit CVEs); no API, event, data or model contract change"
+    },
+    "contract_tests": {
+      "finding": "product-api-contract passed on the exact candidate in merge group CI 47802010835 and push CI 47808865883"
+    }
+  },
+  "breaking_changes": [],
+  "migration_rollback_plan": "not required: no breaking change; downgrade 0032->0030 drops only the three new tables if ever needed"
+}

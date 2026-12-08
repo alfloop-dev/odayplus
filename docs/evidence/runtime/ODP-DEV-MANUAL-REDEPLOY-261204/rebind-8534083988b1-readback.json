@@ -1,0 +1,60 @@
+{
+  "checked_at": "2026-12-08T00:04:42Z",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "candidate": {
+    "candidate_sha": "8534083988b147048f6527419e3c7192120bb29e",
+    "manifest_digest": "sha256:f0fcbeb7e0c2723f41de0ad9c03582fcfafdecff72af6ec8e6eb78dfca0e7eed",
+    "target_environment": "dev",
+    "action": "deploy",
+    "manifest_run_id": "47948600990",
+    "release_id": "odp-8534083988b1"
+  },
+  "rollback": {
+    "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "release_id": "odp-c149044f866b"
+  },
+  "method": "PYTHONPATH=<task worktree> python3.12: check_runtime_admission.registry_admission_errors per environment; .orchestrator/release_lease_integration._read_release_inputs/_exact_binding_errors/_build_run_binding_errors; simulated copy with decision go + gate-4 passed-with-deviation receipt; delivery_toolchain/e2e/check_release_gate_registry.py exit 0 (RELEASE STATE: NO-GO)",
+  "checks": {
+    "input_errors": [],
+    "admission_dev": [
+      "registry decision is 'no-go', expected 'go'",
+      "gate-4 status is 'blocked', which does not clear the gate",
+      "gate-4 has no release receipt"
+    ],
+    "admission_staging": [
+      "registry decision is 'no-go', expected 'go'",
+      "registry admits 'dev', not 'staging'; the release has not reached the stage that admits this environment",
+      "gate-2 status is 'blocked', which does not clear the gate",
+      "gate-2 has no release receipt"
+    ],
+    "admission_production": [
+      "registry decision is 'no-go', expected 'go'",
+      "registry admits 'dev', not 'production'; the release has not reached the stage that admits this environment",
+      "gate-3 status is 'blocked', which does not clear the gate",
+      "gate-3 has no release receipt",
+      "gate-5 status is 'blocked', which does not clear the gate",
+      "gate-5 has no release receipt",
+      "gate-6 status is 'blocked', which does not clear the gate",
+      "gate-6 has no release receipt"
+    ],
+    "issuer_exact_binding": [],
+    "issuer_build_run_binding": [],
+    "simulated_go_admission_dev": [],
+    "simulated_go_issuer_build_run_binding": []
+  },
+  "sha256": {
+    "draft_registry": "757380fc5f4341f583adbeec84fae536835bdec7429809e7100b9a49c33cf467",
+    "official_manifest": "67b4886849adb492b406c210ebf27932ca34e56d9f53b1f0aa8082f2ffd71da8",
+    "canonical_c5_registry": "69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89",
+    "canonical_c5_manifest": "88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7"
+  },
+  "dev_branch_slot_before_merge": {
+    "task_id": "ODP-PRODUCTION-ADMISSION-23959BADB-1783",
+    "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+    "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+    "note": "origin/dev 853408398 carries the 23959badb6e5 production GO; the canonical working tree still carries the c5 bytes above. Both are restored after the dev deploy."
+  },
+  "human_approval_recorded": false,
+  "lease_requested": false,
+  "deployment_triggered": false
+}

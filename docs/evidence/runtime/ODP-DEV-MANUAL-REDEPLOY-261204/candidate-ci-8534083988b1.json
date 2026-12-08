@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "record_kind": "exact-candidate-ci-readback",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "gate": "gate-0",
+  "candidate_sha": "8534083988b147048f6527419e3c7192120bb29e",
+  "recorded_by": "Claude",
+  "recorded_at": "2026-12-08T00:03:19Z",
+  "merge_group": {
+    "run": "47802010835",
+    "conclusion": "success",
+    "window": "2026-12-07T10:37:33Z..11:18:56Z",
+    "jobs": {
+      "freeze-policy / select": "success",
+      "orchestrator": "success",
+      "change-scope": "success",
+      "product-node": "success",
+      "product-api-contract": "success",
+      "product-db": "success",
+      "product-lint-unit": "success",
+      "product-e2e-gate": "success",
+      "product-security": "success",
+      "performance-gate": "success",
+      "product": "success"
+    }
+  },
+  "push": {
+    "run": "47808865883",
+    "attempt_1": {
+      "conclusion": "failure",
+      "failed_jobs": [
+        "product-node",
+        "product (aggregate)"
+      ],
+      "cause": "one vitest case failed: features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx > native inline initial assignment ... > retains only one closed reference after lost PUT ... (1 failed / 3930 passed); timing flake, same tree green in merge group"
+    },
+    "attempt_2": {
+      "conclusion": "success",
+      "rerun": "failed jobs only, 2026-12-07T23:4xZ by this task",
+      "all_jobs": "success"
+    },
+    "side_effect": "attempt 2 re-ran 'Request automatic dev release after checks', which dispatched Runtime Release dev auto run 47949483781; it was refused in preflight (latest dev deploy run 47127386695 attempt 1 uncertain) and deployed nothing."
+  }
+}

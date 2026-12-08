@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "record_kind": "runtime-release-build-only-readback",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude",
+  "recorded_at": "2026-12-08T00:03:19Z",
+  "run": {
+    "id": "47948600990",
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47948600990",
+    "workflow": ".github/workflows/deploy-dev.yml",
+    "ref": "dev",
+    "event": "workflow_dispatch",
+    "conclusion": "success",
+    "started_at": "2026-12-07T23:53:03Z",
+    "updated_at": "2026-12-07T23:58:08Z"
+  },
+  "inputs": {
+    "phase": "build",
+    "environment": "dev",
+    "release_sha": "8534083988b147048f6527419e3c7192120bb29e",
+    "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+    "release_profile": "dev-admin",
+    "rollback_manifest": "docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
+    "initial_release_recovery": false,
+    "other_inputs": "empty (same as build 47352013068 for 8943bf817dba)"
+  },
+  "jobs": {
+    "Validate release phase inputs": "success",
+    "Build once and publish the immutable artifact handoff": "success",
+    "all deploy/admission jobs": "skipped"
+  },
+  "artifacts_sha256": {
+    "release-npm-audit-receipt-dev/npm-audit-receipt.json": "b5f16aafcb2f40ea7df2c441353688229633d32e2de3460e671e4d6e46bf22bb",
+    "runtime-release-manifest-8534083988b147048f6527419e3c7192120bb29e/RELEASE_MANIFEST.json": "67b4886849adb492b406c210ebf27932ca34e56d9f53b1f0aa8082f2ffd71da8",
+    "release-environment-receipt-dev-build/release-environment-receipt.json": "2eccdd5caf963ca2111a7167dcfc672e4c92c682e76f49908836162d238d1ee8",
+    "runtime-release-images-8534083988b147048f6527419e3c7192120bb29e/runtime-release-images.json": "4e0da205f1792ed0fd4d0993e96fa0ed4f61b659ea525ceabf27c3fd07c17916",
+    "release-phase-receipt-dev-build/release-phase-receipt.json": "523469c2fd1dc1b4df5f35698b890d6159a122ad8cd8933048d614eeb1317c21"
+  },
+  "manifest": {
+    "manifest_digest": "sha256:f0fcbeb7e0c2723f41de0ad9c03582fcfafdecff72af6ec8e6eb78dfca0e7eed",
+    "release_id": "odp-8534083988b1",
+    "release_profile": {
+      "model_readiness": "not_claimed",
+      "name": "dev-admin",
+      "target_environment": "dev"
+    },
+    "rollback_release_id": "odp-c149044f866b",
+    "rollback_candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "file": "built-RELEASE_MANIFEST-8534083988b1.json (byte-identical to the artifact; also docs/evidence/gates/RELEASE_MANIFEST.json)"
+  },
+  "production_npm_audit": {
+    "artifact": "release-npm-audit-receipt-dev/npm-audit-receipt.json",
+    "omit_dev": true,
+    "counts": {
+      "critical": 0,
+      "high": 0,
+      "info": 0,
+      "low": 0,
+      "moderate": 0
+    },
+    "result": "pass"
+  },
+  "prior_failed_dispatch": {
+    "run": "47947015674",
+    "cause": "dispatched without release_profile and rollback_manifest inputs; handoff step refused: missing rollback release reference. Build-only; nothing deployed. Not rerun; 47948600990 is a new dispatch with the same inputs as build 47352013068."
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-dev-go-and-lease-request-unapproved",
+  "status": "requested",
+  "is_approval": false,
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "requested_by": "Claude (owner of the task; not an approver)",
+  "approver_required": "Human/Ops = project owner 蔡尚志. No field here is an approval; approved_by/approval_id/nonce are intentionally absent.",
+  "supersedes": "humanops-dev-go-request-8943bf817dba.json / HUMANOPS-DEV-ADMISSION-20261205A: dev moved past 8943bf817dba with non-evidence release-tooling changes (#1867) and uv.lock (#1866), so that approval does not carry over.",
+  "exact_tuple": {
+    "candidate_sha": "8534083988b147048f6527419e3c7192120bb29e",
+    "contains_pr_1860": "yes (PR #1860 merge 408521c85b9e is an ancestor)",
+    "release_id": "odp-8534083988b1",
+    "manifest_digest": "sha256:f0fcbeb7e0c2723f41de0ad9c03582fcfafdecff72af6ec8e6eb78dfca0e7eed",
+    "manifest_run_id": "47948600990",
+    "release_profile": "dev-admin",
+    "target_environment": "dev",
+    "action": "deploy",
+    "rollback_release": "odp-c149044f866b (embedded in the built manifest)",
+    "live_now": "expected odp-c149044f866b; must be re-read right before the lease request"
+  },
+  "decisions_needed": [
+    {
+      "id": "D1-dev-go",
+      "what": "registry release.decision go (admission_target dev) for exactly the tuple above; one Runtime Release deploy phase; dev DB migrations allowed (additive Alembic 0031/0032); external sources stay disabled; no staging/production change."
+    },
+    {
+      "id": "D2-gate-4-disposition",
+      "what": "gate-4 passed-with-deviation for this dev candidate only, accepting (a) H01 external LGPL receipt still missing; (b) dev-only npm lockfile audit 11 moderate + 1 high: ws 8.21.1 HIGH via happy-dom (GHSA-37g9-w4hg-h9qr, unchanged since 8943bf8) and 5 new moderate from glob 7.2.3 GHSA-c6wh-w8c3-cv3g via eslint/flat-cache/rimraf; lockfile identical to 8943bf8; production audit of build 47948600990 = 0.",
+      "evidence": [
+        "npm-audit-8534083988b1.json",
+        "dev-build-47948600990.json",
+        "candidate-ci-8534083988b1.json"
+      ]
+    },
+    {
+      "id": "D3-gate-0-1-acceptance",
+      "what": "accept gate-0 on merge group CI 47802010835 (all green) and push CI 47808865883 (green on attempt 2; attempt 1 one disclosed vitest timing flake), and gate-1 on contract-review-8534083988b1.json (no breaking change)."
+    },
+    {
+      "id": "D4-lease",
+      "what": "one short-lived Supervisor release lease: release_lease_request on this task (kind runtime_release_deploy, candidate/manifest/run above), approved_by Human/Ops with a new approval_id and nonce; task stays in_progress while requested and issued."
+    }
+  ],
+  "slot_loan": {
+    "canonical_working_tree": "temporarily replace the c5ace8df081b bytes (registry 69c5b6c3…, manifest 88d66947…) and restore byte-identical after the deploy",
+    "dev_branch": "this PR replaces the 23959badb6e5 production GO binding on dev; after the deploy a follow-up evidence-only PR restores it byte-identical from git"
+  },
+  "risk": "the deploy dispatches from ref=dev and refuses if any non-evidence commit lands on dev between 853408398 and the dispatch; if that happens this tuple is superseded and must be rebuilt.",
+  "recorded_at": "2026-12-08T00:04:42Z"
+}

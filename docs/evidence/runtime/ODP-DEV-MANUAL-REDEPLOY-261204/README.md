@@ -62,3 +62,16 @@ Still not done (this PR only lands the binding and approval record):
 3. Signed manual dev deploy via the existing Runtime Release dev path; never rerun a failed deploy-dev run.
 4. Restore the c5 registry/manifest byte-identical from `c5-saved-*.json` and prove by sha256.
 5. Read-only `automatic_dev.previous_deployment()` to confirm preflight no longer refuses for unknown live release.
+
+## 2026-12-08 rebind to 8534083988b1
+
+Dev moved past 8943bf817dba with non-evidence changes (#1867 release-lease tooling, #1866 filelock), so `HUMANOPS-DEV-ADMISSION-20261205A` does not carry over. Production `23959badb6e5` finished (run 47809053296, success 2026-12-07T23:41Z) before the slot was touched.
+
+- Build-only run 47948600990 on dev tip `8534083988b1` (dev-admin, rollback `odp-c149044f866b`): manifest `sha256:f0fcbeb7…7eed`, byte-identical to the artifact (`dev-build-47948600990.json`, `built-RELEASE_MANIFEST-8534083988b1.json`). An earlier dispatch 47947015674 omitted the profile/rollback inputs and was refused at the handoff step; nothing deployed, not rerun.
+- Gate-0: merge group 47802010835 all green; push 47808865883 green on attempt 2 after one vitest timing flake (`candidate-ci-8534083988b1.json`). The attempt-2 rerun also re-requested an automatic dev release (run 47949483781), which preflight refused; nothing deployed.
+- Gate-1: OpenAPI byte-identical, same additive 0031/0032 migrations (`contract-review-8534083988b1.json`).
+- Gate-4: production audit 0; dev-only lockfile 11 moderate + 1 high (`npm-audit-8534083988b1.json`). Blocked until the owner decides.
+- Registry rebound, `decision: no-go`. Simulation refuses only on decision and gate-4; with a simulated GO and gate-4 disposition the dev admission and both issuer binding checks are empty (`rebind-8534083988b1-readback.json`).
+- Owner decisions D1–D4: `humanops-dev-go-request-8534083988b1.json`.
+
+The dev branch slot carried the `23959badb6e5` production GO before this merge; the canonical working tree still carries the c5 bytes. Both are restored after the deploy.
