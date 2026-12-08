@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-staging-admission-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-STAGING-ADMISSION-CAC8EC6A3-1783",
+  "approved_by": "Human/Ops",
+  "approval_id": "HUMANOPS-STAGING-ADMISSION-20261208-R1783",
+  "candidate_sha": "cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61",
+  "manifest_digest": "sha256:447a387f4b4682740768c9602ce705daf6914a0b5f27757e26076b77e0b922d1",
+  "manifest_run_id": "47954084663",
+  "target_environment": "staging",
+  "release_profile": "core-ops",
+  "approved_at": "2026-12-06T14:08:16Z",
+  "authorization_basis": {
+    "standing_issue_authorization": "https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7296676564",
+    "driver_contract": "https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7297226869",
+    "prior_production_go": "HUMANOPS-PRODUCTION-GO-20261207-R1783",
+    "owner_rebind_approval": "2026-12-06T14:08:16Z owner 蔡尚志 standing #1783 B-path authorization + rebind approval ('依照你的建議都同意') in Antigravity conversation 22399345-f387-4dca-9438-6dcf570c24ea; PR review gate remains owned by Human/Ops.",
+    "conversation_id": "22399345-f387-4dca-9438-6dcf570c24ea",
+    "context": "Core-ops patch candidate cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61 (odp-cac8ec6a3ba8) builds cleanly on origin/dev tip incorporating PR #1870 (watch_window zero-count distribution p95 handling and LB OIDC Cloud Scheduler API health probe replacing the blocked .run.app uptime check). Exact merge_group CI 47945947493 passed every lane cleanly (11/11 active jobs, all 7 product lanes, zero scope skips), and Runtime Release staging build 47954084663 sealed immutable core-ops manifest sha256:447a387f4b4682740768c9602ce705daf6914a0b5f27757e26076b77e0b922d1 with rollback_release bound to odp-23959badb6e5 (sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882) and 16/16 disabled external sources.",
+    "hard_stops_preserved": [
+      "Old production DB oday, user oday_app, and secret versions 1/2 untouched",
+      "Old staging odp-9de70f949915 untouched (no cleanup of odp-9de70f949915)",
+      "Prior incident evidence, historical receipts, and existing production GCS lease records preserved untouched",
+      "Total isolated A/B rehearsal lifecycle cost <= USD 30 (stop new actions at USD 25; 4h window)"
+    ]
+  }
+}

@@ -896,16 +896,21 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
 
     def test_core_ops_production_plans_the_foundation_without_cloud_run(self) -> None:
         # Pre-first-release foundation bootstrap: oday-prod-api does not exist
-        # yet, so the cloud_run_revision uptime check waits until the first
+        # yet, so the Cloud Scheduler OIDC API health probe waits until the first
         # Runtime Release deploy creates the service.
         bootstrap_code, bootstrap_output = self._plan("prod_core_ops_bootstrap", self._tfvars())
         self.assertEqual(bootstrap_code, 0, bootstrap_output)
-        self.assertNotIn("google_monitoring_uptime_check_config.api_health[0]", self._created(bootstrap_output))
-        self.assertIn("google_monitoring_uptime_check_config.web_login", self._created(bootstrap_output))
-        self.assertIn('google_monitoring_alert_policy.uptime_failure["web"]', self._created(bootstrap_output))
+        bootstrap_created = self._created(bootstrap_output)
+        self.assertNotIn("google_cloud_scheduler_job.api_health_probe[0]", bootstrap_created)
+        self.assertNotIn("google_logging_metric.api_health_probe_failure[0]", bootstrap_created)
+        self.assertNotIn("google_monitoring_alert_policy.api_health_probe_failure[0]", bootstrap_created)
+        self.assertNotIn("google_monitoring_uptime_check_config.api_health[0]", bootstrap_created)
+        self.assertIn("google_monitoring_uptime_check_config.web_login", bootstrap_created)
+        self.assertIn('google_monitoring_alert_policy.uptime_failure["web"]', bootstrap_created)
 
         # Steady-state after first deploy: cloud_run_api_service_deployed = true
-        # enables the OIDC-authenticated cloud_run_revision uptime check and alert.
+        # enables the Cloud Scheduler OIDC probe through the HTTPS LB plus its
+        # log-based failure metric and alert policy.
         code, output = self._plan("prod_core_ops", self._tfvars(cloud_run_api_service_deployed=True))
         self.assertEqual(code, 0, output)
         created = self._created(output)
@@ -913,6 +918,7 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
             [address for address in created if address.startswith("google_cloud_run_v2_service")],
             "production Cloud Run services and their service-scoped IAM belong to the deploy path",
         )
+        self.assertNotIn("google_monitoring_uptime_check_config.api_health[0]", created)
         for address in (
             "module.runtime_foundation.google_sql_database_instance.primary",
             "google_project_iam_custom_role.production_deployer_sql_backup[0]",
@@ -923,12 +929,14 @@ class ProductionCoreOpsPlanTests(unittest.TestCase):
             "google_compute_region_network_endpoint_group.api_lb[0]",
             'google_monitoring_alert_policy.cloud_run_5xx_ratio["api"]',
             "google_monitoring_alert_policy.api_latency_p95",
-            "google_monitoring_uptime_check_config.api_health[0]",
-            'google_monitoring_alert_policy.uptime_failure["api"]',
+            "google_cloud_scheduler_job.api_health_probe[0]",
+            "google_logging_metric.api_health_probe_failure[0]",
+            "google_monitoring_alert_policy.api_health_probe_failure[0]",
         ):
             self.assertIn(address, created)
-        self.assertRegex(output, r'type\s+=\s+"cloud_run_revision"')
-        self.assertIn('resource.type = \\"cloud_run_revision\\"', output)
+        self.assertRegex(output, r'uri\s+=\s+"https://api\.oday-plus\.com\.tw/platform/health"')
+        self.assertIn("oidc_token {", output)
+        self.assertIn('resource.type = \\"cloud_scheduler_job\\"', output)
         self.assertNotIn("staging_deployer", output)
         self.assertRegex(output, r'"attribute\.ref"\s*=\s*"assertion\.ref"')
         self.assertNotIn('"attribute.aud"', output)
