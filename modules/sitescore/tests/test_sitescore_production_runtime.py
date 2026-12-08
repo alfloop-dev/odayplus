@@ -282,6 +282,19 @@ def test_production_model_row_rejects_half_geocoded_location(
         to_sitescore_model_row(feature)
 
 
+def test_production_report_rejects_features_observed_after_prediction_origin() -> None:
+    runtime = RecordingRuntime()
+    service = SiteScoreReportService(
+        repository=InMemorySiteScoreRepository(),
+        model_runtime=runtime,
+        require_production_model=True,
+    )
+    with pytest.raises(ValueError, match="after the prediction origin"):
+        service.score_candidates([_feature()], prediction_origin_time=NOW - timedelta(seconds=1))
+
+    assert runtime.calls == []
+
+
 class _MetadataRuntime(RecordingRuntime):
     """Runtime whose inference result carries a broken ``model_metadata``."""
 

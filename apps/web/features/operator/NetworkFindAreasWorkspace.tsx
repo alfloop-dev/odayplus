@@ -1867,7 +1867,7 @@ export function NetworkFindAreasWorkspace({
     }
   }
 
-  const [surveyRequest, setSurveyRequest] = useState<{ target: SurveyTarget; api: ReturnType<typeof createSurveyAssignmentApi>; tab: number } | null>(null);
+  const [surveyRequest, setSurveyRequest] = useState<{ target: SurveyTarget; targetName: string; api: ReturnType<typeof createSurveyAssignmentApi>; tab: number } | null>(null);
   const [listingSearchRequest, setListingSearchRequest] = useState<{
     zoneId: string; zoneLabel: string; guard: NetworkReadSessionGuard; contextKey: string; locationVersion: number;
   } | null>(null);
@@ -1882,8 +1882,8 @@ export function NetworkFindAreasWorkspace({
     const capture = () => current() ? snapshotReadGuard() : async () => false;
     const api = createSurveyAssignmentApi(NETWORK_OPERATOR_HEADERS, capture);
     api.work = createSurveyEvidenceApi(NETWORK_OPERATOR_HEADERS, capture);
-    return { api, open(target: SurveyTarget, tab: number) {
-      if (current() && !fixturesAllowed) setSurveyRequest({ target, api, tab });
+    return { api, open(target: SurveyTarget, targetName: string, tab: number) {
+      if (current() && !fixturesAllowed) setSurveyRequest({ target, targetName, api, tab });
     } };
   }, [NETWORK_OPERATOR_HEADERS, navigationContextKey, navigationLocationKey, fixturesAllowed]);
 
@@ -2767,7 +2767,7 @@ export function NetworkFindAreasWorkspace({
           <CandidatePanel
             busyCandidateId={submissionBusy ? submissionOffer?.candidateId : busyCandidateId}
             submissionOffers={submissionCandidates}
-            onOpenSurvey={fixturesAllowed ? undefined : (target) => surveyBinding.open(target, activeTab)}
+            onOpenSurvey={fixturesAllowed ? undefined : (target, targetName) => surveyBinding.open(target, targetName, activeTab)}
             onRequestSubmission={(offer) => { void requestReviewSubmission(offer); }}
             candidates={scoringNavigationGeneration === navigationContext.current.generation ? scoringSnapshot?.candidates ?? [] : []}
             fallbackRows={fixturesAllowed && !selectedCandidateId ? viewModel.candidatePipeline : []}
@@ -2880,7 +2880,9 @@ export function NetworkFindAreasWorkspace({
             listings={listingsEffective}
             candidates={localCandidates}
             onSelectZone={selectHeatZone}
-            onOpenSurvey={fixturesAllowed ? undefined : (id) => surveyBinding.open({ kind: "HEAT_ZONE", id }, activeTab)}
+            onOpenSurvey={fixturesAllowed ? undefined : (id) => {
+              if (selectedZone?.id === id) surveyBinding.open({ kind: "HEAT_ZONE", id }, selectedZone.label, activeTab);
+            }}
             onOpenListingSearch={networkLoadState !== "ready" || networkSnapshot?.source !== "api"
               || networkSnapshot.heatZoneAvailability?.state === "unavailable"
               || !selectedZone || !networkSnapshot.heatZones?.some(zone => zone.id === selectedZone.id)
@@ -2918,7 +2920,7 @@ export function NetworkFindAreasWorkspace({
         error={submissionError} correlationId={submissionCorrelation} onSubmit={(form) => { void submitCanonicalReview(form); }}
         onClose={() => { if (!submissionInFlight.current) { submissionSession.current = null; setSubmissionOffer(null); setSubmissionContext(null); setSubmissionError(null); } }} /> : null}
       {surveyRequest?.api === surveyBinding.api && surveyRequest.tab === activeTab && (activeTab === 0 || activeTab === 2)
-        && allowedTabIndices.includes(activeTab) ? <SurveyAssignmentDialog api={surveyRequest.api} target={surveyRequest.target}
+        && allowedTabIndices.includes(activeTab) ? <SurveyAssignmentDialog api={surveyRequest.api} target={surveyRequest.target} targetName={surveyRequest.targetName}
           onClose={() => setSurveyRequest(null)} /> : null}
       {listingSearchRequest && activeTab === 0 && allowedTabIndices.includes(0)
         && listingSearchRequest.contextKey === navigationContext.current.key

@@ -1,0 +1,318 @@
+[
+  {
+    "availableMaintenanceVersions": [
+      "POSTGRES_16_16.R20261126.04_08"
+    ],
+    "backendType": "SECOND_GEN",
+    "connectionName": "odayplus-runtime-20260825:asia-east1:oday-staging-foundation-sql",
+    "createTime": "2026-08-27T08:31:05.608Z",
+    "databaseInstalledVersion": "POSTGRES_16_15",
+    "databaseVersion": "POSTGRES_16",
+    "diskEncryptionConfiguration": {
+      "cmekSourceLogEncryptionEnforced": false,
+      "confidentialMode": false,
+      "kind": "sql#diskEncryptionConfiguration",
+      "kmsKeyName": "projects/odayplus-runtime-20260825/locations/asia-east1/keyRings/oday-staging-runtime/cryptoKeys/oday-staging-runtime"
+    },
+    "diskEncryptionStatus": {
+      "kind": "sql#diskEncryptionStatus",
+      "kmsKeyVersionName": "projects/odayplus-runtime-20260825/locations/asia-east1/keyRings/oday-staging-runtime/cryptoKeys/oday-staging-runtime/cryptoKeyVersions/1"
+    },
+    "etag": "adb250c37ce3f351282fbb94cd081683d1b631a65a34c86da522472bf4e78fdf",
+    "gceZone": "asia-east1-a",
+    "geminiConfig": {
+      "activeQueryEnabled": true,
+      "entitled": false,
+      "googleVacuumMgmtEnabled": false,
+      "indexAdvisorEnabled": false,
+      "oomSessionCancelEnabled": true
+    },
+    "includeReplicasForMajorVersionUpgrade": false,
+    "instanceType": "CLOUD_SQL_INSTANCE",
+    "ipAddresses": [
+      {
+        "ipAddress": "10.149.0.3",
+        "type": "PRIVATE"
+      }
+    ],
+    "kind": "sql#instance",
+    "maintenanceVersion": "POSTGRES_16_15.R20261013.06_02",
+    "name": "oday-staging-foundation-sql",
+    "project": "odayplus-runtime-20260825",
+    "region": "asia-east1",
+    "satisfiesPzi": true,
+    "selfLink": "https://sqladmin.googleapis.com/sql/v1beta4/projects/odayplus-runtime-20260825/instances/oday-staging-foundation-sql",
+    "serverCaCert": {
+      "cert": "-----BEGIN CERTIFICATE-----\nMIIDcTCCAlmgAwIBAgIBADANBgkqhkiG9w0BAQsFADBwMS0wKwYDVQQuEyQwNjBk\nNjNhZi00MjcxLTQ1ZjAtOTlmNy02MjI4MzUwOGFiNTMxHDAaBgNVBAMTE0Nsb3Vk\nIFNRTCBTZXJ2ZXIgQ0ExFDASBgNVBAoTC0dvb2dsZSwgSW5jMQswCQYDVQQGEwJV\nUzAeFw0yNjA4MjcwODM0MjRaFw0zNjA4MjQwODM1MjRaMHAxLTArBgNVBC4TJDA2\nMGQ2M2FmLTQyNzEtNDVmMC05OWY3LTYyMjgzNTA4YWI1MzEcMBoGA1UEAxMTQ2xv\ndWQgU1FMIFNlcnZlciBDQTEUMBIGA1UEChMLR29vZ2xlLCBJbmMxCzAJBgNVBAYT\nAlVTMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmLljGglPwqwiShWr\nmcrO+Lts/2CNxUwE5ap6OL+v7BpjS7Hipoyohc6+YsBjWeBYg2rSvY/mOTWYci3L\nTLMvM/FFyGVAHFsyM/8vxfPpg7V60as/z/ufOdaDdUOUX6L2vyZtUXPmNO+DrWOj\n0ONKw+YFKbrq5jEiMWxFKFseMcWF0inF8srgF2EClNd6k9ZciV43riewvgPoaxw9\nm7NQlCcfVoXYI6HXupghuPXyBYW+JYQGbRDkqIV5llrLTsCNWhUCU6Kx7t7R89Pg\nn3yHxb4ycYviJ44GIHXC+rflunuyjuFWpYl4Af44vXvl1Y8X4ltbUoxld0WEjyfq\n3tb2nwIDAQABoxYwFDASBgNVHRMBAf8ECDAGAQH/AgEAMA0GCSqGSIb3DQEBCwUA\nA4IBAQCUPrWGq6nGbr+SNjBaTTzOXZNS6Uq/nXfuqKJWXqvCDcAIeqQh75trIVS6\ncolYeXUkR0umiX6zvrMdVzi9oOQ6MNNmMOzRJdXA/TIwB8Y5JB5T9yUwXjQuUtkQ\nX+xCPM07y9ekjtyIXHIdvDDui518uR7dhZCOf8OHWsYmeq+me9wAhu26t+q/3yeL\nAQbpUtbja3IVoIcXAlDw4MnCl5iHH5jMNlpf4iXpYkk+J4xRG6qblthzSxfeAMfR\nP87FqcTiAkwIeGDRRlG6YjE+i1a3JZYihOab99WNjxViR0WG97yDaOZA2CJRgixe\nhxtxNycguV/Tvaw55PQiQbRd+Zbv\n-----END CERTIFICATE-----",
+      "certSerialNumber": "0",
+      "commonName": "C=US,O=Google\\, Inc,CN=Cloud SQL Server CA,dnQualifier=060d63af-4271-45f0-99f7-62283508ab53",
+      "createTime": "2026-08-27T08:34:24.476Z",
+      "expirationTime": "2036-08-24T08:35:24.476Z",
+      "instance": "oday-staging-foundation-sql",
+      "kind": "sql#sslCert",
+      "sha1Fingerprint": "251b7152b383eb789c93d5c0bf4a691ae3f3409f"
+    },
+    "serviceAccountEmailAddress": "p767864276141-86xwd9@gcp-sa-cloud-sql.iam.gserviceaccount.com",
+    "settings": {
+      "activationPolicy": "ALWAYS",
+      "availabilityType": "ZONAL",
+      "backupConfiguration": {
+        "backupRetentionSettings": {
+          "retainedBackups": 30,
+          "retentionUnit": "COUNT"
+        },
+        "backupTier": "STANDARD",
+        "enabled": true,
+        "kind": "sql#backupConfiguration",
+        "location": "asia-east1",
+        "pointInTimeRecoveryEnabled": true,
+        "replicationLogArchivingEnabled": true,
+        "startTime": "18:00",
+        "transactionLogRetentionDays": 7,
+        "transactionalLogStorageState": "CLOUD_STORAGE"
+      },
+      "connectorEnforcement": "NOT_REQUIRED",
+      "dataDiskSizeGb": "50",
+      "dataDiskType": "PD_SSD",
+      "databaseFlags": [
+        {
+          "name": "cloudsql.iam_authentication",
+          "value": "on"
+        }
+      ],
+      "deletionProtectionEnabled": true,
+      "edition": "ENTERPRISE",
+      "enableDataplexIntegration": false,
+      "enableGoogleMlIntegration": false,
+      "insightsConfig": {
+        "queryInsightsEnabled": true,
+        "queryPlansPerMinute": 5,
+        "queryStringLength": 4500,
+        "recordApplicationTags": true
+      },
+      "ipConfiguration": {
+        "enablePrivatePathForGoogleCloudServices": true,
+        "ipv4Enabled": false,
+        "privateNetwork": "projects/odayplus-runtime-20260825/global/networks/oday-staging-runtime",
+        "requireSsl": false,
+        "serverCaMode": "GOOGLE_MANAGED_INTERNAL_CA",
+        "serverCertificateRotationMode": "SERVER_CERTIFICATE_ROTATION_MODE_UNSPECIFIED",
+        "sslMode": "ALLOW_UNENCRYPTED_AND_ENCRYPTED"
+      },
+      "kind": "sql#settings",
+      "locationPreference": {
+        "kind": "sql#locationPreference",
+        "zone": "asia-east1-a"
+      },
+      "maintenanceWindow": {
+        "day": 7,
+        "hour": 19,
+        "kind": "sql#maintenanceWindow",
+        "updateTrack": "canary"
+      },
+      "pricingPlan": "PER_USE",
+      "replicationLagMaxSeconds": 31536000,
+      "replicationType": "SYNCHRONOUS",
+      "settingsVersion": "156",
+      "storageAutoResize": true,
+      "storageAutoResizeLimit": "0",
+      "tier": "db-custom-2-7680",
+      "userLabels": {
+        "app": "oday-plus",
+        "environment": "staging",
+        "managed_by": "terraform"
+      }
+    },
+    "sqlNetworkArchitecture": "NEW_NETWORK_ARCHITECTURE",
+    "state": "RUNNABLE"
+  },
+  {
+    "backendType": "SECOND_GEN",
+    "connectionName": "odayplus-runtime-20260825:asia-east1:oday-dev-sql",
+    "createTime": "2026-08-25T00:37:16.094Z",
+    "databaseInstalledVersion": "POSTGRES_16_16",
+    "databaseVersion": "POSTGRES_16",
+    "etag": "9fc417d84145b17cb316d0e017916c351d095499268220db872b56ce57d3fb7c",
+    "gceZone": "asia-east1-a",
+    "geminiConfig": {
+      "activeQueryEnabled": true,
+      "entitled": false,
+      "googleVacuumMgmtEnabled": false,
+      "indexAdvisorEnabled": false,
+      "oomSessionCancelEnabled": true
+    },
+    "includeReplicasForMajorVersionUpgrade": false,
+    "instanceType": "CLOUD_SQL_INSTANCE",
+    "ipAddresses": [
+      {
+        "ipAddress": "35.201.171.208",
+        "type": "PRIMARY"
+      },
+      {
+        "ipAddress": "34.80.15.39",
+        "type": "OUTGOING"
+      },
+      {
+        "ipAddress": "10.50.0.3",
+        "type": "PRIVATE"
+      }
+    ],
+    "kind": "sql#instance",
+    "maintenanceVersion": "POSTGRES_16_16.R20261126.04_08",
+    "name": "oday-dev-sql",
+    "project": "odayplus-runtime-20260825",
+    "region": "asia-east1",
+    "satisfiesPzi": true,
+    "selfLink": "https://sqladmin.googleapis.com/sql/v1beta4/projects/odayplus-runtime-20260825/instances/oday-dev-sql",
+    "serverCaCert": {
+      "cert": "-----BEGIN CERTIFICATE-----\nMIIDcTCCAlmgAwIBAgIBADANBgkqhkiG9w0BAQsFADBwMS0wKwYDVQQuEyQ4MTE1\nNzU4ZS0wOGZmLTQ0ZGMtYjY3Mi1mN2E5YzA4MzA0MWYxHDAaBgNVBAMTE0Nsb3Vk\nIFNRTCBTZXJ2ZXIgQ0ExFDASBgNVBAoTC0dvb2dsZSwgSW5jMQswCQYDVQQGEwJV\nUzAeFw0yNjA4MjUwMDM4MDZaFw0zNjA4MjIwMDM5MDZaMHAxLTArBgNVBC4TJDgx\nMTU3NThlLTA4ZmYtNDRkYy1iNjcyLWY3YTljMDgzMDQxZjEcMBoGA1UEAxMTQ2xv\ndWQgU1FMIFNlcnZlciBDQTEUMBIGA1UEChMLR29vZ2xlLCBJbmMxCzAJBgNVBAYT\nAlVTMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuUm2AThNGYqMD86J\nn89EYAShvyHKFZzaynV1JQfIX7gfRllugxUhLOE/N+TwNdZtwq92YKjEZhZNlP6o\ngbVB7haeZCjS1g60bRqM36XeamivgksYzFWnVMgh7quNHsilIflbnGVhJth+N2kV\n5J93ZOYWaHMF+C3BNIACKMCB8BkNngWrpaICOBeAgNlyFh6AViVuvkcwgU0qvW1R\noIbeWYi0z9a4XF7U6zyEkUxFdkr3oIC5fO0Ygr2AHpwflfQrE9XWsePBU8vy1bjF\nFECfffsvOSI7Xm9PXodc6d3omG2ap7ZUC5Npgcv59l5Np9MDo4Gf3a2C/TvkZwAv\nwnspsQIDAQABoxYwFDASBgNVHRMBAf8ECDAGAQH/AgEAMA0GCSqGSIb3DQEBCwUA\nA4IBAQC5GlNifwJKIrYyW1hfQCEJegnu1Qs6RXKvZYZy2T+JynBH75BDnnUx7OnD\nuXa9WbSj/6imrbiKSGimZbQMGVIBVX3eQHamEVXxW6S3iRRzFWuJ57wMqFS1/lwo\nmiPjRO54dlbBCxGc9oyQ+DK3z68/1LA7R2OJiZSU+KpOj/lELCxkUHmAS7Ictz1S\nGFFtKDXz09WzTn03+7snxVKXL3GMf0pNi6WyoOqVlFMTLbrRHaMVYir3Kk+HB8xX\niCOuTzG22httI7uPwOP1Z5+7GA+ZkJX99j6v9a/tF++qFD+PPyOwynrTJTpxlavV\n1wHBzSdiJI+JUmz7w8gIUiPMqv3A\n-----END CERTIFICATE-----",
+      "certSerialNumber": "0",
+      "commonName": "C=US,O=Google\\, Inc,CN=Cloud SQL Server CA,dnQualifier=8115758e-08ff-44dc-b672-f7a9c083041f",
+      "createTime": "2026-08-25T00:38:06.225Z",
+      "expirationTime": "2036-08-22T00:39:06.225Z",
+      "instance": "oday-dev-sql",
+      "kind": "sql#sslCert",
+      "sha1Fingerprint": "d6ddcab5f04deb4e188fcb3d74e004734c845b6e"
+    },
+    "serviceAccountEmailAddress": "p767864276141-1z0csp@gcp-sa-cloud-sql.iam.gserviceaccount.com",
+    "settings": {
+      "activationPolicy": "ALWAYS",
+      "availabilityType": "ZONAL",
+      "backupConfiguration": {
+        "backupRetentionSettings": {
+          "retainedBackups": 7,
+          "retentionUnit": "COUNT"
+        },
+        "backupTier": "STANDARD",
+        "enabled": true,
+        "kind": "sql#backupConfiguration",
+        "pointInTimeRecoveryEnabled": true,
+        "replicationLogArchivingEnabled": true,
+        "startTime": "18:00",
+        "transactionLogRetentionDays": 7,
+        "transactionalLogStorageState": "CLOUD_STORAGE"
+      },
+      "connectorEnforcement": "NOT_REQUIRED",
+      "dataDiskSizeGb": "10",
+      "dataDiskType": "PD_SSD",
+      "deletionProtectionEnabled": false,
+      "edition": "ENTERPRISE",
+      "enableDataplexIntegration": true,
+      "insightsConfig": {
+        "queryInsightsEnabled": true,
+        "recordApplicationTags": true,
+        "recordClientAddress": true
+      },
+      "ipConfiguration": {
+        "ipv4Enabled": true,
+        "privateNetwork": "projects/odayplus-runtime-20260825/global/networks/default",
+        "requireSsl": false,
+        "serverCaMode": "GOOGLE_MANAGED_INTERNAL_CA",
+        "serverCertificateRotationMode": "SERVER_CERTIFICATE_ROTATION_MODE_UNSPECIFIED",
+        "sslMode": "ALLOW_UNENCRYPTED_AND_ENCRYPTED"
+      },
+      "kind": "sql#settings",
+      "locationPreference": {
+        "kind": "sql#locationPreference",
+        "zone": "asia-east1-a"
+      },
+      "pricingPlan": "PER_USE",
+      "replicationLagMaxSeconds": 31536000,
+      "replicationType": "SYNCHRONOUS",
+      "settingsVersion": "150",
+      "storageAutoResize": true,
+      "storageAutoResizeLimit": "0",
+      "tier": "db-f1-micro"
+    },
+    "sqlNetworkArchitecture": "NEW_NETWORK_ARCHITECTURE",
+    "state": "RUNNABLE"
+  },
+  {
+    "backendType": "SECOND_GEN",
+    "connectionName": "odayplus-runtime-20260825:asia-east1:oday-staging-sql",
+    "createTime": "2026-08-26T00:51:14.754Z",
+    "databaseInstalledVersion": "POSTGRES_16_16",
+    "databaseVersion": "POSTGRES_16",
+    "etag": "c2e6e2208e6db5a5880567e917095bb89b19bf89c6e66023e35f5145edfd8177",
+    "gceZone": "asia-east1-a",
+    "geminiConfig": {
+      "activeQueryEnabled": false,
+      "entitled": false,
+      "googleVacuumMgmtEnabled": false,
+      "indexAdvisorEnabled": false,
+      "oomSessionCancelEnabled": true
+    },
+    "includeReplicasForMajorVersionUpgrade": false,
+    "instanceType": "CLOUD_SQL_INSTANCE",
+    "ipAddresses": [
+      {
+        "ipAddress": "10.50.0.5",
+        "type": "PRIVATE"
+      }
+    ],
+    "kind": "sql#instance",
+    "maintenanceVersion": "POSTGRES_16_16.R20261126.04_08",
+    "name": "oday-staging-sql",
+    "project": "odayplus-runtime-20260825",
+    "region": "asia-east1",
+    "satisfiesPzi": true,
+    "selfLink": "https://sqladmin.googleapis.com/sql/v1beta4/projects/odayplus-runtime-20260825/instances/oday-staging-sql",
+    "serverCaCert": {
+      "cert": "-----BEGIN CERTIFICATE-----\nMIIDcTCCAlmgAwIBAgIBADANBgkqhkiG9w0BAQsFADBwMS0wKwYDVQQuEyRiN2Ex\nYjU1OS04YjRkLTQyOTEtOWVhMC1mZDk1OTI5MmQ4ZTAxHDAaBgNVBAMTE0Nsb3Vk\nIFNRTCBTZXJ2ZXIgQ0ExFDASBgNVBAoTC0dvb2dsZSwgSW5jMQswCQYDVQQGEwJV\nUzAeFw0yNjA4MjYwMDUyNDZaFw0zNjA4MjMwMDUzNDZaMHAxLTArBgNVBC4TJGI3\nYTFiNTU5LThiNGQtNDI5MS05ZWEwLWZkOTU5MjkyZDhlMDEcMBoGA1UEAxMTQ2xv\ndWQgU1FMIFNlcnZlciBDQTEUMBIGA1UEChMLR29vZ2xlLCBJbmMxCzAJBgNVBAYT\nAlVTMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoyeW//a7d8C+iYkk\nkmFtxIt+zhGxAOUJv575Ksf61U45spnKsGP8I4WpXLj7Gu5NAzeP2X72bPDrD1Dx\nL5j6hToYKd3Dss/lnHTToFEGGl7QlvdvryIBLfuAOzt9vcjgFpnUvpvu6vdivlLo\nP7qJi8lhc4HOmStY9Har2eRHbZm+7W8oMYQNIAlNu/C1Kuf55Q+VvOPPV1PzXbq8\nhpyG+scVcZtvVvusok+/I32I4TZ1SktTjm/2Z+OMo4A/ZVrSr87+wheARqxL7Geq\nt4ATfWRlGvxNfde21/rxW8qMO2ZiU42CvE2bK12L1VjWGAdTVE1vtSQILkWV5J7S\neUF0aQIDAQABoxYwFDASBgNVHRMBAf8ECDAGAQH/AgEAMA0GCSqGSIb3DQEBCwUA\nA4IBAQCetAnXedTzhWIdWOnzsK6NnQhOSNe/P1EOpuiGJLMZybOx7j9KGAAf7l0v\nu2Zp0UHAQPA43hJcs+9ntPasMiIjwZz39bPa1YaULZLfxOfQZzqZAFqCNAlO93bY\nZOBWmpEUws1hU2rwO/YHvfDfQFM4wKnXOmgOfISVqIx4C8rRWX8hoQc4jk6jKPDF\noJrWdXaOhC6pB8Fayiu96Efd18DpuFTrtG1EqTUrXavN/dxRvIvtDPtTVQt79XC0\nai4snO8PtLBySoaQPZDtUP1p6+xMb22ROrBI4tGNCEniavhU/nCakAGTFrGdLFQr\nQX3r/bofOpGdPB9glqL6SSRROURl\n-----END CERTIFICATE-----",
+      "certSerialNumber": "0",
+      "commonName": "C=US,O=Google\\, Inc,CN=Cloud SQL Server CA,dnQualifier=b7a1b559-8b4d-4291-9ea0-fd959292d8e0",
+      "createTime": "2026-08-26T00:52:46.855Z",
+      "expirationTime": "2036-08-23T00:53:46.855Z",
+      "instance": "oday-staging-sql",
+      "kind": "sql#sslCert",
+      "sha1Fingerprint": "a73157888e6ba5c2cc04097d3b30035965ffa8a1"
+    },
+    "serviceAccountEmailAddress": "p767864276141-tyo52a@gcp-sa-cloud-sql.iam.gserviceaccount.com",
+    "settings": {
+      "activationPolicy": "ALWAYS",
+      "availabilityType": "ZONAL",
+      "backupConfiguration": {
+        "backupRetentionSettings": {
+          "retainedBackups": 7,
+          "retentionUnit": "COUNT"
+        },
+        "backupTier": "STANDARD",
+        "enabled": true,
+        "kind": "sql#backupConfiguration",
+        "pointInTimeRecoveryEnabled": true,
+        "replicationLogArchivingEnabled": true,
+        "startTime": "19:00",
+        "transactionLogRetentionDays": 7,
+        "transactionalLogStorageState": "CLOUD_STORAGE"
+      },
+      "connectorEnforcement": "NOT_REQUIRED",
+      "dataDiskSizeGb": "20",
+      "dataDiskType": "PD_SSD",
+      "deletionProtectionEnabled": false,
+      "edition": "ENTERPRISE",
+      "enableDataplexIntegration": true,
+      "ipConfiguration": {
+        "ipv4Enabled": false,
+        "privateNetwork": "projects/odayplus-runtime-20260825/global/networks/default",
+        "requireSsl": false,
+        "serverCaMode": "GOOGLE_MANAGED_INTERNAL_CA",
+        "serverCertificateRotationMode": "SERVER_CERTIFICATE_ROTATION_MODE_UNSPECIFIED",
+        "sslMode": "ALLOW_UNENCRYPTED_AND_ENCRYPTED"
+      },
+      "kind": "sql#settings",
+      "locationPreference": {
+        "kind": "sql#locationPreference",
+        "zone": "asia-east1-a"
+      },
+      "pricingPlan": "PER_USE",
+      "replicationLagMaxSeconds": 31536000,
+      "replicationType": "SYNCHRONOUS",
+      "settingsVersion": "143",
+      "storageAutoResize": true,
+      "storageAutoResizeLimit": "0",
+      "tier": "db-f1-micro"
+    },
+    "sqlNetworkArchitecture": "NEW_NETWORK_ARCHITECTURE",
+    "state": "RUNNABLE"
+  }
+]

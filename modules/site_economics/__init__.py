@@ -5,6 +5,12 @@ Provides contract: odayplus.site-economics.v1
 Requires contract: emgi.site-market-context.v1
 """
 
+from modules.site_economics.application.format_conversion import (
+    ConversionDataBundle,
+    FormatConversionService,
+    StoreConversionPortfolioSummary,
+    load_conversion_bundle,
+)
 from modules.site_economics.application.service import (
     SimulationOverrides,
     SiteEconomicsService,
@@ -18,6 +24,20 @@ from modules.site_economics.domain.contracts import (
     SimulationAssumptionsSnapshot,
     SiteEconomicsDocument,
     validate_site_economics_document,
+)
+from modules.site_economics.domain.format_conversion import (
+    FORMAT_CONVERSION_CONTRACT_ID,
+    FORMAT_CONVERSION_CONTRACT_VERSION,
+    FORMAT_CONVERSION_EVENT_TYPE,
+    FORMAT_CONVERSION_SCHEMA_FIELDS,
+    ConversionRampCurveRegistry,
+    FormatConversionConflictError,
+    FormatConversionError,
+    FormatConversionEvent,
+    FormatConversionStoreNotFoundError,
+    FormatConversionValidationError,
+    FormatConversionWriteResult,
+    validate_format_conversion_event,
 )
 from modules.site_economics.domain.formats import (
     DEFAULT_FORMAT_REGISTRY,
@@ -51,6 +71,8 @@ from modules.site_economics.domain.models import (
     UtilitiesCostSpec,
 )
 from modules.site_economics.domain.simulator import (
+    ConversionSimulationInput,
+    ConversionSimulationResult,
     SimulationInput,
     SimulationResult,
     SiteEconomicsSimulator,
@@ -60,6 +82,8 @@ from modules.site_economics.domain.simulator import (
     compute_pmt,
 )
 from modules.site_economics.infrastructure.repositories import (
+    FormatConversionRepository,
+    InMemoryFormatConversionRepository,
     InMemorySiteEconomicsRepository,
     SiteEconomicsRepository,
 )
@@ -71,13 +95,30 @@ __all__ = [
     "CapitalAssetKind",
     "CapitalAssetSpec",
     "CensoringType",
+    "ConversionDataBundle",
+    "ConversionRampCurveRegistry",
+    "ConversionSimulationInput",
+    "ConversionSimulationResult",
     "DEFAULT_FORMAT_REGISTRY",
     "DecisionAssessment",
     "ENGINE_VERSION",
     "EconomicsDecision",
+    "FORMAT_CONVERSION_CONTRACT_ID",
+    "FORMAT_CONVERSION_CONTRACT_VERSION",
+    "FORMAT_CONVERSION_EVENT_TYPE",
+    "FORMAT_CONVERSION_SCHEMA_FIELDS",
     "FinancialMetricsSummary",
     "FinancingSpec",
     "FitoutSpec",
+    "FormatConversionConflictError",
+    "FormatConversionError",
+    "FormatConversionEvent",
+    "FormatConversionRepository",
+    "FormatConversionService",
+    "FormatConversionStoreNotFoundError",
+    "FormatConversionValidationError",
+    "FormatConversionWriteResult",
+    "InMemoryFormatConversionRepository",
     "InMemorySiteEconomicsRepository",
     "MachineClass",
     "MachineMixItem",
@@ -99,6 +140,7 @@ __all__ = [
     "SiteEconomicsService",
     "SiteEconomicsSimulator",
     "SiteOperatingParameters",
+    "StoreConversionPortfolioSummary",
     "TargetFormatRegistry",
     "TargetFormatSpec",
     "TaxSpec",
@@ -110,5 +152,7 @@ __all__ = [
     "compute_npv",
     "compute_payback",
     "compute_pmt",
+    "load_conversion_bundle",
+    "validate_format_conversion_event",
     "validate_site_economics_document",
 ]

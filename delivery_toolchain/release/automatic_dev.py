@@ -18,7 +18,7 @@ import subprocess
 import time
 import zipfile
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -37,12 +37,17 @@ DEPLOY_JOB = "Deploy the admitted artifact by immutable digest"
 # The step whose success means dev traffic and live gates are committed; later
 # evidence-publication steps can still fail the job without undoing it.
 LIVE_STEP = "Deploy Cloud Run by immutable digest"
-# Runs only after LIVE_STEP failed. Its success, plus the artifact it publishes,
-# is the only positive evidence of what a failed live step left live.
+# Runs only after LIVE_STEP failed. Its success, plus the receipt line it prints
+# into its own job log, is the only positive evidence of what a failed live
+# step left live. Re-running a run deletes every artifact of its earlier
+# attempts (run 47127386695: artifact 15739142140 404 after the rerun), while
+# each attempt's job logs stay readable, so the log -- not the artifact --
+# carries the proof. The artifact remains an operator download only.
 RESTORE_STEP = "Read back dev live state after a failed live step"
 RESTORE_ARTIFACT = "dev-failed-live-step-readback"
 RESTORE_FILE = "dev-failed-live-step-readback.json"
 RESTORE_KIND = "dev-failed-live-step-readback-v2"
+RESTORE_LOG_MARKER = "Dev failed live step read-back receipt: "
 DEPLOYED_ARTIFACT = "deployed-release-manifest-dev"
 COMPONENTS = ("api", "web", "worker", "scheduler")
 
@@ -218,21 +223,40 @@ def live_step_outcome(job: dict[str, Any]) -> tuple[str, str]:
     return "uncertain", when
 
 
-def restoration_readback(run: dict[str, Any], attempt: int) -> str | None | bool:
+def restoration_readback(run: dict[str, Any], attempt: int,
+                         job: dict[str, Any]) -> str | None | bool:
     """Release (16-hex prefix) the read-back proved live, ``None`` for an empty
-    target, or ``False`` when no valid read-back artifact proves either."""
-    name = f"{RESTORE_ARTIFACT}-{attempt}"
-    artifacts = api(f"actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
-    matches = [a for a in artifacts if a.get("name") == name]
-    if len(matches) != 1 or matches[0].get("expired"):
+    target, or ``False`` when no valid read-back receipt proves either.
+
+    The receipt is the one line the read-back step printed into this attempt's
+    deploy job log. Attempt logs survive a rerun of the run; its artifacts do
+    not. The line only counts when it is the job log's sole receipt line and
+    the runner stamped it while the successful read-back step was running, so
+    no other step's output can stand in for it. A failed log read refuses.
+    """
+    steps = [s for s in job.get("steps") or [] if isinstance(s, dict) and s.get("name") == RESTORE_STEP]
+    if len(steps) != 1 or steps[0].get("conclusion") != "success":
         return False
-    archive = api(f"actions/artifacts/{matches[0]['id']}/zip", raw=True)
+    started, finished = parse_iso(steps[0].get("started_at")), parse_iso(steps[0].get("completed_at"))
+    if started == datetime.min.replace(tzinfo=UTC) or finished < started:
+        return False
+    archive = api(f"actions/runs/{run['id']}/attempts/{attempt}/logs", raw=True)
     with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
-        entries = zipped.infolist()
-        if (len(entries) != 1 or entries[0].filename != RESTORE_FILE
-                or entries[0].file_size > 100_000):
+        logs = [e for e in zipped.infolist()
+                if re.fullmatch(r"[0-9]+_" + re.escape(DEPLOY_JOB) + r"\.txt", e.filename)]
+        if len(logs) != 1 or logs[0].file_size > 50_000_000:
             return False
-        receipt = json.loads(zipped.read(entries[0]))
+        text = zipped.read(logs[0]).decode("utf-8-sig", errors="replace")
+    lines = [line.partition(" ") for line in text.splitlines()
+             if RESTORE_LOG_MARKER in line]
+    # Step times are whole seconds (truncated); runner log stamps are finer.
+    if (len(lines) != 1 or not lines[0][2].startswith(RESTORE_LOG_MARKER)
+            or not started <= parse_iso(lines[0][0]) < finished + timedelta(seconds=1)):
+        return False
+    try:
+        receipt = json.loads(lines[0][2][len(RESTORE_LOG_MARKER):])
+    except ValueError:
+        return False
     title = str(run.get("display_title", "")).split()
     live = receipt.get("live_release") if isinstance(receipt, dict) else False
     if (not isinstance(receipt, dict) or receipt.get("kind") != RESTORE_KIND
@@ -257,8 +281,11 @@ def deployed_attempts(run: dict[str, Any]) -> list[dict[str, Any]]:
     * ``complete`` -- the deploy job succeeded; its manifest is retained.
     * ``committed`` -- the live step succeeded but the job failed later (for
       example while publishing evidence): live, but its manifest is unproven.
-    * ``restored`` -- the live step failed and a post-failure live read-back
-      proved live dev is wholly ``restored_release`` (``None``: empty target).
+    * ``readback`` -- the live step failed and the post-failure read-back step
+      succeeded. :func:`settle_readback` turns it into ``restored`` (live dev
+      proven to be wholly ``restored_release``; ``None``: empty target) or
+      ``uncertain`` once the decision needs it, so expired logs of old
+      attempts the decision never consults cannot block a release.
     * ``uncertain`` -- the live step started and did not succeed, with no such
       proof. Its live effect is unknown.
 
@@ -275,7 +302,6 @@ def deployed_attempts(run: dict[str, Any]) -> list[dict[str, Any]]:
         for j in jobs:
             if j.get("name") != DEPLOY_JOB:
                 continue
-            restored: str | None = None
             if j.get("conclusion") == "success":
                 kind, completed_at = "complete", (
                     j.get("completed_at")
@@ -290,22 +316,28 @@ def deployed_attempts(run: dict[str, Any]) -> list[dict[str, Any]]:
                 kind, completed_at = live_step_outcome(j)
                 if kind == "not_started":
                     break
-                if kind == "readback":
-                    proven = restoration_readback(run, attempt)
-                    if proven is False:
-                        kind = "uncertain"
-                    else:
-                        kind, restored = "restored", proven
             found.append({
                 "attempt": attempt,
                 "completed_at": completed_at,
                 "job_id": j.get("id"),
+                "job": j,
                 "kind": kind,
                 "complete": kind == "complete",
-                "restored_release": restored,
+                "restored_release": None,
             })
             break
     return found
+
+
+def settle_readback(entry: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a ``readback`` attempt into ``restored`` or ``uncertain`` in place."""
+    if entry["kind"] == "readback":
+        proven = restoration_readback(run, int(entry["attempt"]), entry["job"])
+        if proven is False:
+            entry["kind"] = "uncertain"
+        else:
+            entry["kind"], entry["restored_release"] = "restored", proven
+    return entry
 
 
 def paged(path: str, *, pages: int = 20) -> list[Any]:
@@ -399,7 +431,7 @@ def previous_deployment() -> tuple[dict[str, Any], dict[str, Any]] | None:
         return None
 
     events.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    newest, best_run, title = events[0][3], events[0][4], events[0][5]
+    newest, best_run, title = settle_readback(events[0][3], events[0][4]), events[0][4], events[0][5]
     if newest["kind"] == "committed":
         # Live dev is this run's release, but its job failed after the live
         # commit, so the deployed manifest is unproven. Neither an older
@@ -409,7 +441,9 @@ def previous_deployment() -> tuple[dict[str, Any], dict[str, Any]] | None:
                       "its deployed manifest is unproven, so no predecessor is selected. "
                       "Run a signed manual dev deploy with an explicit rollback manifest.")
     if newest["kind"] == "uncertain":
-        if any(item[3]["kind"] in {"complete", "committed"}
+        # Read-backs settle lazily and in order, so the scan stops at the
+        # newest older release that could still be live.
+        if any(settle_readback(item[3], item[4])["kind"] in {"complete", "committed"}
                or (item[3]["kind"] == "restored" and item[3]["restored_release"] is not None)
                for item in events[1:]):
             raise Refused(
@@ -671,6 +705,10 @@ def main(argv: list[str] | None = None) -> int:
             receipt = failed_live_step_readback(dict(os.environ), args.baseline)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(receipt, indent=2) + "\n")
+            # The one line history reads back: this attempt's job log outlives
+            # a rerun of the run, the uploaded artifact does not.
+            print(RESTORE_LOG_MARKER + json.dumps(receipt, sort_keys=True, separators=(",", ":")),
+                  flush=True)
             print("Live dev read-back: "
                   + (f"release {receipt['live_release']} serves all traffic."
                      if receipt["live_release"] else "target is empty."))

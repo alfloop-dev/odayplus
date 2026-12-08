@@ -1133,6 +1133,40 @@ def test_native_sql_worker_delivery_context_reader_cas_and_cold_duplicate(intake
 
 
 @pytest.mark.parametrize(
+    "field,value",
+    [("prior_90d_cell_transaction_count", None), ("feature_snapshot_time", "2000-01-01T00:00:00+00:00")],
+)
+def test_native_current_pit_observation_checks_current_sql_features(intake_db, tmp_path, field, value):
+    from modules.listing.application.candidate_score_context import CandidateScoreContextReader
+    from tests.integration.test_operator_intake_promotion_postgresql import _native_bundle
+
+    bundle = _native_bundle(intake_db, tmp_path / "synthetic-current-pit-observation")
+    try:
+        ids, _ = _approve_native_score(intake_db, bundle, retrieved=True)
+        repository = bundle.listing_repository_for_tenant(TENANT)
+        cached, = repository.list_candidates()
+        reader = CandidateScoreContextReader(tenant_id=TENANT, repository=repository,
+            engine=bundle.engine, store=bundle.assisted_intake_store)
+        assert reader.read(cached).admission["pit"]["state"] == "verified"
+
+        # Simulate a changed observation between the candidate list read and its
+        # authoritative input read. The original pinned candidate is still valid history.
+        with intake_db.connect() as connection:
+            connection.execute("UPDATE expansion.listing_revisions SET effective_values=effective_values || %s::jsonb "
+                "WHERE tenant_id=%s AND listing_revision_id=%s", (json.dumps({field: value}), TENANT, ids["revision_id"]))
+
+        observed = reader.read(cached)
+        assert observed.admission["source"]["state"] == "verified"
+        assert observed.admission["currentInputs"] == {"state": "blocked", "reasonCode": "SITESCORE_CANDIDATE_INPUT_STALE"}
+        assert observed.admission["pit"]["state"] == "blocked"
+        expected = datetime.fromisoformat(value) if value is not None else None
+        assert getattr(observed.current_draft, field) == expected
+        assert getattr(cached, field) != expected
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize(
     "mutation",
     ["kill_switch", "parser_rollback", "listing_version", "address_revision", "geo_removed", "intake_state"],
 )

@@ -637,8 +637,34 @@ restore_scheduler_trigger() {
   if [ "$(python3 "${ODP_SCHEDULER_HELPER}" exists --description="${snapshot}")" != "true" ]; then
     echo "Trigger '${trigger}' was absent prior to deploy; deleting candidate if present..." >&2
     if [ "$(python3 "${ODP_SCHEDULER_HELPER}" exists --description="${current}")" = "true" ]; then
-      gcloud scheduler jobs delete "${trigger}" --location="${GCP_REGION}" \
-        --project="${GCP_PROJECT}" --quiet || { rm -f "${current}"; return 1; }
+      local delete_error retry_readback previous_update current_update
+      if ! delete_error="$(gcloud scheduler jobs delete "${trigger}" --location="${GCP_REGION}" \
+        --project="${GCP_PROJECT}" --quiet 2>&1)"; then
+        printf '%s\n' "${delete_error}" >&2
+        if [[ "${delete_error}" == *'ABORTED: sync mutate calls cannot be queued'* ]]; then
+          # The preceding create/pause/update may still hold the Scheduler
+          # mutation lock. Retry once only for the same installed trigger.
+          sleep 15
+          retry_readback="$(mktemp)"
+          if ! capture_scheduler_trigger "${trigger}" "${retry_readback}"; then
+            rm -f "${current}" "${retry_readback}"
+            return 1
+          fi
+          if [ "$(python3 "${ODP_SCHEDULER_HELPER}" exists --description="${retry_readback}")" = "true" ]; then
+            if ! previous_update="$(python3 "${ODP_SCHEDULER_HELPER}" field --description="${current}" --field=userUpdateTime)" \
+              || ! current_update="$(python3 "${ODP_SCHEDULER_HELPER}" field --description="${retry_readback}" --field=userUpdateTime)" \
+              || [ "${previous_update}" != "${current_update}" ] \
+              || ! python3 "${ODP_SCHEDULER_HELPER}" compare --before="${current}" --after="${retry_readback}"; then
+              echo "Error: scheduler trigger '${trigger}' changed or could not be verified before delete retry." >&2
+              rm -f "${current}" "${retry_readback}"
+              return 1
+            fi
+            gcloud scheduler jobs delete "${trigger}" --location="${GCP_REGION}" \
+              --project="${GCP_PROJECT}" --quiet || echo "Delete retry for '${trigger}' returned an error; verifying absence." >&2
+          fi
+          rm -f "${retry_readback}"
+        fi
+      fi
     fi
     capture_scheduler_trigger "${trigger}" "${current}" \
       && python3 "${ODP_SCHEDULER_HELPER}" compare --before="${snapshot}" --after="${current}" || failed=1

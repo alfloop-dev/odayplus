@@ -39,7 +39,7 @@ def test_alert_notification_preserves_actual_owner_timestamp_and_closed_state() 
     assert projector._alert_notifications([Alert(**{**alert.__dict__, "status": "closed"})]) == []
 
 
-def test_alert_queue_task_opens_materialized_issue_not_raw_alert_id() -> None:
+def test_alert_queue_task_yields_to_its_materialized_issue() -> None:
     projector = OperatorLiveRepository(SimpleNamespace(mode="memory"))
     alert = Alert(
         alert_id="queue-alert", tenant_id="tenant-a", store_id="store-a",
@@ -52,15 +52,19 @@ def test_alert_queue_task_opens_materialized_issue_not_raw_alert_id() -> None:
         alerts_by_store={"store-a": [alert]}, existing_state=None,
     )
     issue = state["issues"][0]
-    rows = projector._alert_tasks([alert], state["issues"])
-    assert len(rows) == 1
-    assert rows[0]["id"] == alert.alert_id
-    # The Store workspace resolves entityId against Store Ops issue IDs.
-    assert rows[0]["target"] == {"workspace": "store", "entityId": issue["id"], "tab": "forecastOps"}
+    # The materialized issue is the queue row for this work; the alert must not
+    # appear a second time, whatever the issue's own workflow status is.
+    assert projector._alert_tasks([alert], state["issues"]) == []
+    assert projector._alert_tasks([alert], [{**issue, "status": "closed"}]) == []
+    issue_rows = projector._store_ops_tasks(state["issues"])
+    assert [row["id"] for row in issue_rows] == [issue["id"]]
+    # Without exactly one issue the alert stays listed, opening only the
+    # Store workspace -- never the raw alert ID as a Store Ops entity.
     for candidates in (None, [], [{**issue, "storeId": "other-store"}],
                        [issue, {**issue, "id": "second-ambiguous-issue"}]):
-        unresolved = projector._alert_tasks([alert], candidates)[0]
-        assert unresolved["target"] == {"workspace": "store"}
+        rows = projector._alert_tasks([alert], candidates)
+        assert [row["id"] for row in rows] == [alert.alert_id]
+        assert rows[0]["target"] == {"workspace": "store"}
 
 
 def test_ingestion_notification_uses_only_supplied_completion_time_and_no_fake_categories() -> None:

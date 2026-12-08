@@ -76,6 +76,7 @@ to keep secret, and one it does not have to share at all:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import sys
@@ -451,7 +452,7 @@ def verified_lineage_recovery(lease: Any, *, public_key: Any) -> dict[str, Any] 
     binding = lease.get(LINEAGE_RECOVERY_FIELD)
     if lineage_recovery_errors(binding, target_environment=lease.get("target_environment")):
         return None
-    return dict(binding)
+    return copy.deepcopy(binding)
 
 
 def admit_release(

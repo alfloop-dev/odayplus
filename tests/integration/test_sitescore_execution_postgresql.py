@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime
 from uuid import uuid4
 
 import pytest
@@ -451,13 +452,18 @@ def test_retry_failed_execution_uses_same_job_generation_and_preserves_candidate
     retried = delivery.retry_execution(request["executionRequestId"], principal=principal,
         expected_version=failed["actualVersion"], expected_job_version=failed["jobVersion"], reason="Synthetic local retry", idempotency_key=key, correlation_id=str(uuid4()))
     assert retried["jobId"] == request["jobId"] and retried["status"] == "QUEUED"
-    assert _physical(db, request["jobId"])["payload"]["generation"] == old["payload"]["generation"] + 1
+    retried_payload = _physical(db, request["jobId"])["payload"]
+    assert retried_payload["generation"] == old["payload"]["generation"] + 1
+    origin = old["payload"]["prediction_origin_time"]
+    assert retried_payload["prediction_origin_time"] == origin
     replay = delivery.retry_execution(request["executionRequestId"], principal=principal,
         expected_version=failed["actualVersion"], expected_job_version=failed["jobVersion"], reason="Synthetic local retry", idempotency_key=key, correlation_id=str(uuid4()))
     assert replay["jobVersion"] == retried["jobVersion"]
     runtime.infer = original_infer
     handle_score_execution(_claim(bundle, request["jobId"]), bundle, model_runtime=runtime, model_admission=authority)
     assert delivery.get_execution(request["executionRequestId"], principal=principal)["status"] == "SUCCEEDED"
+    report = delivery._reports(TENANT).latest(promotion["candidate_site_id"])
+    assert report is not None and report.prediction_origin_time == datetime.fromisoformat(origin)
     assert _physical(db, promotion["site_score_job_id"])["status"] == "SUCCEEDED"
 
 
@@ -1010,6 +1016,192 @@ def test_actual_operator_factory_202_queued_job_worker_and_exact_receipt_get(suc
     assert replay.status_code == 202 and replay.json()["executionRequest"]["created"] is False
     assert len(runtime.calls) == 2
 
+
+def _assert_native_score_lineage_keeps_original_revision(database, bundle, promotion, original_ids):
+    import json
+
+    from psycopg.types.json import Jsonb
+
+    from modules.external_data.application.assisted_intake import content_fingerprint
+    from shared.infrastructure.persistence.canonical_intakes_sql import load_native_score_parents
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _seed_native_ready_intake,
+    )
+
+    parents = {
+        "intake_id": original_ids["intake_id"],
+        "promotion_decision_id": promotion["promotion_decision_id"],
+        "candidate_site_id": promotion["candidate_site_id"],
+        "job_id": promotion["site_score_job_id"],
+        "lock_mode": 1,
+    }
+
+    def read(tenant=TENANT):
+        with bundle.canonical_identity_graph().transaction(tenant):
+            return load_native_score_parents(bundle.engine, tenant, **parents)
+
+    original_intake, original_promotion, original_candidate = read()
+    assert original_intake["source_snapshot_id"] == original_ids["snapshot_id"]
+    assert original_intake["parser_run_id"] == original_ids["parser_run_id"]
+    # An isolated later revision with a different Intake's recorded snapshot.
+    # This is a loader fixture. It does not authorize a new score.
+    later = _seed_native_ready_intake(database)
+    revision_id = str(uuid4())
+    with database.connect(autocommit=False) as connection:
+        connection.execute("SELECT set_config('app.tenant_id',%s,true)", (TENANT,))
+        values, = connection.execute(
+            "SELECT effective_values FROM expansion.listing_revisions WHERE tenant_id=%s AND listing_id=%s "
+            "AND listing_revision_id=%s", (TENANT, original_ids["listing_id"], original_ids["revision_id"]),
+        ).fetchone()
+        revised_values = {**values, "rent": values["rent"] + 1}
+        connection.execute(
+            "INSERT INTO expansion.listing_revisions (listing_revision_id,tenant_id,listing_id,revision_no,"
+            "revision_kind,source_snapshot_id,normalized_values,effective_values,material_fingerprint,"
+            "supersedes_revision_id) "
+            "SELECT %s,tenant_id,listing_id,revision_no+1,'CONTENT_CHANGED',%s,%s,%s,%s,"
+            "listing_revision_id FROM expansion.listing_revisions "
+            "WHERE tenant_id=%s AND listing_id=%s AND listing_revision_id=%s",
+            (revision_id, later["snapshot_id"], Jsonb(revised_values), Jsonb(revised_values),
+             content_fingerprint(revised_values), TENANT, original_ids["listing_id"], original_ids["revision_id"]),
+        )
+        connection.execute(
+            "UPDATE expansion.listings SET current_revision_id=%s,version=version+1 WHERE tenant_id=%s AND listing_id=%s",
+            (revision_id, TENANT, original_ids["listing_id"]),
+        )
+        connection.commit()
+
+    intake, saved_promotion, current_candidate = read()
+    assert intake == original_intake
+    assert saved_promotion == original_promotion
+    assert original_candidate.listing.snapshot_id == original_ids["snapshot_id"]
+    assert current_candidate.listing.snapshot_id == later["snapshot_id"]
+    assert current_candidate.listing.rent_amount == original_candidate.listing.rent_amount + 1
+    with pytest.raises(ScoreDeliveryDenied, match="^SITESCORE_PARENT_BINDING_DENIED$"):
+        read(str(uuid4()))
+
+    # Refuse a missing revision or one owned by another Listing, even
+    # though the current revision is readable.
+    graph = bundle.canonical_identity_graph()
+    for revision in (str(uuid4()), later["revision_id"]):
+        with pytest.raises(ScoreDeliveryDenied, match="^SITESCORE_PARENT_BINDING_DENIED$"), graph.transaction(TENANT):
+            bundle.engine.execute(
+                "UPDATE expansion.promotion_decisions SET gate_snapshot=?::jsonb "
+                "WHERE tenant_id=? AND promotion_decision_id=?",
+                (json.dumps({**original_promotion["gate_snapshot"], "listing_revision_id": revision}),
+                 TENANT, promotion["promotion_decision_id"]),
+            )
+            read()
+    assert read()[1] == original_promotion
+
+
+@pytest.mark.parametrize("retrieved", [False, True], ids=["manual", "retrieved"])
+def test_actual_operator_native_postgresql_rescore_commits_canonical_audit(bridge_database, monkeypatch, retrieved):
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    from apps.api.oday_api.security import dependencies
+    from apps.worker.oday_worker.handlers import build_default_registry
+    from modules.listing.application.intake_score_delivery import IntakeScoreJobRepository
+    from modules.opsboard.auth import (
+        AuthBoundaryConfig,
+        AuthenticationBoundary,
+        SigningKey,
+        encode_compact_jwt,
+    )
+    from tests.intake_registry_fixture import APPROVER
+    from tests.integration.test_operator_intake_promotion_postgresql import (
+        _claim_native_score_job,
+        _seed_native_ready_intake,
+    )
+
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        ids = _seed_native_ready_intake(bridge_database, retrieved=retrieved)
+        canonical = bundle.canonical_intakes()
+        proposal = canonical.request_promotion(TENANT, MANAGER, intake_id=ids['intake_id'],
+            expected_intake_version=3, target_format_code='ODAY_G2', reason='Synthetic native request',
+            gate_snapshot_sha256='a' * 64, idempotency_key='synthetic-http-native-proposal')
+        promoted = canonical.review_promotion(TENANT, APPROVER, promotion_decision_id=proposal['promotion_decision_id'],
+            expected_version=proposal['version'], decision='APPROVE', reason='Synthetic independent approval',
+            risk_acknowledged=True, idempotency_key='synthetic-http-native-approve',
+            score_dispatcher=IntakeScoreJobRepository(bundle))
+        runtime = RecordingRuntime()
+        handle_intake_score(
+            _claim_native_score_job(bundle, promoted['site_score_job_id']), bundle, model_runtime=runtime,
+        )
+        original_job = _physical(bridge_database, promoted['site_score_job_id'])
+        original_promotion = canonical.get_promotion(TENANT, proposal['promotion_decision_id'])
+        assert original_job['status'] == 'SUCCEEDED' and original_promotion['status'] == 'COMPLETED'
+        authority = SyntheticModelAuthority(bundle, runtime)
+        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
+        reports = delivery._reports(TENANT)
+        candidate_id = promoted['candidate_site_id']
+        original_report = reports.latest(candidate_id)
+        assert original_report.report_version == 1
+        key = SigningKey(kid='synthetic-native-fresh-score', algorithm='HS256',
+                         secret=b'synthetic-only-fresh-native-score-http')
+        audience = 'urn:odp:test:native-fresh-score'
+        boundary = AuthBoundaryConfig(local_issuer='urn:odp:identity:local', local_audiences=frozenset({audience}),
+            local_signing_keys={key.kid: key}, identity_store=bundle.identity_store, session_service=bundle.session_service)
+        monkeypatch.setattr(dependencies, '_default_boundary', AuthenticationBoundary(boundary, audit_log=bundle.audit_log))
+        session = bundle.session_service.create_session(account_id=UUID(MANAGER), provider='local_password')
+        now = datetime.now(UTC)
+        token = encode_compact_jwt({'sub': MANAGER, 'sid': str(session.session_id), 'tenant_id': TENANT,
+            'iss': boundary.local_issuer, 'aud': audience, 'iat': now.timestamp(),
+            'exp': (now + timedelta(minutes=20)).timestamp()}, key)
+        headers = {'Authorization': 'Bearer ' + token, 'If-Actor-Match': MANAGER,
+            'X-Correlation-Id': str(uuid4()), 'Idempotency-Key': str(uuid4())}
+        base = '/api/v1/operator/network-scoring'
+        path = f'{base}/candidates/{promoted["candidate_site_id"]}'
+        with operator_client(bundle, runtime, delivery) as client:
+            context = client.get(path + '/execution-context', headers=headers)
+            assert context.status_code == 200, context.text
+            current = context.json()
+            body = {'expectedActorSubjectId': MANAGER, 'expectedTenantId': TENANT,
+                'expectedReportId': current['reportId'], 'expectedReportVersion': current['reportVersion'],
+                'expectedJobVersion': current['jobVersion'], 'reason': 'Synthetic native rerun test receipt'}
+            denied = client.post(path + '/score', json=body)
+            assert denied.status_code == 401
+            mismatched = client.post(path + '/score', headers={**headers, 'If-Actor-Match': APPROVER}, json=body)
+            assert mismatched.status_code == 409 and mismatched.json()['detail']['code'] == 'ACTOR_CONTEXT_CONFLICT'
+            response = client.post(path + '/score', headers=headers, json=body)
+            assert response.status_code == 202, response.text
+            accepted = response.json()['executionRequest']
+            assert accepted['status'] == 'QUEUED' and accepted['result'] is None and len(runtime.calls) == 1
+            claimed = _claim_native_score_job(bundle, accepted['jobId'])
+            handler = build_default_registry().get(claimed.job_type)
+            assert handler is handle_score_execution
+            handler(claimed, bundle, model_runtime=runtime, model_admission=authority)
+            exact = client.get(f'{base}/execution-requests/{accepted["executionRequestId"]}', headers=headers)
+            assert exact.status_code == 200 and exact.json()['status'] == 'SUCCEEDED', exact.text
+            assert exact.json()['result']['report_version'] == 2 and len(runtime.calls) == 2
+            replay = client.post(path + '/score', headers=headers, json=body)
+            assert replay.status_code == 202 and not replay.json()['executionRequest']['created']
+            assert replay.json()['executionRequest']['jobId'] == accepted['jobId']
+            assert len(runtime.calls) == 2
+
+        audit = bundle.engine.query(
+            'SELECT action,service_principal FROM audit.audit_events '
+            'WHERE tenant_id=? AND resource_type=? AND resource_id=? ORDER BY sequence_no',
+            (TENANT, 'sitescore_execution_request', accepted['executionRequestId']),
+        )
+        assert [(row['action'], row['service_principal']) for row in audit] == [
+            ('sitescore.execution_requested', 'sitescore_execution_service'),
+            ('sitescore.attempt_started', 'sitescore_worker'),
+            ('sitescore.execution_accepted', 'sitescore_worker'),
+            ('sitescore.completed', 'sitescore_worker'),
+        ]
+        bundle.assisted_intake_store.refresh(TENANT)
+        assert ids['intake_id'] not in bundle.assisted_intake_store.intakes
+        assert not any(row.get('intake_id') == ids['intake_id']
+                       for row in bundle.assisted_intake_store.workflow_audits.values())
+        assert reports.get_report(original_report.report_id) == original_report
+        assert reports.latest(candidate_id).monthly_rent == original_report.monthly_rent == 54000
+        assert _physical(bridge_database, promoted['site_score_job_id']) == original_job
+        assert canonical.get_promotion(TENANT, proposal['promotion_decision_id']) == original_promotion
+        _assert_native_score_lineage_keeps_original_revision(bridge_database, bundle, promoted, ids)
+    finally:
+        bundle.engine.close()
 
 @pytest.mark.parametrize("after_infer", [False, True])
 def test_cancelled_execution_retains_budget_and_authorized_retry_owns_same_job(successful, after_infer):

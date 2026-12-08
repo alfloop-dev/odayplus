@@ -22,6 +22,8 @@ import {
   type ReleaseMonitorAssessment,
 } from "./learningHubLoader";
 
+const rollbackTargetUnavailable = "回滾目標版本未提供，無法送出回滾命令。";
+
 export type ModelReleaseControllerProps = {
   roleId?: string;
   actor?: string;
@@ -78,7 +80,11 @@ export function ModelReleaseController({
   const [observedMetricsText, setObservedMetricsText] = useState<string>(fixturesAllowed ? '{"mape": 0.085, "rmse": 1400.0}' : "");
   const [monitorResult, setMonitorResult] = useState<ReleaseMonitorAssessment | null>(null);
 
-  const selectedRollbackTarget = rollbackTarget.trim() || (typeof selectedVersion?.rollback_target === "string" ? selectedVersion.rollback_target.trim() : "");
+  const plannedRollbackTarget = rollbackTarget.trim()
+    || (typeof selectedVersion?.rollback_target === "string" ? selectedVersion.rollback_target.trim() : "");
+  const listedReleaseRevision = selectedVersion?.release_revision;
+  const releaseRevision = fixturesAllowed ? 1 : typeof listedReleaseRevision === "number"
+    && Number.isInteger(listedReleaseRevision) && listedReleaseRevision >= 0 ? listedReleaseRevision : null;
 
   // Load models and release history
   const loadData = useCallback(async (keepCommandMessage = false) => {
@@ -157,6 +163,24 @@ export function ModelReleaseController({
     return models.filter((m) => m.model_name === selectedModelName);
   }, [models, selectedModelName]);
 
+  const productionVersions = currentModelVersions.filter((version) => version.aliases?.includes("production"));
+  const predecessorVersions = currentModelVersions.filter((version) => version.aliases?.includes("previous_production"));
+  const [productionVersion] = productionVersions;
+  const [predecessor] = predecessorVersions;
+  const confirmedPredecessor = productionVersions.length === 1 && predecessorVersions.length === 1
+    && selectedVersion?.model_name === selectedModelName
+    && releaseRevision !== null
+    && productionVersion.stage === "production"
+    && productionVersion.version === selectedVersion.version
+    && productionVersion.release_revision === releaseRevision
+    && predecessor.version !== productionVersion.version
+    && predecessor.stage !== "blocked"
+    && predecessor.model_card?.is_complete === true
+    && predecessor.model_card?.is_approved === true
+    && predecessor.validation_run?.passed === true
+    ? predecessor.version : "";
+  const rollbackCommandTarget = fixturesAllowed ? plannedRollbackTarget : confirmedPredecessor;
+
   // Pre-release Gate Checklist computation for selectedVersion
   const releaseGateChecklist = useMemo(() => {
     if (!selectedVersion) {
@@ -188,26 +212,27 @@ export function ModelReleaseController({
     const cardApproved = Boolean(
       card && card.is_approved !== false && Array.isArray(card.approvals) && card.approvals.some((a) => a.decision === "approved")
     );
-    const targetPresent =
-      releaseType === "SHADOW" ? true : Boolean(rollbackTarget || selectedVersion.rollback_target);
+    const productionRollback = releaseType === "ROLLBACK" && !fixturesAllowed;
+    const targetPresent = releaseType === "SHADOW"
+      || Boolean(productionRollback ? rollbackCommandTarget : rollbackTarget || selectedVersion.rollback_target);
 
-    const revisionPresent = fixturesAllowed || (typeof selectedVersion.release_revision === "number" && Number.isInteger(selectedVersion.release_revision) && selectedVersion.release_revision >= 0);
     const reasons: string[] = [];
     if (!valPassed) reasons.push("Validation checks failed or incomplete");
     if (!cardComplete) reasons.push("Model Card incomplete or security/privacy review FAILED");
     if (!cardApproved) reasons.push("Model Card lacks required reviewer signoff");
-    if (!targetPresent) reasons.push("Rollback target version is required for FULL/CANARY/ROLLBACK");
-    if (!revisionPresent) reasons.push("Release revision 未提供，無法送出發布命令");
+    if (!targetPresent) reasons.push(productionRollback
+      ? rollbackTargetUnavailable : "Rollback target version is required for FULL/CANARY/ROLLBACK");
+    if (releaseRevision === null) reasons.push("Release revision 未提供，無法送出發布命令");
 
     return {
       validationPassed: valPassed,
       cardComplete,
       cardApproved,
       rollbackTargetPresent: targetPresent,
-      canRelease: valPassed && cardComplete && cardApproved && targetPresent && revisionPresent,
+      canRelease: valPassed && cardComplete && cardApproved && targetPresent && releaseRevision !== null,
       reasons,
     };
-  }, [selectedVersion, releaseType, rollbackTarget, fixturesAllowed]);
+  }, [selectedVersion, releaseType, rollbackTarget, rollbackCommandTarget, releaseRevision, fixturesAllowed]);
 
   // Model card approval handler
   const handleApproveCard = async (decision: "approved" | "rejected") => {
@@ -250,13 +275,12 @@ export function ModelReleaseController({
       return;
     }
 
-    if (commandType === "ROLLBACK" && !selectedRollbackTarget) {
-      setError("回滾目標版本未提供，無法送出回滾命令。");
+    if (commandType === "ROLLBACK" && !rollbackCommandTarget) {
+      setError(rollbackTargetUnavailable);
       return;
     }
 
-    const releaseRevision = fixturesAllowed ? 1 : selectedVersion.release_revision;
-    if (typeof releaseRevision !== "number" || !Number.isInteger(releaseRevision) || releaseRevision < 0) {
+    if (releaseRevision === null) {
       setError("Release revision 未提供，無法送出發布命令");
       return;
     }
@@ -268,7 +292,8 @@ export function ModelReleaseController({
       reason: releaseReason.trim(),
       approval_id: approvalId.trim(),
       approved_by: approvedBy.trim(),
-      rollback_target: selectedRollbackTarget || selectedVersion.rollback_target,
+      rollback_target: commandType === "ROLLBACK"
+        ? rollbackCommandTarget : plannedRollbackTarget || selectedVersion.rollback_target,
       monitoring_window: monitoringWindow,
       success_criteria: successCriteria.split(",").map((s) => s.trim()).filter(Boolean),
       fail_criteria: failCriteria.split(",").map((s) => s.trim()).filter(Boolean),
@@ -354,9 +379,9 @@ export function ModelReleaseController({
               </div>
   );
 
-  const renderReleaseGovernanceFields = () => (
+  const renderReleaseGovernanceFields = (readOnlyRollbackTarget = false) => (
     <>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "12px" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 170px), 1fr))", gap: "12px" }}>
               <div>
                 <label htmlFor="approval-id-input" style={{ display: "block", fontSize: "12px", marginBottom: "4px" }}>Approval ID:</label>
                 <input
@@ -384,15 +409,16 @@ export function ModelReleaseController({
                 <input
                   id="rollback-target-input"
                   type="text"
-                  value={rollbackTarget}
-                  onChange={(e) => setRollbackTarget(e.target.value)}
-                  placeholder="e.g. v2.0.4"
+                  value={readOnlyRollbackTarget ? rollbackCommandTarget : rollbackTarget}
+                  readOnly={readOnlyRollbackTarget}
+                  onChange={readOnlyRollbackTarget ? undefined : (e) => setRollbackTarget(e.target.value)}
+                  placeholder={readOnlyRollbackTarget ? undefined : "e.g. v2.0.4"}
                   style={{ width: "100%", padding: "6px", background: "#1f2937", border: "1px solid #374151", color: "#fff", borderRadius: "4px" }}
                 />
               </div>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 170px), 1fr))", gap: "12px" }}>
               <div>
                 <label htmlFor="success-criteria-input" style={{ display: "block", fontSize: "12px", marginBottom: "4px" }}>Success Criteria:</label>
                 <input
@@ -435,9 +461,9 @@ export function ModelReleaseController({
   }
 
   return (
-    <div className={styles.workspace} data-testid="model-release-controller">
+    <div className={styles.workspace} data-testid="model-release-controller" style={{ minWidth: 0, gridTemplateColumns: "minmax(0, 1fr)" }}>
       {/* Workspace Header */}
-      <header className={styles.header}>
+      <header className={styles.header} style={{ flexWrap: "wrap" }}>
         <div>
           <div className={styles.eyebrow}>AI Governance & Learning Hub (UX-SCR-LEARN-003 / FR-LH-003)</div>
           <h1 className={styles.title}>Model Release Controller UI</h1>
@@ -467,7 +493,7 @@ export function ModelReleaseController({
       ) : null}
 
       {/* Model Selector Bar */}
-      <div style={{ display: "flex", gap: "12px", alignItems: "center", marginBottom: "16px", background: "rgba(255, 255, 255, 0.03)", padding: "12px", borderRadius: "8px" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "12px", alignItems: "center", marginBottom: "16px", background: "rgba(255, 255, 255, 0.03)", padding: "12px", borderRadius: "8px" }}>
         <label htmlFor="model-select" style={{ fontWeight: 600, fontSize: "14px" }}>選擇模型 (Model):</label>
         <select
           id="model-select"
@@ -479,7 +505,7 @@ export function ModelReleaseController({
             const match = models.find((m) => m.model_name === name);
             if (match) setSelectedVersion(match);
           }}
-          style={{ padding: "6px 12px", borderRadius: "4px", background: "#1f2937", color: "#f3f4f6", border: "1px solid #374151" }}
+          style={{ maxWidth: "100%", padding: "6px 12px", borderRadius: "4px", background: "#1f2937", color: "#f3f4f6", border: "1px solid #374151" }}
         >
           {modelNames.map((name) => (
             <option key={name} value={name}>
@@ -494,9 +520,9 @@ export function ModelReleaseController({
       </div>
 
       {/* Version Registry & Release Controller Layout */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 340px", gap: "20px", marginBottom: "24px" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "20px", marginBottom: "24px" }}>
         {/* Left Column: Version History Table & Details */}
-        <div>
+        <div className={styles.tableWrap} style={{ flex: "1 1 360px", minWidth: 0 }}>
           <h2 style={{ fontSize: "16px", fontWeight: 600, marginBottom: "12px" }}>
             模型版本歷史與 Stage 狀態
           </h2>
@@ -630,7 +656,7 @@ export function ModelReleaseController({
         </div>
 
         {/* Right Column: Pre-Release Gate Checklist (FR-GOV-009) */}
-        <div style={{ background: "rgba(31, 41, 55, 0.6)", padding: "16px", borderRadius: "8px", border: "1px solid #374151" }}>
+        <div style={{ flex: "0 1 340px", width: "100%", minWidth: 0, background: "rgba(31, 41, 55, 0.6)", padding: "16px", borderRadius: "8px", border: "1px solid #374151" }}>
           <h3 style={{ fontSize: "14px", fontWeight: 600, marginBottom: "8px", color: "#f3f4f6" }}>
             發布前置 Gate Checklist (FR-GOV-009)
           </h3>
@@ -853,7 +879,7 @@ export function ModelReleaseController({
               />
             </div>
 
-            {renderReleaseGovernanceFields()}
+            {renderReleaseGovernanceFields(!fixturesAllowed && releaseType === "ROLLBACK")}
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: "12px", marginTop: "12px" }}>
               <button type="button" className={styles.secondaryButton} onClick={() => setActiveDrawer(null)}>
@@ -869,7 +895,7 @@ export function ModelReleaseController({
 
       {/* 4. Rollback Console Drawer */}
       {activeDrawer === "rollback" && selectedVersion ? (
-        <div style={{ background: "#111827", border: "1px solid #991b1b", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
+        <div data-theme="dark" style={{ background: "#111827", color: "var(--odp-color-text-primary)", border: "1px solid #991b1b", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
             <h3 style={{ fontSize: "16px", fontWeight: 600, color: "#f87171" }}>
               Rollback Console (緊急回滾)
@@ -877,7 +903,7 @@ export function ModelReleaseController({
             <button className={styles.secondaryButton} onClick={() => setActiveDrawer(null)}>關閉</button>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", marginBottom: "16px", background: "rgba(0,0,0,0.2)", padding: "12px", borderRadius: "6px" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))", gap: "16px", marginBottom: "16px", background: "rgba(0,0,0,0.2)", overflowWrap: "anywhere", padding: "12px", borderRadius: "6px" }}>
             <div>
               <h4 style={{ fontSize: "13px", color: "#f87171" }}>現行線上版本 (Current Production)</h4>
               <p style={{ fontSize: "14px", fontWeight: 600 }}>{selectedVersion.model_name}:{selectedVersion.version}</p>
@@ -885,7 +911,7 @@ export function ModelReleaseController({
             </div>
             <div>
               <h4 style={{ fontSize: "13px", color: "#34d399" }}>回滾目標版本 (Rollback Target)</h4>
-              <p style={{ fontSize: "14px", fontWeight: 600 }}>{selectedRollbackTarget || "無指定"}</p>
+              <p style={{ fontSize: "14px", fontWeight: 600 }}>{rollbackCommandTarget || "無指定"}</p>
               <p style={{ fontSize: "12px", color: "#9ca3af" }}>Target Stage after Rollback: production & champion</p>
             </div>
           </div>
@@ -904,9 +930,9 @@ export function ModelReleaseController({
               required
             />
             {renderApproverField()}
-            {renderReleaseGovernanceFields()}
-            {!selectedRollbackTarget ? <p role="status">回滾目標版本未提供，無法送出回滾命令。</p> : null}
-            <button type="submit" className={styles.primaryButton} style={{ background: "#dc2626", borderColor: "#b91c1c" }} disabled={submittingRelease || !selectedRollbackTarget}>
+            {renderReleaseGovernanceFields(!fixturesAllowed)}
+            {!rollbackCommandTarget ? <p role="status">{rollbackTargetUnavailable}</p> : null}
+            <button type="submit" className={styles.primaryButton} style={{ background: "#dc2626", borderColor: "#b91c1c", color: "var(--odp-color-text-inverse)" }} disabled={submittingRelease || !rollbackCommandTarget || releaseRevision === null}>
               {submittingRelease ? "執行中..." : "確認執行緊急回滾 (Execute Rollback)"}
             </button>
           </form>
@@ -914,7 +940,7 @@ export function ModelReleaseController({
       ) : null}
 
       {/* Release History & Monitor Section */}
-      <div style={{ marginTop: "24px" }}>
+      <div className={styles.tableWrap} style={{ marginTop: "24px" }}>
         <h2 style={{ fontSize: "16px", fontWeight: 600, marginBottom: "12px" }}>
           發布歷史與 24h/7d 監控窗 (Release Audit & Monitoring)
         </h2>

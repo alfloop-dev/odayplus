@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-production-go-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-PRODUCTION-ADMISSION-23959BADB-1783",
+  "incident": "alfloop-dev/odayplus#1783",
+  "approved_by": "Human/Ops",
+  "approver_name": "蔡尚志",
+  "approval_id": "HUMANOPS-PRODUCTION-GO-20261207-R1783",
+  "prior_production_go_approval_id": "HUMANOPS-PRODUCTION-GO-20261202-R1783",
+  "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+  "manifest_run_id": "47731508110",
+  "staging_deploy_run_id": "47775487887",
+  "target_environment": "production",
+  "release_profile": "core-ops",
+  "lineage_recovery_binding": {
+    "incident": "alfloop-dev/odayplus#1783",
+    "superseded_lease_id": "lease-547a2a9ef047662299e27dd32fb45c8d",
+    "superseded_manifest_digest": "sha256:964d00090d8516b30d6329dcc5e0550cbab0342f9d32567b651003aa12ef0ccd",
+    "superseded_run_id": "46250084828",
+    "superseded_leases": [
+      {
+        "lease_id": "lease-f3028291593c0befada0be1d6c62f21d",
+        "manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
+        "run_id": "47147278457"
+      },
+      {
+        "lease_id": "lease-1c6aa5b8cdfd356ce5155b209b398ebd",
+        "manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
+        "run_id": "47152743298"
+      },
+      {
+        "lease_id": "lease-98b01c82f1ef0b4e267d24cf61e18766",
+        "manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
+        "run_id": "47246290903"
+      }
+    ],
+    "database_target_digest": "62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb",
+    "target_database": "oday_r1783",
+    "target_db_user": "oday_r1783",
+    "database_url_secret": "projects/365886461656/secrets/oday-prod-database-url:3"
+  },
+  "standing_authorizations": {
+    "issue_1783_b_path_decision": "https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7296676564",
+    "issue_1783_driver_contract": "https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7297226869",
+    "prior_production_go_decision": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-C5ACE8DF0-1783/humanops-production-go-authorization-20261202-r1783.json",
+    "owner_rebind_approval": "2026-12-06T14:08:16Z owner 蔡尚志 approved full staging->production rollout on fresh dev tip with multi-lease lineage_recovery ('依照你的建議都同意') in Antigravity conversation 22399345-f387-4dca-9438-6dcf570c24ea",
+    "conversation_id": "22399345-f387-4dca-9438-6dcf570c24ea"
+  },
+  "verified_b_path_conditions": {
+    "prs_merged_on_top_of_c5ace8df081b": [
+      1865,
+      1866,
+      1867,
+      1868
+    ],
+    "candidate_ci_runs_green": [
+      47731336081,
+      47725503527
+    ],
+    "staging_build_green": {
+      "run_id": 47731508110,
+      "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882"
+    },
+    "staging_rehearsal_and_w3_restore_ab_green": {
+      "run_id": 47775487887,
+      "stages_passed": "11/11",
+      "live_e2e_checks": "73/73",
+      "restore_ab_backup_id": "1796631149118",
+      "restore_ab_checksum": "09501483637e061ab5263fb5b59d568e3ee067a6d1170b4436b6048debed2985",
+      "cleanup_restore_ab_deleted": [
+        "1796631149118",
+        "oday-rst-feead05d-a",
+        "oday-rst-feead05d-b"
+      ]
+    },
+    "production_database_target_readback_green": {
+      "report": "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/prod-database-target-readback-20261207.json",
+      "ok": true,
+      "database_target_digest": "62431ef619cb6af9bc34a828659f8c77cf438d66dc4e3e058988934d530dbabb"
+    }
+  },
+  "decisions_covered": {
+    "HD-13": "Standing-authorization carry-forward of owner 蔡尚志's interactive core-ops UAT sign-off on 9de70f949915 (2026-11-28T03:43:06Z, 0 P0 / 0 P1 defects) under #1783#issuecomment-7296676564 & 2026-12-06 owner approval after 23959badb6e5 passed exact-SHA CI (47731336081, 47725503527) and 11/11 ephemeral staging rehearsal + W3 A/B restore proof (47775487887).",
+    "HD-14": "ODP-NFR-BATCH-002 daily batch cutoff not-applicable for core-ops.",
+    "HD-15": "Gate-3 (Model and Solver Gate) approved passed-with-deviation for core-ops candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b (risk_owner & approver: 蔡尚志, review_by: 2027-02-25).",
+    "HD-16": "Gate-5 (E2E, Performance and UAT Gate) approved passed-with-deviation for core-ops candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b (staging 47775487887 11/11 stages, 73/73 live E2E + carried-forward UAT sign-off).",
+    "HD-17": "Gate-6 (Ops, Release and Audit Gate) approved passed-with-deviation for core-ops candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b (release notes, runbook, HD-21 takedown rehearsal, HD-20 prod DR drill + W3 isolated A->B restore proof 47775487887, live database_target readback on oday_r1783, 6 live Cloud Monitoring alerts + 30m watch window, WORM 7y lock, and RTM hash manifest).",
+    "HD-24": "Production GO approved: RELEASE_GATE_REGISTRY.json advanced to stage=staging-verified, environment=staging, admission_target=production, decision=go.",
+    "HD-25": "Authorized single-use Supervisor production deploy lease carrying 4-lease lineage_recovery for candidate 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b targeting oday_r1783."
+  },
+  "authorization_mode": "standing-authorization-carry-forward",
+  "standing_authorization_approved_at": "2026-12-01T00:44:09Z",
+  "owner_rebind_approved_at": "2026-12-06T14:08:16Z",
+  "prior_interactive_production_go_approved_at": "2026-11-28T03:43:06Z",
+  "recorded_at": "2026-12-07T08:40:00Z",
+  "recorded_by": "Antigravity"
+}

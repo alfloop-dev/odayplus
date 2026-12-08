@@ -1,0 +1,39 @@
+uat_record_id: UAT-CORE-OPS-23959BADB-CARRYFORWARD-20261207
+record_mode: standing-authorization-carry-forward
+module: core-ops
+recorded_by: Antigravity
+recorded_at: "2026-12-07T08:40:00Z"
+environment: ephemeral-staging (namespace odp-23959badb6e5, run 47775487887)
+build_version: odp-23959badb6e5
+git_commit: "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b"
+manifest_digest: "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882"
+data_snapshot: "ephemeral-staging isolated release database + W3 isolated A/B restore proof (external providers disabled)"
+model_versions: "not-applicable (core-ops; models truthfully refused)"
+feature_flags: "core-ops profile; auth_mode=local (D15 Google OAuth disabled); external_sources_expected_enabled=[]"
+authority_basis:
+  note: "No separate interactive owner UAT session took place on 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b; acceptance is carried forward from the prior interactive core-ops UAT sign-off on 9de70f949915 under the standing #1783 B-path authorization and owner 2026-12-06 rebind approval after exact-SHA CI and 11/11 ephemeral staging rehearsal + W3 A/B restore proof passed."
+  prior_interactive_uat_basis: "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-9DE70F949-001/uat-signoff-core-ops-20261128.yaml"
+  prior_interactive_uat_signed_at: "2026-11-28T03:43:06Z"
+  standing_r1783_authorization: "https://github.com/alfloop-dev/odayplus/issues/1783#issuecomment-7296676564"
+  owner_rebind_approval_at: "2026-12-06T14:08:16Z"
+scope_disposition:
+  included:
+    - authentication, password rotation on first login, session lifecycle, logout, login throttling (UAT-CO-01..06)
+    - RBAC role navigation, unauthorized action refusal, platform_admin business-data non-visibility, user/role invitation management (UAT-CO-07..10)
+    - security audit logging and auditor evidence export (UAT-CO-12..13)
+    - Store Ops, Governance, assisted listing intake permission boundaries (UAT-CO-14..16)
+    - truthful model refusal without surrogate predictions and admin release scope notice (UAT-CO-17..19)
+  excluded_by_owner_decision_A3:
+    - PriceOps, AdLift, Growth workspace, Franchisee portal (excluded from core-ops initial release scope; deferred to full profile release)
+  single_tenant_staging_disposition_A3:
+    - "UAT-CO-11 cross-tenant isolation covered via exact-SHA automated suites in CI 47731336081 / 47725503527 and live staging E2E gate checks in run 47775487887 (73/73 passed, 11/11 stages passed)."
+open_p0_defects: 0
+open_p1_defects: 0
+decision:
+  accepted: true
+  accepted_with_conditions: true
+conditions:
+  - owner: "Human/Ops (蔡尚志)"
+    due_date: "2027-02-25"
+    condition: "Re-run full cross-persona UAT (including model-dependent workflows and Franchisee/Growth/PriceOps/AdLift) prior to promoting any release under release_profile=full."
+audit_export_ref: "docs/evidence/runtime/ODP-PRODUCTION-ADMISSION-23959BADB-1783/hosted-artifacts/run-47775487887/runtime-release-staging-validation/remote-staging-proof/staging-47775487887.json"

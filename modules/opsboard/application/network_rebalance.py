@@ -166,6 +166,25 @@ def _evidence_id(prefix: str = "EV-RB") -> str:
     return f"{prefix}-{uuid.uuid4().hex[:8].upper()}"
 
 
+def _lease_data_disclosure(execution_metadata: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Project the solve's lease data provenance onto an Operator plan row.
+
+    NetPlan records it on every lease-constrained solve (MIP and CP-SAT alike)
+    in ``execution_metadata["lease_admissibility"]``; ``None`` means the solve
+    did not bind lease admissibility at all.
+    """
+    lease = (execution_metadata or {}).get("lease_admissibility")
+    if not isinstance(lease, Mapping):
+        return None
+    simulated = lease.get("simulated_data_only") is True
+    return {
+        "simulatedDataOnly": simulated,
+        "dataProvenance": str(lease.get("data_provenance") or ""),
+        "validationNotice": str(lease.get("validation_notice") or ""),
+        "evidenceSnapshotIds": [str(item) for item in lease.get("evidence_snapshot_ids") or []],
+    }
+
+
 def _seed_scenarios() -> list[dict[str, Any]]:
     # The fixture scenarios are not the output of a solve. They stand in for one
     # whose caller supplied only ``max_budget``, which is the single cap the
@@ -713,6 +732,7 @@ class NetworkRebalanceService:
 
             modelled_classes = list(result_payload["modelled_constraint_classes"])
             unmodelled_classes = list(result_payload["unmodelled_constraint_classes"])
+            lease_disclosure = _lease_data_disclosure(solve.execution_metadata)
             plan_rows = [
                 {
                     "id": scenario.scenario_id,
@@ -736,6 +756,7 @@ class NetworkRebalanceService:
                     "isStale": is_stale,
                     "isInfeasible": is_infeasible,
                     "diagnostics": diagnostics,
+                    "leaseDataProvenance": _copy(lease_disclosure),
                 }
             ]
             for index, alternative in enumerate(
@@ -778,6 +799,7 @@ class NetworkRebalanceService:
                         "isStale": is_stale,
                         "isInfeasible": False,
                         "diagnostics": [],
+                        "leaseDataProvenance": _copy(lease_disclosure),
                     }
                 )
             store["status"] = "netplanreview"

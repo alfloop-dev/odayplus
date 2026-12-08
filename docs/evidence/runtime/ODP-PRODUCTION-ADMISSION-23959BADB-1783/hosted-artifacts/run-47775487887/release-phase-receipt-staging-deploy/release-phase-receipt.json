@@ -1,0 +1,26 @@
+{
+  "receipt_kind": "runtime-release-phase-precheck",
+  "schema_version": 1,
+  "verifier": "delivery_toolchain/release/check_release_phase.py",
+  "phase": "deploy",
+  "environment": "staging",
+  "release_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "task_id": "ODP-CORE-OPS-PRE-CUTOVER-RECOVERY-1783",
+  "admitted": true,
+  "checked_at": "2026-12-07T07:53:26+00:00",
+  "lease_supplied": true,
+  "release_profile": "full",
+  "image_handoff": {
+    "api": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:ebda04983a6c5e4fee3fdec8f1eb6b69116bce37eac7f71ce8f755f2ddc59422",
+    "web": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:6217998d1be61354f2f4bad11595bd061e7c40b597261223cb04e2a1240b30f6",
+    "worker": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:b8fe03a9353e2927f3c713c9e4843e1e4f654d4c648f692b4d680836ad2ad9f9",
+    "scheduler": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:be26e2f7263385fd424c1b304ff43ef6f9b625375c5e200c313297dbcb5c8282"
+  },
+  "manifest_handoff": {
+    "run_id": "47731508110",
+    "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882"
+  },
+  "blockers_zh_tw": [],
+  "summary_zh_tw": "deploy 階段前置條件全部通過；release_sha=23959badb6e5d6b0d02c22cb2e61c63a6baeab6b、environment=staging。",
+  "secret_values_redacted": true
+}

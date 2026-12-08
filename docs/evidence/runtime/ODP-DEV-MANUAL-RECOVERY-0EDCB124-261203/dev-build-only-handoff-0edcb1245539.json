@@ -1,0 +1,242 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-manual-recovery-build-only-handoff-unapproved",
+  "task_id": "ODP-DEV-MANUAL-RECOVERY-0EDCB124-261203",
+  "predecessor_task_id": "ODP-DEV-MANUAL-RECOVERY-3F783103-261203 (done; PR #1854; its 3f7831038152 candidate is superseded on dev by 0edcb1245539 as its blocker B4 anticipated and was never deployed)",
+  "recorded_by": "Claude2",
+  "reviewer": "Codex",
+  "recorded_at_utc": "2026-12-03T18:27:00Z",
+  "target_environment": "dev",
+  "stage": "build-only handoff prepared; nothing dispatched",
+  "approval_state": "none -- no Human/Ops Dev request, approval, GO, lease request or lease exists for this candidate",
+  "candidate": {
+    "candidate_sha": "0edcb1245539c0af943cf455cf33d2962bf3f731",
+    "expected_release_id": "odp-0edcb1245539",
+    "origin_dev_head_at_record_time": "0edcb1245539c0af943cf455cf33d2962bf3f731",
+    "origin_dev_equals_candidate": true,
+    "product_pr": {
+      "number": 1846,
+      "base": "dev",
+      "merged_at": "2026-12-03T18:09:06Z",
+      "merge_commit_sha": "0edcb1245539c0af943cf455cf33d2962bf3f731"
+    },
+    "merge_group_ci": {
+      "run_id": 47160414589,
+      "workflow": "CI",
+      "event": "merge_group",
+      "head_branch": "gh-readonly-queue/dev/pr-1846-d0f4fd361889b0d029d4018aed2e3f453536e0f9",
+      "head_sha": "0edcb1245539c0af943cf455cf33d2962bf3f731",
+      "attempt": 1,
+      "status": "completed",
+      "conclusion": "success"
+    },
+    "protected_push_ci": {
+      "run_id": 47170514389,
+      "workflow": "CI",
+      "event": "push",
+      "head_branch": "dev",
+      "head_sha": "0edcb1245539c0af943cf455cf33d2962bf3f731",
+      "attempt": 1,
+      "created_at": "2026-12-03T18:09:08Z",
+      "status_at_record_time": "in_progress",
+      "conclusion_at_record_time": null,
+      "jobs_completed_success": [
+        "freeze-policy / select",
+        "change-scope",
+        "orchestrator",
+        "product-security",
+        "performance-gate",
+        "product-node",
+        "product-api-contract"
+      ],
+      "jobs_still_running": [
+        "product-lint-unit",
+        "product-e2e-gate",
+        "product-db"
+      ],
+      "terminal_state": "NOT terminal when recorded. The exact terminal conclusion, and the outcome of any automatic Runtime Release dispatched by its final job, are confirmed by the coordinator per the assignment note; this record does not predict them."
+    },
+    "runtime_release_runs_for_candidate_at_record_time": [],
+    "runtime_release_latest_runs_checked": "gh run list --workflow deploy-dev.yml -L 8: newest is 47152743298 (production c5ace8df081b); no run titled for 0edcb1245539"
+  },
+  "automatic_path_refusal": {
+    "source": ".odp_data/release/full-uat-current-dev-20261203/0edcb-original-auto-predecessor-readback.json",
+    "source_sha256": "3d629cbcd34a03439f2a97f372884fe7a2436a625dcfb381d71a1442e1c20766",
+    "entry_point": "automatic_dev.previous_deployment",
+    "outcome": "refused",
+    "blocking_run": "47127386695 attempt 1 (Runtime Release dev auto 3f7831038152; run now completed/failure at attempt 2)",
+    "guard_message": "Latest dev deploy (run 47127386695 attempt 1) started its live step and did not succeed, and no live read-back proves the previous release was restored; the live release is unknown, so no predecessor is selected and nothing is reported as already deployed. Read back the dev Cloud Run traffic and scheduler targets, then run a signed manual dev deploy with an explicit rollback manifest for what is live.",
+    "consequence": "Per docs/deployment/ENVIRONMENTS.md ('Automatic dev updates'), the automatic release will keep refusing; recovery is the original manual path: read back the target, build with an explicit rollback manifest, then a Supervisor-signed manual dev deploy."
+  },
+  "rollback": {
+    "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "release_id": "odp-c149044f866b",
+    "manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61",
+    "deployed_by_run": {
+      "run_id": 47102588022,
+      "display_title": "Runtime Release dev auto c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+      "event": "workflow_dispatch",
+      "head_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+      "attempt": 1,
+      "conclusion": "success"
+    },
+    "artifact": {
+      "artifact_id": 15718583730,
+      "name": "deployed-release-manifest-dev",
+      "workflow_run_id": 47102588022,
+      "workflow_run_head_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+      "created_at": "2026-12-03T12:42:09Z",
+      "expired": false,
+      "expires_at": "2027-03-03T12:07:53Z",
+      "github_artifact_digest": "sha256:5c16d26fe952b27dc26532644bcedde12225327d86947fb8d5fa827983ceaa75",
+      "downloaded_zip_sha256": "5c16d26fe952b27dc26532644bcedde12225327d86947fb8d5fa827983ceaa75",
+      "downloaded_zip_sha256_equals_github_digest": true,
+      "member": "RELEASE_MANIFEST.json",
+      "member_sha256": "03a56d16b148b81a74acb9cfd3ffd1fb3edcfd1a5daf9ea714843280d1a6fda9"
+    },
+    "committed_copy": {
+      "path": "docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
+      "present_in_candidate_tree_0edcb1245539": true,
+      "sha256_at_0edcb1245539": "03a56d16b148b81a74acb9cfd3ffd1fb3edcfd1a5daf9ea714843280d1a6fda9",
+      "byte_identical_to_artifact_member": true,
+      "left_unchanged_by_this_task": true
+    },
+    "offline_validation_at_candidate_tree": {
+      "tool": "product_ops/deployment/release_manifest.py via delivery_toolchain.release.release_manifest (the same functions build_release_handoff.py calls)",
+      "load_manifest_errors": [],
+      "validate_rollback_manifest_errors_for_candidate_0edcb1245539": [],
+      "same_candidate_rollback_refused": true,
+      "same_candidate_errors": [
+        "rollback candidate_sha must not match current candidate_sha; rollback target must be a distinct release candidate",
+        "rollback release_id must not match current release_id; rollback target must be a distinct release"
+      ],
+      "extracted_binding": {
+        "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+        "release_id": "odp-c149044f866b",
+        "manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61",
+        "keys": [
+          "candidate_sha",
+          "components",
+          "manifest_digest",
+          "release_id",
+          "sources_off_attestation"
+        ]
+      },
+      "agrees_with_coordinator_precheck": {
+        "file": ".odp_data/release/full-uat-current-dev-20261203/0edcb-original-dev-build-and-rollback-precheck.json",
+        "sha256": "df70baf440f0152cac16692c4596409d5318d33efb70656804cacd788d615ea2",
+        "original_rollback_validation_errors": [],
+        "original_same_candidate_rollback_refused": true
+      }
+    },
+    "live_services_and_schedules": {
+      "readback": "dev-live-readback-20261203T182500Z.json",
+      "summary": "oday-api and oday-web serve 100% on the c149044f866b revisions of run 47102588022; oday-worker-trigger (*/5) and oday-scheduler-trigger (hourly) are ENABLED and target the c149044f866b jobs; all five live images equal the rollback manifest components; no 0edcb1245539 revision or job exists.",
+      "coordinator_readback": ".odp_data/release/full-uat-current-dev-20261203/dev-c149-complete-live-rollback-target-readback.json (sha256 0d2bb3725fed68878255b5257fc6148e4bcfee058fcb3bd5a45d1fa076e0db15, 17:56:07Z) agrees"
+    },
+    "preserved": "The c149 services, revisions, jobs, Scheduler triggers and the rollback manifest artifact/committed copy were only read; nothing was changed, paused, deleted or re-pointed."
+  },
+  "build_phase_input_precheck": {
+    "tool": "delivery_toolchain/release/check_release_phase.py (same command the 'Validate release phase inputs' job runs), executed locally at 0edcb1245539",
+    "exit_code": 0,
+    "admitted": true,
+    "blockers_zh_tw": [],
+    "summary_zh_tw": "build 階段前置條件全部通過；release_sha=0edcb1245539c0af943cf455cf33d2962bf3f731、environment=dev。",
+    "inputs_used": "exactly the dispatch inputs listed under build_only_dispatch.inputs below; lease_supplied=false",
+    "agrees_with_coordinator_precheck_original_build_phase_input_errors": []
+  },
+  "build_only_dispatch": {
+    "status": "PREPARED, NOT DISPATCHED. Dispatch is outside this assignment (any remote release dispatch is excluded).",
+    "workflow": "Runtime Release",
+    "workflow_path": ".github/workflows/deploy-dev.yml",
+    "dispatch_ref": "dev",
+    "entry_point": "the existing build job of the single Runtime Release workflow (no new workflow, script or fallback)",
+    "inputs": {
+      "phase": "build",
+      "environment": "dev",
+      "release_sha": "0edcb1245539c0af943cf455cf33d2962bf3f731",
+      "task_id": "ODP-DEV-MANUAL-RECOVERY-0EDCB124-261203",
+      "release_profile": "dev-admin",
+      "rollback_manifest": "docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
+      "initial_release_recovery": false,
+      "release_lease": "",
+      "manifest_run_id": "",
+      "manifest_digest": "",
+      "api_image": "",
+      "web_image": "",
+      "worker_image": "",
+      "scheduler_image": "",
+      "auto_ci_run_id": "",
+      "data_snapshot_id": "",
+      "data_snapshot_uri": "",
+      "data_snapshot_object_generation": "",
+      "data_snapshot_content_sha": "",
+      "data_snapshot_file": "",
+      "external_sources_enabled": "",
+      "restore_ab_alembic_revision": ""
+    },
+    "command_for_authorised_dispatcher": "gh workflow run deploy-dev.yml -R alfloop-dev/odayplus --ref dev -f phase=build -f environment=dev -f release_sha=0edcb1245539c0af943cf455cf33d2962bf3f731 -f task_id=ODP-DEV-MANUAL-RECOVERY-0EDCB124-261203 -f release_profile=dev-admin -f rollback_manifest=docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
+    "why_path_not_inline": "The build job checks out inputs.release_sha (actions/checkout ref: release_sha), and the committed c149 manifest is in that tree byte-identical (sha256 03a56d16...) to artifact member RELEASE_MANIFEST.json of 15718583730; the input accepts a workspace path or inline JSON and rejects remote URIs. The 3f78 build 47136539050 passed the same manifest inline; either form yields the same rollback binding.",
+    "why_dev_admin": "Matches the automatic dev profile and the 3f78/c149 dev candidates (dev-only; claims no model readiness; admission refuses it for staging/production).",
+    "preconditions_before_dispatch": [
+      "Coordinator confirms push CI 47170514389 reached terminal success for 0edcb1245539 and records the outcome of any automatic Runtime Release it dispatched (expected to refuse as above, not verified here).",
+      "origin/dev is still 0edcb1245539 or only evidence-only descendants of it (dispatch_ref is 'dev' in live .orchestrator/config.json; check_candidate_ancestry). Otherwise the candidate is superseded: record that, do not switch this task to another SHA.",
+      "No other Runtime Release dev build/deploy for this SHA is in flight (manual and automatic builds of one SHA share the immutable publication lane; the second reuses the first's signed images).",
+      "Dev live target still matches dev-live-readback-20261203T182500Z.json (c149 at 100% and both triggers on c149 jobs)."
+    ],
+    "expected_build_outputs_to_record_after_run": [
+      "run id, attempt, conclusion; jobs 'Validate release phase inputs' and 'Build once and publish the immutable artifact handoff' success, all deploy jobs skipped (no lease)",
+      "artifact runtime-release-manifest-0edcb1245539c0af943cf455cf33d2962bf3f731 -> RELEASE_MANIFEST.json, its sha256:... manifest_digest, and rollback_release equal field by field to the c149 binding above",
+      "artifact runtime-release-images-0edcb1245539c0af943cf455cf33d2962bf3f731 -> four immutable repo/service@sha256 references (migration shares worker)",
+      "release-phase-receipt-dev-build and release-environment-receipt-dev-build naming task_id ODP-DEV-MANUAL-RECOVERY-0EDCB124-261203 (this also removes the 3f78 observation O1, where the build receipt named the archived ODP-DEV-LIVE-DEPLOY-EXECUTION-001)",
+      "release-npm-audit-receipt-dev"
+    ]
+  },
+  "gates_kept_after_build": [
+    {
+      "id": "G1-human-ops-dev-request",
+      "owner": "Human/Ops",
+      "gate": "The deploy phase needs a Supervisor-signed lease. The issuer (.orchestrator/release_lease_integration.py) requires a release_lease_request of kind runtime_release_deploy, status approved, approved_by Human/Ops, approval_id, nonce, approved_at/expires_at, candidate_sha 0edcb1245539..., manifest_digest <from the build>, target_environment dev, action deploy, manifest_run_id <build run id>. None exists; none is written here."
+    },
+    {
+      "id": "G2-single-slot-canonical-registry-held-by-c5",
+      "owner": "Human/Ops with Root (sequencing)",
+      "gate": "origin/dev docs/evidence/gates/RELEASE_GATE_REGISTRY.json (sha256 69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89) and RELEASE_MANIFEST.json (sha256 88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7) still bind c5ace8df081b at staging-verified, admission_target production, decision go. The issuer reads these single-slot files; binding 0edcb1245539 replaces the c5 production binding. Unchanged here; ordering against c5 is a Human/Ops + Root decision (same as 3f78 blocker B2)."
+    },
+    {
+      "id": "G3-dev-target-gates",
+      "owner": "gate-1 owner/reviewer; gate-4 Human/Ops (HD-07)",
+      "gate": "check_release_gate_registry.py requires dev-target gates (gate-0 Code, gate-1 Contract, gate-4 Security and Privacy) cleared with release_sha == candidate. gate-0 can cite push CI 47170514389 only once it is terminal success; gate-1 and gate-4 have no receipt for 0edcb1245539. Not authored here."
+    },
+    {
+      "id": "G4-dispatch-ref-ancestry",
+      "owner": "Root / merge queue",
+      "gate": "Any non-evidence commit landing on dev after 0edcb1245539 makes this candidate unsignable/undispatchable; then a fresh build of the new tip with the same c149 rollback manifest is needed (by a new assignment, not by this task)."
+    },
+    {
+      "id": "R1-3f78-migration-image-import-timeout",
+      "owner": "Ops (risk, not a gate)",
+      "gate": "3f78 auto attempt 1 failed with migration image import 'Resource readiness deadline exceeded'; root cause still not established by any record. A manual 0edcb deploy can repeat it; the failed-live-step v2 readback then decides the next predecessor."
+    }
+  ],
+  "source_evidence_sha256": {
+    ".odp_data/release/full-uat-current-dev-20261203/0edcb-original-dev-build-and-rollback-precheck.json": "df70baf440f0152cac16692c4596409d5318d33efb70656804cacd788d615ea2",
+    ".odp_data/release/full-uat-current-dev-20261203/0edcb-original-auto-predecessor-readback.json": "3d629cbcd34a03439f2a97f372884fe7a2436a625dcfb381d71a1442e1c20766",
+    ".odp_data/release/full-uat-current-dev-20261203/dev-c149-complete-live-rollback-target-readback.json": "0d2bb3725fed68878255b5257fc6148e4bcfee058fcb3bd5a45d1fa076e0db15"
+  },
+  "effects": {
+    "cloud_or_github_mutations": 0,
+    "builds_or_deploys_dispatched": 0,
+    "lease_requested_or_created": false,
+    "approval_or_go_written": false,
+    "registry_or_manifest_modified": false,
+    "services_or_schedules_changed": false,
+    "external_messages": 0,
+    "github_reads": "gh run view 47170514389/47160414589/47102588022; gh api actions/artifacts/15718583730 (+zip download); gh run list deploy-dev.yml; gh api runs/47127386695 and attempts/1; gh api pulls/1846; gh run view 47136539050 --log (input shape only)",
+    "gcp_reads": "see dev-live-readback-20261203T182500Z.json"
+  },
+  "not_done_in_this_task": [
+    "Build dispatch, deploy dispatch, lease request/issue, approvals, GO, registry/manifest edits, merges, Cloud/billing/IAM changes.",
+    "Confirming the terminal conclusion of push CI 47170514389 (coordinator)."
+  ]
+}

@@ -228,6 +228,7 @@ export function FindAreasPanel({
                 data-zone-id={zone.id}
                 key={zone.id}
                 onClick={() => onSelectZone(zone)}
+                title={zone.id}
                 type="button"
               >
                 <span className={styles.trayCardTop}>
@@ -240,7 +241,7 @@ export function FindAreasPanel({
                   物件 {zone.availableListingCount} · {zone.rentBand}
                 </span>
                 <span className={styles.traySub}>
-                  {zone.id} · 候選點 {zone.candidateCount}
+                  候選點 {zone.candidateCount}
                 </span>
               </button>
             ))}
@@ -280,8 +281,8 @@ export function FindAreasPanel({
                   {selectedZone.lensPoints ?? "未評估"}
                 </span>
               </div>
-              <p className={styles.detailSub}>
-                {selectedZone.id} · HeatZone 綜合 {selectedZone.overallPoints ?? "未評估"} · Lens：{lensName}
+              <p className={styles.detailSub} data-detail-zone-id={selectedZone.id} title={selectedZone.id}>
+                HeatZone 綜合 {selectedZone.overallPoints ?? "未評估"} · Lens：{lensName}
               </p>
             </header>
 

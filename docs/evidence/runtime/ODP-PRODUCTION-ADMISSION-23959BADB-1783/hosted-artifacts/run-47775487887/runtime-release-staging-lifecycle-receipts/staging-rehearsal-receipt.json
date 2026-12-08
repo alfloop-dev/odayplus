@@ -1,0 +1,739 @@
+{
+  "action": "verify",
+  "release_id": "odp-23959badb6e5",
+  "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+  "manifest_digest_prefix": "db712a6c87071b89",
+  "success": true,
+  "timestamp": "2026-12-07T08:03:35Z",
+  "resources": [
+    {
+      "stage": "db_expand_migration",
+      "success": true,
+      "status": "passed",
+      "details": "Stage db_expand_migration passed verification for odp-23959badb6e5",
+      "target_resource": "stg_odp_23959badb6e5_feead05d",
+      "proof": {
+        "job": "stg-odp-23959badb6e5-feead05d-migration",
+        "image_digest": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:b8fe03a9353e2927f3c713c9e4843e1e4f654d4c648f692b4d680836ad2ad9f9",
+        "egress": "ALL_TRAFFIC",
+        "execution": "succeeded"
+      }
+    },
+    {
+      "stage": "data_platform_snapshot",
+      "success": true,
+      "status": "passed",
+      "details": "Stage data_platform_snapshot passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959bad-feead05d-data-odayplus-runtime-20260825",
+      "proof": {
+        "endpoint": "https://stg-odp-23959badb6e5-feead05d-api-2l6wuyl67q-de.a.run.app/platform/health",
+        "status": "verified"
+      }
+    },
+    {
+      "stage": "api_web_authenticated_smoke",
+      "success": true,
+      "status": "passed",
+      "details": "Stage api_web_authenticated_smoke passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "proof": {
+        "endpoint": "https://stg-odp-23959badb6e5-feead05d-web-2l6wuyl67q-de.a.run.app/operator",
+        "status": "verified",
+        "release_profile": {
+          "name": "core-ops",
+          "verified": true,
+          "model_checks": [
+            "runtime:model_limitation_reported",
+            "runtime:model_capability:avm",
+            "runtime:model_capability:forecastops",
+            "runtime:model_capability:heatzone",
+            "runtime:model_capability:sitescore",
+            "runtime:model_no_surrogate_markers",
+            "models:registry_refused",
+            "models:no_surrogate_markers"
+          ]
+        }
+      }
+    },
+    {
+      "stage": "web_custom_domain",
+      "success": true,
+      "status": "passed",
+      "details": "Stage web_custom_domain passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "proof": {
+        "endpoint": "https://console-staging.oday-plus.com.tw/operator",
+        "status": "verified",
+        "custom_domain": {
+          "host": "console-staging.oday-plus.com.tw",
+          "load_balancer": "oday-staging-web-lb",
+          "address": "8.232.196.105",
+          "ssl_policy": "oday-staging-web-lb",
+          "min_tls_version": "TLS_1_2",
+          "dns": [
+            "8.232.196.105"
+          ],
+          "certificate": "oday-staging-web-lb-979243f1",
+          "certificate_status": "ACTIVE",
+          "domain_status": "ACTIVE",
+          "network_endpoint_group": "stg-odp-23959badb6e5-feead05d-web-neg"
+        }
+      }
+    },
+    {
+      "stage": "worker_idempotency",
+      "success": true,
+      "status": "passed",
+      "details": "Stage worker_idempotency passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "proof": {
+        "job": "stg-odp-23959badb6e5-feead05d-worker",
+        "execution": "succeeded",
+        "status": "verified",
+        "worker_idempotency": {
+          "ok": true,
+          "checks": [
+            {
+              "name": "worker:enqueue",
+              "ok": true
+            },
+            {
+              "name": "worker:idempotent_replay",
+              "ok": true
+            },
+            {
+              "name": "worker:drain_trigger",
+              "ok": true
+            },
+            {
+              "name": "worker:terminal_disabled",
+              "ok": true
+            },
+            {
+              "name": "audit:durable_receipt",
+              "ok": true
+            },
+            {
+              "name": "audit:idempotent_replay_receipt",
+              "ok": true
+            },
+            {
+              "name": "audit:receipt_integrity",
+              "ok": true
+            },
+            {
+              "name": "audit:no_surrogate_markers",
+              "ok": true
+            }
+          ],
+          "terminal_status": "succeeded",
+          "expected_terminal_status": "succeeded",
+          "secret_values_redacted": true
+        }
+      }
+    },
+    {
+      "stage": "scheduler_oneshot",
+      "success": true,
+      "status": "passed",
+      "details": "Stage scheduler_oneshot passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "proof": {
+        "job": "stg-odp-23959badb6e5-feead05d-scheduler",
+        "image_digest": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:be26e2f7263385fd424c1b304ff43ef6f9b625375c5e200c313297dbcb5c8282",
+        "egress": "ALL_TRAFFIC",
+        "execution": "succeeded"
+      }
+    },
+    {
+      "stage": "backup_restore_drill",
+      "success": true,
+      "status": "passed",
+      "details": "Stage backup_restore_drill passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "proof": {
+        "status": "verified",
+        "backup_uri": "gs://stg-odp-23959bad-feead05d-data-odayplus-runtime-20260825/rehearsal/odp-23959badb6e5/database.sql",
+        "restore": "succeeded",
+        "restore_ab": {
+          "schema": "odp.restore_rehearsal_ab.v1",
+          "status": "verified",
+          "release_id": "odp-23959badb6e5",
+          "project_id": "odayplus-runtime-20260825",
+          "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+          "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+          "source_instance": "oday-rst-feead05d-a",
+          "target_instance": "oday-rst-feead05d-b",
+          "database": "odp_restore_ab",
+          "alembic_revision": "0032",
+          "marker": "odp-rst-feead05d-d31af83d1ffb43da",
+          "backup_id": "1796631149118",
+          "operations": [
+            {
+              "step": "create_database",
+              "target": "oday-rst-feead05d-a",
+              "started_at": "2026-12-07T08:11:51Z",
+              "operation": "a124b6d9-eb21-45c8-bb6e-7ecb00000025",
+              "status": "DONE",
+              "operation_type": "CREATE_DATABASE",
+              "target_id": "oday-rst-feead05d-a",
+              "target_project": "odayplus-runtime-20260825",
+              "error": false,
+              "ended_at": "2026-12-07T08:11:56Z"
+            },
+            {
+              "step": "seed_fixture",
+              "target": "oday-rst-feead05d-a",
+              "started_at": "2026-12-07T08:12:00Z",
+              "operation": "91fe35b8-7741-4c12-a2fc-ba0e00000025",
+              "status": "DONE",
+              "operation_type": "IMPORT",
+              "target_id": "oday-rst-feead05d-a",
+              "target_project": "odayplus-runtime-20260825",
+              "error": false,
+              "ended_at": "2026-12-07T08:12:12Z"
+            },
+            {
+              "step": "source_readback",
+              "target": "oday-rst-feead05d-a",
+              "started_at": "2026-12-07T08:12:12Z",
+              "operation": "f98ea6bb-768d-43d3-9e44-4ab100000025",
+              "status": "DONE",
+              "operation_type": "EXPORT",
+              "target_id": "oday-rst-feead05d-a",
+              "target_project": "odayplus-runtime-20260825",
+              "error": false,
+              "ended_at": "2026-12-07T08:12:25Z"
+            },
+            {
+              "step": "backup",
+              "target": "oday-rst-feead05d-a",
+              "started_at": "2026-12-07T08:12:27Z",
+              "operation": "f2d73e3a-9815-4e89-a4c8-65c500000025",
+              "status": "DONE",
+              "operation_type": "BACKUP_VOLUME",
+              "target_id": "oday-rst-feead05d-a",
+              "target_project": "odayplus-runtime-20260825",
+              "error": false,
+              "ended_at": "2026-12-07T08:13:46Z",
+              "backup_id": "1796631149118"
+            },
+            {
+              "step": "diverge_source",
+              "target": "oday-rst-feead05d-a",
+              "started_at": "2026-12-07T08:13:49Z",
+              "operation": "91f2bece-5fb8-413c-b377-a88600000025",
+              "status": "DONE",
+              "operation_type": "IMPORT",
+              "target_id": "oday-rst-feead05d-a",
+              "target_project": "odayplus-runtime-20260825",
+              "error": false,
+              "ended_at": "2026-12-07T08:14:09Z"
+            },
+            {
+              "step": "restore",
+              "target": "oday-rst-feead05d-b",
+              "started_at": "2026-12-07T08:14:09Z",
+              "operation": "7dd021a8-246a-4860-8cf8-e9e600000025",
+              "status": "DONE",
+              "operation_type": "RESTORE_VOLUME",
+              "target_id": "oday-rst-feead05d-b",
+              "target_project": "odayplus-runtime-20260825",
+              "error": false,
+              "ended_at": "2026-12-07T08:19:13Z"
+            },
+            {
+              "step": "target_readback",
+              "target": "oday-rst-feead05d-b",
+              "started_at": "2026-12-07T08:19:13Z",
+              "operation": "4707857d-9a1f-44d5-a784-afef00000025",
+              "status": "DONE",
+              "operation_type": "EXPORT",
+              "target_id": "oday-rst-feead05d-b",
+              "target_project": "odayplus-runtime-20260825",
+              "error": false,
+              "ended_at": "2026-12-07T08:19:25Z"
+            }
+          ],
+          "cleanup": [
+            {
+              "kind": "sql_backup",
+              "instance": "oday-rst-feead05d-a",
+              "backup_id": "1796631149118"
+            },
+            {
+              "kind": "sql_instance",
+              "name": "oday-rst-feead05d-a",
+              "create_time": "2026-12-07T07:48:19.773Z"
+            },
+            {
+              "kind": "sql_instance",
+              "name": "oday-rst-feead05d-b",
+              "create_time": "2026-12-07T07:48:29.819Z"
+            }
+          ],
+          "secret_values_redacted": true,
+          "instances": {
+            "source": {
+              "name": "oday-rst-feead05d-a",
+              "create_time": "2026-12-07T07:48:19.773Z",
+              "state": "RUNNABLE",
+              "availability_type": "ZONAL",
+              "tier": "db-custom-1-3840",
+              "disk_gb": "10",
+              "database_version": "POSTGRES_16",
+              "service_account": "p767864276141-3ys91i@gcp-sa-cloud-sql.iam.gserviceaccount.com"
+            },
+            "target": {
+              "name": "oday-rst-feead05d-b",
+              "create_time": "2026-12-07T07:48:29.819Z",
+              "state": "RUNNABLE",
+              "availability_type": "ZONAL",
+              "tier": "db-custom-1-3840",
+              "disk_gb": "10",
+              "database_version": "POSTGRES_16",
+              "service_account": "p767864276141-69pjal@gcp-sa-cloud-sql.iam.gserviceaccount.com"
+            }
+          },
+          "seed_fixture_sql_sha256": "7f6c2a470ecba2efa542508c427d86a6b218fdb0468489846ed854db1673c55c",
+          "source_readback": {
+            "instance": "oday-rst-feead05d-a",
+            "database": "odp_restore_ab",
+            "output_uri": "gs://stg-odp-23959bad-feead05d-data-odayplus-runtime-20260825/rehearsal/odp-23959badb6e5/restore-ab/source_readback-odp-rst-feead05d-d31af83d1ffb43da.csv",
+            "sql_sha256": "d8789768c5a2b1ebf4c6cdf37053133386bf6a30bac151821fe43e07714ba904",
+            "timeout_seconds": 600,
+            "timed_out": false,
+            "exit_code": 0,
+            "started_at": "2026-12-07T08:12:12Z",
+            "operation": "f98ea6bb-768d-43d3-9e44-4ab100000025",
+            "ended_at": "2026-12-07T08:12:27Z",
+            "output_sha256": "797adad5e6a7a8105c82fbe5ac1e8e55c4452ec4e2f21ccf96dee1561ec35524",
+            "result": {
+              "rows_returned": 1,
+              "database": "odp_restore_ab",
+              "alembic_revision": "0032",
+              "marker_rows": 64,
+              "row_count": 64,
+              "checksum": "09501483637e061ab5263fb5b59d568e3ee067a6d1170b4436b6048debed2985"
+            }
+          },
+          "diverge_source_sql_sha256": "536bdf71cfa0df2b4271924e3b8959baf9b7bc57a48052b5163e5e8f2e93ad0b",
+          "target_readback": {
+            "instance": "oday-rst-feead05d-b",
+            "database": "odp_restore_ab",
+            "output_uri": "gs://stg-odp-23959bad-feead05d-data-odayplus-runtime-20260825/rehearsal/odp-23959badb6e5/restore-ab/target_readback-odp-rst-feead05d-d31af83d1ffb43da.csv",
+            "sql_sha256": "d8789768c5a2b1ebf4c6cdf37053133386bf6a30bac151821fe43e07714ba904",
+            "timeout_seconds": 600,
+            "timed_out": false,
+            "exit_code": 0,
+            "started_at": "2026-12-07T08:19:13Z",
+            "operation": "4707857d-9a1f-44d5-a784-afef00000025",
+            "ended_at": "2026-12-07T08:19:28Z",
+            "output_sha256": "797adad5e6a7a8105c82fbe5ac1e8e55c4452ec4e2f21ccf96dee1561ec35524",
+            "result": {
+              "rows_returned": 1,
+              "database": "odp_restore_ab",
+              "alembic_revision": "0032",
+              "marker_rows": 64,
+              "row_count": 64,
+              "checksum": "09501483637e061ab5263fb5b59d568e3ee067a6d1170b4436b6048debed2985"
+            }
+          },
+          "binding_sha256": "ad755fbb925dbf2a3f24af27a1ece4ed6179c32118d75c34ea757fceaba0f743"
+        }
+      }
+    },
+    {
+      "stage": "rollback_rehearsal",
+      "success": true,
+      "status": "passed",
+      "details": "Stage rollback_rehearsal passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "proof": {
+        "restore": "succeeded",
+        "traffic_pointer": "rollback_target_restored_and_read_back",
+        "rollback_targets": [
+          {
+            "service": "stg-odp-23959badb6e5-feead05d-api",
+            "rollback_target": [
+              "stg-odp-23959badb6e5-feead05d-api-00001-ldj"
+            ],
+            "rehearsal_revision": "stg-odp-23959badb6e5-feead05d-api-rb-feead05d-23959bad",
+            "health_readback": "verified",
+            "traffic_pointer": "rollback_target_restored_and_read_back",
+            "restore": "succeeded"
+          },
+          {
+            "service": "stg-odp-23959badb6e5-feead05d-web",
+            "rollback_target": [
+              "stg-odp-23959badb6e5-feead05d-web-00001-bhp"
+            ],
+            "rehearsal_revision": "stg-odp-23959badb6e5-feead05d-web-rb-feead05d-23959bad",
+            "health_readback": "verified",
+            "traffic_pointer": "rollback_target_restored_and_read_back",
+            "restore": "succeeded"
+          }
+        ]
+      }
+    },
+    {
+      "stage": "public_egress_denied_probe",
+      "success": true,
+      "status": "passed",
+      "details": "Stage public_egress_denied_probe passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "proof": {
+        "job": "stg-odp-23959badb6e5-feead05d-worker",
+        "image_digest": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:b8fe03a9353e2927f3c713c9e4843e1e4f654d4c648f692b4d680836ad2ad9f9",
+        "egress": "ALL_TRAFFIC",
+        "execution": "succeeded",
+        "status": "denied",
+        "probe": "public_egress_denied"
+      }
+    },
+    {
+      "stage": "external_providers_disabled_readback",
+      "success": true,
+      "status": "passed",
+      "details": "Stage external_providers_disabled_readback passed verification for odp-23959badb6e5",
+      "target_resource": "stg_odp_23959badb6e5_feead05d",
+      "proof": {
+        "endpoint": "https://stg-odp-23959badb6e5-feead05d-api-2l6wuyl67q-de.a.run.app/readiness",
+        "status": "verified"
+      }
+    },
+    {
+      "stage": "live_e2e_gate",
+      "success": true,
+      "status": "passed",
+      "details": "Stage live_e2e_gate passed verification for odp-23959badb6e5",
+      "target_resource": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+      "proof": {
+        "status": "verified",
+        "admin_bootstrap": {
+          "job": "stg-odp-23959badb6e5-feead05d-admin-bootstrap",
+          "execution": "succeeded"
+        },
+        "live_e2e_gate": {
+          "ok": true,
+          "release_profile": {
+            "name": "core-ops",
+            "model_readiness_claimed": false,
+            "full_product_acceptance_claimed": false
+          },
+          "checks": [
+            {
+              "name": "config:api_url",
+              "ok": true
+            },
+            {
+              "name": "config:web_url",
+              "ok": true
+            },
+            {
+              "name": "config:expected_sha",
+              "ok": true
+            },
+            {
+              "name": "config:operator_credential",
+              "ok": true
+            },
+            {
+              "name": "config:api_transport_credential",
+              "ok": true
+            },
+            {
+              "name": "config:operator_role",
+              "ok": true
+            },
+            {
+              "name": "config:external_provider_mode",
+              "ok": true
+            },
+            {
+              "name": "config:required_providers",
+              "ok": true
+            },
+            {
+              "name": "config:provider_registry_known",
+              "ok": true
+            },
+            {
+              "name": "config:snapshot_providers",
+              "ok": true
+            },
+            {
+              "name": "config:worker_probe_provider",
+              "ok": true
+            },
+            {
+              "name": "config:expected_deployment",
+              "ok": true
+            },
+            {
+              "name": "config:worker_polling",
+              "ok": true
+            },
+            {
+              "name": "config:release_profile",
+              "ok": true
+            },
+            {
+              "name": "config:release_profile_deployment",
+              "ok": true
+            },
+            {
+              "name": "config:dev_admin_account",
+              "ok": true
+            },
+            {
+              "name": "config:dev_admin_denied_role",
+              "ok": true
+            },
+            {
+              "name": "release:platform_version",
+              "ok": true
+            },
+            {
+              "name": "release:no_surrogate_markers",
+              "ok": true
+            },
+            {
+              "name": "runtime:readiness",
+              "ok": true
+            },
+            {
+              "name": "runtime:persistence",
+              "ok": true
+            },
+            {
+              "name": "runtime:release_profile",
+              "ok": true
+            },
+            {
+              "name": "runtime:provider_mode_alignment",
+              "ok": true
+            },
+            {
+              "name": "runtime:provider",
+              "ok": true
+            },
+            {
+              "name": "runtime:model_limitation_reported",
+              "ok": true
+            },
+            {
+              "name": "runtime:provider_probe",
+              "ok": true
+            },
+            {
+              "name": "runtime:model_capability:avm",
+              "ok": true
+            },
+            {
+              "name": "runtime:model_capability:forecastops",
+              "ok": true
+            },
+            {
+              "name": "runtime:model_capability:heatzone",
+              "ok": true
+            },
+            {
+              "name": "runtime:model_capability:sitescore",
+              "ok": true
+            },
+            {
+              "name": "runtime:data_origin",
+              "ok": true
+            },
+            {
+              "name": "runtime:no_blocking_reasons",
+              "ok": true
+            },
+            {
+              "name": "runtime:no_surrogate_markers",
+              "ok": true
+            },
+            {
+              "name": "auth:anonymous_denied",
+              "ok": true
+            },
+            {
+              "name": "auth:operator_bootstrap",
+              "ok": true
+            },
+            {
+              "name": "auth:operator_bootstrap:provenance",
+              "ok": true
+            },
+            {
+              "name": "auth:web_operator_requires_login",
+              "ok": true
+            },
+            {
+              "name": "models:registry_refused",
+              "ok": true
+            },
+            {
+              "name": "models:no_surrogate_markers",
+              "ok": true
+            },
+            {
+              "name": "worker:enqueue",
+              "ok": true
+            },
+            {
+              "name": "worker:idempotent_replay",
+              "ok": true
+            },
+            {
+              "name": "worker:drain_trigger",
+              "ok": true
+            },
+            {
+              "name": "worker:terminal_disabled",
+              "ok": true
+            },
+            {
+              "name": "audit:durable_receipt",
+              "ok": true
+            },
+            {
+              "name": "audit:idempotent_replay_receipt",
+              "ok": true
+            },
+            {
+              "name": "audit:receipt_integrity",
+              "ok": true
+            },
+            {
+              "name": "audit:no_surrogate_markers",
+              "ok": true
+            },
+            {
+              "name": "data:ingestion_runs",
+              "ok": true
+            },
+            {
+              "name": "data:no_surrogate_markers",
+              "ok": true
+            },
+            {
+              "name": "session:anonymous_session_denied",
+              "ok": true
+            },
+            {
+              "name": "session:anonymous_api_denied",
+              "ok": true
+            },
+            {
+              "name": "session:invalid_credentials_refused",
+              "ok": true
+            },
+            {
+              "name": "session:must_change_enforced",
+              "ok": true
+            },
+            {
+              "name": "session:first_login_password_rotated",
+              "ok": true
+            },
+            {
+              "name": "session:password_login",
+              "ok": true
+            },
+            {
+              "name": "session:session_resolves_account",
+              "ok": true
+            },
+            {
+              "name": "admin:identity_user_list",
+              "ok": true
+            },
+            {
+              "name": "admin:bootstrap_audited",
+              "ok": true
+            },
+            {
+              "name": "admin:bootstrap_principal_bound",
+              "ok": true
+            },
+            {
+              "name": "session:cross_tenant_denied",
+              "ok": true
+            },
+            {
+              "name": "admin:foreign_tenant_unmodified_readback",
+              "ok": true
+            },
+            {
+              "name": "admin:business_shell_denied",
+              "ok": true
+            },
+            {
+              "name": "session:wrong_role_denied",
+              "ok": true
+            },
+            {
+              "name": "admin:admin_page_served",
+              "ok": true
+            },
+            {
+              "name": "session:logout",
+              "ok": true
+            },
+            {
+              "name": "session:revoked_session_refused",
+              "ok": true
+            },
+            {
+              "name": "admin:logout_revokes_admin_api",
+              "ok": true
+            },
+            {
+              "name": "session:html_form_invalid_redirect",
+              "ok": true
+            },
+            {
+              "name": "session:html_form_password_login",
+              "ok": true
+            },
+            {
+              "name": "session:html_form_session_resolves_account",
+              "ok": true
+            },
+            {
+              "name": "admin:html_form_admin_page_served",
+              "ok": true
+            },
+            {
+              "name": "session:html_form_logout",
+              "ok": true
+            },
+            {
+              "name": "session:html_form_revoked_session_refused",
+              "ok": true
+            }
+          ],
+          "blocking_dependencies": [],
+          "full_acceptance_status": "NOT_ADMITTED",
+          "secret_values_redacted": true
+        }
+      }
+    }
+  ],
+  "errors": [],
+  "remediation_required": false,
+  "remediation_notes": "Staging rehearsal verification completed successfully.",
+  "metadata": {
+    "dry_run": false,
+    "secret_values_redacted": true,
+    "external_sources_expected_enabled": [],
+    "public_egress": "default_deny",
+    "identity_scope": "release_scoped_least_privilege",
+    "staging_runtime_sa": "stg-odp-23959badb-feead05d-rt@odayplus-runtime-20260825.iam.gserviceaccount.com",
+    "staging_web_sa": "stg-odp-23959badb-feead05d-web@odayplus-runtime-20260825.iam.gserviceaccount.com",
+    "stages_count": 11,
+    "remote_state_verified": true
+  }
+}
