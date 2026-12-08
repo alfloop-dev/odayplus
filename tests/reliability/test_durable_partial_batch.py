@@ -1411,7 +1411,17 @@ def test_4_memory_configured_worm_failure_rolls_back_and_retries_without_publish
     assert dead is not None
     assert dead.status == JobStatus.FAILED
     assert dead.delivery_state == JobDeliveryState.DEAD_LETTER
-    assert dead.payload.get("receipt") is None
+    dead_receipt = dead.payload.get("receipt")
+    assert isinstance(dead_receipt, dict)
+    assert dead_receipt["status"] == "FAILED"
+    assert dead_receipt["summary"]["succeeded_count"] == 0
+    assert dead_receipt["summary"]["failed_count"] == 2
+    assert all(
+        it["item_status"] == "FAILED"
+        and it["result_ref"] is None
+        and (it.get("error") or {}).get("retryable") is True
+        for it in dead_receipt["items"]
+    )
     assert len(perm_failed_events) == 4
     assert not (perm_ids & set(bundle.operator_intake_repository.intakes))
     assert set(bundle.operator_intake_repository.intakes) == other_ids | ids
@@ -1751,7 +1761,18 @@ def test_4_memory_gcs_worm_three_way_outcomes_and_412_exact_recovery(monkeypatch
         assert dead_2 is not None
         assert dead_2.status == JobStatus.FAILED
         assert dead_2.delivery_state == JobDeliveryState.DEAD_LETTER
-        assert dead_2.payload.get("receipt") is None
+        dead_2_receipt = dead_2.payload.get("receipt")
+        assert isinstance(dead_2_receipt, dict)
+        assert dead_2_receipt["status"] == "FAILED"
+        assert dead_2_receipt["summary"]["succeeded_count"] == 0
+        assert dead_2_receipt["summary"]["failed_count"] == 2
+        assert all(
+            it["item_status"] == "FAILED"
+            and it["result_ref"] is None
+            and (it.get("error") or {}).get("code") == "AUDIT_WORM_UNRESOLVED"
+            and (it.get("error") or {}).get("retryable") is True
+            for it in dead_2_receipt["items"]
+        )
         assert set(bundle.operator_intake_repository.intakes) == ids_1
         assert bundle.audit_log.unresolved_events() == unresolved_2
 
@@ -1855,6 +1876,528 @@ def test_4_memory_gcs_worm_three_way_outcomes_and_412_exact_recovery(monkeypatch
         assert opaque_bundle.audit_log.verify_chain().ok is True
     finally:
         server.close()
+
+
+def test_4_sql_heartbeat_interleaving_sqlite_has_no_lock_inversion(db_path: str) -> None:
+    """SQLite durable batch with active 0.01s heartbeat and slow executor never deadlocks.
+
+    Reproduces the exact lock-order failure where _LeaseHeartbeat._run holds
+    _commit_lock before engine._lock while handle_batch_listing_intake previously
+    held engine._lock before commit_guard. Also exercises heartbeat ticks before
+    the SQL transaction opens and while the transaction executes a 0.3s delay.
+    """
+    import threading
+    import time
+
+    bundle = _durable_bundle(db_path)
+    try:
+        tenant_id = "tenant-sql-hb-sqlite"
+        record, _ = bundle.job_queue.enqueue(
+            JobRequest(
+                job_type=BATCH_LISTING_INTAKE_JOB_TYPE,
+                payload={
+                    "tenant_id": tenant_id,
+                    "execution_mode": BATCH_LISTING_INTAKE_EXECUTION_MODE,
+                    "items": [
+                        {"item_id": "hb-1", "address_raw": "台北市信義區松仁路1號"},
+                        {"item_id": "hb-2", "address_raw": "台北市信義區松仁路2號"},
+                    ],
+                },
+            ),
+            correlation_id="corr-sql-hb-sqlite",
+        )
+        worker = ODayWorker(
+            persistence=bundle,
+            registry=build_default_registry(),
+            heartbeat_interval_seconds=0.01,
+        )
+        stale_errors: list[str] = []
+        heartbeat_ticks: list[int] = []
+        real_heartbeat = bundle.job_queue.heartbeat
+
+        def counting_heartbeat(job_id: str, expected_version: int, fence_token: int) -> int:
+            new_ver = real_heartbeat(job_id, expected_version=expected_version, fence_token=fence_token)
+            heartbeat_ticks.append(new_ver)
+            return new_ver
+
+        real_build_service = build_batch_listing_intake_service
+
+        def slow_setup_service(tenant: str, persistence: Any) -> Any:
+            # Allow at least one real heartbeat tick before engine.transaction() opens.
+            time.sleep(0.05)
+            return real_build_service(tenant, persistence)
+
+        def delayed_executor(item, tenant, p, **ctx):
+            res = _default_batch_listing_item_executor(item, tenant, p, **ctx)
+            if item["item_id"] == "hb-1":
+                # Keep outer SQL transaction open across ~30 heartbeat intervals.
+                time.sleep(0.3)
+            return res
+
+        run_result: list[bool] = []
+        run_error: list[BaseException] = []
+
+        def run_worker() -> None:
+            try:
+                run_result.append(worker.run_once())
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                run_error.append(exc)
+
+        with patch.object(bundle.job_queue, "heartbeat", side_effect=counting_heartbeat), patch(
+            "apps.worker.oday_worker.handlers.build_batch_listing_intake_service",
+            side_effect=slow_setup_service,
+        ), patch(
+            "apps.worker.oday_worker.handlers._default_batch_listing_item_executor",
+            side_effect=delayed_executor,
+        ), patch.object(
+            worker, "_record_stale_worker", side_effect=lambda j, e: stale_errors.append(str(e))
+        ):
+            t = threading.Thread(target=run_worker)
+            t.start()
+            t.join(timeout=5.0)
+            assert not t.is_alive(), "SQL heartbeat lock inversion deadlocked worker thread"
+
+        assert run_error == []
+        assert run_result == [True]
+        assert stale_errors == []
+        assert len(heartbeat_ticks) >= 1
+        settled = bundle.job_queue.get(record.job_id)
+        assert settled is not None
+        assert settled.status == JobStatus.SUCCEEDED
+        assert settled.delivery_state is None
+        assert settled.payload["receipt"]["status"] == "SUCCEEDED"
+        assert settled.payload["receipt"]["summary"]["succeeded_count"] == 2
+        repo = bundle.operator_intake_repository_for_tenant(tenant_id)
+        assert len(repo.list_intakes()) == 2
+        assert any(
+            evt.event_type == "batch.listing_intake.completed" and evt.job_id == record.job_id
+            for evt in bundle.audit_log.list_events(tenant_id=tenant_id)
+        )
+    finally:
+        bundle.engine.close()
+
+
+def test_4_memory_unresolved_worm_dead_letter_recovers_via_public_retry_api(
+    tmp_path,
+) -> None:
+    """Dead-lettered unresolved WORM batch recovers via authorized POST /api/v1/jobs/{id}/retries."""
+    from dataclasses import replace
+
+    from shared.audit import AuditEvent
+    from shared.audit.worm import AuditWormSinkError, LocalAppendOnlyWormSink
+
+    worm_sink = LocalAppendOnlyWormSink(tmp_path / "audit-worm")
+    bundle = replace(
+        _memory_bundle(worm_sink=worm_sink),
+        operator_intake_repository=InMemoryAssistedIntakeRepository(),
+    )
+    app = create_app(job_queue=bundle.job_queue, audit_log=bundle.audit_log, persistence=bundle)
+    client = TestClient(app)
+
+    tenant_id = "00000000-0000-0000-0000-000000000001"
+    submitter_id = "00000000-0000-0000-0000-000000000101"
+    other_staff_id = "00000000-0000-0000-0000-000000000102"
+    submitter_headers = _auth_headers(tenant_id, role="expansion_user", subject=submitter_id)
+    other_staff_headers = _auth_headers(tenant_id, role="expansion_user", subject=other_staff_id)
+    auditor_headers = _auth_headers(tenant_id, role="auditor", subject="00000000-0000-0000-0000-000000000199")
+    other_tenant_headers = _auth_headers(
+        "00000000-0000-0000-0000-000000000002",
+        role="expansion_user",
+        subject="00000000-0000-0000-0000-000000000201",
+    )
+
+    enq = client.post(
+        "/api/v1/jobs",
+        json={
+            "job_type": BATCH_LISTING_INTAKE_JOB_TYPE,
+            "payload": {
+                "items": [{"item_id": "one", "address_raw": "Synthetic public retry row"}],
+            },
+        },
+        headers=submitter_headers,
+    )
+    assert enq.status_code == 202, enq.text
+    job_id = enq.json()["job_id"]
+    expected_intake_id = batch_listing_intake_id(tenant_id, job_id, "one")
+
+    worker = ODayWorker(
+        persistence=bundle,
+        registry=build_default_registry(),
+        heartbeat_interval_seconds=60.0,
+    )
+    real_write = worm_sink.write_audit_event
+    real_lookup = worm_sink.lookup_audit_event
+    captured: list[Any] = []
+
+    def write_then_lose_response(event):
+        if event.event_type == "batch.listing_intake.completed" and event.job_id == job_id:
+            real_write(event)
+            captured.append(event)
+            raise AuditWormSinkError("synthetic lost response after local write")
+        return real_write(event)
+
+    def fail_readback(event):
+        if event.job_id == job_id:
+            raise AuditWormSinkError("synthetic exact-readback outage")
+        return real_lookup(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=write_then_lose_response), patch.object(
+        worm_sink, "lookup_audit_event", side_effect=fail_readback
+    ):
+        for _ in range(4):
+            assert worker.run_once() is True
+
+    assert len(captured) == 1
+    dead = bundle.job_queue.get(job_id)
+    assert dead is not None
+    assert dead.status == JobStatus.FAILED
+    assert dead.delivery_state == JobDeliveryState.DEAD_LETTER
+    assert bundle.operator_intake_repository.list_intakes() == []
+    assert dead.payload["receipt"]["status"] == "FAILED"
+    assert dead.payload["receipt"]["summary"]["succeeded_count"] == 0
+    assert dead.payload["receipt"]["items"][0]["result_ref"] is None
+    assert dead.payload["receipt"]["items"][0]["error"]["code"] == "AUDIT_WORM_UNRESOLVED"
+    assert dead.payload["receipt"]["items"][0]["error"]["retryable"] is True
+    assert bundle.audit_log.unresolved_events() == (captured[0],)
+
+    # Other tenant audit is blocked while tail is unresolved.
+    other_tenant_audit = AuditEvent(
+        event_type="job.enqueue",
+        actor="system",
+        action="enqueue",
+        resource="job/synthetic-other",
+        outcome="denied",
+        correlation_id="corr-other-blocked",
+        metadata={"tenant_id": "00000000-0000-0000-0000-000000000002", "status_code": 404},
+    )
+    with pytest.raises(AuditWormSinkError, match="unresolved WORM event"):
+        bundle.audit_log.record(other_tenant_audit)
+
+    # Unauthorized callers MUST be rejected without mutating job or unresolved event.
+    assert client.post(f"/api/v1/jobs/{job_id}/retries", headers=auditor_headers).status_code == 403
+    assert client.post(f"/api/v1/jobs/{job_id}/retries", headers=other_staff_headers).status_code == 403
+    assert client.post(f"/api/v1/jobs/{job_id}/retries", headers=other_tenant_headers).status_code == 404
+    assert bundle.job_queue.get(job_id).status == JobStatus.FAILED
+    assert bundle.audit_log.unresolved_events() == (captured[0],)
+
+    # Sink recovers: authorized submitter retries via public POST /api/v1/jobs/{id}/retries!
+    retry_resp = client.post(
+        f"/api/v1/jobs/{job_id}/retries",
+        json={"retry_scope": "FAILED_RETRYABLE_ONLY"},
+        headers=submitter_headers,
+    )
+    assert retry_resp.status_code == 202, retry_resp.text
+    assert retry_resp.json()["status"] == "queued"
+    assert retry_resp.json()["retried_items_count"] == 1
+
+    # Formal worker recovers the exact immutable WORM object without overwriting it.
+    def forbid_rewrite(event):
+        if event.event_id == captured[0].event_id:
+            pytest.fail("existing WORM object must not be overwritten during public retry recovery")
+        return real_write(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=forbid_rewrite):
+        assert worker.run_once() is True
+
+    settled = bundle.job_queue.get(job_id)
+    assert settled is not None
+    assert settled.status == JobStatus.SUCCEEDED
+    assert settled.delivery_state is None
+    assert settled.payload["receipt"]["status"] == "SUCCEEDED"
+    assert settled.payload["receipt"]["summary"]["succeeded_count"] == 1
+    assert set(bundle.operator_intake_repository.intakes) == {expected_intake_id}
+    assert bundle.audit_log.unresolved_events() == ()
+
+    comp = [evt for evt in _completion_audits(bundle) if evt.job_id == job_id]
+    assert len(comp) == 1
+    assert comp[0].event_id == captured[0].event_id
+    assert comp[0].sequence == captured[0].sequence
+    assert comp[0].event_hash == captured[0].event_hash
+    assert worm_sink.lookup_audit_event(comp[0]) is not None
+
+    retry_audits = [
+        evt for evt in bundle.audit_log.list_events(tenant_id=tenant_id)
+        if evt.event_type == "job.retry" and evt.job_id == job_id
+    ]
+    assert len(retry_audits) == 1
+    assert retry_audits[0].sequence == comp[0].sequence + 1
+    assert retry_audits[0].previous_hash == comp[0].event_hash
+    assert worm_sink.lookup_audit_event(retry_audits[0]) is not None
+
+    # Other tenant's normal audit now succeeds cleanly with an intact chain.
+    bundle.audit_log.record(other_tenant_audit)
+    assert other_tenant_audit.sequence == retry_audits[0].sequence + 1
+    assert worm_sink.lookup_audit_event(other_tenant_audit) is not None
+    assert bundle.audit_log.verify_chain().ok is True
+
+
+def test_4_memory_unresolved_worm_cancelled_job_reconciles_both_written_and_absent(
+    tmp_path,
+) -> None:
+    """Cancelling an unresolved WORM job keeps recovery wired via queue/worker without losing evidence."""
+    from dataclasses import replace
+
+    from shared.audit import AuditEvent
+    from shared.audit.worm import AuditWormSinkError, LocalAppendOnlyWormSink
+
+    worm_sink = LocalAppendOnlyWormSink(tmp_path / "audit-worm")
+    bundle = replace(
+        _memory_bundle(worm_sink=worm_sink),
+        operator_intake_repository=InMemoryAssistedIntakeRepository(),
+    )
+    worker = ODayWorker(
+        persistence=bundle,
+        registry=build_default_registry(),
+        heartbeat_interval_seconds=60.0,
+    )
+    real_write = worm_sink.write_audit_event
+    real_lookup = worm_sink.lookup_audit_event
+
+    # Case A: Immutable completion event WAS already written to WORM before cancellation.
+    job_a, ids_a = _enqueue_memory_atomic_batch(bundle, "tenant-cancel-written", "cw")
+    captured_a: list[Any] = []
+
+    def write_then_fail_a(event):
+        if event.event_type == "batch.listing_intake.completed" and event.job_id == job_a.job_id:
+            real_write(event)
+            captured_a.append(event)
+            raise AuditWormSinkError("synthetic lost response")
+        return real_write(event)
+
+    def fail_lookup_a(event):
+        if event.job_id == job_a.job_id:
+            raise AuditWormSinkError("synthetic readback unavailable")
+        return real_lookup(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=write_then_fail_a), patch.object(
+        worm_sink, "lookup_audit_event", side_effect=fail_lookup_a
+    ):
+        assert worker.run_once() is True
+
+    assert bundle.job_queue.get(job_a.job_id).status == JobStatus.QUEUED
+    assert bundle.audit_log.unresolved_events() == (captured_a[0],)
+
+    # Cancel through the original queue.update_status(CANCELLED) owner.
+    bundle.job_queue.update_status(job_a.job_id, JobStatus.CANCELLED)
+    cancelled_a = bundle.job_queue.get(job_a.job_id)
+    assert cancelled_a is not None and cancelled_a.status == JobStatus.CANCELLED
+    assert bundle.job_queue.get_pending_commit(job_a.job_id) is not None
+    assert bundle.audit_log.unresolved_events() == (captured_a[0],)
+
+    # While sink readback is STILL down, worker keeps CANCELLED & preserves WORM reservation.
+    with patch.object(worm_sink, "lookup_audit_event", side_effect=fail_lookup_a):
+        assert worker.run_once() is True
+    assert bundle.job_queue.get(job_a.job_id).status == JobStatus.CANCELLED
+    assert bundle.operator_intake_repository.list_intakes() == []
+    assert bundle.audit_log.unresolved_events() == (captured_a[0],)
+
+    # Sink heals: formal worker.run_once() reconciles exact WORM evidence without overwriting.
+    def forbid_rewrite_a(event):
+        if event.event_id == captured_a[0].event_id:
+            pytest.fail("existing WORM object must not be overwritten during cancel reconciliation")
+        return real_write(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=forbid_rewrite_a):
+        assert worker.run_once() is True
+
+    settled_a = bundle.job_queue.get(job_a.job_id)
+    assert settled_a is not None
+    assert settled_a.status == JobStatus.SUCCEEDED
+    assert settled_a.payload["receipt"]["status"] == "SUCCEEDED"
+    assert set(bundle.operator_intake_repository.intakes) == ids_a
+    assert bundle.job_queue.get_pending_commit(job_a.job_id) is None
+    assert bundle.audit_log.unresolved_events() == ()
+    comp_a = [evt for evt in _completion_audits(bundle) if evt.job_id == job_a.job_id]
+    assert len(comp_a) == 1
+    assert comp_a[0].event_id == captured_a[0].event_id
+    assert comp_a[0].sequence == captured_a[0].sequence == 1
+    assert comp_a[0].event_hash == captured_a[0].event_hash
+    assert worm_sink.lookup_audit_event(comp_a[0]) is not None
+    assert worker.run_once() is False
+
+    # Other tenant's audit immediately unblocks and links to seq 1.
+    other_evt_1 = AuditEvent(
+        event_type="job.enqueue",
+        actor="system",
+        action="enqueue",
+        resource="job/synthetic-other",
+        outcome="denied",
+        correlation_id="corr-cancel-unblocked-1",
+        metadata={"tenant_id": "tenant-other-1", "status_code": 404},
+    )
+    bundle.audit_log.record(other_evt_1)
+    assert other_evt_1.sequence == 2
+    assert other_evt_1.previous_hash == comp_a[0].event_hash
+    assert bundle.audit_log.verify_chain().ok is True
+
+    # Case B: Event was NEVER written to WORM before cancellation -> settles CANCELLED without writing.
+    job_b, ids_b = _enqueue_memory_atomic_batch(bundle, "tenant-cancel-absent", "ca")
+    failed_b: list[Any] = []
+
+    def fail_before_write_b(event):
+        if event.event_type == "batch.listing_intake.completed" and event.job_id == job_b.job_id:
+            failed_b.append(event)
+            raise AuditWormSinkError("synthetic pre-write failure")
+        return real_write(event)
+
+    def fail_lookup_b(event):
+        if event.job_id == job_b.job_id:
+            raise AuditWormSinkError("synthetic readback outage")
+        return real_lookup(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=fail_before_write_b), patch.object(
+        worm_sink, "lookup_audit_event", side_effect=fail_lookup_b
+    ):
+        assert worker.run_once() is True
+
+    assert len(failed_b) == 1
+    assert bundle.audit_log.unresolved_events() == (failed_b[0],)
+    bundle.job_queue.update_status(job_b.job_id, JobStatus.CANCELLED)
+
+    # Sink heals: read-only lookup proves absence -> MUST NOT write completion event!
+    def forbid_write_b(event):
+        if event.job_id == job_b.job_id:
+            pytest.fail("cancelled job whose event was absent must not write completion to WORM")
+        return real_write(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=forbid_write_b):
+        assert worker.run_once() is True
+
+    settled_b = bundle.job_queue.get(job_b.job_id)
+    assert settled_b is not None
+    assert settled_b.status == JobStatus.CANCELLED
+    assert settled_b.delivery_state is None
+    assert settled_b.payload["receipt"]["status"] == "CANCELLED"
+    assert settled_b.payload["receipt"]["summary"]["succeeded_count"] == 0
+    assert set(bundle.operator_intake_repository.intakes) == ids_a
+    assert bundle.job_queue.get_pending_commit(job_b.job_id) is None
+    assert bundle.audit_log.unresolved_events() == ()
+    assert worm_sink.lookup_audit_event(failed_b[0]) is None
+    assert not any(evt.job_id == job_b.job_id for evt in _completion_audits(bundle))
+    assert worker.run_once() is False
+
+    # Other tenant's normal audit succeeds at sequence 3 (sequence was not wasted).
+    other_evt_2 = AuditEvent(
+        event_type="job.enqueue",
+        actor="system",
+        action="enqueue",
+        resource="job/synthetic-other-2",
+        outcome="denied",
+        correlation_id="corr-cancel-unblocked-2",
+        metadata={"tenant_id": "tenant-other-2", "status_code": 404},
+    )
+    bundle.audit_log.record(other_evt_2)
+    assert other_evt_2.sequence == 3
+    assert other_evt_2.previous_hash == other_evt_1.event_hash
+    assert worm_sink.lookup_audit_event(other_evt_2) is not None
+    assert bundle.audit_log.verify_chain().ok is True
+
+
+def test_4_memory_pending_recovery_rejects_commit_after_real_lease_expiry_and_recovers_exact_event(
+    tmp_path,
+) -> None:
+    """Pending recovery re-verifies real 45s lease AFTER WORM lookup I/O before committing.
+
+    Uses formal ODayWorker with default 15s heartbeat, no clock/status/fence
+    tampering, and a real LocalAppendOnlyWormSink whose lookup waits until the
+    actual 45s lease_expires_at has elapsed. The stale worker MUST NOT commit
+    SUCCEEDED or intakes; a subsequent reclaim commits the exact same WORM event.
+    """
+    import time
+    from dataclasses import replace
+
+    from shared.audit.worm import AuditWormSinkError, LocalAppendOnlyWormSink
+
+    worm_sink = LocalAppendOnlyWormSink(tmp_path / "audit-worm")
+    bundle = replace(
+        _memory_bundle(worm_sink=worm_sink),
+        operator_intake_repository=InMemoryAssistedIntakeRepository(),
+    )
+    worker = ODayWorker(
+        persistence=bundle,
+        registry=build_default_registry(),
+    )
+    assert worker.heartbeat_interval_seconds == 15.0
+
+    job, ids = _enqueue_memory_atomic_batch(bundle, "tenant-pending-real-lease", "pl")
+    real_write = worm_sink.write_audit_event
+    real_lookup = worm_sink.lookup_audit_event
+    captured: list[Any] = []
+
+    def write_then_fail(event):
+        if event.event_type == "batch.listing_intake.completed" and event.job_id == job.job_id:
+            real_write(event)
+            captured.append(event)
+            raise AuditWormSinkError("synthetic lost response")
+        return real_write(event)
+
+    def fail_lookup(event):
+        if event.job_id == job.job_id:
+            raise AuditWormSinkError("synthetic readback unavailable")
+        return real_lookup(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=write_then_fail), patch.object(
+        worm_sink, "lookup_audit_event", side_effect=fail_lookup
+    ):
+        assert worker.run_once() is True
+
+    assert len(captured) == 1
+    assert bundle.audit_log.unresolved_events() == (captured[0],)
+    assert bundle.job_queue.get(job.job_id).status == JobStatus.QUEUED
+
+    # Attempt 2: let real lookup block until the actual 45s lease has expired, then return receipt.
+    stale_calls: list[str] = []
+
+    def slow_lookup_past_real_lease(event):
+        if event.job_id == job.job_id:
+            current = bundle.job_queue.get(job.job_id)
+            assert current is not None and current.lease_expires_at is not None
+            while datetime.now(UTC) <= current.lease_expires_at:
+                time.sleep(0.25)
+        return real_lookup(event)
+
+    with patch.object(
+        worm_sink, "lookup_audit_event", side_effect=slow_lookup_past_real_lease
+    ), patch.object(
+        worker, "_record_stale_worker", side_effect=lambda j, e: stale_calls.append(str(e))
+    ):
+        assert worker.run_once() is True
+
+    assert len(stale_calls) == 1
+    after_expired = bundle.job_queue.get(job.job_id)
+    assert after_expired is not None
+    assert after_expired.status == JobStatus.RUNNING
+    assert (after_expired.payload.get("receipt") or {}).get("status") != "SUCCEEDED"
+    assert bundle.operator_intake_repository.list_intakes() == []
+    assert _completion_audits(bundle) == []
+    assert bundle.audit_log.unresolved_events() == (captured[0],)
+    assert bundle.job_queue.get_pending_commit(job.job_id) is not None
+
+    # Attempt 3: fresh worker reclaims expired lease and commits exact event without rewriting WORM.
+    def forbid_rewrite(event):
+        if event.event_id == captured[0].event_id:
+            pytest.fail("existing WORM object must not be overwritten after lease expiry reclaim")
+        return real_write(event)
+
+    with patch.object(worm_sink, "write_audit_event", side_effect=forbid_rewrite):
+        assert worker.run_once() is True
+
+    final = bundle.job_queue.get(job.job_id)
+    assert final is not None
+    assert final.status == JobStatus.SUCCEEDED
+    assert final.delivery_state is None
+    assert final.payload["receipt"]["status"] == "SUCCEEDED"
+    assert final.payload["receipt"]["summary"]["succeeded_count"] == 2
+    assert set(bundle.operator_intake_repository.intakes) == ids
+    assert bundle.audit_log.unresolved_events() == ()
+    assert bundle.job_queue.get_pending_commit(job.job_id) is None
+    comp = [evt for evt in _completion_audits(bundle) if evt.job_id == job.job_id]
+    assert len(comp) == 1
+    assert comp[0].event_id == captured[0].event_id
+    assert comp[0].sequence == captured[0].sequence == 1
+    assert comp[0].event_hash == captured[0].event_hash
+    assert worm_sink.lookup_audit_event(comp[0]) is not None
+    assert bundle.audit_log.verify_chain().ok is True
 
 
 def test_4_pure_version_loss_on_in_memory_queue_rolls_back_and_records_stale_worker() -> None:

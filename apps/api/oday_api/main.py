@@ -1933,41 +1933,94 @@ else:
             payload.pop("_retry_count", None)
             payload["execution_mode"] = BATCH_LISTING_INTAKE_EXECUTION_MODE
             payload["_retry_scope"] = retry_scope
-            try:
-                job_queue.update_status(
-                    job.job_id,
-                    JobStatus.QUEUED,
-                    payload=payload,
-                    delivery_state=None,
-                    expected_version=job.version,
-                    expected_status=JobStatus.FAILED,
-                )
-            except (JobFenceRejectedError, ValueError) as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={
-                        "code": "JOB_CONCURRENT_MUTATION",
-                        "message": "Job status was modified concurrently by another process",
-                    },
-                ) from exc
-
             correlation_id = getattr(getattr(request, "state", None), "correlation_id", None) or request.headers.get("x-correlation-id") or f"corr-retry-{uuid4().hex[:8]}"
-            audit_log.record(
-                AuditEvent(
-                    event_type="job.retry",
-                    actor=principal.subject_id or "system",
-                    action="retry",
-                    resource=f"job/{job.job_type}",
-                    outcome="accepted",
-                    correlation_id=correlation_id,
-                    job_id=job.job_id,
-                    metadata={
-                        "retry_scope": retry_scope,
-                        "retried_items_count": retried_count,
-                        "tenant_id": principal.tenant_id,
-                    },
-                )
+            retry_audit_event = AuditEvent(
+                event_type="job.retry",
+                actor=principal.subject_id or "system",
+                action="retry",
+                resource=f"job/{job.job_type}",
+                outcome="accepted",
+                correlation_id=correlation_id,
+                job_id=job.job_id,
+                metadata={
+                    "retry_scope": retry_scope,
+                    "retried_items_count": retried_count,
+                    "tenant_id": principal.tenant_id,
+                },
             )
+            queue_commit_section = getattr(job_queue, "commit_section", None)
+            if callable(queue_commit_section):
+                get_pending_commit = getattr(job_queue, "get_pending_commit", None)
+                unresolved_fn = getattr(audit_log, "unresolved_events", None)
+                with queue_commit_section() as queue_tx:
+                    pending_commit = (
+                        get_pending_commit(job.job_id) if callable(get_pending_commit) else None
+                    )
+                    unresolved_events = tuple(unresolved_fn()) if callable(unresolved_fn) else ()
+                    owns_unresolved_tail = (
+                        pending_commit is not None
+                        and bool(unresolved_events)
+                        and tuple(pending_commit.get("events") or ()) == unresolved_events
+                    )
+                    checkpoint = getattr(queue_tx, "checkpoint", None)
+                    if callable(checkpoint):
+                        checkpoint(job.job_id)
+                    try:
+                        job_queue.update_status(
+                            job.job_id,
+                            JobStatus.QUEUED,
+                            payload=payload,
+                            delivery_state=None,
+                            expected_version=job.version,
+                            expected_status=JobStatus.FAILED,
+                        )
+                    except (JobFenceRejectedError, ValueError) as exc:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail={
+                                "code": "JOB_CONCURRENT_MUTATION",
+                                "message": "Job status was modified concurrently by another process",
+                            },
+                        ) from exc
+                    if owns_unresolved_tail:
+                        save_pending = getattr(queue_tx, "save_pending_commit", None)
+                        if callable(save_pending):
+                            prior_audits = tuple(
+                                pending_commit.get("post_resolution_audits") or ()
+                            )
+                            save_pending(
+                                job.job_id,
+                                {
+                                    **pending_commit,
+                                    "cancel_requested": False,
+                                    "post_resolution_audits": (
+                                        *prior_audits,
+                                        retry_audit_event,
+                                    ),
+                                },
+                            )
+                    else:
+                        audit_log.record(retry_audit_event)
+            else:
+                try:
+                    job_queue.update_status(
+                        job.job_id,
+                        JobStatus.QUEUED,
+                        payload=payload,
+                        delivery_state=None,
+                        expected_version=job.version,
+                        expected_status=JobStatus.FAILED,
+                    )
+                except (JobFenceRejectedError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "JOB_CONCURRENT_MUTATION",
+                            "message": "Job status was modified concurrently by another process",
+                        },
+                    ) from exc
+
+                audit_log.record(retry_audit_event)
 
             return {
                 "job_id": job.job_id,

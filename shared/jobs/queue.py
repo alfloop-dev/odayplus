@@ -406,6 +406,11 @@ class InMemoryJobQueue:
                 error_message=None,
             )
             self._jobs[job_id] = updated
+            if job_id in self._pending_commits:
+                self._pending_commits[job_id] = {
+                    **self._pending_commits[job_id],
+                    "cancel_requested": False,
+                }
             return updated
 
     def claim_next(self, worker_id: str = "worker-1", *, audit_only: bool = False) -> JobRecord | None:
@@ -413,13 +418,23 @@ class InMemoryJobQueue:
             now = datetime.now(UTC)
             for record in sorted(
                 self._jobs.values(),
-                key=lambda r: (r.job_type not in AUDIT_DELIVERY_JOB_TYPES, r.created_at, r.job_id),
+                key=lambda r: (
+                    r.job_id not in self._pending_commits,
+                    r.job_type not in AUDIT_DELIVERY_JOB_TYPES,
+                    r.created_at,
+                    r.job_id,
+                ),
             ):
                 job_id = record.job_id
-                is_eligible = record.status == JobStatus.QUEUED or (
-                    record.status == JobStatus.RUNNING
-                    and record.lease_expires_at is not None
-                    and record.lease_expires_at < now
+                has_pending_commit = job_id in self._pending_commits
+                is_eligible = (
+                    record.status == JobStatus.QUEUED
+                    or (record.status == JobStatus.CANCELLED and has_pending_commit)
+                    or (
+                        record.status == JobStatus.RUNNING
+                        and record.lease_expires_at is not None
+                        and record.lease_expires_at < now
+                    )
                 )
                 if (
                     is_eligible
@@ -529,6 +544,12 @@ class InMemoryJobQueue:
                 # clears delivery mechanics rather than inheriting the previous
                 # record's RETRYING.
                 resolved_delivery = None
+
+            if status == JobStatus.CANCELLED and job_id in self._pending_commits:
+                self._pending_commits[job_id] = {
+                    **self._pending_commits[job_id],
+                    "cancel_requested": True,
+                }
 
             self._jobs[job_id] = JobRecord(
                 job_type=record.job_type,

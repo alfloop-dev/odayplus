@@ -1052,6 +1052,108 @@ def test_postgresql_batch_transient_retry_recovery_and_historical_partial_readba
         app.state.persistence_bundle.engine.close()
 
 
+def test_postgresql_batch_sql_heartbeat_interleaving_has_no_lock_inversion(
+    intake_blank_db,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Isolated PostgreSQL: active 0.01s heartbeat with slow batch transaction never deadlocks."""
+    import threading
+    import time
+    from unittest.mock import patch
+
+    from apps.worker.oday_worker.handlers import (
+        BATCH_LISTING_INTAKE_EXECUTION_MODE,
+        BATCH_LISTING_INTAKE_JOB_TYPE,
+        _default_batch_listing_item_executor,
+        build_batch_listing_intake_service,
+    )
+    from apps.worker.oday_worker.main import ODayWorker
+    from shared.jobs.queue import JobRequest, JobStatus
+
+    database_url = _database_url(intake_blank_db)
+    apply_upgrade_to_database(database_url)
+    _install_canonical_runtime(database_url)
+    _configure_production(monkeypatch, tmp_path, database_url)
+
+    worker_bundle = build_persistence(mode="postgresql")
+    observer_bundle = build_persistence(mode="postgresql")
+    try:
+        record, _ = worker_bundle.job_queue.enqueue(
+            JobRequest(
+                job_type=BATCH_LISTING_INTAKE_JOB_TYPE,
+                payload={
+                    "tenant_id": TENANT_ID,
+                    "execution_mode": BATCH_LISTING_INTAKE_EXECUTION_MODE,
+                    "items": [
+                        {"item_id": "pg-hb-1", "address_raw": "Synthetic PG heartbeat 1"},
+                        {"item_id": "pg-hb-2", "address_raw": "Synthetic PG heartbeat 2"},
+                    ],
+                },
+            ),
+            correlation_id="pg-sql-heartbeat-lock-order",
+        )
+        worker = ODayWorker(persistence=worker_bundle, heartbeat_interval_seconds=0.01)
+        heartbeat_ticks: list[int] = []
+        stale_errors: list[str] = []
+        real_heartbeat = worker_bundle.job_queue.heartbeat
+
+        def counting_heartbeat(job_id: str, expected_version: int, fence_token: int) -> int:
+            new_ver = real_heartbeat(job_id, expected_version=expected_version, fence_token=fence_token)
+            heartbeat_ticks.append(new_ver)
+            return new_ver
+
+        def slow_setup_service(tenant: str, persistence: Any) -> Any:
+            time.sleep(0.05)
+            return build_batch_listing_intake_service(tenant, persistence)
+
+        def delayed_executor(item, tenant, p, **ctx):
+            res = _default_batch_listing_item_executor(item, tenant, p, **ctx)
+            if item["item_id"] == "pg-hb-1":
+                time.sleep(0.3)
+            return res
+
+        run_result: list[bool] = []
+        run_error: list[BaseException] = []
+
+        def run_worker() -> None:
+            try:
+                run_result.append(worker.run_once())
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                run_error.append(exc)
+
+        with patch.object(worker_bundle.job_queue, "heartbeat", side_effect=counting_heartbeat), patch(
+            "apps.worker.oday_worker.handlers.build_batch_listing_intake_service",
+            side_effect=slow_setup_service,
+        ), patch(
+            "apps.worker.oday_worker.handlers._default_batch_listing_item_executor",
+            side_effect=delayed_executor,
+        ), patch.object(
+            worker, "_record_stale_worker", side_effect=lambda j, e: stale_errors.append(str(e))
+        ):
+            t = threading.Thread(target=run_worker)
+            t.start()
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "PostgreSQL heartbeat lock inversion deadlocked worker thread"
+
+        assert run_error == []
+        assert run_result == [True]
+        assert stale_errors == []
+        assert len(heartbeat_ticks) >= 1
+        settled = observer_bundle.job_queue.get(record.job_id)
+        assert settled is not None
+        assert settled.status == JobStatus.SUCCEEDED
+        assert settled.delivery_state is None
+        assert len(observer_bundle.operator_intake_repository_for_tenant(TENANT_ID).list_intakes()) == 2
+        assert any(
+            evt.event_type == "batch.listing_intake.completed" and evt.job_id == record.job_id
+            for evt in observer_bundle.audit_log.list_events(tenant_id=TENANT_ID)
+        )
+    finally:
+        worker_bundle.engine.close()
+        observer_bundle.engine.close()
+
+
 _PRODUCTION_GCS_CALLBACKS = frozenset([
     'test_postgresql_batch_worker_result_survives_restart_in_live_operator_partition',
     'test_production_api_boots_with_postgresql_and_fails_on_missing_intake_schema',
@@ -1061,6 +1163,7 @@ _PRODUCTION_GCS_CALLBACKS = frozenset([
     'test_postgresql_batch_atomic_mvcc_isolation_and_mixed_batch_contrast',
     'test_postgresql_batch_concurrent_cancel_fence_and_version_loss_rollback',
     'test_postgresql_batch_transient_retry_recovery_and_historical_partial_readback',
+    'test_postgresql_batch_sql_heartbeat_interleaving_has_no_lock_inversion',
 ])
 
 
