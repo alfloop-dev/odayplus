@@ -32,6 +32,14 @@ from modules.external_data.connectors.store_opening import (
 )
 from product_ops.modeling.store_opening_backfill import main as cli_main
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONTROL_SCHEMA_SQL = (
+    REPO_ROOT / "apps" / "data_platform" / "sql" / "control_schema.sql"
+).read_text(encoding="utf-8")
+LINEAGE_SQL_PATH = (
+    REPO_ROOT / "infra" / "db" / "migrations" / "000010_store_opening_authority_lineage.sql"
+)
+
 
 @pytest.fixture
 def test_db_conn():
@@ -515,9 +523,18 @@ def test_postgresql_store_opening_backfill_and_lineage(intake_blank_db):
             start = intake_ddl.index(marker)
             end = intake_ddl.index("\n);", start) + 3
             conn.execute(intake_ddl[start:end])
+        # data_plane tables come from their owner, the data-platform control
+        # schema (its full install needs later canonical tables than 000002).
+        control_ddl = CONTROL_SCHEMA_SQL.replace("{{control_schema}}", "data_plane")
+        conn.execute("CREATE SCHEMA IF NOT EXISTS data_plane")
+        for table_name in ("ingestion_runs", "canonical_lineage"):
+            marker = f"CREATE TABLE IF NOT EXISTS data_plane.{table_name} ("
+            start = control_ddl.index(marker)
+            end = control_ddl.index("\n);", start) + 3
+            conn.execute(control_ddl[start:end])
         conn.execute(
-                (migration_root / "000010_store_opening_authority_lineage.sql").read_text()
-            )
+            (migration_root / "000010_store_opening_authority_lineage.sql").read_text()
+        )
 
         cur = conn.cursor()
         tenant_id = uuid.uuid4()
@@ -771,3 +788,281 @@ def test_postgresql_store_opening_backfill_and_lineage(intake_blank_db):
         assert authority_rows[0][0] == winner_snapshot
         assert authority_rows[0][1] == winner_date
         assert canonical_rows[0][1] == authority_rows[0][2]
+
+
+# -----------------------------------------------------------------------------
+# Real Alembic chain + intake RLS (ODP-STORE-OPENING-LINEAGE-MIGRATION-261208)
+# -----------------------------------------------------------------------------
+LEDGER = "intake.store_opening_authority_lineage"
+
+
+def _alembic_upgrade(database, revision: str) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    config = Config(str(REPO_ROOT / "infra" / "db" / "migrations" / "alembic.ini"))
+    config.set_main_option(
+        "sqlalchemy.url", database.url(driver="psycopg").replace("%", "%%")
+    )
+    command.upgrade(config, revision)
+
+
+def _alembic_head() -> str:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    config = Config(str(REPO_ROOT / "infra" / "db" / "migrations" / "alembic.ini"))
+    return ScriptDirectory.from_config(config).get_current_head()
+
+
+def _regclass(conn, name: str):
+    return conn.execute("SELECT to_regclass(%s)", (name,)).fetchone()[0]
+
+
+def _stamped_intake_database(database) -> None:
+    """An existing environment: Alembic at 0032 with the intake stack applied,
+    then upgraded to head the way the migration runner does on every deploy."""
+    from shared.infrastructure.persistence.assisted_listing_intake import (
+        apply_upgrade_to_database,
+    )
+
+    _alembic_upgrade(database, "0032")
+    apply_upgrade_to_database(database.url())
+    with database.connect() as conn:
+        assert _regclass(conn, "intake.source_snapshots") is not None
+        assert _regclass(conn, "intake.source_registry") is not None
+        assert _regclass(conn, "core.tenants") is not None
+        assert _regclass(conn, "core.stores") is not None
+        assert _regclass(conn, LEDGER) is None
+    _alembic_upgrade(database, "head")
+
+
+@pytest.mark.requires_live_env
+def test_alembic_head_creates_lineage_ledger_on_intake_database(intake_blank_db):
+    _stamped_intake_database(intake_blank_db)
+    with intake_blank_db.connect() as conn:
+        assert _regclass(conn, LEDGER) == LEDGER
+        assert (
+            conn.execute(
+                "SELECT version_num FROM public.oday_plus_alembic_version"
+            ).fetchone()[0]
+            == _alembic_head()
+            == "0033"
+        )
+        foreign_tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT confrelid::regclass::text FROM pg_constraint "
+                "WHERE conrelid = %s::regclass AND contype = 'f'",
+                (LEDGER,),
+            )
+        }
+        assert foreign_tables == {
+            "intake.source_snapshots",
+            "intake.source_registry",
+            "core.tenants",
+            "core.stores",
+        }
+        # data_plane stays owned by the data-platform control schema.
+        assert _regclass(conn, "data_plane.ingestion_runs") is None
+
+
+@pytest.mark.requires_live_env
+def test_alembic_full_path_without_intake_skips_ledger_until_reapplied(intake_blank_db):
+    """Full path on an empty database: the intake stack runs after Alembic, so
+    0033 must not fail or invent intake DDL; the documented order is to
+    re-apply 000010 once the intake stack exists."""
+    from shared.infrastructure.persistence.assisted_listing_intake import (
+        apply_upgrade_to_database,
+    )
+
+    _alembic_upgrade(intake_blank_db, "head")
+    with intake_blank_db.connect() as conn:
+        assert _regclass(conn, "intake.source_snapshots") is None
+        assert _regclass(conn, LEDGER) is None
+    apply_upgrade_to_database(intake_blank_db.url())
+    with intake_blank_db.connect() as conn:
+        assert _regclass(conn, LEDGER) is None
+        for _ in range(2):
+            conn.execute(LINEAGE_SQL_PATH.read_text(encoding="utf-8"))
+        assert _regclass(conn, LEDGER) == LEDGER
+
+
+@pytest.mark.requires_live_env
+def test_partial_intake_context_rejects_lineage_revision(intake_blank_db):
+    import psycopg
+
+    _alembic_upgrade(intake_blank_db, "0032")
+    with intake_blank_db.connect() as conn:
+        conn.execute("CREATE SCHEMA intake")
+        conn.execute("CREATE TABLE intake.source_registry (source_id text PRIMARY KEY)")
+    with pytest.raises(Exception) as error:
+        _alembic_upgrade(intake_blank_db, "head")
+    cause = error.value
+    while cause is not None and not isinstance(cause, psycopg.Error):
+        cause = cause.__cause__ or getattr(cause, "orig", None)
+    assert cause is not None and cause.sqlstate == "55000"
+    with intake_blank_db.connect() as conn:
+        assert _regclass(conn, LEDGER) is None
+        assert (
+            conn.execute(
+                "SELECT version_num FROM public.oday_plus_alembic_version"
+            ).fetchone()[0]
+            == "0032"
+        )
+
+
+def _role_url(database, role: str, password: str) -> str:
+    from urllib.parse import quote, urlsplit, urlunsplit
+
+    parts = urlsplit(database.url())
+    host = parts.netloc.rsplit("@", 1)[-1]
+    netloc = f"{quote(role, safe='')}:{quote(password, safe='')}@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+@pytest.mark.requires_live_env
+def test_cli_backfill_under_intake_rls_as_non_superuser(intake_blank_db, tmp_path, capsys):
+    """The official CLI must bind the tenant before the RLS-scoped source
+    lookup; an approved source passes and an unapproved one fails closed."""
+    _stamped_intake_database(intake_blank_db)
+    tenant_id, other_tenant, brand_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    approved_store, unapproved_store = uuid.uuid4(), uuid.uuid4()
+    approved_snapshot, unapproved_snapshot = uuid.uuid4(), uuid.uuid4()
+    owner = uuid.uuid4()
+    approved_source, unapproved_source = "SRC-AUTH-STORE-OPENING", "SRC-GOVT-STORE-REGISTRY"
+    role = f"store_opening_cli_{uuid.uuid4().hex[:10]}"
+    password = uuid.uuid4().hex
+
+    with intake_blank_db.connect() as conn:
+        conn.execute(CONTROL_SCHEMA_SQL.replace("{{control_schema}}", "data_plane"))
+        for tenant in (tenant_id, other_tenant):
+            conn.execute(
+                "INSERT INTO core.tenants (tenant_id, tenant_name) VALUES (%s, %s)",
+                (tenant, f"Synthetic {tenant}"),
+            )
+        conn.execute(
+            "INSERT INTO core.brands (brand_id, tenant_id, brand_code, brand_name) "
+            "VALUES (%s, %s, 'opening-brand', 'Opening Brand')",
+            (brand_id, tenant_id),
+        )
+        for store in (approved_store, unapproved_store):
+            conn.execute(
+                "INSERT INTO core.stores (store_id, tenant_id, brand_id, store_name, opened_on) "
+                "VALUES (%s, %s, %s, %s, NULL)",
+                (store, tenant_id, brand_id, f"Store {store}"),
+            )
+        for source_id, enabled in ((approved_source, True), (unapproved_source, False)):
+            conn.execute(
+                "INSERT INTO intake.source_registry (source_id, display_name, "
+                "canonicalization_rule_version, retrieval_mode, legal_approval_ref, "
+                "policy_owner_subject_id, kill_switch, production_enabled) "
+                "VALUES (%s, %s, 'v1', 'APPROVED_RETRIEVAL', 'LEGAL-OPEN-001', %s, FALSE, %s)",
+                (source_id, source_id, owner, enabled),
+            )
+        for snapshot_id, source_id in (
+            (approved_snapshot, approved_source),
+            (unapproved_snapshot, unapproved_source),
+        ):
+            intake_id = uuid.uuid4()
+            conn.execute(
+                "INSERT INTO intake.intakes (intake_id, tenant_id, submitter_subject_id, "
+                "intake_method, source_id, source_policy_state, processing_state, correlation_id) "
+                "VALUES (%s, %s, %s, 'APPROVED_FEED', %s, 'APPROVED_RETRIEVAL', 'READY', %s)",
+                (intake_id, tenant_id, owner, source_id, uuid.uuid4()),
+            )
+            conn.execute(
+                "INSERT INTO intake.source_snapshots (source_snapshot_id, tenant_id, intake_id, "
+                "source_id, raw_object_uri, content_sha256, media_type, byte_length, "
+                "captured_at, observed_at, capture_method, retention_class, encryption_key_ref) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 'application/json', 1, now(), now(), "
+                "'APPROVED_FEED', 'BUSINESS_5Y', 'kms://synthetic')",
+                (snapshot_id, tenant_id, intake_id, source_id,
+                 f"gs://synthetic/{snapshot_id}", "c" * 64),
+            )
+        from psycopg import sql
+
+        conn.execute(
+            sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(password)
+            )
+        )
+        conn.execute(f'GRANT USAGE ON SCHEMA core, intake, data_plane TO "{role}"')
+        conn.execute(f'GRANT SELECT, UPDATE ON core.stores TO "{role}"')
+        conn.execute(
+            f'GRANT SELECT ON intake.source_snapshots, intake.source_registry TO "{role}"'
+        )
+        conn.execute(
+            f'GRANT SELECT, INSERT ON {LEDGER}, data_plane.ingestion_runs TO "{role}"'
+        )
+        conn.execute(
+            f'GRANT SELECT, INSERT, UPDATE ON data_plane.canonical_lineage TO "{role}"'
+        )
+
+    role_url = _role_url(intake_blank_db, role, password)
+    try:
+        import psycopg
+
+        # The role is really subject to intake RLS: with no tenant bound it
+        # sees none of the tenant's snapshots (the pre-fix CLI behaviour).
+        with psycopg.connect(role_url, autocommit=True) as probe:
+            assert probe.execute(
+                "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+            ).fetchone() == (False, False)
+            assert probe.execute("SELECT count(*) FROM intake.source_snapshots").fetchone()[0] == 0
+
+        def run_cli(snapshot_id, source_id, store_id, name):
+            input_file = tmp_path / f"{name}.json"
+            input_file.write_text(
+                json.dumps([{
+                    "source_id": source_id,
+                    "snapshot_id": str(snapshot_id),
+                    "tenant_id": str(tenant_id),
+                    "store_id": str(store_id),
+                    "opened_on": "2026-03-14",
+                    "authority_type": "APPROVED_GOVERNMENT_REGISTRY",
+                }]),
+                encoding="utf-8",
+            )
+            # Scope each run to its own store; the other store is deliberately
+            # left without an opening date by the unapproved run.
+            eligible_file = tmp_path / f"{name}-eligible.json"
+            eligible_file.write_text(json.dumps([str(store_id)]), encoding="utf-8")
+            return cli_main([
+                "--tenant-id", str(tenant_id),
+                "--snapshot-id", str(snapshot_id),
+                "--input-json", str(input_file),
+                "--eligible-stores-json", str(eligible_file),
+                "--db-url", role_url,
+            ])
+
+        assert run_cli(approved_snapshot, approved_source, approved_store, "approved") == 0, (
+            capsys.readouterr().err
+        )
+        capsys.readouterr()
+        assert run_cli(unapproved_snapshot, unapproved_source, unapproved_store, "unapproved") == 1
+        assert "not bound to an enabled, approved source registry identity" in (
+            capsys.readouterr().err
+        )
+
+        with intake_blank_db.connect() as conn:
+            opened = dict(conn.execute(
+                "SELECT store_id, opened_on FROM core.stores WHERE store_id = ANY(%s)",
+                ([approved_store, unapproved_store],),
+            ).fetchall())
+            assert opened == {approved_store: date(2026, 3, 14), unapproved_store: None}
+            assert conn.execute(
+                f"SELECT source_snapshot_id, source_id, tenant_id FROM {LEDGER}"
+            ).fetchall() == [(approved_snapshot, approved_source, tenant_id)]
+            assert conn.execute(
+                "SELECT count(*) FROM data_plane.canonical_lineage WHERE canonical_id = %s",
+                (unapproved_store,),
+            ).fetchone()[0] == 0
+    finally:
+        with intake_blank_db.connect() as conn:
+            conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s",
+                (role,),
+            )
+            conn.execute(f'DROP OWNED BY "{role}"')
+            conn.execute(f'DROP ROLE IF EXISTS "{role}"')
