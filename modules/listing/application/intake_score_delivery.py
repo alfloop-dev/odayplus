@@ -729,19 +729,27 @@ class IntakeScoreJobRepository:
                 except ScoreDeliveryDenied as exc:
                     error_code, retryable = str(exc), False
             if retryable and row["attempt"] < row["max_attempts"]:
-                policy = row["payload"]["retry_policy"]
-                due = self._now() + timedelta(seconds=policy["backoff_seconds"][row["attempt"] - 1])
-                self._update(row, status="RETRYING", next_attempt_at=due,
-                             last_error={"code": error_code, "retryable": True},
-                             lease_expires_at=None, lease_owner=None)
-                self.queue.update_status(job.job_id, JobStatus.QUEUED, expected_version=current.version,
-                                         fence_token=current.fence_token, error_message=error_code,
-                                         delivery_state=JobDeliveryState.RETRYING)
-                self._schedule_delivery(current, due, after_status_update=True)
-                self._audit(row, intake, "sitescore.retry_scheduled", row["payload"]["actor_id"])
+                self._schedule_attempt_retry(current, row, intake, error_code)
             else:
                 self._settle_failed(job, row, intake, promotion, candidate, current, error_code, retryable)
             return self._receipt(row)
+
+    def _schedule_attempt_retry(
+        self, current: JobRecord, row: dict, intake: dict, error_code: str
+    ) -> None:
+        policy = row["payload"]["retry_policy"]
+        due = self._now() + timedelta(seconds=policy["backoff_seconds"][row["attempt"] - 1])
+        self._update(
+            row, status="RETRYING", next_attempt_at=due,
+            last_error={"code": error_code, "retryable": True}, lease_expires_at=None, lease_owner=None,
+        )
+        self.queue.update_status(
+            current.job_id, JobStatus.QUEUED, expected_version=current.version,
+            fence_token=current.fence_token, error_message=error_code,
+            delivery_state=JobDeliveryState.RETRYING,
+        )
+        self._schedule_delivery(current, due, after_status_update=True)
+        self._audit(row, intake, "sitescore.retry_scheduled", row["payload"]["actor_id"])
 
     def _settle_cancelled(self, job: JobRecord, row: dict, intake: dict, current: JobRecord) -> None:
         self._update(row, status="CANCELLED", last_error={"code": "SITESCORE_CANCELLED", "retryable": False},
