@@ -12718,6 +12718,18 @@
             "title": "Decision",
             "type": "string"
           },
+          "expected_status_history_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Status History Count"
+          },
           "occurred_at": {
             "anyOf": [
               {
@@ -13469,6 +13481,97 @@
           }
         },
         "title": "PriceOpsScenarioSimulationPayload",
+        "type": "object"
+      },
+      "PriceOpsSubmitPayload": {
+        "properties": {
+          "actor": {
+            "default": "system",
+            "minLength": 1,
+            "title": "Actor",
+            "type": "string"
+          },
+          "expected_status_history_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Status History Count"
+          },
+          "exploration_algorithm": {
+            "default": "THOMPSON_SAMPLING",
+            "title": "Exploration Algorithm",
+            "type": "string"
+          },
+          "exploration_gate_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exploration Gate Id"
+          },
+          "exploration_history": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exploration History"
+          },
+          "exploration_seed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exploration Seed"
+          },
+          "occurred_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred At"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "PriceOpsSubmitPayload",
         "type": "object"
       },
       "PromotionDecisionReceipt": {
@@ -63380,7 +63483,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PriceOpsActorPayload"
+                "$ref": "#/components/schemas/PriceOpsSubmitPayload"
               }
             }
           },
