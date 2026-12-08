@@ -27,9 +27,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
-import sys
-import tempfile
 import urllib.parse
 from datetime import datetime
 from uuid import NAMESPACE_URL, uuid5
@@ -137,21 +134,39 @@ def main() -> int:
     if mode in ("register-dry-run", "apply"):
         _register_simulated_source(merchant, tenant_id, snapshot_id, payload)
 
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(records, fh)
-        input_path = fh.name
-    argv = [sys.executable, "-m", "product_ops.modeling.store_opening_backfill",
-            "--tenant-id", str(tenant_id), "--snapshot-id", str(snapshot_id),
-            "--input-json", input_path,
-            "--db-url", _proxy_dsn(os.environ["RAW_DB_URL"])]
-    if mode != "apply":
-        argv.append("--dry-run")
-    proc = subprocess.run(argv, capture_output=True, text=True)
-    print("BACKFILL rc=", proc.returncode, flush=True)
-    print(proc.stdout[-6000:], flush=True)
-    print(proc.stderr[-3000:].replace(os.environ["RAW_DB_URL"], "***"), flush=True)
-    print("RESULT:", "OK" if proc.returncode == 0 else "FAILED", flush=True)
-    return proc.returncode
+    # Call the official engine in-process on a connection that carries the
+    # tenant RLS context. The store_opening_backfill CLI opens a bare
+    # connection, so on a database with row-level security its approved-source
+    # lookup sees no snapshot row and fails closed (it passes only as superuser).
+    import psycopg
+
+    from apps.data_platform.store_opening import StoreOpeningBackfillEngine
+
+    with psycopg.connect(_proxy_dsn(os.environ["RAW_DB_URL"]), connect_timeout=30) as conn:
+        conn.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
+        engine = StoreOpeningBackfillEngine(db_conn=conn)
+        try:
+            result = engine.run_backfill(
+                snapshot_id=snapshot_id, tenant_id=tenant_id, records=records,
+                dry_run=(mode != "apply"))
+        except Exception as exc:  # noqa: BLE001
+            conn.rollback()
+            print(f"BACKFILL FAILED: {type(exc).__name__}: {exc}", flush=True)
+            print("RESULT: FAILED", flush=True)
+            return 1
+        if mode == "apply":
+            conn.commit()
+        else:
+            conn.rollback()
+        out = result.to_dict()
+        print("BACKFILL", json.dumps({k: out[k] for k in ("processed_count", "updated_count")}), flush=True)
+        if mode == "apply":
+            rows = conn.execute(
+                "SELECT count(*) FILTER (WHERE opened_on IS NOT NULL), count(*) FROM core.stores WHERE tenant_id = %s",
+                (str(tenant_id),)).fetchone()
+            print("STORES opened_on set / total:", rows, flush=True)
+    print("RESULT: OK", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
