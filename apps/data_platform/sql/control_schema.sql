@@ -35,7 +35,11 @@ ALTER TABLE {{control_schema}}.ingestion_runs
     ADD COLUMN IF NOT EXISTS reconciled BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS partition_complete BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS window_start TIMESTAMPTZ,
-    ADD COLUMN IF NOT EXISTS window_end TIMESTAMPTZ;
+    ADD COLUMN IF NOT EXISTS window_end TIMESTAMPTZ,
+    -- A complete reference read retains its membership when dlt overwrites
+    -- raw run IDs. Bind that evidence to the exact completion clock.
+    ADD COLUMN IF NOT EXISTS reference_snapshot_ids UUID[],
+    ADD COLUMN IF NOT EXISTS reference_snapshot_finished_at TIMESTAMPTZ;
 DO $extraction_window_constraint$
 BEGIN
     IF NOT EXISTS (
@@ -82,7 +86,8 @@ CREATE TABLE IF NOT EXISTS {{control_schema}}.canonical_lineage (
     PRIMARY KEY (source_snapshot_id, canonical_table, canonical_id)
 );
 ALTER TABLE {{control_schema}}.canonical_lineage
-    ADD COLUMN IF NOT EXISTS source_version BIGINT;
+    ADD COLUMN IF NOT EXISTS source_version BIGINT,
+    ADD COLUMN IF NOT EXISTS reference_store_id UUID;
 CREATE INDEX IF NOT EXISTS ix_data_plane_lineage_run
     ON {{control_schema}}.canonical_lineage(run_id, source_kind);
 CREATE INDEX IF NOT EXISTS ix_data_plane_lineage_tenant

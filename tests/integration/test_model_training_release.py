@@ -201,7 +201,15 @@ class FakeInstallationClient:
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         self.executions.append((sql, params))
         if "CREATE OR REPLACE VIEW model_ready.forecast_training_view" in sql:
-            from product_ops.modeling.install_views import ACTIVE_VIEW_CONTRACTS
+            from product_ops.modeling.install_views import (
+                ACTIVE_VIEW_CONTRACTS,
+                FORECAST_INPUT_RELATIONS,
+            )
+
+            for relation_name, columns in FORECAST_INPUT_RELATIONS.items():
+                if f"CREATE OR REPLACE VIEW {relation_name} AS" in sql:
+                    self.relations.add(relation_name)
+                    self.columns[relation_name] = columns
 
             for relation_name, version in ACTIVE_VIEW_CONTRACTS.items():
                 self.relations.add(relation_name)
@@ -512,10 +520,12 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "lineage.source_snapshot_id = authority.source_snapshot_id" in lowered
     assert "from data_plane.quarantined_records as quarantine" in lowered
     assert "and quarantine.resolved_at is null" in lowered
-    daily_proof = lowered.split("daily_partition_proof as (", 1)[1].split("mature_daily as (", 1)[0]
+    daily_proof = lowered.split("mature_daily as (", 1)[1].split("ready_daily as (", 1)[0]
     assert "proof.partition_key = transaction_daily.date::text" not in daily_proof
-    assert "proof.window_start = transaction_daily.date::timestamp at time zone 'utc'" in daily_proof
-    assert "proof.window_end = (transaction_daily.date + 1)::timestamp at time zone 'utc'" in daily_proof
+    assert "proof.calendar_timezone = transaction_daily.calendar_timezone" in daily_proof
+    assert "proof.window_start = transaction_daily.date::timestamp at time zone transaction_daily.calendar_timezone" in daily_proof
+    assert "proof.window_end = (transaction_daily.date + 1)::timestamp at time zone transaction_daily.calendar_timezone" in daily_proof
+    assert "from model_ready.forecast_store_days\n    where calendar_timezone = 'utc'" in lowered
     assert "prior_complete_day_count_28 = 28" in lowered
     assert "'prior_source_not_complete'" in lowered
     assert "split_part(completion.partition_key, '__'" not in lowered
@@ -524,7 +534,8 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     )[0]
     assert "chunk.finished_at <= completion.finished_at" not in partition_validation
     assert "settlement.completion_run_id = completion.run_id" in partition_validation
-    assert "and orders_scope.settled" in lowered
+    assert "orders_scope.settled as source_scope_settled" in daily_proof
+    assert "and source_scope_settled" in lowered
     assert "proof.run_id = ingestion.run_id" in lowered
     assert "from external_data.real_estate_transactions as outcome" in lowered
     assert "external_data.real_estate_ingestion_runs as ingestion" in lowered
