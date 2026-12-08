@@ -1661,6 +1661,244 @@ def test_watch_window_receipt_negative_cases(tmp_path: Path, monkeypatch: Any) -
         verify_watch_window_receipt(expected_release_sha=valid_sha_1, receipt_path=receipt_file)
 
 
+def test_watch_window_zero_count_protobuf3_distributions(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.observability.watch_window import (
+        record_deployment_watch_window_status,
+        verify_watch_window_receipt,
+    )
+
+    valid_sha = "e" * 40
+    api_digest = "sha256:" + "1" * 64
+    web_digest = "sha256:" + "2" * 64
+    manifest_file = _write_test_watch_manifest(
+        tmp_path,
+        valid_sha,
+        api_digest=api_digest,
+        web_digest=web_digest,
+    )
+
+    end_dt = datetime(2026, 12, 7, 12, 30, 0, tzinfo=UTC)
+    start_dt = end_dt - timedelta(minutes=30)
+    timestamps = [start_dt + timedelta(minutes=offset) for offset in (1, 15, 29)]
+
+    def make_lat_series(service_name: str, revision_name: str, extra_zero_series: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonzero = _build_latency_distribution_series(
+            gcp_project="oday-prod",
+            gcp_region="asia-east1",
+            service_name=service_name,
+            revision_name=revision_name,
+            timestamps=timestamps,
+            bucket_counts_per_point=[2, 6, 2, 0, 0, 0],
+        )
+        return nonzero + extra_zero_series
+
+    # Protobuf3 JSON from Cloud Monitoring omits bucketCounts (and count, or emits count="0")
+    # on zero-observation Distribution points.
+    zero_count_series = [
+        {
+            "metric": {
+                "type": "run.googleapis.com/request_latencies",
+                "labels": {"response_code_class": "4xx"},
+            },
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": "oday-prod",
+                    "location": "asia-east1",
+                    "service_name": "oday-prod-web",
+                    "revision_name": "oday-prod-web-00012-def",
+                },
+            },
+            "points": [
+                {
+                    "interval": {"endTime": timestamps[0].isoformat()},
+                    "value": {
+                        "distributionValue": {
+                            "bucketOptions": {"exponentialBuckets": {"numFiniteBuckets": 10, "growthFactor": 1.1, "scale": 10}}
+                        }
+                    },
+                },
+                {
+                    "interval": {"endTime": timestamps[1].isoformat()},
+                    "value": {
+                        "distributionValue": {
+                            "count": "0",
+                            "bucketOptions": {"exponentialBuckets": {"numFiniteBuckets": 10, "growthFactor": 1.1, "scale": 10}},
+                        }
+                    },
+                },
+            ],
+        }
+    ]
+
+    receipt_file = tmp_path / "watch_proto3_zero.json"
+    transport_mixed = _make_real_cloud_run_watch_transport(
+        api_digest=api_digest,
+        web_digest=web_digest,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        api_lat_series=make_lat_series("oday-prod-api", "oday-prod-api-00012-abc", []),
+        web_lat_series=make_lat_series("oday-prod-web", "oday-prod-web-00012-def", zero_count_series),
+    )
+    receipt = record_deployment_watch_window_status(
+        release_sha=valid_sha,
+        start_time=start_dt,
+        end_time=end_dt,
+        gcp_project="oday-prod",
+        gcp_region="asia-east1",
+        api_service="oday-prod-api",
+        web_service="oday-prod-web",
+        manifest_path=manifest_file,
+        receipt_path=receipt_file,
+        query_transport=transport_mixed,
+    )
+    assert receipt["status"] == "WATCH_PASSED"
+    assert receipt["services"]["web"]["metrics"]["p95_latency_ms"] == receipt["services"]["api"]["metrics"]["p95_latency_ms"]
+    verified = verify_watch_window_receipt(expected_release_sha=valid_sha, receipt_path=receipt_file)
+    assert verified["status"] == "WATCH_PASSED"
+
+    # Case 2: All zero-count protobuf3 distributions still fail closed with zero latency observations.
+    all_zero_api_lat = [
+        {
+            "metric": {"type": "run.googleapis.com/request_latencies", "labels": {"response_code_class": "2xx"}},
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": "oday-prod",
+                    "location": "asia-east1",
+                    "service_name": "oday-prod-api",
+                    "revision_name": "oday-prod-api-00012-abc",
+                },
+            },
+            "points": [
+                {
+                    "interval": {"endTime": ts.isoformat()},
+                    "value": {
+                        "distributionValue": {
+                            "bucketOptions": {"exponentialBuckets": {"numFiniteBuckets": 10, "growthFactor": 1.1, "scale": 10}}
+                        }
+                    },
+                }
+                for ts in timestamps
+            ],
+        }
+    ]
+    failed_receipt = record_deployment_watch_window_status(
+        release_sha=valid_sha,
+        start_time=start_dt,
+        end_time=end_dt,
+        gcp_project="oday-prod",
+        gcp_region="asia-east1",
+        api_service="oday-prod-api",
+        web_service="oday-prod-web",
+        manifest_path=manifest_file,
+        receipt_path=tmp_path / "watch_all_zero.json",
+        query_transport=_make_real_cloud_run_watch_transport(
+            api_digest=api_digest,
+            web_digest=web_digest,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            api_lat_series=all_zero_api_lat,
+        ),
+    )
+    assert failed_receipt["status"] == "WATCH_FAILED"
+    assert any("zero latency observations" in r for r in failed_receipt["failure_reasons"])
+
+    # Case 3: Positive declared count without bucketCounts MUST still fail closed.
+    positive_missing = [
+        {
+            "metric": {"type": "run.googleapis.com/request_latencies", "labels": {"response_code_class": "2xx"}},
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": "oday-prod",
+                    "location": "asia-east1",
+                    "service_name": "oday-prod-api",
+                    "revision_name": "oday-prod-api-00012-abc",
+                },
+            },
+            "points": [
+                {
+                    "interval": {"endTime": timestamps[0].isoformat()},
+                    "value": {
+                        "distributionValue": {
+                            "count": "5",
+                            "bucketOptions": {"explicitBuckets": {"bounds": [50.0, 200.0]}},
+                        }
+                    },
+                }
+            ],
+        }
+    ]
+    with pytest.raises(ValueError, match="Distribution point missing bucketCounts list"):
+        record_deployment_watch_window_status(
+            release_sha=valid_sha,
+            start_time=start_dt,
+            end_time=end_dt,
+            gcp_project="oday-prod",
+            gcp_region="asia-east1",
+            api_service="oday-prod-api",
+            web_service="oday-prod-web",
+            manifest_path=manifest_file,
+            receipt_path=tmp_path / "watch_pos_missing.json",
+            query_transport=_make_real_cloud_run_watch_transport(
+                api_digest=api_digest,
+                web_digest=web_digest,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                api_lat_series=positive_missing,
+            ),
+        )
+
+    # Case 4: Non-list bucketCounts MUST still fail closed.
+    non_list_buckets = [
+        {
+            "metric": {"type": "run.googleapis.com/request_latencies", "labels": {"response_code_class": "2xx"}},
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": "oday-prod",
+                    "location": "asia-east1",
+                    "service_name": "oday-prod-api",
+                    "revision_name": "oday-prod-api-00012-abc",
+                },
+            },
+            "points": [
+                {
+                    "interval": {"endTime": timestamps[0].isoformat()},
+                    "value": {
+                        "distributionValue": {
+                            "bucketOptions": {"explicitBuckets": {"bounds": [50.0, 200.0]}},
+                            "bucketCounts": "not-a-list",
+                        }
+                    },
+                }
+            ],
+        }
+    ]
+    with pytest.raises(ValueError, match="Distribution point missing bucketCounts list"):
+        record_deployment_watch_window_status(
+            release_sha=valid_sha,
+            start_time=start_dt,
+            end_time=end_dt,
+            gcp_project="oday-prod",
+            gcp_region="asia-east1",
+            api_service="oday-prod-api",
+            web_service="oday-prod-web",
+            manifest_path=manifest_file,
+            receipt_path=tmp_path / "watch_non_list.json",
+            query_transport=_make_real_cloud_run_watch_transport(
+                api_digest=api_digest,
+                web_digest=web_digest,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                api_lat_series=non_list_buckets,
+            ),
+        )
+
+
 def test_watch_window_binding_mismatch_mutations(tmp_path: Path, monkeypatch: Any) -> None:
     from datetime import timedelta
 

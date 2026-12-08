@@ -51,44 +51,29 @@ locals {
 
   monitoring_cloud_sql_database_id = "${var.project_id}:${module.runtime_foundation.cloud_sql_instance_name}"
 
-  # GCP Cloud Monitoring rejects service_agent_authentication (OIDC_TOKEN) on
-  # uptime_url ("400 Service agent authentication is not supported for arbitrary
-  # URLs") and requires monitored_resource.type = "cloud_run_revision", which in
-  # turn verifies at CreateUptimeCheckConfig time that local.api_service_name
-  # exists in var.project_id ("404 Error confirming monitored resource").
+  # API ingress is internal-and-cloud-load-balancing and requires IAM OIDC auth.
+  # External Cloud Monitoring uptime checks targeting cloud_run_revision hit
+  # the direct run.app ingress and get rejected (404), whereas Cloud Scheduler
+  # supports OIDC tokens directly against the public HTTPS load balancer URL
+  # (https://<monitoring_api_uptime_host>/platform/health). Gated on
+  # cloud_run_api_service_deployed when cloud_run_services_managed = false.
   monitoring_api_uptime_enabled = (
     var.monitoring_api_uptime_host != ""
     && (local.cloud_run_managed || var.cloud_run_api_service_deployed)
   )
 
-  monitoring_uptime_checks = merge(
-    {
-      web = {
-        check_id      = google_monitoring_uptime_check_config.web_login.uptime_check_id
-        resource_type = "uptime_url"
-        group_by      = "resource.label.host"
-      }
-    },
-    local.monitoring_api_uptime_enabled ? {
-      api = {
-        check_id      = google_monitoring_uptime_check_config.api_health[0].uptime_check_id
-        resource_type = "cloud_run_revision"
-        group_by      = "resource.label.service_name"
-      }
-    } : {},
-  )
+  monitoring_uptime_checks = {
+    web = {
+      check_id      = google_monitoring_uptime_check_config.web_login.uptime_check_id
+      resource_type = "uptime_url"
+      group_by      = "resource.label.host"
+    }
+  }
 
-  # The uptime checker's invoker binding is service-scoped (see api_uptime_invoker).
+  # The probe's invoker binding is service-scoped (see api_uptime_invoker).
   monitoring_api_uptime_invoker_bound = var.monitoring_api_uptime_host != "" && local.cloud_run_managed
 
   monitoring_runbook = "Runbook: docs/runbooks/observability-and-runbook.md; incident levels: docs/runbooks/incident-management.md."
-}
-
-# Read only for the API uptime invoker below, which needs the project number.
-data "google_project" "current" {
-  count = local.monitoring_api_uptime_invoker_bound ? 1 : 0
-
-  project_id = var.project_id
 }
 
 resource "google_monitoring_notification_channel" "email" {
@@ -141,45 +126,29 @@ resource "google_monitoring_uptime_check_config" "web_login" {
   depends_on = [google_project_service.required]
 }
 
-resource "google_monitoring_uptime_check_config" "api_health" {
-  # The API is IAM-only (roles/run.invoker). GCP Cloud Monitoring permits
-  # service_agent_authentication (OIDC_TOKEN) on native cloud_run_revision
-  # targets, never on arbitrary uptime_url custom domains (HTTP 400), and
-  # confirms at creation time that local.api_service_name exists (HTTP 404
-  # before the first Runtime Release deploy when cloud_run_services_managed = false).
+resource "google_cloud_scheduler_job" "api_health_probe" {
+  # API ingress is internal-and-cloud-load-balancing, so probes must enter
+  # through https://<monitoring_api_uptime_host>/platform/health with an OIDC
+  # token for smoke_operator (which holds roles/run.invoker). Gated on
+  # cloud_run_api_service_deployed when cloud_run_services_managed = false.
   count = local.monitoring_api_uptime_enabled ? 1 : 0
 
-  display_name = "${local.name_prefix} api /platform/health"
-  period       = local.monitoring_uptime_period
-  timeout      = "10s"
+  name             = "${local.name_prefix}-api-health-probe"
+  description      = "Authenticated /platform/health probe through the API HTTPS load balancer (ingress=internal-and-cloud-load-balancing)."
+  region           = var.region
+  schedule         = "* * * * *"
+  time_zone        = "UTC"
+  attempt_deadline = "15s"
 
-  http_check {
-    path           = "/platform/health"
-    port           = 443
-    use_ssl        = true
-    request_method = "GET"
+  http_target {
+    http_method = "GET"
+    uri         = "https://${var.monitoring_api_uptime_host}/platform/health"
 
-    accepted_response_status_codes {
-      status_class = "STATUS_CLASS_2XX"
-    }
-
-    service_agent_authentication {
-      type = "OIDC_TOKEN"
+    oidc_token {
+      service_account_email = google_service_account.smoke_operator.email
+      audience              = "https://${var.monitoring_api_uptime_host}"
     }
   }
-
-  monitored_resource {
-    type = "cloud_run_revision"
-    labels = {
-      project_id         = var.project_id
-      location           = var.region
-      service_name       = local.api_service_name
-      configuration_name = ""
-      revision_name      = ""
-    }
-  }
-
-  user_labels = local.labels
 
   depends_on = [
     google_project_service.required,
@@ -187,10 +156,73 @@ resource "google_monitoring_uptime_check_config" "api_health" {
   ]
 }
 
+resource "google_logging_metric" "api_health_probe_failure" {
+  count = local.monitoring_api_uptime_enabled ? 1 : 0
+
+  name        = "${local.name_prefix}_api_health_probe_failure"
+  description = "Counts failed API /platform/health Cloud Scheduler OIDC probe attempts."
+  filter      = <<-EOT
+    resource.type="cloud_scheduler_job"
+    resource.labels.job_id="${google_cloud_scheduler_job.api_health_probe[0].name}"
+    resource.labels.location="${var.region}"
+    jsonPayload."@type"="type.googleapis.com/google.cloud.scheduler.logging.AttemptFinished"
+    severity>=ERROR
+  EOT
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+
+  depends_on = [
+    google_project_service.required,
+    google_cloud_scheduler_job.api_health_probe,
+  ]
+}
+
+resource "google_monitoring_alert_policy" "api_health_probe_failure" {
+  count = local.monitoring_api_uptime_enabled ? 1 : 0
+
+  display_name          = "${local.name_prefix} api health probe failing"
+  combiner              = "OR"
+  severity              = "CRITICAL"
+  notification_channels = local.monitoring_notification_channels
+  user_labels           = merge(local.labels, { odp_alert_id = "api-availability-drop" })
+
+  conditions {
+    display_name = "api /platform/health OIDC probe failed 3 times in ${local.monitoring_uptime_duration}"
+
+    condition_threshold {
+      filter          = "resource.type = \"cloud_scheduler_job\" AND metric.type = \"logging.googleapis.com/user/${google_logging_metric.api_health_probe_failure[0].name}\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 2
+      duration        = "0s"
+
+      aggregations {
+        alignment_period     = local.monitoring_uptime_duration
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+        group_by_fields      = ["resource.label.job_id"]
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "ODay Plus ${var.environment} API /platform/health OIDC probe is failing (rollback trigger: health check fails 3 times in a row). ${local.monitoring_runbook}"
+  }
+
+  depends_on = [google_logging_metric.api_health_probe_failure]
+}
+
 # Service-scoped, so it exists only with a Terraform-owned API (see
-# cloud_run.tf). Where the deploy path owns the API, the Monitoring service
-# agent still needs roles/run.invoker on that service for this check to pass;
-# this stack cannot bind it before the service exists.
+# cloud_run.tf). Where the deploy path owns the API, deploy_cloud_run_waji.sh
+# grants roles/run.invoker to the smoke operator on that service.
 resource "google_cloud_run_v2_service_iam_member" "api_uptime_invoker" {
   count = local.monitoring_api_uptime_invoker_bound ? 1 : 0
 
@@ -198,7 +230,7 @@ resource "google_cloud_run_v2_service_iam_member" "api_uptime_invoker" {
   location = google_cloud_run_v2_service.api[0].location
   name     = google_cloud_run_v2_service.api[0].name
   role     = "roles/run.invoker"
-  member   = "serviceAccount:service-${data.google_project.current[0].number}@gcp-sa-monitoring-notification.iam.gserviceaccount.com"
+  member   = "serviceAccount:${google_service_account.smoke_operator.email}"
 }
 
 resource "google_monitoring_alert_policy" "uptime_failure" {
