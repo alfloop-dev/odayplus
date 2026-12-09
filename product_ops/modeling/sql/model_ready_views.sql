@@ -1057,12 +1057,17 @@ evaluated AS (
             ) AS lineage_complete,
             max(source_txn.source_available_at) AS source_available_at
         FROM transaction_source AS source_txn
+        -- Shift the 90-day prior window to [cutoff - 91d, cutoff - 1d) so day
+        -- cutoff - 2 closes at cutoff - 1d and its bounded EOF run can finish
+        -- strictly before feature_cutoff_time (avoiding physical deadlock with
+        -- closed_order_segments.started_at >= window_end on day cutoff - 1).
         WHERE source_txn.tenant_id = anchor.tenant_id
           AND source_txn.h3_index = anchor.h3_index
           AND source_txn.store_id <> anchor.store_id
           AND source_txn.event_time >=
-                anchor.feature_cutoff_time - interval '90 days'
-          AND source_txn.event_time < anchor.feature_cutoff_time
+                anchor.feature_cutoff_time - interval '91 days'
+          AND source_txn.event_time <
+                anchor.feature_cutoff_time - interval '1 day'
     ) AS prior ON TRUE
     LEFT JOIN LATERAL (
         SELECT
@@ -1073,8 +1078,9 @@ evaluated AS (
           AND snapshot.h3_index = anchor.h3_index
           AND snapshot.store_id <> anchor.store_id
           AND snapshot.event_time >=
-                anchor.feature_cutoff_time - interval '90 days'
-          AND snapshot.event_time < anchor.feature_cutoff_time
+                anchor.feature_cutoff_time - interval '91 days'
+          AND snapshot.event_time <
+                anchor.feature_cutoff_time - interval '1 day'
     ) AS prior_snapshots ON TRUE
     LEFT JOIN LATERAL (
         SELECT
@@ -1112,8 +1118,8 @@ evaluated AS (
         FROM authoritative_order_days AS day
         LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
         WHERE day.tenant_id = anchor.tenant_id
-          AND day.partition_date >= anchor.opened_on - 90
-          AND day.partition_date < anchor.opened_on
+          AND day.partition_date >= anchor.opened_on - 91
+          AND day.partition_date < anchor.opened_on - 1
           AND day.finished_at < anchor.feature_cutoff_time
     ) AS prior_coverage ON TRUE
     LEFT JOIN LATERAL (
@@ -1503,7 +1509,7 @@ evaluated AS (
                 sum(source_txn.net_amount)
                 FILTER (
                     WHERE source_txn.event_time >=
-                        origin.feature_cutoff_time - interval '28 days'
+                        origin.feature_cutoff_time - interval '29 days'
                 ),
                 0
             )::double precision AS prior_28d_cell_net_revenue,
@@ -1512,7 +1518,7 @@ evaluated AS (
             count(*)
                 FILTER (
                     WHERE source_txn.event_time >=
-                        origin.feature_cutoff_time - interval '28 days'
+                        origin.feature_cutoff_time - interval '29 days'
                 )::bigint AS prior_28d_transaction_count,
             count(*)::bigint AS prior_90d_transaction_count,
             count(
@@ -1528,11 +1534,15 @@ evaluated AS (
             ) AS lineage_complete,
             max(source_txn.source_available_at) AS source_available_at
         FROM transaction_source AS source_txn
+        -- Shift the 90-day (and nested 28-day) prior windows to end at
+        -- cutoff - 1d so every prior day's closed_order_segments EOF can finish
+        -- strictly before feature_cutoff_time.
         WHERE source_txn.tenant_id = origin.tenant_id
           AND source_txn.h3_index = origin.h3_index
           AND source_txn.event_time >=
-                origin.feature_cutoff_time - interval '90 days'
-          AND source_txn.event_time < origin.feature_cutoff_time
+                origin.feature_cutoff_time - interval '91 days'
+          AND source_txn.event_time <
+                origin.feature_cutoff_time - interval '1 day'
     ) AS prior ON TRUE
     LEFT JOIN LATERAL (
         SELECT
@@ -1542,8 +1552,9 @@ evaluated AS (
         WHERE snapshot.tenant_id = origin.tenant_id
           AND snapshot.h3_index = origin.h3_index
           AND snapshot.event_time >=
-                origin.feature_cutoff_time - interval '90 days'
-          AND snapshot.event_time < origin.feature_cutoff_time
+                origin.feature_cutoff_time - interval '91 days'
+          AND snapshot.event_time <
+                origin.feature_cutoff_time - interval '1 day'
     ) AS prior_snapshots ON TRUE
     LEFT JOIN LATERAL (
         SELECT
@@ -1581,8 +1592,8 @@ evaluated AS (
         FROM authoritative_order_days AS day
         LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
         WHERE day.tenant_id = origin.tenant_id
-          AND day.partition_date >= origin.origin_date - 90
-          AND day.partition_date < origin.origin_date
+          AND day.partition_date >= origin.origin_date - 91
+          AND day.partition_date < origin.origin_date - 1
           AND day.finished_at < origin.feature_cutoff_time
     ) AS prior_coverage ON TRUE
     LEFT JOIN LATERAL (
