@@ -1,8 +1,9 @@
 # ODP 20 項 structural remediation：結案 ledger
 
 - 任務：`ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001`（owner Claude2，reviewer Codex）
-- 編製日：2026-12-01（檔名沿用計畫日期 2026-09-03，以對應原計畫與待裁決清單）
+- 編製日：2026-12-01；2026-12-09 依現行 dev 重新盤點（檔名沿用計畫日期 2026-09-03，以對應原計畫與待裁決清單）
 - 凍結候選：`206dca5b850487a4935b4476d3b4ddadcc87cf6f`（`origin/dev`，PR #1801 merge；tree `b7d22beae5afc33776609894fe56a9d21303438a`）
+- 現行 dev 讀回（2026-12-09）：`d3485177fc45c7d850f4e71c866f06d42bc6ba59`（`origin/dev`，PR #1851 merge；tree `ea8d4160c1f5615e0b2d310e188f64fa2ac0c0c8`）。各項狀態以此 SHA 的 `set_valued_requirements.json` 與登錄表為準；本分支仍以凍結候選為基底，未合併 dev
 - 來源：[修正計畫](../plans/ODP_REMEDIATION_PLAN_2026-09-03.md)、[待裁決事項](../plans/ODP_OPEN_DECISIONS_2026-09-03.md)、[處理結果](ODP_STRUCTURAL_REMEDIATION_2026-09-01.md)、[NetPlan 限制類別](../design/ODP_NETPLAN_CONSTRAINT_CLASSES_2026-09-01.md)、[需求裁決登錄表](../governance/ODP_REQUIREMENT_DISPOSITIONS.md)
 
 ## 結論
@@ -13,12 +14,14 @@
 |---|---:|---|
 | `VERIFIED` | 11 | 1、2、4、5、6、9、13、14、16、17、18 |
 | `DECIDED`（引用正式裁決） | 1 | 19 |
-| `BLOCKED_BY_EVIDENCE` | 3 | 3（AVM 折舊 runtime 綁定）、7（Prediction Drift production 收據）、20（SHARED-008 與四條 NFR） |
-| `OPEN` | 5 | 8（`root_cause` 裁決 §8 未定）、10（`ODP-SHARED001-DURABLE-ATOMIC-261201` 未完成）、11（#1802／#1803 未合併）、12（#1804 未合併）、15（`ODP-INT001-CDC-WAIVER-261201` 未合併；`EVENT` 仍缺證據） |
+| `BLOCKED_BY_EVIDENCE` | 7 | 3（AVM 折舊 runtime 綁定）、7（Prediction Drift production 收據）、10（durable job 已改 all-or-nothing；清冊待 drain／live／H06）、11（Brand Transfer／Format Conversion 已以 SIMULATED 實作；清冊未回寫）、12（LEASE 已以 SIMULATED 實作；清冊未回寫）、15（CDC 已 waiver；`EVENT` 仍缺證據）、20（SHARED-008 與四條 NFR） |
+| `OPEN` | 1 | 8（`root_cause` 裁決 §8 未定） |
 
-第 3、7、8、10、15 項不在 2026-12-01 指派時已知的三張未合併 PR（#1802／#1803／#1804）之內。第 10、15 項已有 2026-12-01 負責人正式裁決，但工程與治理清冊尚未跟上，各由具名 task 處理；第 3、7、8 項沒有被 2026-12-01 負責人裁決涵蓋，本文件不代為裁決或豁免。
+2026-12-01 編製時的五項 `OPEN` 中，四項的前置已於現行 dev 合併：#1802（`f3366948d2`）、#1803（`db39f9a876`）、#1804（`5849860379`）、#1812（`59eb367a1a`，CDC waiver 寫回）、#1814（`ca7e0a40cb`，durable job 原子化）；五個 merge commit 均以 `git merge-base --is-ancestor <merge> d3485177` 確認為現行 dev 的祖先。合併後各項改由清冊本身的 `BLOCKED_BY_EVIDENCE` 擋住，不是 `VERIFIED`。第 3、7、8 項沒有被 2026-12-01 負責人裁決涵蓋，本文件不代為裁決或豁免。
 
-NetPlan production solve → Operator UI → approval receipt E2E 與四類 governance／DB 閘在凍結 SHA 為綠（見「凍結 SHA 上的閘」）；這兩項驗收已滿足，但不改變上表的未結項目。
+第 11、12 項有一個沒有負責 task 的缺口：三個實作 PR 的 README 都寫明 manifest 與登錄表「留給 WP-90 集中更新」，但現行 dev 的 `ODP-FR-SITE-001` `BRAND_TRANSFER`／`FORMAT_CONVERSION` 與 `ODP-FR-NET-002` `LEASE` 仍是 `status: absent`、最後一筆 history 停在 2026-09-08，而 WP-90 原 task `ODP-HUMAN-DECISIONS-HANDBACK-INTEGRATION-001` 已封存。`absent` 與已合併的程式不符；本任務 owned path 只有本文件，未改清冊。需要 Root 指派回寫，且回寫後仍只能到 SIMULATED 層級，不能寫成 `VERIFIED`。
+
+NetPlan production solve → Operator UI → approval receipt E2E 與四類 governance／DB 閘在凍結 SHA 與現行 dev 都為綠（見「凍結 SHA 上的閘」與「現行 dev 上的閘」）；這兩項驗收已滿足，但不改變上表的未結項目。
 
 ## 狀態用語
 
@@ -39,12 +42,12 @@ NetPlan production solve → Operator UI → approval receipt E2E 與四類 gove
 | 7 | Prediction Drift（`LH-005`） | `BLOCKED_BY_EVIDENCE` | `ODP-LH-PREDICTION-DRIFT-001` 程式與 worker 接線已合併；登錄表 §4.6 與 manifest `ODP-FR-LH-005/PREDICTION_DRIFT` 仍為 `BLOCKED_BY_EVIDENCE`：缺對 PRODUCTION alias 模型、真實 reference／current snapshot 與受治理 DecisionPolicy 執行 `monitor_prediction_drift` 並讀回 `MonitoringEvaluation` 的 production 收據（evidence owner：ML Monitoring Lead；登錄的 next review 2026-10-17 已過） | #1154 `0cbc5330f6` → `a7f7b7d9d1` | `modules/learninghub/tests/test_prediction_drift.py`（離線正反兩向；不是 production 收據） |
 | 8 | `root_cause` 無生產者（`FCT-004`） | `OPEN` | `ODP-FCT-ROOT-CAUSE-CONTRACT-001` 已把欄位標為 `RESERVED (unproduced)`。凍結 SHA 另含 `61ae630c4`（`ODP-OPERATOR-R7-PARITY-INTEGRATION-001`）導入的 `ScopedDiagnosticEvidenceReader`：只保留不可變診斷事實，域層拒絕填 `cause_candidates`，Store Ops 讀取回 `ROOT_CAUSE_CANDIDATE_UNPRODUCED`，與 `RESERVED (unproduced)` 一致，不是根因推導。登錄表 §4.8 為 `IMPLEMENTATION_READY`（Wave 5+），並明載原待裁決清單 §8「保留或刪除」仍為 `OPEN`；治理未收到正式 amendment／waiver | #1155 `ee05af41b8` → `ec662b2ad3` | `tests/contract/test_root_cause_contract_disposition.py`、`tests/integration/test_forecastops_root_cause_evidence.py`（本機 37 passed，見下） |
 | 9 | 人工校正無寫入路徑（`INT-006`） | `VERIFIED` | `ODP-INT-MANUAL-CORRECTION-AUDIT-001`：寫入路徑連同稽核 | #1175 `f02960fa81` → `0b3e1987d4` | `tests/contract/test_manual_correction_contract.py`、`tests/integration/test_manual_correction_persistence.py`（不在 `requires_live_env` selector 內，本文件未單獨證實其 CI job） |
-| 10 | `PARTIAL` 無生產者（`SHARED-001`） | `OPEN` | 裁決：2026-12-01 負責人正式修訂（`DECIDED`）—— per-item partial 只限既有批次匯入路徑（XLSX／207 multi-status），durable `JobStatus` job 維持 all-or-nothing 加重試（見「2026-12-01 負責人裁決」）。工程現況與修訂不符：現行 `/api/v1/jobs` → default worker registry → `apps/worker/oday_worker/handlers.py::handle_batch_listing_intake` 仍逐列 commit 並寫 durable `PARTIAL`（`ODP-DURABLE-PARTIAL-IMPL-001` PR #1285 `91dd050ad1`），因此既不能寫「無 producer」，也不能寫「已符合 all-or-nothing」。修正由 `ODP-SHARED001-DURABLE-ATOMIC-261201`（2026-12-01 編製時 `todo`，未有 PR）處理；XLSX／207 路徑保留。repo 內登錄表 §4.5 與 manifest 仍為 `BLOCKED_BY_EVIDENCE` | #1319 `4298fc1527` → `a8c25a70fe`（disposition）；#1285 `91dd050ad1`（現行 durable PARTIAL） | `tests/governance/test_job_partial_disposition.py`；裁決記錄見下 |
-| 11 | `SITE-001` Brand Transfer／Format Conversion | `OPEN` | 2026-12-01 負責人裁決為「以標明 SIMULATED 的輸入實作」，不是 waiver。實作未合併：Brand Transfer = `ODP-BRAND-TRANSFER-IMPLEMENTATION-001` PR [#1802](https://github.com/alfloop-dev/odayplus/pull/1802)（OPEN，review_approved，merge 排隊中）；Format Conversion = `ODP-FORMAT-CONVERSION-IMPLEMENTATION-001` PR [#1803](https://github.com/alfloop-dev/odayplus/pull/1803)（OPEN，in_progress）。manifest 兩成員仍 `absent`／`BLOCKED_BY_EVIDENCE` | 前置 #1316 `1e0f00b37c` → `ec36073c48`（disposition） | `tests/governance/test_site001_disposition.py`（只驗目前缺口形狀） |
-| 12 | `NET-002` 租約限制 | `OPEN` | LEASE：2026-12-01 負責人裁決為以 3–5 家試點門市 SIMULATED 租約實作；`ODP-NET002-LEASE-IMPLEMENTATION-001` PR [#1804](https://github.com/alfloop-dev/odayplus/pull/1804)（OPEN，in_progress）。SEQUENCING 已在 manifest 為 `DECIDED`（登錄表 §4.1 正式 waiver），不影響本項仍 `OPEN` | 前置 #1321 `a04010cde2` → `8247088456`（disposition） | `tests/integration/test_net002_lease_disposition.py`（只驗目前缺口形狀） |
+| 10 | `PARTIAL` 無生產者（`SHARED-001`） | `BLOCKED_BY_EVIDENCE` | 裁決：2026-12-01 負責人正式修訂（`DECIDED`）—— per-item partial 只限既有批次匯入路徑（XLSX／207 multi-status），durable `JobStatus` job 維持 all-or-nothing 加重試（見「2026-12-01 負責人裁決」）。工程：`ODP-SHARED001-DURABLE-ATOMIC-261201` 把 `apps/worker/oday_worker/handlers.py::handle_batch_listing_intake` 從 #1285 的逐列 PARTIAL 改為單一 `engine.transaction()` 原子執行，同步 `POST /api/v1/intake-batches`（207）與 XLSX commit 保留逐列結果。現行 dev manifest `ODP-FR-SHARED-001/PARTIAL` 為 `status: absent`、disposition `BLOCKED_BY_EVIDENCE`（2026-12-01 history）：仍缺核准的 cutover 前 production drain、live queue／worker 收據與 H06 具名確認（evidence owner：Platform Infrastructure Lead）。manifest 未把 2026-12-01 負責人修訂列為 `formal_decision_ref`；是否以該修訂取代 H06 由負責人決定，本文件不代為判斷 | #1814 `ca7e0a40cb`（`ODP-SHARED001-DURABLE-ATOMIC-261201`）；#1319 `4298fc1527` → `a8c25a70fe`（disposition） | `tests/reliability/test_durable_partial_batch.py`、`tests/integration/test_assisted_listing_postgresql_runtime.py`、`tests/governance/test_job_partial_disposition.py`（SQLite 與隔離 PostgreSQL 的合成資料；不是 live 收據） |
+| 11 | `SITE-001` Brand Transfer／Format Conversion | `BLOCKED_BY_EVIDENCE` | 2026-12-01 負責人裁決為「以標明 SIMULATED 的輸入實作」，不是 waiver。實作已合併：Brand Transfer = `ODP-BRAND-TRANSFER-IMPLEMENTATION-001`（migration 000037／Alembic 0030）；Format Conversion = `ODP-FORMAT-CONVERSION-IMPLEMENTATION-001`（migration 000038／Alembic 0031）。兩份 README 都明載只以 SIMULATED 資料離線驗證、未跑 live PostgreSQL，manifest 留給 WP-90 集中更新。現行 dev manifest 兩成員仍為 `status: absent`、`BLOCKED_BY_EVIDENCE`（history 停在 2026-09-08）：`absent` 未回寫，且真實 H03／H04 資料與具名 sign-off 仍缺。回寫沒有負責 task（見「結論」） | #1802 `f3366948d2`；#1803 `db39f9a876`；前置 #1316 `1e0f00b37c` → `ec36073c48`（disposition） | `tests/integration/test_brand_transfer_observations.py`、`tests/integration/test_format_conversion.py`、`tests/governance/test_site001_disposition.py`、`tests/ops/test_migration_backfill.py`（SIMULATED／離線） |
+| 12 | `NET-002` 租約限制 | `BLOCKED_BY_EVIDENCE` | LEASE：2026-12-01 負責人裁決為以 3–5 家試點門市 SIMULATED 租約實作；`ODP-NET002-LEASE-IMPLEMENTATION-001` 已合併（`solver/netplan/lease.py`、migration 000039／Alembic 0032，Operator 方案卡顯示 SIMULATED 揭露）。README 明載未跑 live PostgreSQL、manifest 留給 WP-90。現行 dev manifest `ODP-FR-NET-002/LEASE` 仍為 `status: absent`、`BLOCKED_BY_EVIDENCE`（history 停在 2026-09-08）：`absent` 未回寫，真實 H05 租約資料與 sign-off 仍缺；回寫沒有負責 task。SEQUENCING 已在 manifest 為 `DECIDED`（登錄表 §4.1 正式 waiver） | #1804 `5849860379`；前置 #1321 `a04010cde2` → `8247088456`（disposition） | `tests/solver/test_lease_admissibility.py`、`tests/integration/test_net002_lease_disposition.py`、`tests/integration/test_netplan_hard_constraints.py`、`tests/integration/test_netplan_production_constraints.py`（SIMULATED／離線） |
 | 13 | `HZ-006` 熱區合併／拆分 | `VERIFIED` | `ODP-HZ006-MERGE-SPLIT-IMPLEMENTATION-001` | #1170 `eed8d51bb8` → `0585dd4997` | `tests/models/test_heatzone_merge_split.py`、`tests/integration/test_heatzone_composition_api.py`、`tests/ops/test_heatzone_composition_migration.py` |
 | 14 | `PRICE-006` Bandit + Gate | `VERIFIED` | `ODP-PRICE006-BANDIT-GATED-001`：bandit 與 gate 同批 | #1179 `470f495d95` → `282a88fb88` | `tests/integration/test_priceops_bandit_gating.py`、`tests/unit/test_pricing_bandit.py`、`tests/contract/test_price_exploration_gate_schema.py` |
-| 15 | `INT-001` CDC 接入 | `OPEN` | 裁決：2026-12-01 負責人具期限 waiver（到 2027-03-01，`DECIDED`）——來源為每日批次，在有來源需要 sub-daily freshness 前 CDC 不適用。寫回既有治理清冊由 `ODP-INT001-CDC-WAIVER-261201`（2026-12-01 編製時 `in_progress`，未合併）處理；在此之前登錄表 §4.7 與 manifest 的 `CDC` 仍為 `BLOCKED_BY_EVIDENCE`。`EVENT` 成員不在此 waiver 內，依原證據維持 `BLOCKED_BY_EVIDENCE`（scoped sensor `STOPPED`、機台事件 lifecycle 欄位與 live 實測仍缺）。前置 `ODP-INT001-CDC-DISPOSITION-001` 已合併；scoped adapter（#1340）已在 repo | #1317 `fa9cfb4a36` → `062dd0075b` | `tests/integration/test_int001_cdc_disposition.py`；裁決記錄見下 |
+| 15 | `INT-001` CDC 接入 | `BLOCKED_BY_EVIDENCE` | `CDC`：2026-12-01 負責人具期限 waiver（到 2027-03-01）已由 `ODP-INT001-CDC-WAIVER-261201` 寫回；現行 dev manifest `ODP-FR-INT-001/CDC` 為 `DECIDED`，`formal_decision_ref` = `docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md#int001-cdc-waiver-2026-12-01`，scope 明載不驗證 live CDC、不涵蓋其他成員。`EVENT` 成員不在此 waiver 內，manifest 仍為 `BLOCKED_BY_EVIDENCE`（2026-10-03：scoped `device_log` consumer 已合併於 #1340，缺 lifecycle 欄位與 live 實測），因此整項仍不能結案 | #1812 `59eb367a1a`（CDC waiver）；#1317 `fa9cfb4a36` → `062dd0075b`（disposition） | `tests/integration/test_int001_cdc_disposition.py`、`tests/governance/test_remediation_truth_reconciliation.py` |
 | 16 | `INTV-006` Adjust | `VERIFIED` | `ODP-INTV006-ADJUST-WORKFLOW-001`：stop-plus-recreate 與 lineage；營運實務由負責人 2026-10-09 確認（#1446 收據） | #1159 `ccb7c34d96` → `ea7b6cae2d` | `tests/integration/test_intervention_workflow.py`、`tests/governance/test_remediation_truth_reconciliation.py` |
 | 17 | `LH-003` Backtest 發布閘 | `VERIFIED` | `ODP-LH003-BACKTEST-RELEASE-GATE-001` | #1165 `d3e344353a` → `ce7a3fadd7` | `modules/learninghub/tests/test_backtest_release_gate.py`、`tests/ops/test_backtest_migration.py` |
 | 18 | `OPS-002` 留言 | `VERIFIED` | `ODP-OPS002-DECISION-COMMENTS-001` | #1158 `c1371572af` → `54e8c8f37d` | `tests/integration/test_operator_comments_api.py`、`apps/web/features/operator/__tests__/DecisionCommentsPanel.test.tsx` |
@@ -53,7 +56,7 @@ NetPlan production solve → Operator UI → approval receipt E2E 與四類 gove
 
 ## 2026-12-01 負責人裁決
 
-第 10、11、12、15、19 項引用的裁決只存在 canonical status root 的封存記錄，repo 內尚無對應收據檔：
+第 10、11、12、15、19 項引用的裁決原始記錄在 canonical status root 的封存檔。現行 dev 只有第 15 項由 #1812 轉錄進 repo（`docs/evidence/ODP_INT001_CDC_DISPOSITION_2026-09-03.md#int001-cdc-waiver-2026-12-01` 與 manifest `decision_record`），其他各項 repo 內尚無對應收據檔：
 
 - 記錄：`ai-task-archive/tasks/HUMAN-ODP-OPEN-REQUIREMENT-DISPOSITIONS-001.json`（status `done`，sha256 `d7eb57fd3a81260092d70e71e8950456088e7db3e2c5833a9108fc25e691fb4e`，於 2026-12-01 編製時讀取）；對應 `ai-activity-log.jsonl` 的 `superseded` 事件 `2026-12-01T06:32:26Z`。
 - 內容：decider 蔡尚志、decision_date 2026-12-01、risk_owner 蔡尚志、review／expiry 2027-03-01；每項 reopen trigger 為「真實資料可得或負責人修訂」。
@@ -126,9 +129,25 @@ uv run --frozen pytest -q \
 
 本機未跑：web vitest（`*.test.tsx`）、Playwright、完整 `requires_live_env` DB selector；這些以上方 hosted CI 收據為準。綠燈只證明程式與離線契約，不證明第 3、7、20 項要求的 production／runtime 收據。
 
+## 現行 dev 上的閘（`d3485177`，2026-12-09 讀回）
+
+[merge_group CI 48285216236](https://github.com/alfloop-dev/odayplus/actions/runs/48285216236)（`headSha` = `d3485177fc45…`）：`orchestrator`、`product`、`product-db`、`product-api-contract`、`product-node`、`product-lint-unit`、`product-e2e-gate`、`product-security`、`performance-gate` 全部 `success`，`product-*` 子 job 本次確實執行（未被 skip）。逐 step 讀回：
+
+| 閘 | job id／step | 結論 |
+|---|---|---|
+| measurement defaults | `orchestrator` 148238015306 step 12「Refuse bounded scores that default to perfect」 | success |
+| requirement members | `orchestrator` 148238015306 step 13「Check set-valued requirements against their member lists」 | success |
+| vocabularies | `orchestrator` 148238015306 step 14「Check governed vocabularies for drift and new forks」 | success |
+| DB 合約／migration／schema | `product-db` 148238221813 step 12「Test database contracts, migrations and schema gates」 | success |
+| product E2E | `product-e2e-gate` 148238221905 step 20「Run product E2E dev merge gate」 | success |
+
+NetPlan E2E：artifact `product-e2e-evidence-48285216236-1`（id 16274847653，digest `sha256:bd284164889c63502f9fd662613f60c5ef1a4a4136ca974b685dd41b7f8ba122`）內 `PRODUCT_E2E_EXECUTION_RECEIPT.json`（檔案 sha256 `885d80c8eee292b5ed23101e3bf291818bc43a0dc89b39a3a776ef4e5ff2e7df`）：`tested_source.commit_sha=d3485177…`、tree `ea8d4160…`、`status=passed`、`exit_code=0`、139/139 passed、`normalized_receipt_sha256=cddefaaf82398c3dd773186b2769bed883e8a68f14a7cdc08254220ebe0b09c4`；`E2E-NET-001` 綁定同一支 `tests/e2e/operator-network-rebalance.spec.ts::AVM + NetPlan workflow persists selected scenario and creates Govern approval without execution`，raw result `passed`。
+
+同 SHA 的 push [CI 48294234893](https://github.com/alfloop-dev/odayplus/actions/runs/48294234893) 在 2026-12-09 讀回時仍 `in_progress`，本文件不引用其結論。第 10、11、12、15 項新增 selector 未在本機重跑（本分支停在凍結候選，未簽出 dev）；它們是否落在上述 job 的 selector 內，本文件未逐檔證實。
+
 ## 未完成、未驗證或不在本任務範圍
 
-1. 第 3、7、20 項缺 production／runtime 收據；第 8 項缺正式裁決；第 10 項待 `ODP-SHARED001-DURABLE-ATOMIC-261201` 讓 durable job 符合修訂；第 15 項待 `ODP-INT001-CDC-WAIVER-261201` 寫回清冊，且 `EVENT` 仍缺證據；第 11、12 項的實作 PR #1802／#1803／#1804 未合併。任一項未關閉前，本 ledger 不得改寫為全案完成。
-2. 第 10、15 項的 2026-12-01 裁決尚未對帳進 `docs/governance/ODP_REQUIREMENT_DISPOSITIONS.md` 與 `delivery_toolchain/governance/set_valued_requirements.json`（兩者仍為 `BLOCKED_BY_EVIDENCE`）。本任務 owned path 只有本文件，未改動登錄表或 manifest；寫回由上列 task 處理。
+1. 第 3、7、20 項缺 production／runtime 收據；第 8 項缺正式裁決；第 10 項缺 cutover 前 drain、live queue／worker 收據與 H06 確認；第 11、12 項缺 manifest 回寫（無負責 task）以及真實 H03／H04／H05 資料與 sign-off；第 15 項 `EVENT` 仍缺 lifecycle 欄位與 live 實測。任一項未關閉前，本 ledger 不得改寫為全案完成。
+2. 現行 dev 已由 #1812 寫回 CDC waiver、由 #1814 寫回 SHARED-001 修訂後的工程現況；SITE-001 兩成員與 NET-002 `LEASE` 仍未回寫。本任務 owned path 只有本文件，未改動登錄表或 manifest。
 3. `measurement_default_exemptions.json` 剩下的 5 筆是 migration 000004 的歷史 DDL 條目，全部 `expires: 2027-01-31`；屆時 `check_measurement_defaults` 會因過期豁免失敗，需在到期前決定處理方式。
 4. 本文件未執行 staging／production 部署、未讀取 GCP runtime，也未改動 GitHub 設定；第 19 項的 ruleset 只做唯讀讀回。
