@@ -109,3 +109,9 @@ The Core Ops production `23959badb6e5` wave closed (closeout #1880 merged 14:29Z
 - Owner decisions D1–D4: `humanops-dev-go-request-f3d96eb6c8e1.json`.
 
 Merging this PR replaces the `f2a97f430` staging admission on dev; it and the canonical c5 bytes are restored byte-identical after the deploy. Non-evidence merges to dev must stay held until the deploy dispatch completes (open: #1851, #1814).
+
+## 2026-12-09 Human/Ops GO for f3d96eb6c8e1
+
+Owner 蔡尚志 approved D1–D4 of `humanops-dev-go-request-f3d96eb6c8e1.json` in session ("四項都核准"), recorded as `humanops-dev-deploy-authorization-20261209.json` (`HUMANOPS-DEV-ADMISSION-20261209A` / lease `HUMANOPS-DEV-LEASE-20261209A`). Transcribed by Claude; not an external identity signature. Registry `decision: go`, gate-4 `passed-with-deviation` (review_by 2026-12-23). Scope: 1 release request, 1 short-lived lease, 1 dev deploy phase; staging/production untouched.
+
+Still to do: land this PR on dev with no non-evidence commit landing before the deploy dispatch; copy the two gate files into the canonical working tree; re-read live dev (expect c149044f866b); `release_lease_request`; signed deploy; restore the canonical c5 bytes and, by a follow-up evidence-only PR, the dev-branch f2a97f430 staging admission binding; read-only `automatic_dev.previous_deployment()`.
