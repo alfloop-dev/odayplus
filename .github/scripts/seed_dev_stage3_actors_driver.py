@@ -62,6 +62,24 @@ ACTORS: tuple[dict[str, object], ...] = (
         "roles": ("operator_viewer",),
         "franchise_own_store": False,
     },
+    {
+        "username": "sim-pricing-approver",
+        "display_name": "SIM Pricing Approver (Separate Maker-Checker)",
+        "roles": ("pricing_manager",),
+        "franchise_own_store": False,
+    },
+    {
+        "username": "sim-auditor",
+        "display_name": "SIM Governance Auditor (Audit Export)",
+        "roles": ("auditor",),
+        "franchise_own_store": False,
+    },
+    {
+        "username": "sim-exec-approver-2",
+        "display_name": "SIM Second Executive Approver (NetPlan)",
+        "roles": ("executive",),
+        "franchise_own_store": False,
+    },
 )
 
 
@@ -227,7 +245,7 @@ def main() -> int:
     finally:
         engine.close()
 
-    print("RESULT: OK (7 SIMULATED non-admin actors provisioned)", flush=True)
+    print(f"RESULT: OK ({len(ACTORS)} SIMULATED non-admin actors provisioned)", flush=True)
     return 0
 
 
