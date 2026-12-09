@@ -201,7 +201,12 @@ def test_sitescore_sql_has_fixed_mature_horizon_and_strict_prior_features() -> N
     assert "AS realized_90d_net_revenue" in body
     assert "source_txn.event_time >= anchor.feature_cutoff_time" in body
     assert "anchor.feature_cutoff_time + interval '90 days'" in body
-    assert "source_txn.event_time < anchor.feature_cutoff_time" in body
+    assert "anchor.feature_cutoff_time - interval '91 days'" in body
+    assert "anchor.feature_cutoff_time - interval '1 day'" in body
+    assert "anchor.feature_cutoff_time - interval '90 days'" not in body
+    assert "day.partition_date >= anchor.opened_on - 91" in body
+    assert "day.partition_date < anchor.opened_on - 1" in body
+    assert "day.partition_date >= anchor.opened_on - 90" not in body
     assert "source_txn.store_id <> anchor.store_id" in body
     assert "source_txn.tenant_id = anchor.tenant_id" in body
     assert "source_txn.h3_index = anchor.h3_index" in body
@@ -240,7 +245,14 @@ def test_heatzone_sql_has_forward_cell_label_and_no_feature_leakage() -> None:
     assert "AS realized_28d_cell_net_revenue" in body
     assert "source_txn.event_time >= origin.feature_cutoff_time" in body
     assert "origin.feature_cutoff_time + interval '28 days'" in body
-    assert "source_txn.event_time < origin.feature_cutoff_time" in body
+    assert "origin.feature_cutoff_time - interval '91 days'" in body
+    assert "origin.feature_cutoff_time - interval '29 days'" in body
+    assert "origin.feature_cutoff_time - interval '1 day'" in body
+    assert "origin.feature_cutoff_time - interval '90 days'" not in body
+    assert "origin.feature_cutoff_time - interval '28 days'" not in body
+    assert "day.partition_date >= origin.origin_date - 91" in body
+    assert "day.partition_date < origin.origin_date - 1" in body
+    assert "day.partition_date >= origin.origin_date - 90" not in body
     assert "source_txn.tenant_id = origin.tenant_id" in body
     assert "source_txn.h3_index = origin.h3_index" in body
     assert "count(DISTINCT lineage.canonical_table) = 2" in body
