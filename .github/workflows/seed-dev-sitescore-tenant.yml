@@ -8,6 +8,9 @@ on:
     paths:
       - .github/workflows/seed-dev-sitescore-tenant.yml
       - .github/scripts/seed_dev_sitescore_tenant_driver.py
+      - .github/scripts/seed_dev_orders_history_chunks_driver.py
+      - product_ops/data_platform/synthetic_source.py
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -25,7 +28,8 @@ jobs:
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
       MODE: apply
       MERCHANT_SOURCE_ID: ODP-DEMO-SITESCORE-001
-      STORE_COUNT: '280'
+      STORE_COUNT: '360'
+      OPENING_BASELINE_COUNT: '280'
       OPENING_START: '2025-12-20'
       OPENING_END: '2026-07-15'
       # Stop before the demo tenant's open October gap (#1847) so this load
@@ -33,9 +37,11 @@ jobs:
       HIST_END: '2026-10-14'
       GEN_AS_OF: '2026-10-14'
       CHUNK_DAYS: '14'
+      PARTITION_DAYS: '1'
       ORDER_DAYS_AFTER_OPENING: '90'
-      # Run 48221187283 loaded 2025-12-20..2026-02-12; chunk 3 hit CursorNotFound.
-      LOAD_START: '2026-02-12'
+      ORDER_STEP_DAYS: '14'
+      ORDERS_PER_STORE_PER_DAY: '1'
+      LOAD_START: '2026-03-10'
       ATLAS_BUDGET_MB: '450'
       DO_NOT_TRACK: '1'
       DLT__RUNTIME__DLTHUB_TELEMETRY: 'false'

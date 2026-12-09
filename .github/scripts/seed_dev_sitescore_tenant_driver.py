@@ -57,6 +57,14 @@ def main() -> int:
     budget_mb = float(os.environ.get("ATLAS_BUDGET_MB", "450"))
     cap = os.environ.get("ORDER_DAYS_AFTER_OPENING", "").strip()
     order_cap = int(cap) if cap else None
+    baseline_raw = os.environ.get("OPENING_BASELINE_COUNT", "").strip()
+    opening_baseline_count = int(baseline_raw) if baseline_raw else None
+    order_step_days = int(os.environ.get("ORDER_STEP_DAYS", "1").strip() or "1")
+    orders_per_store_per_day = int(
+        os.environ.get("ORDERS_PER_STORE_PER_DAY", "2").strip() or "2"
+    )
+    pdays_raw = os.environ.get("PARTITION_DAYS", "").strip()
+    partition_days = int(pdays_raw) if pdays_raw else None
     load_start = date.fromisoformat(os.environ.get("LOAD_START", "") or opening_start.isoformat())
     if not 1 <= chunk_days < 28 or opening_end + timedelta(days=90) > hist_end:
         print("RESULT: FAILED (CHUNK_DAYS 1..27 and OPENING_END+90 <= HIST_END)", flush=True)
@@ -95,6 +103,9 @@ def main() -> int:
             opening_end=_midnight(opening_end),
             site_driven_demand=True,
             order_days_after_opening=order_cap,
+            opening_baseline_count=opening_baseline_count,
+            order_step_days=order_step_days,
+            orders_per_store_per_day=orders_per_store_per_day,
         )
     )
     tenant = str(tenant_id_for_merchant(merchant))
@@ -192,7 +203,14 @@ def main() -> int:
     print(f"ORDERS loading {load_start}..{hist_end} (first chunk starts at {_iso(load_start)})",
           flush=True)
     return load_order_chunks(
-        dsn, tenant, dataset, load_start, hist_end, chunk_days, allow_partial=True
+        dsn,
+        tenant,
+        dataset,
+        load_start,
+        hist_end,
+        chunk_days,
+        allow_partial=True,
+        partition_days=partition_days,
     )
 
 

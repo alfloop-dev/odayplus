@@ -107,6 +107,11 @@ class SyntheticConfig:
     site_driven_demand: bool = False
     #: Optional cap: emit orders only for the first N days after each opening.
     order_days_after_opening: int | None = None
+    #: Preserve opening dates for the first N stores while spreading stores >= N
+    #: over [opening_start + 80d, opening_end].
+    opening_baseline_count: int | None = None
+    #: Emit orders every N days relative to store opening (1 = every day).
+    order_step_days: int = 1
 
     @property
     def history_start(self) -> datetime:
@@ -231,10 +236,35 @@ class SyntheticDataset:
             place_id = f"{cfg.merchant_source_id}-STORE-{index + 1:03d}"
             self._place_ids.append(place_id)
             if cfg.opening_start is not None and cfg.opening_end is not None:
-                span = (cfg.opening_end - cfg.opening_start).days
-                opened = cfg.opening_start + timedelta(
-                    days=int(index / max(cfg.store_count - 1, 1) * span)
-                )
+                if (
+                    cfg.opening_baseline_count is not None
+                    and cfg.opening_baseline_count > 1
+                    and cfg.store_count > cfg.opening_baseline_count
+                ):
+                    if index < cfg.opening_baseline_count:
+                        span = (cfg.opening_end - cfg.opening_start).days
+                        opened = cfg.opening_start + timedelta(
+                            days=int(index / max(cfg.opening_baseline_count - 1, 1) * span)
+                        )
+                    else:
+                        new_start = min(
+                            cfg.opening_end,
+                            cfg.opening_start + timedelta(days=80),
+                        )
+                        span2 = (cfg.opening_end - new_start).days
+                        extra_count = cfg.store_count - cfg.opening_baseline_count
+                        opened = new_start + timedelta(
+                            days=int(
+                                (index - cfg.opening_baseline_count)
+                                / max(extra_count - 1, 1)
+                                * span2
+                            )
+                        )
+                else:
+                    span = (cfg.opening_end - cfg.opening_start).days
+                    opened = cfg.opening_start + timedelta(
+                        days=int(index / max(cfg.store_count - 1, 1) * span)
+                    )
             else:
                 # Stagger store openings across the history window so the展店/店網
                 # panel shows a growth curve rather than every store opening at once.
@@ -393,6 +423,8 @@ class SyntheticDataset:
                     and day >= opened + timedelta(days=cfg.order_days_after_opening)
                 ):
                     break
+                if cfg.order_step_days > 1 and (day - opened).days % cfg.order_step_days != 0:
+                    continue
                 day_rng = random.Random(f"{cfg.seed}:{place_id}:{day.strftime('%Y%m%d')}")
                 count = max(
                     1,

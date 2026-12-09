@@ -78,7 +78,14 @@ def main() -> int:
 
 
 def load_order_chunks(
-    dsn, target, dataset, start: date, end: date, chunk_days: int, allow_partial: bool = False
+    dsn,
+    target,
+    dataset,
+    start: date,
+    end: date,
+    chunk_days: int,
+    allow_partial: bool = False,
+    partition_days: int | None = None,
 ) -> int:
     """Upsert ``dataset`` orders in [start, end) to Atlas, then load them through
     consecutive real backfill runs of ``chunk_days``. Shared by the SiteScore
@@ -150,13 +157,19 @@ def load_order_chunks(
                 flush=True,
             )
             return 1
+        eff_partition = partition_days if partition_days is not None else (hi - chunk).days
+        max_parts = (
+            max(1, ((hi - chunk).days + eff_partition - 1) // eff_partition)
+            if partition_days is not None
+            else 1
+        )
         rc = backfill_main(
             [
                 "--kind", "orders",
                 "--start", _iso(chunk),
                 "--end", _iso(hi),
-                "--partition-days", str((hi - chunk).days),
-                "--max-partitions", "1",
+                "--partition-days", str(eff_partition),
+                "--max-partitions", str(max_parts),
             ]
         )
         got = dev_count(chunk, hi)
