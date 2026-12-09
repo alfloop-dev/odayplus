@@ -68,24 +68,34 @@ def source_policy_case(identity_case, monkeypatch, record_property):
     return identity_case, owner
 
 
-def drive_upstream(case, receipt, owner):
+def drive_upstream(
+    case, receipt, owner, *, execute_attempt=None,
+    retryable_errors=("SerializationFailure", "DeadlockDetected", "CanonicalAuditUnavailable"),
+    retry_code=None,
+):
     """Consume only the upstream command's own durable bounded retry schedule."""
     identity, source_owner = case
     start, _ = identity
     graph, ids, _, _ = start[0]
     for _ in range(3):
         defer_audit(graph)
-        assert ODayWorker(persistence=start[2], heartbeat_interval_seconds=0.01).run_once() is True
+        result = None
+        if execute_attempt is None:
+            assert ODayWorker(persistence=start[2], heartbeat_interval_seconds=0.01).run_once() is True
+        else:
+            result = execute_attempt()
         delivery = graph.queue.get(receipt["job_id"])
         if delivery.status == JobStatus.SUCCEEDED:
-            return owner.execute(delivery)
+            return owner.execute(delivery) if result is None else result
         with graph.transaction(ids["tenant"]):
             job = graph.engine.query_one("SELECT status,attempt,max_attempts,last_error FROM workflow.jobs "
                 "WHERE tenant_id=? AND job_id=?", (ids["tenant"], delivery.job_id))
             error = json.loads(job["last_error"]) if isinstance(job["last_error"], str) else job["last_error"]
             assert delivery.status == JobStatus.QUEUED and delivery.delivery_state == JobDeliveryState.RETRYING, job
             assert job["status"] == "RETRYING" and 0 < job["attempt"] < job["max_attempts"] <= 3, job
-            assert error["error_class"] in {"SerializationFailure", "DeadlockDetected", "CanonicalAuditUnavailable"}, error
+            assert error["error_class"] in retryable_errors, error
+            if retry_code is not None:
+                assert error["code"] == delivery.error_message == retry_code, error
             source_owner.record_upstream_retry("actual_upstream_retry", json.dumps({"job_type": delivery.job_type, **job, "last_error": error}))
             graph.engine.query_one("SELECT pg_sleep(GREATEST(0.0,EXTRACT(EPOCH FROM (available_at-clock_timestamp())))) "
                                    "FROM durable_jobs WHERE job_id=?", (delivery.job_id,))

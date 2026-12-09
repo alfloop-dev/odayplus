@@ -24,9 +24,13 @@ shared/infrastructure/persistence/operator_shell.py.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -36,6 +40,7 @@ from modules.opsboard.application.operator_state import (
     WORKSPACES,
     OperatorStateService,
 )
+from shared.domain.field_report_attachment import verified_attachment_bytes
 
 # ----------------------------------------------------------------------
 # Collections
@@ -48,6 +53,7 @@ ADMIN_GRANTS = "operator.shell_admin_grants"
 SETTINGS = "operator.shell_settings"
 FRANCHISEE_ACKS = "operator.shell_franchisee_acks"
 FRANCHISEE_REPORTS = "operator.shell_franchisee_reports"
+FRANCHISEE_REPORT_ATTACHMENTS = "operator.shell_franchisee_report_attachments"
 AUDIT_EVENTS = "operator.shell_audit_events"
 
 SHELL_COLLECTIONS = (
@@ -58,6 +64,7 @@ SHELL_COLLECTIONS = (
     SETTINGS,
     FRANCHISEE_ACKS,
     FRANCHISEE_REPORTS,
+    FRANCHISEE_REPORT_ATTACHMENTS,
     AUDIT_EVENTS,
 )
 
@@ -80,6 +87,7 @@ class ShellIdempotencyRecord:
     response: dict[str, Any]
     actor_role_id: str | None = None
     actor_subject_id: str | None = None
+    request_digest: str | None = None
 
 
 class ShellRepository(Protocol):
@@ -94,7 +102,21 @@ class ShellRepository(Protocol):
 
     def save_record(self, collection: str, doc_id: str, record: dict[str, Any]) -> None: ...
 
+    def create_record(self, collection: str, doc_id: str, record: dict[str, Any]) -> bool: ...
+
+    def save_attachment(
+        self, report_id: str, attachment_id: str, record: dict[str, Any]
+    ) -> bool: ...
+
+    def get_attachment(self, report_id: str, attachment_id: str) -> dict[str, Any] | None: ...
+
+    def report_transaction(self, *, lock_key: str) -> Iterator[None]: ...
+
     def list_idempotency_records(self) -> list[ShellIdempotencyRecord]: ...
+
+    def get_idempotency_record(
+        self, action: str, actor_subject_id: str | None, key: str
+    ) -> ShellIdempotencyRecord | None: ...
 
     def save_idempotency_record(self, record: ShellIdempotencyRecord) -> None: ...
 
@@ -114,6 +136,58 @@ class InMemoryShellRepository:
     def save_record(self, collection: str, doc_id: str, record: dict[str, Any]) -> None:
         self._records.setdefault(collection, {})[doc_id] = deepcopy(record)
 
+    def create_record(self, collection: str, doc_id: str, record: dict[str, Any]) -> bool:
+        bucket = self._records.setdefault(collection, {})
+        if doc_id in bucket:
+            return False
+        bucket[doc_id] = deepcopy(record)
+        return True
+
+    def save_attachment(
+        self, report_id: str, attachment_id: str, record: dict[str, Any]
+    ) -> bool:
+        if (
+            not report_id
+            or not attachment_id
+            or "/" in report_id
+            or "/" in attachment_id
+            or "\\" in report_id
+            or "\\" in attachment_id
+        ):
+            raise ValueError("invalid report attachment identifier")
+        return self.create_record(
+            FRANCHISEE_REPORT_ATTACHMENTS,
+            f"{report_id}/{attachment_id}",
+            record,
+        )
+
+    def get_attachment(self, report_id: str, attachment_id: str) -> dict[str, Any] | None:
+        if (
+            not report_id
+            or not attachment_id
+            or "/" in report_id
+            or "/" in attachment_id
+            or "\\" in report_id
+            or "\\" in attachment_id
+        ):
+            raise ValueError("invalid report attachment identifier")
+        stored = self._records.get(FRANCHISEE_REPORT_ATTACHMENTS, {}).get(
+            f"{report_id}/{attachment_id}"
+        )
+        return None if stored is None else deepcopy(stored)
+
+    @contextmanager
+    def report_transaction(self, *, lock_key: str) -> Iterator[None]:
+        del lock_key
+        records_snapshot = deepcopy(self._records)
+        idempotency_snapshot = deepcopy(self._idempotency)
+        try:
+            yield
+        except BaseException:
+            self._records = records_snapshot
+            self._idempotency = idempotency_snapshot
+            raise
+
     def list_idempotency_records(self) -> list[ShellIdempotencyRecord]:
         return [
             ShellIdempotencyRecord(
@@ -122,9 +196,25 @@ class InMemoryShellRepository:
                 response=deepcopy(record.response),
                 actor_role_id=record.actor_role_id,
                 actor_subject_id=record.actor_subject_id,
+                request_digest=getattr(record, "request_digest", None),
             )
             for record in self._idempotency.values()
         ]
+
+    def get_idempotency_record(
+        self, action: str, actor_subject_id: str | None, key: str
+    ) -> ShellIdempotencyRecord | None:
+        record = self._idempotency.get((action, actor_subject_id, key))
+        if record is None:
+            return None
+        return ShellIdempotencyRecord(
+            action=record.action,
+            key=record.key,
+            response=deepcopy(record.response),
+            actor_role_id=record.actor_role_id,
+            actor_subject_id=record.actor_subject_id,
+            request_digest=getattr(record, "request_digest", None),
+        )
 
     def save_idempotency_record(self, record: ShellIdempotencyRecord) -> None:
         self._idempotency[(record.action, record.actor_subject_id, record.key)] = ShellIdempotencyRecord(
@@ -133,6 +223,7 @@ class InMemoryShellRepository:
             response=deepcopy(record.response),
             actor_role_id=record.actor_role_id,
             actor_subject_id=record.actor_subject_id,
+            request_digest=getattr(record, "request_digest", None),
         )
 
     def clear(self) -> None:
@@ -345,6 +436,134 @@ FRANCHISEE_TASK_FIELDS: tuple[str, ...] = ("id", "title", "status", "time")
 FRANCHISEE_REPORT_CATEGORIES: frozenset[str] = frozenset(
     {"equipment", "staffing", "supply", "customer", "other"}
 )
+FRANCHISEE_REPORT_ATTACHMENT_MAX_COUNT = 10
+FRANCHISEE_REPORT_ATTACHMENT_MAX_BYTES = 3 * 1024 * 1024
+FRANCHISEE_REPORT_ATTACHMENT_FILENAME_MAX_LEN = 255
+FRANCHISEE_REPORT_ATTACHMENT_MIME_TYPES: frozenset[str] = frozenset(
+    {"image/jpeg", "image/png", "image/webp"}
+)
+FRANCHISEE_REPORT_ATTACHMENT_DESCRIPTOR_FIELDS: tuple[str, ...] = (
+    "id",
+    "filename",
+    "fileType",
+    "sizeBytes",
+    "sha256",
+)
+
+
+def _valid_attachment_filename(name: Any) -> str:
+    if not isinstance(name, str):
+        raise ShellPolicyError("附件檔名格式不正確。")
+    cleaned = name.strip()
+    if (
+        not cleaned
+        or len(cleaned) > FRANCHISEE_REPORT_ATTACHMENT_FILENAME_MAX_LEN
+        or cleaned in {".", ".."}
+        or any(char in "/\\\x00" or ord(char) < 32 or ord(char) == 127 for char in cleaned)
+    ):
+        raise ShellPolicyError("附件檔名格式不正確。")
+    return cleaned
+
+
+def _matches_image_magic(data: bytes, file_type: str) -> bool:
+    if file_type == "image/jpeg":
+        return len(data) >= 3 and data.startswith(b"\xff\xd8\xff")
+    if file_type == "image/png":
+        return len(data) >= 8 and data.startswith(b"\x89PNG\r\n\x1a\n")
+    if file_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _decode_report_attachments(
+    attachments: list[dict[str, Any]] | None,
+) -> list[tuple[dict[str, Any], bytes]]:
+    if not attachments:
+        return []
+    if len(attachments) > FRANCHISEE_REPORT_ATTACHMENT_MAX_COUNT:
+        raise ShellPolicyError(
+            f"單筆回報最多可附加 {FRANCHISEE_REPORT_ATTACHMENT_MAX_COUNT} 張照片。"
+        )
+    decoded: list[tuple[dict[str, Any], bytes]] = []
+    total_bytes = 0
+    for item in attachments:
+        if not isinstance(item, dict):
+            raise ShellPolicyError("附件格式不正確。")
+        filename = _valid_attachment_filename(item.get("filename"))
+        raw_type = item.get("fileType")
+        if not isinstance(raw_type, str):
+            raise ShellPolicyError("僅支援 JPEG、PNG 或 WebP 照片。")
+        file_type = raw_type.strip().lower()
+        if file_type not in FRANCHISEE_REPORT_ATTACHMENT_MIME_TYPES:
+            raise ShellPolicyError("僅支援 JPEG、PNG 或 WebP 照片。")
+        raw_content = item.get("contentBase64")
+        try:
+            data, digest = verified_attachment_bytes(
+                raw_content if isinstance(raw_content, str) else "",
+                max_bytes=FRANCHISEE_REPORT_ATTACHMENT_MAX_BYTES,
+            )
+        except ValueError as exc:
+            raise ShellPolicyError("附件內容格式或大小不符規定。") from exc
+        if not _matches_image_magic(data, file_type):
+            raise ShellPolicyError("附件檔案簽章與宣告的圖片格式不相符。")
+        total_bytes += len(data)
+        if total_bytes > FRANCHISEE_REPORT_ATTACHMENT_MAX_BYTES:
+            raise ShellPolicyError("單筆回報附件總大小不可超過 3 MiB。")
+        decoded.append(
+            (
+                {
+                    "filename": filename,
+                    "fileType": file_type,
+                    "sizeBytes": len(data),
+                    "sha256": digest,
+                },
+                data,
+            )
+        )
+    return decoded
+
+
+def _franchisee_report_digest(
+    *,
+    store: str,
+    category: str,
+    message: str,
+    attachments: list[dict[str, Any]],
+) -> str:
+    canonical = {
+        "storeId": store,
+        "category": category,
+        "message": message,
+        "attachments": [
+            {
+                "filename": item["filename"],
+                "fileType": item["fileType"],
+                "sizeBytes": item["sizeBytes"],
+                "sha256": item["sha256"],
+            }
+            for item in attachments
+        ],
+    }
+    return sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _safe_descriptor_list(raw: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    descriptors: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        descriptors.append(
+            {
+                key: deepcopy(item[key])
+                for key in FRANCHISEE_REPORT_ATTACHMENT_DESCRIPTOR_FIELDS
+                if key in item
+            }
+        )
+    return descriptors or None
 
 
 def _now_iso() -> str:
@@ -991,6 +1210,66 @@ class ShellService:
         return {"source": "canonical-franchisee-report-owner", "report": deepcopy(rows[0]),
                 "delivery": {"email": "not_evidenced", "meaning": "current authorized in-app source view; not an external delivery receipt"}}
 
+    def get_supervisor_report_attachment_content(
+        self,
+        report_id: str,
+        attachment_id: str,
+        **_context: Any,
+    ) -> dict[str, Any]:
+        """Return verified raw attachment bytes for one current authorized report."""
+        report = self.get_supervisor_report(report_id)["report"]
+        attachments = report.get("attachments")
+        if not isinstance(attachments, list):
+            raise ShellNotFound("specified report attachment is unavailable")
+        matching = [
+            item
+            for item in attachments
+            if isinstance(item, dict) and item.get("id") == attachment_id
+        ]
+        if len(matching) != 1:
+            raise ShellNotFound("specified report attachment is unavailable")
+        descriptor = matching[0]
+        try:
+            stored = self._repo.get_attachment(report_id, attachment_id)
+        except ValueError as exc:
+            raise ShellNotFound("specified report attachment is unavailable") from exc
+        if not isinstance(stored, dict):
+            raise OperatorLiveRepositoryError(
+                "persisted report attachment content is missing"
+            )
+        raw_content = stored.get("content")
+        if not isinstance(raw_content, (bytes, bytearray)):
+            raise OperatorLiveRepositoryError(
+                "persisted report attachment content is corrupted"
+            )
+        raw = bytes(raw_content)
+        expected_size = descriptor["sizeBytes"]
+        expected_sha = descriptor["sha256"]
+        expected_type = descriptor["fileType"]
+        if (
+            stored.get("reportId") != report_id
+            or stored.get("attachmentId") != attachment_id
+            or stored.get("filename") != descriptor["filename"]
+            or stored.get("fileType") != expected_type
+            or stored.get("sizeBytes") != expected_size
+            or stored.get("sha256") != expected_sha
+            or len(raw) != expected_size
+            or sha256(raw).hexdigest() != expected_sha
+            or not _matches_image_magic(raw, expected_type)
+        ):
+            raise OperatorLiveRepositoryError(
+                "persisted report attachment content failed integrity verification"
+            )
+        return {
+            "reportId": report_id,
+            "attachmentId": attachment_id,
+            "filename": descriptor["filename"],
+            "fileType": expected_type,
+            "sizeBytes": expected_size,
+            "sha256": expected_sha,
+            "content": raw,
+        }
+
     def _notification_snapshot(
         self, *, role: dict[str, Any], subject_id: str | None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
@@ -1587,12 +1866,18 @@ class ShellService:
             for item in envelope["notifications"]
             if str((item.get("target") or {}).get("workspace", "")) == FRANCHISEE_WORKSPACE
         ]
-        reports = [
-            _copy(record)
-            for record in self._repo.list_records(FRANCHISEE_REPORTS)
-            if str(record.get("subjectId")) == subject
-            and str(record.get("storeId")) == store
-        ]
+        reports: list[dict[str, Any]] = []
+        for record in self._repo.list_records(FRANCHISEE_REPORTS):
+            if str(record.get("subjectId")) != subject or str(record.get("storeId")) != store:
+                continue
+            projected = _copy(record)
+            if "attachments" in projected:
+                safe_attachments = _safe_descriptor_list(projected.get("attachments"))
+                if safe_attachments is not None:
+                    projected["attachments"] = safe_attachments
+                else:
+                    projected.pop("attachments", None)
+            reports.append(projected)
         reports.sort(key=lambda record: str(record.get("createdAt")), reverse=True)
 
         return {
@@ -1684,6 +1969,7 @@ class ShellService:
         *,
         category: str,
         message: str,
+        attachments: list[dict[str, Any]] | None = None,
         subject_id: str | None = None,
         store_id: str | None = None,
         correlation_id: str | None = None,
@@ -1694,16 +1980,6 @@ class ShellService:
         store = (store_id or "").strip()
         if not store:
             raise ShellForbidden("加盟主門市範圍未經驗證。")
-        replay_action = f"franchisee_report:{store}"
-        replay = self._replay(
-            replay_action,
-            idempotency_key,
-            role_id="franchisee",
-            subject_id=subject,
-        )
-        if replay is not None:
-            return replay
-
         if category not in FRANCHISEE_REPORT_CATEGORIES:
             raise ShellPolicyError(
                 f"category must be one of {', '.join(sorted(FRANCHISEE_REPORT_CATEGORIES))}"
@@ -1711,49 +1987,138 @@ class ShellService:
         body = (message or "").strip()
         if not body:
             raise ShellPolicyError("回報內容不可為空白。")
+        decoded_attachments = _decode_report_attachments(attachments)
+        request_digest = _franchisee_report_digest(
+            store=store,
+            category=category,
+            message=body,
+            attachments=[meta for meta, _ in decoded_attachments],
+        )
+        replay_action = f"franchisee_report:{store}"
+        lock_key = f"{store}:{subject}:{idempotency_key}" if idempotency_key else f"{store}:{subject}"
 
-        report_id = f"FR-{uuid4().hex[:8].upper()}"
-        record = {
-            "reportId": report_id,
-            "subjectId": subject,
-            "storeId": store,
-            "category": category,
-            "message": body,
-            "status": "received",
-            "createdAt": _now_iso(),
-            "correlationId": correlation_id,
-        }
-        self._repo.save_record(FRANCHISEE_REPORTS, report_id, record)
+        committed_audit: dict[str, Any] | None = None
+        committed_idem: ShellIdempotencyRecord | None = None
+        response: dict[str, Any]
 
-        audit = self._append_audit(
-            category="shell.franchisee",
-            action="report",
-            actor_role_id="franchisee",
-            actor_subject_id=subject,
-            target_type="report",
-            target_id=report_id,
-            message=f"加盟主 {subject} 回報 {category}",
-            metadata={
+        with self._repo.report_transaction(lock_key=lock_key):
+            if idempotency_key:
+                existing = self._repo.get_idempotency_record(
+                    replay_action, subject, idempotency_key
+                )
+                if (
+                    existing is not None
+                    and existing.actor_role_id == "franchisee"
+                    and existing.actor_subject_id == subject
+                ):
+                    existing_digest = getattr(existing, "request_digest", None)
+                    if existing_digest is None:
+                        existing_report = existing.response.get("report")
+                        if isinstance(existing_report, dict):
+                            existing_digest = _franchisee_report_digest(
+                                store=str(existing_report.get("storeId") or ""),
+                                category=str(existing_report.get("category") or ""),
+                                message=str(existing_report.get("message") or ""),
+                                attachments=list(existing_report.get("attachments") or []),
+                            )
+                    if existing_digest != request_digest:
+                        raise ShellConflict("相同的 Idempotency-Key 不可用於不同的回報內容。")
+                    self._idempotency_cache[(replay_action, subject, idempotency_key)] = existing
+                    replayed = _copy(existing.response)
+                    replayed["idempotentReplay"] = True
+                    return replayed
+
+            report_id = f"FR-{uuid4().hex[:8].upper()}"
+            descriptors: list[dict[str, Any]] = []
+            attachment_blobs: list[tuple[dict[str, Any], bytes]] = []
+            for meta, raw_bytes in decoded_attachments:
+                attachment_id = f"ATT-{uuid4().hex[:12].upper()}"
+                descriptor = {
+                    "id": attachment_id,
+                    "filename": meta["filename"],
+                    "fileType": meta["fileType"],
+                    "sizeBytes": meta["sizeBytes"],
+                    "sha256": meta["sha256"],
+                }
+                descriptors.append(descriptor)
+                attachment_blobs.append((descriptor, raw_bytes))
+
+            record: dict[str, Any] = {
+                "reportId": report_id,
+                "subjectId": subject,
+                "storeId": store,
+                "category": category,
+                "message": body,
+                "status": "received",
+                "createdAt": _now_iso(),
+                "correlationId": correlation_id,
+            }
+            if descriptors:
+                record["attachments"] = deepcopy(descriptors)
+
+            if not self._repo.create_record(FRANCHISEE_REPORTS, report_id, record):
+                raise ShellConflict("report identifier collision; please retry")
+
+            for descriptor, raw_bytes in attachment_blobs:
+                blob_record = {
+                    "reportId": report_id,
+                    "attachmentId": descriptor["id"],
+                    "filename": descriptor["filename"],
+                    "fileType": descriptor["fileType"],
+                    "sizeBytes": descriptor["sizeBytes"],
+                    "sha256": descriptor["sha256"],
+                    "content": raw_bytes,
+                }
+                if not self._repo.save_attachment(report_id, descriptor["id"], blob_record):
+                    raise ShellConflict("attachment identifier collision; please retry")
+
+            audit_metadata: dict[str, Any] = {
                 "reportId": report_id,
                 "category": category,
                 "storeId": record["storeId"],
                 "idempotencyKey": idempotency_key,
                 "correlationId": correlation_id,
-            },
-        )
-        response = {
-            "report": record,
-            "auditEvent": audit,
-            "correlationId": correlation_id,
-            "idempotentReplay": False,
-        }
-        self._remember(
-            replay_action,
-            idempotency_key,
-            response,
-            role_id="franchisee",
-            subject_id=subject,
-        )
+            }
+            if descriptors:
+                audit_metadata["attachments"] = deepcopy(descriptors)
+
+            audit_event_id = str(uuid4())
+            committed_audit = {
+                "id": f"AUD-SHELL-{audit_event_id}",
+                "auditEventId": audit_event_id,
+                "occurredAt": _now_iso(),
+                "actorRoleId": "franchisee",
+                "actorSubjectId": subject,
+                "category": "shell.franchisee",
+                "action": "report",
+                "targetType": "report",
+                "targetId": report_id,
+                "message": f"加盟主 {subject} 回報 {category}",
+                "metadata": _copy(audit_metadata),
+            }
+            self._repo.save_record(AUDIT_EVENTS, audit_event_id, committed_audit)
+
+            response = {
+                "report": _copy(record),
+                "auditEvent": _copy(committed_audit),
+                "correlationId": correlation_id,
+                "idempotentReplay": False,
+            }
+            if idempotency_key:
+                committed_idem = ShellIdempotencyRecord(
+                    action=replay_action,
+                    key=idempotency_key,
+                    response=_copy(response),
+                    actor_role_id="franchisee",
+                    actor_subject_id=subject,
+                    request_digest=request_digest,
+                )
+                self._repo.save_idempotency_record(committed_idem)
+
+        if committed_audit is not None:
+            self._audit_feed.insert(0, committed_audit)
+        if committed_idem is not None and idempotency_key:
+            self._idempotency_cache[(replay_action, subject, idempotency_key)] = committed_idem
         return response
 
     # ------------------------------------------------------------------
@@ -1774,6 +2139,12 @@ __all__ = [
     "ENTRY_POINTS",
     "FRANCHISEE_ACKS",
     "FRANCHISEE_REPORTS",
+    "FRANCHISEE_REPORT_ATTACHMENTS",
+    "FRANCHISEE_REPORT_ATTACHMENT_DESCRIPTOR_FIELDS",
+    "FRANCHISEE_REPORT_ATTACHMENT_FILENAME_MAX_LEN",
+    "FRANCHISEE_REPORT_ATTACHMENT_MAX_BYTES",
+    "FRANCHISEE_REPORT_ATTACHMENT_MAX_COUNT",
+    "FRANCHISEE_REPORT_ATTACHMENT_MIME_TYPES",
     "NOTIFICATION_PREFERENCES",
     "NOTIFICATION_STATES",
     "SETTINGS",

@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+
+ORDERS_BUSINESS_TIMEZONE = ZoneInfo("Asia/Taipei")
 
 
 class SourceKind(StrEnum):
@@ -22,6 +27,9 @@ class SourceKind(StrEnum):
     AI_CONSUMER_KMEANS_V1 = "ai_consumer_kmeans_v1"
     MEMBER = "member"
     DEVICE_LOG = "device_log"
+
+
+REFERENCE_SNAPSHOT_SOURCE_KINDS = frozenset({SourceKind.PLACE, SourceKind.DEVICE})
 
 
 class QuarantineReason(StrEnum):
@@ -61,6 +69,21 @@ class BackfillWindow:
             raise ValueError("Backfill window end must be after start")
         if not self.partition_key.strip():
             raise ValueError("partition_key is required")
+
+    @classmethod
+    def for_orders_business_day(cls, business_date: date) -> BackfillWindow:
+        start = datetime.combine(business_date, time.min, tzinfo=ORDERS_BUSINESS_TIMEZONE)
+        end = datetime.combine(business_date + timedelta(days=1), time.min, tzinfo=ORDERS_BUSINESS_TIMEZONE)
+        return cls(
+            start.astimezone(UTC), end.astimezone(UTC),
+            f"{business_date.isoformat()}@{ORDERS_BUSINESS_TIMEZONE.key}",
+        )
+
+    def with_orders_business_day_key(self) -> BackfillWindow:
+        """Reuse the daily checkpoint only for the exact same physical scope."""
+        business_date = self.start.astimezone(ORDERS_BUSINESS_TIMEZONE).date()
+        daily = self.for_orders_business_day(business_date)
+        return daily if (self.start, self.end) == (daily.start, daily.end) else self
 
 
 @dataclass(frozen=True)
@@ -131,6 +154,9 @@ class ReconciliationResult:
     #: Lineage rows re-projected after a tombstone already removed the entity.
     #: Non-zero means an upstream delete did not stay propagated downstream.
     sink_delete_drift: int = 0
+    #: Qualified canonical membership for PLACE/DEVICE. Only complete clean
+    #: reads may publish this as run evidence.
+    reference_snapshot_ids: tuple[UUID, ...] | None = None
 
     @property
     def reconciled(self) -> bool:

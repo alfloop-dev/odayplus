@@ -81,6 +81,18 @@ locals {
   sa_web_id     = "${local.sa_prefix}-web"
   sa_worker_id  = "${local.sa_prefix}-wkr"
 
+  audit_bucket = "oday-staging-audit-worm-${var.project_id}"
+  audit_prefix = "audit-evidence/releases/${var.release_id}"
+  audit_roles = var.audit_worm == null ? {} : {
+    aw = "roles/storage.objectCreator"
+    ar = var.audit_worm.recovery_get_role
+  }
+  audit_runtime_env = var.audit_worm == null ? {} : {
+    ODP_AUDIT_WORM_SINK_URI                 = "gs://${local.audit_bucket}/${local.audit_prefix}"
+    ODP_AUDIT_WORM_WRITER_SERVICE_ACCOUNT   = google_service_account.staging_audit["aw"].email
+    ODP_AUDIT_WORM_RECOVERY_SERVICE_ACCOUNT = google_service_account.staging_audit["ar"].email
+  }
+
   # Cloud SQL database name max 63 chars: "stg_" (4) + slug (40) + "_" (1) + hash (8) = 53 chars.
   db_slug_clean = replace(local.release_clean, "-", "_")
   db_slug       = substr(local.db_slug_clean, 0, 40)
@@ -185,6 +197,8 @@ resource "terraform_data" "staging_ownership" {
       runtime_service_acct = local.sa_runtime_id
       web_service_acct     = local.sa_web_id
       worker_service_acct  = local.sa_worker_id
+      audit_writer_acct    = var.audit_worm == null ? "" : "${local.sa_prefix}-aw"
+      audit_reader_acct    = var.audit_worm == null ? "" : "${local.sa_prefix}-ar"
       name_prefix          = local.name_prefix
       api_service          = "${local.name_prefix}-api"
       web_service          = "${local.name_prefix}-web"
@@ -208,6 +222,14 @@ resource "terraform_data" "staging_ownership" {
     precondition {
       condition     = timecmp(local.expires_at, timeadd(plantimestamp(), "${var.ttl_hours + 1}h")) <= 0
       error_message = "expires_at exceeds maximum allowed TTL window from the current plan timestamp."
+    }
+    precondition {
+      condition = var.audit_worm == null ? true : (
+        var.release_profile == "full" &&
+        var.audit_worm.foundation_sink_uri == "gs://${local.audit_bucket}/audit-evidence" &&
+        var.audit_worm.recovery_get_role == "projects/${var.project_id}/roles/oday_staging_audit_evidence_get"
+      )
+      error_message = "Audit access requires the Full profile and this project's Staging Foundation audit outputs."
     }
   }
 
@@ -349,6 +371,36 @@ resource "google_service_account" "staging_worker" {
   description  = substr("Ephemeral staging worker identity, TTL ${var.ttl_hours}h. ${local.ownership_description}", 0, 256)
 
   depends_on = [terraform_data.staging_ownership]
+}
+
+resource "google_service_account" "staging_audit" {
+  for_each     = local.audit_roles
+  project      = var.project_id
+  account_id   = "${local.sa_prefix}-${each.key}"
+  display_name = "ODay Plus Staging audit ${each.key} ${local.release_hash}"
+
+  depends_on = [terraform_data.staging_ownership]
+}
+
+# The Foundation owns the retained bucket and get-only role. This release
+# owns only its two principals and prefix-bound access.
+resource "google_storage_bucket_iam_member" "staging_audit_access" {
+  for_each = local.audit_roles
+  bucket   = local.audit_bucket
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.staging_audit[each.key].email}"
+
+  condition {
+    title      = "${local.sa_prefix}-${each.key}"
+    expression = "resource.name.startsWith(${jsonencode("projects/_/buckets/${local.audit_bucket}/objects/${local.audit_prefix}/")})"
+  }
+}
+
+resource "google_service_account_iam_member" "staging_audit_token" {
+  for_each           = local.audit_roles
+  service_account_id = google_service_account.staging_audit[each.key].name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${google_service_account.staging_runtime.email}"
 }
 
 # --- IAM: Runtime -> DB, Secrets, Bucket ---
@@ -849,6 +901,13 @@ resource "google_cloud_run_v2_service" "staging_api" {
         name  = "ODP_DEPLOY_ENV"
         value = "staging"
       }
+      dynamic "env" {
+        for_each = local.audit_runtime_env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
       env {
         name  = "ODP_RELEASE_PROFILE"
         value = var.release_profile
@@ -999,6 +1058,8 @@ resource "google_cloud_run_v2_service" "staging_api" {
   labels = local.resource_labels
 
   depends_on = [
+    google_storage_bucket_iam_member.staging_audit_access,
+    google_service_account_iam_member.staging_audit_token,
     google_project_iam_member.staging_runtime_cloudsql,
     google_secret_manager_secret_iam_member.staging_runtime_db_url,
     google_secret_manager_secret_iam_member.staging_runtime_cursor_key,
@@ -1272,12 +1333,27 @@ resource "google_cloud_run_v2_job" "staging_migration" {
         args    = ["product_ops/deployment/cloud_run_job_entrypoint.py", "migrate"]
 
         env {
+          name  = "ODAY_EXPECTED_DATABASE"
+          value = local.database_name
+        }
+        env {
+          name  = "ODAY_EXPECTED_DB_USER"
+          value = local.database_user
+        }
+        env {
           name  = "ODAY_RELEASE_SHA"
           value = var.candidate_sha
         }
         env {
           name  = "ODP_DEPLOY_ENV"
           value = "staging"
+        }
+        dynamic "env" {
+          for_each = local.audit_runtime_env
+          content {
+            name  = env.key
+            value = env.value
+          }
         }
         env {
           name  = "ODP_RELEASE_PROFILE"
@@ -1340,6 +1416,8 @@ resource "google_cloud_run_v2_job" "staging_migration" {
   # The lifecycle applies this job alone (-target) and runs it before the rest
   # of the release, so everything it needs to reach the database is listed.
   depends_on = [
+    google_storage_bucket_iam_member.staging_audit_access,
+    google_service_account_iam_member.staging_audit_token,
     google_project_iam_member.staging_runtime_cloudsql,
     google_secret_manager_secret_iam_member.staging_runtime_db_url,
     google_secret_manager_secret_version.staging_database_url,
@@ -1388,6 +1466,13 @@ resource "google_cloud_run_v2_job" "staging_worker" {
           name  = "ODP_DEPLOY_ENV"
           value = "staging"
         }
+        dynamic "env" {
+          for_each = local.audit_runtime_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
         env {
           name  = "ODP_RELEASE_PROFILE"
           value = var.release_profile
@@ -1447,6 +1532,8 @@ resource "google_cloud_run_v2_job" "staging_worker" {
   }
 
   depends_on = [
+    google_storage_bucket_iam_member.staging_audit_access,
+    google_service_account_iam_member.staging_audit_token,
     google_project_iam_member.staging_runtime_cloudsql,
     google_secret_manager_secret_iam_member.staging_runtime_db_url,
     google_secret_manager_secret_version.staging_database_url,
@@ -1494,6 +1581,13 @@ resource "google_cloud_run_v2_job" "staging_scheduler" {
           name  = "ODP_DEPLOY_ENV"
           value = "staging"
         }
+        dynamic "env" {
+          for_each = local.audit_runtime_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
         env {
           name  = "ODP_RELEASE_PROFILE"
           value = var.release_profile
@@ -1553,6 +1647,8 @@ resource "google_cloud_run_v2_job" "staging_scheduler" {
   }
 
   depends_on = [
+    google_storage_bucket_iam_member.staging_audit_access,
+    google_service_account_iam_member.staging_audit_token,
     google_project_iam_member.staging_runtime_cloudsql,
     google_secret_manager_secret_iam_member.staging_runtime_db_url,
     google_secret_manager_secret_version.staging_database_url,
@@ -1609,6 +1705,13 @@ resource "google_cloud_run_v2_job" "staging_admin_bootstrap" {
           name  = "ODP_DEPLOY_ENV"
           value = "staging"
         }
+        dynamic "env" {
+          for_each = local.audit_runtime_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
         env {
           name  = "ODP_RELEASE_PROFILE"
           value = var.release_profile
@@ -1656,6 +1759,8 @@ resource "google_cloud_run_v2_job" "staging_admin_bootstrap" {
   }
 
   depends_on = [
+    google_storage_bucket_iam_member.staging_audit_access,
+    google_service_account_iam_member.staging_audit_token,
     google_project_iam_member.staging_runtime_cloudsql,
     google_secret_manager_secret_iam_member.staging_runtime_db_url,
     google_secret_manager_secret_iam_member.staging_runtime_admin_initial,

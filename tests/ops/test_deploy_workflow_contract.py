@@ -875,6 +875,17 @@ def test_staging_lifecycle_invocations_gated_on_staging_environment() -> None:
     create_step = create_steps[0]
     assert create_step.get("if") == "${{ inputs.environment == 'staging' }}"
     create_run = str(create_step.get("run", ""))
+    manifest_arg = '--manifest "${RELEASE_RECEIPT_DIR}/admitted-manifest/RELEASE_MANIFEST.json"'
+    manifest_step = next(
+        step for step in deploy_steps if step.get("name") == "Download the admitted manifest for ephemeral staging"
+    )
+    assert manifest_step.get("if") == "${{ inputs.environment == 'staging' }}"
+    assert manifest_step["with"]["run-id"] == "${{ inputs.manifest_run_id }}"
+    assert manifest_step["with"]["name"] == "runtime-release-manifest-${{ inputs.release_sha }}"
+    assert manifest_step["with"]["path"] == "${{ env.RELEASE_RECEIPT_DIR }}/admitted-manifest"
+    assert deploy_steps.index(manifest_step) < deploy_steps.index(create_step)
+    assert manifest_arg in create_run
+    assert "uv run --frozen python product_ops/deployment/staging_lifecycle.py create" in create_run
     assert "--release-id" in create_run
     assert "--candidate-sha" in create_run
     assert "--manifest-digest" in create_run
@@ -902,6 +913,14 @@ def test_staging_lifecycle_invocations_gated_on_staging_environment() -> None:
     verify_step = verify_steps[0]
     assert verify_step.get("if") == "${{ inputs.environment == 'staging' }}"
     verify_run = str(verify_step.get("run", ""))
+    assert manifest_arg in verify_run
+    assert deploy_steps.index(manifest_step) < deploy_steps.index(verify_step)
+    admission = next(
+        step for step in parsed["jobs"]["admission"]["steps"]
+        if step.get("name") == "Validate supervisor release admission"
+    )
+    assert admission["run"].index("verify_staging_audit_foundation(") < admission["run"].index("check_runtime_admission.py")
+    assert admission["env"]["CANDIDATE_SHA_INPUT"] == "${{ inputs.release_sha }}"
     assert "--release-id" in verify_run
     assert "--candidate-sha" in verify_run
     assert "--manifest-digest" in verify_run
@@ -1006,6 +1025,8 @@ def test_staging_uses_release_scoped_remote_backend_and_persists_recovery_sideca
     parsed = yaml.safe_load((WORKFLOW_DIR / "deploy-dev.yml").read_text(encoding="utf-8"))
     deploy_steps = parsed["jobs"]["deploy"]["steps"]
     create = next(step for step in deploy_steps if "staging_lifecycle.py create" in str(step.get("run", "")))
+    assert '--recovery-bundle-uri "${STAGING_BUNDLE_URI}"' in create["run"]
+    assert '--run-attempt "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"' in create["run"]
     create_run = str(create["run"])
     assert "--terraform-backend-bucket" in create_run
     assert "--terraform-backend-prefix" in create_run

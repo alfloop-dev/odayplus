@@ -24,6 +24,16 @@ export function FranchiseeWorkspace({
   view: ApiResource<ShellFranchiseeResponse>;
 }) {
   const data = view.data;
+  const scope = data?.meta.scope;
+  const scopedSubjectId =
+    data &&
+    scope &&
+    scope.storeId === data.store.id &&
+    typeof scope.subjectId === "string" &&
+    scope.subjectId.trim().length > 0 &&
+    scope.subjectId.trim() !== "franchisee-unknown"
+      ? scope.subjectId.trim()
+      : undefined;
 
   return (
     <>
@@ -121,6 +131,7 @@ export function FranchiseeWorkspace({
               <FranchiseeActions
                 mode="report"
                 storeId={data.store.id}
+                actorSubjectId={scopedSubjectId}
                 categories={data.reportCategories}
               />
               {data.reports.length > 0 ? (
@@ -135,6 +146,14 @@ export function FranchiseeWorkspace({
                         {REPORT_CATEGORY_LABEL[report.category] ?? report.category}
                       </p>
                       <p className={styles.rowMeta}>{report.message}</p>
+                      {report.attachments && report.attachments.length > 0 ? (
+                        <p
+                          className={styles.rowMeta}
+                          data-testid={`franchisee-report-attachments-${report.reportId}`}
+                        >
+                          附件：{report.attachments.map((file) => file.filename).join("、")}
+                        </p>
+                      ) : null}
                       <p className={styles.rowMeta}>
                         {formatStamp(report.createdAt)} ・ 狀態：{report.status}
                       </p>

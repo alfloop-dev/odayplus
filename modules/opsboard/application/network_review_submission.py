@@ -55,7 +55,7 @@ class NetworkReviewSubmissionOwner:
             raise NetworkReviewRoleError('operator module outside actor scope' if module == 'operator_console'
                                          else 'sitescore module outside actor scope')
         repository = c._listing_repository
-        candidate = repository._store.get(repository._CANDIDATES, candidate_id)
+        candidate = repository.get_candidate(candidate_id)
         if candidate is None:
             raise NetworkReviewNotFound('candidate not found')
         listing = repository.get_listing(candidate.listing.listing_id)
@@ -77,7 +77,7 @@ class NetworkReviewSubmissionOwner:
             raise NetworkReviewRoleError('candidate listing outside actor scope')
         return candidate
 
-    def _target(self, candidate: Any, decision_id: str | None):
+    def _target(self, candidate: Any, decision_id: str | None, report_id: str | None = None):
         s = self.service
         candidate_id = candidate.candidate_site.candidate_site_id
         latest = s._sitescore_repository.latest(candidate_id)
@@ -126,8 +126,13 @@ class NetworkReviewSubmissionOwner:
             original = s._sitescore_repository.get_report(report.report_id)
             if original != report:
                 raise NetworkReviewConflict('IMMUTABLE_REPORT_BINDING_CONFLICT')
-            if decision.status in {DecisionStatus.APPROVED, DecisionStatus.REJECTED}:
-                if not operational:
+            selected_newer_after_return = (
+                decision_id is None and pointer == decision.decision_id
+                and decision.status is DecisionStatus.DRAFT and decision.network_action == 'RETURN'
+                and report_id == latest.report_id and report_id != report.report_id
+            )
+            if selected_newer_after_return or decision.status in {DecisionStatus.APPROVED, DecisionStatus.REJECTED}:
+                if not operational and not selected_newer_after_return:
                     raise NetworkReviewConflict('TERMINAL_REVIEW_POLICY_UNRESOLVED')
                 if (type(latest.report_version) is not int or latest.report_version <= report.report_version
                         or latest.report_id == report.report_id):
@@ -135,20 +140,27 @@ class NetworkReviewSubmissionOwner:
                 if any(d.report_id == latest.report_id for d in decisions):
                     raise NetworkReviewConflict('REPORT_ALREADY_HAS_DECISION')
                 try:
-                    s._decision_workflow._validate_previous_round(latest, decision.decision_id, decision.tenant_id)
+                    approved_round_exists = s._decision_workflow._validate_previous_round(
+                        latest, decision.decision_id, decision.tenant_id)
                 except SiteScoreDecisionError as exc:
                     raise NetworkReviewConflict(str(exc)) from exc
+                if operational and not approved_round_exists:
+                    raise NetworkReviewConflict('APPROVED_PREVIOUS_ROUND_REQUIRED')
                 # The CAS target keeps the old pointer/state/digest. Opening
                 # the new round happens only after these are checked again.
                 decision, report = None, latest
-            elif operational:
+            else:
                 previous_id = getattr(decision, 'previous_decision_id', None)
-                if previous_id is None:
+                if previous_id is not None:
+                    try:
+                        approved_round_exists = s._decision_workflow._validate_previous_round(
+                            report, previous_id, decision.tenant_id)
+                    except SiteScoreDecisionError as exc:
+                        raise NetworkReviewConflict(str(exc)) from exc
+                else:
+                    approved_round_exists = False
+                if operational and not approved_round_exists:
                     raise NetworkReviewConflict('APPROVED_PREVIOUS_ROUND_REQUIRED')
-                try:
-                    s._decision_workflow._validate_previous_round(report, previous_id, decision.tenant_id)
-                except SiteScoreDecisionError as exc:
-                    raise NetworkReviewConflict(str(exc)) from exc
         else:
             report = latest
         if (not isinstance(report.report_id, str) or not report.report_id.strip() or isinstance(report.report_version, bool)
@@ -158,11 +170,11 @@ class NetworkReviewSubmissionOwner:
         return decision, report, latest
 
     def context(self, *, candidate_id: str, principal: Any, decision_id: str | None = None,
+                report_id: str | None = None,
                 module: Literal['operator_console', 'sitescore'] = 'operator_console') -> dict[str, Any]:
         candidate = self._candidate(candidate_id, principal, module=module)
-        decision, report, latest = self._target(candidate, decision_id)
-        previous_id = (getattr(decision, 'previous_decision_id', None) if decision is not None else
-                       candidate.review_id if candidate.candidate_site.site_status in {'approved', 'opened'} else None)
+        decision, report, latest = self._target(candidate, decision_id, report_id)
+        previous_id = (getattr(decision, 'previous_decision_id', None) if decision is not None else candidate.review_id)
         previous_ref = None
         if previous_id is not None:
             previous = self.service._decision_repository.get_decision(previous_id)
@@ -224,10 +236,11 @@ class NetworkReviewSubmissionOwner:
         # remote-model authority is acquired by this human submission owner.
         with s._sitescore_repository.report_guard(candidate_id), repository.candidate_guard(candidate_id):
             candidate = self._candidate(candidate_id, principal, module=module)
-            current = self.context(candidate_id=candidate_id, principal=principal, decision_id=target.get('decisionId'), module=module)
+            current = self.context(candidate_id=candidate_id, principal=principal, decision_id=target.get('decisionId'),
+                                   report_id=target.get('expectedReportId'), module=module)
             if current['target'] != target:
                 raise NetworkReviewConflict('SUBMISSION_CONTEXT_CONFLICT')
-            decision, report, _ = self._target(candidate, target.get('decisionId'))
+            decision, report, _ = self._target(candidate, target.get('decisionId'), target.get('expectedReportId'))
             already_pending = decision is not None and decision.status == DecisionStatus.PENDING_REVIEW
             if already_pending:
                 if (submission_summary != getattr(decision, 'submission_summary', None)
@@ -241,8 +254,7 @@ class NetworkReviewSubmissionOwner:
                     if decision is None:
                         decision = s._decision_workflow.open_decision(report, created_by=principal.subject_id,
                             correlation_id=correlation_id or '', tenant_id=principal.tenant_id, verified_creator=True,
-                            previous_decision_id=(candidate.review_id
-                                if candidate.candidate_site.site_status in {'approved', 'opened'} else None))
+                            previous_decision_id=candidate.review_id)
                     decision = s._decision_workflow.submit_for_review(decision.decision_id,
                         submitted_by=principal.subject_id, correlation_id=correlation_id or '',
                         submission_summary=submission_summary, reviewer_group_id=reviewer_group_id, verified_submitter=True)

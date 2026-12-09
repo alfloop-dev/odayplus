@@ -61,6 +61,14 @@ class SiteScoreRecommendation(StrEnum):
     INVESTIGATE = "INVESTIGATE"
 
 
+class SiteScoreFeatureInputError(ValueError):
+    """An input validation error with a stable reason for the score job receipt."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass(frozen=True)
 class Interval:
     """P10/P50/P90 prediction band."""
@@ -1187,7 +1195,10 @@ def to_sitescore_model_row(
         missing.append("feature_snapshot_time")
 
     if missing:
-        raise ValueError("SiteScore v2 model input is missing features: " + ", ".join(missing))
+        raise SiteScoreFeatureInputError(
+            "SITESCORE_FEATURES_MISSING",
+            "SiteScore v2 model input is missing features: " + ", ".join(missing),
+        )
 
     if (
         value.view_version != SITESCORE_FEATURE_VERSION
@@ -1207,8 +1218,9 @@ def to_sitescore_model_row(
             f"SiteScore v2 feature snapshot time {snap_time.isoformat()} is in the future"
         )
     if now - snap_time > SITESCORE_FEATURE_MAX_AGE:
-        raise ValueError(
-            f"SiteScore v2 feature snapshot is stale (snapshot_time={snap_time.isoformat()} exceeds max age {SITESCORE_FEATURE_MAX_AGE})"
+        raise SiteScoreFeatureInputError(
+            "SITESCORE_FEATURE_SNAPSHOT_STALE",
+            f"SiteScore v2 feature snapshot is stale (snapshot_time={snap_time.isoformat()} exceeds max age {SITESCORE_FEATURE_MAX_AGE})",
         )
     if as_of is not None and snap_time.astimezone(UTC) > _parse_datetime(as_of).astimezone(UTC):
         raise ValueError("SiteScore v2 feature snapshot was available after the prediction origin")

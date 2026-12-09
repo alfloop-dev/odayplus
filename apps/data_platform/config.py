@@ -10,6 +10,11 @@ class DataPlaneConfigurationError(RuntimeError):
     """Raised when a production data-plane dependency is missing or unsafe."""
 
 
+def validate_schema_identifier(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.replace("_", "").isalnum() or not value[0].isalpha():
+        raise DataPlaneConfigurationError(f"Invalid {name}: {value!r}")
+
+
 def _required(environment: dict[str, str], name: str) -> str:
     value = environment.get(name, "").strip()
     if not value:
@@ -118,8 +123,7 @@ class DataPlaneConfig:
             ("raw_schema", self.raw_schema),
             ("control_schema", self.control_schema),
         ):
-            if not value.replace("_", "").isalnum() or not value[0].isalpha():
-                raise DataPlaneConfigurationError(f"Invalid {name}: {value!r}")
+            validate_schema_identifier(name, value)
         if not 100 <= self.batch_size <= 20_000:
             raise DataPlaneConfigurationError(
                 "ODP_DATA_BATCH_SIZE must be between 100 and 20000"

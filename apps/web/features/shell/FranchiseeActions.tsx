@@ -11,19 +11,61 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@oday-plus/ui";
+import {
+  readBrowserAttachments,
+  type BrowserAttachmentPayload,
+} from "../operator/attachmentUpload.ts";
 import { newShellIdempotencyKey, shellWrite } from "./shellClient.ts";
 import type { ShellWriteResult } from "./shellClient.ts";
 import type { ShellWriteResponse } from "@oday-plus/openapi-client";
 import { REPORT_CATEGORY_LABEL } from "./vocabulary.ts";
 import styles from "./shell.module.css";
 
+const ALLOWED_ATTACHMENT_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_ATTACHMENT_COUNT = 10;
+const MAX_ATTACHMENT_TOTAL_BYTES = 3 * 1024 * 1024;
+
 type Props = {
   mode: "acknowledge" | "report";
   notificationId?: string;
   acknowledged?: boolean;
   storeId: string;
+  actorSubjectId?: string;
   categories: string[];
 };
+
+function validActorSubject(actorSubjectId?: string): string | undefined {
+  const trimmed = actorSubjectId?.trim();
+  if (!trimmed || trimmed === "franchisee-unknown") return undefined;
+  return trimmed;
+}
+
+function mintReportKey(storeId: string, actorSubjectId?: string): string {
+  return newShellIdempotencyKey(
+    "fr-report",
+    actorSubjectId ? `${storeId}-${actorSubjectId}` : storeId,
+  );
+}
+
+function validateSelectedAttachments(files: readonly File[]): string | null {
+  if (files.length > MAX_ATTACHMENT_COUNT) {
+    return `單筆回報最多可附加 ${MAX_ATTACHMENT_COUNT} 張照片。`;
+  }
+  let totalBytes = 0;
+  for (const file of files) {
+    if (!ALLOWED_ATTACHMENT_TYPES.has(file.type.toLowerCase())) {
+      return "僅支援 JPEG、PNG 或 WebP 格式照片。";
+    }
+    if (!Number.isFinite(file.size) || file.size <= 0) {
+      return `檔案內容不可為空：${file.name}`;
+    }
+    totalBytes += file.size;
+    if (totalBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+      return "單筆回報照片總大小不可超過 3 MiB。";
+    }
+  }
+  return null;
+}
 
 export function FranchiseeActions(props: Props) {
   return props.mode === "acknowledge" ? (
@@ -32,7 +74,10 @@ export function FranchiseeActions(props: Props) {
       {...props}
     />
   ) : (
-    <ReportAction key={props.storeId} {...props} />
+    <ReportAction
+      key={`${props.storeId}:${props.actorSubjectId ?? ""}`}
+      {...props}
+    />
   );
 }
 
@@ -99,18 +144,27 @@ function AcknowledgeAction({ notificationId, acknowledged, storeId }: Props) {
   );
 }
 
-function ReportAction({ storeId, categories }: Props) {
+function ReportAction({ storeId, actorSubjectId, categories }: Props) {
   const router = useRouter();
+  const validActorId = validActorSubject(actorSubjectId);
   const [category, setCategory] = useState(categories[0] ?? "other");
   const [message, setMessage] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ShellWriteResult<ShellWriteResponse> | null>(null);
   const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const draftRevisionRef = useRef(0);
   const submittedRevisionRef = useRef<number | null>(null);
+  const frozenAttachmentsRef = useRef<{
+    revision: number;
+    payloads: BrowserAttachmentPayload[];
+  } | null>(null);
   const idempotencyKeyRef = useRef("");
   if (idempotencyKeyRef.current === "") {
-    idempotencyKeyRef.current = newShellIdempotencyKey("fr-report", storeId);
+    idempotencyKeyRef.current = mintReportKey(storeId, validActorId);
   }
 
   useEffect(() => {
@@ -122,8 +176,9 @@ function ReportAction({ storeId, categories }: Props) {
 
   function recordDraftEdit() {
     draftRevisionRef.current += 1;
+    frozenAttachmentsRef.current = null;
     if (submittedRevisionRef.current !== null) {
-      idempotencyKeyRef.current = newShellIdempotencyKey("fr-report", storeId);
+      idempotencyKeyRef.current = mintReportKey(storeId, validActorId);
       submittedRevisionRef.current = null;
     }
   }
@@ -138,17 +193,89 @@ function ReportAction({ storeId, categories }: Props) {
     setMessage(nextMessage);
   }
 
+  function handleAttachmentsChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const selected = Array.from(event.target.files ?? []);
+    recordDraftEdit();
+    if (selected.length === 0) {
+      setFiles([]);
+      setAttachmentError(null);
+      return;
+    }
+    const validationError = validateSelectedAttachments(selected);
+    if (validationError) {
+      setFiles([]);
+      setAttachmentError(validationError);
+      event.target.value = "";
+      return;
+    }
+    setAttachmentError(null);
+    setFiles(selected);
+  }
+
+  function handleClearAttachments() {
+    recordDraftEdit();
+    setFiles([]);
+    setAttachmentError(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }
+
   async function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (busy || message.trim().length === 0) return;
+    if (busyRef.current || message.trim().length === 0) return;
+
     const submittedStoreId = storeId;
+    const submittedActorId = validActorId;
     const submittedCategory = category;
     const submittedMessage = message;
+    const submittedFiles = [...files];
     const submittedRevision = draftRevisionRef.current;
     const submittedKey = idempotencyKeyRef.current;
-    submittedRevisionRef.current = submittedRevision;
 
+    if (submittedFiles.length > 0) {
+      if (!submittedActorId) {
+        setAttachmentError("無法確認目前登入帳號，請重新整理後再附上照片。");
+        return;
+      }
+      const validationError = validateSelectedAttachments(submittedFiles);
+      if (validationError) {
+        setAttachmentError(validationError);
+        return;
+      }
+    }
+
+    busyRef.current = true;
     setBusy(true);
+    setAttachmentError(null);
+
+    let encodedAttachments: BrowserAttachmentPayload[] = [];
+    if (submittedFiles.length > 0) {
+      if (frozenAttachmentsRef.current?.revision === submittedRevision) {
+        encodedAttachments = frozenAttachmentsRef.current.payloads;
+      } else {
+        try {
+          encodedAttachments = await readBrowserAttachments(submittedFiles);
+        } catch (error) {
+          if (!mountedRef.current) return;
+          busyRef.current = false;
+          setBusy(false);
+          setAttachmentError(
+            error instanceof Error ? error.message : "無法讀取所選照片，請重新選擇。",
+          );
+          return;
+        }
+        if (!mountedRef.current) return;
+        if (draftRevisionRef.current === submittedRevision) {
+          frozenAttachmentsRef.current = {
+            revision: submittedRevision,
+            payloads: encodedAttachments,
+          };
+        }
+      }
+    }
+
+    submittedRevisionRef.current = submittedRevision;
     const outcome = await shellWrite<ShellWriteResponse>(
       null,
       (client, options) =>
@@ -157,20 +284,33 @@ function ReportAction({ storeId, categories }: Props) {
             category: submittedCategory,
             message: submittedMessage,
             storeId: submittedStoreId,
+            ...(encodedAttachments.length > 0 ? { attachments: encodedAttachments } : {}),
           },
-          options,
+          {
+            ...options,
+            ...(encodedAttachments.length > 0 && submittedActorId
+              ? { ifActorMatch: submittedActorId }
+              : {}),
+          },
         ),
       submittedKey,
     );
     if (!mountedRef.current) return;
+    busyRef.current = false;
     setResult(outcome);
     setBusy(false);
     if (outcome.ok) {
       if (draftRevisionRef.current === submittedRevision) {
         setMessage("");
+        setFiles([]);
+        setAttachmentError(null);
+        frozenAttachmentsRef.current = null;
+        if (fileInputRef.current) {
+          fileInputRef.current.value = "";
+        }
         // Each report is a distinct submission — a fresh key, or the second
         // report of the day would replay the first.
-        idempotencyKeyRef.current = newShellIdempotencyKey("fr-report", submittedStoreId);
+        idempotencyKeyRef.current = mintReportKey(submittedStoreId, validActorId);
         submittedRevisionRef.current = null;
       }
       router.refresh();
@@ -204,6 +344,46 @@ function ReportAction({ storeId, categories }: Props) {
           data-testid="franchisee-report-message"
           placeholder="請簡述現場狀況"
         />
+      </div>
+      <div className={styles.field}>
+        <label htmlFor="report-attachments">現場照片（選填，JPEG/PNG/WebP，最多 10 張、合計 3 MiB）</label>
+        <input
+          ref={fileInputRef}
+          id="report-attachments"
+          type="file"
+          multiple
+          accept="image/jpeg,image/png,image/webp"
+          onChange={handleAttachmentsChange}
+          data-testid="franchisee-report-attachments"
+        />
+        {files.length > 0 ? (
+          <div data-testid="franchisee-report-selected-attachments">
+            <ul className={styles.list}>
+              {files.map((file, index) => (
+                <li key={`${file.name}-${file.size}-${index}`} className={styles.rowMeta}>
+                  {file.name}
+                </li>
+              ))}
+            </ul>
+            <Button
+              type="button"
+              onClick={handleClearAttachments}
+              disabled={busy}
+              data-testid="franchisee-report-clear-attachments"
+            >
+              清除照片
+            </Button>
+          </div>
+        ) : null}
+        {attachmentError ? (
+          <p
+            className={styles.formNote}
+            role="alert"
+            data-testid="franchisee-report-attachment-error"
+          >
+            {attachmentError}
+          </p>
+        ) : null}
       </div>
       {result ? (
         <p

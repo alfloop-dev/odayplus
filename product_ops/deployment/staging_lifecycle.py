@@ -47,6 +47,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from product_ops.deployment.release_manifest import (  # noqa: E402
+    ALEMBIC_REVISION_PATTERN,
+    load_manifest,
+    manifest_release_profile,
+)
+from product_ops.deployment.staging_snapshot import (  # noqa: E402
+    staging_snapshot_uri_error,
+    valid_staging_snapshot_counts,
+    validate_staging_snapshot_sql,
+)
+
 # --- Validation Regex Patterns ---
 
 RELEASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
@@ -75,6 +90,7 @@ DEFAULT_EPHEMERAL_MODULE_DIR = Path("infra/terraform/modules/ephemeral_staging")
 # Applied and executed on its own before the rest of the release; see
 # make_terraform_creation_executor.
 STAGING_MIGRATION_JOB_ADDRESS = "google_cloud_run_v2_job.staging_migration"
+STAGING_SQL_BUCKET_ACCESS_ADDRESS = "google_storage_bucket_iam_member.staging_sql_backup_drill"
 STAGING_MIGRATION_EXECUTE_ATTEMPTS = 3
 STAGING_MIGRATION_RETRY_SECONDS = 60.0
 LIFECYCLE_STATE_VERSION = 1
@@ -151,6 +167,7 @@ IMMUTABLE_RELEASE_IDENTITY_FIELDS: tuple[str, ...] = (
 # ODP_RELEASE_PROFILE at all, so every staging runtime defaulted to ``full`` and
 # claimed model readiness whatever manifest it was rehearsing.
 STAGING_RELEASE_PROFILES: tuple[str, ...] = ("full", "core-ops")
+STAGING_AUDIT_RECOVERY_ROLE_ENV = "ODP_STAGING_AUDIT_RECOVERY_OBJECT_GET_ROLE"
 #: Profiles that claim production model readiness (as in the live E2E gate).
 MODEL_READINESS_CLAIMING_PROFILES: frozenset[str] = frozenset({"full"})
 #: The canonical live E2E gate. Staging reuses its model assertions verbatim
@@ -372,6 +389,104 @@ def _live_e2e_gate() -> Any:
     return _live_e2e_gate_module
 
 
+def staging_audit_worm_inputs(
+    release_profile: str, project_id: str, sink_uri: str, recovery_get_role: str,
+) -> dict[str, str] | None:
+    """Bind Full Staging to the existing Foundation's audit outputs."""
+    if release_profile != "full":
+        return None
+    if (
+        not PROJECT_ID_PATTERN.fullmatch(project_id)
+        or sink_uri != f"gs://oday-staging-audit-worm-{project_id}/audit-evidence"
+        or recovery_get_role != f"projects/{project_id}/roles/oday_staging_audit_evidence_get"
+    ):
+        raise ValueError("Full Staging requires its protected Foundation audit sink and get-only role")
+    return {"foundation_sink_uri": sink_uri, "recovery_get_role": recovery_get_role}
+
+
+def verify_staging_audit_foundation(
+    binding: Mapping[str, str], *, project_id: str, region: str, kms_key_id: str,
+) -> None:
+    """Verify the exact shared bucket and the original get-only role before Terraform can grant access."""
+    from shared.infrastructure.object_store.client import parse_gs_uri
+
+    bucket_name, _ = parse_gs_uri(binding["foundation_sink_uri"])
+    role_name = binding["recovery_get_role"]
+    try:
+        project = _live_gcloud_json(["projects", "describe", project_id], what="Staging project")
+        bucket = _live_gcloud_json(
+            ["storage", "buckets", "describe", f"gs://{bucket_name}", "--raw"],
+            what="Staging audit bucket",
+        )
+        role = _live_gcloud_json(
+            ["iam", "roles", "describe", role_name.rsplit("/", 1)[-1], f"--project={project_id}"],
+            what="Staging audit recovery role",
+        )
+        access = bucket["iamConfiguration"]
+        if (
+            project["projectId"] != project_id or not project["projectNumber"]
+            or str(bucket["projectNumber"]) != str(project["projectNumber"])
+            or bucket["name"] != bucket_name
+            or bucket["location"].lower() != region
+            or access["uniformBucketLevelAccess"]["enabled"] is not True
+            or access["publicAccessPrevention"] != "enforced"
+            or bucket["versioning"]["enabled"] is not True
+            or not kms_key_id or bucket["encryption"]["defaultKmsKeyName"] != kms_key_id
+            or int(bucket["retentionPolicy"]["retentionPeriod"]) < 31536000
+            or role["name"] != role_name or role.get("deleted") is True
+            or role.get("stage") == "DISABLED"
+            or role["includedPermissions"] != ["storage.objects.get"]
+        ):
+            raise ValueError("Staging Foundation audit policy differs from its contract")
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.TimeoutExpired):
+        raise RuntimeError("Could not verify the Full Staging Foundation audit bucket and get-only role") from None
+
+
+def _staging_audit_runtime_env(release_id: str, project_id: str) -> dict[str, str]:
+    names = get_ephemeral_resource_names(release_id, project_id)
+    return {
+        "ODP_AUDIT_WORM_SINK_URI": f"gs://oday-staging-audit-worm-{project_id}/audit-evidence/releases/{release_id}",
+        "ODP_AUDIT_WORM_WRITER_SERVICE_ACCOUNT": f"{names['sa_audit_writer']}@{project_id}.iam.gserviceaccount.com",
+        "ODP_AUDIT_WORM_RECOVERY_SERVICE_ACCOUNT": f"{names['sa_audit_reader']}@{project_id}.iam.gserviceaccount.com",
+    }
+
+
+def staging_audit_worm_readback_verified(
+    readback: Any, *, release_id: str, staging_runtime_sa: Any,
+) -> bool:
+    """Match the recorded settings to the release's established Staging identity."""
+    if not isinstance(readback, Mapping) or not isinstance(staging_runtime_sa, str):
+        return False
+    account, separator, domain = staging_runtime_sa.partition("@")
+    suffix = ".iam.gserviceaccount.com"
+    project_id = domain.removesuffix(suffix)
+    if not separator or not domain.endswith(suffix) or not PROJECT_ID_PATTERN.fullmatch(project_id):
+        return False
+    if account != get_ephemeral_resource_names(release_id, project_id)["sa_runtime"]:
+        return False
+    return readback == _staging_audit_runtime_env(release_id, project_id)
+
+
+def _verify_live_staging_audit_env(payload: Mapping[str, Any], expected: Mapping[str, str]) -> None:
+    env = _live_cloud_run_field(
+        payload,
+        (
+            ("spec", "template", "containers", 0, "env"),
+            ("spec", "template", "spec", "containers", 0, "env"),
+            ("spec", "template", "spec", "template", "spec", "containers", 0, "env"),
+            ("template", "containers", 0, "env"),
+            ("template", "template", "containers", 0, "env"),
+        ),
+        field_name="Staging audit environment",
+        value_type=list,
+    )
+    matches = [(item.get("name"), item.get("value")) for item in env
+               if isinstance(item, Mapping) and item.get("name") in expected]
+    if len(matches) != len(expected) or dict(matches) != expected:
+        raise RuntimeError("Live Staging audit sink and identities do not match the release handoff")
+
+
+
 def staging_release_profile_errors(
     payload: Mapping[str, Any], *, expected_profile: str
 ) -> list[str]:
@@ -545,6 +660,7 @@ class StagingConfig:
     # The admitted manifest's release profile; written into the runtime env so
     # the staging runtime reports the scope it is actually rehearsing.
     release_profile: str = "full"
+    audit_worm: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -765,6 +881,8 @@ def get_ephemeral_resource_names(
         "sa_runtime": f"{sa_prefix}-rt",
         "sa_web": f"{sa_prefix}-web",
         "sa_worker": f"{sa_prefix}-wkr",
+        "sa_audit_writer": f"{sa_prefix}-aw",
+        "sa_audit_reader": f"{sa_prefix}-ar",
         "database_name": f"stg_{db_slug}_{rel_hash}",
         "database_user": f"stg_{db_user_slug}_{rel_hash}_app",
         "bucket_name": bucket_name,
@@ -861,6 +979,16 @@ def validate_staging_config(config: StagingConfig, now: datetime | None = None) 
             f"Invalid release_profile: {config.release_profile!r}. Staging runs only "
             f"{list(STAGING_RELEASE_PROFILES)}."
         )
+    if config.audit_worm is not None:
+        try:
+            expected_audit_worm = staging_audit_worm_inputs(
+                config.release_profile, config.project_id, config.audit_worm.get("foundation_sink_uri", ""),
+                config.audit_worm.get("recovery_get_role", ""),
+            )
+            if config.audit_worm != expected_audit_worm:
+                errors.append("Staging audit inputs must match the Full Foundation binding.")
+        except ValueError as exc:
+            errors.append(str(exc))
 
     if not SHA256_DIGEST_PATTERN.fullmatch(config.manifest_digest):
         errors.append(
@@ -985,6 +1113,8 @@ def generate_tfvars(
         tfvars["restore_rehearsal_ab_service_account_emails"] = list(
             config.restore_rehearsal_ab_service_account_emails
         )
+    if config.audit_worm is not None:
+        tfvars["audit_worm"] = config.audit_worm
     # Always the governed staging console origin (ODP_WEB_BASE_URL); there is
     # no per-run or environment override and no Cloud Run URL fallback.
     tfvars["web_base_url"] = STAGING_WEB_PUBLIC_ORIGIN
@@ -1096,32 +1226,20 @@ def plan_staging_resources(
             created_at=created_iso,
             expires_at=expires_iso,
         ),
-        StagingResource(
-            resource_type="google_service_account",
-            resource_name=names["sa_runtime"],
-            resource_id=f"projects/{config.project_id}/serviceAccounts/{names['sa_runtime']}@{config.project_id}.iam.gserviceaccount.com",
-            release_id=config.release_id,
-            labels=labels,
-            created_at=created_iso,
-            expires_at=expires_iso,
-        ),
-        StagingResource(
-            resource_type="google_service_account",
-            resource_name=names["sa_web"],
-            resource_id=f"projects/{config.project_id}/serviceAccounts/{names['sa_web']}@{config.project_id}.iam.gserviceaccount.com",
-            release_id=config.release_id,
-            labels=labels,
-            created_at=created_iso,
-            expires_at=expires_iso,
-        ),
-        StagingResource(
-            resource_type="google_service_account",
-            resource_name=names["sa_worker"],
-            resource_id=f"projects/{config.project_id}/serviceAccounts/{names['sa_worker']}@{config.project_id}.iam.gserviceaccount.com",
-            release_id=config.release_id,
-            labels=labels,
-            created_at=created_iso,
-            expires_at=expires_iso,
+        *(
+            StagingResource(
+                resource_type="google_service_account",
+                resource_name=names[key],
+                resource_id=f"projects/{config.project_id}/serviceAccounts/{names[key]}@{config.project_id}.iam.gserviceaccount.com",
+                release_id=config.release_id,
+                labels=labels,
+                created_at=created_iso,
+                expires_at=expires_iso,
+            )
+            for key in (
+                "sa_runtime", "sa_web", "sa_worker",
+                *(("sa_audit_writer", "sa_audit_reader") if config.audit_worm is not None else ()),
+            )
         ),
         StagingResource(
             resource_type="google_pubsub_topic",
@@ -1304,6 +1422,7 @@ def _write_lifecycle_state(
     status: str,
     identity: Mapping[str, Any] | None = None,
     outputs: Mapping[str, Any] | None = None,
+    snapshot_import: Mapping[str, Any] | None = None,
 ) -> Path:
     """Persist a secret-free, release-scoped state-machine checkpoint."""
 
@@ -1340,7 +1459,19 @@ def _write_lifecycle_state(
         # the complete output object because endpoint/job/identity authority is
         # needed by the next lifecycle stage; outputs contain no secret values.
         payload["outputs"] = dict(outputs)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if snapshot_import is not None:
+        payload["snapshot_import"] = dict(snapshot_import)
+    # An interrupted import checkpoint must remain entirely readable.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+        try:
+            json.dump(payload, temporary, indent=2, sort_keys=True)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
     return path
 
 
@@ -1352,6 +1483,38 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError, TypeError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def _load_admitted_staging_manifest(
+    path: Path | None,
+    *,
+    release_id: str,
+    candidate_sha: str,
+    manifest_digest: str,
+    release_profile: str,
+    dry_run: bool,
+    action: str,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    requires_manifest = not dry_run and release_profile == "full"
+    if path is None:
+        if requires_manifest:
+            return None, [f"Full staging {action} requires its admitted manifest."]
+        return None, []
+
+    manifest, errors = load_manifest(
+        path, expected_candidate_sha=candidate_sha, expected_digest=manifest_digest,
+    )
+    if errors or manifest is None:
+        return None, [f"Admitted manifest: {error}" for error in errors]
+    if manifest.get("release_id") != release_id:
+        return None, ["Admitted manifest release_id does not match the staging release_id."]
+    if manifest_release_profile(manifest) != release_profile:
+        return None, ["Admitted manifest profile does not match the staging release profile."]
+    # New Full provisioning consumes the frozen snapshot. Verification also
+    # examines already-created sources-off releases and their provider proof.
+    if action == "creation" and requires_manifest and not manifest.get("data_snapshot"):
+        return None, ["Full staging requires a frozen snapshot in the admitted manifest."]
+    return manifest, []
 
 
 def _terraform_output_values(
@@ -1528,6 +1691,10 @@ def validate_staging_outputs(
 
     if str(outputs.get("release_id", "")).strip() != release_id:
         errors.append("Terraform release_id output does not match the immutable release handoff.")
+    if outputs.get("staging_audit_worm") and outputs["staging_audit_worm"] != _staging_audit_runtime_env(
+        release_id, project_id,
+    ):
+        errors.append("Terraform audit sink and identities must be scoped to this release.")
     for name in ("created_at", "expires_at"):
         value = str(outputs.get(name, "")).strip()
         if value:
@@ -1818,6 +1985,8 @@ def validate_immutable_release_identity(
                         f"Existing release state for {config.release_id!r} has project_id {prev_project!r}; "
                         f"rerun with project_id {config.project_id.strip()!r} is rejected."
                     )
+                if prev_vars.get("audit_worm") != config.audit_worm:
+                    errors.append("Existing release state has a different immutable audit sink binding.")
 
                 # Compare the resolved tenant, not the raw input: a rerun that
                 # supplies an explicit tenant after a release was created with the
@@ -1962,6 +2131,9 @@ def make_terraform_creation_executor(
     backend_bucket: str = "",
     backend_prefix: str = "",
     gcloud_bin: str = "gcloud",
+    admitted_snapshot: Mapping[str, Any] | None = None,
+    recovery_bundle_uri: str = "",
+    run_attempt: str = "",
 ) -> Callable[[StagingConfig, Sequence[StagingResource]], Mapping[str, Any]]:
     """Build the live create executor used by the CLI.
 
@@ -1986,8 +2158,19 @@ def make_terraform_creation_executor(
             raise RuntimeError(f"Terraform module directory does not exist: {module_path}")
         if not resources:
             raise RuntimeError("Terraform create received an empty resource plan")
+        if admitted_snapshot is not None and config.region != "asia-east1":
+            raise ReleaseIdentityConflict("Staging snapshot import must preserve the Taiwan residency scope")
+        if admitted_snapshot is not None and not config.cloud_sql_service_account_email:
+            raise ReleaseIdentityConflict("Staging snapshot import requires the protected Cloud SQL bucket access binding")
         if remote_backend:
             _validate_backend_prefix_for_release(backend_prefix, config.release_id)
+        if remote_backend and admitted_snapshot is not None:
+            try:
+                _validate_recovery_bundle_location(config.release_id, recovery_bundle_uri, run_attempt)
+            except ValueError as exc:
+                raise ReleaseIdentityConflict(str(exc)) from exc
+            if recovery_bundle_uri.split("/", 3)[2] == backend_bucket:
+                raise ReleaseIdentityConflict("Snapshot checkpoint recovery must stay outside the Terraform state bucket")
 
         # A GCS backend is the recovery authority. Initialize and inspect it
         # before writing local sidecars: a fresh runner must never overwrite an
@@ -2013,6 +2196,7 @@ def make_terraform_creation_executor(
         state_path_root.mkdir(parents=True, exist_ok=True)
         state_path, tfvars_path, inventory_path = _terraform_state_paths(config.release_id, state_path_root)
         lifecycle_path = _lifecycle_state_path(config.release_id, state_path_root)
+        local_sidecars = (tfvars_path, inventory_path, lifecycle_path)
         if remote_backend:
             try:
                 remote_state = _terraform_state_pull(
@@ -2026,7 +2210,14 @@ def make_terraform_creation_executor(
                     f"{UNVERIFIABLE_STATE_PREFIX}: durable Terraform state could not be read "
                     f"({exc}). Restore backend access before retrying."
                 ) from exc
-            local_sidecars = (tfvars_path, inventory_path, lifecycle_path)
+            if (
+                remote_state is not None and admitted_snapshot is not None
+                and not any(path.exists() for path in local_sidecars)
+            ):
+                _recover_snapshot_import_checkpoint(
+                    config, snapshot=admitted_snapshot, sidecars=local_sidecars,
+                    bundle_uri=recovery_bundle_uri, run_attempt=run_attempt, gcloud_bin=gcloud_bin,
+                )
             if remote_state is not None and not all(path.is_file() for path in local_sidecars):
                 raise ReleaseStateUnverifiable(
                     f"Existing release state conflict for {config.release_id!r}: "
@@ -2054,6 +2245,14 @@ def make_terraform_creation_executor(
                     "release-scoped durable Terraform state is absent. The evidence is preserved "
                     "and must be inspected before a new apply."
                 )
+        lifecycle_state = _read_json_object(lifecycle_path) if lifecycle_path.is_file() else None
+        if lifecycle_path.is_file() and (
+            lifecycle_state is None or lifecycle_state.get("release_id") != config.release_id
+        ):
+            raise ReleaseStateUnverifiable("Existing lifecycle checkpoint is invalid for this release")
+        prior_import = (lifecycle_state or {}).get("snapshot_import")
+        if prior_import is not None and (admitted_snapshot is None or not isinstance(prior_import, Mapping)):
+            raise ReleaseStateUnverifiable("Existing snapshot import checkpoint requires the same admitted snapshot")
 
         # Validate immutable release identity against existing state BEFORE any write or apply
         identity_errors = validate_immutable_release_identity(config, state_path_root)
@@ -2065,6 +2264,10 @@ def make_terraform_creation_executor(
             if any(err.startswith(UNVERIFIABLE_STATE_PREFIX) for err in identity_errors):
                 raise ReleaseStateUnverifiable(message)
             raise ReleaseIdentityConflict(message)
+        if prior_import is not None and prior_import.get("status") not in ("submitting", "submitted", "imported"):
+            raise ReleaseStateUnverifiable("Staging snapshot copy or submit outcome is unknown. Inspect the existing operation before retry")
+        if admitted_snapshot is not None and prior_import is None and (remote_state is not None or state_path.is_file()):
+            raise ReleaseStateUnverifiable("Existing release has no verified snapshot import checkpoint")
 
         # Preserve existing authoritative created_at if already provisioned
         created_at = config.created_at or resources[0].created_at
@@ -2136,6 +2339,8 @@ def make_terraform_creation_executor(
             state_path_root,
             status="creating",
             identity=generate_tfvars(apply_config),
+            outputs=(lifecycle_state or {}).get("outputs") if prior_import is not None else None,
+            snapshot_import=prior_import,
         )
 
         if initialize and not initialized:
@@ -2152,18 +2357,21 @@ def make_terraform_creation_executor(
         ]
         if not remote_backend:
             apply_arguments.insert(3, f"-state={state_path}")
-        _run_terraform(
-            module_dir=module_path,
-            terraform_bin=terraform_bin,
-            arguments=[*apply_arguments, f"-target={STAGING_MIGRATION_JOB_ADDRESS}"],
-        )
+        if prior_import is None:
+            snapshot_targets = [f"-target={STAGING_SQL_BUCKET_ACCESS_ADDRESS}"] if admitted_snapshot is not None else []
+            _run_terraform(
+                module_dir=module_path,
+                terraform_bin=terraform_bin,
+                arguments=[*apply_arguments, f"-target={STAGING_MIGRATION_JOB_ADDRESS}", *snapshot_targets],
+            )
         migration_job = get_ephemeral_resource_names(
             apply_config.release_id, apply_config.project_id, tenant_id=apply_config.tenant_id
         )["cloud_run_migration_job"]
         # The runtime SA's Cloud SQL and secret grants were created seconds
         # ago and take a minute or two to propagate; the migration is
         # idempotent (alembic upgrade head), so a refused connection is retried.
-        for attempt in range(1, STAGING_MIGRATION_EXECUTE_ATTEMPTS + 1):
+        migration_attempts = 0 if prior_import is not None else STAGING_MIGRATION_EXECUTE_ATTEMPTS
+        for attempt in range(1, migration_attempts + 1):
             try:
                 _live_gcloud(
                     [
@@ -2184,6 +2392,42 @@ def make_terraform_creation_executor(
                 if attempt == STAGING_MIGRATION_EXECUTE_ATTEMPTS:
                     raise
                 time.sleep(STAGING_MIGRATION_RETRY_SECONDS)
+        snapshot_import = None
+        if admitted_snapshot is not None:
+            partial_outputs = _terraform_output_values(
+                module_dir=module_path, terraform_bin=terraform_bin,
+                state_path=None if remote_backend else state_path,
+            )
+            target = _staging_snapshot_target(apply_config, partial_outputs)
+
+            def save_snapshot_import(checkpoint: Mapping[str, Any]) -> None:
+                bound_checkpoint = dict(checkpoint)
+                if recovery_bundle_uri:
+                    bound_checkpoint["recovery"] = {
+                        "run_attempt": run_attempt,
+                        "tfvars_sha256": hashlib.sha256(tfvars_path.read_bytes()).hexdigest(),
+                        "inventory_sha256": hashlib.sha256(inventory_path.read_bytes()).hexdigest(),
+                    }
+                _write_lifecycle_state(
+                    apply_config.release_id, state_path_root, status="creating",
+                    identity=generate_tfvars(apply_config), outputs=target, snapshot_import=bound_checkpoint,
+                )
+                if recovery_bundle_uri:
+                    phase = _snapshot_import_phase(bound_checkpoint)
+                    name = f"snapshot-import-{run_attempt}-{phase}-{lifecycle_path.name}"
+                    try:
+                        _persist_recovery_sidecars(
+                            recovery_bundle_uri,
+                            {tfvars_path.name: tfvars_path, inventory_path.name: inventory_path, name: lifecycle_path},
+                            gcloud_bin=gcloud_bin,
+                        )
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                        raise ReleaseStateUnverifiable("Snapshot import recovery checkpoint could not be persisted") from exc
+
+            snapshot_import = _import_staging_snapshot(
+                apply_config, snapshot=admitted_snapshot, target=target, prior=prior_import,
+                save_checkpoint=save_snapshot_import, gcloud_bin=gcloud_bin,
+            )
         _run_terraform(
             module_dir=module_path,
             terraform_bin=terraform_bin,
@@ -2205,6 +2449,8 @@ def make_terraform_creation_executor(
                 worker_image=apply_config.worker_image,
                 scheduler_image=apply_config.scheduler_image,
             )
+            if apply_config.audit_worm and not outputs.get("staging_audit_worm"):
+                output_errors.append("Terraform did not return the admitted Full Staging audit binding.")
             if output_errors:
                 raise RuntimeError("Invalid Terraform staging output handoff: " + "; ".join(output_errors))
             output_path = outputs_path.expanduser().resolve()
@@ -2217,6 +2463,7 @@ def make_terraform_creation_executor(
             status="created",
             identity=generate_tfvars(apply_config),
             outputs=outputs or None,
+            snapshot_import=snapshot_import,
         )
         return {"success": True, "outputs": outputs}
 
@@ -2261,6 +2508,15 @@ def make_terraform_deletion_executor(
 
         if not module_path.is_dir():
             raise RuntimeError(f"Terraform module directory does not exist: {module_path}")
+        marker_path = _lifecycle_state_path(release_id, state_path_root)
+        marker = _read_json_object(marker_path) if marker_path.is_file() else None
+        if marker_path.is_file() and (marker is None or marker.get("release_id") != release_id):
+            raise ReleaseStateUnverifiable("Existing lifecycle checkpoint is invalid for release cleanup")
+        snapshot_import = (marker or {}).get("snapshot_import")
+        if snapshot_import is not None and (
+            not isinstance(snapshot_import, Mapping) or snapshot_import.get("hold_released") is not True
+        ):
+            raise ReleaseStateUnverifiable("Snapshot import must be reconciled before destroying this release")
         if remote_backend:
             _validate_backend_prefix_for_release(backend_prefix, release_id)
         if not state_path.is_file() or not tfvars_path.is_file():
@@ -2936,6 +3192,138 @@ def _live_gcloud(
     return process.stdout.strip() if capture_output else ""
 
 
+def _validate_recovery_bundle_location(release_id: str, bundle_uri: str, run_attempt: str) -> None:
+    if not RELEASE_ID_PATTERN.fullmatch(release_id) or not re.fullmatch(
+        rf"gs://[a-z0-9._-]+/oday-plus/ephemeral-staging/{re.escape(release_id)}/bundle", bundle_uri
+    ):
+        raise ValueError("Recovery bundle location is not bound to the release.")
+    if not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run_attempt):
+        raise ValueError("Invalid recovery run attempt.")
+
+
+def _read_recovery_sidecar(uri: str, *, gcloud_bin: str = "gcloud") -> tuple[bytes, str]:
+    generation = _live_gcloud(
+        ["storage", "objects", "describe", uri, "--format=value(generation)"],
+        gcloud_bin=gcloud_bin, timeout=60, capture_output=True,
+    )
+    if not re.fullmatch(r"[1-9][0-9]*", generation):
+        raise RuntimeError("Recovery sidecar has no valid object generation.")
+    readback = subprocess.run(
+        [gcloud_bin, "storage", "cat", f"{uri}#{generation}"],
+        check=False, capture_output=True, timeout=120,
+    )
+    if readback.returncode != 0:
+        raise RuntimeError("Recovery sidecar could not be read by generation.")
+    return readback.stdout, generation
+
+
+def _persist_recovery_sidecars(
+    bundle_uri: str, sidecars: Mapping[str, Path], *, gcloud_bin: str = "gcloud",
+) -> list[dict[str, Any]]:
+    objects = []
+    for name, file in sidecars.items():
+        uri = f"{bundle_uri}/{name}"
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        _live_gcloud(["storage", "cp", "--no-clobber", str(file), uri], gcloud_bin=gcloud_bin, timeout=120)
+        stored, generation = _read_recovery_sidecar(uri, gcloud_bin=gcloud_bin)
+        if hashlib.sha256(stored).hexdigest() != digest:
+            raise RuntimeError(f"Recovery sidecar {name} failed SHA-256 readback.")
+        objects.append({
+            "object_uri": uri,
+            "generation": generation,
+            "content_sha256": digest,
+            "size_bytes": len(stored),
+            "verified_at": format_timestamp(datetime.now(UTC)),
+        })
+    return objects
+
+
+_SNAPSHOT_IMPORT_PHASES = ("copying", "submitting", "submitted", "imported", "released")
+
+
+def _snapshot_import_phase(checkpoint: Mapping[str, Any]) -> str:
+    return "released" if checkpoint.get("hold_released") is True else str(checkpoint.get("status") or "")
+
+
+def _recover_snapshot_import_checkpoint(
+    config: StagingConfig,
+    *,
+    snapshot: Mapping[str, Any],
+    sidecars: tuple[Path, Path, Path],
+    bundle_uri: str,
+    run_attempt: str,
+    gcloud_bin: str,
+) -> None:
+    """Rehydrate the existing lifecycle sidecars for a same-run hosted retry."""
+    tfvars_path, inventory_path, lifecycle_path = sidecars
+    run_id, attempt = run_attempt.split("-")
+    prefix = f"{bundle_uri}/snapshot-import-{run_id}-"
+    pattern = re.compile(rf"{re.escape(prefix)}([1-9][0-9]*)-({'|'.join(_SNAPSHOT_IMPORT_PHASES)})-{re.escape(lifecycle_path.name)}")
+    try:
+        listing = _live_gcloud(
+            ["storage", "ls", f"{bundle_uri}/*"], gcloud_bin=gcloud_bin, timeout=60, capture_output=True,
+        )
+        uris = listing.splitlines()
+        if any(f"{bundle_uri}/{name}" in uris for name in (lifecycle_path.name, "staging-terraform-outputs.json")):
+            raise ValueError("The original staging create bundle already exists")
+        candidates = []
+        for uri in uris:
+            if not uri.startswith(prefix):
+                continue
+            match = pattern.fullmatch(uri)
+            if match is None or int(match[1]) >= int(attempt):
+                raise ValueError("Recovery checkpoint listing does not prove an earlier attempt of this run")
+            candidates.append((int(match[1]), _SNAPSHOT_IMPORT_PHASES.index(match[2]), uri))
+        if not candidates:
+            raise ValueError("There is no same-run snapshot import recovery checkpoint")
+        prior_attempt, phase_index, uri = max(candidates)
+        phase = _SNAPSHOT_IMPORT_PHASES[phase_index]
+        if phase == "copying":
+            raise ValueError("The preceding snapshot copy outcome must be reconciled")
+        marker_bytes, _ = _read_recovery_sidecar(uri, gcloud_bin=gcloud_bin)
+        marker = json.loads(marker_bytes)
+        if not isinstance(marker, Mapping) or not isinstance(marker.get("outputs"), Mapping):
+            raise ValueError("Recovery lifecycle sidecar is not readable")
+        checkpoint = marker.get("snapshot_import")
+        if not isinstance(checkpoint, Mapping) or not isinstance(checkpoint.get("recovery"), Mapping):
+            raise ValueError("Recovery lifecycle sidecar has no bound snapshot checkpoint")
+        recovery = checkpoint["recovery"]
+        target = _staging_snapshot_target(config, marker["outputs"])
+        binding = _staging_snapshot_import_binding(config, snapshot, target)
+        if (
+            marker["release_id"] != config.release_id or marker["status"] != "creating"
+            or any(checkpoint.get(key) != value for key, value in binding.items())
+            or not valid_staging_snapshot_counts(
+                checkpoint.get("copy_counts"), require_forecast=config.release_profile == "full",
+            )
+            or _snapshot_import_phase(checkpoint) != phase
+            or recovery["run_attempt"] != f"{run_id}-{prior_attempt}"
+            or (phase == "submitting" and checkpoint.get("operation") is not None)
+            or (phase != "submitting" and not _SQL_OPERATION_NAME_PATTERN.fullmatch(str(checkpoint.get("operation") or "")))
+        ):
+            raise ValueError("Recovery checkpoint does not match the admitted snapshot, target, and operation")
+        tfvars_bytes, _ = _read_recovery_sidecar(f"{bundle_uri}/{tfvars_path.name}", gcloud_bin=gcloud_bin)
+        inventory_bytes, _ = _read_recovery_sidecar(f"{bundle_uri}/{inventory_path.name}", gcloud_bin=gcloud_bin)
+        if (
+            hashlib.sha256(tfvars_bytes).hexdigest() != recovery["tfvars_sha256"]
+            or hashlib.sha256(inventory_bytes).hexdigest() != recovery["inventory_sha256"]
+        ):
+            raise ValueError("Recovery sidecar bytes changed after the snapshot checkpoint")
+        tfvars = json.loads(tfvars_bytes)
+        if not isinstance(tfvars, Mapping) or not isinstance(tfvars.get("created_at"), str):
+            raise ValueError("Recovery Terraform inputs have no immutable creation time")
+        created_at = tfvars["created_at"]
+        if tfvars != generate_tfvars(dataclasses.replace(config, created_at=created_at)):
+            raise ValueError("Recovery sidecars do not prove this release's original Terraform inputs")
+        if datetime.now(UTC) >= parse_timestamp(created_at) + timedelta(hours=config.ttl_hours):
+            raise ValueError("The original staging release has expired")
+        for path, data in zip(sidecars, (tfvars_bytes, inventory_bytes, marker_bytes), strict=True):
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+                file.write(data)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise ReleaseStateUnverifiable(f"Prior staging snapshot checkpoint could not be safely recovered: {exc}") from exc
+
+
 def persist_staging_recovery(
     *,
     release_id: str,
@@ -2949,12 +3337,7 @@ def persist_staging_recovery(
     create_receipt_path: Path | None = None,
 ) -> None:
     """Persist this release's sidecars and prove their exact stored bytes."""
-    if not RELEASE_ID_PATTERN.fullmatch(release_id) or not re.fullmatch(
-        rf"gs://[a-z0-9._-]+/oday-plus/ephemeral-staging/{re.escape(release_id)}/bundle", bundle_uri
-    ):
-        raise ValueError("Recovery bundle location is not bound to the release.")
-    if not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run_attempt):
-        raise ValueError("Invalid recovery run attempt.")
+    _validate_recovery_bundle_location(release_id, bundle_uri, run_attempt)
     if not CANDIDATE_SHA_PATTERN.fullmatch(candidate_sha) or not SHA256_DIGEST_PATTERN.fullmatch(manifest_digest):
         raise ValueError("Recovery requires the exact candidate SHA and manifest digest.")
     if (outputs_path is None) == (create_receipt_path is None):
@@ -3017,36 +3400,7 @@ def persist_staging_recovery(
         elif status == "verified":
             raise ValueError("Verified staging recovery requires its create receipt.")
 
-    objects = []
-    for name, file in sidecars.items():
-        uri = f"{bundle_uri}/{name}"
-        digest = hashlib.sha256(file.read_bytes()).hexdigest()
-        # For Cloud Storage, --no-clobber skips an existing destination or
-        # uploads with a zero generation precondition. Verify the stored bytes
-        # by generation in either case.
-        _live_gcloud(["storage", "cp", "--no-clobber", str(file), uri], timeout=120)
-        generation = _live_gcloud(
-            ["storage", "objects", "describe", uri, "--format=value(generation)"],
-            timeout=60,
-            capture_output=True,
-        )
-        if not re.fullmatch(r"[1-9][0-9]*", generation):
-            raise RuntimeError(f"Recovery sidecar {name} has no valid object generation.")
-        readback = subprocess.run(
-            ["gcloud", "storage", "cat", f"{uri}#{generation}"],
-            check=False,
-            capture_output=True,
-            timeout=120,
-        )
-        if readback.returncode != 0 or hashlib.sha256(readback.stdout).hexdigest() != digest:
-            raise RuntimeError(f"Recovery sidecar {name} failed SHA-256 readback.")
-        objects.append({
-            "object_uri": uri,
-            "generation": generation,
-            "content_sha256": digest,
-            "size_bytes": len(readback.stdout),
-            "verified_at": format_timestamp(datetime.now(UTC)),
-        })
+    objects = _persist_recovery_sidecars(bundle_uri, sidecars)
 
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt = {
@@ -3067,7 +3421,8 @@ def _live_cloud_run_field(
     paths: Sequence[Sequence[str | int]],
     *,
     field_name: str,
-) -> str:
+    value_type: type = str,
+) -> Any:
     """Read one Cloud Run field across the supported gcloud JSON dialects."""
 
     for path in paths:
@@ -3083,8 +3438,11 @@ def _live_cloud_run_field(
                     value = None
                     break
                 value = value[component]
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+        if isinstance(value, value_type) and value:
+            if not isinstance(value, str):
+                return value
+            if value.strip():
+                return value.strip()
     raise RuntimeError(f"Cloud Run {field_name} readback is missing from the live resource")
 
 
@@ -3259,6 +3617,47 @@ def _live_gcloud_json(
     if not isinstance(payload, expect):
         raise RuntimeError(f"{what} is not a JSON {'object' if expect is Mapping else 'array'}")
     return payload
+
+
+def _submit_cloud_sql_operation(argv: Sequence[str], *, project_id: str, gcloud_bin: str) -> str:
+    operation = _live_gcloud(
+        [*argv, f"--project={project_id}", "--async", "--quiet", "--format=value(name)"],
+        gcloud_bin=gcloud_bin, timeout=300, capture_output=True,
+    )
+    if not _SQL_OPERATION_NAME_PATTERN.fullmatch(operation):
+        raise RuntimeError("Cloud SQL returned no operation id")
+    return operation
+
+
+def _await_cloud_sql_operation(
+    operation: str,
+    *,
+    project_id: str,
+    gcloud_bin: str,
+    timeout: int,
+) -> Mapping[str, Any]:
+    if not _SQL_OPERATION_NAME_PATTERN.fullmatch(operation):
+        raise RuntimeError("Invalid Cloud SQL operation id")
+    _live_gcloud(
+        ["sql", "operations", "wait", operation, f"--project={project_id}", f"--timeout={timeout}"],
+        gcloud_bin=gcloud_bin, timeout=timeout + 120,
+    )
+    return _live_gcloud_json(
+        ["sql", "operations", "describe", operation, f"--project={project_id}"],
+        what="Cloud SQL operation description", gcloud_bin=gcloud_bin,
+    )
+
+
+def _cloud_sql_operation_matches(
+    operation: Mapping[str, Any], *, operation_type: str, instance: str, project_id: str,
+) -> bool:
+    return (
+        operation.get("status") == "DONE"
+        and not operation.get("error")
+        and operation.get("operationType") == operation_type
+        and operation.get("targetId") == instance
+        and operation.get("targetProject") == project_id
+    )
 
 
 _COMPUTE_REGION_NEG = re.compile(r"(?:^|/)projects/([^/]+)/regions/([^/]+)/networkEndpointGroups/([^/]+)$")
@@ -3759,11 +4158,237 @@ RESTORE_AB_MAX_MEMORY_MIB = 15 * 1024
 RESTORE_AB_MAX_DISK_GB = 100
 RESTORE_AB_OPERATION_TIMEOUT_SECONDS = 1800
 RESTORE_AB_SQL_TIMEOUT_SECONDS = 600
-ALEMBIC_REVISION_PATTERN = re.compile(r"^[0-9A-Za-z_]{1,32}$")
 _RESTORE_AB_TIER_PATTERN = re.compile(r"^db-custom-(\d+)-(\d+)$")
 _SQL_OPERATION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
 _SQL_BACKUP_ID_PATTERN = re.compile(r"^[0-9]{1,20}$")
 _SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _staging_snapshot_target(config: StagingConfig, partial: Mapping[str, Any]) -> dict[str, str]:
+    names = get_ephemeral_resource_names(config.release_id, config.project_id, tenant_id=config.tenant_id)
+    expected = {
+        "release_id": config.release_id,
+        "staging_project_id": config.project_id,
+        "staging_cloud_sql_instance": config.cloud_sql_instance_name,
+        "staging_database_name": names["database_name"],
+        "staging_database_user": names["database_user"],
+        "staging_data_bucket": names["bucket_name"],
+        "staging_tenant_id": names["tenant_id"],
+    }
+    if any(partial.get(key) != value for key, value in expected.items()):
+        raise ReleaseStateUnverifiable("Staging snapshot target handoff is outside the isolated release scope")
+    return expected
+
+
+def _staging_snapshot_import_binding(
+    config: StagingConfig, snapshot: Mapping[str, Any], target: Mapping[str, str],
+) -> dict[str, Any]:
+    digest = snapshot["content_sha256"]
+    key = f"rehearsal/{config.release_id}/snapshot-{digest.removeprefix('sha256:')}.sql"
+    return {
+        "release_id": config.release_id, "candidate_sha": config.candidate_sha,
+        "manifest_digest": config.manifest_digest, "target": dict(target),
+        "snapshot_id": snapshot["id"], "source_uri": snapshot["uri"],
+        "object_generation": int(snapshot["object_generation"]), "content_sha256": digest,
+        "data_contract_digest": snapshot["data_contract_digest"],
+        "destination_uri": f"gs://{target['staging_data_bucket']}/{key}",
+    }
+
+
+def _snapshot_import_context_matches(
+    operation: Mapping[str, Any], target: Mapping[str, str], destination_uri: str,
+) -> bool:
+    context = operation.get("importContext")
+    return (
+        operation.get("operationType") == "IMPORT"
+        and operation.get("targetId") == target["staging_cloud_sql_instance"]
+        and operation.get("targetProject") == target["staging_project_id"]
+        and isinstance(context, Mapping)
+        and context.get("database") == target["staging_database_name"]
+        and context.get("importUser") == target["staging_database_user"]
+        and context.get("uri") == destination_uri
+        and context.get("fileType") == "SQL"
+    )
+
+
+def _recover_submitted_snapshot_operation(
+    target: Mapping[str, str], destination_uri: str, checkpoint: Mapping[str, Any], *, gcloud_bin: str,
+) -> str:
+    earliest = parse_timestamp(str(checkpoint.get("submit_requested_at") or ""))
+    operations = _live_gcloud_json(
+        ["sql", "operations", "list", f"--instance={target['staging_cloud_sql_instance']}",
+         f"--project={target['staging_project_id']}", "--filter=operationType=IMPORT"],
+        what="Cloud SQL snapshot operations", expect=list, gcloud_bin=gcloud_bin,
+    )
+    names = [
+        str(operation.get("name") or "") for operation in operations
+        if isinstance(operation, Mapping) and _snapshot_import_context_matches(operation, target, destination_uri)
+        and parse_timestamp(str(operation.get("insertTime") or "")) >= earliest
+    ]
+    if len(names) != 1 or not _SQL_OPERATION_NAME_PATTERN.fullmatch(names[0]):
+        raise ReleaseStateUnverifiable("Staging snapshot submit outcome is unknown without one exact Cloud SQL operation")
+    return names[0]
+
+
+def _import_staging_snapshot(
+    config: StagingConfig,
+    *,
+    snapshot: Mapping[str, Any],
+    target: Mapping[str, str],
+    prior: Mapping[str, Any] | None,
+    save_checkpoint: Callable[[Mapping[str, Any]], None],
+    gcloud_bin: str,
+) -> dict[str, Any]:
+    """Import one immutable staged copy through the same Cloud SQL operation path as W3."""
+    from google.cloud import storage
+
+    from shared.infrastructure.object_store.client import check_bucket_residency, parse_gs_uri
+
+    uri = snapshot["uri"]
+    uri_error = staging_snapshot_uri_error(uri)
+    if uri_error:
+        raise RuntimeError(uri_error)
+    source_bucket, source_key = parse_gs_uri(uri)
+    check_bucket_residency("TW_ONLY", source_bucket)
+    binding = _staging_snapshot_import_binding(config, snapshot, target)
+    source_generation = binding["object_generation"]
+    digest = binding["content_sha256"]
+    destination_uri = binding["destination_uri"]
+    _, destination_key = parse_gs_uri(destination_uri)
+    if prior is not None and any(prior.get(key) != value for key, value in binding.items()):
+        raise ReleaseStateUnverifiable("Existing staging snapshot checkpoint does not match the admitted target and source")
+    require_forecast = config.release_profile == "full"
+    if prior is not None and not valid_staging_snapshot_counts(prior.get("copy_counts"), require_forecast=require_forecast):
+        raise ReleaseStateUnverifiable("Existing staging snapshot counts do not match the admitted release profile")
+    checkpoint = dict(prior) if prior is not None else binding
+    operation_name = checkpoint.get("operation")
+    if prior is not None and prior.get("status") == "submitting" and operation_name is not None:
+        raise ReleaseStateUnverifiable("Pending snapshot submit has an inconsistent operation checkpoint")
+    if prior is not None and operation_name is None and prior.get("status") != "submitting":
+        raise ReleaseStateUnverifiable("Staging snapshot submit outcome is unknown. Inspect the existing Cloud SQL operation before retry")
+
+    client = storage.Client()
+    destination = client.bucket(target["staging_data_bucket"]).blob(destination_key)
+    if prior is None:
+        if source_bucket == target["staging_data_bucket"]:
+            raise RuntimeError("Staging snapshot source must be outside the writable rehearsal bucket")
+        source = client.bucket(source_bucket).blob(source_key, generation=source_generation)
+        with source.open("rb", raw_download=True, if_generation_match=source_generation) as stream:
+            checkpoint["copy_counts"] = validate_staging_snapshot_sql(
+                stream, tenant_id=target["staging_tenant_id"], content_sha256=digest,
+                require_forecast=require_forecast,
+            )
+        checkpoint["status"] = "copying"
+        save_checkpoint(checkpoint)
+        destination.temporary_hold = True
+        token = None
+        try:
+            while True:
+                token, _, _ = destination.rewrite(
+                    source, token=token, if_generation_match=0, if_source_generation_match=source_generation,
+                )
+                if token is None:
+                    break
+        except Exception as exc:
+            raise ReleaseStateUnverifiable("Could not prove exclusive creation of the held Staging snapshot object") from exc
+        checkpoint["destination_generation"] = destination.generation
+        checkpoint["destination_metageneration"] = destination.metageneration
+    try:
+        held_generation = checkpoint["destination_generation"]
+        held_metadata = checkpoint["destination_metageneration"]
+        if type(held_generation) is not int or held_generation <= 0:
+            raise RuntimeError("Held staging snapshot has no valid generation")
+        if type(held_metadata) is not int or held_metadata <= 0:
+            raise RuntimeError("Held staging snapshot has no valid metageneration")
+        destination.reload(if_generation_match=held_generation)
+        completed = checkpoint.get("status") == "imported"
+        if not completed and (destination.temporary_hold is not True or destination.metageneration != held_metadata):
+            raise RuntimeError("Staging snapshot object is not protected for the Cloud SQL import")
+        if destination.content_encoding:
+            raise RuntimeError("Staging snapshot object must be an uncompressed SQL file")
+        with destination.open("rb", raw_download=True, if_generation_match=held_generation) as stream:
+            if f"sha256:{hashlib.file_digest(stream, 'sha256').hexdigest()}" != digest:
+                raise RuntimeError("Held staging snapshot SHA-256 does not match the admitted manifest")
+        if operation_name is None:
+            if prior is None:
+                checkpoint.update(status="submitting", submit_requested_at=format_timestamp(datetime.now(UTC)))
+                save_checkpoint(checkpoint)
+                operation_name = _submit_cloud_sql_operation(
+                    ["sql", "import", "sql", target["staging_cloud_sql_instance"], destination_uri,
+                     f"--database={target['staging_database_name']}", f"--user={target['staging_database_user']}"],
+                    project_id=config.project_id, gcloud_bin=gcloud_bin,
+                )
+            else:
+                operation_name = _recover_submitted_snapshot_operation(target, destination_uri, checkpoint, gcloud_bin=gcloud_bin)
+            checkpoint.update(status="submitted", operation=operation_name)
+            save_checkpoint(checkpoint)
+        operation = _await_cloud_sql_operation(
+            operation_name, project_id=config.project_id, gcloud_bin=gcloud_bin,
+            timeout=RESTORE_AB_OPERATION_TIMEOUT_SECONDS,
+        )
+        if (
+            operation.get("name") != operation_name
+            or not _cloud_sql_operation_matches(operation, operation_type="IMPORT", instance=config.cloud_sql_instance_name,
+                                             project_id=config.project_id)
+            or not _snapshot_import_context_matches(operation, target, destination_uri)
+        ):
+            raise RuntimeError("Cloud SQL did not prove the exact Staging snapshot import context")
+        destination.reload(if_generation_match=held_generation)
+        if not completed and (destination.temporary_hold is not True or destination.metageneration != held_metadata):
+            raise RuntimeError("Staging snapshot hold changed during Cloud SQL import")
+        checkpoint["status"] = "imported"
+        if checkpoint.get("hold_released") is not True:
+            save_checkpoint(checkpoint)
+            if destination.temporary_hold is True:
+                if destination.metageneration != held_metadata:
+                    raise RuntimeError("Staging snapshot hold metadata changed before release")
+                destination.temporary_hold = False
+                destination.patch(if_generation_match=held_generation, if_metageneration_match=held_metadata)
+            checkpoint["hold_released"] = True
+        save_checkpoint(checkpoint)
+    except ReleaseStateUnverifiable:
+        raise
+    except Exception as exc:
+        # Never destroy or submit a second import when the first operation or
+        # an interrupted provider response may already have written data.
+        raise ReleaseStateUnverifiable(f"Staging snapshot import stopped with checkpoint preserved ({type(exc).__name__})") from exc
+    return checkpoint
+
+
+def _import_checkpoint_matches(
+    checkpoint: object,
+    *,
+    snapshot: Mapping[str, Any],
+    release_id: str,
+    candidate_sha: str,
+    manifest_digest: str,
+    outputs: Mapping[str, Any],
+    require_forecast: bool,
+) -> bool:
+    if not isinstance(checkpoint, Mapping) or not isinstance(checkpoint.get("target"), Mapping):
+        return False
+    target = checkpoint["target"]
+    target_keys = (
+        "release_id", "staging_project_id", "staging_cloud_sql_instance", "staging_database_name",
+        "staging_database_user", "staging_data_bucket", "staging_tenant_id",
+    )
+    return (
+        all(isinstance(target.get(key), str) and target[key] == outputs.get(key) for key in target_keys)
+        and checkpoint.get("release_id") == release_id
+        and checkpoint.get("candidate_sha") == candidate_sha
+        and checkpoint.get("manifest_digest") == manifest_digest
+        and checkpoint.get("snapshot_id") == snapshot.get("id")
+        and checkpoint.get("source_uri") == snapshot.get("uri")
+        and str(checkpoint.get("object_generation")) == str(int(snapshot["object_generation"]))
+        and checkpoint.get("content_sha256") == snapshot.get("content_sha256")
+        and checkpoint.get("data_contract_digest") == snapshot.get("data_contract_digest")
+        and checkpoint.get("status") == "imported"
+        and checkpoint.get("hold_released") is True
+        and _SQL_OPERATION_NAME_PATTERN.fullmatch(str(checkpoint.get("operation", ""))) is not None
+        and type(checkpoint.get("destination_generation")) is int
+        and checkpoint["destination_generation"] > 0
+        and valid_staging_snapshot_counts(checkpoint.get("copy_counts"), require_forecast=require_forecast)
+    )
 # (step, Cloud SQL operationType, instance role) in execution order. Every
 # step must read back DONE, without error, on exactly its own instance.
 RESTORE_AB_STEPS: tuple[tuple[str, str, str], ...] = (
@@ -4334,6 +4959,8 @@ def make_live_rehearsal_executor(
             raise RuntimeError(
                 f"{kind} service image readback does not match its immutable Terraform output"
             )
+        if output_name == "staging_api_service_name" and outputs.get("staging_audit_worm"):
+            _verify_live_staging_audit_env(payload, outputs["staging_audit_worm"])
         actual_egress = _live_cloud_run_egress(payload, field_name=f"{kind} service VPC egress")
         if actual_egress != "ALL_TRAFFIC":
             raise RuntimeError(
@@ -4373,6 +5000,18 @@ def make_live_rehearsal_executor(
             raise RuntimeError(
                 f"{kind} job image readback does not match its immutable Terraform output"
             )
+        if outputs.get("staging_audit_worm"):
+            actual_identity = _live_cloud_run_field(
+                payload,
+                (
+                    ("template", "template", "serviceAccount"),
+                    ("spec", "template", "spec", "template", "spec", "serviceAccountName"),
+                ),
+                field_name=f"{kind} job workload identity",
+            )
+            if actual_identity != outputs["staging_runtime_service_account"]:
+                raise RuntimeError(f"{kind} job workload identity does not match the release-scoped runtime account")
+            _verify_live_staging_audit_env(payload, outputs["staging_audit_worm"])
         actual_egress = _live_cloud_run_egress(payload, field_name=f"{kind} job VPC egress")
         if actual_egress != "ALL_TRAFFIC":
             raise RuntimeError(
@@ -4915,24 +5554,10 @@ def make_live_rehearsal_executor(
         ) -> dict[str, Any]:
             entry: dict[str, Any] = {"step": step, "target": instance, "started_at": now_utc()}
             proof["operations"].append(entry)
-            name = _live_gcloud(
-                [*argv, f"--project={project_id}", "--async", "--quiet", "--format=value(name)"],
-                gcloud_bin=gcloud_bin,
-                timeout=300,
-                capture_output=True,
-            )
-            if not _SQL_OPERATION_NAME_PATTERN.fullmatch(name):
-                raise RuntimeError(f"{step}: Cloud SQL returned no operation id")
+            name = _submit_cloud_sql_operation(argv, project_id=project_id, gcloud_bin=gcloud_bin)
             entry["operation"] = name
-            _live_gcloud(
-                ["sql", "operations", "wait", name, f"--project={project_id}", f"--timeout={timeout}"],
-                gcloud_bin=gcloud_bin,
-                timeout=timeout + 120,
-            )
-            operation = _live_gcloud_json(
-                ["sql", "operations", "describe", name, f"--project={project_id}"],
-                what=f"{step} operation {name}",
-                gcloud_bin=gcloud_bin,
+            operation = _await_cloud_sql_operation(
+                name, project_id=project_id, gcloud_bin=gcloud_bin, timeout=timeout,
             )
             backup_context = operation.get("backupContext")
             entry.update(
@@ -4945,12 +5570,8 @@ def make_live_rehearsal_executor(
             )
             if isinstance(backup_context, Mapping) and backup_context.get("backupId") is not None:
                 entry["backup_id"] = str(backup_context.get("backupId"))
-            if (
-                entry["status"] != "DONE"
-                or entry["error"]
-                or entry["operation_type"] != operation_type
-                or entry["target_id"] != instance
-                or entry["target_project"] != project_id
+            if not _cloud_sql_operation_matches(
+                operation, operation_type=operation_type, instance=instance, project_id=project_id,
             ):
                 raise RuntimeError(
                     f"{step}: operation {name} reads back {entry['status'] or 'no status'}/"
@@ -5122,7 +5743,24 @@ def make_live_rehearsal_executor(
         if stage_name == "db_expand_migration":
             return execute_job("staging_migration_job_name", "staging_worker_image", "migration")
         if stage_name == "data_platform_snapshot":
-            return endpoint("/platform/health")
+            health = endpoint("/platform/health")
+            checkpoint = _context.get("snapshot_import")
+            if checkpoint is None:
+                return health
+            target = checkpoint["target"]
+            readback = execute_job(
+                "staging_migration_job_name", "staging_worker_image", "snapshot database readback",
+                args=(
+                    "product_ops/deployment/cloud_run_job_entrypoint.py", "snapshot-readback",
+                    f"--release-id={checkpoint['release_id']}", f"--candidate-sha={checkpoint['candidate_sha']}",
+                    f"--project-id={project_id}", f"--runtime-service-account={operator_identity}",
+                    f"--data-contract-digest={checkpoint['data_contract_digest']}",
+                    f"--database={target['staging_database_name']}",
+                    f"--database-user={target['staging_database_user']}", f"--tenant={target['staging_tenant_id']}",
+                    *(f"--rows={table}={count}" for table, count in sorted(checkpoint["copy_counts"].items())),
+                ),
+            )
+            return {**health, "snapshot_readback": readback}
         if stage_name == "api_web_authenticated_smoke":
             execute_service("staging_api_service_name", "staging_api_image", "API")
             execute_service("staging_web_service_name", "staging_web_image", "Web")
@@ -5468,11 +6106,14 @@ def verify_ephemeral_staging(
     lifecycle_outputs: Mapping[str, Any] | None = None,
     remote_state_verified: bool = False,
     release_profile: str = "",
+    admitted_manifest_path: Path | None = None,
+    restore_ab_alembic_revision: str = "",
 ) -> StagingLifecycleReceipt:
     """Execute the 11-stage rehearsal verification on ephemeral staging resources.
 
     Guarantees:
-    1. Rehearses DB expand migration, data platform snapshot materialization,
+    1. Rehearses DB expand migration, checks data-platform health and verifies
+       materialization of any admitted snapshot,
        authenticated API/Web smoke, the Web custom domain (load balancer
        backend, DNS, managed certificate, HTTPS), worker idempotency, scheduler one-shot,
        backup/restore drill, rollback target reversal, public egress denial,
@@ -5495,11 +6136,22 @@ def verify_ephemeral_staging(
     if not PROJECT_ID_PATTERN.fullmatch(project_id):
         errors.append(f"Invalid project_id format: {project_id!r}")
 
+    manifest, manifest_errors = _load_admitted_staging_manifest(
+        admitted_manifest_path, release_id=release_id, candidate_sha=candidate_sha,
+        manifest_digest=manifest_digest, release_profile=release_profile, dry_run=dry_run,
+        action="verification",
+    )
+    errors.extend(manifest_errors)
+    manifest_bound = manifest is not None
+    snapshot: Mapping[str, Any] = (manifest or {}).get("data_snapshot") or {}
+    requires_live_snapshot = not dry_run and bool(snapshot)
+
     names = get_ephemeral_resource_names(release_id, project_id)
     sa_runtime = f"{names['sa_runtime']}@{project_id}.iam.gserviceaccount.com"
     sa_web = f"{names['sa_web']}@{project_id}.iam.gserviceaccount.com"
 
     state_errors: list[str] = []
+    state_marker: dict[str, Any] | None = None
     if not dry_run:
         errors.extend(
             validate_staging_outputs(
@@ -5515,6 +6167,10 @@ def verify_ephemeral_staging(
         if lifecycle_outputs:
             sa_runtime = str(lifecycle_outputs.get("staging_runtime_service_account", "")).strip()
             sa_web = str(lifecycle_outputs.get("staging_web_service_account", "")).strip()
+            if requires_live_snapshot and release_profile == "full" and not staging_audit_worm_readback_verified(
+                lifecycle_outputs.get("staging_audit_worm"), release_id=release_id, staging_runtime_sa=sa_runtime,
+            ):
+                errors.append("Full Staging snapshot requires the release-scoped audit WORM binding.")
         state_marker, _, state_errors = _load_live_state_for_release(
             release_id,
             Path(state_dir),
@@ -5559,7 +6215,14 @@ def verify_ephemeral_staging(
             )
 
     stages_results: list[dict[str, Any]] = []
-    if not errors:
+    preflight_verified = not errors
+    if preflight_verified:
+        snapshot_import = (state_marker or {}).get("snapshot_import")
+        imported_snapshot = requires_live_snapshot and _import_checkpoint_matches(
+            snapshot_import, snapshot=snapshot, release_id=release_id, candidate_sha=candidate_sha,
+            manifest_digest=manifest_digest, outputs=lifecycle_outputs or {},
+            require_forecast=release_profile == "full",
+        )
         stage_context = {
             "release_id": release_id,
             "candidate_sha": candidate_sha,
@@ -5577,14 +6240,27 @@ def verify_ephemeral_staging(
             "dry_run": dry_run,
             "lifecycle_outputs": dict(lifecycle_outputs) if lifecycle_outputs else {},
             "release_profile": release_profile,
+            "snapshot_import": snapshot_import if imported_snapshot else None,
         }
 
         web_domain_verified = False
-        for stage_name in REHEARSAL_STAGE_NAMES:
+        verified_w3 = False
+        require_w3_before_domain = not dry_run and bool(restore_ab_alembic_revision)
+        require_rehearsal_before_domain = require_w3_before_domain or (not dry_run and release_profile == "full")
+        stage_names = list(REHEARSAL_STAGE_NAMES)
+        if require_rehearsal_before_domain:
+            stage_names.remove("web_custom_domain")
+            stage_names.insert(stage_names.index("live_e2e_gate"), "web_custom_domain")
+        for stage_name in stage_names:
             stage_success = True
             stage_detail = f"Stage {stage_name} passed verification for {release_id}"
             stage_proof: dict[str, Any] = {}
-            if stage_executor is not None and stage_name == "live_e2e_gate" and not web_domain_verified:
+            if (stage_name == "web_custom_domain" and require_rehearsal_before_domain
+                    and (errors or (require_w3_before_domain and not verified_w3))):
+                stage_success = False
+                stage_detail = "Staging domain attachment requires successful earlier rehearsal stages."
+                errors.append(f"Stage {stage_name} failed. {stage_detail}")
+            elif stage_executor is not None and stage_name == "live_e2e_gate" and not web_domain_verified:
                 stage_success = False
                 stage_detail = "Live E2E requires a verified custom domain for this release before signing in."
                 errors.append(f"Stage {stage_name} failed. {stage_detail}")
@@ -5626,6 +6302,7 @@ def verify_ephemeral_staging(
                             "admin_bootstrap",
                             "live_e2e_gate",
                             "restore_ab",
+                            "snapshot_readback",
                         ):
                             if key in stage_result:
                                 stage_proof[key] = stage_result[key]
@@ -5650,6 +6327,46 @@ def verify_ephemeral_staging(
 
             if stage_name == "web_custom_domain":
                 web_domain_verified = stage_success
+            if stage_name == "backup_restore_drill" and require_w3_before_domain:
+                restore_ab = stage_proof.get("restore_ab")
+                verified_w3 = (
+                    stage_success and isinstance(restore_ab, Mapping)
+                    and restore_ab.get("status") == "verified"
+                    and restore_ab.get("alembic_revision") == restore_ab_alembic_revision
+                )
+
+            if stage_name == "data_platform_snapshot":
+                readback = stage_proof.get("snapshot_readback")
+                snapshot_verified = (
+                    stage_success and imported_snapshot and isinstance(readback, Mapping)
+                    and readback.get("success") is True and readback.get("execution") == "succeeded"
+                    and readback.get("job") == (lifecycle_outputs or {}).get("staging_migration_job_name")
+                    and readback.get("image_digest") == worker_image and readback.get("egress") == "ALL_TRAFFIC"
+                )
+                stage_proof["data_snapshot"] = {
+                    "manifest_digest": manifest_digest if manifest_bound else None,
+                    "snapshot_id": snapshot.get("id"),
+                    "object_generation": snapshot.get("object_generation"),
+                    "content_sha256": snapshot.get("content_sha256"),
+                    "data_contract_digest": snapshot.get("data_contract_digest"),
+                    "materialization_verified": snapshot_verified,
+                }
+                if snapshot_verified:
+                    stage_proof["data_snapshot"]["sql_import_operation"] = snapshot_import["operation"]
+                    stage_proof["data_snapshot"]["staging_object_generation"] = snapshot_import["destination_generation"]
+                    stage_proof["data_snapshot"]["staging_tenant_id"] = snapshot_import["target"]["staging_tenant_id"]
+                    stage_detail = "Imported snapshot and the same release's database, schema, and contract were verified."
+                elif stage_success and requires_live_snapshot:
+                    stage_success = False
+                    stage_detail = "The admitted snapshot requires materialization and contract readback."
+                    errors.append(f"Stage {stage_name} failed. {stage_detail}")
+                elif stage_success:
+                    stage_detail = (
+                        "Dry-run snapshot stage. Materialization is unverified."
+                        if dry_run
+                        else "Data-platform health check passed. Snapshot materialization is unverified."
+                    )
+
 
             target_key = (
                 "staging_database_name"
@@ -5680,6 +6397,9 @@ def verify_ephemeral_staging(
             if stage_proof:
                 stage_receipt["proof"] = stage_proof
             stages_results.append(stage_receipt)
+            if stage_name == "data_platform_snapshot" and requires_live_snapshot and not stage_success:
+                # Keep the current staging domain on its verified release.
+                break
 
     success = len(errors) == 0
     receipt = StagingLifecycleReceipt(
@@ -5715,7 +6435,7 @@ def verify_ephemeral_staging(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(receipt.to_dict(), indent=2), encoding="utf-8")
 
-    if not dry_run and lifecycle_outputs and not state_errors:
+    if not dry_run and lifecycle_outputs and preflight_verified:
         _write_lifecycle_state(
             release_id,
             Path(state_dir),
@@ -5735,6 +6455,7 @@ def verify_ephemeral_staging(
                 ),
             },
             outputs=lifecycle_outputs,
+            snapshot_import=(state_marker or {}).get("snapshot_import"),
         )
 
     return receipt
@@ -5784,10 +6505,15 @@ def hold_ephemeral_staging(
         state_marker, inventory, state_errors = _load_live_state_for_release(
             release_id,
             Path(state_dir),
-            require_statuses=frozenset({"created", "verification_failed", "verified", "held"}),
+            require_statuses=frozenset({"creating", "created", "verification_failed", "verified", "held"}),
             remote_state_verified=remote_state_verified,
         )
         errors.extend(state_errors)
+        if state_marker is not None and state_marker.get("status") == "creating" and (
+            not isinstance(state_marker.get("snapshot_import"), Mapping)
+            or not isinstance(state_marker.get("outputs"), Mapping)
+        ):
+            errors.append("In-progress create does not have a bound snapshot checkpoint to retain")
 
     authoritative_created_at = ""
     _, tfvars_path, _ = _terraform_state_paths(release_id, Path(state_dir))
@@ -5880,6 +6606,7 @@ def hold_ephemeral_staging(
                 "created_at": format_timestamp(created_dt),
             },
             outputs=(state_marker or {}).get("outputs") if state_marker else None,
+            snapshot_import=(state_marker or {}).get("snapshot_import"),
         )
 
     if receipt_path:
@@ -6683,6 +7410,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Release profile of the admitted manifest (written to the runtime env)",
     )
     create_p.add_argument("--dry-run", action="store_true", help="Perform dry-run planning only")
+    create_p.add_argument("--manifest", type=Path, help="Admitted Build manifest, required for live Full create")
+    create_p.add_argument("--recovery-bundle-uri", default="", help="Protected Staging recovery bundle URI")
+    create_p.add_argument("--run-attempt", default="", help="GitHub run id and attempt of the admitted deploy")
     create_p.add_argument("--tfvars-out", help="Path to write tfvars JSON")
     create_p.add_argument("--cloud-sql-connection-name", default="", help="Cloud SQL connection name")
     create_p.add_argument(
@@ -6714,6 +7444,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     verify_p.add_argument("--release-id", required=True, help="Release identifier")
     verify_p.add_argument("--candidate-sha", required=True, help="Exact 40-character commit SHA")
     verify_p.add_argument("--manifest-digest", required=True, help="SHA256 manifest digest")
+    verify_p.add_argument("--manifest", type=Path, help="Admitted Build manifest, required for live verification")
     verify_p.add_argument("--project-id", required=True, help="GCP Project ID")
     verify_p.add_argument("--region", default="asia-east1", help="GCP Region")
     verify_p.add_argument("--cloud-sql-instance", default="", help="Long-lived staging Cloud SQL foundation instance")
@@ -6803,6 +7534,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     phase.add_argument("--outputs-file", type=Path)
     phase.add_argument("--create-receipt", type=Path)
 
+    export = subparsers.add_parser(
+        "export-snapshot", help="Create native SQL from the prepared, already-masked Full Staging database",
+    )
+    export.add_argument("--release-id", required=True)
+    export.add_argument("--output", required=True, type=Path)
+
     # validate-contract
     val_p = subparsers.add_parser("validate-contract", help="Validate ephemeral staging Terraform module")
     val_p.add_argument("--module-dir", default="infra/terraform/modules/ephemeral_staging", help="Module dir")
@@ -6812,6 +7549,41 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+
+    if args.command == "export-snapshot":
+        from psycopg import Error as PostgreSQLError
+
+        from product_ops.deployment.release_manifest import compute_data_contract_digest
+        from product_ops.deployment.staging_snapshot import (
+            StagingSnapshotValidationError,
+            export_prepared_staging_snapshot,
+        )
+
+        try:
+            if not RELEASE_ID_PATTERN.fullmatch(args.release_id):
+                raise StagingSnapshotValidationError("The prepared snapshot requires a valid release ID")
+            database_url = os.environ.get("ODAY_DATABASE_URL", "")
+            if not database_url:
+                raise StagingSnapshotValidationError("ODAY_DATABASE_URL must identify the prepared database")
+            tenant_id = derive_release_tenant_id(args.release_id)
+            data_contract_digest = compute_data_contract_digest()
+            content_sha256, counts = export_prepared_staging_snapshot(
+                database_url, tenant_id=tenant_id, destination=args.output,
+            )
+        except StagingSnapshotValidationError as exc:
+            print(f"Snapshot export failed. {exc}", file=sys.stderr)
+            return 1
+        except (OSError, RuntimeError, ValueError, PostgreSQLError) as exc:
+            print(f"Snapshot export failed ({type(exc).__name__}).", file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "release_id": args.release_id,
+            "tenant_id": tenant_id,
+            "content_sha256": content_sha256,
+            "data_contract_digest": data_contract_digest,
+            "copy_counts": counts,
+        }, sort_keys=True))
+        return 0
 
     if args.command == "persist-recovery":
         try:
@@ -6832,6 +7604,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "create":
+        admitted_manifest, manifest_errors = _load_admitted_staging_manifest(
+            args.manifest, release_id=args.release_id, candidate_sha=args.candidate_sha,
+            manifest_digest=args.manifest_digest, release_profile=args.release_profile,
+            dry_run=args.dry_run, action="creation",
+        )
+        if manifest_errors:
+            for error in manifest_errors:
+                print(f"ERROR: {error}", file=sys.stderr)
+            return 1
+        audit_worm = None
+        if not args.dry_run:
+            try:
+                audit_worm = staging_audit_worm_inputs(
+                    args.release_profile, args.project_id, os.environ.get("ODP_AUDIT_WORM_SINK_URI", ""),
+                    os.environ.get(STAGING_AUDIT_RECOVERY_ROLE_ENV, ""),
+                )
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
         try:
             sql_instance, sql_connection = resolve_cloud_sql_binding(
                 args.cloud_sql_instance,
@@ -6855,6 +7646,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+        if audit_worm is not None:
+            try:
+                verify_staging_audit_foundation(
+                    audit_worm, project_id=args.project_id, region=args.region, kms_key_id=args.kms_key_id or "",
+                )
+            except RuntimeError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+
         existing_created_at = ""
         if not args.created_at:
             _, existing_tfvars_path, existing_inventory_path = _terraform_state_paths(args.release_id, state_dir_path)
@@ -6916,6 +7716,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             worker_image=args.worker_image,
             scheduler_image=args.scheduler_image,
             release_profile=args.release_profile,
+            audit_worm=audit_worm,
             ttl_hours=args.ttl_hours,
             created_at=created_at_to_use,
             owner_task_id=args.owner_task_id,
@@ -6955,6 +7756,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 outputs_path=Path(args.outputs_out) if args.outputs_out else None,
                 backend_bucket=args.terraform_backend_bucket,
                 backend_prefix=args.terraform_backend_prefix,
+                admitted_snapshot=(admitted_manifest or {}).get("data_snapshot"),
+                recovery_bundle_uri=args.recovery_bundle_uri,
+                run_attempt=args.run_attempt,
             )
             cleanup_executor = make_terraform_deletion_executor(
                 args.release_id,
@@ -6984,6 +7788,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if receipt.success else 1
 
     elif args.command == "verify":
+        if not args.dry_run:
+            _, manifest_errors = _load_admitted_staging_manifest(
+                args.manifest, release_id=args.release_id, candidate_sha=args.candidate_sha,
+                manifest_digest=args.manifest_digest, release_profile=args.release_profile,
+                dry_run=False, action="verification",
+            )
+            if manifest_errors:
+                for error in manifest_errors:
+                    print(f"ERROR: {error}", file=sys.stderr)
+                return 1
         lifecycle_outputs: Mapping[str, Any] | None = None
         if args.outputs_file:
             output_path = Path(args.outputs_file).expanduser().resolve()
@@ -7056,6 +7870,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             remote_state_verified=remote_state_verified,
             receipt_path=getattr(args, "receipt", None),
             release_profile=args.release_profile,
+            admitted_manifest_path=args.manifest,
+            restore_ab_alembic_revision=args.restore_ab_alembic_revision,
         )
         print(json.dumps(receipt.to_dict(), indent=2))
         return 0 if receipt.success else 1

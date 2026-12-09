@@ -1346,6 +1346,243 @@ class EphemeralStagingLifecycleTests(unittest.TestCase):
         self.assertEqual(calls[2][1][0], "apply")
         self.assertFalse(any(arg.startswith("-target=") for arg in calls[2][1]))
 
+    def test_create_imports_the_exact_held_snapshot_and_resumes_on_a_fresh_runner(self) -> None:
+        from hashlib import sha256
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        cfg = dataclasses_replace(
+            self.valid_config, release_id="odp-full-snapshot-001",
+            cloud_sql_service_account_email="sql@example.invalid", release_profile="core-ops",
+        )
+        names = lifecycle.get_ephemeral_resource_names(cfg.release_id, cfg.project_id, tenant_id=cfg.tenant_id)
+        target = {
+            "release_id": cfg.release_id,
+            "staging_project_id": cfg.project_id,
+            "staging_cloud_sql_instance": cfg.cloud_sql_instance_name,
+            "staging_database_name": names["database_name"],
+            "staging_database_user": names["database_user"],
+            "staging_data_bucket": names["bucket_name"],
+            "staging_tenant_id": names["tenant_id"],
+        }
+        tenant = names["tenant_id"]
+        dump = (
+            f"COPY core.tenants (tenant_id) FROM stdin;\n{tenant}\n\\.\n"
+            "COPY core.stores (tenant_id) FROM stdin;\n" + f"{tenant}\n" * 10 + "\\.\n"
+            "COPY odp_runtime.durable_documents (doc_id) FROM stdin;\nnative-document\n\\.\n"
+        ).encode()
+        digest = sha256(dump).hexdigest()
+        pointer = {
+            "id": "frozen-source", "uri": "gs://snapshots-taiwan/frozen/release.sql",
+            "object_generation": 11, "content_sha256": f"sha256:{digest}",
+            "data_contract_digest": "sha256:" + "c" * 64, "masked": True,
+        }
+        staged_key = f"rehearsal/{cfg.release_id}/snapshot-{digest}.sql"
+        staged_uri = f"gs://{names['bucket_name']}/{staged_key}"
+        expected_context = {
+            "uri": staged_uri, "fileType": "SQL", "database": names["database_name"],
+            "importUser": names["database_user"],
+        }
+        source = Mock()
+        source.open.side_effect = lambda *_args, **_kwargs: BytesIO(dump)
+        held = Mock(generation=23, metageneration=1, content_encoding=None)
+        held.rewrite.side_effect = [("continuation", 9, len(dump)), (None, len(dump), len(dump))]
+        held.open.side_effect = lambda *_args, **_kwargs: BytesIO(dump)
+        source_bucket = Mock()
+        source_bucket.blob.return_value = source
+        held_bucket = Mock()
+        held_bucket.blob.return_value = held
+        client = Mock()
+        client.bucket.side_effect = {"snapshots-taiwan": source_bucket, names["bucket_name"]: held_bucket}.__getitem__
+
+        events = []
+        stored = {}
+        import_context = {**expected_context, "database": "different-release"}
+        operation_visible = True
+        prefix = f"oday-plus/ephemeral-staging/{cfg.release_id}"
+        bundle_uri = f"gs://isolated-recovery/{prefix}/bundle"
+
+        def gcloud(argv, **_kwargs):
+            events.append(tuple(argv))
+            if argv[:3] == ["storage", "cp", "--no-clobber"]:
+                stored.setdefault(argv[4], Path(argv[3]).read_bytes())
+                return ""
+            if argv[:3] == ["storage", "objects", "describe"]:
+                return "41" if argv[3] in stored else ""
+            if argv[:2] == ["storage", "ls"]:
+                return "\n".join(uri for uri in stored if uri.startswith(argv[2][:-1]))
+            if argv[:3] == ["sql", "import", "sql"]:
+                return "op-staging-001"
+            if argv[:3] in (["sql", "operations", "describe"], ["sql", "operations", "list"]):
+                operation = {
+                    "name": "op-staging-001", "operationType": "IMPORT", "status": "DONE", "targetProject": cfg.project_id,
+                    "targetId": cfg.cloud_sql_instance_name, "importContext": import_context,
+                    "insertTime": datetime.now(UTC).isoformat(),
+                }
+                if argv[2] == "list":
+                    return json.dumps([operation] if operation_visible else [])
+                return json.dumps(operation)
+            return ""
+
+        def read_stored(argv, **_kwargs):
+            assert argv[:3] == ["gcloud", "storage", "cat"] and argv[3].endswith("#41")
+            return SimpleNamespace(returncode=0, stdout=stored[argv[3][:-3]])
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "original"
+            planned = lifecycle.plan_staging_resources(cfg, created_at=datetime.now(UTC))
+
+            def make_executor(path, run_attempt):
+                return lifecycle.make_terraform_creation_executor(
+                    module_dir=MODULE_DIR, state_dir=path, initialize=False, admitted_snapshot=pointer,
+                    backend_bucket="isolated-backend-test", backend_prefix=prefix,
+                    recovery_bundle_uri=bundle_uri, run_attempt=run_attempt,
+                )
+
+            executor = make_executor(state, "123-1")
+            with (
+                patch.object(lifecycle, "_run_terraform", side_effect=lambda **kw: events.append(tuple(kw["arguments"]))),
+                patch.object(lifecycle, "_terraform_output_values", return_value=target),
+                patch.object(lifecycle, "_terraform_state_pull", side_effect=[None, {}, {}, {}, {}, {}, {}]),
+                patch.object(lifecycle, "_live_gcloud", side_effect=gcloud),
+                patch.object(lifecycle.subprocess, "run", side_effect=read_stored),
+                patch("google.cloud.storage.Client", return_value=client),
+            ):
+                with self.assertRaisesRegex(lifecycle.ReleaseIdentityConflict, "Taiwan residency"):
+                    executor(dataclasses_replace(cfg, region="us-central1"), planned)
+                self.assertEqual(events, [])
+                with self.assertRaises(lifecycle.ReleaseStateUnverifiable):
+                    executor(cfg, planned)
+                marker_path = lifecycle._lifecycle_state_path(cfg.release_id, state)
+                checkpoint = json.loads(marker_path.read_text())["snapshot_import"]
+                self.assertEqual(checkpoint["status"], "submitted")
+                self.assertEqual(checkpoint["operation"], "op-staging-001")
+                self.assertTrue(held.temporary_hold)
+                self.assertTrue(all(any(a.startswith("-target=") for a in item) for item in events if item[0] == "apply"))
+
+                # Simulate a runner lost before persisting the returned operation id.
+                del stored[next(uri for uri in stored if "/snapshot-import-123-1-submitted-" in uri)]
+                import_context = expected_context
+                foreign = Path(directory) / "foreign-run"
+                with self.assertRaisesRegex(lifecycle.ReleaseStateUnverifiable, "no same-run"):
+                    make_executor(foreign, "456-2")(cfg, planned)
+                self.assertEqual(list(foreign.iterdir()), [])
+                completed_uri = f"{bundle_uri}/staging-terraform-outputs.json"
+                stored[completed_uri] = b"{}"
+                completed = Path(directory) / "created-runner"
+                with self.assertRaisesRegex(lifecycle.ReleaseStateUnverifiable, "create bundle already exists"):
+                    make_executor(completed, "123-2")(cfg, planned)
+                self.assertEqual(list(completed.iterdir()), [])
+                del stored[completed_uri]
+                tfvars_uri = next(uri for uri in stored if uri.endswith(".tfvars.json"))
+                original_tfvars = stored[tfvars_uri]
+                stored[tfvars_uri] += b" "
+                invalid = Path(directory) / "invalid-sidecar"
+                with self.assertRaisesRegex(lifecycle.ReleaseStateUnverifiable, "sidecar bytes changed"):
+                    make_executor(invalid, "123-2")(cfg, planned)
+                self.assertEqual(list(invalid.iterdir()), [])
+                stored[tfvars_uri] = original_tfvars
+                state = Path(directory) / "fresh-runner"
+                executor = make_executor(state, "123-2")
+                executor(cfg, planned)
+                marker_path = lifecycle._lifecycle_state_path(cfg.release_id, state)
+                checkpoint = json.loads(marker_path.read_text())["snapshot_import"]
+                self.assertEqual(checkpoint["status"], "imported")
+                self.assertTrue(checkpoint["hold_released"])
+
+                later = Path(directory) / "released-runner"
+                # A new owner hold after release is outside this operation.
+                held.temporary_hold = True
+                held.metageneration = 3
+                make_executor(later, "123-3")(cfg, planned)
+                self.assertTrue(held.temporary_hold)
+                self.assertEqual(sum(
+                    event[:3] == ("storage", "cp", "--no-clobber") and "/snapshot-import-123-3-released-" in event[4]
+                    for event in events
+                ), 1)
+
+                checkpoint.pop("operation")
+                checkpoint.pop("hold_released")
+                checkpoint["status"] = "submitting"
+                lifecycle._write_lifecycle_state(
+                    cfg.release_id, state, status="creating", outputs=target, snapshot_import=checkpoint,
+                )
+                completed_events = len(events)
+                operation_visible = False
+                held.temporary_hold = True
+                held.metageneration = checkpoint["destination_metageneration"]
+                with self.assertRaisesRegex(lifecycle.ReleaseStateUnverifiable, "outcome is unknown"):
+                    executor(cfg, planned)
+                destroy = lifecycle.make_terraform_deletion_executor(
+                    cfg.release_id, module_dir=MODULE_DIR, state_dir=state, initialize=False,
+                )
+                with self.assertRaisesRegex(lifecycle.ReleaseStateUnverifiable, "before destroying"):
+                    destroy({})
+                self.assertEqual([event[:3] for event in events[completed_events:]], [("sql", "operations", "list")])
+
+        self.assertIn(f"-target={lifecycle.STAGING_SQL_BUCKET_ACCESS_ADDRESS}", events[0])
+        self.assertEqual(sum(event[:3] == ("run", "jobs", "execute") for event in events), 1)
+        self.assertEqual(sum(event[:3] == ("sql", "import", "sql") for event in events), 1)
+        actual_import = next(event for event in events if event[:3] == ("sql", "import", "sql"))
+        pending_write = next(event for event in events if event[:3] == ("storage", "cp", "--no-clobber")
+                             and "/snapshot-import-123-1-submitting-" in event[4])
+        self.assertLess(events.index(pending_write), events.index(actual_import))
+        self.assertEqual(actual_import[3:7], (
+            cfg.cloud_sql_instance_name, staged_uri, f"--database={names['database_name']}",
+            f"--user={names['database_user']}",
+        ))
+        applies = [event for event in events if event[0] == "apply"]
+        self.assertEqual(len(applies), 3)
+        self.assertTrue(all(not any(arg.startswith("-target=") for arg in event) for event in applies[1:]))
+        source_bucket.blob.assert_called_once_with("frozen/release.sql", generation=11)
+        self.assertEqual(held.rewrite.call_count, 2)
+        self.assertEqual(held.rewrite.call_args.kwargs["if_generation_match"], 0)
+        self.assertEqual(held.rewrite.call_args.kwargs["if_source_generation_match"], 11)
+        held.patch.assert_called_once_with(if_generation_match=23, if_metageneration_match=1)
+
+    def test_snapshot_dump_rejects_tenant_scope_and_commands_before_import(self) -> None:
+        from hashlib import sha256
+        from io import BytesIO
+
+        from product_ops.deployment.staging_snapshot import validate_staging_snapshot_sql
+
+        tenant = "00000000-0000-0000-0000-000000000123"
+        dump = (
+            f"COPY core.tenants (tenant_id) FROM stdin;\n{tenant}\n\\.\n"
+            "COPY core.stores (tenant_id) FROM stdin;\n" + f"{tenant}\n" * 10 + "\\.\n"
+            "COPY odp_runtime.durable_documents (doc_id) FROM stdin;\nnative-document\n\\.\n"
+        ).encode()
+        for payload in (
+            dump + b"CREATE TABLE anything(id integer);\n",
+            dump + b"COPY identity.accounts (account_id) FROM stdin;\nvalue\n\\.\n",
+            dump.replace(tenant.encode(), b"00000000-0000-0000-0000-000000000456"),
+            dump.replace(b"\n\\.\n", b"\\\n\\.\n"),
+            b"-- disallowed CR\rSELECT current_user;\n" + dump,
+        ):
+            with self.subTest(payload_type=len(payload)), self.assertRaises(RuntimeError):
+                validate_staging_snapshot_sql(
+                    BytesIO(payload), tenant_id=tenant, content_sha256=f"sha256:{sha256(payload).hexdigest()}",
+                )
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            validate_staging_snapshot_sql(BytesIO(dump), tenant_id=tenant, content_sha256="sha256:" + "0" * 64)
+
+    def test_partial_apply_snapshot_outputs_depend_on_already_created_resources(self) -> None:
+        outputs = (MODULE_DIR / "outputs.tf").read_text(encoding="utf-8")
+        expressions = {
+            "release_id": "depends_on = [terraform_data.staging_ownership]",
+            "staging_project_id": "google_sql_database.staging.project",
+            "staging_cloud_sql_instance": "google_sql_database.staging.instance",
+            "staging_tenant_id": "depends_on = [terraform_data.staging_ownership]",
+        }
+        for name, expression in expressions.items():
+            with self.subTest(output=name):
+                body = re.search(rf'output "{name}" \{{([^}}]*)\}}', outputs)
+                self.assertIsNotNone(body)
+                self.assertIn(expression, body.group(1))
+
     def test_create_does_not_apply_the_services_when_the_migration_fails(self) -> None:
         import tempfile
         import unittest.mock as mock
@@ -2958,6 +3195,223 @@ class EphemeralStagingVerificationAndHoldTests(unittest.TestCase):
         self.manifest_digest = "sha256:" + "b" * 64
         self.project_id = "oday-staging-proj"
         self.now = datetime(2026, 8, 27, 6, 0, 0, tzinfo=UTC)
+
+    def test_admitted_manifest_binds_the_snapshot_reference_without_claiming_materialization(self) -> None:
+        from delivery_toolchain.release.release_manifest import compute_manifest_digest
+        from product_ops.deployment.staging_lifecycle import verify_ephemeral_staging
+        from tests.release.test_runtime_admission import build_manifest
+
+        manifest = build_manifest(self.candidate_sha)
+        manifest["release_id"] = self.release_id
+        manifest["manifest_digest"] = compute_manifest_digest(manifest)
+        snapshot = manifest["data_snapshot"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "RELEASE_MANIFEST.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            receipt = verify_ephemeral_staging(
+                self.release_id, self.candidate_sha, manifest["manifest_digest"], self.project_id,
+                dry_run=True, stage_executor=lambda _stage, _context: {"success": True},
+                release_profile="full", admitted_manifest_path=path,
+            )
+            self.assertTrue(receipt.success, receipt.errors)
+            stage = next(row for row in receipt.resources if row["stage"] == "data_platform_snapshot")
+            self.assertTrue(stage["details"].startswith("Dry-run snapshot stage."))
+            self.assertEqual(stage["proof"]["data_snapshot"], {
+                "manifest_digest": manifest["manifest_digest"],
+                "snapshot_id": snapshot["id"],
+                "object_generation": snapshot["object_generation"],
+                "content_sha256": snapshot["content_sha256"],
+                "data_contract_digest": snapshot["data_contract_digest"],
+                "materialization_verified": False,
+            })
+            self.assertNotIn(snapshot["uri"], json.dumps(receipt.to_dict()))
+
+            for release_id, sha, digest, profile in (
+                ("odp-other-release", self.candidate_sha, manifest["manifest_digest"], "full"),
+                (self.release_id, "c" * 40, manifest["manifest_digest"], "full"),
+                (self.release_id, self.candidate_sha, self.manifest_digest, "full"),
+                (self.release_id, self.candidate_sha, manifest["manifest_digest"], "core-ops"),
+            ):
+                with self.subTest(release_id=release_id, sha=sha, digest=digest, profile=profile):
+                    def unexpected_stage(*_args):
+                        self.fail("a mismatched admitted manifest must stop rehearsal stages")
+
+                    rejected = verify_ephemeral_staging(
+                        release_id, sha, digest, self.project_id,
+                        dry_run=True, stage_executor=unexpected_stage,
+                        release_profile=profile, admitted_manifest_path=path,
+                    )
+                    self.assertFalse(rejected.success)
+                    self.assertEqual(rejected.resources, [])
+
+    def test_full_live_verification_stops_before_domain_switch_on_health_only_snapshot(self) -> None:
+        from unittest.mock import patch
+
+        from delivery_toolchain.release.release_manifest import compute_manifest_digest
+        from product_ops.deployment import staging_lifecycle as lifecycle
+        from tests.release.test_runtime_admission import build_manifest
+
+        manifest = build_manifest(self.candidate_sha)
+        manifest["release_id"] = self.release_id
+        manifest["manifest_digest"] = compute_manifest_digest(manifest)
+        self.manifest_digest = manifest["manifest_digest"]
+        outputs = self._valid_outputs()
+        outputs["staging_audit_worm"] = lifecycle._staging_audit_runtime_env(self.release_id, self.project_id)
+        operator = outputs["staging_runtime_service_account"]
+        stages = []
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "RELEASE_MANIFEST.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with (
+                patch.object(
+                    lifecycle, "_load_live_state_for_release", return_value=({"outputs": outputs}, None, []),
+                ),
+                patch.object(lifecycle, "_live_gcloud", side_effect=lambda argv, **_kwargs: argv[3]),
+                patch.object(lifecycle, "_live_identity_token", return_value="fake-token"),
+                patch.object(lifecycle, "_live_json_get", return_value={"status": "ok"}) as health,
+            ):
+                live_executor = lifecycle.make_live_rehearsal_executor(
+                    outputs, project_id=self.project_id, region="asia-east1", operator_identity=operator,
+                )
+
+                def execute(stage, context):
+                    stages.append(stage)
+                    if stage == "data_platform_snapshot":
+                        return live_executor(stage, context)
+                    return {"success": True}
+
+                receipt = lifecycle.verify_ephemeral_staging(
+                    self.release_id, self.candidate_sha, self.manifest_digest, self.project_id,
+                    operator_identity=operator, lifecycle_outputs=outputs, stage_executor=execute,
+                    worker_image=outputs["staging_worker_image"], scheduler_image=outputs["staging_scheduler_image"],
+                    release_profile="full", admitted_manifest_path=path, now=self.now,
+                )
+                health.assert_called_once_with(f"{outputs['staging_api_uri']}/platform/health", "fake-token")
+
+        self.assertFalse(receipt.success)
+        self.assertTrue(receipt.remediation_required)
+        self.assertEqual(stages, ["db_expand_migration", "data_platform_snapshot"])
+        snapshot_receipt = receipt.resources[-1]
+        self.assertEqual(snapshot_receipt["status"], "failed")
+        self.assertFalse(snapshot_receipt["proof"]["data_snapshot"]["materialization_verified"])
+        self.assertIn("materialization", snapshot_receipt["details"])
+
+    def test_full_snapshot_stage_runs_readback_against_the_same_imported_release(self) -> None:
+        from unittest.mock import patch
+
+        from delivery_toolchain.release.release_manifest import compute_manifest_digest
+        from product_ops.deployment import staging_lifecycle as lifecycle
+        from product_ops.deployment.staging_snapshot import STAGING_SNAPSHOT_FORECAST_TABLES
+        from tests.release.test_runtime_admission import build_manifest
+
+        manifest = build_manifest(self.candidate_sha)
+        manifest["release_id"] = self.release_id
+        manifest["data_snapshot"]["uri"] = "gs://snapshots-taiwan/release.sql"
+        manifest["manifest_digest"] = compute_manifest_digest(manifest)
+        self.manifest_digest = manifest["manifest_digest"]
+        snapshot = manifest["data_snapshot"]
+        outputs = self._valid_outputs()
+        audit = lifecycle._staging_audit_runtime_env(self.release_id, self.project_id)
+        outputs["staging_audit_worm"] = audit
+        base_counts = {"core.tenants": 1, "core.stores": 10, "odp_runtime.durable_documents": 1}
+        checkpoint = {
+            "status": "imported", "hold_released": True, "operation": "op-import-1",
+            "release_id": self.release_id, "manifest_digest": self.manifest_digest,
+            "candidate_sha": self.candidate_sha, "snapshot_id": snapshot["id"], "source_uri": snapshot["uri"],
+            "object_generation": snapshot["object_generation"], "content_sha256": snapshot["content_sha256"],
+            "data_contract_digest": snapshot["data_contract_digest"], "destination_generation": 23,
+            "copy_counts": {**base_counts, **dict.fromkeys(STAGING_SNAPSHOT_FORECAST_TABLES, 1)},
+            "target": outputs,
+        }
+        marker = {"outputs": outputs, "snapshot_import": checkpoint}
+        operator = outputs["staging_runtime_service_account"]
+        job_description = {
+            "template": {"template": {
+                "containers": [{
+                    "image": outputs["staging_worker_image"],
+                    "env": [{"name": name, "value": value} for name, value in audit.items()],
+                }],
+                "vpcAccess": {"egress": "ALL_TRAFFIC"},
+            }},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "RELEASE_MANIFEST.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            for actual_identity in (operator, "wrong-runtime@invalid.example"):
+                with self.subTest(actual_identity=actual_identity):
+                    job_description["template"]["template"]["serviceAccount"] = actual_identity
+                    with (
+                        patch.object(lifecycle, "_load_live_state_for_release", return_value=(marker, [], [])),
+                        patch.object(lifecycle, "_live_gcloud", side_effect=lambda argv, **_kw: argv[3]) as cloud,
+                        patch.object(lifecycle, "_live_cloud_run_description", return_value=job_description),
+                        patch.object(lifecycle, "_live_identity_token", return_value="fake-token"),
+                        patch.object(lifecycle, "_live_json_get", return_value={"status": "ok"}),
+                    ):
+                        executor = lifecycle.make_live_rehearsal_executor(
+                            outputs, project_id=self.project_id, region="asia-east1", operator_identity=operator,
+                        )
+                        stages = []
+
+                        def execute(stage, context, called_stages=stages, live_executor=executor):
+                            called_stages.append(stage)
+                            if stage == "data_platform_snapshot":
+                                return live_executor(stage, context)
+                            return {"success": stage != "api_web_authenticated_smoke"}
+
+                        receipt = lifecycle.verify_ephemeral_staging(
+                            self.release_id, self.candidate_sha, self.manifest_digest, self.project_id,
+                            operator_identity=operator, lifecycle_outputs=outputs, stage_executor=execute,
+                            worker_image=outputs["staging_worker_image"], scheduler_image=outputs["staging_scheduler_image"],
+                            release_profile="full", admitted_manifest_path=path, now=self.now, state_dir=directory,
+                        )
+                    self.assertFalse(receipt.success)
+                    self.assertNotIn("web_custom_domain", stages)
+                    snapshot_stage = next(stage for stage in receipt.resources if stage["stage"] == "data_platform_snapshot")
+                    proof = snapshot_stage["proof"]["data_snapshot"]
+                    job_calls = [
+                        call.args[0] for call in cloud.call_args_list if call.args[0][:3] == ["run", "jobs", "execute"]
+                    ]
+                    if actual_identity == operator:
+                        self.assertTrue(proof["materialization_verified"])
+                        self.assertEqual(proof["sql_import_operation"], "op-import-1")
+                        self.assertEqual(len(job_calls), 1)
+                        args = next(arg for arg in job_calls[0] if arg.startswith("--args=")).split(",")
+                        self.assertIn(f"--runtime-service-account={operator}", args)
+                        self.assertIn("api_web_authenticated_smoke", stages)
+                    else:
+                        self.assertFalse(proof["materialization_verified"])
+                        self.assertEqual(job_calls, [])
+                        self.assertNotIn("api_web_authenticated_smoke", stages)
+                        self.assertIn("raised exception: RuntimeError", snapshot_stage["details"])
+
+    def test_full_live_verification_requires_the_same_admitted_manifest_before_stages(self) -> None:
+        from unittest.mock import patch
+
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        outputs = self._valid_outputs()
+        with (
+            patch.object(lifecycle, "_load_live_state_for_release", return_value=({"outputs": outputs}, None, [])),
+            patch.object(lifecycle, "_write_lifecycle_state") as write_marker,
+        ):
+            stages = []
+
+            def record_stage(stage, _context):
+                stages.append(stage)
+                return {"success": True}
+
+            receipt = lifecycle.verify_ephemeral_staging(
+                self.release_id, self.candidate_sha, self.manifest_digest, self.project_id,
+                operator_identity=outputs["staging_runtime_service_account"], lifecycle_outputs=outputs,
+                worker_image=outputs["staging_worker_image"], scheduler_image=outputs["staging_scheduler_image"],
+                stage_executor=record_stage, release_profile="full", now=self.now,
+            )
+
+        self.assertFalse(receipt.success)
+        write_marker.assert_not_called()
+        self.assertEqual(stages, [])
+        self.assertIn("Full staging verification requires its admitted manifest", " ".join(receipt.errors))
 
     def _seed_live_state(self, state_dir: Path) -> None:
         from product_ops.deployment.staging_lifecycle import (
@@ -5777,6 +6231,8 @@ class StagingLiveE2EGateTests(unittest.TestCase):
         self.assertEqual(
             re.findall(r'resource "google_[a-z0-9_]*iam_member" "(\w+)"', main_text),
             [
+                "staging_audit_access",
+                "staging_audit_token",
                 "staging_runtime_cloudsql",
                 "staging_runtime_db_url",
                 "staging_runtime_data",

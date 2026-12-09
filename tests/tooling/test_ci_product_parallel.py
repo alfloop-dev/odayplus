@@ -1310,7 +1310,10 @@ def protected_checkout_violations(name: str, workflow: dict[str, Any]) -> list[s
     scoped = name in FROZEN_REVIEW_WORKFLOWS
     runtime_release = name == "deploy-dev.yml"
     if scoped:
-        if workflow["jobs"].get("freeze-policy") != FROZEN_REVIEW_POLICY:
+        policy = FROZEN_REVIEW_POLICY
+        if name in {"ci.yml", "merge-queue-review-gate.yml"}:
+            policy = {**policy, "permissions": {**policy["permissions"], "contents": "read"}}
+        if workflow["jobs"].get("freeze-policy") != policy:
             violations.append(f"{name}: frozen review policy must resolve before checkout")
     elif not runtime_release:
         steps = load_pr_workflow("assisted-intake-design-validation.yml")["jobs"]["validate-contract-package"]["steps"]

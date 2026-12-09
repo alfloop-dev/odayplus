@@ -143,6 +143,21 @@ def flag(name):
     return argv[argv.index(name) + 1] if name in argv else None
 
 
+if argv[:1] == ["api"] and "/branches/" in argv[1]:
+    print(json.dumps(fixture["base_branch"]))
+    sys.exit(0)
+
+if argv[:1] == ["api"] and "/git/commits/" in argv[1]:
+    sha = argv[1].rsplit("/", 1)[-1]
+    parents = fixture["commit_parents"][sha]
+    print(json.dumps({"sha": sha, "parents": [{"sha": parent} for parent in parents]}))
+    sys.exit(0)
+
+if argv[:1] == ["api"] and argv[1].split("?")[0].endswith("/pulls"):
+    sha = argv[1].split("/commits/", 1)[1].split("/", 1)[0]
+    print(json.dumps([fixture["associated_prs"].get(sha, [])]))
+    sys.exit(0)
+
 if argv[:1] == ["api"] and "/pulls/" in argv[1]:
     number = argv[1].rsplit("/", 1)[-1]
     record({"call": "pr_view", "pr": number})
@@ -191,6 +206,11 @@ def _run_review_gate(
     group_head: str = GROUP_SHA,
     source_repo: str = "alfloop-dev/odayplus",
     source_branch: str = "task/example",
+    earlier_branch: str | None = None,
+    earlier_repo: str = "alfloop-dev/odayplus",
+    event_name: str = "merge_group",
+    omit_earlier_pr: bool = False,
+    earlier_single_parent: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     """Execute the review gate's real shell with a stubbed `gh`.
 
@@ -202,11 +222,35 @@ def _run_review_gate(
     stub.write_text(GH_STUB, encoding="utf-8")
     stub.chmod(0o755)
 
+    repo = "alfloop-dev/odayplus"
+    queue_base = "f" * 40
+    protected_tip = "a" * 40 if earlier_branch else queue_base
+    earlier_head = "9" * 40
+    last_head = pr_heads.get("1284", PR_HEAD_SHA)
+    merged = event_name == "push"
+    fixture = {"pr_heads": pr_heads, "statuses": statuses, "source_repo": source_repo, "source_branch": source_branch,
+               "base_branch": {"name": "dev", "protected": True, "commit": {"sha": protected_tip}},
+               "commit_parents": {group_head: [queue_base, last_head]}, "associated_prs": {}}
+    for num, repo_name, branch, candidate, commit in [
+        (1284, source_repo, source_branch, last_head, group_head),
+        (1283, earlier_repo, earlier_branch, earlier_head, queue_base),
+    ]:
+        if branch is None or (num == 1283 and omit_earlier_pr):
+            continue
+        fixture["associated_prs"][commit if merged else candidate] = [{
+            "number": num, "state": "closed" if merged else "open",
+            "merged_at": "2026-12-03T17:39:04Z" if merged else None,
+            "merge_commit_sha": commit,
+            "base": {"repo": {"full_name": repo}, "ref": "dev"},
+            "head": {"repo": {"full_name": repo_name}, "ref": branch, "sha": candidate},
+        }]
+    if earlier_branch:
+        parents = [protected_tip]
+        if not earlier_single_parent:
+            parents.append(earlier_head)
+        fixture["commit_parents"][queue_base] = parents
     fixture_path = tmp_path / "fixture.json"
-    fixture_path.write_text(
-        json.dumps({"pr_heads": pr_heads, "statuses": statuses, "source_repo": source_repo, "source_branch": source_branch}),
-        encoding="utf-8",
-    )
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
     calls_path = tmp_path / "calls.jsonl"
     calls_path.write_text("", encoding="utf-8")
 
@@ -223,16 +267,23 @@ def _run_review_gate(
         }
     )
     event = tmp_path / "event.json"
-    event.write_text(json.dumps({"merge_group": {"head_ref": head_ref, "base_ref": "refs/heads/dev"}}))
+    if merged:
+        payload = {"ref": "refs/heads/dev", "before": protected_tip, "after": group_head,
+                   "repository": {"full_name": repo}}
+    else:
+        payload = {"merge_group": {"head_ref": head_ref, "base_ref": "refs/heads/dev",
+                                   "base_sha": queue_base, "head_sha": group_head}}
+    event.write_text(json.dumps(payload), encoding="utf-8")
     outputs = tmp_path / "outputs"
     outputs.touch()
-    env.update(GITHUB_EVENT_NAME="merge_group", GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(outputs))
+    env.update(GITHUB_EVENT_NAME=event_name, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(outputs),
+               GITHUB_REF_PROTECTED="true", GITHUB_SHA=group_head)
     selection = _load_yaml(FROZEN_REVIEW_POLICY_PATH)["jobs"]["select"]["steps"][0]["run"]
     selected = subprocess.run(["bash", "-c", selection], env=env, cwd=tmp_path, capture_output=True, text=True)
     values = dict(line.split("=", 1) for line in outputs.read_text().splitlines()) if selected.returncode == 0 else {}
     env.update(PR_NUMBER=values.get("pr_number", ""), PR_HEAD=values.get("pr_head", ""))
 
-    proc = subprocess.run(
+    proc = selected if merged else subprocess.run(
         ["bash", "-c", _review_gate_step()["run"]],
         env=env,
         cwd=tmp_path,
@@ -452,6 +503,11 @@ def test_scenario_3_unrecognised_queue_ref_is_refused(tmp_path: Path) -> None:
         ("alfloop-dev/odayplus", "task/ODP-OSS-POLICY-D01-AMENDMENT-261123", ".orchestrator/test_supervisor.py"),
         ("alfloop-dev/odayplus", "task/ODP-NPM-CROSS-SPAWN-AUDIT-261201", ".orchestrator/test_supervisor.py"),
         ("alfloop-dev/odayplus", "task/ODP-MLFLOW-SECURITY-AUDIT-261201", ".orchestrator/test_supervisor.py"),
+        ("alfloop-dev/odayplus", "task/ODP-NATIVE-CAPTURE-POSTGRES-CI-RETRY-261203", ".orchestrator/test_supervisor.py"),
+        ("alfloop-dev/odayplus", "task/ODP-PRICEOPS-CAPTURED-PLAN-COMMAND-261203", ".orchestrator/test_supervisor.py"),
+        ("fork/odayplus", "task/ODP-PRICEOPS-CAPTURED-PLAN-COMMAND-261203", ""),
+        ("alfloop-dev/odayplus", "task/ODP-SITESCORE-INPUT-VALIDATION-261203", ".orchestrator/test_supervisor.py"),
+        ("alfloop-dev/odayplus", "task/ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001", ".orchestrator/test_supervisor.py"),
         ("fork/odayplus", "task/ODP-STAGING-PASSWORD-JOURNEY-261121", ""),
     ],
 )
@@ -471,6 +527,50 @@ def test_merge_group_resolves_release_freeze_from_pr_source(tmp_path: Path, sour
 # ==============================================================================
 # Scenario 4: Head change re-validation
 # ==============================================================================
+
+
+@pytest.mark.parametrize("event_name", ["merge_group", "push"])
+@pytest.mark.parametrize(("source_repo", "expected"), [
+    ("alfloop-dev/odayplus", ".orchestrator/test_supervisor.py"),
+    ("fork/odayplus", ""),
+])
+def test_batched_earlier_pr_controls_frozen_checkout(
+    tmp_path: Path, event_name: str, source_repo: str, expected: str,
+) -> None:
+    process, _ = _run_review_gate(
+        tmp_path, head_ref=QUEUE_REF, pr_heads={"1284": PR_HEAD_SHA},
+        statuses={PR_HEAD_SHA: [{"context": "task-review-gate", "state": "success"}]},
+        earlier_branch="task/ODP-SITESCORE-ATTEMPT-RETRY-CONVERGENCE-261203",
+        earlier_repo=source_repo, event_name=event_name,
+    )
+    assert process.returncode == 0, process.stderr
+    outputs = (tmp_path / "outputs").read_text().splitlines()
+    assert f"path={expected}" in outputs
+    if event_name == "merge_group":
+        assert "pr_number=1284" in outputs and f"pr_head={PR_HEAD_SHA}" in outputs
+
+
+@pytest.mark.parametrize("event_name", ["merge_group", "push"])
+def test_batched_unverifiable_earlier_pr_refuses_checkout(tmp_path: Path, event_name: str) -> None:
+    process, calls = _run_review_gate(
+        tmp_path, head_ref=QUEUE_REF, pr_heads={"1284": PR_HEAD_SHA},
+        statuses={PR_HEAD_SHA: [{"context": "task-review-gate", "state": "success"}]},
+        earlier_branch="task/ODP-POSTGRES-INITIALIZATION-POOL-CLEANUP-261203",
+        omit_earlier_pr=True, event_name=event_name,
+    )
+    assert process.returncode == 1
+    assert (tmp_path / "outputs").read_text() == ""
+    assert _posted(calls, "success") == []
+
+
+def test_protected_dev_push_refuses_unattributed_single_parent(tmp_path: Path) -> None:
+    process, _ = _run_review_gate(
+        tmp_path, head_ref=QUEUE_REF, pr_heads={"1284": PR_HEAD_SHA}, statuses={},
+        earlier_branch="task/ODP-POSTGRES-INITIALIZATION-POOL-CLEANUP-261203",
+        omit_earlier_pr=True, earlier_single_parent=True, event_name="push",
+    )
+    assert process.returncode == 1
+    assert (tmp_path / "outputs").read_text() == ""
 
 
 def test_scenario_4_changed_head_cannot_reuse_the_previous_approval(

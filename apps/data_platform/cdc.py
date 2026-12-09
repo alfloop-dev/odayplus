@@ -64,7 +64,7 @@ from enum import StrEnum
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
-from apps.data_platform.contracts import SourceEnvelope, SourceKind
+from apps.data_platform.contracts import ORDERS_BUSINESS_TIMEZONE, SourceEnvelope, SourceKind
 from apps.data_platform.deletion import (
     DeleteEvent,
     DeletePropagationMode,
@@ -872,7 +872,8 @@ def plan_snapshot_recovery(
         raise ValueError("snapshot recovery is only planned for an expired checkpoint")
     horizon = now.astimezone(UTC) - oplog_retention
     start = min(checkpoint.last_server_timestamp.astimezone(UTC), horizon)
-    partitions = _daily_partitions(start.date(), now.astimezone(UTC).date())
+    timezone = ORDERS_BUSINESS_TIMEZONE if checkpoint.source_kind is SourceKind.ORDERS else UTC
+    partitions = _daily_partitions(start.astimezone(timezone).date(), now.astimezone(timezone).date())
     return SnapshotRecoveryPlan(
         source_kind=checkpoint.source_kind,
         partition_id=checkpoint.partition_id,

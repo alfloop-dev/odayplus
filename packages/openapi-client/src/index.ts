@@ -663,6 +663,20 @@ export type ShellFranchiseeTask = {
   time?: string;
 };
 
+export type ShellFranchiseeReportAttachment = {
+  id: string;
+  filename: string;
+  fileType: string;
+  sizeBytes: number;
+  sha256: string;
+};
+
+export type ShellFranchiseeReportAttachmentInput = {
+  filename: string;
+  fileType: string;
+  contentBase64: string;
+};
+
 export type ShellFranchiseeReport = {
   reportId: string;
   category: string;
@@ -670,10 +684,19 @@ export type ShellFranchiseeReport = {
   status: string;
   createdAt: string;
   storeId: string;
+  attachments?: ShellFranchiseeReportAttachment[];
+};
+
+export type ShellFranchiseeMeta = ShellMeta & {
+  scope?: {
+    subjectId?: string;
+    storeId?: string;
+  };
+  viewport?: string;
 };
 
 export type ShellFranchiseeResponse = {
-  meta: ShellMeta;
+  meta: ShellFranchiseeMeta;
   store: { id: string; label: string };
   tasks: ShellFranchiseeTask[];
   notifications: Array<{
@@ -1406,8 +1429,13 @@ export class OdpApiClient {
   }
 
   submitShellFranchiseeReport(
-    body: { category: string; message: string; storeId?: string },
-    options: { correlationId?: string; idempotencyKey?: string } = {},
+    body: {
+      category: string;
+      message: string;
+      storeId?: string;
+      attachments?: ShellFranchiseeReportAttachmentInput[];
+    },
+    options: { correlationId?: string; idempotencyKey?: string; ifActorMatch?: string } = {},
   ): Promise<ShellFranchiseeReportResponse> {
     return this.request<ShellFranchiseeReportResponse>(
       "/api/v1/operator/shell/franchisee/reports",
@@ -1416,6 +1444,7 @@ export class OdpApiClient {
         body,
         correlationId: options.correlationId,
         idempotencyKey: options.idempotencyKey,
+        ifActorMatch: options.ifActorMatch,
       },
     );
   }

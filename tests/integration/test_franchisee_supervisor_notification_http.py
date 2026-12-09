@@ -7,9 +7,11 @@ No request-state principal/admission port or business writer is replaced.
 """
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
@@ -20,7 +22,11 @@ from fastapi.testclient import TestClient
 from apps.api.app.routes.operator import create_operator_router
 from apps.api.oday_api.security import dependencies
 from modules.opsboard.application.operator_live_repository import OperatorLiveRepository
-from modules.opsboard.application.shell import AUDIT_EVENTS, FRANCHISEE_REPORTS
+from modules.opsboard.application.shell import (
+    AUDIT_EVENTS,
+    FRANCHISEE_REPORT_ATTACHMENTS,
+    FRANCHISEE_REPORTS,
+)
 from modules.opsboard.auth import (
     AuthBoundaryConfig,
     AuthenticationBoundary,
@@ -324,3 +330,417 @@ def test_signed_franchisee_requires_exact_portal_module_without_console_access(s
     assert response.json()["detail"] == "module outside principal scope"
     assert context.saved_facts() == before
     assert context.saved_facts()[0] == [report]
+
+
+JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+WEBP_BYTES = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+
+def _attachment_input(filename: str, file_type: str, data: bytes) -> dict[str, str]:
+    return {
+        "filename": filename,
+        "fileType": file_type,
+        "contentBase64": base64.b64encode(data).decode("ascii"),
+    }
+
+
+def _photo_headers(context: SignedContext, key: str, subject: str = FRANCHISEE) -> dict[str, str]:
+    return {
+        **context.headers(subject),
+        "Idempotency-Key": key,
+        "If-Actor-Match": subject,
+    }
+
+
+def _saved_photo_report(
+    context: SignedContext,
+    *,
+    key: str = "photo-report-idem-1",
+    attachments: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    payload_files = attachments or [
+        _attachment_input("cooler-leak.jpg", "image/jpeg", JPEG_BYTES),
+        _attachment_input("panel.png", "image/png", PNG_BYTES),
+        _attachment_input("counter.webp", "image/webp", WEBP_BYTES),
+    ]
+    body = {
+        "storeId": STORE,
+        "category": "equipment",
+        "message": MESSAGE,
+        "attachments": payload_files,
+    }
+    response = context.client.post(
+        BASE + "/franchisee/reports",
+        headers=_photo_headers(context, key),
+        json=body,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_signed_photo_report_roundtrip_descriptors_audit_and_authorized_download(signed_context):
+    context = signed_context
+    result = _saved_photo_report(context)
+    report = result["report"]
+    expected_raws = [
+        ("cooler-leak.jpg", "image/jpeg", JPEG_BYTES),
+        ("panel.png", "image/png", PNG_BYTES),
+        ("counter.webp", "image/webp", WEBP_BYTES),
+    ]
+    descriptors = report["attachments"]
+    assert len(descriptors) == 3
+    for descriptor, (filename, file_type, raw) in zip(descriptors, expected_raws, strict=True):
+        assert set(descriptor.keys()) == {"id", "filename", "fileType", "sizeBytes", "sha256"}
+        assert descriptor["filename"] == filename
+        assert descriptor["fileType"] == file_type
+        assert descriptor["sizeBytes"] == len(raw)
+        assert descriptor["sha256"] == sha256(raw).hexdigest()
+    # Raw bytes / base64 must never appear in write response, report record, or audit event.
+    for _, _, raw in expected_raws:
+        b64 = base64.b64encode(raw).decode("ascii")
+        assert b64 not in str(result)
+
+    stored_reports, stored_audits = context.saved_facts()
+    assert stored_reports == [report]
+    matched_audits = [e for e in stored_audits if e.get("targetId") == report["reportId"]]
+    assert len(matched_audits) == 1
+    assert matched_audits[0]["metadata"]["attachments"] == descriptors
+    for _, _, raw in expected_raws:
+        assert base64.b64encode(raw).decode("ascii") not in str(matched_audits[0])
+
+    # Franchisee view shows own saved report with safe descriptors only.
+    view = context.client.get(BASE + "/franchisee", headers=context.headers())
+    assert view.status_code == 200, view.text
+    assert view.json()["meta"]["scope"] == {"subjectId": FRANCHISEE, "storeId": STORE}
+    assert view.json()["reports"][0]["attachments"] == descriptors
+
+    # Authorized current supervisors can read exact report and download verified bytes.
+    for supervisor in (SUPERVISOR_A, SUPERVISOR_B):
+        headers = context.headers(supervisor)
+        source = context.client.get(
+            BASE + "/franchisee/reports/" + report["reportId"],
+            headers=headers,
+        )
+        assert source.status_code == 200, source.text
+        assert source.json()["report"] == report
+        for descriptor, (_, _, raw) in zip(descriptors, expected_raws, strict=True):
+            download = context.client.get(
+                f"{BASE}/franchisee/reports/{report['reportId']}/attachments/{descriptor['id']}/content",
+                headers=headers,
+            )
+            assert download.status_code == 200, download.text
+            assert download.content == raw
+            assert download.headers["content-type"].startswith("application/octet-stream")
+            assert download.headers["content-disposition"].startswith("attachment; filename=")
+            assert "no-store" in download.headers["cache-control"]
+            assert download.headers["x-content-type-options"] == "nosniff"
+            assert download.headers["x-content-sha256"] == descriptor["sha256"]
+
+
+def test_signed_photo_report_identical_replay_and_payload_mismatch_conflicts(signed_context):
+    context = signed_context
+    key = "photo-replay-conflict-key"
+    first_attachment = _attachment_input("photo-a.jpg", "image/jpeg", JPEG_BYTES)
+    body = {
+        "storeId": STORE,
+        "category": "equipment",
+        "message": MESSAGE,
+        "attachments": [first_attachment],
+    }
+    headers = _photo_headers(context, key)
+    first = context.client.post(BASE + "/franchisee/reports", headers=headers, json=body)
+    assert first.status_code == 200, first.text
+    assert first.json()["idempotentReplay"] is False
+    before_facts = context.saved_facts()
+    before_blobs = context.shell_owner().list_records(FRANCHISEE_REPORT_ATTACHMENTS)
+    assert len(before_blobs) == 1
+
+    # Exact replay returns same report with idempotentReplay=True and writes nothing new.
+    replay = context.client.post(BASE + "/franchisee/reports", headers=headers, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["idempotentReplay"] is True
+    assert replay.json()["report"] == first.json()["report"]
+    assert context.saved_facts() == before_facts
+    assert context.shell_owner().list_records(FRANCHISEE_REPORT_ATTACHMENTS) == before_blobs
+
+    # Same key with omitted attachments, changed filename, changed type, or changed bytes -> 409.
+    conflicting_bodies = [
+        {"storeId": STORE, "category": "equipment", "message": MESSAGE},
+        {
+            "storeId": STORE,
+            "category": "equipment",
+            "message": MESSAGE,
+            "attachments": [_attachment_input("renamed.jpg", "image/jpeg", JPEG_BYTES)],
+        },
+        {
+            "storeId": STORE,
+            "category": "equipment",
+            "message": MESSAGE,
+            "attachments": [_attachment_input("photo-a.jpg", "image/png", PNG_BYTES)],
+        },
+        {
+            "storeId": STORE,
+            "category": "equipment",
+            "message": MESSAGE,
+            "attachments": [_attachment_input("photo-a.jpg", "image/jpeg", JPEG_BYTES + b"\x00")],
+        },
+    ]
+    for conflict_body in conflicting_bodies:
+        conflict = context.client.post(
+            BASE + "/franchisee/reports",
+            headers=headers,
+            json=conflict_body,
+        )
+        assert conflict.status_code == 409, conflict.text
+    assert context.saved_facts() == before_facts
+    assert context.shell_owner().list_records(FRANCHISEE_REPORT_ATTACHMENTS) == before_blobs
+
+
+def test_signed_photo_report_after_write_failure_rolls_back_all_records_and_bytes(
+    signed_context, monkeypatch
+):
+    context = signed_context
+    original_save_record = DurableShellRepository.save_record
+
+    def fail_on_audit(self, collection, doc_id, record):
+        if collection == AUDIT_EVENTS:
+            raise RuntimeError("injected audit persistence failure")
+        return original_save_record(self, collection, doc_id, record)
+
+    monkeypatch.setattr(DurableShellRepository, "save_record", fail_on_audit)
+    key = "rollback-photo-key"
+    with pytest.raises(RuntimeError, match="injected audit persistence failure"):
+        context.client.post(
+            BASE + "/franchisee/reports",
+            headers=_photo_headers(context, key),
+            json={
+                "storeId": STORE,
+                "category": "equipment",
+                "message": MESSAGE,
+                "attachments": [_attachment_input("leak.jpg", "image/jpeg", JPEG_BYTES)],
+            },
+        )
+    owner = context.shell_owner()
+    assert owner.list_records(FRANCHISEE_REPORTS) == []
+    assert owner.list_records(FRANCHISEE_REPORT_ATTACHMENTS) == []
+    assert owner.list_records(AUDIT_EVENTS) == []
+    assert owner.list_idempotency_records() == []
+
+
+@pytest.mark.parametrize("denial", ["store", "tenant", "role", "anonymous"])
+def test_signed_photo_download_requires_current_supervisor_scope(signed_context, denial):
+    context = signed_context
+    report = _saved_photo_report(context)["report"]
+    attachment_id = report["attachments"][0]["id"]
+    endpoint = f"{BASE}/franchisee/reports/{report['reportId']}/attachments/{attachment_id}/content"
+    subjects = {
+        "store": OTHER_STORE_SUPERVISOR,
+        "tenant": FOREIGN_SUPERVISOR,
+        "role": WRONG_ROLE,
+    }
+    headers = (
+        context.headers(subjects[denial])
+        if denial != "anonymous"
+        else {
+            "X-Subject-Id": SUPERVISOR_A,
+            "X-Operator-Role": "field-lead",
+            "X-Tenant-Id": TENANT,
+            "X-Correlation-Id": CID,
+        }
+    )
+    response = context.client.get(endpoint, headers=headers)
+    assert response.status_code == (401 if denial == "anonymous" else 404)
+    assert JPEG_BYTES not in response.content
+
+
+def test_signed_photo_download_revocation_and_cross_report_attachment_isolation(signed_context):
+    context = signed_context
+    report_a = _saved_photo_report(context, key="photo-iso-a")["report"]
+    report_b = _saved_photo_report(context, key="photo-iso-b")["report"]
+    att_a = report_a["attachments"][0]["id"]
+    endpoint_a = f"{BASE}/franchisee/reports/{report_a['reportId']}/attachments/{att_a}/content"
+    cross_endpoint = f"{BASE}/franchisee/reports/{report_b['reportId']}/attachments/{att_a}/content"
+
+    headers_a = context.headers(SUPERVISOR_A)
+    assert context.client.get(endpoint_a, headers=headers_a).status_code == 200
+    # Cross-report attachment ID must never download another report's bytes.
+    cross = context.client.get(cross_endpoint, headers=headers_a)
+    assert cross.status_code == 404
+    assert JPEG_BYTES not in cross.content
+
+    # Revoking supervisor A's store scope immediately denies download on existing token.
+    context.bundle.identity_store.set_account_scope(SUPERVISOR_A, _scope(store=OTHER_STORE))
+    revoked = context.client.get(endpoint_a, headers=headers_a)
+    assert revoked.status_code == 404
+    assert JPEG_BYTES not in revoked.content
+    # Supervisor B still authorized.
+    ok_b = context.client.get(endpoint_a, headers=context.headers(SUPERVISOR_B))
+    assert ok_b.status_code == 200 and ok_b.content == JPEG_BYTES
+
+
+def test_signed_photo_report_requires_if_actor_match_428_and_rejects_mismatch_409(signed_context):
+    context = signed_context
+    body = {
+        "storeId": STORE,
+        "category": "equipment",
+        "message": MESSAGE,
+        "attachments": [_attachment_input("leak.jpg", "image/jpeg", JPEG_BYTES)],
+    }
+    before = context.saved_facts()
+
+    missing_actor = context.client.post(
+        BASE + "/franchisee/reports",
+        headers={**context.headers(), "Idempotency-Key": "missing-actor-key"},
+        json=body,
+    )
+    assert missing_actor.status_code == 428
+
+    wrong_actor = context.client.post(
+        BASE + "/franchisee/reports",
+        headers={
+            **context.headers(),
+            "Idempotency-Key": "wrong-actor-key",
+            "If-Actor-Match": SUPERVISOR_A,
+        },
+        json=body,
+    )
+    assert wrong_actor.status_code == 409
+    assert context.saved_facts() == before
+    assert context.shell_owner().list_records(FRANCHISEE_REPORT_ATTACHMENTS) == []
+
+
+@pytest.mark.parametrize(
+    "bad_attachments,secret_marker",
+    [
+        (
+            [{"filename": "bad.jpg", "fileType": "image/jpeg", "contentBase64": "SECRET_NOT_BASE64!!!"}],
+            "SECRET_NOT_BASE64",
+        ),
+        (
+            [_attachment_input("spoofed.jpg", "image/jpeg", PNG_BYTES)],
+            base64.b64encode(PNG_BYTES).decode("ascii"),
+        ),
+        (
+            [_attachment_input("evil.svg", "image/svg+xml", b"<svg>SECRET_SVG_PAYLOAD</svg>")],
+            base64.b64encode(b"<svg>SECRET_SVG_PAYLOAD</svg>").decode("ascii"),
+        ),
+        (
+            [_attachment_input("../escape.jpg", "image/jpeg", JPEG_BYTES)],
+            base64.b64encode(JPEG_BYTES).decode("ascii"),
+        ),
+        (
+            [_attachment_input(f"p{i}.jpg", "image/jpeg", JPEG_BYTES) for i in range(11)],
+            base64.b64encode(JPEG_BYTES).decode("ascii"),
+        ),
+        (
+            [
+                _attachment_input("big1.jpg", "image/jpeg", JPEG_BYTES + (b"\x01" * (2 * 1024 * 1024))),
+                _attachment_input("big2.jpg", "image/jpeg", JPEG_BYTES + (b"\x02" * (2 * 1024 * 1024))),
+            ],
+            base64.b64encode(JPEG_BYTES).decode("ascii")[:16],
+        ),
+    ],
+)
+def test_signed_photo_validation_rejects_bad_inputs_without_echoing_raw_bytes(
+    signed_context, bad_attachments, secret_marker
+):
+    context = signed_context
+    before = context.saved_facts()
+    response = context.client.post(
+        BASE + "/franchisee/reports",
+        headers=_photo_headers(context, "bad-photo-validation"),
+        json={
+            "storeId": STORE,
+            "category": "equipment",
+            "message": MESSAGE,
+            "attachments": bad_attachments,
+        },
+    )
+    assert response.status_code == 422, response.text
+    assert secret_marker not in response.text
+    assert context.saved_facts() == before
+    assert context.shell_owner().list_records(FRANCHISEE_REPORT_ATTACHMENTS) == []
+
+
+def test_signed_photo_download_corrupted_storage_returns_503(signed_context):
+    context = signed_context
+    report = _saved_photo_report(context, key="corrupt-storage-key")["report"]
+    attachment_id = report["attachments"][0]["id"]
+    endpoint = f"{BASE}/franchisee/reports/{report['reportId']}/attachments/{attachment_id}/content"
+
+    # Corrupt stored bytes in the tenant-scoped document store (digest mismatch).
+    tenant_store = TenantScopedDocumentStore(context.documents, TENANT)
+    tampered = tenant_store.get(
+        FRANCHISEE_REPORT_ATTACHMENTS,
+        f"{report['reportId']}/{attachment_id}",
+    )
+    tampered["content"] = JPEG_BYTES[:-1] + b"\x00"
+    tenant_store.put(
+        FRANCHISEE_REPORT_ATTACHMENTS,
+        f"{report['reportId']}/{attachment_id}",
+        tampered,
+    )
+
+    corrupted = context.client.get(endpoint, headers=context.headers(SUPERVISOR_A))
+    assert corrupted.status_code == 503
+    assert tampered["content"] not in corrupted.content
+
+
+def test_signed_photo_report_bytes_survive_fresh_app_reopen(tmp_path, monkeypatch):
+    monkeypatch.setenv("ODP_PRODUCT_MODE", "poc")
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+    monkeypatch.setenv("ODP_DEPLOY_ENV", "test")
+    db_path = tmp_path / "owned-fran004-photo-reopen.sqlite3"
+
+    first_bundle = _durable_bundle(db_path)
+    try:
+        _seed_actual_masters_and_accounts(first_bundle)
+        with _signed_client(first_bundle, monkeypatch) as first:
+            saved = _saved_photo_report(
+                first,
+                key="reopen-photo-key",
+                attachments=[_attachment_input("reopen.png", "image/png", PNG_BYTES)],
+            )["report"]
+    finally:
+        first_bundle.engine.close()
+
+    reopened_bundle = _durable_bundle(db_path)
+    try:
+        # Re-seed only in-memory identity/session accounts on the reopened bundle;
+        # durable_documents (report, audit, attachment bytes) come strictly from SQLite.
+        for subject, tenant, role, store in (
+            (SUPERVISOR_A, TENANT, Role.REGIONAL_SUPERVISOR, STORE),
+        ):
+            reopened_bundle.identity_store.save_account(
+                Account(
+                    account_id=UUID(subject),
+                    tenant_id=UUID(tenant),
+                    username=subject,
+                    email=subject + "@example.invalid",
+                    display_name="Synthetic HTTP account " + subject,
+                )
+            )
+            reopened_bundle.identity_store.set_account_roles(subject, [role])
+            reopened_bundle.identity_store.set_account_scope(
+                subject,
+                _scope(tenant, store, module="operator_console"),
+            )
+        with _signed_client(reopened_bundle, monkeypatch) as reopened:
+            descriptor = saved["attachments"][0]
+            headers = reopened.headers(SUPERVISOR_A)
+            source = reopened.client.get(
+                BASE + "/franchisee/reports/" + saved["reportId"],
+                headers=headers,
+            )
+            assert source.status_code == 200, source.text
+            assert source.json()["report"] == saved
+            download = reopened.client.get(
+                f"{BASE}/franchisee/reports/{saved['reportId']}/attachments/{descriptor['id']}/content",
+                headers=headers,
+            )
+            assert download.status_code == 200, download.text
+            assert download.content == PNG_BYTES
+            assert download.headers["x-content-sha256"] == sha256(PNG_BYTES).hexdigest()
+    finally:
+        reopened_bundle.engine.close()

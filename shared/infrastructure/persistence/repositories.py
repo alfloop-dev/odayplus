@@ -5684,6 +5684,22 @@ class DurableListingRepository:
                 raise ValueError("CANDIDATE_REVIEW_PRECONDITION_CONFLICT")
             self._store.put(self._CANDIDATES, candidate_id, candidate)
 
+    def get_candidate(self, candidate_id: str) -> CandidateSiteDraft | None:
+        native_tenant = self.native_sql_tenant()
+        if native_tenant is not None:
+            from shared.infrastructure.persistence.canonical_intakes_sql import (
+                reconstruct_native_candidate_draft,
+            )
+
+            engine = self._store.engine
+            with engine.lock:
+                candidate = reconstruct_native_candidate_draft(
+                    engine, native_tenant, candidate_id, document_store=self._store,
+                )
+                if candidate is not None:
+                    return candidate
+        return self._store.get(self._CANDIDATES, candidate_id)
+
     def list_candidates(self) -> list[CandidateSiteDraft]:
         native_tenant = self.native_sql_tenant()
         if native_tenant is not None:

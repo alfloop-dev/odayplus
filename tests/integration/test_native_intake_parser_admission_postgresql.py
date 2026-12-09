@@ -191,19 +191,18 @@ def parser_admission_case(source_policy_case, authority, parser_realm, monkeypat
     capture = Provider()
     manual = NativeIntakeAssistedEntryOwner(graph, snapshot_transport_factory=capture.factory)
     reserved = manual.admit_event(ids["tenant"], response.json()["request_id"])
-    defer_audit(graph)
-    delivery = graph.queue.claim_next(worker_id="synthetic-parser-upstream-capture")
-    assert delivery.job_id == reserved["job_id"]
-    result = manual.execute(delivery)
-    if result is None:
-        with graph.transaction(ids["tenant"]):
-            failed = graph.engine.query_one("SELECT status,last_error FROM workflow.jobs WHERE tenant_id=? AND job_id=?",
-                (ids["tenant"], delivery.job_id))
-        error = json.loads(failed["last_error"]) if isinstance(failed["last_error"], str) else (failed["last_error"] or {})
-        pytest.fail("Synthetic upstream manual capture did not complete: " + json.dumps({"status": failed["status"],
-            "error_class": error.get("error_class"), "code": error.get("code")}))
+
+    def execute_capture():
+        delivery = graph.queue.claim_next(worker_id="synthetic-parser-upstream-capture")
+        assert delivery is not None and delivery.job_id == reserved["job_id"]
+        return manual.execute(delivery)
+
+    result = drive_upstream(
+        source_policy_case, reserved, manual, execute_attempt=execute_capture,
+        retryable_errors=("QueryCanceled",), retry_code="NATIVE_ASSISTED_RETRY_SCHEDULED",
+    )
     assert result["processing_state"] == "PARSING"
-    assert graph.queue.get(delivery.job_id).status == JobStatus.SUCCEEDED
+    assert graph.queue.get(reserved["job_id"]).status == JobStatus.SUCCEEDED
     release_id, uri = str(uuid4()), "gs://" + bucket + "/approved-deployment/manual-v1.zip"
     archive = tmp_path / "approved-parser.zip"
     digest = write_archive(archive, installed_bytes().items())

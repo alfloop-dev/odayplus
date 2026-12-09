@@ -452,11 +452,7 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
         with self._unit(job.job_id, attempt.tenant_id) as (row, intake, promotion, candidate):
             current = self._failure_fence(job, attempt, row)
             if retryable and row["attempt"] < row["max_attempts"]:
-                due = self._now() + timedelta(seconds=row["payload"]["retry_policy"]["backoff_seconds"][row["attempt"] - 1])
-                self._update(row, status="RETRYING", next_attempt_at=due, last_error={"code": error_code, "retryable": True}, lease_expires_at=None, lease_owner=None)
-                self.queue.update_status(job.job_id, JobStatus.QUEUED, expected_version=current.version, fence_token=current.fence_token, error_message=error_code, delivery_state=JobDeliveryState.RETRYING)
-                self._schedule_delivery(current, due, after_status_update=True)
-                self._audit(row, intake, "sitescore.retry_scheduled", row["payload"]["actor_id"])
+                self._schedule_attempt_retry(current, row, intake, error_code)
             else:
                 self._settle_failed(job, row, intake, promotion, candidate, current, error_code, retryable)
             return self._receipt(row)

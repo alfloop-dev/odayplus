@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import UTC, datetime
 from itertools import islice
 from typing import Iterable, Iterator, Sequence
@@ -94,47 +95,47 @@ class DataPlaneRunner:
         final_cursor = resumed_from
         active_snapshots: Sequence[str] = ()
         try:
-            source_envelopes = self._source.iter_envelopes(
+            with closing(self._source.iter_envelopes(
                 source_kind,
                 window,
                 run_id=run_id,
                 resume_after=resumed_from,
                 limit=effective_limit + 1,
-            )
-            for batch in _batches(
-                islice(source_envelopes, effective_limit),
-                self._config.batch_size,
-            ):
-                active_snapshots = tuple(value.source_snapshot_id for value in batch)
-                raw_result = self._raw_loader.load(source_kind, batch)
-                if raw_result.loaded_count != len(batch):
-                    raise DataPlaneRunError(
-                        f"dlt loaded {raw_result.loaded_count} of {len(batch)} raw records"
+            )) as source_envelopes:
+                for batch in _batches(
+                    islice(source_envelopes, effective_limit),
+                    self._config.batch_size,
+                ):
+                    active_snapshots = tuple(value.source_snapshot_id for value in batch)
+                    raw_result = self._raw_loader.load(source_kind, batch)
+                    if raw_result.loaded_count != len(batch):
+                        raise DataPlaneRunError(
+                            f"dlt loaded {raw_result.loaded_count} of {len(batch)} raw records"
+                        )
+                    projection: ProjectionBatchResult = self._store.apply_batch(
+                        source_kind,
+                        batch,
+                        partition_key=window.partition_key,
                     )
-                projection: ProjectionBatchResult = self._store.apply_batch(
-                    source_kind,
-                    batch,
-                    partition_key=window.partition_key,
-                )
-                if projection.valid_loaded + projection.quarantined_count != len(batch):
-                    raise DataPlaneRunError(
-                        "Canonical validation did not account for every raw record"
+                    if projection.valid_loaded + projection.quarantined_count != len(batch):
+                        raise DataPlaneRunError(
+                            "Canonical validation did not account for every raw record"
+                        )
+                    source_snapshot_checksums.extend(
+                        f"{value.source_snapshot_id}:{value.content_sha256}" for value in batch
                     )
-                source_snapshot_checksums.extend(
-                    f"{value.source_snapshot_id}:{value.content_sha256}" for value in batch
-                )
-                valid_snapshot_checksums.extend(projection.valid_snapshot_checksums)
-                processed += len(batch)
-                final = batch[-1]
-                final_cursor = str(final.source_document.get("_id") or final.source_id)
-                self._store.record_checkpoint(
-                    source_kind,
-                    window.partition_key,
-                    final,
-                    processed,
-                )
-                active_snapshots = ()
-            partition_complete = next(source_envelopes, None) is None
+                    valid_snapshot_checksums.extend(projection.valid_snapshot_checksums)
+                    processed += len(batch)
+                    final = batch[-1]
+                    final_cursor = str(final.source_document.get("_id") or final.source_id)
+                    self._store.record_checkpoint(
+                        source_kind,
+                        window.partition_key,
+                        final,
+                        processed,
+                    )
+                    active_snapshots = ()
+                partition_complete = next(source_envelopes, None) is None
             reconciliation = self._store.reconcile(
                 run_id,
                 source_kind,

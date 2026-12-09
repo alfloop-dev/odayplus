@@ -456,3 +456,97 @@ def test_new_round_fault_rolls_back_all_actual_sql_records_and_preserves_opening
                             headers=headers(ORIGINAL, "fault-submit"), json=body)
         assert _business(bundle) == before
         assert _preserved_graph(bundle, harness, tenant, candidate, original_id) == graph
+
+
+def test_native_worker_report_uses_original_review_rounds(native_scope_pg, monkeypatch):
+    from apps.worker.oday_worker.handlers import build_default_registry
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+    from shared.auth import Role
+    from tests.integration import test_network_review_submission_sod as signed_harness
+    from tests.integration.test_intake_registry_calendar_postgresql import _insert_policy
+    from tests.integration.test_intake_score_delivery_postgresql import _approve_native_score
+    from tests.integration.test_operator_intake_promotion_postgresql import _claim_native_score_job
+    from tests.integration.test_operator_intake_workflow_postgresql import (
+        _audit_retention_row,
+        _calendar_row,
+        _workflow_row,
+    )
+
+    monkeypatch.setenv("ODP_INTAKE_SCORE_ATTEMPT_SIGNING_KEY", "synthetic-native-review-worker-key")
+    monkeypatch.setenv("ODP_INTAKE_SCORE_RETRY_POLICY_JSON", json.dumps({
+        "policy_id": "synthetic-native-review-retry", "version": 1,
+        "max_attempts": 5, "backoff_seconds": [10, 30, 120, 600],
+    }))
+    database, bundle, harness, tenant, _, _ = native_scope_pg
+    _scope(bundle, ORIGINAL, modules=["sitescore", "operator_console"])
+    workflow = _workflow_row()
+    parameters = deepcopy(workflow.parameters)
+    parameters["assignee_role_bindings"]["site-reviewer"] = Role.SITE_REVIEWER.value
+    with database.connect() as connection:
+        for policy in (replace(workflow, parameters=parameters), _calendar_row(), _audit_retention_row()):
+            _insert_policy(connection, policy)
+
+    _, promotion = _approve_native_score(database, bundle)
+    candidate_id = promotion["candidate_site_id"]
+    listing = harness.listing(tenant)
+    job = _claim_native_score_job(bundle, promotion["site_score_job_id"])
+    runtime = RecordingRuntime()
+    build_default_registry().get(job.job_type)(job, bundle, model_runtime=runtime)
+    assert len(runtime.calls) == 1
+    canonical, = (row for row in listing.list_candidates() if row.candidate_site.candidate_site_id == candidate_id)
+    assert canonical.parent_owner == "native_sql"
+    assert _physical(harness, tenant, candidate_id) is None
+
+    reports = harness.sitescore(tenant)
+    first_report = reports.latest(candidate_id)
+    assert first_report is not None and first_report.report_version == 1
+    pg = database, bundle, harness, tenant, candidate_id, first_report
+    create_router = signed_harness.create_sitescore_router
+
+    def with_report_reader(**kwargs):
+        return create_router(sitescore_repository_for_tenant=harness.sitescore,
+                             require_canonical_report_reads=True, model_runtime=runtime, **kwargs)
+
+    monkeypatch.setattr(signed_harness, "create_sitescore_router", with_report_reader)
+    enable_operation_flag(bundle.feature_flag_registry, key=SITE_GO_FLAG, tenant_id=tenant,
+                          queue=bundle.job_queue, audit_log=bundle.audit_log)
+    decisions = harness.decisions(tenant)
+    approvals = DurableApprovalRepository(harness.scoped(tenant))
+    realized = DurableRealizedSiteStore(harness.scoped(tenant))
+
+    with _prepare_original(pg, monkeypatch, "scored") as (client, headers, _, _):
+        report_response = client.get("/api/v1/sitescore/reports/" + candidate_id, headers=headers(ORIGINAL, "native-report"))
+        assert report_response.status_code == 200, report_response.text
+        first_id, _, _ = _new_submission(pg, client, headers, first_report, "operator", "native-first-submit")
+        first = decisions.get_decision(first_id)
+        assert first.status is DecisionStatus.PENDING_REVIEW and first.report_id == first_report.report_id
+        assert listing.get_candidate(candidate_id).review_id == first_id
+        returned = _operator_decision(client, headers, first_id, "RETURN", "native-first-return")
+        assert returned.status_code == 200, returned.text
+        reopened_id, _, _ = _new_submission(pg, client, headers, first_report, "operator", "native-first-resubmit")
+        assert reopened_id == first_id
+        reopened = decisions.get_decision(reopened_id)
+        assert reopened.status is DecisionStatus.PENDING_REVIEW and reopened.approval_id != first.approval_id
+        returned_again = _operator_decision(client, headers, reopened_id, "RETURN", "native-reopened-return")
+        assert returned_again.status_code == 200, returned_again.text
+
+        # Later reports are stored fixtures; the first report above came from the worker.
+        second_report = _save_next(harness, tenant, candidate_id, 2)
+        second_id, _, _ = _new_submission(pg, client, headers, second_report, "native", "native-second-submit")
+        second = decisions.get_decision(second_id)
+        assert second.previous_decision_id == first_id
+        approved = _decision(client, headers, tenant, second_id, second.version, CHECKER, "native", "GO", "native-second-go")
+        assert approved.status_code == 200, approved.text
+
+        saved_second = decisions.get_decision(second_id)
+        saved_approval = approvals.get(saved_second.approval_id)
+        saved_realization = realized.get(candidate_id)
+        third_report = _save_next(harness, tenant, candidate_id, 3)
+        third_id, _, _ = _new_submission(pg, client, headers, third_report, "operator", "native-third-submit")
+        assert decisions.get_decision(third_id).previous_decision_id == second_id
+        assert listing.get_candidate(candidate_id).review_id == third_id
+        assert listing.get_candidate(candidate_id).candidate_site.site_status == "approved"
+        assert decisions.get_decision(second_id) == saved_second
+        assert approvals.get(saved_approval.approval_id) == saved_approval
+        assert realized.get(candidate_id) == saved_realization
+        assert _physical(harness, tenant, candidate_id) is None
