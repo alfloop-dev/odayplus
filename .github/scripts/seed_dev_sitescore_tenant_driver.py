@@ -40,37 +40,6 @@ from seed_dev_orders_history_chunks_driver import (  # noqa: E402
 )
 
 
-# Live SiteScore feed (SIMULATED, dev only). SiteScore/HeatZone only admit rows
-# whose store identity, in-cell transactions and the 90 prior order-day
-# partitions were ingested BEFORE the opening, so backfilled history never
-# qualifies. Store identity is loaded on 2026-12-09; the first store of every
-# H3 cluster opens on 2026-12-10 and the other 255 open 2027-01-22..2027-03-10
-# (first opening whose 90-day prior window clears the open 2026-10-14..22 gap),
-# and orders arrive through the daily feed for each store's first 90 days.
-LIVE_MERCHANT = "ODP-DEMO-SITESCORE-LIVE-001"
-
-
-def live_dataset(as_of: date):
-    from product_ops.data_platform.synthetic_source import SyntheticConfig, SyntheticDataset
-
-    return SyntheticDataset(
-        SyntheticConfig(
-            merchant_source_id=LIVE_MERCHANT,
-            merchant_name="選址即時模擬商家（SIMULATED）",
-            store_count=390,
-            years_of_history=1,
-            as_of=_midnight(as_of),
-            order_history_days=400,
-            site_driven_demand=True,
-            order_days_after_opening=90,
-            identity_created_at=_midnight(date(2026, 12, 9)),
-            anchor_opening=_midnight(date(2026, 12, 10)),
-            opening_start=_midnight(date(2027, 1, 22)),
-            opening_end=_midnight(date(2027, 3, 10)),
-        )
-    )
-
-
 def main() -> int:
     os.environ.setdefault("DO_NOT_TRACK", "1")
     os.environ.setdefault("DLT__RUNTIME__DLTHUB_TELEMETRY", "false")
@@ -79,7 +48,6 @@ def main() -> int:
         print(f"RESULT: FAILED (unknown MODE {mode!r})", flush=True)
         return 1
     merchant = os.environ["MERCHANT_SOURCE_ID"].strip()
-    live = merchant == LIVE_MERCHANT
     store_count = int(os.environ["STORE_COUNT"])
     opening_start = date.fromisoformat(os.environ["OPENING_START"])
     opening_end = date.fromisoformat(os.environ["OPENING_END"])
@@ -90,7 +58,7 @@ def main() -> int:
     cap = os.environ.get("ORDER_DAYS_AFTER_OPENING", "").strip()
     order_cap = int(cap) if cap else None
     load_start = date.fromisoformat(os.environ.get("LOAD_START", "") or opening_start.isoformat())
-    if not live and (not 1 <= chunk_days < 28 or opening_end + timedelta(days=90) > hist_end):
+    if not 1 <= chunk_days < 28 or opening_end + timedelta(days=90) > hist_end:
         print("RESULT: FAILED (CHUNK_DAYS 1..27 and OPENING_END+90 <= HIST_END)", flush=True)
         return 1
     dsn = _proxy_dsn(os.environ["RAW_DB_URL"])
@@ -116,7 +84,7 @@ def main() -> int:
         SyntheticDataset,
     )
 
-    dataset = live_dataset(gen_as_of) if live else SyntheticDataset(
+    dataset = SyntheticDataset(
         SyntheticConfig(
             merchant_source_id=merchant,
             merchant_name="選址訓練模擬商家（SIMULATED）",
@@ -214,10 +182,6 @@ def main() -> int:
         if rc != 0 or stores != store_count:
             print("RESULT: FAILED (dimension backfill)", flush=True)
             return 1
-
-    if live:
-        print("RESULT: OK (live merchant: identity loaded; orders arrive via the daily feed)", flush=True)
-        return 0
 
     keep = [d["_id"] for d in dataset.documents(SourceKind.ORDERS)]
     pruned = db["orders"].delete_many(

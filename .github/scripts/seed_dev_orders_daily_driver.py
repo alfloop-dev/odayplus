@@ -86,22 +86,13 @@ def _orders_for_day(day: date) -> list[dict]:
         SyntheticDataset,
     )
 
-    from seed_dev_sitescore_tenant_driver import live_dataset
-
     dataset = SyntheticDataset(SyntheticConfig(as_of=_midnight(day + timedelta(days=1))))
     tag = f"-ORD-{day.strftime('%Y%m%d')}-"
-    demo = [
+    return [
         coerce_dates(SourceKind.ORDERS, _apply_decline(doc, day))
         for doc in dataset.documents(SourceKind.ORDERS)
         if tag in doc["_id"]
     ]
-    # SIMULATED live SiteScore merchant (dev only): same day, same backfill run.
-    live = [
-        coerce_dates(SourceKind.ORDERS, doc)
-        for doc in live_dataset(day + timedelta(days=1)).documents(SourceKind.ORDERS)
-        if tag in doc["_id"]
-    ]
-    return demo + live
 
 
 def main() -> int:
