@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-build-only-run",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "admission_pr_task_id": "ODP-DEV-ADMISSION-F3D96EB6C-261209",
+  "candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+  "release_id": "odp-f3d96eb6c8e1",
+  "build_run_id": "48090841765",
+  "build_workflow_url": "https://github.com/alfloop-dev/odayplus/actions/runs/48090841765",
+  "conclusion": "success",
+  "release_profile": "dev-admin",
+  "manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020",
+  "manifest_file_sha256": "e5c583c931499edb2e0e1ac299141db6fb9582d106d9316abe0e38f6c5be66fb",
+  "rollback_release": "odp-c149044f866b",
+  "rollback_manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61",
+  "components": {
+    "api": {
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:fff354cf0a0593d7a72a8f4fd3c91a71f6c08c130c83ff5e6dacbbfdac11abb4"
+    },
+    "migration": {
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:437329b85736460f5214d57d6e52bf094079d2809b4017fb2cc1c74b61a4d02a",
+      "shares_image_with": "worker"
+    },
+    "scheduler": {
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:447d62389047aee55aa2e2a90b6cc928f269b5c3e0431c35a5964fed9024edb0"
+    },
+    "web": {
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:77ac1da1207e86c1f9707ee6d45abaacbaff70df62e5cf797dc0645fa6d278cf"
+    },
+    "worker": {
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:437329b85736460f5214d57d6e52bf094079d2809b4017fb2cc1c74b61a4d02a"
+    }
+  },
+  "npm_audit_status": "passed",
+  "gate_0_ci_runs": {
+    "push_ci": {
+      "run_id": 48090262344,
+      "sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+      "conclusion": "success"
+    },
+    "merge_group_ci_pr1880": {
+      "run_id": 48082067365,
+      "conclusion": "success"
+    },
+    "merge_group_ci_pr1882": {
+      "run_id": 48079319894,
+      "sha": "d4dfc97bc55819c906d1dd5375689218bf397ed4",
+      "conclusion": "success"
+    }
+  },
+  "gate_1_migrations_added_since_c149": [
+    "infra/db/migrations/versions/0031_store_format_conversions.py",
+    "infra/db/migrations/versions/0032_core_store_leases.py",
+    "infra/db/migrations/versions/0033_store_opening_authority_lineage.py"
+  ]
+}
