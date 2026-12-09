@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --depth=1 origin dev
-          git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops pyproject.toml uv.lock
+          git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops solver pyproject.toml uv.lock
           git checkout HEAD -- product_ops/data_platform/synthetic_source.py product_ops/data_platform/seed_sample_mongo.py
           echo "dev code at $(git rev-parse FETCH_HEAD)"
 

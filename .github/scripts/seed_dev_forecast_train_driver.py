@@ -296,7 +296,7 @@ def _diagnose(db_url: str) -> int:
             "DURABLE_DOCUMENTS_COLLECTIONS",
             """
             SELECT collection, count(*)
-            FROM durable_documents
+            FROM odp_runtime.durable_documents
             GROUP BY 1
             ORDER BY 1
             """,
