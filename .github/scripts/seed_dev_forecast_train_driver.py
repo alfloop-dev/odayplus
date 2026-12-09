@@ -155,10 +155,176 @@ def _print_state(release) -> int:
     return 0
 
 
+def _diagnose(db_url: str) -> int:
+    """Read-only diagnostics for Stage 2 PIT coverage & Stage 3 tenant readiness.
+
+    Prints only aggregated counts, timestamps, schema/view exclusion reasons, and
+    non-secret account usernames/roles/store UUIDs. Never touches credentials.
+    """
+    import psycopg
+
+    sections: list[tuple[str, str]] = [
+        (
+            "STORES",
+            """
+            SELECT tenant_id::text, count(*), count(opened_on) AS with_opened_on,
+                   min(opened_on)::text, max(opened_on)::text
+            FROM core.stores
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        (
+            "TRANSACTIONS",
+            """
+            SELECT s.tenant_id::text, count(*),
+                   min(x.event_time)::text, max(x.event_time)::text,
+                   min(x.ingested_at)::text, max(x.ingested_at)::text
+            FROM core.transactions x
+            JOIN core.stores s ON s.store_id = x.store_id
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        (
+            "INGESTION_RUNS_ORDERS",
+            """
+            SELECT status, reconciled, partition_complete,
+                   (window_start IS NULL) AS legacy_null_window,
+                   CASE
+                     WHEN window_start IS NULL THEN 'NULL'
+                     ELSE extract(epoch FROM (window_end - window_start))::bigint::text || 's'
+                   END AS span_sec,
+                   count(*), min(window_start)::text, max(window_end)::text,
+                   min(started_at)::text, max(finished_at)::text
+            FROM data_plane.ingestion_runs
+            WHERE source_kind = 'orders'
+            GROUP BY 1, 2, 3, 4, 5
+            ORDER BY 1, 2, 3, 4, 5
+            """,
+        ),
+        (
+            "INGESTION_RUNS_NON_SETTLED",
+            """
+            SELECT run_id::text, source_kind, partition_key, status, reconciled,
+                   partition_complete, processed_count, valid_loaded, quarantined_count,
+                   window_start::text, window_end::text, started_at::text, finished_at::text
+            FROM data_plane.ingestion_runs
+            WHERE status <> 'SUCCEEDED' OR NOT reconciled OR NOT partition_complete
+               OR quarantined_count <> 0 OR processed_count <> valid_loaded
+               OR (source_kind = 'orders' AND window_start IS NOT NULL AND started_at < window_end)
+            ORDER BY started_at DESC NULLS LAST
+            LIMIT 30
+            """,
+        ),
+        (
+            "INGESTION_RUNS_DIMS",
+            """
+            SELECT source_kind, status, reconciled, count(*),
+                   min(started_at)::text, max(finished_at)::text
+            FROM data_plane.ingestion_runs
+            WHERE source_kind IN ('merchant', 'place', 'device', 'store_opening_authority')
+            GROUP BY 1, 2, 3
+            ORDER BY 1, 2
+            """,
+        ),
+        (
+            "GEOGRAPHIC_ORDER_UTC_DAYS",
+            """
+            SELECT count(*), min(partition_date)::text, max(partition_date)::text,
+                   min(finished_at)::text, max(finished_at)::text
+            FROM model_ready.geographic_order_utc_days
+            """,
+        ),
+        (
+            "FORECAST_ORDERS_SCOPE",
+            """
+            SELECT count(*), count(*) FILTER (WHERE proof.finished_at IS NOT NULL) AS settled_runs
+            FROM data_plane.ingestion_runs ingestion
+            LEFT JOIN (
+                SELECT run_id, min(finished_at) AS finished_at
+                FROM model_ready.order_run_settlements
+                GROUP BY run_id
+            ) proof USING (run_id)
+            WHERE ingestion.source_database = 'fongniao_prod' AND ingestion.source_kind = 'orders'
+            """,
+        ),
+        (
+            "SITESCORE_EXCLUSIONS",
+            """
+            SELECT tenant_id::text, is_training_eligible, coalesce(exclusion_reason, '<ELIGIBLE>'),
+                   count(*), min(opened_on)::text, max(opened_on)::text
+            FROM model_ready.candidate_site_view
+            GROUP BY 1, 2, 3
+            ORDER BY 1, 2 DESC, 4 DESC
+            """,
+        ),
+        (
+            "HEATZONE_EXCLUSIONS",
+            """
+            SELECT tenant_id::text, is_training_eligible, coalesce(exclusion_reason, '<ELIGIBLE>'),
+                   count(*), min(origin_date)::text, max(origin_date)::text
+            FROM model_ready.heatzone_training_view
+            GROUP BY 1, 2, 3
+            ORDER BY 1, 2 DESC, 4 DESC
+            """,
+        ),
+        (
+            "IDENTITY_ACCOUNTS",
+            """
+            SELECT a.account_id::text, a.tenant_id::text, a.username, a.status,
+                   coalesce(array_agg(r.role ORDER BY r.role) FILTER (WHERE r.role IS NOT NULL), ARRAY[]::text[]) AS roles,
+                   coalesce(s.store_ids::text, 'null') AS scope_store_ids
+            FROM identity.accounts a
+            LEFT JOIN identity.account_roles r ON r.account_id = a.account_id
+            LEFT JOIN identity.account_scopes s ON s.account_id = a.account_id
+            GROUP BY a.account_id, a.tenant_id, a.username, a.status, s.store_ids::text
+            ORDER BY a.tenant_id, a.username
+            """,
+        ),
+        (
+            "DEMO_TENANT_STORES_SAMPLE",
+            """
+            SELECT store_id::text, source_store_id, store_name, store_status, store_format_code, opened_on::text
+            FROM core.stores
+            WHERE tenant_id = 'd4fe5181-da2c-5438-bd12-230036ea6f59'
+            ORDER BY source_store_id
+            LIMIT 8
+            """,
+        ),
+        (
+            "DURABLE_DOCUMENTS_COLLECTIONS",
+            """
+            SELECT collection, count(*)
+            FROM durable_documents
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+    ]
+
+    with psycopg.connect(db_url, connect_timeout=30) as conn:
+        for label, query in sections:
+            try:
+                rows = conn.execute(query).fetchall()
+                print(f"DIAG {label} rows={len(rows)}", flush=True)
+                for row in rows[:80]:
+                    print(f"  {label}: {json.dumps(list(row), default=str)}", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                conn.rollback()
+                print(f"DIAG {label} ERR={type(exc).__name__}: {exc}", flush=True)
+    print("RESULT: OK (diagnose)", flush=True)
+    return 0
+
+
 def main() -> int:
     os.environ["ODAY_DATABASE_URL"] = _socket_dsn(
         os.environ["RAW_DB_URL"], os.environ["CLOUD_SQL_INSTANCE"]
     )
+    action = os.environ.get("ACTION", "train").strip() or "train"
+    if action == "diagnose":
+        return _diagnose(os.environ["ODAY_DATABASE_URL"])
+
     token = os.environ.pop("MLFLOW_ID_TOKEN").strip()
     if not token:
         print("RESULT: FAILED (no MLflow ID token)", flush=True)
@@ -217,7 +383,17 @@ def main() -> int:
         return 1
 
     # The versioned views are already installed in dev (probe 43215309998);
-    # only re-verify them read-only instead of re-applying the SQL.
+    # only re-verify them read-only unless explicitly asked to install.
+    if os.environ.get("ACTION", "train").strip() == "install-views":
+        rc_inst, out_inst, err_inst = _run(
+            "INSTALL_VIEWS install", install_views.main, ["install"]
+        )
+        print(out_inst[:3000], err_inst[-2000:], flush=True)
+        if rc_inst != 0:
+            print("RESULT: FAILED (install-views)", flush=True)
+            return 1
+        print("RESULT: OK (install-views)", flush=True)
+        return 0
     rc, out, err = _run("INSTALL_VIEWS inventory", install_views.main, ["inventory"])
     if rc != 0:
         print(out[:3000], err[-2000:], flush=True)

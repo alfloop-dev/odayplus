@@ -13,10 +13,10 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: inventory (read-only) or train
+        description: inventory (read-only), diagnose (read-only), install-views, or train
         default: inventory
         type: choice
-        options: [inventory, train]
+        options: [inventory, train, diagnose, install-views]
       model:
         description: MODEL_SPECS key (forecastops, sitescore, heatzone, avm, ...); "all" for inventory
         default: all
@@ -56,6 +56,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Use latest dev product code (modeling views & release), keep seed tooling
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin dev
+          git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops pyproject.toml uv.lock
+          git checkout HEAD -- product_ops/data_platform/synthetic_source.py product_ops/data_platform/seed_sample_mongo.py
+          echo "dev code at $(git rev-parse FETCH_HEAD)"
 
       - name: Authenticate to GCP (WIF) + ID token for dev MLflow
         id: auth
