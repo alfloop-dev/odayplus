@@ -24,14 +24,16 @@ jobs:
       DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
       MODE: apply
-      MERCHANT_SOURCE_ID: ODP-DEMO-SITESCORE-001
+      # Backfilled ODP-DEMO-SITESCORE-001 (run 48221187283) is PIT-ineligible;
+      # load identity for the live-feed merchant instead (orders via daily feed).
+      MERCHANT_SOURCE_ID: ODP-DEMO-SITESCORE-LIVE-001
       STORE_COUNT: '280'
       OPENING_START: '2025-12-20'
       OPENING_END: '2026-07-15'
       # Stop before the demo tenant's open October gap (#1847) so this load
       # never replays it.
-      HIST_END: '2026-10-14'
-      GEN_AS_OF: '2026-10-14'
+      HIST_END: '2025-12-20'
+      GEN_AS_OF: '2026-12-10'
       CHUNK_DAYS: '14'
       ORDER_DAYS_AFTER_OPENING: '90'
       # Run 48221187283 loaded 2025-12-20..2026-02-12; chunk 3 hit CursorNotFound.
