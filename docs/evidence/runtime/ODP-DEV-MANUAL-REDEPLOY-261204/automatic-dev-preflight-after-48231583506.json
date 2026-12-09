@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "record_kind": "automatic-dev-preflight-readonly",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Antigravity",
+  "reviewer": "Codex2",
+  "phase": "after run 48231583506 proven restore",
+  "window_utc": "2026-12-09T05:06:45Z..2026-12-09T05:11:15Z",
+  "entry_point": "delivery_toolchain.release.automatic_dev.previous_deployment() at 6b46c9ed3, GITHUB_REPOSITORY=alfloop-dev/odayplus, gh api GETs only",
+  "outcome": "ok",
+  "selected_predecessor": {
+    "release_id": "odp-c149044f866b",
+    "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61",
+    "run_id": 47102588022,
+    "display_title": "Runtime Release dev auto c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "conclusion": "success",
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47102588022"
+  },
+  "unblock_reason": "Run 48231583506 attempt 1 is now the newest dev deploy event and carries a valid dev-failed-live-step-readback-v2 log+artifact receipt proving live_release=c149044f866bb49a, superseding the unprovable 47127386695 attempt 1 rerun gap.",
+  "effects": "read-only"
+}

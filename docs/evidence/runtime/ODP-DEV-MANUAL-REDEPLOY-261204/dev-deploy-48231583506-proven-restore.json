@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-manual-deploy-proven-restore",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Antigravity",
+  "reviewer": "Codex2",
+  "observed_window_utc": "2026-12-09T04:51:15Z..2026-12-09T05:09:00Z",
+  "run": {
+    "id": 48231583506,
+    "attempt": 1,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/48231583506",
+    "display_title": "Runtime Release dev deploy f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+    "head_branch": "dev",
+    "head_sha": "44edc38bda0d9b499c29592a820082a15c17c661",
+    "candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+    "manifest_run_id": "48090841765",
+    "manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020",
+    "release_profile": "dev-admin",
+    "status": "completed",
+    "conclusion": "failure",
+    "rerun_attempted": false
+  },
+  "admission": {
+    "admitted": true,
+    "artifact_id": 16250377262,
+    "lease_id": "lease-1c36360a7798ce9279af94243c85f7fd",
+    "approval_id": "HUMANOPS-DEV-LEASE-20261209A",
+    "issued_at": "2026-12-09T04:51:13+00:00",
+    "consumed_at": "2026-12-09T04:52:28.232327+00:00",
+    "environment_receipts": {
+      "admission_artifact_id": 16250332453,
+      "deploy_artifact_id": 16249479398
+    }
+  },
+  "validation_before_failure": {
+    "migration_validation": {
+      "ok": true,
+      "job_name": "oday-migration-r-f3d96eb6c8e1",
+      "execution_name": "oday-migration-r-f3d96eb6c8e1-l9t7v",
+      "generated_at": "2026-12-09T04:56:14Z"
+    },
+    "migration_compatibility": {
+      "ok": true,
+      "live_release_verified_compatible": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+      "generated_at": "2026-12-09T04:56:24Z"
+    },
+    "cloud_run_smoke": {
+      "ok": true,
+      "checks_passed": 16,
+      "generated_at": "2026-12-09T05:02:24Z"
+    },
+    "live_e2e_gate": {
+      "ok": false,
+      "generated_at": "2026-12-09T05:03:32Z",
+      "blocking_dependencies": [
+        "session"
+      ],
+      "failed_checks": [
+        {
+          "name": "session:html_form_logout",
+          "detail": "status=502 (expected 200 ok)"
+        },
+        {
+          "name": "session:html_form_revoked_session_refused",
+          "detail": "status=200 (expected 401 after logout) — cascade from failed logout"
+        }
+      ],
+      "prior_json_logout_passed": true,
+      "root_cause_readback": "Between 05:04:47.066Z (GET /operator?view=admin -> 200) and 05:04:47.694Z (GET /auth/session -> 200), Cloud Logging run.googleapis.com/requests and container logs for oday-web-f3d96eb6c8e1-r48231583506-a1 show zero request entry for the second POST /auth/logout and zero container error. The first POST /auth/logout on the same revision succeeded (200) at 05:04:44.647Z, and apps/web/src/app/auth/logout/route.ts never returns 502. Transient edge/proxy 502."
+    }
+  },
+  "rollback_and_proven_restore": {
+    "failed_live_step_readback_artifact_id": 16250787036,
+    "kind": "dev-failed-live-step-readback-v2",
+    "live_release": "c149044f866bb49a",
+    "scheduler_baseline_sha256": "10211f6ab12704f7a4d127a6879f081b376619ae6668fe04671cdfc0b46d4005",
+    "observed_at": "2026-12-09T05:06:11+00:00",
+    "independent_live_verification": {
+      "oday_api": {
+        "generation": 269,
+        "nonzero_traffic_revision": "oday-api-c149044f866b-r47102588022-a1",
+        "percent": 100
+      },
+      "oday_web": {
+        "generation": 267,
+        "nonzero_traffic_revision": "oday-web-c149044f866b-r47102588022-a1",
+        "percent": 100
+      },
+      "oday_worker_trigger": {
+        "state": "ENABLED",
+        "uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-r-c149044f866b:run",
+        "userUpdateTime": "2026-12-09T05:05:59.311816Z"
+      },
+      "oday_scheduler_trigger": {
+        "state": "ENABLED",
+        "uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-r-c149044f866b:run",
+        "userUpdateTime": "2026-12-09T05:05:29.057726Z"
+      }
+    }
+  },
+  "effects": "Run 48231583506 consumed lease-1c36360a7798ce9279af94243c85f7fd (HUMANOPS-DEV-LEASE-20261209A), applied additive migrations 0031-0033 (verified compatible with c149044f866b), rolled live traffic/triggers back to c149044f866b, and established dev-failed-live-step-readback-v2 proving live_release=c149044f866bb49a."
+}
