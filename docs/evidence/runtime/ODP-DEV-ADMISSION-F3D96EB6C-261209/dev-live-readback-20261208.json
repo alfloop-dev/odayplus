@@ -1,0 +1,41 @@
+{
+  "observed_at_utc": "2026-12-08T13:13:08.837380+00:00",
+  "project": "odayplus-runtime-20260825",
+  "region": "asia-east1",
+  "cloud_run": {
+    "oday-api": {
+      "active_traffic": [
+        {
+          "percent": 100,
+          "revisionName": "oday-api-c149044f866b-r47102588022-a1",
+          "tag": "candidate-c149044f866bb49a-8dcb",
+          "url": "https://candidate-c149044f866bb49a-8dcb---oday-api-2l6wuyl67q-de.a.run.app"
+        }
+      ],
+      "latest_ready": "oday-api-c149044f866b-r47102588022-a1"
+    },
+    "oday-web": {
+      "active_traffic": [
+        {
+          "percent": 100,
+          "revisionName": "oday-web-c149044f866b-r47102588022-a1",
+          "tag": "candidate-c149044f866bb49a-8dcb",
+          "url": "https://candidate-c149044f866bb49a-8dcb---oday-web-2l6wuyl67q-de.a.run.app"
+        }
+      ],
+      "latest_ready": "oday-web-c149044f866b-r47102588022-a1"
+    }
+  },
+  "scheduler_jobs": [
+    {
+      "name": "projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-trigger",
+      "state": "ENABLED",
+      "uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-r-c149044f866b:run"
+    },
+    {
+      "name": "projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-trigger",
+      "state": "ENABLED",
+      "uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-r-c149044f866b:run"
+    }
+  ]
+}
