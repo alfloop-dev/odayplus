@@ -6,6 +6,11 @@ name: seed-dev-stage3-actors
 # CredentialService (Argon2id); reads password from Dev Secret Manager and never
 # prints credentials. Never touches bjoe734, ajoe734, or any production resource.
 on:
+  push:
+    branches: [seed-dev-data-backfill]
+    paths:
+      - .github/workflows/seed-dev-stage3-actors.yml
+      - .github/scripts/seed_dev_stage3_actors_driver.py
   workflow_dispatch:
     inputs:
       mode:
