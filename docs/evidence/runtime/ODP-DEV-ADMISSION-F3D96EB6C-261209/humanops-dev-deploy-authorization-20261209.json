@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-deploy-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "admission_task_id": "ODP-DEV-ADMISSION-F3D96EB6C-261209",
+  "approved_by": "Human/Ops",
+  "approval_id": "HUMANOPS-DEV-ADMISSION-20261209A",
+  "lease_approval_id": "HUMANOPS-DEV-LEASE-20261209A",
+  "candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+  "release_id": "odp-f3d96eb6c8e1",
+  "manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020",
+  "manifest_file_sha256": "e5c583c931499edb2e0e1ac299141db6fb9582d106d9316abe0e38f6c5be66fb",
+  "manifest_run_id": "48090841765",
+  "release_profile": "dev-admin",
+  "target_environment": "dev",
+  "action": "deploy",
+  "rollback_release": "odp-c149044f866b (manifest sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61)",
+  "approved_at": "2026-12-09T00:13:29Z",
+  "authorization_basis": {
+    "user_reply": "核准",
+    "approver": "project owner 蔡尚志",
+    "context": "Interactive reply in Antigravity conversation 22399345-f387-4dca-9438-6dcf570c24ea approving exact tuple f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17 / build 48090841765 / dev-admin manifest sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020 / rollback odp-c149044f866b (D1 dev GO, D2 gate-4 H01 deviation + clean prod npm audit, D3 gate-0/1 acceptance, D4 one short-lived Supervisor lease). Transcribed by Antigravity; not an external identity-system signature."
+  },
+  "authorized_scope": {
+    "max_release_requests": 1,
+    "max_short_lived_supervisor_leases": 1,
+    "runtime_release_deploy_phases": 1,
+    "allowed_environment": "dev",
+    "may_run_dev_database_migrations": true,
+    "database_reset_stamp_delete": false,
+    "external_sources_enabled": false,
+    "staging_or_production_changes": false
+  },
+  "accepted_deviations": [
+    "H01: the external authoritative LGPL receipt is still missing and is not claimed as passed (dev-admin candidate with external sources disabled; production npm audit 0 findings)."
+  ],
+  "deviation_scope": "this dev candidate f3d96eb6c8e1 only; review_by 2026-12-23; restore RELEASE_GATE_REGISTRY.json (sha256:82846fbd...) and RELEASE_MANIFEST.json (sha256:fdceacc1...) after dev deploy ends.",
+  "pre_redeploy_backup_sha256": {
+    "RELEASE_GATE_REGISTRY.json": "82846fbd9f81e1c085c2241e974cab51fd4d333cd5c0a17d32446841cfaea54d",
+    "RELEASE_MANIFEST.json": "fdceacc14b9fc15a5e30ccb7f308beb1be2aa05991db8d3f2f813be53820a996"
+  }
+}
