@@ -17,7 +17,11 @@ MODE=apply upserts merchant/place/device + orders to Atlas and loads them.
 
 Env: RAW_DB_URL, CLOUD_SQL_INSTANCE, ODP_DATA_MONGO_URI, MODE, MERCHANT_SOURCE_ID,
 STORE_COUNT, OPENING_START, OPENING_END, HIST_END (exclusive), GEN_AS_OF,
-CHUNK_DAYS, ATLAS_BUDGET_MB. No secrets printed.
+CHUNK_DAYS, ATLAS_BUDGET_MB, ORDER_DAYS_AFTER_OPENING (orders only for each
+store's first N days; SiteScore labels need 90), LOAD_START (resume point;
+default OPENING_START). Orders of this merchant in Atlas that the capped
+generator no longer emits on or after LOAD_START are removed before loading.
+No secrets printed.
 """
 
 from __future__ import annotations
@@ -51,6 +55,9 @@ def main() -> int:
     gen_as_of = date.fromisoformat(os.environ["GEN_AS_OF"])
     chunk_days = int(os.environ["CHUNK_DAYS"])
     budget_mb = float(os.environ.get("ATLAS_BUDGET_MB", "450"))
+    cap = os.environ.get("ORDER_DAYS_AFTER_OPENING", "").strip()
+    order_cap = int(cap) if cap else None
+    load_start = date.fromisoformat(os.environ.get("LOAD_START", "") or opening_start.isoformat())
     if not 1 <= chunk_days < 28 or opening_end + timedelta(days=90) > hist_end:
         print("RESULT: FAILED (CHUNK_DAYS 1..27 and OPENING_END+90 <= HIST_END)", flush=True)
         return 1
@@ -87,6 +94,7 @@ def main() -> int:
             opening_start=_midnight(opening_start),
             opening_end=_midnight(opening_end),
             site_driven_demand=True,
+            order_days_after_opening=order_cap,
         )
     )
     tenant = str(tenant_id_for_merchant(merchant))
@@ -151,31 +159,41 @@ def main() -> int:
         print("RESULT: DRY-RUN OK (nothing written)", flush=True)
         return 0
 
-    for kind, docs in dims.items():
-        result = db[kind.value].bulk_write(
-            [UpdateOne({"_id": d["_id"]}, {"$set": d}, upsert=True) for d in docs],
-            ordered=False,
-        )
-        print(f"MONGO {kind.value} upserted={result.upserted_count} "
-              f"modified={result.modified_count} matched={result.matched_count}", flush=True)
+    if before == store_count:
+        print(f"DIMENSIONS already loaded ({before} stores); skip", flush=True)
+    else:
+        for kind, docs in dims.items():
+            result = db[kind.value].bulk_write(
+                [UpdateOne({"_id": d["_id"]}, {"$set": d}, upsert=True) for d in docs],
+                ordered=False,
+            )
+            print(f"MONGO {kind.value} upserted={result.upserted_count} "
+                  f"modified={result.modified_count} matched={result.matched_count}", flush=True)
+        rc = backfill_main([
+            "--kind", "merchant", "--kind", "place", "--kind", "device",
+            "--start", "2023-11-01", "--end", "2023-11-02",
+            "--partition-days", "1", "--max-partitions", "2",
+        ])
+        with psycopg.connect(dsn, connect_timeout=30) as conn:
+            stores = conn.execute(
+                "SELECT count(*) FROM core.stores WHERE tenant_id = %s", (tenant,)
+            ).fetchone()[0]
+        print(f"BACKFILL dimensions rc={rc} core.stores for tenant={stores}", flush=True)
+        if rc != 0 or stores != store_count:
+            print("RESULT: FAILED (dimension backfill)", flush=True)
+            return 1
 
-    rc = backfill_main([
-        "--kind", "merchant", "--kind", "place", "--kind", "device",
-        "--start", "2023-11-01", "--end", "2023-11-02",
-        "--partition-days", "1", "--max-partitions", "2",
-    ])
-    with psycopg.connect(dsn, connect_timeout=30) as conn:
-        stores = conn.execute(
-            "SELECT count(*) FROM core.stores WHERE tenant_id = %s", (tenant,)
-        ).fetchone()[0]
-    print(f"BACKFILL dimensions rc={rc} core.stores for tenant={stores}", flush=True)
-    if rc != 0 or stores != store_count:
-        print("RESULT: FAILED (dimension backfill)", flush=True)
-        return 1
+    keep = [d["_id"] for d in dataset.documents(SourceKind.ORDERS)]
+    pruned = db["orders"].delete_many(
+        {"merchant._id": merchant, "createdAt": {"$gte": _midnight(load_start)}, "_id": {"$nin": keep}}
+    )
+    print(f"MONGO pruned orders beyond cap since {load_start}: {pruned.deleted_count}", flush=True)
 
-    print(f"ORDERS loading {opening_start}..{hist_end} (first chunk starts at {_iso(opening_start)})",
+    print(f"ORDERS loading {load_start}..{hist_end} (first chunk starts at {_iso(load_start)})",
           flush=True)
-    return load_order_chunks(dsn, tenant, dataset, opening_start, hist_end, chunk_days)
+    return load_order_chunks(
+        dsn, tenant, dataset, load_start, hist_end, chunk_days, allow_partial=True
+    )
 
 
 if __name__ == "__main__":

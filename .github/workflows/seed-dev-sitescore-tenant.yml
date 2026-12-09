@@ -23,7 +23,7 @@ jobs:
       CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
       DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
-      MODE: apply  # dry-run 48195556962 clean: no other-tenant gaps, Atlas 18MB
+      MODE: apply
       MERCHANT_SOURCE_ID: ODP-DEMO-SITESCORE-001
       STORE_COUNT: '280'
       OPENING_START: '2025-12-20'
@@ -32,7 +32,10 @@ jobs:
       # never replays it.
       HIST_END: '2026-10-14'
       GEN_AS_OF: '2026-10-14'
-      CHUNK_DAYS: '27'
+      CHUNK_DAYS: '14'
+      ORDER_DAYS_AFTER_OPENING: '90'
+      # Run 48221187283 loaded 2025-12-20..2026-02-12; chunk 3 hit CursorNotFound.
+      LOAD_START: '2026-02-12'
       ATLAS_BUDGET_MB: '450'
       DO_NOT_TRACK: '1'
       DLT__RUNTIME__DLTHUB_TELEMETRY: 'false'
