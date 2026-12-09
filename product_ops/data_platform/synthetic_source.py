@@ -105,6 +105,8 @@ class SyntheticConfig:
     #: instead of a random per-store level, so opening revenue is learnable from
     #: site features. Off by default: the default dataset is unchanged.
     site_driven_demand: bool = False
+    #: Optional cap: emit orders only for the first N days after each opening.
+    order_days_after_opening: int | None = None
 
     @property
     def history_start(self) -> datetime:
@@ -386,6 +388,11 @@ class SyntheticDataset:
                 store_level = store_rng.uniform(0.6, 2.2)
                 store_ticket = store_rng.uniform(110.0, 240.0)
             for day in _daterange(max(opened, order_start), cfg.history_end):
+                if (
+                    cfg.order_days_after_opening is not None
+                    and day >= opened + timedelta(days=cfg.order_days_after_opening)
+                ):
+                    break
                 day_rng = random.Random(f"{cfg.seed}:{place_id}:{day.strftime('%Y%m%d')}")
                 count = max(
                     1,

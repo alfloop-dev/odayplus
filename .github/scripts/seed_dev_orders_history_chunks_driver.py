@@ -77,10 +77,14 @@ def main() -> int:
     return load_order_chunks(dsn, target, dataset, start, end, chunk_days)
 
 
-def load_order_chunks(dsn, target, dataset, start: date, end: date, chunk_days: int) -> int:
+def load_order_chunks(
+    dsn, target, dataset, start: date, end: date, chunk_days: int, allow_partial: bool = False
+) -> int:
     """Upsert ``dataset`` orders in [start, end) to Atlas, then load them through
     consecutive real backfill runs of ``chunk_days``. Shared by the SiteScore
-    simulated-tenant seeding driver."""
+    simulated-tenant seeding driver. ``allow_partial`` re-reads a partially
+    loaded chunk; only safe with data-plane code whose reconcile counts replayed
+    snapshots (dev after #1871)."""
     import psycopg
     import pymongo
     from pymongo import UpdateOne
@@ -140,7 +144,7 @@ def load_order_chunks(dsn, target, dataset, start: date, end: date, chunk_days: 
             print(f"CHUNK {chunk}..{hi} already loaded ({have}); skip", flush=True)
             chunk = hi
             continue
-        if have != 0:
+        if have != 0 and not allow_partial:
             print(
                 f"RESULT: FAILED (chunk {chunk}..{hi} partially loaded: {have}/{expected})",
                 flush=True,
