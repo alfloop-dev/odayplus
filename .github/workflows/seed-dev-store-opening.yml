@@ -27,7 +27,7 @@ jobs:
       CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
       DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
-      MODE: register-dry-run  # demo merchant applied 48263283491 (15/15)
+      MODE: apply  # SiteScore merchant dry-run 280/280 OK
       MERCHANT_SOURCE_ID: ODP-DEMO-SITESCORE-001
     steps:
       - name: Checkout
