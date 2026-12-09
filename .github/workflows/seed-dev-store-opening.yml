@@ -27,7 +27,7 @@ jobs:
       CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
       DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
-      MODE: register-dry-run  # after rev 0033 deployed (f7b19a5e4)
+      MODE: apply  # dry-run 48237004310 OK on dev redeploy 2026-12-09 (15/15)
       MERCHANT_SOURCE_ID: ODP-DEMO-FONGNIAO-001
     steps:
       - name: Checkout
