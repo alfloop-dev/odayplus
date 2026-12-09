@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-manual-redeploy-closeout",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Antigravity",
+  "owner_approval": {
+    "approved_by": "蔡尚志 (Human/Ops)",
+    "approved_at_utc": "2026-12-09T00:13:29Z",
+    "admission_approval_id": "HUMANOPS-DEV-ADMISSION-20261209A",
+    "lease_approval_id": "HUMANOPS-DEV-LEASE-20261209A"
+  },
+  "deployed_candidate": {
+    "candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+    "build_run_id": 48090841765,
+    "manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020",
+    "release_profile": "dev-admin",
+    "rollback_release": "odp-c149044f866b",
+    "rollback_manifest_digest": "sha256:e7e6dfabe3c8b18cbc00afff8428f1a5fc5e592dea384606c802ad3c3c01fd61"
+  },
+  "admission_pr": {
+    "pr_number": 1883,
+    "task_id": "ODP-DEV-ADMISSION-F3D96EB6C-261209",
+    "merged_at_utc": "2026-12-09T04:39:02Z",
+    "merge_commit_sha": "44edc38bda0d9b499c29592a820082a15c17c661"
+  },
+  "first_deploy_attempt": {
+    "run_id": 48231583506,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/48231583506",
+    "lease_id": "lease-1c36360a7798ce9279af94243c85f7fd",
+    "conclusion": "failure",
+    "failure_detail": "session:html_form_logout status=502 (transient edge 502; session:logout 200 ok; container logs showed zero errors)",
+    "rollback_verified": true,
+    "rerun": false
+  },
+  "successful_deploy_run": {
+    "run_id": 48233977902,
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/48233977902",
+    "lease_id": "lease-52440bed9142a5b367a9cef1e3c52573",
+    "issued_at": "2026-12-09T05:10:26+00:00",
+    "expires_at": "2026-12-09T07:10:26+00:00",
+    "conclusion": "success",
+    "live_e2e_gate": "passed"
+  },
+  "live_dev_verification": {
+    "gcp_project": "odayplus-runtime-20260825",
+    "region": "asia-east1",
+    "oday_api_revision": "oday-api-f3d96eb6c8e1-r48233977902-a1",
+    "oday_api_traffic_percent": 100,
+    "oday_web_revision": "oday-web-f3d96eb6c8e1-r48233977902-a1",
+    "oday_web_traffic_percent": 100,
+    "oday_worker_trigger_uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-r-f3d96eb6c8e1:run",
+    "oday_worker_trigger_state": "ENABLED",
+    "oday_scheduler_trigger_uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-r-f3d96eb6c8e1:run",
+    "oday_scheduler_trigger_state": "ENABLED",
+    "platform_health_http_status": 200,
+    "platform_health_database": "healthy",
+    "platform_health_release_profile": "dev-admin"
+  },
+  "automatic_dev_previous_deployment": {
+    "status": "OK",
+    "best_run_id": 48233977902,
+    "best_run_conclusion": "success",
+    "manifest_candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+    "manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020"
+  },
+  "restoration_proof": {
+    "restored_from": "docs/evidence/runtime/ODP-DEV-ADMISSION-F3D96EB6C-261209/pre-dev-f3d96eb6c-RELEASE_*.json",
+    "RELEASE_GATE_REGISTRY.json": {
+      "sha256": "82846fbd9f81e1c085c2241e974cab51fd4d333cd5c0a17d32446841cfaea54d",
+      "byte_identical": true
+    },
+    "RELEASE_MANIFEST.json": {
+      "sha256": "fdceacc14b9fc15a5e30ccb7f308beb1be2aa05991db8d3f2f813be53820a996",
+      "byte_identical": true
+    }
+  },
+  "production_untouched": {
+    "gcp_project": "odayplus-prod-20260826",
+    "oday_prod_api": "oday-prod-api-23959badb6e5-r47809053296-a1 (100%)",
+    "oday_prod_web": "oday-prod-web-23959badb6e5-r47809053296-a1 (100%)",
+    "untouched": true
+  }
+}
