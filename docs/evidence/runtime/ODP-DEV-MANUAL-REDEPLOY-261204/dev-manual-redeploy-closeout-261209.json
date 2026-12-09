@@ -42,7 +42,8 @@
     "conclusion": "success",
     "live_e2e_gate": "passed"
   },
-  "live_dev_verification": {
+  "live_dev_verification_post_48233977902": {
+    "observed_at_utc": "2026-12-09T05:25:23Z",
     "gcp_project": "odayplus-runtime-20260825",
     "region": "asia-east1",
     "oday_api_revision": "oday-api-f3d96eb6c8e1-r48233977902-a1",
@@ -52,6 +53,23 @@
     "oday_worker_trigger_uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-r-f3d96eb6c8e1:run",
     "oday_worker_trigger_state": "ENABLED",
     "oday_scheduler_trigger_uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-r-f3d96eb6c8e1:run",
+    "oday_scheduler_trigger_state": "ENABLED",
+    "platform_health_http_status": 200,
+    "platform_health_database": "healthy",
+    "platform_health_release_profile": "dev-admin"
+  },
+  "live_dev_verification_post_48236825720": {
+    "observed_at_utc": "2026-12-09T08:12:19Z",
+    "evidence_file": "dev-live-readback-post-auto-48236825720.json",
+    "gcp_project": "odayplus-runtime-20260825",
+    "region": "asia-east1",
+    "oday_api_revision": "oday-api-44edc38bda0d-r48236825720-a1",
+    "oday_api_traffic_percent": 100,
+    "oday_web_revision": "oday-web-44edc38bda0d-r48236825720-a1",
+    "oday_web_traffic_percent": 100,
+    "oday_worker_trigger_uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-r-44edc38bda0d:run",
+    "oday_worker_trigger_state": "ENABLED",
+    "oday_scheduler_trigger_uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-r-44edc38bda0d:run",
     "oday_scheduler_trigger_state": "ENABLED",
     "platform_health_http_status": 200,
     "platform_health_database": "healthy",
@@ -70,6 +88,23 @@
     "conclusion": "success"
   },
   "restoration_proof": {
+    "canonical_c5_restoration_proof": {
+      "candidate_sha": "c5ace8df081b",
+      "canonical_root": "/home/lupin/odayplus",
+      "saved_files": [
+        "c5-saved-RELEASE_GATE_REGISTRY.json",
+        "c5-saved-RELEASE_MANIFEST.json",
+        "c5-canonical-slot-restore-proof-20261209.json"
+      ],
+      "RELEASE_GATE_REGISTRY.json": {
+        "sha256": "69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89",
+        "byte_identical": true
+      },
+      "RELEASE_MANIFEST.json": {
+        "sha256": "88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7",
+        "byte_identical": true
+      }
+    },
     "restored_from": "docs/evidence/runtime/ODP-DEV-ADMISSION-F3D96EB6C-261209/pre-dev-f3d96eb6c-RELEASE_*.json",
     "RELEASE_GATE_REGISTRY.json": {
       "sha256": "82846fbd9f81e1c085c2241e974cab51fd4d333cd5c0a17d32446841cfaea54d",
