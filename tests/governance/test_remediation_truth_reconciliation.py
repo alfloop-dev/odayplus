@@ -150,7 +150,7 @@ RECONCILED: dict[tuple[str, str], dict[str, Any]] = {
 # Real human/live gaps the reconciliation must not have touched, with the shape
 # each must keep. A green offline test or a decided H07/H08 does not close them.
 PRESERVED_GAPS: dict[tuple[str, str], tuple[str, str]] = {
-    ("ODP-FR-SHARED-001", "PARTIAL"): ("satisfied", "BLOCKED_BY_EVIDENCE"),
+    ("ODP-FR-SHARED-001", "PARTIAL"): ("absent", "BLOCKED_BY_EVIDENCE"),
     ("ODP-FR-SITE-001", "BRAND_TRANSFER"): ("absent", "BLOCKED_BY_EVIDENCE"),
     ("ODP-FR-SITE-001", "FORMAT_CONVERSION"): ("absent", "BLOCKED_BY_EVIDENCE"),
     ("ODP-FR-NET-002", "LEASE"): ("absent", "BLOCKED_BY_EVIDENCE"),

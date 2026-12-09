@@ -143,9 +143,10 @@ class DurableJobReceipt:
     idempotency_key: str | None = None
     started_at: str | None = None
     completed_at: str | None = None
+    execution_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "job_id": self.job_id,
             "job_type": self.job_type,
             "tenant_id": self.tenant_id,
@@ -159,6 +160,9 @@ class DurableJobReceipt:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
         }
+        if self.execution_mode is not None:
+            result["execution_mode"] = self.execution_mode
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DurableJobReceipt:
@@ -186,6 +190,7 @@ class DurableJobReceipt:
             created_at=str(data.get("created_at", "")),
             started_at=data.get("started_at"),
             completed_at=data.get("completed_at"),
+            execution_mode=data.get("execution_mode"),
         )
 
 
@@ -341,10 +346,16 @@ def settle_cancelled_batch_receipt(
     completed_iso = completed_at or datetime.now(UTC).isoformat()
     if has_receipt:
         raw_items = receipt.get("items", [])
+        is_atomic_uncommitted = (
+            (receipt.get("execution_mode") == "atomic" or payload.get("execution_mode") == "atomic")
+            and str(receipt.get("status") or "").upper() != "SUCCEEDED"
+        )
         updated_items: list[dict[str, Any]] = []
         for it in raw_items:
             rec = it if isinstance(it, ItemReceipt) else ItemReceipt.from_dict(it)
-            if rec.item_status == ItemStatus.PENDING.value:
+            if rec.item_status == ItemStatus.PENDING.value or (
+                is_atomic_uncommitted and rec.item_status != ItemStatus.SUCCEEDED.value
+            ):
                 started = rec.attempt >= 1
                 cancelled_rec = ItemReceipt(
                     item_id=rec.item_id,
@@ -376,6 +387,7 @@ def settle_cancelled_batch_receipt(
         receipt_dict["correlation_id"] = correlation_id or receipt_dict.get("correlation_id") or payload.get("correlation_id")
         receipt_dict["idempotency_key"] = idempotency_key or receipt_dict.get("idempotency_key") or payload.get("idempotency_key")
         receipt_dict["status"] = derived_status.value.upper()
+        receipt_dict["delivery_state"] = None
         receipt_dict["completed_at"] = completed_iso
         receipt_dict["items"] = updated_items
         receipt_dict["summary"] = summary.to_dict()
@@ -408,6 +420,7 @@ def settle_cancelled_batch_receipt(
             "job_type": job_type or payload.get("job_type", ""),
             "tenant_id": tenant_id or payload.get("tenant_id", ""),
             "status": derived_status.value.upper(),
+            "delivery_state": None,
             "items": updated_items,
             "summary": summary.to_dict(),
             "created_at": created_at_str,
@@ -416,6 +429,8 @@ def settle_cancelled_batch_receipt(
             "correlation_id": correlation_id or payload.get("correlation_id"),
             "idempotency_key": idempotency_key or payload.get("idempotency_key"),
         }
+        if payload.get("execution_mode") is not None:
+            receipt_dict["execution_mode"] = payload.get("execution_mode")
 
     new_payload = dict(payload)
     new_payload["receipt"] = receipt_dict

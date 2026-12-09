@@ -1247,36 +1247,49 @@ else:
                 payload = {
                     k: v
                     for k, v in payload.items()
-                    if k not in ("receipt", "summary", "delivery_state", "status", "_retry_count")
+                    if k not in ("receipt", "summary", "delivery_state", "status", "_retry_count", "execution_mode")
                 }
-                raw_items = payload.get("items") or payload.get("rows")
+                raw_items = payload.get("items") if payload.get("items") is not None else payload.get("rows")
                 principal = principal_from_headers(request.headers)
                 normalized_items: list[dict[str, Any]] = []
+                if raw_items is not None and not isinstance(raw_items, list):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail={
+                            "code": "INVALID_BATCH_ITEMS",
+                            "message": "Batch items must be a list of objects",
+                        },
+                    )
                 if isinstance(raw_items, list):
                     seen_ids: set[str] = set()
                     for idx, raw_item in enumerate(raw_items):
-                        if isinstance(raw_item, dict):
-                            item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
-                            if item_id in seen_ids:
-                                raise HTTPException(
-                                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                                    detail={
-                                        "code": "DUPLICATE_ITEM_ID",
-                                        "message": f"Duplicate item_id '{item_id}' in batch items",
-                                    },
-                                )
-                            seen_ids.add(item_id)
-                            norm_item, item_scope = _normalize_batch_item_scope(raw_item, item_id)
-                            authorize_intake_action(
-                                principal,
-                                "submit_csv",
-                                collection_scope=item_scope,
-                                tenant_id=active_tenant_id,
-                                correlation_id=getattr(request.state, "correlation_id", None),
+                        if not isinstance(raw_item, dict):
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail={
+                                    "code": "INVALID_BATCH_ITEMS",
+                                    "message": f"Batch item at index {idx} must be an object",
+                                },
                             )
-                            normalized_items.append(norm_item)
-                        else:
-                            normalized_items.append(raw_item)
+                        item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
+                        if not item_id or item_id in seen_ids:
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail={
+                                    "code": "DUPLICATE_ITEM_ID",
+                                    "message": f"Duplicate item_id '{item_id}' in batch items",
+                                },
+                            )
+                        seen_ids.add(item_id)
+                        norm_item, item_scope = _normalize_batch_item_scope(raw_item, item_id)
+                        authorize_intake_action(
+                            principal,
+                            "submit_csv",
+                            collection_scope=item_scope,
+                            tenant_id=active_tenant_id,
+                            correlation_id=getattr(request.state, "correlation_id", None),
+                        )
+                        normalized_items.append(norm_item)
                     if "items" in payload or "rows" not in payload:
                         payload["items"] = normalized_items
                     else:
@@ -1292,6 +1305,7 @@ else:
                 )
                 payload = {
                     **payload,
+                    "execution_mode": "atomic",
                     "tenant_id": active_tenant_id,
                     "submitter": principal.subject_id,
                     "actor_name": actor_name_val,
@@ -1774,18 +1788,34 @@ else:
                             detail="OWNERSHIP_REQUIRED",
                         )
 
-                raw_items = job.payload.get("items") or job.payload.get("rows") or []
+                raw_items = job.payload.get("items") if job.payload.get("items") is not None else job.payload.get("rows")
+                if raw_items is not None and not isinstance(raw_items, list):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail={
+                            "code": "INVALID_BATCH_ITEMS",
+                            "message": "Batch items must be a list of objects",
+                        },
+                    )
                 if isinstance(raw_items, list):
                     for idx, raw_item in enumerate(raw_items):
-                        if isinstance(raw_item, dict):
-                            item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
-                            _, item_scope = _normalize_batch_item_scope(raw_item, item_id)
-                            authorize_intake_action(
-                                principal,
-                                "submit_csv",
-                                collection_scope=item_scope,
-                                tenant_id=active_tenant_id,
+                        if not isinstance(raw_item, dict):
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail={
+                                    "code": "INVALID_BATCH_ITEMS",
+                                    "message": f"Batch item at index {idx} must be an object",
+                                },
                             )
+                        item_id = str(raw_item.get("item_id") or f"row-{idx+1:03d}").strip()
+                        _, item_scope = _normalize_batch_item_scope(raw_item, item_id)
+                        authorize_intake_action(
+                            principal,
+                            "submit_csv",
+                            collection_scope=item_scope,
+                            tenant_id=active_tenant_id,
+                            correlation_id=getattr(request.state, "correlation_id", None),
+                        )
             else:
                 principal = principal_from_headers(request.headers)
                 if not principal.authenticated:
@@ -1805,7 +1835,7 @@ else:
                     },
                 )
 
-            # 2. State validation: reject RUNNING, QUEUED, SUCCEEDED
+            # 2. State validation: reject RUNNING, QUEUED, SUCCEEDED, and historical PARTIAL
             if job.status in (JobStatus.RUNNING, JobStatus.QUEUED):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1822,12 +1852,42 @@ else:
                         "message": "Cannot retry a SUCCEEDED job",
                     },
                 )
-            if job.status not in (JobStatus.PARTIAL, JobStatus.FAILED):
+            if job.status == JobStatus.PARTIAL:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "LEGACY_PARTIAL_DRAIN_REQUIRED",
+                        "message": (
+                            "Historical PARTIAL batch jobs are preserved read-only after the "
+                            "atomic batch cutover and require explicit drain/reconciliation "
+                            "instead of retry"
+                        ),
+                    },
+                )
+            if job.status != JobStatus.FAILED:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={
                         "code": "INVALID_JOB_STATE",
                         "message": f"Cannot retry job in {job.status.value.upper()} state",
+                    },
+                )
+
+            from apps.worker.oday_worker.handlers import (
+                BATCH_LISTING_INTAKE_EXECUTION_MODE,
+                LEGACY_PRE_CUTOVER_DRAIN_CODE,
+                _has_legacy_batch_checkpoint,
+            )
+
+            if str(job.error_message or "").startswith(LEGACY_PRE_CUTOVER_DRAIN_CODE) or _has_legacy_batch_checkpoint(job.payload):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": LEGACY_PRE_CUTOVER_DRAIN_CODE,
+                        "message": (
+                            "Pre-cutover batch job with legacy checkpoints or landed intakes "
+                            "requires explicit drain/reconciliation instead of retry"
+                        ),
                     },
                 )
 
@@ -1870,41 +1930,97 @@ else:
                     },
                 )
 
+            payload.pop("_retry_count", None)
+            payload["execution_mode"] = BATCH_LISTING_INTAKE_EXECUTION_MODE
             payload["_retry_scope"] = retry_scope
-            try:
-                job_queue.update_status(
-                    job.job_id,
-                    JobStatus.QUEUED,
-                    payload=payload,
-                    delivery_state=None,
-                    expected_version=job.version,
-                )
-            except (JobFenceRejectedError, ValueError) as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={
-                        "code": "JOB_CONCURRENT_MUTATION",
-                        "message": "Job status was modified concurrently by another process",
-                    },
-                ) from exc
-
             correlation_id = getattr(getattr(request, "state", None), "correlation_id", None) or request.headers.get("x-correlation-id") or f"corr-retry-{uuid4().hex[:8]}"
-            audit_log.record(
-                AuditEvent(
-                    event_type="job.retry",
-                    actor=principal.subject_id or "system",
-                    action="retry",
-                    resource=f"job/{job.job_type}",
-                    outcome="accepted",
-                    correlation_id=correlation_id,
-                    job_id=job.job_id,
-                    metadata={
-                        "retry_scope": retry_scope,
-                        "retried_items_count": retried_count,
-                        "tenant_id": principal.tenant_id,
-                    },
-                )
+            retry_audit_event = AuditEvent(
+                event_type="job.retry",
+                actor=principal.subject_id or "system",
+                action="retry",
+                resource=f"job/{job.job_type}",
+                outcome="accepted",
+                correlation_id=correlation_id,
+                job_id=job.job_id,
+                metadata={
+                    "retry_scope": retry_scope,
+                    "retried_items_count": retried_count,
+                    "tenant_id": principal.tenant_id,
+                },
             )
+            queue_commit_section = getattr(job_queue, "commit_section", None)
+            if callable(queue_commit_section):
+                get_pending_commit = getattr(job_queue, "get_pending_commit", None)
+                unresolved_fn = getattr(audit_log, "unresolved_events", None)
+                with queue_commit_section() as queue_tx:
+                    pending_commit = (
+                        get_pending_commit(job.job_id) if callable(get_pending_commit) else None
+                    )
+                    unresolved_events = tuple(unresolved_fn()) if callable(unresolved_fn) else ()
+                    owns_unresolved_tail = (
+                        pending_commit is not None
+                        and bool(unresolved_events)
+                        and tuple(pending_commit.get("events") or ()) == unresolved_events
+                    )
+                    checkpoint = getattr(queue_tx, "checkpoint", None)
+                    if callable(checkpoint):
+                        checkpoint(job.job_id)
+                    try:
+                        job_queue.update_status(
+                            job.job_id,
+                            JobStatus.QUEUED,
+                            payload=payload,
+                            delivery_state=None,
+                            expected_version=job.version,
+                            expected_status=JobStatus.FAILED,
+                        )
+                    except (JobFenceRejectedError, ValueError) as exc:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail={
+                                "code": "JOB_CONCURRENT_MUTATION",
+                                "message": "Job status was modified concurrently by another process",
+                            },
+                        ) from exc
+                    if owns_unresolved_tail:
+                        save_pending = getattr(queue_tx, "save_pending_commit", None)
+                        if callable(save_pending):
+                            prior_audits = tuple(
+                                pending_commit.get("post_resolution_audits") or ()
+                            )
+                            save_pending(
+                                job.job_id,
+                                {
+                                    **pending_commit,
+                                    "cancel_requested": False,
+                                    "post_resolution_audits": (
+                                        *prior_audits,
+                                        retry_audit_event,
+                                    ),
+                                },
+                            )
+                    else:
+                        audit_log.record(retry_audit_event)
+            else:
+                try:
+                    job_queue.update_status(
+                        job.job_id,
+                        JobStatus.QUEUED,
+                        payload=payload,
+                        delivery_state=None,
+                        expected_version=job.version,
+                        expected_status=JobStatus.FAILED,
+                    )
+                except (JobFenceRejectedError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "JOB_CONCURRENT_MUTATION",
+                            "message": "Job status was modified concurrently by another process",
+                        },
+                    ) from exc
+
+                audit_log.record(retry_audit_event)
 
             return {
                 "job_id": job.job_id,
