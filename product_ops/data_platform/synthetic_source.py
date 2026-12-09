@@ -95,6 +95,16 @@ class SyntheticConfig:
     orders_per_store_per_day: int = 2
     members: int = 200
     seed: int = 20261111
+    #: Optional explicit opening window (inclusive). When unset, openings are
+    #: staggered over the history window as before.
+    opening_start: datetime | None = None
+    opening_end: datetime | None = None
+    #: SIMULATED SiteScore training layout (dev only). Stores are clustered so
+    #: several share an H3 res-9 cell, and store demand is a deterministic
+    #: function of location, format and same-cell saturation (plus small noise)
+    #: instead of a random per-store level, so opening revenue is learnable from
+    #: site features. Off by default: the default dataset is unchanged.
+    site_driven_demand: bool = False
 
     @property
     def history_start(self) -> datetime:
@@ -104,6 +114,37 @@ class SyntheticConfig:
     def history_end(self) -> datetime:
         # Daily statistics close the day before as_of so no row is future-dated.
         return self.as_of - timedelta(days=1)
+
+
+# SIMULATED SiteScore layout: one ring of stores per pass over _TW_LOCATIONS.
+# Three consecutive rings share a cluster centre (about 20 m apart, so the same
+# H3 res-9 cell); each further cluster moves about 600 m away from the base.
+_SITE_CLUSTER_SIZE = 3
+_SITE_CLUSTER_STEP_DEG = 0.0055
+_SITE_MEMBER_STEP_DEG = 0.0002
+_SITE_DIRECTIONS: tuple[tuple[int, int], ...] = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, -1))
+
+
+def _site_cluster_coordinates(index: int, lon: float, lat: float) -> tuple[float, float]:
+    ring = index // len(_TW_LOCATIONS)
+    cluster, member = divmod(ring, _SITE_CLUSTER_SIZE)
+    if cluster:
+        dx, dy = _SITE_DIRECTIONS[(cluster - 1) % len(_SITE_DIRECTIONS)]
+        reach = 1 + (cluster - 1) // len(_SITE_DIRECTIONS)
+        lon += dx * reach * _SITE_CLUSTER_STEP_DEG
+        lat += dy * reach * _SITE_CLUSTER_STEP_DEG
+    lon += member * _SITE_MEMBER_STEP_DEG
+    return round(lon, 6), round(lat, 6)
+
+
+def _site_demand_level(index: int) -> float:
+    """Deterministic SIMULATED demand from base location, format and saturation."""
+    base = index % len(_TW_LOCATIONS)
+    location_level = 0.7 + 0.9 * ((base * 7) % len(_TW_LOCATIONS)) / (len(_TW_LOCATIONS) - 1)
+    format_factor = 0.6 if _STORE_FORMATS[index % len(_STORE_FORMATS)] == "vending" else 1.0
+    member = (index // len(_TW_LOCATIONS)) % _SITE_CLUSTER_SIZE
+    saturation = 1.0 / (1.0 + 0.25 * member)
+    return location_level * format_factor * saturation
 
 
 def _iso(value: datetime) -> str:
@@ -183,13 +224,21 @@ class SyntheticDataset:
         merchant_ref = {"_id": cfg.merchant_source_id}
         for index in range(cfg.store_count):
             city, district, lon, lat = _TW_LOCATIONS[index % len(_TW_LOCATIONS)]
+            if cfg.site_driven_demand:
+                lon, lat = _site_cluster_coordinates(index, lon, lat)
             place_id = f"{cfg.merchant_source_id}-STORE-{index + 1:03d}"
             self._place_ids.append(place_id)
-            # Stagger store openings across the history window so the展店/店網
-            # panel shows a growth curve rather than every store opening at once.
-            opened = cfg.history_start + timedelta(
-                days=int(index / max(cfg.store_count - 1, 1) * 365 * cfg.years_of_history * 0.8)
-            )
+            if cfg.opening_start is not None and cfg.opening_end is not None:
+                span = (cfg.opening_end - cfg.opening_start).days
+                opened = cfg.opening_start + timedelta(
+                    days=int(index / max(cfg.store_count - 1, 1) * span)
+                )
+            else:
+                # Stagger store openings across the history window so the展店/店網
+                # panel shows a growth curve rather than every store opening at once.
+                opened = cfg.history_start + timedelta(
+                    days=int(index / max(cfg.store_count - 1, 1) * 365 * cfg.years_of_history * 0.8)
+                )
             self.collections[SourceKind.PLACE].append(
                 {
                     "_id": place_id,
@@ -329,8 +378,13 @@ class SyntheticDataset:
             # stream) so a given day regenerates identically for any as_of --
             # the daily incremental feed relies on that.
             store_rng = random.Random(f"{cfg.seed}:{place_id}:orders")
-            store_level = store_rng.uniform(0.6, 2.2)
-            store_ticket = store_rng.uniform(110.0, 240.0)
+            if cfg.site_driven_demand:
+                index = self._place_ids.index(place_id)
+                store_level = _site_demand_level(index) * store_rng.uniform(0.93, 1.07)
+                store_ticket = 170.0 * store_rng.uniform(0.95, 1.05)
+            else:
+                store_level = store_rng.uniform(0.6, 2.2)
+                store_ticket = store_rng.uniform(110.0, 240.0)
             for day in _daterange(max(opened, order_start), cfg.history_end):
                 day_rng = random.Random(f"{cfg.seed}:{place_id}:{day.strftime('%Y%m%d')}")
                 count = max(

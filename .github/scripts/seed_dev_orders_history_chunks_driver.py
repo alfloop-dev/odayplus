@@ -60,13 +60,6 @@ def main() -> int:
         ODP_DATA_CLOUD_SQL_CONNECTOR_EVIDENCE="cloud-sql-auth-proxy-sidecar",
     )
 
-    import psycopg
-    import pymongo
-    from pymongo import UpdateOne
-
-    from apps.data_platform.contracts import SourceKind
-    from product_ops.data_platform.backfill import main as backfill_main
-    from product_ops.data_platform.seed_sample_mongo import coerce_dates
     from product_ops.data_platform.synthetic_source import (
         SyntheticConfig,
         SyntheticDataset,
@@ -81,6 +74,21 @@ def main() -> int:
             as_of=_midnight(gen_as_of), order_history_days=(gen_as_of - start).days
         )
     )
+    return load_order_chunks(dsn, target, dataset, start, end, chunk_days)
+
+
+def load_order_chunks(dsn, target, dataset, start: date, end: date, chunk_days: int) -> int:
+    """Upsert ``dataset`` orders in [start, end) to Atlas, then load them through
+    consecutive real backfill runs of ``chunk_days``. Shared by the SiteScore
+    simulated-tenant seeding driver."""
+    import psycopg
+    import pymongo
+    from pymongo import UpdateOne
+
+    from apps.data_platform.contracts import SourceKind
+    from product_ops.data_platform.backfill import main as backfill_main
+    from product_ops.data_platform.seed_sample_mongo import coerce_dates
+
     docs = [
         coerce_dates(SourceKind.ORDERS, d)
         for d in dataset.documents(SourceKind.ORDERS)
