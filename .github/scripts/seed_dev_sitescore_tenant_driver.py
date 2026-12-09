@@ -184,6 +184,7 @@ def main() -> int:
             "--kind", "merchant", "--kind", "place", "--kind", "device",
             "--start", "2023-11-01", "--end", "2023-11-02",
             "--partition-days", "1", "--max-partitions", "2",
+            "--no-resume",
         ])
         with psycopg.connect(dsn, connect_timeout=30) as conn:
             stores = conn.execute(
