@@ -5,14 +5,26 @@ This test module verifies the acceptance criteria of ODP-FCT-ROOT-CAUSE-CONTRACT
 2. Proves that no fake automated producer exists in ForecastOps domain/application.
 3. Verifies forward/backward compatibility across Python domain models, source ingestion
    contracts, TypeScript definitions, database migrations, and governance registries.
+
+2026-12-09: the owner decided Open Decisions section 8 as a requirement amendment
+(ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209). The registry member is now DECIDED with
+the statutory fields; the field itself stays RESERVED (unproduced) and absent.
 """
 
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
+from delivery_toolchain.governance.check_requirement_members import (
+    STATUTORY_DECISION_FIELDS,
+    check,
+    is_ai_decider,
+    validate_disposition_schema,
+    validate_transition,
+)
 from modules.forecastops.domain.forecasting import Alert, ForecastOutput
 from modules.integration.domain.contracts import load_contract, validate_record
 from shared.domain import WorkOrder
@@ -162,10 +174,75 @@ def test_governance_registry_records_fct004_disposition() -> None:
     assert "RESERVED" in root_cause_member["note"]
     assert "Wave 5+" in root_cause_member["note"]
 
+    # 2026-12-09 owner decision (Open Decisions section 8): a formal requirement
+    # amendment keeps the field RESERVED (unproduced). The member stays absent --
+    # the amendment does not claim a producer exists -- and the ruling must carry
+    # every statutory field, signed by the human owner, never by an agent.
     disposition = root_cause_member["disposition"]
-    assert disposition["state"] == "IMPLEMENTATION_READY"
-    assert disposition["assigned_to"] == "ForecastOps / Platform Ops"
-    assert disposition["target_phase"] == "Wave 5+"
-    assert "DECIDED" not in root_cause_member["note"]
-    assert "formal_decision_ref" not in disposition
-    assert "decider" not in disposition
+    assert disposition["state"] == "DECIDED"
+    assert disposition["previous_state"] == "OPEN"
+    assert disposition["decider"] == "蔡尚志 (負責人 / Owner)"
+    assert not is_ai_decider(disposition["decider"])
+    assert disposition["decision_date"] == "2026-12-09"
+    assert disposition["expiry"] == "2027-12-09"
+    for field in STATUTORY_DECISION_FIELDS:
+        assert str(disposition.get(field, "")).strip(), field
+    assert "ROOT_CAUSE_CANDIDATE only" in disposition["scope"]
+    assert "ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001" in disposition["decision_record"]
+    assert "2026-12-09T12:25:46Z" in disposition["decision_record"]
+    assert "owner confirmation" in disposition["writeback_disclosure"]
+
+    # The ruling points at a real anchor in the open-decisions record.
+    ref_path, _, anchor = disposition["formal_decision_ref"].partition("#")
+    assert ref_path == "docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md"
+    decisions = (REPO_ROOT / ref_path).read_text(encoding="utf-8")
+    assert f'<a id="{anchor}"></a>' in decisions
+    ruling = decisions.split(f'<a id="{anchor}"></a>', 1)[1].split("\n### ", 1)[0]
+    assert "RESERVED (unproduced)" in ruling
+    assert "DECIDED" in ruling
+
+    # The 2026-09-03 engineering-readiness record is kept, and the history walks
+    # the state machine lawfully (IMPLEMENTATION_READY cannot jump to DECIDED).
+    history = disposition["history"]
+    assert [h["state"] for h in history] == ["IMPLEMENTATION_READY", "OPEN"]
+    assert history[0]["assigned_to"] == "ForecastOps / Platform Ops"
+    assert history[0]["target_phase"] == "Wave 5+"
+    assert not validate_transition("IMPLEMENTATION_READY", "DECIDED")
+    assert validate_transition("OPEN", "DECIDED")
+
+
+def test_fct004_amendment_passes_the_checker_and_refuses_shortcuts() -> None:
+    """The amendment holds only as recorded: no AI signer, no skipped OPEN step."""
+    manifest_path = REPO_ROOT / "delivery_toolchain/governance/set_valued_requirements.json"
+    failures, _ = check(REPO_ROOT, manifest_path, reference_date=date(2026, 12, 9))
+    assert [f for f in failures if f.requirement == "ODP-FR-FCT-004"] == []
+
+    def member_failures(mutate) -> list[str]:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        fct004 = next(r for r in manifest["requirements"] if r["id"] == "ODP-FR-FCT-004")
+        member = next(m for m in fct004["members"] if m["name"] == "ROOT_CAUSE_CANDIDATE")
+        mutate(member["disposition"])
+        return [
+            f.problem
+            for f in validate_disposition_schema(
+                "ODP-FR-FCT-004",
+                "ROOT_CAUSE_CANDIDATE",
+                member["status"],
+                member["disposition"],
+                reference_date=date(2026, 12, 9),
+                repo_root=REPO_ROOT,
+                claim_text=member["note"],
+            )
+        ]
+
+    assert member_failures(lambda d: None) == []
+    assert any("AI decider" in p for p in member_failures(lambda d: d.update(decider="Claude")))
+    assert any(
+        "illegal disposition transition" in p
+        for p in member_failures(
+            lambda d: (d["history"].pop(), d.update(previous_state="IMPLEMENTATION_READY"))
+        )
+    )
+    assert any(
+        "decision_date" in p for p in member_failures(lambda d: d.update(decision_date="2026-12-10"))
+    )

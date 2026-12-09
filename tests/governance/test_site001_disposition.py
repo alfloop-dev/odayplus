@@ -2,8 +2,11 @@
 
 Task: ODP-SITE001-MISSING-COMPONENTS-DISPOSITION-001
 Verifies:
-1. ODP-FR-SITE-001 member completeness (5 members, 3 satisfied, 2 absent).
+1. ODP-FR-SITE-001 member completeness (5 members, all satisfied in code; 3 VERIFIED).
 2. Independent outcomes for BRAND_TRANSFER and FORMAT_CONVERSION (both BLOCKED_BY_EVIDENCE).
+   2026-12-09 (ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209): their Stage B implementations
+   merged on SIMULATED inputs only (PR #1802, PR #1803), so both are satisfied as code and
+   stay BLOCKED_BY_EVIDENCE -- no real H03/H04 data and no named human sign-off exist.
 3. Rejection of synthetic wiring and unverified placeholders in production consumers.
 4. Human-authority handback references and statutory tracking metadata.
 5. Absolute refusal of AI self-signed waivers or fake human signatures.
@@ -18,9 +21,26 @@ from datetime import date
 from delivery_toolchain.governance.check_requirement_members import (
     MANIFEST_PATH,
     REPO_ROOT,
+    WAIVER_SIGNAL_FIELDS,
     check,
     resolve,
 )
+
+# (member) -> the merged SIMULATED implementation, written independently of the manifest.
+SIMULATED_IMPLEMENTATIONS = {
+    "BRAND_TRANSFER": {
+        "evidence": "modules/sitescore/application/brand_transfer.py::BrandTransferFeatureResolver",
+        "merge": "f3366948d2d998090700bf666d9ba4297961824d",
+        "pr": "PR #1802",
+        "readme": "docs/evidence/human-decisions/ODP-BRAND-TRANSFER-IMPLEMENTATION-001/README.md",
+    },
+    "FORMAT_CONVERSION": {
+        "evidence": "modules/site_economics/domain/simulator.py::SiteEconomicsSimulator.simulate_conversion",
+        "merge": "db39f9a8768b4b6126bcbfedcfe79d578bda7c67",
+        "pr": "PR #1803",
+        "readme": "docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-IMPLEMENTATION-001/README.md",
+    },
+}
 
 
 def _load_manifest() -> dict:
@@ -66,7 +86,7 @@ def test_site001_missing_members_independent_disposition_outcomes() -> None:
 
     # Member 1: BRAND_TRANSFER
     bt = by_name["BRAND_TRANSFER"]
-    assert bt["status"] == "absent"
+    assert bt["status"] == "satisfied"
     disp_bt = bt["disposition"]
     assert disp_bt["state"] == "BLOCKED_BY_EVIDENCE"
     assert "Market Intelligence Lead" in disp_bt["evidence_owner"] or "Commercial Strategy" in disp_bt["evidence_owner"]
@@ -77,7 +97,7 @@ def test_site001_missing_members_independent_disposition_outcomes() -> None:
 
     # Member 2: FORMAT_CONVERSION
     fc = by_name["FORMAT_CONVERSION"]
-    assert fc["status"] == "absent"
+    assert fc["status"] == "satisfied"
     disp_fc = fc["disposition"]
     assert disp_fc["state"] == "BLOCKED_BY_EVIDENCE"
     assert "Retail Operations Lead" in disp_fc["evidence_owner"] or "Site Economics" in disp_fc["evidence_owner"]
@@ -91,6 +111,34 @@ def test_site001_missing_members_independent_disposition_outcomes() -> None:
     assert disp_bt["state"] != "IMPLEMENTATION_READY"
     assert disp_fc["state"] != "DECIDED"
     assert disp_fc["state"] != "IMPLEMENTATION_READY"
+
+
+def test_site001_simulated_implementations_are_recorded_without_overclaiming() -> None:
+    manifest = _load_manifest()
+    site001 = _get_requirement(manifest, "ODP-FR-SITE-001")
+    by_name = {m["name"]: m for m in site001["members"]}
+
+    for name, expected in SIMULATED_IMPLEMENTATIONS.items():
+        member = by_name[name]
+        disposition = member["disposition"]
+        # Code delivery is recorded where it lives ...
+        assert member["evidence"] == expected["evidence"], name
+        assert resolve(REPO_ROOT, member["evidence"]) is None, name
+        assert expected["merge"] in member["note"], name
+        assert expected["pr"] in member["note"], name
+        assert disposition["implementation_evidence_ref"] == expected["readme"], name
+        assert (REPO_ROOT / expected["readme"]).is_file(), name
+        # ... and is labelled for what it is: simulated, not verified, not signed.
+        assert "SIMULATED" in member["note"], name
+        assert "not VERIFIED" in member["note"], name
+        assert disposition["state"] == "BLOCKED_BY_EVIDENCE", name
+        assert disposition["previous_state"] == "BLOCKED_BY_EVIDENCE", name
+        assert "sign-off" in disposition["evidence_needed"], name
+        assert not any(disposition.get(field) for field in WAIVER_SIGNAL_FIELDS), name
+        # The 2026-09-03 and 2026-09-08 records are kept; the writeback is appended.
+        history = disposition["history"]
+        assert [h["date"] for h in history] == ["2026-09-03", "2026-09-08", "2026-12-09"], name
+        assert history[-1]["source_sha"] == expected["merge"], name
 
 
 def test_site001_handback_document_and_governance_files_exist() -> None:
@@ -143,8 +191,9 @@ def test_no_synthetic_wiring_in_sitescore_or_simulator() -> None:
 
 
 def test_overall_governance_checker_passes_with_live_manifest() -> None:
-    # The INT-001 CDC waiver is dated 2026-12-01; earlier dates would see it as future-dated.
-    failures, tally = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 1))
+    # The FCT-004 amendment is dated 2026-12-09 (the INT-001 CDC waiver 2026-12-01);
+    # earlier dates would see it as future-dated.
+    failures, tally = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 9))
     assert failures == [], f"Governance checks failed with errors: {[f.describe() for f in failures]}"
     assert tally["requirements"] >= 6
     assert tally["dispositions"]["BLOCKED_BY_EVIDENCE"] >= 3
