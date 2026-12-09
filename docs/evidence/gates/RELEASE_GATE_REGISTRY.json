@@ -976,31 +976,32 @@
   ],
   "candidate_rebind": {
     "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
-    "from_candidate_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
-    "to_candidate_sha": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
-    "from_manifest_digest": "sha256:083bfa5c2c077f2ed29b62d1de080ed8434515e94073bc78f68fd88b947a0ba5",
-    "to_manifest_digest": "sha256:1589e4f98850013535920eec3b3559eae45c2f90b8f4c15304cb61809779f1cd",
+    "from_candidate_sha": "cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61",
+    "to_candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+    "from_manifest_digest": "sha256:447a387f4b4682740768c9602ce705daf6914a0b5f27757e26076b77e0b922d1",
+    "to_manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020",
     "re_attestation_required": true,
-    "reason": "Prepare the original manual Dev recovery against the current protected tip and observed C149 rollback.",
+    "reason": "Temporary Dev manual redeploy binding from cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61 to dev tip f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17 (ODP-DEV-MANUAL-REDEPLOY-261204; Runtime Release dev build 48090841765, dev-admin manifest sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020, rollback odp-c149044f866b). Pre-redeploy backups are preserved in the admission evidence directory for byte-identical restoration after dev deploy finishes.",
     "build_run": {
       "workflow": "Runtime Release",
-      "run_id": "47352013068",
-      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47352013068",
+      "run_id": 48090841765,
+      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/48090841765",
       "event": "workflow_dispatch",
       "phase": "build",
       "environment": "dev",
       "release_profile": "dev-admin",
       "conclusion": "success",
-      "release_sha_input": "8943bf817dba14d73281d3ab24eeac7753acc9b2",
+      "release_sha_input": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
       "rollback_manifest_input": "docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
-      "deploy_jobs": "skipped during build-only run",
-      "evidence": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-build-verified-artifacts.json"
+      "deploy_jobs": "skipped; build-only run",
+      "evidence": "docs/evidence/runtime/ODP-DEV-ADMISSION-F3D96EB6C-261209/dev-build-48090841765.json"
     },
     "candidate_ci_runs": [
-      47286069661
+      48090262344
     ],
-    "candidate_ci_evidence": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dec04-8943bf8-original-dev-admission-gate-evidence.json",
-    "approval_id": null,
-    "approval_status": "not-requested"
+    "candidate_ci_evidence": "docs/evidence/runtime/ODP-DEV-ADMISSION-F3D96EB6C-261209/dev-build-48090841765.json",
+    "approval_id": "HUMANOPS-DEV-ADMISSION-20261209A",
+    "approval_evidence": "docs/evidence/runtime/ODP-DEV-ADMISSION-F3D96EB6C-261209/humanops-dev-deploy-authorization-20261209.json",
+    "approval_status": "approved"
   }
 }
