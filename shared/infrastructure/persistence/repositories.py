@@ -16,6 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from enum import Enum
 from functools import wraps
 from inspect import signature
 from pathlib import Path
@@ -4324,6 +4325,29 @@ class InMemoryTransactionRepository:
             ]
         return transactions
 
+    def summarize_transactions(
+        self,
+        *,
+        tenant_id: str | None = None,
+        store_ids: tuple[str, ...] = (),
+    ) -> tuple[int, float]:
+        # In-memory transactions carry scope through the tenant-filtered store ids.
+        if tenant_id is not None and not store_ids:
+            return 0, 0.0
+        allowed_stores = set(store_ids) if store_ids else None
+        transaction_count = 0
+        succeeded_net_amount = 0.0
+        for transaction in self._transactions.values():
+            if allowed_stores is not None and transaction.store_id not in allowed_stores:
+                continue
+            transaction_count += 1
+            raw_status = transaction.transaction_status
+            if isinstance(raw_status, Enum):
+                raw_status = raw_status.value
+            if str(raw_status or "").strip().lower() == "succeeded":
+                succeeded_net_amount += float(transaction.net_amount or 0.0)
+        return transaction_count, float(succeeded_net_amount)
+
 
 class DurableTransactionRepository:
     def __init__(self, engine: SqliteEngine) -> None:
@@ -4436,14 +4460,12 @@ class DurableTransactionRepository:
             ingested_at=datetime.fromisoformat(row["ingested_at"]),
         )
 
-    def list_transactions(
+    def _transaction_scope_query(
         self,
         *,
         tenant_id: str | None = None,
         store_ids: tuple[str, ...] = (),
-    ) -> list[Transaction]:
-        from datetime import datetime
-
+    ) -> tuple[str, str, tuple[Any, ...]]:
         tenant_id = _require_tenant_scope(self._engine, tenant_id)
         clauses: list[str] = []
         params: list[Any] = []
@@ -4461,12 +4483,52 @@ class DurableTransactionRepository:
             store_ids,
         )
         where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return table_expression, where_clause, tuple(params)
+
+    def summarize_transactions(
+        self,
+        *,
+        tenant_id: str | None = None,
+        store_ids: tuple[str, ...] = (),
+    ) -> tuple[int, float]:
+        table_expression, where_clause, params = self._transaction_scope_query(
+            tenant_id=tenant_id,
+            store_ids=store_ids,
+        )
+        # Both expressions contain only fixed table names and bound predicates.
+        row = self._engine.query_one(
+            "SELECT "
+            "COUNT(*) AS transaction_count, "
+            "COALESCE(SUM(CASE "
+            "WHEN LOWER(TRIM(COALESCE(transaction_row.transaction_status, ''))) = 'succeeded' "
+            "THEN COALESCE(transaction_row.net_amount, 0.0) "
+            "ELSE 0.0 "
+            "END), 0.0) AS succeeded_net_amount "
+            f"FROM {table_expression}{where_clause}",  # nosec B608
+            params,
+        )
+        if not row:
+            return 0, 0.0
+        return int(row["transaction_count"] or 0), float(row["succeeded_net_amount"] or 0.0)
+
+    def list_transactions(
+        self,
+        *,
+        tenant_id: str | None = None,
+        store_ids: tuple[str, ...] = (),
+    ) -> list[Transaction]:
+        from datetime import datetime
+
+        table_expression, where_clause, params = self._transaction_scope_query(
+            tenant_id=tenant_id,
+            store_ids=store_ids,
+        )
         # Both expressions contain only fixed table names and bound predicates.
         rows = self._engine.query(
             "SELECT transaction_row.* FROM "
             f"{table_expression}{where_clause} "
             "ORDER BY transaction_row.event_time, transaction_row.transaction_id",  # nosec B608
-            tuple(params),
+            params,
         )
         return [
             Transaction(

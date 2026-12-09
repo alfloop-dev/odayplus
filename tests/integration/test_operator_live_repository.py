@@ -966,8 +966,20 @@ def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_complete
         # This role is allowed to read the tenant but its effective store set
         # can resolve to empty. In that case transaction scope is also empty.
         monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
-        read_transactions = Mock(wraps=bundle.transaction_repository.list_transactions)
-        monkeypatch.setattr(bundle.transaction_repository, "list_transactions", read_transactions)
+        summarize_transactions = Mock(
+            wraps=bundle.transaction_repository.summarize_transactions
+        )
+        list_transactions = Mock(wraps=bundle.transaction_repository.list_transactions)
+        monkeypatch.setattr(
+            bundle.transaction_repository,
+            "summarize_transactions",
+            summarize_transactions,
+        )
+        monkeypatch.setattr(
+            bundle.transaction_repository,
+            "list_transactions",
+            list_transactions,
+        )
         service = OperatorStateService(live_repository=live_repo)
         guard = require_operator_permission(OPERATOR_CONSOLE_RESOURCE, Action.VIEW)
         allowed = _operator_request(
@@ -983,12 +995,17 @@ def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_complete
         allowed_counts = service.get_today(**_live_operator_request_context(allowed))["meta"]["recordCounts"]
         assert (allowed_counts["stores"], allowed_counts["transactions"]) == (1, 1)
         assert allowed_counts["successfulTransactionNet"] == 123.45
+        assert type(allowed_counts["successfulTransactionNet"]) is float
         empty_meta = service.get_today(**_live_operator_request_context(empty))["meta"]
         empty_counts = empty_meta["recordCounts"]
         assert (empty_counts["stores"], empty_counts["transactions"]) == (0, 0)
-        assert empty_counts["successfulTransactionNet"] == 0
+        assert empty_counts["successfulTransactionNet"] == 0.0
+        assert type(empty_counts["successfulTransactionNet"]) is float
         assert empty_meta["sections"]["transactions"]["state"] == "available"
-        read_transactions.assert_called_once_with(tenant_id="tenant-a", store_ids=("store-tenant-a",))
+        summarize_transactions.assert_called_once_with(
+            tenant_id="tenant-a", store_ids=("store-tenant-a",)
+        )
+        list_transactions.assert_not_called()
     finally:
         bundle.engine.close()
 
@@ -1370,3 +1387,205 @@ def test_unpartitioned_in_memory_stores_remain_unavailable() -> None:
         assert "OPERATOR_TENANT_" in sections[section_name]["reasonCode"]
 
     assert state["_meta"]["dataOrigin"]["complete"] is False
+
+
+def test_operator_transaction_summary_aggregates_mixed_statuses_and_enforces_scope(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    def _seed_and_verify(bundle: Any) -> None:
+        bundle.tenant_repository.save_tenant(
+            Tenant(tenant_id="tenant-a", tenant_name="Tenant A")
+        )
+        bundle.tenant_repository.save_tenant(
+            Tenant(tenant_id="tenant-b", tenant_name="Tenant B")
+        )
+        bundle.brand_repository.save_brand(
+            Brand(
+                brand_id="brand-a",
+                tenant_id="tenant-a",
+                brand_code="brand-a",
+                brand_name="Brand A",
+            )
+        )
+        bundle.brand_repository.save_brand(
+            Brand(
+                brand_id="brand-b",
+                tenant_id="tenant-b",
+                brand_code="brand-b",
+                brand_name="Brand B",
+            )
+        )
+        bundle.address_location_repository.save_address(
+            AddressLocation(
+                address_id="addr-shared",
+                raw_address="100 Summary Rd",
+                city="Taipei",
+            )
+        )
+        for store in (
+            Store(
+                store_id="store-a1",
+                tenant_id="tenant-a",
+                brand_id="brand-a",
+                store_name="Store A1",
+                store_status="open",
+                address_id="addr-shared",
+            ),
+            Store(
+                store_id="store-a2",
+                tenant_id="tenant-a",
+                brand_id="brand-a",
+                store_name="Store A2",
+                store_status="open",
+                address_id="addr-shared",
+            ),
+            Store(
+                store_id="store-b1",
+                tenant_id="tenant-b",
+                brand_id="brand-b",
+                store_name="Store B1",
+                store_status="open",
+                address_id="addr-shared",
+            ),
+        ):
+            bundle.store_repository.save_store(store)
+
+        for txn in (
+            Transaction(
+                transaction_id="txn-a1-ok",
+                store_id="store-a1",
+                net_amount=100.5,
+                transaction_status="succeeded",
+                source_system="pos",
+            ),
+            Transaction(
+                transaction_id="txn-a1-padded",
+                store_id="store-a1",
+                net_amount=49.25,
+                transaction_status="Succeeded ",
+                source_system="pos",
+            ),
+            Transaction(
+                transaction_id="txn-a1-failed",
+                store_id="store-a1",
+                net_amount=999.0,
+                transaction_status="failed",
+                source_system="pos",
+            ),
+            Transaction(
+                transaction_id="txn-a1-refunded",
+                store_id="store-a1",
+                net_amount=500.0,
+                transaction_status="refunded",
+                source_system="pos",
+            ),
+            Transaction(
+                transaction_id="txn-a2-ok",
+                store_id="store-a2",
+                net_amount=75.0,
+                transaction_status="succeeded",
+                source_system="pos",
+            ),
+            Transaction(
+                transaction_id="txn-b1-ok",
+                store_id="store-b1",
+                net_amount=888.0,
+                transaction_status="succeeded",
+                source_system="pos",
+            ),
+        ):
+            bundle.transaction_repository.save_transaction(txn)
+
+        list_transactions = Mock(wraps=bundle.transaction_repository.list_transactions)
+        monkeypatch.setattr(
+            bundle.transaction_repository,
+            "list_transactions",
+            list_transactions,
+        )
+        live_repo = OperatorLiveRepository(bundle)
+
+        state_a_all = live_repo.load_state(tenant_id="tenant-a")
+        counts_a_all = state_a_all["_meta"]["recordCounts"]
+        assert state_a_all["_meta"]["sections"]["transactions"]["state"] == "available"
+        assert counts_a_all["transactions"] == 5
+        assert counts_a_all["successfulTransactionNet"] == pytest.approx(224.75)
+        assert type(counts_a_all["successfulTransactionNet"]) is float
+
+        state_a1 = live_repo.load_state(tenant_id="tenant-a", store_ids=("store-a1",))
+        counts_a1 = state_a1["_meta"]["recordCounts"]
+        assert counts_a1["transactions"] == 4
+        assert counts_a1["successfulTransactionNet"] == pytest.approx(149.75)
+        assert type(counts_a1["successfulTransactionNet"]) is float
+
+        state_b = live_repo.load_state(tenant_id="tenant-b")
+        counts_b = state_b["_meta"]["recordCounts"]
+        assert counts_b["transactions"] == 1
+        assert counts_b["successfulTransactionNet"] == pytest.approx(888.0)
+        assert type(counts_b["successfulTransactionNet"]) is float
+
+        list_transactions.assert_not_called()
+
+    durable = _durable_bundle(tmp_path / "txn_summary.sqlite3")
+    try:
+        _seed_and_verify(durable)
+    finally:
+        durable.engine.close()
+
+    memory = _memory_bundle()
+    _seed_and_verify(memory)
+    # In-memory tenant-scoped reads without store_ids must return empty.
+    assert memory.transaction_repository.summarize_transactions(tenant_id="tenant-a") == (
+        0,
+        0.0,
+    )
+
+
+def test_operator_transaction_summary_unavailable_semantics(monkeypatch: Any) -> None:
+    bundle = _memory_bundle()
+    bundle.store_repository.save_store(
+        Store(
+            store_id="store-err-1",
+            tenant_id="tenant-err",
+            brand_id="brand-err",
+            store_name="Store Err",
+            store_status="open",
+        )
+    )
+    live_repo = OperatorLiveRepository(bundle)
+
+    # 1. Repository error during summarize_transactions -> OPERATOR_TRANSACTIONS_UNAVAILABLE.
+    def _boom(**_kwargs: Any) -> tuple[int, float]:
+        raise RuntimeError("db timeout")
+
+    monkeypatch.setattr(bundle.transaction_repository, "summarize_transactions", _boom)
+    state_tx_err = live_repo.load_state(tenant_id="tenant-err")
+    tx_section = state_tx_err["_meta"]["sections"]["transactions"]
+    assert tx_section["state"] == "unavailable"
+    assert tx_section["available"] is False
+    assert tx_section["recordCount"] is None
+    assert tx_section["reasonCode"] == "OPERATOR_TRANSACTIONS_UNAVAILABLE"
+    assert state_tx_err["_meta"]["recordCounts"]["transactions"] is None
+    assert state_tx_err["_meta"]["recordCounts"]["successfulTransactionNet"] == 0.0
+    assert type(state_tx_err["_meta"]["recordCounts"]["successfulTransactionNet"]) is float
+
+    # 2. Unavailable stores -> transactions unavailable without querying transaction_repository.
+    summarize_spy = Mock(return_value=(1, 10.0))
+    monkeypatch.setattr(bundle.transaction_repository, "summarize_transactions", summarize_spy)
+
+    def _stores_boom(**_kwargs: Any) -> list[Any]:
+        raise RuntimeError("stores down")
+
+    monkeypatch.setattr(bundle.store_repository, "list_stores", _stores_boom)
+    state_store_err = live_repo.load_state(tenant_id="tenant-err")
+    tx_store_section = state_store_err["_meta"]["sections"]["transactions"]
+    assert tx_store_section["state"] == "unavailable"
+    assert tx_store_section["available"] is False
+    assert tx_store_section["recordCount"] is None
+    assert tx_store_section["reasonCode"] == "OPERATOR_STORES_DEPENDENCY_UNAVAILABLE"
+    assert state_store_err["_meta"]["recordCounts"]["successfulTransactionNet"] == 0.0
+    assert (
+        type(state_store_err["_meta"]["recordCounts"]["successfulTransactionNet"])
+        is float
+    )
+    summarize_spy.assert_not_called()

@@ -5,6 +5,7 @@ import re
 from datetime import UTC, datetime
 from multiprocessing import get_context
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -531,6 +532,187 @@ def test_postgresql_address_store_and_transaction_contracts_are_tenant_scoped(
         # forecast alert policies, and those rows reference the tenant, so
         # deleting the tenant is refused -- correctly, since a decision cites
         # the policy version that produced it.
+        bundle.engine.close()
+
+
+def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
+    intake_blank_db: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _provision_canonical_schema(intake_blank_db)
+    database_url = intake_blank_db.url()
+    apply_upgrade_to_database(database_url)
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    monkeypatch.setenv("ODAY_DATABASE_URL", database_url)
+    bundle = build_persistence(mode="postgresql")
+
+    tenant_a = Tenant(tenant_name=f"Tenant A Summary {uuid4()}")
+    tenant_b = Tenant(tenant_name=f"Tenant B Summary {uuid4()}")
+    brand_a = Brand(
+        tenant_id=tenant_a.tenant_id,
+        brand_code=f"brand-a-sum-{uuid4()}",
+        brand_name="Brand A Summary",
+    )
+    brand_b = Brand(
+        tenant_id=tenant_b.tenant_id,
+        brand_code=f"brand-b-sum-{uuid4()}",
+        brand_name="Brand B Summary",
+    )
+    address_a = AddressLocation(
+        raw_address="台北市大安區摘要路 1 號",
+        normalized_address="台北市大安區摘要路1號",
+        city="台北市",
+        district="大安區",
+        latitude=25.0330,
+        longitude=121.5430,
+        geocode_precision="rooftop",
+        geocode_confidence=0.98,
+    )
+    address_b = AddressLocation(
+        raw_address="台中市西屯區摘要路 2 號",
+        normalized_address="台中市西屯區摘要路2號",
+        city="台中市",
+        district="西屯區",
+        latitude=24.1630,
+        longitude=120.6400,
+        geocode_precision="rooftop",
+        geocode_confidence=0.97,
+    )
+    store_a1 = Store(
+        tenant_id=tenant_a.tenant_id,
+        brand_id=brand_a.brand_id,
+        store_name="Tenant A Store 1",
+        store_status="open",
+        address_id=address_a.address_id,
+    )
+    store_a2 = Store(
+        tenant_id=tenant_a.tenant_id,
+        brand_id=brand_a.brand_id,
+        store_name="Tenant A Store 2",
+        store_status="open",
+        address_id=address_a.address_id,
+    )
+    store_b = Store(
+        tenant_id=tenant_b.tenant_id,
+        brand_id=brand_b.brand_id,
+        store_name="Tenant B Store",
+        store_status="open",
+        address_id=address_b.address_id,
+    )
+    now = datetime.now(UTC)
+    transactions = (
+        Transaction(
+            store_id=store_a1.store_id,
+            event_time=now,
+            observation_time=now,
+            net_amount=110.25,
+            transaction_status="succeeded",
+            source_system="pos",
+        ),
+        Transaction(
+            store_id=store_a1.store_id,
+            event_time=now,
+            observation_time=now,
+            net_amount=39.75,
+            transaction_status="Succeeded ",
+            source_system="pos",
+        ),
+        Transaction(
+            store_id=store_a1.store_id,
+            event_time=now,
+            observation_time=now,
+            net_amount=500.0,
+            transaction_status="failed",
+            source_system="pos",
+        ),
+        Transaction(
+            store_id=store_a1.store_id,
+            event_time=now,
+            observation_time=now,
+            net_amount=250.0,
+            transaction_status="refunded",
+            source_system="pos",
+        ),
+        Transaction(
+            store_id=store_a2.store_id,
+            event_time=now,
+            observation_time=now,
+            net_amount=50.0,
+            transaction_status="succeeded",
+            source_system="pos",
+        ),
+        Transaction(
+            store_id=store_b.store_id,
+            event_time=now,
+            observation_time=now,
+            net_amount=220.0,
+            transaction_status="succeeded",
+            source_system="pos",
+        ),
+    )
+
+    try:
+        for tenant in (tenant_a, tenant_b):
+            bundle.tenant_repository.save_tenant(tenant)
+        for brand in (brand_a, brand_b):
+            bundle.brand_repository.save_brand(brand)
+        for address in (address_a, address_b):
+            bundle.address_location_repository.save_address(address)
+        for store in (store_a1, store_a2, store_b):
+            bundle.store_repository.save_store(store)
+        for txn in transactions:
+            bundle.transaction_repository.save_transaction(txn)
+
+        count_a, net_a = bundle.transaction_repository.summarize_transactions(
+            tenant_id=tenant_a.tenant_id,
+        )
+        assert count_a == 5
+        assert net_a == pytest.approx(200.0)
+        assert type(net_a) is float
+
+        count_a1, net_a1 = bundle.transaction_repository.summarize_transactions(
+            tenant_id=tenant_a.tenant_id,
+            store_ids=(store_a1.store_id,),
+        )
+        assert count_a1 == 4
+        assert net_a1 == pytest.approx(150.0)
+        assert type(net_a1) is float
+
+        count_b, net_b = bundle.transaction_repository.summarize_transactions(
+            tenant_id=tenant_b.tenant_id,
+        )
+        assert count_b == 1
+        assert net_b == pytest.approx(220.0)
+        assert type(net_b) is float
+
+        # Cross-tenant store_id filter cannot read another tenant's transactions.
+        count_cross, net_cross = bundle.transaction_repository.summarize_transactions(
+            tenant_id=tenant_a.tenant_id,
+            store_ids=(store_b.store_id,),
+        )
+        assert (count_cross, net_cross) == (0, 0.0)
+        assert type(net_cross) is float
+
+        with pytest.raises(TenantScopeRequiredError):
+            bundle.transaction_repository.summarize_transactions()
+
+        list_spy = Mock(wraps=bundle.transaction_repository.list_transactions)
+        monkeypatch.setattr(bundle.transaction_repository, "list_transactions", list_spy)
+        operator = OperatorStateService(
+            require_live_data=True,
+            persistence_mode="postgresql",
+            provider_mode="live",
+            live_repository=OperatorLiveRepository(bundle),
+        )
+        tenant_a_envelope = operator.get_today(
+            role_id="ops-lead",
+            tenant_id=tenant_a.tenant_id,
+        )
+        assert tenant_a_envelope["meta"]["recordCounts"]["transactions"] == 5
+        assert tenant_a_envelope["meta"]["recordCounts"]["successfulTransactionNet"] == pytest.approx(200.0)
+        assert type(tenant_a_envelope["meta"]["recordCounts"]["successfulTransactionNet"]) is float
+        list_spy.assert_not_called()
+    finally:
         bundle.engine.close()
 
 
