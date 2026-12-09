@@ -548,13 +548,18 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "create or replace view model_ready.candidate_site_view" in lowered
     assert "candidate-site-view-v2" in lowered
     assert "realized_90d_net_revenue" in lowered
-    assert "anchor.feature_cutoff_time - interval '90 days'" in lowered
-    assert "source_txn.event_time < anchor.feature_cutoff_time" in lowered
+    assert "anchor.feature_cutoff_time - interval '91 days'" in lowered
+    assert "anchor.feature_cutoff_time - interval '1 day'" in lowered
+    assert "day.partition_date >= anchor.opened_on - 91" in lowered
+    assert "day.partition_date < anchor.opened_on - 1" in lowered
     assert "create or replace view model_ready.heatzone_training_view" in lowered
     assert "heatzone-training-view-v2" in lowered
     assert "realized_28d_cell_net_revenue" in lowered
-    assert "origin.feature_cutoff_time - interval '90 days'" in lowered
-    assert "source_txn.event_time < origin.feature_cutoff_time" in lowered
+    assert "origin.feature_cutoff_time - interval '91 days'" in lowered
+    assert "origin.feature_cutoff_time - interval '29 days'" in lowered
+    assert "origin.feature_cutoff_time - interval '1 day'" in lowered
+    assert "day.partition_date >= origin.origin_date - 91" in lowered
+    assert "day.partition_date < origin.origin_date - 1" in lowered
     assert "source_txn.event_time >= origin.feature_cutoff_time" in lowered
     assert "count(distinct day.partition_date)" in lowered
     assert "identity_available_at < feature_cutoff_time" in lowered
