@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-retroactive-scope-ratification",
+  "task_id": "ODP-DEV-REDEPLOY-SCOPE-RATIFY-261209",
+  "subject_task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "status": "ratified",
+  "is_approval": true,
+  "approved_by": "Human/Ops",
+  "ratification_id": "HUMANOPS-DEV-SCOPE-RATIFY-20261209A",
+  "ratifies": {
+    "admission_approval_id": "HUMANOPS-DEV-ADMISSION-20261209A",
+    "lease_approval_id": "HUMANOPS-DEV-LEASE-20261209A",
+    "authorization_record": "docs/evidence/runtime/ODP-DEV-ADMISSION-F3D96EB6C-261209/humanops-dev-deploy-authorization-20261209.json",
+    "authorized_scope_as_recorded": {
+      "max_release_requests": 1,
+      "max_short_lived_supervisor_leases": 1,
+      "runtime_release_deploy_phases": 1,
+      "allowed_environment": "dev"
+    }
+  },
+  "scope_actually_used": {
+    "short_lived_supervisor_leases": 2,
+    "runtime_release_deploy_phases": 2,
+    "release_requests": "one per lease; the closeout record does not count requests separately",
+    "runs": [
+      {
+        "run_id": 48231583506,
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/48231583506",
+        "lease_id": "lease-1c36360a7798ce9279af94243c85f7fd",
+        "window": "2026-12-09T04:51:15Z..05:06:20Z",
+        "conclusion": "failure",
+        "cause": "live-e2e session:html_form_logout returned an edge 502; the workflow rolled live dev back to odp-c149044f866b and the read-back proved it",
+        "rerun": false
+      },
+      {
+        "run_id": 48233977902,
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/48233977902",
+        "lease_id": "lease-52440bed9142a5b367a9cef1e3c52573",
+        "window": "2026-12-09T05:10:27Z..05:22:33Z",
+        "attempt": 1,
+        "conclusion": "success",
+        "note": "new dispatch, not a rerun of 48231583506"
+      }
+    ],
+    "same_exact_tuple": {
+      "candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+      "manifest_run_id": "48090841765",
+      "manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020",
+      "release_profile": "dev-admin",
+      "target_environment": "dev"
+    },
+    "source": "docs/evidence/runtime/ODP-DEV-MANUAL-REDEPLOY-261204/dev-manual-redeploy-closeout-261209.json (sha256 35a179dad3e0831c63845c3c3960f9aff5a1cd39d39e7d70b829ddf5fd4dddce at origin/dev d3485177f)"
+  },
+  "deviation": "The recorded authorization allowed one lease and one deploy phase. A second lease and deploy phase were used for the same exact tuple after the first attempt failed on a transient edge 502 and was rolled back. The closeout record listed both runs but did not mark this as exceeding the authorized scope.",
+  "ratified_at": "2026-12-09T12:41:04Z",
+  "authorization_basis": {
+    "user_reply": "追認，補一份 evidence",
+    "approver": "owner 蔡尚志",
+    "context": "Reply in the Claude Code conversation after Claude reported that 2 leases (lease-1c36360a…, lease-52440bed…) and 2 deploy runs (48231583506 failure/rolled back, 48233977902 success) were used under HUMANOPS-DEV-LEASE-20261209A, whose recorded scope was 1 lease / 1 deploy phase, and asked whether the owner ratifies.",
+    "interpretation": "Retroactive ratification of exactly the second lease and second deploy phase listed above for the same tuple. It does not widen any other approval or later candidate. Transcribed by Claude; not an external identity-system signature."
+  },
+  "effects": "evidence only; no lease, deploy, registry or live change",
+  "recorded_by": "Claude (interactive user-response transcription)"
+}
