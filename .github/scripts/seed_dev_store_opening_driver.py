@@ -103,7 +103,7 @@ def main() -> int:
     snapshot_id = uuid5(NAMESPACE_URL, f"odayplus/simulated-store-opening/{merchant}/v1")
 
     mc = pymongo.MongoClient(os.environ["ODP_DATA_MONGO_URI"], serverSelectionTimeoutMS=20000, tz_aware=True)
-    places = list(mc["fongniao_prod"]["place"].find({"merchantId": merchant}, {"_id": 1, "createdAt": 1}))
+    places = list(mc["fongniao_prod"]["place"].find({"merchantId": merchant}, {"_id": 1, "createdAt": 1, "openingDate": 1}))
     records = []
     for place in places:
         created = place.get("createdAt")
@@ -117,7 +117,9 @@ def main() -> int:
             "snapshot_id": str(snapshot_id),
             "tenant_id": str(tenant_id),
             "store_id": str(store_id_for_place(str(place["_id"]))),
-            "opened_on": created.date().isoformat(),
+            # Live-feed stores carry a planned openingDate distinct from their
+            # identity createdAt; older demo stores open at createdAt.
+            "opened_on": place.get("openingDate") or created.date().isoformat(),
             "authority_type": "SIMULATED_ASSUMPTION",
             "provenance_note": (
                 "SIMULATED per owner decision 2026-12-01: opening date modelled by the synthetic "

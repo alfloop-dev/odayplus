@@ -107,6 +107,13 @@ class SyntheticConfig:
     site_driven_demand: bool = False
     #: Optional cap: emit orders only for the first N days after each opening.
     order_days_after_opening: int | None = None
+    #: Live SiteScore feed (dev only). When set, place/device records are created
+    #: at this time (so store identity is ingested before opening) and carry the
+    #: planned ``openingDate``; orders start at the planned opening. With
+    #: ``anchor_opening`` the first store of every cluster opens then, and the
+    #: other stores open across [opening_start, opening_end].
+    identity_created_at: datetime | None = None
+    anchor_opening: datetime | None = None
 
     @property
     def history_start(self) -> datetime:
@@ -137,6 +144,10 @@ def _site_cluster_coordinates(index: int, lon: float, lat: float) -> tuple[float
         lat += dy * reach * _SITE_CLUSTER_STEP_DEG
     lon += member * _SITE_MEMBER_STEP_DEG
     return round(lon, 6), round(lat, 6)
+
+
+def _site_cluster_member(index: int) -> int:
+    return (index // len(_TW_LOCATIONS)) % _SITE_CLUSTER_SIZE
 
 
 def _site_demand_level(index: int) -> float:
@@ -181,6 +192,7 @@ class SyntheticDataset:
         self._place_ids: list[str] = []
         self._device_ids: list[str] = []
         self._place_of_device: dict[str, str] = {}
+        self._opened_at: dict[str, datetime] = {}
         self._generate()
 
     # -- public ---------------------------------------------------------------
@@ -230,7 +242,17 @@ class SyntheticDataset:
                 lon, lat = _site_cluster_coordinates(index, lon, lat)
             place_id = f"{cfg.merchant_source_id}-STORE-{index + 1:03d}"
             self._place_ids.append(place_id)
-            if cfg.opening_start is not None and cfg.opening_end is not None:
+            if cfg.anchor_opening is not None and _site_cluster_member(index) == 0:
+                opened = cfg.anchor_opening
+            elif cfg.anchor_opening is not None:
+                followers = [
+                    i for i in range(cfg.store_count) if _site_cluster_member(i) != 0
+                ]
+                span = (cfg.opening_end - cfg.opening_start).days
+                opened = cfg.opening_start + timedelta(
+                    days=int(followers.index(index) / max(len(followers) - 1, 1) * span)
+                )
+            elif cfg.opening_start is not None and cfg.opening_end is not None:
                 span = (cfg.opening_end - cfg.opening_start).days
                 opened = cfg.opening_start + timedelta(
                     days=int(index / max(cfg.store_count - 1, 1) * span)
@@ -241,6 +263,9 @@ class SyntheticDataset:
                 opened = cfg.history_start + timedelta(
                     days=int(index / max(cfg.store_count - 1, 1) * 365 * cfg.years_of_history * 0.8)
                 )
+            created = cfg.identity_created_at or opened
+            if cfg.identity_created_at is not None:
+                self._opened_at[place_id] = opened
             self.collections[SourceKind.PLACE].append(
                 {
                     "_id": place_id,
@@ -257,8 +282,9 @@ class SyntheticDataset:
                     "operation": "active",
                     "publish": True,
                     "type": _STORE_FORMATS[index % len(_STORE_FORMATS)],
-                    "createdAt": _iso(opened),
-                    "updatedAt": _iso(opened),
+                    "createdAt": _iso(created),
+                    "updatedAt": _iso(created),
+                    **({"openingDate": opened.date().isoformat()} if cfg.identity_created_at else {}),
                 }
             )
             for d in range(cfg.devices_per_store):
@@ -279,12 +305,18 @@ class SyntheticDataset:
                         "enable": True,
                         "connection": "online",
                         "operation": "active",
-                        "createdAt": _iso(opened),
-                        "updatedAt": _iso(opened),
+                        "createdAt": _iso(created),
+                        "updatedAt": _iso(created),
                     }
                 )
 
+    def opening_dates(self) -> dict[str, datetime]:
+        """Planned opening per place id (equals createdAt unless identity_created_at)."""
+        return {place_id: self._place_opened_at(place_id) for place_id in self._place_ids}
+
     def _place_opened_at(self, place_id: str) -> datetime:
+        if place_id in self._opened_at:
+            return self._opened_at[place_id]
         doc = next(
             d for d in self.collections[SourceKind.PLACE] if d["_id"] == place_id
         )
