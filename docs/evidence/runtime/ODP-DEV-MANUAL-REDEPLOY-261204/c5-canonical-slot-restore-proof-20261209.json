@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "record_kind": "canonical-c5-slot-restore-proof",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Antigravity",
+  "reviewer": "Codex2",
+  "verified_at_utc": "2026-12-09T05:13:35Z",
+  "after_deploy_run_id": 48231583506,
+  "canonical_root": "/home/lupin/odayplus",
+  "files": {
+    "RELEASE_GATE_REGISTRY.json": {
+      "canonical_sha256": "69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89",
+      "saved_c5_sha256": "69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89",
+      "byte_identical": true
+    },
+    "RELEASE_MANIFEST.json": {
+      "canonical_sha256": "88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7",
+      "saved_c5_sha256": "88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7",
+      "byte_identical": true
+    }
+  },
+  "dev_branch_slot_note": "origin/dev (44edc38bda0d) still holds the f3d96eb6c8e1 dev admission from PR #1883 (41c78bb5... / e5c583c9...); its pre-redeploy f2a97f430 staging admission backup is preserved at docs/evidence/runtime/ODP-DEV-ADMISSION-F3D96EB6C-261209/pre-dev-f3d96eb6c-RELEASE_*.json (82846fbd... / fdceacc1...) for byte-identical restoration via evidence-only PR."
+}

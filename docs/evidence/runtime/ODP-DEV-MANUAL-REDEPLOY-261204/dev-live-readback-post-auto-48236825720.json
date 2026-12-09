@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "record_kind": "dev-live-readback-post-auto-deploy",
+  "observed_at_utc": "2026-12-09T08:12:19Z",
+  "gcp_project": "odayplus-runtime-20260825",
+  "region": "asia-east1",
+  "automatic_dev_run_id": 48236825720,
+  "head_sha": "44edc38bda0d9b499c29592a820082a15c17c661",
+  "oday_api": {
+    "url": "https://oday-api-2l6wuyl67q-de.a.run.app",
+    "latestReadyRevisionName": "oday-api-44edc38bda0d-r48236825720-a1",
+    "active_traffic": [
+      {
+        "percent": 100,
+        "revisionName": "oday-api-44edc38bda0d-r48236825720-a1",
+        "tag": "candidate-44edc38bda0d9b49-67a0",
+        "url": "https://candidate-44edc38bda0d9b49-67a0---oday-api-2l6wuyl67q-de.a.run.app"
+      }
+    ],
+    "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api@sha256:723e34083f9ea5e52a90b057b9fdd01c54a1c37d68746b31bc55d83adac99f20",
+    "platform_health_http_status": 200,
+    "platform_health_time": "2026-12-09T08:12:19.441468+00:00",
+    "platform_health_database": "healthy",
+    "platform_health_release_profile": "dev-admin"
+  },
+  "oday_web": {
+    "url": "https://oday-web-2l6wuyl67q-de.a.run.app",
+    "latestReadyRevisionName": "oday-web-44edc38bda0d-r48236825720-a1",
+    "active_traffic": [
+      {
+        "percent": 100,
+        "revisionName": "oday-web-44edc38bda0d-r48236825720-a1",
+        "tag": "candidate-44edc38bda0d9b49-67a0",
+        "url": "https://candidate-44edc38bda0d9b49-67a0---oday-web-2l6wuyl67q-de.a.run.app"
+      }
+    ],
+    "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-web@sha256:9aedf6a086b109022640a7c56b3995c43baa94643f4899fc6511b7d66c50bde5"
+  },
+  "oday_worker_trigger": {
+    "uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-worker-r-44edc38bda0d:run",
+    "state": "ENABLED"
+  },
+  "oday_scheduler_trigger": {
+    "uri": "https://run.googleapis.com/v2/projects/odayplus-runtime-20260825/locations/asia-east1/jobs/oday-scheduler-r-44edc38bda0d:run",
+    "state": "ENABLED"
+  }
+}
