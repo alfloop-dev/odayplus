@@ -4496,12 +4496,14 @@ class DurableTransactionRepository:
             store_ids=store_ids,
         )
         # Both expressions contain only fixed table names and bound predicates.
+        # Cast net_amount to DOUBLE PRECISION before summing so PostgreSQL REAL
+        # (float4) columns accumulate in float8, matching Python float summation.
         row = self._engine.query_one(
             "SELECT "
             "COUNT(*) AS transaction_count, "
             "COALESCE(SUM(CASE "
             "WHEN LOWER(TRIM(COALESCE(transaction_row.transaction_status, ''))) = 'succeeded' "
-            "THEN COALESCE(transaction_row.net_amount, 0.0) "
+            "THEN CAST(COALESCE(transaction_row.net_amount, 0.0) AS DOUBLE PRECISION) "
             "ELSE 0.0 "
             "END), 0.0) AS succeeded_net_amount "
             f"FROM {table_expression}{where_clause}",  # nosec B608

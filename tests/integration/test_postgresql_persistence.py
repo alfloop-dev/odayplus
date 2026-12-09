@@ -605,7 +605,7 @@ def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
             store_id=store_a1.store_id,
             event_time=now,
             observation_time=now,
-            net_amount=110.25,
+            net_amount=123.45,
             transaction_status="succeeded",
             source_system="pos",
         ),
@@ -613,8 +613,24 @@ def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
             store_id=store_a1.store_id,
             event_time=now,
             observation_time=now,
-            net_amount=39.75,
+            net_amount=10.1,
             transaction_status="Succeeded ",
+            source_system="pos",
+        ),
+        Transaction(
+            store_id=store_a1.store_id,
+            event_time=now,
+            observation_time=now,
+            net_amount=1234567.89,
+            transaction_status="succeeded",
+            source_system="pos",
+        ),
+        Transaction(
+            store_id=store_a1.store_id,
+            event_time=now,
+            observation_time=now,
+            net_amount=0.07,
+            transaction_status="succeeded",
             source_system="pos",
         ),
         Transaction(
@@ -637,7 +653,7 @@ def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
             store_id=store_a2.store_id,
             event_time=now,
             observation_time=now,
-            net_amount=50.0,
+            net_amount=50.13,
             transaction_status="succeeded",
             source_system="pos",
         ),
@@ -645,7 +661,7 @@ def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
             store_id=store_b.store_id,
             event_time=now,
             observation_time=now,
-            net_amount=220.0,
+            net_amount=220.07,
             transaction_status="succeeded",
             source_system="pos",
         ),
@@ -663,26 +679,49 @@ def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
         for txn in transactions:
             bundle.transaction_repository.save_transaction(txn)
 
+        def _python_succeeded_net(items: list[Transaction]) -> float:
+            return float(
+                sum(
+                    float(item.net_amount or 0.0)
+                    for item in items
+                    if str(item.transaction_status or "").strip().lower() == "succeeded"
+                )
+            )
+
+        listed_a = bundle.transaction_repository.list_transactions(
+            tenant_id=tenant_a.tenant_id,
+        )
+        listed_a1 = bundle.transaction_repository.list_transactions(
+            tenant_id=tenant_a.tenant_id,
+            store_ids=(store_a1.store_id,),
+        )
+        listed_b = bundle.transaction_repository.list_transactions(
+            tenant_id=tenant_b.tenant_id,
+        )
+        expected_net_a = _python_succeeded_net(listed_a)
+        expected_net_a1 = _python_succeeded_net(listed_a1)
+        expected_net_b = _python_succeeded_net(listed_b)
+
         count_a, net_a = bundle.transaction_repository.summarize_transactions(
             tenant_id=tenant_a.tenant_id,
         )
-        assert count_a == 5
-        assert net_a == pytest.approx(200.0)
+        assert count_a == 7
+        assert net_a == pytest.approx(expected_net_a, rel=1e-12, abs=0.0)
         assert type(net_a) is float
 
         count_a1, net_a1 = bundle.transaction_repository.summarize_transactions(
             tenant_id=tenant_a.tenant_id,
             store_ids=(store_a1.store_id,),
         )
-        assert count_a1 == 4
-        assert net_a1 == pytest.approx(150.0)
+        assert count_a1 == 6
+        assert net_a1 == pytest.approx(expected_net_a1, rel=1e-12, abs=0.0)
         assert type(net_a1) is float
 
         count_b, net_b = bundle.transaction_repository.summarize_transactions(
             tenant_id=tenant_b.tenant_id,
         )
         assert count_b == 1
-        assert net_b == pytest.approx(220.0)
+        assert net_b == pytest.approx(expected_net_b, rel=1e-12, abs=0.0)
         assert type(net_b) is float
 
         # Cross-tenant store_id filter cannot read another tenant's transactions.
@@ -708,8 +747,12 @@ def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
             role_id="ops-lead",
             tenant_id=tenant_a.tenant_id,
         )
-        assert tenant_a_envelope["meta"]["recordCounts"]["transactions"] == 5
-        assert tenant_a_envelope["meta"]["recordCounts"]["successfulTransactionNet"] == pytest.approx(200.0)
+        assert tenant_a_envelope["meta"]["recordCounts"]["transactions"] == 7
+        assert tenant_a_envelope["meta"]["recordCounts"]["successfulTransactionNet"] == pytest.approx(
+            expected_net_a,
+            rel=1e-12,
+            abs=0.0,
+        )
         assert type(tenant_a_envelope["meta"]["recordCounts"]["successfulTransactionNet"]) is float
         list_spy.assert_not_called()
     finally:
