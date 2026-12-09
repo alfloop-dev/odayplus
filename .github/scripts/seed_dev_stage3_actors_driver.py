@@ -214,10 +214,11 @@ def main() -> int:
             resource=f"identity/accounts/simulated/{tenant_id}",
             action="provision_simulated",
             outcome="success",
-            tenant_id=tenant_id,
+            correlation_id=f"sim-stage3-actors-{tenant_id}",
             occurred_at=datetime.now(UTC),
             metadata={
                 "flag": "SIMULATED",
+                "tenant_id": tenant_id,
                 "task_id": "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001",
                 "usernames": [str(a["username"]) for a in ACTORS],
             },
