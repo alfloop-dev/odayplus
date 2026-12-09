@@ -1697,6 +1697,7 @@ export function OperatorConsole({
             onStorageFailure={onStorageFailure}
             canonicalMonitoringScopeKey={JSON.stringify([bootstrapSequence.current, bootstrapAccount.current, bootstrapPersona.current, activeRoleId])}
             createCanonicalMonitoringReadGuard={createAuthenticatedReadGuard}
+            anonymousFixtureSession={fixturesAllowed && bootstrapAuthMode === "fixture"}
             onDecisionConfirmed={async () => {
               try { await refreshOperatorEnvelope(); }
               catch { showToast("核決已保存；Today 資料尚未重新核對，請重新整理。"); }

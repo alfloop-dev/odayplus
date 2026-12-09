@@ -17,23 +17,31 @@ import type {
 } from "./governanceTypes";
 import {
   exportEvidencePackage,
+  fetchExternalDataQualityReadback,
   fetchGovernanceSnapshot,
   submitGovernanceDecision,
+  type ExternalDataQualityReadResult,
   type GovernanceActionAuthority,
   type GovernanceSnapshot,
   type GovernanceStatusBoard,
   type GovernanceStatusRow,
 } from "./governance/governanceLoader";
 import {
+  externalDataProviderLabel,
+  externalDataReasonLabel,
   normalizeGovernanceApprovals,
   normalizeGovernanceAuditRows,
   normalizeGovernanceDecisionRows,
   normalizeGovernanceEvidencePackages,
   normalizeGovernanceStatusBoard,
+  type ExternalDataQualityOutcomeKind,
+  type ExternalDataQualityProviderSummary,
 } from "./governance/governanceEnvelope";
 import { FeatureFlagsAdminWorkspace } from "./FeatureFlagsAdminWorkspace";
 import { OperatorDataUnavailableGate } from "./OperatorDataUnavailableGate";
 import { UserRoleManagementController } from "./UserRoleManagementController";
+import { readOperatorBrowserHints } from "./operatorSecurityHeaders";
+import { readReviewDecisionIdentity } from "./network/reviewDecisionAuthContext";
 import {
   isSeedDataSource,
   operatorFixturesAllowed,
@@ -52,6 +60,8 @@ import type { GovernanceTab, GovernanceViewState } from "./governance/governance
  * a missing module, requestor, time, risk or status with a plausible value.
  */
 const FIELD_UNAVAILABLE = "未提供";
+/** Opaque pin for a Console-admitted anonymous fixture read; never an identity. */
+const ANONYMOUS_FIXTURE_DQ_SCOPE = "anonymous-fixture";
 
 export type GovernanceWorkspaceProps = {
   onStorageFailure?: (retryReadOrPreference: () => void) => void;
@@ -65,6 +75,14 @@ export type GovernanceWorkspaceProps = {
   roleId?: string;
   canonicalMonitoringScopeKey?: string;
   createCanonicalMonitoringReadGuard?: CanonicalMonitoringGuardFactory;
+  /**
+   * The Operator Console's explicit anonymous fixture admission
+   * (`fixturesAllowed && bootstrapAuthMode === "fixture"`). Only this, together
+   * with the Console read guard, lets the external Data Quality read skip the
+   * durable /auth/operator-context actor+tenant pin; local fixture mode alone
+   * never exempts a signed-in account.
+   */
+  anonymousFixtureSession?: boolean;
   /**
    * Caller-side ceiling on decision controls. It can only narrow: decision
    * controls also need the snapshot's server-verified `actionAuthority`
@@ -410,6 +428,7 @@ export function GovernanceWorkspace({
   roleId,
   canonicalMonitoringScopeKey,
   createCanonicalMonitoringReadGuard,
+  anonymousFixtureSession = false,
   canDecide: callerAllowsDecision = true,
   canComment = true,
   callbacks,
@@ -699,6 +718,127 @@ export function GovernanceWorkspace({
         status={apiLoadState === "ready" ? "loading" : toUnavailableOperatorStatus(apiLoadState)}
       />
     ) : null;
+
+  type ExternalDataQualityViewState =
+    | { status: "idle" }
+    | { status: "loading" }
+    | Exclude<ExternalDataQualityReadResult, { status: "superseded" }>;
+  const [externalDqState, setExternalDqState] = useState<ExternalDataQualityViewState>({ status: "idle" });
+  const [externalDqContext, setExternalDqContext] = useState<string | null>(null);
+  const dqSequence = useRef(0);
+  const dqAbortRef = useRef<AbortController | null>(null);
+
+  const safeReadBrowserHints = useCallback(() => {
+    try {
+      return readOperatorBrowserHints();
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const refreshExternalDataQuality = useCallback(async () => {
+    if (browserStorageBlocked || activeTab !== "statusBoard" || unavailable) {
+      return false;
+    }
+    const initialHints = safeReadBrowserHints();
+    if (initialHints === null) {
+      setExternalDqContext(snapshotContext);
+      setExternalDqState({ status: "error", reason: "瀏覽器登入作用域無法核對" });
+      return false;
+    }
+    dqAbortRef.current?.abort();
+    const controller = new AbortController();
+    dqAbortRef.current = controller;
+    const sequence = ++dqSequence.current;
+    const expectedContext = snapshotContext;
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      dqSequence.current === sequence &&
+      snapshotCurrent.current.key === expectedContext &&
+      !snapshotCurrent.current.blocked;
+    const hintsMatch = () => {
+      const currentHints = safeReadBrowserHints();
+      return (
+        currentHints !== null &&
+        currentHints.subject === initialHints.subject &&
+        (currentHints.tenant ?? "") === (initialHints.tenant ?? "")
+      );
+    };
+    const verified = createCanonicalMonitoringReadGuard?.(isCurrent);
+    // Storage hints and the Console /auth/session guard only pin the subject.
+    // The durable identity.sessions actor+tenant from /auth/operator-context
+    // pins the tenant, so a same-subject tenant switch in another tab drops
+    // this read instead of publishing tenant A rows under tenant B.
+    // A Console-admitted anonymous fixture has no account or tenant to pin;
+    // its Console guard re-reads /auth/session on every check and refuses the
+    // read as soon as any authenticated session appears.
+    const anonymousFixture = fixturesAllowed && anonymousFixtureSession && verified !== undefined;
+    const readScopeIdentity = async () => {
+      if (anonymousFixture) return ANONYMOUS_FIXTURE_DQ_SCOPE;
+      const identity = await readReviewDecisionIdentity(isCurrent);
+      return identity ? JSON.stringify([identity.actorSubjectId, identity.tenantId]) : null;
+    };
+    setExternalDqContext(expectedContext);
+    setExternalDqState({ status: "loading" });
+
+    const pinnedIdentity = await readScopeIdentity();
+    if (!isCurrent()) return false;
+    const verifyCurrentRead = async () => {
+      if (!isCurrent()) return false;
+      const canRead = pinnedIdentity !== null
+        && hintsMatch()
+        && (!verified || await verified())
+        && (await readScopeIdentity()) === pinnedIdentity;
+      if (!isCurrent()) return false;
+      if (!canRead || !hintsMatch()) {
+        setExternalDqState({ status: "error", reason: "無法確認目前登入作用域" });
+        return false;
+      }
+      return true;
+    };
+
+    if (!(await verifyCurrentRead())) return false;
+    const result = await fetchExternalDataQualityReadback({
+      roleId,
+      signal: controller.signal,
+      fixturesAllowed,
+    });
+    if (!(await verifyCurrentRead()) || result.status === "superseded") return false;
+    setExternalDqContext(expectedContext);
+    setExternalDqState(result);
+    return result.status === "ready" || result.status === "empty";
+  }, [
+    activeTab,
+    anonymousFixtureSession,
+    browserStorageBlocked,
+    createCanonicalMonitoringReadGuard,
+    fixturesAllowed,
+    roleId,
+    safeReadBrowserHints,
+    snapshotContext,
+    unavailable,
+  ]);
+
+  useEffect(() => {
+    dqSequence.current += 1;
+    dqAbortRef.current?.abort();
+    dqAbortRef.current = null;
+    setExternalDqContext(null);
+    setExternalDqState({ status: "idle" });
+    if (activeTab === "statusBoard" && !unavailable && !browserStorageBlocked) {
+      void refreshExternalDataQuality();
+    }
+    return () => {
+      dqSequence.current += 1;
+      dqAbortRef.current?.abort();
+      dqAbortRef.current = null;
+    };
+  }, [activeTab, unavailable, browserStorageBlocked, snapshotContext, refreshExternalDataQuality]);
+
+  const activeExternalDq: ExternalDataQualityViewState =
+    !unavailable && externalDqContext === snapshotContext
+      ? externalDqState
+      : { status: "loading" };
 
   const filteredAuditRows =
     auditCategory === "all"
@@ -1617,7 +1757,14 @@ export function GovernanceWorkspace({
               <h3>系統狀態</h3>
               <p>Data Quality、模型、Connector、SLA、角色權限與 Runbook</p>
             </div>
-            <span>{dqRows.length + modelRows.length + connRows.length + slaRows.length} 個監控項目</span>
+            <span>
+              {dqRows.length +
+                (activeExternalDq.status === "ready" ? activeExternalDq.providers.length : 0) +
+                modelRows.length +
+                connRows.length +
+                slaRows.length}{" "}
+              個監控項目
+            </span>
           </div>
           {apiStatusBoard?.recordCounts ? (
             <div className={styles.statusCard} data-testid="governance-record-counts">
@@ -1632,7 +1779,7 @@ export function GovernanceWorkspace({
             </div>
           ) : null}
           <div className={styles.statusBoardGrid}>
-          <div className={styles.statusCard}>
+          <div className={styles.statusCard} data-testid="governance-data-quality-card">
             <div className={styles.statusCardTitle}>Data Quality 監控</div>
             <div style={{ display: "flex", flexDirection: "column" }}>
               {dqRows.map((dq) => (
@@ -1648,6 +1795,106 @@ export function GovernanceWorkspace({
                   <span className={styles.statusNote}>{dq.note}</span>
                 </div>
               ))}
+              <div
+                data-dq-state={activeExternalDq.status}
+                data-testid="governance-external-dq"
+                style={{
+                  marginTop: dqRows.length > 0 ? "12px" : "0",
+                  paddingTop: dqRows.length > 0 ? "10px" : "0",
+                  borderTop: dqRows.length > 0 ? "1px solid #eef1f6" : "none",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "8px",
+                    marginBottom: "6px",
+                  }}
+                >
+                  <span style={{ fontWeight: 700, fontSize: "12px", color: "#475569" }}>
+                    外部來源匯入與拒收紀錄（同租戶）
+                  </span>
+                  <button
+                    className={styles.commentEditButton}
+                    data-testid="governance-external-dq-refresh"
+                    disabled={activeExternalDq.status === "loading"}
+                    onClick={() => void refreshExternalDataQuality()}
+                    type="button"
+                  >
+                    {activeExternalDq.status === "loading" ? "讀取中…" : "重新讀取"}
+                  </button>
+                </div>
+
+                {activeExternalDq.status === "history_limited" ||
+                (activeExternalDq.status === "ready" && !activeExternalDq.historyComplete) ? (
+                  <div className={styles.statusRow} data-testid="governance-external-dq-history-limited">
+                    <span className={styles.statusNote}>顯示已查到的近期紀錄，早期歷史尚未核對。</span>
+                  </div>
+                ) : null}
+                {activeExternalDq.status === "loading" || activeExternalDq.status === "idle" ? (
+                  <div className={styles.statusRow} role="status">
+                    <span className={styles.statusNote}>正在讀取同租戶外部來源匯入與隔離紀錄…</span>
+                  </div>
+                ) : activeExternalDq.status === "unauthorized" ? (
+                  <div className={styles.statusRow} data-testid="governance-external-dq-unauthorized">
+                    <span className={styles.statusNameWide}>外部來源品質紀錄</span>
+                    <span className={`${styles.statusBadge} ${styles.badgeWarn}`}>未授權</span>
+                    <span className={styles.statusNote}>
+                      {activeExternalDq.httpStatus === 401
+                        ? "登入驗證已失效，請重新登入後再檢視外部來源品質紀錄。"
+                        : "目前帳號未具 integration:VIEW 權限，無法讀取同租戶外部來源匯入與隔離紀錄。"}
+                    </span>
+                  </div>
+                ) : activeExternalDq.status === "timeout" ? (
+                  <div className={styles.statusRow} data-testid="governance-external-dq-timeout" role="alert">
+                    <span className={styles.statusNameWide}>外部來源品質紀錄</span>
+                    <span className={`${styles.statusBadge} ${styles.badgeDanger}`}>讀取逾時</span>
+                    <span className={styles.statusNote}>
+                      外部來源品質紀錄讀取逾時，未顯示過期結果；請重試。
+                    </span>
+                  </div>
+                ) : activeExternalDq.status === "error" ? (
+                  <div className={styles.statusRow} data-testid="governance-external-dq-error" role="alert">
+                    <span className={styles.statusNameWide}>外部來源品質紀錄</span>
+                    <span className={`${styles.statusBadge} ${styles.badgeDanger}`}>讀取失敗</span>
+                    <span className={styles.statusNote}>
+                      來源讀取失敗（{activeExternalDq.reason}），未顯示過期結果；請重試。
+                    </span>
+                  </div>
+                ) : activeExternalDq.status === "empty" ? (
+                  <div className={styles.statusRow} data-testid="governance-external-dq-empty">
+                    <span className={styles.statusNameWide}>外部來源品質紀錄</span>
+                    <span className={styles.statusBadge}>真實零筆</span>
+                    <span className={styles.statusNote}>
+                      同租戶目前無外部來源匯入執行或列隔離紀錄（0 筆）。
+                    </span>
+                  </div>
+                ) : activeExternalDq.status === "ready" ? (
+                  activeExternalDq.providers.map((provider) => {
+                    const badge = externalDqOutcomeBadge(provider.outcome);
+                    return (
+                      <div
+                        className={styles.statusRow}
+                        data-dq-outcome={provider.outcome}
+                        data-testid={`governance-external-dq-row-${provider.providerId}`}
+                        key={provider.providerId}
+                      >
+                        <span className={styles.statusNameWide}>
+                          {externalDataProviderLabel(provider.providerId)}（{provider.providerId}）
+                        </span>
+                        <span className={badge.className}>{badge.label}</span>
+                        <span className={styles.statusNote}>{formatExternalDqNote(provider)}</span>
+                      </div>
+                    );
+                  })
+                ) : null}
+
+                <p style={{ margin: "8px 0 0", fontSize: "11px", color: "#64748b" }}>
+                  僅呈現同租戶外部來源受控摘要；原始訊息、敏感欄位、來源資料列識別碼、儲存位置與 lineage 留存於原受控證據層。
+                </p>
+              </div>
             </div>
           </div>
 
@@ -1908,4 +2155,60 @@ function statusClass(value: unknown) {
     return `${styles.badge} ${styles.badgeGood}`;
   }
   return styles.badge;
+}
+
+function externalDqOutcomeBadge(outcome: ExternalDataQualityOutcomeKind): {
+  label: string;
+  className: string;
+} {
+  if (outcome === "source_refused_no_quarantine") {
+    return { label: "來源拒收（無隔離列）", className: `${styles.statusBadge} ${styles.badgeDanger}` };
+  }
+  if (outcome === "row_quarantined") {
+    return { label: "列隔離", className: `${styles.statusBadge} ${styles.badgeWarn}` };
+  }
+  if (outcome === "stale") {
+    return { label: "來源過期", className: `${styles.statusBadge} ${styles.badgeWarn}` };
+  }
+  return { label: "正常", className: `${styles.statusBadge} ${styles.badgeGood}` };
+}
+
+function formatExternalDqNote(provider: ExternalDataQualityProviderSummary): string {
+  const parts: string[] = [provider.latestTime];
+  if (provider.status === null || provider.dataStatus === null) {
+    parts.push(`未讀到匯入狀態 · 隔離紀錄 ${provider.quarantineRecordCount} 筆`);
+  } else {
+    parts.unshift(`${provider.status} / ${provider.dataStatus}`);
+    if (provider.outcome === "source_refused_no_quarantine") {
+      parts.push(`拒收 ${provider.refusedRunCount} 次 · 隔離列 0 筆（接受 ${provider.acceptedCount}／總計 ${provider.totalCount}）`);
+    } else if (provider.outcome === "row_quarantined") {
+      parts.push(`隔離列 ${provider.quarantinedCount} 筆（接受 ${provider.acceptedCount}／隔離 ${provider.quarantinedCount}／總計 ${provider.totalCount}）`);
+    } else {
+      parts.push(`接受 ${provider.acceptedCount}／隔離 ${provider.quarantinedCount}／總計 ${provider.totalCount}`);
+    }
+    if (provider.quarantineRecordCount > 0) {
+      parts.push(`近期隔離紀錄 ${provider.quarantineRecordCount} 筆`);
+    }
+  }
+  if (provider.refusalReasonCodes.length > 0) {
+    const label = provider.outcome === "healthy" ? "歷史拒收原因碼" : "拒收原因碼";
+    const formatted = provider.refusalReasonCodes
+      .map((code) => `${code}（${externalDataReasonLabel(code)}）`)
+      .join("、");
+    parts.push(`${label}：${formatted}`);
+  }
+  if (provider.quarantineReasonCodes.length > 0) {
+    const formatted = provider.quarantineReasonCodes
+      .map((code) => `${code}（${externalDataReasonLabel(code)}）`)
+      .join("、");
+    parts.push(`隔離原因碼：${formatted}`);
+  }
+  if (
+    provider.hasUnrecognizedReason &&
+    provider.refusalReasonCodes.length === 0 &&
+    provider.quarantineReasonCodes.length === 0
+  ) {
+    parts.push("原因碼：未列入已知原因碼");
+  }
+  return parts.join(" · ");
 }

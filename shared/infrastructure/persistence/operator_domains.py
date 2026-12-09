@@ -128,11 +128,19 @@ class TenantScopedDocumentStore:
             self._collection(collection), doc_id, obj, expected_version=expected_version
         )
 
-    def list_all(self, collection: str) -> list[Any]:
-        return self._store.list_all(self._collection(collection))
+    def list_all(self, collection: str, *, limit: int | None = None) -> list[Any]:
+        scoped = self._collection(collection)
+        if limit is None:
+            return self._store.list_all(scoped)
+        return self._store.list_all(scoped, limit=limit)
 
-    def list_by_group(self, collection: str, group_key: str) -> list[Any]:
-        return self._store.list_by_group(self._collection(collection), group_key)
+    def list_by_group(
+        self, collection: str, group_key: str, *, limit: int | None = None
+    ) -> list[Any]:
+        scoped = self._collection(collection)
+        if limit is None:
+            return self._store.list_by_group(scoped, group_key)
+        return self._store.list_by_group(scoped, group_key, limit=limit)
 
     def latest_in_group(self, collection: str, group_key: str) -> Any | None:
         return self._store.latest_in_group(self._collection(collection), group_key)

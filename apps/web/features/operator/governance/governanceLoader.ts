@@ -27,10 +27,24 @@ import type {
   GovernanceDecisionAction,
   GovernanceDecisionRow,
 } from "../governanceTypes";
+import { payloadContainsSeedData } from "../operatorDataMode";
 import { operatorSecurityHeaders } from "../operatorSecurityHeaders";
+import {
+  normalizeExternalDataIngestionEnvelope,
+  normalizeExternalDataQuarantineEnvelope,
+  summarizeExternalDataQuality,
+  type ExternalDataIngestionSummaryItem,
+  type ExternalDataQualityProviderSummary,
+  type ExternalDataQuarantineSummaryItem,
+} from "./governanceEnvelope";
 
 const GOVERNANCE_API_BASE = "/api/v1/operator/governance";
 const COMMENTS_API_BASE = "/api/v1/operator/comments";
+const EXTERNAL_DATA_API_BASE = "/api/v1/external-data";
+
+export const GOVERNANCE_DQ_RUNS_LIMIT = 25;
+export const GOVERNANCE_DQ_QUARANTINE_LIMIT = 50;
+export const GOVERNANCE_DQ_TIMEOUT_MS = 10_000;
 
 export type CommentTargetType = "task" | "decision" | "approval";
 
@@ -399,4 +413,172 @@ export async function editDecisionComment(params: {
     },
   );
   return result.ok && result.data?.comment ? result.data.comment : null;
+}
+
+export type ExternalDataQualityReadResult =
+  | {
+      status: "ready";
+      historyComplete: boolean;
+      runs: ExternalDataIngestionSummaryItem[];
+      quarantine: ExternalDataQuarantineSummaryItem[];
+      providers: ExternalDataQualityProviderSummary[];
+    }
+  | { status: "empty" | "history_limited" }
+  | { status: "unauthorized"; httpStatus: 401 | 403 }
+  | { status: "timeout" }
+  | { status: "error"; httpStatus?: number; reason: string }
+  | { status: "superseded" };
+
+type ExternalDataEndpointResult =
+  | { ok: true; payload: unknown }
+  | { ok: false; kind: "unauthorized"; httpStatus: 401 | 403 }
+  | { ok: false; kind: "timeout" }
+  | { ok: false; kind: "superseded" }
+  | { ok: false; kind: "error"; httpStatus?: number; reason: string };
+
+async function fetchExternalDataEndpoint(
+  path: string,
+  options: {
+    roleId?: string;
+    correlationId: string;
+    signal?: AbortSignal;
+    timeoutMs: number;
+  },
+): Promise<ExternalDataEndpointResult> {
+  if (options.signal?.aborted) return { ok: false, kind: "superseded" };
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort();
+  options.signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, options.timeoutMs);
+
+  try {
+    const response = await fetch(`${EXTERNAL_DATA_API_BASE}${path}`, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        "X-Correlation-Id": options.correlationId,
+        ...operatorSecurityHeaders(options.roleId),
+      },
+    });
+    if (options.signal?.aborted) return { ok: false, kind: "superseded" };
+    if (response.status === 401 || response.status === 403) {
+      return { ok: false, kind: "unauthorized", httpStatus: response.status };
+    }
+    if (response.status === 408 || response.status === 504) {
+      return { ok: false, kind: "timeout" };
+    }
+    if (!response.ok) {
+      return {
+        ok: false,
+        kind: "error",
+        httpStatus: response.status,
+        reason: `外部來源 API 回傳 HTTP ${response.status}`,
+      };
+    }
+    const payload: unknown = await response.json();
+    if (options.signal?.aborted) return { ok: false, kind: "superseded" };
+    return { ok: true, payload };
+  } catch {
+    if (options.signal?.aborted) return { ok: false, kind: "superseded" };
+    if (timedOut) return { ok: false, kind: "timeout" };
+    return { ok: false, kind: "error", reason: "外部來源 API 無法完成讀取" };
+  } finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+/**
+ * Read bounded, same-tenant external-data ingestion run and quarantine
+ * summaries through the existing signed Next BFF and integration:VIEW route.
+ */
+export async function fetchExternalDataQualityReadback(options: {
+  roleId?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fixturesAllowed?: boolean;
+} = {}): Promise<ExternalDataQualityReadResult> {
+  const correlationId = newCorrelationId();
+  const timeoutMs = options.timeoutMs ?? GOVERNANCE_DQ_TIMEOUT_MS;
+  const [runsResult, quarantineResult] = await Promise.all([
+    fetchExternalDataEndpoint(
+      `/ingestion-runs?limit=${GOVERNANCE_DQ_RUNS_LIMIT}&summary=true`,
+      { roleId: options.roleId, correlationId, signal: options.signal, timeoutMs },
+    ),
+    fetchExternalDataEndpoint(
+      `/quarantine?limit=${GOVERNANCE_DQ_QUARANTINE_LIMIT}&summary=true`,
+      { roleId: options.roleId, correlationId, signal: options.signal, timeoutMs },
+    ),
+  ]);
+
+  if (options.signal?.aborted) return { status: "superseded" };
+
+  const failures = [runsResult, quarantineResult].filter(
+    (result): result is Exclude<ExternalDataEndpointResult, { ok: true; payload: unknown }> =>
+      !result.ok,
+  );
+  if (failures.length > 0) {
+    if (failures.some((failure) => failure.kind === "superseded")) {
+      return { status: "superseded" };
+    }
+    const authFailures = failures.filter(
+      (failure): failure is { ok: false; kind: "unauthorized"; httpStatus: 401 | 403 } =>
+        failure.kind === "unauthorized",
+    );
+    if (authFailures.length > 0) {
+      const httpStatus = authFailures.some((failure) => failure.httpStatus === 401) ? 401 : 403;
+      return { status: "unauthorized", httpStatus };
+    }
+    if (failures.some((failure) => failure.kind === "timeout")) {
+      return { status: "timeout" };
+    }
+    const firstError = failures.find(
+      (failure): failure is { ok: false; kind: "error"; httpStatus?: number; reason: string } =>
+        failure.kind === "error",
+    );
+    return {
+      status: "error",
+      httpStatus: firstError?.httpStatus,
+      reason: firstError?.reason ?? "外部來源品質紀錄讀取失敗",
+    };
+  }
+
+  const runsPayload = (runsResult as { ok: true; payload: unknown }).payload;
+  const quarantinePayload = (quarantineResult as { ok: true; payload: unknown }).payload;
+  if (
+    !options.fixturesAllowed &&
+    (payloadContainsSeedData(runsPayload) || payloadContainsSeedData(quarantinePayload))
+  ) {
+    return { status: "error", reason: "外部來源 API 回傳 seed、fixture 或 mock 資料" };
+  }
+
+  const runs = normalizeExternalDataIngestionEnvelope(runsPayload);
+  const quarantine = normalizeExternalDataQuarantineEnvelope(quarantinePayload);
+  if (runs === null || quarantine === null) {
+    return { status: "error", reason: "外部來源回傳格式無法驗證" };
+  }
+
+  const historyComplete = [runsPayload, quarantinePayload].every(
+    (value) => value !== null && typeof value === "object" &&
+      "history_complete" in value && value.history_complete === true,
+  );
+  if (runs.length === 0 && quarantine.length === 0) {
+    return { status: historyComplete ? "empty" : "history_limited" };
+  }
+
+  return {
+    status: "ready",
+    historyComplete,
+    runs,
+    quarantine,
+    providers: summarizeExternalDataQuality(runs, quarantine),
+  };
 }

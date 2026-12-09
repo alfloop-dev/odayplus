@@ -80,10 +80,13 @@ class DurableIngestionRunStore:
                 return record
         return None
 
-    def list_runs(self, *, provider_id: str | None = None) -> list[IngestionRunRecord]:
+    def list_runs(
+        self, *, provider_id: str | None = None, limit: int | None = None
+    ) -> list[IngestionRunRecord]:
+        options = {} if limit is None else {"limit": limit}
         if provider_id is not None:
-            return self._store.list_by_group(self._C, provider_id)
-        return self._store.list_all(self._C)
+            return self._store.list_by_group(self._C, provider_id, **options)
+        return self._store.list_all(self._C, **options)
 
     def latest_per_provider(self) -> list[IngestionRunRecord]:
         return self._store.latest_per_group(self._C)
