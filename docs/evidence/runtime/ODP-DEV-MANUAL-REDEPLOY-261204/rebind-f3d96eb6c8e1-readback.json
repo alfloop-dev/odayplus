@@ -1,0 +1,62 @@
+{
+  "checked_at": "2026-12-09T01:00:00Z",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "candidate": {
+    "candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+    "manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020",
+    "target_environment": "dev",
+    "action": "deploy",
+    "manifest_run_id": "48090841765",
+    "release_id": "odp-f3d96eb6c8e1"
+  },
+  "rollback": {
+    "candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "release_id": "odp-c149044f866b"
+  },
+  "method": "PYTHONPATH=<task worktree> python3.12: check_runtime_admission.registry_admission_errors per environment; .orchestrator/release_lease_integration._read_release_inputs/_exact_binding_errors/_build_run_binding_errors; simulated copy with decision go + gate-4 passed-with-deviation receipt; delivery_toolchain/e2e/check_release_gate_registry.py exit 0 (RELEASE STATE: NO-GO); pytest tests/e2e/test_release_gate_registry.py tests/release/test_runtime_admission.py tests/release/test_release_lease.py .orchestrator/test_release_lease_integration.py: 334 passed, 2 failed (both need playwright node_modules, absent locally)",
+  "checks": {
+    "input_errors": [],
+    "admission_dev": [
+      "registry decision is 'no-go', expected 'go'",
+      "gate-4 status is 'blocked', which does not clear the gate",
+      "gate-4 has no release receipt"
+    ],
+    "admission_staging": [
+      "registry decision is 'no-go', expected 'go'",
+      "registry admits 'dev', not 'staging'; the release has not reached the stage that admits this environment",
+      "gate-2 status is 'blocked', which does not clear the gate",
+      "gate-2 has no release receipt"
+    ],
+    "admission_production": [
+      "registry decision is 'no-go', expected 'go'",
+      "registry admits 'dev', not 'production'; the release has not reached the stage that admits this environment",
+      "gate-3 status is 'blocked', which does not clear the gate",
+      "gate-3 has no release receipt",
+      "gate-5 status is 'blocked', which does not clear the gate",
+      "gate-5 has no release receipt",
+      "gate-6 status is 'blocked', which does not clear the gate",
+      "gate-6 has no release receipt"
+    ],
+    "issuer_exact_binding": [],
+    "issuer_build_run_binding": [],
+    "simulated_go_admission_dev": [],
+    "simulated_go_issuer_build_run_binding": []
+  },
+  "sha256": {
+    "draft_registry": "4b66cc3708627c36f8b60a08fddb0503967db82b90b0aa5ad8cc8b325bf044c5",
+    "official_manifest": "e5c583c931499edb2e0e1ac299141db6fb9582d106d9316abe0e38f6c5be66fb",
+    "canonical_c5_registry": "69c5b6c3cc8dc47180c0aa502306a94532c99c16821c7ee406aabf2e38c4bd89",
+    "canonical_c5_manifest": "88d6694704aa96e3707693946b61558cbad1704ed05611b108f99015f5e31ac7"
+  },
+  "dev_branch_slot_before_merge": {
+    "task_id": "ODP-STAGING-ADMISSION-F2A97F430-1783",
+    "candidate_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+    "manifest_digest": "sha256:8f6e042f04c02de4aada8bf2ec09ea61bd34cb3678296bad1878af5d2f7d9063",
+    "registry_sha256_at_f3d96eb6c": "82846fbd9f81e1c085c2241e974cab51fd4d333cd5c0a17d32446841cfaea54d",
+    "manifest_sha256_at_f3d96eb6c": "fdceacc14b9fc15a5e30ccb7f308beb1be2aa05991db8d3f2f813be53820a996",
+    "note": "origin/dev f3d96eb6c carries the f2a97f430 staging admission GO (#1875); no staging deploy of f2a97f430 has been dispatched. The canonical working tree still carries the c5 bytes. Both are restored byte-identical after the dev deploy."
+  },
+  "human_approval_recorded": false,
+  "lease_requested": false,
+  "deployment_triggered": false
+}

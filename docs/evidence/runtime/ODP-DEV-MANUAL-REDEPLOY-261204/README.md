@@ -96,3 +96,16 @@ Before any new attempt, the owner has two decisions:
 
 1. **Order.** The 12-04 decision lent dev the slot holding the c5 production GO. The slot now holds an active staging admission, and a newer staging build 47982790380 (`f2a97f43`) also exists. Taking the slot would void that admission.
 2. **Merge hold.** Non-evidence changes to dev must be held from the build-only dispatch until the deploy dispatch. Without a hold, all three rebinds so far were superseded within hours.
+
+## 2026-12-09 rebind to f3d96eb6c8e1
+
+The Core Ops production `23959badb6e5` wave closed (closeout #1880 merged 14:29Z; staging cleanup run 48015386038). No one has dispatched the `f2a97f430` staging deploy. The owner said to proceed on 12-09.
+
+- Build-only run 48090841765 on dev tip `f3d96eb6c8e1` (dev-admin, rollback `odp-c149044f866b`, task id this task; dispatched 12-08 15:13Z from the `ajoe734` account, not from this Claude session): manifest `sha256:90f5a377…2020`, byte-identical to the artifact (`dev-build-48090841765.json`, `built-RELEASE_MANIFEST-f3d96eb6c8e1.json`). The earlier build 48067758092 (`8abd431db`) was superseded by #1882 and is not used.
+- Gate-0: push CI 48090262344 all product lanes green on attempt 1; merge group 48082067365 green (evidence-only scope) (`candidate-ci-f3d96eb6c8e1.json`). Its automatic dev release request (run 48101463500) was refused in preflight; nothing deployed.
+- Gate-1: OpenAPI 403→404 ops, 4 additive changes, 0 breaking; additive Alembic 0031/0032/0033 and nullable control columns; `forecast_training_view` keeps its columns and v2 version with a stricter settlement proof (`contract-review-f3d96eb6c8e1.json`).
+- Gate-4: production audit 0; dev-only lockfile 11 moderate + 1 high, lockfile unchanged (`npm-audit-f3d96eb6c8e1.json`). Blocked until the owner decides.
+- Registry rebound, `decision: no-go`. Simulation refuses only on decision and gate-4; with a simulated GO and gate-4 disposition the dev admission and both issuer binding checks are empty (`rebind-f3d96eb6c8e1-readback.json`).
+- Owner decisions D1–D4: `humanops-dev-go-request-f3d96eb6c8e1.json`.
+
+Merging this PR replaces the `f2a97f430` staging admission on dev; it and the canonical c5 bytes are restored byte-identical after the deploy. Non-evidence merges to dev must stay held until the deploy dispatch completes (open: #1851, #1814).

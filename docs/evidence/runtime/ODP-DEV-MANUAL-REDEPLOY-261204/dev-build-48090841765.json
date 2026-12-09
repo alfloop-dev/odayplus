@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "record_kind": "runtime-release-build-only-readback",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "recorded_by": "Claude",
+  "recorded_at": "2026-12-09T01:00:00Z",
+  "run": {
+    "id": "48090841765",
+    "url": "https://github.com/alfloop-dev/odayplus/actions/runs/48090841765",
+    "workflow": ".github/workflows/deploy-dev.yml",
+    "ref": "dev",
+    "event": "workflow_dispatch",
+    "conclusion": "success",
+    "attempt": 1,
+    "started_at": "2026-12-08T15:13:16Z",
+    "updated_at": "2026-12-08T15:25:09Z",
+    "dispatched_by": "ajoe734 (repository dispatch account; not dispatched from this Claude session, origin not otherwise recorded)"
+  },
+  "inputs": {
+    "phase": "build",
+    "environment": "dev",
+    "release_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+    "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+    "release_profile": "dev-admin",
+    "rollback_manifest": "docs/evidence/runtime/ODP-DEV-MANUAL-RECOVERY-3F783103-261203/rollback-RELEASE_MANIFEST-c149044f866b.json",
+    "source": "job log env RELEASE_PROFILE_INPUT / ROLLBACK_MANIFEST_INPUT and release-phase-receipt task_id"
+  },
+  "jobs": {
+    "Validate release phase inputs": "success",
+    "Build once and publish the immutable artifact handoff": "success",
+    "all deploy/admission jobs": "skipped"
+  },
+  "artifacts_sha256": {
+    "release-environment-receipt-dev-build/release-environment-receipt.json": "76cdf9ccb999d457b8baa678679931a8bc242ab50dc9c0d5cc498129c7589548",
+    "release-npm-audit-receipt-dev/npm-audit-receipt.json": "e51f1526b788aa27e888bb0ba8544d6991409aad3b91185276a5be6129f260fe",
+    "release-phase-receipt-dev-build/release-phase-receipt.json": "c57c69cd4ad46adbcd853ef8b24d9aed639fa9197996f43862cdaa625192d931",
+    "runtime-release-images-f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17/runtime-release-images.json": "df167902e420ce2305fc52eecc78b940014348ab93942832bad02957243bae63",
+    "runtime-release-manifest-f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17/RELEASE_MANIFEST.json": "e5c583c931499edb2e0e1ac299141db6fb9582d106d9316abe0e38f6c5be66fb"
+  },
+  "manifest": {
+    "manifest_digest": "sha256:90f5a377ba8f4daf5e13af3cda88d9235d70494f35c71e18d02fec1b52b12020",
+    "release_id": "odp-f3d96eb6c8e1",
+    "release_profile": {
+      "model_readiness": "not_claimed",
+      "name": "dev-admin",
+      "target_environment": "dev"
+    },
+    "rollback_release_id": "odp-c149044f866b",
+    "rollback_candidate_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+    "file": "built-RELEASE_MANIFEST-f3d96eb6c8e1.json (byte-identical to the artifact; also docs/evidence/gates/RELEASE_MANIFEST.json)"
+  },
+  "production_npm_audit": {
+    "artifact": "release-npm-audit-receipt-dev/npm-audit-receipt.json",
+    "omit_dev": true,
+    "counts": {
+      "critical": 0,
+      "high": 0,
+      "info": 0,
+      "low": 0,
+      "moderate": 0
+    },
+    "result": "pass"
+  },
+  "superseded_build": {
+    "run": "48067758092",
+    "release_sha": "8abd431db99ebdce1b3514b6b51c05c1456bbb3b",
+    "note": "earlier build-only dispatch for this task; dev then merged #1882 (code) and #1880, so it cannot pass candidate ancestry and is not used"
+  }
+}

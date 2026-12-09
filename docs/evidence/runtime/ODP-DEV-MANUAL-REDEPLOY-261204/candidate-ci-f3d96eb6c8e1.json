@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "record_kind": "exact-candidate-ci-readback",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "gate": "gate-0",
+  "candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+  "recorded_by": "Claude",
+  "recorded_at": "2026-12-09T01:00:00Z",
+  "merge_group": {
+    "run": "48082067365",
+    "conclusion": "success",
+    "window": "2026-12-08T14:29:47Z..14:39:26Z",
+    "scope": "PR #1880 is evidence-only; change-scope skipped the product lanes",
+    "jobs": {
+      "freeze-policy / select": "success",
+      "orchestrator": "success",
+      "change-scope": "success",
+      "product": "success",
+      "product-node": "skipped",
+      "product-api-contract": "skipped",
+      "product-db": "skipped",
+      "product-lint-unit": "skipped",
+      "product-e2e-gate": "skipped",
+      "product-security": "skipped",
+      "performance-gate": "skipped"
+    }
+  },
+  "push": {
+    "run": "48090262344",
+    "attempt": 1,
+    "conclusion": "success",
+    "window": "2026-12-08T15:10:27Z..16:05:06Z",
+    "jobs": {
+      "freeze-policy / select": "success",
+      "change-scope": "success",
+      "orchestrator": "success",
+      "performance-gate": "success",
+      "product-e2e-gate": "success",
+      "product-lint-unit": "success",
+      "product-db": "success",
+      "product-node": "success",
+      "product-security": "success",
+      "product-api-contract": "success",
+      "product": "success",
+      "Request automatic dev release after checks": "success"
+    },
+    "side_effect": "the push CI dispatched Runtime Release dev auto run 48101463500; it was refused in preflight (latest dev deploy run 47127386695 attempt 1 uncertain) and deployed nothing. Not rerun."
+  }
+}

@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "record_kind": "exact-candidate-contract-review",
+  "task_id": "ODP-DEV-MANUAL-REDEPLOY-261204",
+  "gate": "gate-1",
+  "candidate_sha": "f3d96eb6c8e1c1b57d11a43510d23a0d00c74e17",
+  "baseline_sha": "c149044f866bb49a7d1dd396a06afb62b3fe71fd",
+  "baseline_reason": "c149044f866b is the release live on dev (automatic deploy run 47102588022); live re-read is required again right before the lease request.",
+  "result": "pass",
+  "recorded_at": "2026-12-09T01:00:00Z",
+  "recorded_by": "Claude (exact-candidate contract diff review)",
+  "range": {
+    "commits": 121,
+    "first_parent_merges": 34,
+    "files_changed": 257,
+    "merged_prs": [
+      1848,
+      1849,
+      1850,
+      1852,
+      1853,
+      1854,
+      1846,
+      1803,
+      1858,
+      1859,
+      1804,
+      1860,
+      1861,
+      1864,
+      1865,
+      1866,
+      1867,
+      1868,
+      1869,
+      1870,
+      1873,
+      1874,
+      1871,
+      1876,
+      1837,
+      1875,
+      1879,
+      1878,
+      1877,
+      1825,
+      1881,
+      1857,
+      1882,
+      1880
+    ]
+  },
+  "checks": {
+    "openapi": {
+      "artifact": "packages/openapi-client/openapi.json",
+      "baseline_sha256": "1bb5d2192636fdec35490d072f2bd2d956ce814f922773819feca0c5d774726a",
+      "candidate_sha256": "5181fba6765439cd56d09d98c33ab5ce67dd2413055e3f1effcc50f8227c2fcd",
+      "tool": "delivery_toolchain/openapi/openapi_diff.py at the candidate (diff_openapi)",
+      "operations": {
+        "baseline": 403,
+        "candidate": 404
+      },
+      "breaking": [],
+      "additive": [
+        "operation.added:GET /api/v1/operator/shell/franchisee/reports/{report_id}/attachments/{attachment_id}/content (#1882)",
+        "request.optional:POST /api/v1/operator/shell/franchisee/reports:attachments (#1882)",
+        "request.optional:POST /api/v1/priceops/plans/{plan_id}/decision-writeback:expected_status_history_count (#1825)",
+        "request.optional:POST /api/v1/priceops/plans/{plan_id}/submit:expected_status_history_count (#1825)"
+      ]
+    },
+    "events": {
+      "finding": "no AsyncAPI or event schema file changed in the range"
+    },
+    "model_ready": {
+      "file": "product_ops/modeling/sql/model_ready_views.sql",
+      "finding": "forecast_training_view keeps its output columns, order and view_version forecast-training-view-v2; the settlement proof was rewritten (ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001, b042168a7) so data_quality_score and is_training_eligible use the stricter source_scope_settled proof; new helper views order_run_settlements, order_calendar_day_proofs, order_utc_day_proofs, geographic_order_utc_days, forecast_store_days, forecast_reference_days are additive. candidate_site_view, heatzone_training_view, listing_property_valuation_view are unchanged in name."
+    },
+    "data_contracts": {
+      "changed": [
+        "infra/db/migrations/000038_store_format_conversions.sql (+ _sqlite) via Alembic 0031",
+        "infra/db/migrations/000039_core_store_leases.sql (+ _sqlite) via Alembic 0032",
+        "infra/db/migrations/000010_store_opening_authority_lineage.sql via Alembic 0033 (new: intake.store_opening_authority_lineage + core.idx_stores_tenant_opened_on; data_plane tables removed from this file are owned by apps/data_platform/sql/control_schema.sql)",
+        "apps/data_platform/sql/control_schema.sql: ADD COLUMN IF NOT EXISTS reference_snapshot_ids, reference_snapshot_finished_at, closed_orders_run_id, reference_store_id (all nullable)"
+      ],
+      "finding": "additive only: new tables, an index and nullable columns; no drop, rename or type change"
+    },
+    "contract_tests": {
+      "finding": "product-api-contract and product-db passed on the exact candidate in push CI 48090262344"
+    }
+  },
+  "breaking_changes": [],
+  "migration_rollback_plan": "not required: no breaking change; downgrade 0033->0030 drops only the new ledger, index and two new tables if ever needed"
+}
