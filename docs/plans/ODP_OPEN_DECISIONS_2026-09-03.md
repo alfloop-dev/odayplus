@@ -8,7 +8,7 @@
 這裡列二十筆需要 disposition 的查證發現；不是二十筆都仍待裁決，也不是二十個實作 task。第 19 項已有方向，第 20 項是 `BLOCKED_BY_EVIDENCE`，其餘要先補證據、裁決或實作。順序不是按模組也不是按工作量，是按**一個缺陷會不會產生一個看起來可信、而且會被人拿去做決定的錯誤數字**。
 
 狀態用語固定為：`OPEN`（尚無決定）、`BLOCKED_BY_EVIDENCE`（缺指定證據）、`DECIDED`（已有可追溯決定）、`IMPLEMENTATION_READY`（驗收與 owner 已齊）、`VERIFIED`（實作與 production-path evidence 已驗）。「在 manifest note 寫 decided-not-doing」本身不會修改原始 `MUST`；不做必須連到正式 requirement amendment 或 waiver/risk acceptance，含 decider、日期、範圍、owner、期限與重啟條件。
-本文件快照中，第 1–18 項仍是 `OPEN`（第 11、12 項先補資料源證據），第 19 項是決策方向已有但稽核欄位未齊的 `DECIDED`，第 20 項是 `BLOCKED_BY_EVIDENCE`。
+本文件快照中，第 1–18 項仍是 `OPEN`（第 11、12 項先補資料源證據），第 19 項是決策方向已有但稽核欄位未齊的 `DECIDED`，第 20 項是 `BLOCKED_BY_EVIDENCE`。（2026-09-03 快照；之後各項的更新寫在該項之下，例如第 8 項於 2026-12-09 轉為 `DECIDED`，第 11、12 項的模擬資料實作於 2026-12-09 寫回清冊但仍為 `BLOCKED_BY_EVIDENCE`。）
 
 ## 排序判準
 
@@ -88,6 +88,16 @@
 - **後果**：異常被偵測到，原因永遠沒被記錄。
 - **建議：標成保留欄位或刪掉，不要接生產者。** 根因推導是一整個功能不是一個欄位。目前狀態最糟——讀 schema 的人以為有這個能力。
 
+<a id="fct004-root-cause-amendment-2026-12-09"></a>
+
+- **更新（2026-12-09 負責人裁決，`DECIDED`）**：負責人蔡尚志裁定採「標成保留欄位」：`root_cause` 正式維持 `RESERVED (unproduced)`，以 requirement amendment 處置 `ODP-FR-FCT-004::ROOT_CAUSE_CANDIDATE`，**不接 Heuristic 假生產者**，也不刪除既有欄位。
+  - **權威紀錄**：Pantheon canonical task `ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001`，activity note `2026-12-09T12:25:46Z` 第 (1) 項（coordinator 記錄的負責人裁決）；由 `ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209` 寫回。
+  - **範圍**：只涵蓋 `ROOT_CAUSE_CANDIDATE`。`WorkOrder.root_cause`、`maintenance_work_order_event.root_cause`、`core.work_orders.root_cause` 與 `RootCauseEvidenceCardContract.causeCandidate` 維持既有 `RESERVED (unproduced)` 契約，只承載人工／現場維修註記；不涵蓋 `TRAJECTORY_CLASS`、`TURNING_POINT_PROBABILITY`、`ANOMALY_EVIDENCE`，也不宣稱根因推導已存在。成員維持 `absent`。
+  - **風險擁有者**：`蔡尚志 (負責人 / Owner)`；**有效期限**：`2027-12-09`（屆期 checker 拒絕，須回 `OPEN` 重新處置）。
+  - **重啟條件**：真實根因候選能力經核准且具名推導方法、輸入資料與驗收證據（保留契約記載的落點為 ForecastOps / Platform Ops、Wave 5+），或負責人修訂裁決。
+  - **揭露**：負責人裁決的內容是結果（保留欄位、正式 amendment、不接假生產者）與日期；範圍、風險擁有者、有效期限與重啟條件未在裁決紀錄中載明，由寫回任務依最窄解讀填入以供 checker 稽核，送審時請負責人確認。
+  - 登錄表：[`ODP_REQUIREMENT_DISPOSITIONS.md` §4.8](../governance/ODP_REQUIREMENT_DISPOSITIONS.md)；機器清單：`delivery_toolchain/governance/set_valued_requirements.json`（`state: DECIDED`）。
+
 ### 9. 人工校正只有旗標沒有寫入路徑（`ODP-FR-INT-006`）
 
 - **現況**：`manual_override_flag` 存在，API 只讀不寫。
@@ -108,8 +118,8 @@
 
 | # | 項目 | 建議 |
 |---:|---|---|
-| 11 | `SITE-001` Brand Transfer / Format Conversion | 先花半天確認資料源與業務事件是否存在；再轉實作，或用正式 amendment／waiver 處置。<br><br>**更新（2026-09-08 決策 D16/D17，WP-30/WP-31）：** 使用者選定實作路線（非 waiver/amendment）。A 階段契約草案已由 `ODP-BRAND-TRANSFER-CONTRACT-PREP-001` (PR #1254) 與 `ODP-FORMAT-CONVERSION-CONTRACT-PREP-001` (PR #1252) 交付；B 階段實作任務 `ODP-BRAND-TRANSFER-IMPLEMENTATION-001` (WP-30B) 與 `ODP-FORMAT-CONVERSION-IMPLEMENTATION-001` (WP-31B) 目前處於 `blocked` 狀態，分別等待 H03（真實品牌轉移資料源）與 H04（改裝轉型事件/財務定義）。原始需求維持 `BLOCKED_BY_EVIDENCE` / `OPEN`，未獲真實資料前不標記 VERIFIED。見 [`ODP-BRAND-TRANSFER-CONTRACT-PREP-001`](../evidence/human-decisions/ODP-BRAND-TRANSFER-CONTRACT-PREP-001/README.md) 與 [`ODP-FORMAT-CONVERSION-CONTRACT-PREP-001`](../evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-001/README.md) |
-| 12 | `NET-002` 租約限制 | 先確認 per-option 檔期／解約金資料；存在才設計可行性檢查，不存在則正式修訂／豁免，不能只改 note。<br><br>**更新（2026-09-08 決策 D18，WP-32）：** 使用者選定實作 NetPlan 租約最小契約與雙求解器一致驗收方案（非 waiver/amendment）。A 階段成果已由 `ODP-NET002-LEASE-CONTRACT-PREP-001` (PR #1256) 交付；B 階段實作任務 `ODP-NET002-LEASE-IMPLEMENTATION-001` (WP-32B) 目前處於 `blocked` 狀態，等待 H05（門市租約起迄/解約金主檔與候選檔期）。原始需求維持 `BLOCKED_BY_EVIDENCE` / `OPEN`，未獲真實資料前不標記 VERIFIED。見 [`docs/evidence/human-decisions/ODP-NET002-LEASE-CONTRACT-PREP-001/README.md`](../evidence/human-decisions/ODP-NET002-LEASE-CONTRACT-PREP-001/README.md) |
+| 11 | `SITE-001` Brand Transfer / Format Conversion | 先花半天確認資料源與業務事件是否存在；再轉實作，或用正式 amendment／waiver 處置。<br><br>**更新（2026-09-08 決策 D16/D17，WP-30/WP-31）：** 使用者選定實作路線（非 waiver/amendment）。A 階段契約草案已由 `ODP-BRAND-TRANSFER-CONTRACT-PREP-001` (PR #1254) 與 `ODP-FORMAT-CONVERSION-CONTRACT-PREP-001` (PR #1252) 交付；B 階段實作任務 `ODP-BRAND-TRANSFER-IMPLEMENTATION-001` (WP-30B) 與 `ODP-FORMAT-CONVERSION-IMPLEMENTATION-001` (WP-31B) 目前處於 `blocked` 狀態，分別等待 H03（真實品牌轉移資料源）與 H04（改裝轉型事件/財務定義）。原始需求維持 `BLOCKED_BY_EVIDENCE` / `OPEN`，未獲真實資料前不標記 VERIFIED。見 [`ODP-BRAND-TRANSFER-CONTRACT-PREP-001`](../evidence/human-decisions/ODP-BRAND-TRANSFER-CONTRACT-PREP-001/README.md) 與 [`ODP-FORMAT-CONVERSION-CONTRACT-PREP-001`](../evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-001/README.md)<br><br>**更新（2026-12-09 清冊寫回）：** 依負責人 2026-12-01 決定以明確標示 `SIMULATED` 的輸入推進，B 階段兩項實作已合併：`BRAND_TRANSFER` 於 PR #1802（merge `f3366948d`）、`FORMAT_CONVERSION` 於 PR #1803（merge `db39f9a87`）。清冊兩成員改為 `status: satisfied`（程式已交付），處置仍為 `BLOCKED_BY_EVIDENCE`：端到端驗證只跑在模擬資料上，真實 H03／H04 資料與具名人類簽核（Product Owner、ML Risk、來源 owner、業務驗收）都還沒有，未標 VERIFIED。見 [`ODP-BRAND-TRANSFER-IMPLEMENTATION-001`](../evidence/human-decisions/ODP-BRAND-TRANSFER-IMPLEMENTATION-001/README.md) 與 [`ODP-FORMAT-CONVERSION-IMPLEMENTATION-001`](../evidence/human-decisions/ODP-FORMAT-CONVERSION-IMPLEMENTATION-001/README.md) |
+| 12 | `NET-002` 租約限制 | 先確認 per-option 檔期／解約金資料；存在才設計可行性檢查，不存在則正式修訂／豁免，不能只改 note。<br><br>**更新（2026-09-08 決策 D18，WP-32）：** 使用者選定實作 NetPlan 租約最小契約與雙求解器一致驗收方案（非 waiver/amendment）。A 階段成果已由 `ODP-NET002-LEASE-CONTRACT-PREP-001` (PR #1256) 交付；B 階段實作任務 `ODP-NET002-LEASE-IMPLEMENTATION-001` (WP-32B) 目前處於 `blocked` 狀態，等待 H05（門市租約起迄/解約金主檔與候選檔期）。原始需求維持 `BLOCKED_BY_EVIDENCE` / `OPEN`，未獲真實資料前不標記 VERIFIED。見 [`docs/evidence/human-decisions/ODP-NET002-LEASE-CONTRACT-PREP-001/README.md`](../evidence/human-decisions/ODP-NET002-LEASE-CONTRACT-PREP-001/README.md)<br><br>**更新（2026-12-09 清冊寫回）：** 依負責人 2026-12-01 決定以明確標示 `SIMULATED` 的輸入推進，B 階段租約實作已於 PR #1804（merge `584986037`）合併：租約契約、`LeaseAdmissibilityChecker`、`core.store_leases` 與雙求解器一致的准入防線。清冊 `LEASE` 改為 `status: satisfied`（程式已交付），處置仍為 `BLOCKED_BY_EVIDENCE`：只在模擬試點資料上驗證，`enforce_lease_admissibility` 預設關閉時 `LEASE` 仍列於 `unmodelled_constraint_classes`，真實 H05 資料與具名人類簽核都還沒有，未標 VERIFIED。見 [`ODP-NET002-LEASE-IMPLEMENTATION-001`](../evidence/human-decisions/ODP-NET002-LEASE-IMPLEMENTATION-001/README.md) |
 | 13 | `HZ-006` 熱區合併／拆分 | 唯一會隨時間惡化的一項，但建議等 `HZ-004` 吸收數字累積幾個月 |
 | 14 | `PRICE-006` Bandit + Gate | 目前沒有所以安全。**只出 bandit 不出 gate 是獨特風險**，兩者必須同批 |
 | 15 | `INT-001` CDC 接入 | 先問有沒有來源系統真的需要。若批次與 API 夠用，標為不適用。<br><br>**更新（2026-09-08 決策 D20，WP-34）：** 使用者選定實作 CDC 逐來源適用性與刪除傳播（非標為不適用）。A 階段成果已由 `ODP-CDC-SOURCE-CONTRACT-PREP-001` (PR #1258) 交付來源適用性矩陣與刪除契約；跟進任務 `ODP-DATA-PLANE-DELETE-PROPAGATION-001`、`ODP-SCHEMA-STORE-OPENING-AUTHORITY-001`、`ODP-DATA-CATALOG-METADATA-ALIGNMENT-001` 處於 `todo`；B 階段實作任務 `ODP-CDC-SCOPED-ADAPTER-IMPLEMENTATION-001` (WP-34B) 目前處於 `blocked` 狀態，等待 H07（CDC 來源與 SLA 裁決）。原始需求維持 `OPEN`，未獲真實接入前不標記 VERIFIED。見 [`docs/evidence/human-decisions/ODP-CDC-SOURCE-CONTRACT-PREP-001/README.md`](../evidence/human-decisions/ODP-CDC-SOURCE-CONTRACT-PREP-001/README.md) |

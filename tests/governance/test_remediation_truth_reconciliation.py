@@ -18,6 +18,12 @@ verbatim in history, and with its live evidence list still named. The waiver
 does not verify live CDC, so ``VERIFIED`` is still refused; EVENT and every other
 member keep their original rule.
 
+2026-12-09 (ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209): SITE-001 BRAND_TRANSFER /
+FORMAT_CONVERSION and NET-002 LEASE merged on SIMULATED inputs only (PR #1802, #1803,
+#1804), so they are satisfied as code and still BLOCKED_BY_EVIDENCE. The owner decided
+Open Decisions section 8 as a requirement amendment, so FCT-004 ROOT_CAUSE_CANDIDATE
+is absent and DECIDED. Each keeps its preserved shape below; none may become VERIFIED.
+
 Each correction can go wrong in two directions, and this module pins both:
 
 * **Back to stale.** A member flipped back to ``absent`` or to its old
@@ -151,10 +157,10 @@ RECONCILED: dict[tuple[str, str], dict[str, Any]] = {
 # each must keep. A green offline test or a decided H07/H08 does not close them.
 PRESERVED_GAPS: dict[tuple[str, str], tuple[str, str]] = {
     ("ODP-FR-SHARED-001", "PARTIAL"): ("absent", "BLOCKED_BY_EVIDENCE"),
-    ("ODP-FR-SITE-001", "BRAND_TRANSFER"): ("absent", "BLOCKED_BY_EVIDENCE"),
-    ("ODP-FR-SITE-001", "FORMAT_CONVERSION"): ("absent", "BLOCKED_BY_EVIDENCE"),
-    ("ODP-FR-NET-002", "LEASE"): ("absent", "BLOCKED_BY_EVIDENCE"),
-    ("ODP-FR-FCT-004", "ROOT_CAUSE_CANDIDATE"): ("absent", "IMPLEMENTATION_READY"),
+    ("ODP-FR-SITE-001", "BRAND_TRANSFER"): ("satisfied", "BLOCKED_BY_EVIDENCE"),
+    ("ODP-FR-SITE-001", "FORMAT_CONVERSION"): ("satisfied", "BLOCKED_BY_EVIDENCE"),
+    ("ODP-FR-NET-002", "LEASE"): ("satisfied", "BLOCKED_BY_EVIDENCE"),
+    ("ODP-FR-FCT-004", "ROOT_CAUSE_CANDIDATE"): ("absent", "DECIDED"),
     ("ODP-FR-NET-002", "SEQUENCING"): ("absent", "DECIDED"),
 }
 
@@ -511,13 +517,14 @@ def test_the_located_ref_is_the_independently_pinned_commit() -> None:
 
 
 def test_the_live_manifest_passes_the_governance_checker() -> None:
-    # The CDC ruling is dated 2026-12-01; an earlier reference date would see it as future-dated.
-    failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 1))
+    # The FCT-004 amendment is dated 2026-12-09 (the CDC ruling 2026-12-01); an earlier
+    # reference date would see it as future-dated.
+    failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 9))
     assert failures == [], "\n".join(f.describe() for f in failures)
 
 
-def test_the_checker_cli_passes_on_the_cdc_decision_date(capsys: pytest.CaptureFixture[str]) -> None:
-    assert check_main(["--reference-date", "2026-12-01"]) == 0
+def test_the_checker_cli_passes_on_the_latest_decision_date(capsys: pytest.CaptureFixture[str]) -> None:
+    assert check_main(["--reference-date", "2026-12-09"]) == 0
     assert "Requirement member checks passed" in capsys.readouterr().out
 
 

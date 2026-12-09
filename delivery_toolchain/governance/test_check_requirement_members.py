@@ -1806,8 +1806,9 @@ class TestTheCheckedInManifestHolds:
     def test_the_repository_manifest_passes(self) -> None:
         """If this fails, either a member's implementation moved without the
         manifest following, or a disposition was recorded improperly."""
-        # The INT-001 CDC waiver is dated 2026-12-01; earlier dates would see it as future-dated.
-        failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 1))
+        # The FCT-004 amendment is dated 2026-12-09 (the INT-001 CDC waiver 2026-12-01);
+        # earlier dates would see it as future-dated.
+        failures, _ = check(REPO_ROOT, MANIFEST_PATH, reference_date=date(2026, 12, 9))
         assert not failures, "\n".join(f.describe() for f in failures)
 
     def test_every_seeded_requirement_from_the_verification_is_present(self) -> None:
