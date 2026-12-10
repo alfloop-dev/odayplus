@@ -1391,10 +1391,13 @@ def test_postgresql_geographic_utc_labels_use_adjacent_taipei_order_windows(inta
                 "UPDATE data_plane.ingestion_runs SET started_at = %s, finished_at = %s WHERE run_id = %s",
                 (_at(day + timedelta(days=1), 1), eof, modern),
             )
-            for eligible, cutoff, maturity, labels in geo_rows():
+            # The late EOF settles the day but does not move label maturity:
+            # the label matures on source time, when the horizon's last UTC
+            # order day closes, not when a platform run finished.
+            for (eligible, cutoff, maturity, labels), horizon in zip(geo_rows(), (90, 28), strict=True):
                 assert eligible is True
                 assert cutoff == _at(ORIGIN, 0)
-                assert maturity == eof
+                assert maturity == cutoff + timedelta(days=horizon)
                 assert str(modern) in labels
                 assert str(runs[day]) not in labels
 
@@ -1426,18 +1429,21 @@ def test_postgresql_geographic_utc_labels_use_adjacent_taipei_order_windows(inta
                 finished_at=eof + timedelta(hours=1), partition_complete=False,
             )
             assert all(row[0] is False for row in geo_rows())
-        for eligible, cutoff, maturity, labels in geo_rows():
+        for (eligible, cutoff, maturity, labels), horizon in zip(geo_rows(), (90, 28), strict=True):
             assert eligible is True
             assert cutoff == _at(ORIGIN, 0)
-            assert maturity == eof
+            assert maturity == cutoff + timedelta(days=horizon)
             assert {str(runs[day]), str(right)} <= set(labels)
 
         # The last prior day in [ORIGIN - 91, ORIGIN - 1) is ORIGIN - 2. Its
-        # adjacent Taipei pair can close and finish strictly before the UTC
-        # origin cutoff; pushing its right-hand EOF to the cutoff fails closed.
+        # adjacent Taipei pair settles it; the day is available at the source
+        # when it closes (ORIGIN - 1 00:00Z), so a right-hand EOF that only
+        # finishes at or long after the cutoff (a backfill) still admits it.
+        # Without the settling right-hand window the day fails closed.
         with connection.transaction(force_rollback=True):
             prior_last = ORIGIN - timedelta(days=2)
             _replace_utc_order_day_with_taipei_left(connection, prior_last, runs[prior_last])
+            assert all(row[0] is False for row in geo_rows())
             prior_right = _insert_taipei_right(
                 connection, prior_last, _at(ORIGIN - timedelta(days=1), 18),
             )
@@ -1453,9 +1459,18 @@ def test_postgresql_geographic_utc_labels_use_adjacent_taipei_order_windows(inta
                 assert eligible is True
                 assert cutoff == _at(ORIGIN, 0)
 
+            for late_finish in (_at(ORIGIN, 0), _at(ORIGIN + timedelta(days=400), 0)):
+                connection.execute(
+                    "UPDATE data_plane.ingestion_runs SET finished_at = %s WHERE run_id = %s",
+                    (late_finish, prior_right),
+                )
+                for eligible, cutoff, _, _ in geo_rows():
+                    assert eligible is True
+                    assert cutoff == _at(ORIGIN, 0)
+
             connection.execute(
-                "UPDATE data_plane.ingestion_runs SET finished_at = %s WHERE run_id = %s",
-                (_at(ORIGIN, 0), prior_right),
+                "UPDATE data_plane.ingestion_runs SET status = 'FAILED' WHERE run_id = %s",
+                (prior_right,),
             )
             for eligible, cutoff, _, _ in geo_rows():
                 assert eligible is False
@@ -1622,7 +1637,11 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
             assert len(rows) == 1
             return rows[0]
 
-        expected_prior_ready_at = last_prior_closed + timedelta(minutes=5)
+        # Source-time availability: the last prior day closes at ORIGIN - 1
+        # 00:00Z and its transaction was observed one hour after the event,
+        # independent of when the runs finished or lineage was projected.
+        expected_partition_ready_at = last_prior_closed
+        expected_transaction_ready_at = _at(ORIGIN - timedelta(days=2), 21)
         d_91_run = str(daily_runs[ORIGIN - timedelta(days=91)])
         d_2_run = str(daily_runs[ORIGIN - timedelta(days=2)])
         d_1_run = str(daily_runs[ORIGIN - timedelta(days=1)])
@@ -1636,9 +1655,9 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
         assert site["prior_90d_cell_store_count"] == 1
         assert site["realized_90d_net_revenue"] == pytest.approx(900.0)
         assert site["feature_cutoff_time"] == _at(ORIGIN, 0)
-        assert site["feature_partition_available_at"] == expected_prior_ready_at
-        assert site["feature_transaction_available_at"] == expected_prior_ready_at
-        assert site["feature_snapshot_time"] == expected_prior_ready_at
+        assert site["feature_partition_available_at"] == expected_partition_ready_at
+        assert site["feature_transaction_available_at"] == expected_transaction_ready_at
+        assert site["feature_snapshot_time"] == expected_partition_ready_at
         assert (
             site["feature_snapshot_time"]
             < site["prediction_origin_time"]
@@ -1664,9 +1683,9 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
         assert zone["prior_28d_transaction_count"] == 2
         assert zone["realized_28d_cell_net_revenue"] == pytest.approx(900.0)
         assert zone["feature_cutoff_time"] == _at(ORIGIN, 0)
-        assert zone["feature_partition_available_at"] == expected_prior_ready_at
-        assert zone["feature_transaction_available_at"] == expected_prior_ready_at
-        assert zone["feature_snapshot_time"] == expected_prior_ready_at
+        assert zone["feature_partition_available_at"] == expected_partition_ready_at
+        assert zone["feature_transaction_available_at"] == expected_transaction_ready_at
+        assert zone["feature_snapshot_time"] == expected_partition_ready_at
         assert (
             zone["feature_snapshot_time"]
             < zone["prediction_origin_time"]
@@ -1681,15 +1700,18 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
         assert str(_id("snapshot:bounded-before-d-92")) not in zone["source_snapshot_ids"]
         assert str(_id("snapshot:bounded-buffer-d-1")) not in zone["source_snapshot_ids"]
 
-        # 1. Late settlement of ORIGIN - 2 at feature_cutoff_time fails closed.
-        with connection.transaction(force_rollback=True):
-            connection.execute(
-                "UPDATE data_plane.ingestion_runs SET finished_at = %s WHERE run_id = %s",
-                (_at(ORIGIN, 0), daily_runs[ORIGIN - timedelta(days=2)]),
-            )
-            for row in (fetch_site(), fetch_zone()):
-                assert row["is_training_eligible"] is False
-                assert row["exclusion_reason"] == "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE"
+        # 1. Late settlement of ORIGIN - 2 (at the cutoff, or a backfill long
+        # after it) keeps the day on its source close time and stays eligible.
+        for late_finish in (_at(ORIGIN, 0), _at(ORIGIN + timedelta(days=400), 0)):
+            with connection.transaction(force_rollback=True):
+                connection.execute(
+                    "UPDATE data_plane.ingestion_runs SET finished_at = %s WHERE run_id = %s",
+                    (late_finish, daily_runs[ORIGIN - timedelta(days=2)]),
+                )
+                for row in (fetch_site(), fetch_zone()):
+                    assert row["is_training_eligible"] is True
+                    assert row["exclusion_reason"] is None
+                    assert row["feature_partition_available_at"] == expected_partition_ready_at
 
         # 2. Premature open-window run (started_at < window_end) violates
         # closed_order_segments and fails closed.
@@ -1725,8 +1747,9 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
                 assert row["is_training_eligible"] is True
                 assert row["exclusion_reason"] is None
 
-        # 5. Bounded resumed chunk chain on ORIGIN - 2 settles on the EOF clock
-        # when finishing strictly before cutoff, and fails closed at cutoff.
+        # 5. Bounded resumed chunk chain on ORIGIN - 2 settles the day; its
+        # availability is the day close, whenever the EOF finished. Without the
+        # resumed EOF the partial chunk leaves the day unsettled.
         with connection.transaction(force_rollback=True):
             prior_last = ORIGIN - timedelta(days=2)
             _set_run(connection, daily_runs[prior_last], "partition_complete = FALSE")
@@ -1743,7 +1766,7 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
             )
             for row in (fetch_site(), fetch_zone()):
                 assert row["is_training_eligible"] is True
-                assert row["feature_partition_available_at"] == resumed_eof_at
+                assert row["feature_partition_available_at"] == expected_partition_ready_at
                 assert str(resumed_eof) in row["feature_run_ids"]
 
             connection.execute(
@@ -1751,18 +1774,286 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
                 (_at(ORIGIN, 0), resumed_eof),
             )
             for row in (fetch_site(), fetch_zone()):
+                assert row["is_training_eligible"] is True
+                assert row["feature_partition_available_at"] == expected_partition_ready_at
+
+            connection.execute(
+                "UPDATE data_plane.ingestion_runs SET status = 'FAILED' WHERE run_id = %s",
+                (resumed_eof,),
+            )
+            for row in (fetch_site(), fetch_zone()):
                 assert row["is_training_eligible"] is False
                 assert row["exclusion_reason"] == "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE"
 
-        # 6. Transaction lineage projected at feature_cutoff_time fails closed.
+        # 6. Transaction lineage projected at (or long after) the cutoff is a
+        # platform clock and does not block; a projection that precedes the
+        # source observation still fails the lineage sanity check.
+        for late_projection in (_at(ORIGIN, 0), _at(ORIGIN + timedelta(days=400), 0)):
+            with connection.transaction(force_rollback=True):
+                connection.execute(
+                    "UPDATE core.transactions SET ingested_at = %s WHERE transaction_id = %s",
+                    (late_projection, last_prior_txn_id),
+                )
+                connection.execute(
+                    "UPDATE data_plane.canonical_lineage SET projected_at = %s WHERE canonical_id = %s",
+                    (late_projection, last_prior_txn_id),
+                )
+                for row in (fetch_site(), fetch_zone()):
+                    assert row["is_training_eligible"] is True
+                    assert row["exclusion_reason"] is None
         with connection.transaction(force_rollback=True):
             connection.execute(
                 "UPDATE data_plane.canonical_lineage SET projected_at = %s WHERE canonical_id = %s",
-                (_at(ORIGIN, 0), last_prior_txn_id),
+                (_at(ORIGIN - timedelta(days=2), 20), last_prior_txn_id),
             )
             for row in (fetch_site(), fetch_zone()):
                 assert row["is_training_eligible"] is False
                 assert row["exclusion_reason"] == "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME"
+
+        # 7. A prior transaction observed after the cutoff stays excluded from
+        # prior features in both views (no leakage). Observed exactly at the
+        # cutoff, SiteScore admits it as-of the opening instant while HeatZone
+        # keeps its strict before-origin comparison.
+        for observed, site_eligible, zone_eligible in (
+            (_at(ORIGIN, 1), False, False),
+            (_at(ORIGIN, 0), True, False),
+        ):
+            with connection.transaction(force_rollback=True):
+                connection.execute(
+                    "UPDATE core.transactions SET observation_time = %s, ingested_at = %s "
+                    "WHERE transaction_id = %s",
+                    (observed, _at(ORIGIN + timedelta(days=400), 0), last_prior_txn_id),
+                )
+                connection.execute(
+                    "UPDATE data_plane.canonical_lineage SET projected_at = %s WHERE canonical_id = %s",
+                    (_at(ORIGIN + timedelta(days=400), 0), last_prior_txn_id),
+                )
+                for row, eligible in ((fetch_site(), site_eligible), (fetch_zone(), zone_eligible)):
+                    assert row["feature_transaction_available_at"] == observed
+                    assert row["is_training_eligible"] is eligible
+                    assert row["exclusion_reason"] == (
+                        None if eligible else "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME"
+                    )
+
+
+
+def test_postgresql_geo_views_admit_backfilled_history_on_source_time(intake_blank_db) -> None:
+    """History backfilled long after it happened trains on source time.
+
+    One backfill pass loads every order day through the CLI's bounded daily
+    windows, plus the store identities, geography and lineage, all finishing
+    far after the openings/origins. Point-in-time admission reads only source
+    time: order event/observation time, place valid_from and UTC day close.
+    """
+    backfilled_at = _at(ORIGIN + timedelta(days=400), 3)
+    windows = _windows(
+        _at(ORIGIN - timedelta(days=92), 0),
+        _at(ORIGIN + timedelta(days=90), 0),
+        partition_days=1,
+        max_partitions=200,
+    )
+    assert len(windows) == 182
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        daily_runs: dict[date, UUID] = {}
+        for window in windows:
+            day = window.start.date()
+            daily_runs[day] = _insert_run(
+                connection,
+                name=f"geo-backfill:{day.isoformat()}",
+                source_kind="orders",
+                partition_key=window.partition_key,
+                window=window,
+                started_at=backfilled_at,
+                finished_at=backfilled_at + timedelta(hours=1),
+                final_cursor=f"geo-backfill-cursor:{day.isoformat()}",
+            )
+
+        tenant_id, prior_store_id, _ = _insert_store(
+            connection, tenant="backfill", store="prior", opened_on=date(2024, 6, 1),
+        )
+        _, target_store_id, _ = _insert_store(
+            connection, tenant="backfill", store="target", opened_on=ORIGIN,
+        )
+        for name, store_id, event_time, amount in (
+            ("backfill-prior", prior_store_id, _at(ORIGIN - timedelta(days=2), 20), 400.0),
+            ("backfill-label", target_store_id, _at(ORIGIN + timedelta(days=10), 10), 900.0),
+        ):
+            _insert_transaction(
+                connection, tenant_id=tenant_id, store_id=store_id, name=name,
+                event_time=event_time, amount=amount, daily_runs=daily_runs,
+            )
+            _set_run(
+                connection,
+                daily_runs[event_time.date()],
+                "processed_count = processed_count + 1, valid_loaded = valid_loaded + 1",
+            )
+        # Every platform clock lands at the backfill, far after the history.
+        # The source place of the target store is created at its opening
+        # instant; the prior store's place predates the HeatZone origin.
+        connection.execute(
+            "UPDATE core.transactions SET ingested_at = %s", (backfilled_at + timedelta(hours=2),),
+        )
+        connection.execute(
+            "UPDATE data_plane.canonical_lineage SET projected_at = %s",
+            (backfilled_at + timedelta(hours=2),),
+        )
+        connection.execute(
+            "UPDATE data_plane.ingestion_runs SET started_at = %s, finished_at = %s "
+            "WHERE source_kind = 'place'",
+            (backfilled_at, backfilled_at + timedelta(hours=1)),
+        )
+        connection.execute(
+            "UPDATE data_plane.place_geography SET observed_at = %s", (backfilled_at,),
+        )
+        connection.execute(
+            "UPDATE data_plane.place_geography SET valid_from = %s WHERE store_id = %s",
+            (_at(ORIGIN, 0), target_store_id),
+        )
+        prior_place_created = _at(date(2024, 5, 20), 9)
+        connection.execute(
+            "UPDATE data_plane.place_geography SET valid_from = %s WHERE store_id = %s",
+            (prior_place_created, prior_store_id),
+        )
+        ModelReadyViewInstaller(_PsycopgInstallationClient(connection)).install()
+
+        def fetch_site() -> dict[str, Any]:
+            rows = _rows_as_dicts(
+                connection,
+                "SELECT * FROM model_ready.candidate_site_view WHERE tenant_id = %s AND store_id = %s",
+                (tenant_id, target_store_id),
+            )
+            assert len(rows) == 1
+            return rows[0]
+
+        def fetch_zone() -> dict[str, Any] | None:
+            rows = _rows_as_dicts(
+                connection,
+                "SELECT * FROM model_ready.heatzone_training_view "
+                "WHERE tenant_id = %s AND h3_index = %s AND origin_date = %s",
+                (tenant_id, H3_INDEX, ORIGIN),
+            )
+            assert len(rows) <= 1
+            return rows[0] if rows else None
+
+        cutoff = _at(ORIGIN, 0)
+        day_close = _at(ORIGIN - timedelta(days=1), 0)
+        observed = _at(ORIGIN - timedelta(days=2), 21)
+
+        # (a) The backfilled history yields eligible rows with realized labels.
+        site = fetch_site()
+        assert site["is_training_eligible"] is True
+        assert site["exclusion_reason"] is None
+        assert site["data_quality_score"] == pytest.approx(1.0)
+        assert site["prior_90d_cell_net_revenue"] == pytest.approx(400.0)
+        assert site["realized_90d_net_revenue"] == pytest.approx(900.0)
+        assert site["feature_cutoff_time"] == cutoff
+        assert site["feature_identity_available_at"] == cutoff
+        assert site["feature_transaction_available_at"] == observed
+        assert site["feature_partition_available_at"] == day_close
+        assert site["feature_snapshot_time"] == cutoff
+        assert site["label_maturity_time"] == cutoff + timedelta(days=90)
+        assert len(site["feature_run_ids"]) == 90
+        assert len(site["label_run_ids"]) == 90
+
+        zone = fetch_zone()
+        assert zone is not None
+        assert zone["is_training_eligible"] is True
+        assert zone["exclusion_reason"] is None
+        assert zone["data_quality_score"] == pytest.approx(1.0)
+        assert zone["prior_90d_cell_net_revenue"] == pytest.approx(400.0)
+        assert zone["realized_28d_cell_net_revenue"] == pytest.approx(900.0)
+        assert zone["prior_opened_store_count"] == 1
+        assert zone["feature_identity_available_at"] == prior_place_created
+        assert zone["feature_transaction_available_at"] == observed
+        assert zone["feature_partition_available_at"] == day_close
+        assert zone["feature_snapshot_time"] == day_close
+        assert zone["label_maturity_time"] == cutoff + timedelta(days=28)
+
+        prior_txn_id = _id("transaction:backfill-prior")
+
+        # (b) A prior transaction observed after the cutoff stays excluded.
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE core.transactions SET observation_time = %s WHERE transaction_id = %s",
+                (cutoff + timedelta(seconds=1), prior_txn_id),
+            )
+            for row in (fetch_site(), fetch_zone()):
+                assert row["is_training_eligible"] is False
+                assert row["exclusion_reason"] == "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME"
+
+        # (c) A store whose source place is created after the cutoff has no
+        # point-in-time identity. For HeatZone, a place created exactly at the
+        # origin fails its strict before-origin identity check.
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE data_plane.place_geography SET valid_from = %s WHERE store_id = %s",
+                (cutoff + timedelta(seconds=1), target_store_id),
+            )
+            site = fetch_site()
+            assert site["is_training_eligible"] is False
+            assert site["exclusion_reason"] == "GEO_IDENTITY_MISSING"
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE data_plane.place_geography SET valid_from = %s WHERE store_id = %s",
+                (cutoff, prior_store_id),
+            )
+            zone = fetch_zone()
+            assert zone is not None
+            assert zone["is_training_eligible"] is False
+            assert zone["exclusion_reason"] == "IDENTITY_LINEAGE_NOT_POINT_IN_TIME"
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE data_plane.place_geography SET valid_from = %s WHERE store_id = %s",
+                (cutoff + timedelta(seconds=1), prior_store_id),
+            )
+            # Its orders have no as-of geography, so the cell has no prior
+            # evidence at all (an empty prior set is never lineage-complete).
+            assert fetch_zone() is None
+            site = fetch_site()
+            assert site["is_training_eligible"] is False
+            assert site["prior_90d_cell_transaction_count"] == 0
+            assert site["exclusion_reason"] == "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME"
+
+        # (d) Missing or unreconciled order days still break coverage, and a
+        # backfill run that has not finished proves nothing.
+        prior_day = ORIGIN - timedelta(days=50)
+        label_day = ORIGIN + timedelta(days=5)
+        for update, day, site_reason, zone_reason in (
+            (
+                "reconciled = FALSE",
+                prior_day,
+                "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE",
+                "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE",
+            ),
+            (
+                "finished_at = NULL",
+                prior_day,
+                "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE",
+                "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE",
+            ),
+            (
+                "reconciled = FALSE",
+                label_day,
+                "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE",
+                "LABEL_28D_PARTITION_COVERAGE_INCOMPLETE",
+            ),
+        ):
+            with connection.transaction(force_rollback=True):
+                _set_run(connection, daily_runs[day], update)
+                for row, reason in ((fetch_site(), site_reason), (fetch_zone(), zone_reason)):
+                    assert row["is_training_eligible"] is False
+                    assert row["exclusion_reason"] == reason
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "DELETE FROM data_plane.ingestion_runs WHERE run_id = %s", (daily_runs[label_day],),
+            )
+            for row, reason in (
+                (fetch_site(), "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE"),
+                (fetch_zone(), "LABEL_28D_PARTITION_COVERAGE_INCOMPLETE"),
+            ):
+                assert row["is_training_eligible"] is False
+                assert row["exclusion_reason"] == reason
 
 
 @pytest.mark.parametrize("old_proof", ("open-eof", "missing-root", "open-root"))
