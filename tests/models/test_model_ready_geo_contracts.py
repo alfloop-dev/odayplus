@@ -40,6 +40,33 @@ def _assert_geographic_order_days_are_shared(sql: str, body: str) -> None:
     assert "FROM model_ready.order_utc_day_proofs" in shared
 
 
+def _assert_source_time_point_in_time(body: str) -> None:
+    """PIT admission uses source time, never platform ingestion time.
+
+    Backfilled history arrives long after it happened, so availability is the
+    order event/observation time, the as-of place valid_from, and the close of
+    each UTC order day. Completeness and sanity checks keep their run gates.
+    """
+    assert "greatest(\n            txn.event_time,\n            txn.observation_time,\n            geography.valid_from\n        ) AS source_available_at" in body
+    assert "max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')" in body
+    assert "day.finished_at" not in body
+    for ingestion_clock in (
+        "lineage.projected_at,",
+        "ingestion.finished_at,",
+        "geography.observed_at,",
+        "geography_run.finished_at\n",
+        "max(greatest(lineage.projected_at, ingestion.finished_at))",
+    ):
+        assert ingestion_clock not in body
+    # Completeness and quality checks stay on the ingestion runs.
+    assert "ingestion.status = 'SUCCEEDED'" in body
+    assert "AND ingestion.finished_at IS NOT NULL" in body
+    assert "AND geography_run.finished_at IS NOT NULL" in body
+    assert "lineage.projected_at >= txn.observation_time" in body
+    assert "AND txn.observation_time >= txn.event_time" in body
+    assert "AND txn.ingested_at >= txn.observation_time" in body
+
+
 def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days() -> None:
     sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
     # The order proofs and Forecast store-day labels are shared views that
@@ -219,9 +246,20 @@ def test_sitescore_sql_has_fixed_mature_horizon_and_strict_prior_features() -> N
     _assert_geographic_order_days_are_shared(sql, body)
     assert "prior_covered_days = 90" in body
     assert "label_covered_days = 90" in body
-    assert "identity_available_at < feature_cutoff_time" in body
-    assert "prior_available_at < feature_cutoff_time" in body
-    assert "prior_run_available_at < feature_cutoff_time" in body
+    _assert_source_time_point_in_time(body)
+    # SiteScore anchors at opened_on 00:00: the prior window closes and the
+    # store identity may be created exactly at the cutoff, so admission is
+    # as-of (<=) and only evidence after the opening instant is excluded.
+    assert "geography.valid_from AS identity_available_at" in body
+    assert "source_txn.source_available_at <= anchor.feature_cutoff_time" in body
+    assert "identity_available_at <= feature_cutoff_time" in body
+    assert "prior_available_at <= feature_cutoff_time" in body
+    assert "prior_run_available_at <= feature_cutoff_time" in body
+    assert "feature_snapshot_time <= feature_cutoff_time" in body
+    assert "WHEN identity_available_at > feature_cutoff_time" in body
+    assert "OR prior_available_at > feature_cutoff_time" in body
+    assert "identity_available_at < feature_cutoff_time" not in body
+    assert "identity_available_at >= feature_cutoff_time" not in body
     assert "feature_cutoff_time AS prediction_origin_time" in body
     assert "label_maturity_time AS feature_snapshot_time" not in body
     assert "label_maturity_time + interval '1 microsecond'" not in body
@@ -263,9 +301,17 @@ def test_heatzone_sql_has_forward_cell_label_and_no_feature_leakage() -> None:
     _assert_geographic_order_days_are_shared(sql, body)
     assert "prior_covered_days = 90" in body
     assert "label_covered_days = 28" in body
+    _assert_source_time_point_in_time(body)
+    # HeatZone already lags its prior window by a day, so it keeps strict
+    # before-origin comparisons on the same source-time availability.
+    assert "max(geography.valid_from) AS identity_available_at" in body
+    assert "AND geography.valid_from <\n                day.partition_date::timestamp AT TIME ZONE 'UTC'" in body
+    assert "source_txn.source_available_at <\n                        origin.feature_cutoff_time" in body
     assert "identity_available_at < feature_cutoff_time" in body
     assert "prior_available_at < feature_cutoff_time" in body
     assert "prior_run_available_at < feature_cutoff_time" in body
+    assert "feature_snapshot_time < feature_cutoff_time" in body
+    assert "identity_available_at <= feature_cutoff_time" not in body
     assert "feature_cutoff_time AS prediction_origin_time" in body
     assert "label_maturity_time AS feature_snapshot_time" not in body
     assert "label_maturity_time + interval '1 microsecond'" not in body

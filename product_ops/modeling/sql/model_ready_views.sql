@@ -832,7 +832,7 @@ COMMENT ON VIEW model_ready.forecast_training_view IS
 
 CREATE OR REPLACE VIEW model_ready.candidate_site_view AS
 WITH authoritative_order_days AS (
-    SELECT tenant.tenant_id, day.partition_date, day.finished_at, day.run_ids
+    SELECT tenant.tenant_id, day.partition_date, day.run_ids
     FROM model_ready.geographic_order_utc_days AS day
     CROSS JOIN (
         SELECT DISTINCT tenant_id
@@ -851,7 +851,15 @@ transaction_source AS (
         geography.h3_res_9 AS h3_index,
         source.source_snapshot_ids,
         source.lineage_complete,
-        source.source_available_at
+        -- Point-in-time availability is source time (when the order happened
+        -- and was observed at the source, under the as-of store geography),
+        -- never platform ingestion/projection time, so backfilled history is
+        -- admitted exactly like history loaded as it happened.
+        greatest(
+            txn.event_time,
+            txn.observation_time,
+            geography.valid_from
+        ) AS source_available_at
     FROM core.transactions AS txn
     INNER JOIN core.stores AS store
         ON store.store_id = txn.store_id
@@ -863,7 +871,7 @@ transaction_source AS (
             place.source_snapshot_id,
             place.run_id,
             place.h3_res_9,
-            place.observed_at
+            place.valid_from
         FROM data_plane.place_geography AS place
         WHERE place.tenant_id = store.tenant_id
           AND place.store_id = store.store_id
@@ -898,17 +906,7 @@ transaction_source AS (
                 )
                 AND geography_run.status = 'SUCCEEDED'
                 AND geography_run.finished_at IS NOT NULL
-            ) AS lineage_complete,
-            max(
-                greatest(
-                    lineage.projected_at,
-                    ingestion.finished_at,
-                    txn.observation_time,
-                    txn.ingested_at,
-                    geography.observed_at,
-                    geography_run.finished_at
-                )
-            ) AS source_available_at
+            ) AS lineage_complete
         FROM data_plane.canonical_lineage AS lineage
         INNER JOIN data_plane.ingestion_runs AS ingestion
             ON ingestion.run_id = lineage.run_id
@@ -959,7 +957,9 @@ store_anchor AS (
         identity_source.source_snapshot_ids AS identity_snapshot_ids,
         identity_source.identity_relation_count,
         identity_source.lineage_complete AS identity_lineage_complete,
-        identity_source.source_available_at AS identity_available_at
+        -- The store identity exists at the source from its as-of place
+        -- geography valid_from (the source place createdAt).
+        geography.valid_from AS identity_available_at
     FROM core.stores AS store
     LEFT JOIN LATERAL (
         SELECT
@@ -969,7 +969,7 @@ store_anchor AS (
             place.longitude,
             place.geocode_confidence,
             place.h3_res_9,
-            place.observed_at
+            place.valid_from
         FROM data_plane.place_geography AS place
         WHERE place.tenant_id = store.tenant_id
           AND place.store_id = store.store_id
@@ -1000,14 +1000,7 @@ store_anchor AS (
                 )
                 AND geography_run.status = 'SUCCEEDED'
                 AND geography_run.finished_at IS NOT NULL
-            ) AS lineage_complete,
-            max(greatest(
-                lineage.projected_at,
-                ingestion.finished_at,
-                geography.observed_at,
-                geography_run.finished_at
-            ))
-                AS source_available_at
+            ) AS lineage_complete
         FROM data_plane.canonical_lineage AS lineage
         INNER JOIN data_plane.ingestion_runs AS ingestion
             ON ingestion.run_id = lineage.run_id
@@ -1052,7 +1045,7 @@ evaluated AS (
                 count(*) > 0
                 AND bool_and(
                     source_txn.lineage_complete
-                    AND source_txn.source_available_at < anchor.feature_cutoff_time
+                    AND source_txn.source_available_at <= anchor.feature_cutoff_time
                 )
             ) AS lineage_complete,
             max(source_txn.source_available_at) AS source_available_at
@@ -1114,19 +1107,21 @@ evaluated AS (
         SELECT
             count(DISTINCT day.partition_date)::integer AS covered_days,
             array_agg(DISTINCT run_id ORDER BY run_id) AS run_ids,
-            max(day.finished_at) AS source_available_at
+            -- A UTC order day is available at the source once it closes.
+            max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')
+                AS source_available_at
         FROM authoritative_order_days AS day
         LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
         WHERE day.tenant_id = anchor.tenant_id
           AND day.partition_date >= anchor.opened_on - 91
           AND day.partition_date < anchor.opened_on - 1
-          AND day.finished_at < anchor.feature_cutoff_time
     ) AS prior_coverage ON TRUE
     LEFT JOIN LATERAL (
         SELECT
             count(DISTINCT day.partition_date)::integer AS covered_days,
             array_agg(DISTINCT run_id ORDER BY run_id) AS run_ids,
-            max(day.finished_at) AS source_available_at
+            max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')
+                AS source_available_at
         FROM authoritative_order_days AS day
         LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
         WHERE day.tenant_id = anchor.tenant_id
@@ -1219,12 +1214,12 @@ SELECT
         AND longitude IS NOT NULL
         AND identity_relation_count = 2
         AND identity_lineage_complete
-        AND identity_available_at < feature_cutoff_time
+        AND identity_available_at <= feature_cutoff_time
         AND prior_covered_days = 90
         AND prior_lineage_complete
-        AND prior_available_at < feature_cutoff_time
-        AND prior_run_available_at < feature_cutoff_time
-        AND feature_snapshot_time < feature_cutoff_time
+        AND prior_available_at <= feature_cutoff_time
+        AND prior_run_available_at <= feature_cutoff_time
+        AND feature_snapshot_time <= feature_cutoff_time
         AND prior_90d_cell_transaction_count > 0
         AND label_covered_days = 90
         AND label_lineage_complete
@@ -1239,13 +1234,13 @@ SELECT
             THEN 'GEO_IDENTITY_MISSING'
         WHEN identity_relation_count <> 2 OR NOT identity_lineage_complete
             THEN 'IDENTITY_LINEAGE_INCOMPLETE'
-        WHEN identity_available_at >= feature_cutoff_time
+        WHEN identity_available_at > feature_cutoff_time
             THEN 'IDENTITY_NOT_POINT_IN_TIME'
         WHEN prior_covered_days <> 90 THEN 'PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE'
         WHEN NOT prior_lineage_complete
-          OR prior_available_at >= feature_cutoff_time
-          OR prior_run_available_at >= feature_cutoff_time
-          OR feature_snapshot_time >= feature_cutoff_time
+          OR prior_available_at > feature_cutoff_time
+          OR prior_run_available_at > feature_cutoff_time
+          OR feature_snapshot_time > feature_cutoff_time
             THEN 'PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME'
         WHEN prior_90d_cell_transaction_count = 0
             THEN 'PRIOR_CELL_HISTORY_MISSING'
@@ -1258,11 +1253,11 @@ SELECT
 FROM materialized;
 
 COMMENT ON VIEW model_ready.candidate_site_view IS
-    'v2: historical opened-store SiteScore rows. Label is realized TWD net revenue in the complete 90-day post-opening horizon, including legitimate zero outcomes; features and immutable geography evidence must be available strictly before opening.';
+    'v2: historical opened-store SiteScore rows. Label is realized TWD net revenue in the complete 90-day post-opening horizon, including legitimate zero outcomes; features and immutable geography evidence must be available at the source (event/observation time, place valid_from, closed UTC order day) no later than the opening instant, independent of platform ingestion time.';
 
 CREATE OR REPLACE VIEW model_ready.heatzone_training_view AS
 WITH authoritative_order_days AS (
-    SELECT tenant.tenant_id, day.partition_date, day.finished_at, day.run_ids
+    SELECT tenant.tenant_id, day.partition_date, day.run_ids
     FROM model_ready.geographic_order_utc_days AS day
     CROSS JOIN (
         SELECT DISTINCT tenant_id
@@ -1276,8 +1271,7 @@ store_source AS (
         store.opened_on,
         identity_source.source_snapshot_ids,
         identity_source.identity_relation_count,
-        identity_source.lineage_complete,
-        identity_source.source_available_at
+        identity_source.lineage_complete
     FROM core.stores AS store
     LEFT JOIN LATERAL (
         SELECT
@@ -1292,9 +1286,7 @@ store_source AS (
                     ingestion.status = 'SUCCEEDED'
                     AND ingestion.finished_at IS NOT NULL
                 )
-            ) AS lineage_complete,
-            max(greatest(lineage.projected_at, ingestion.finished_at))
-                AS source_available_at
+            ) AS lineage_complete
         FROM data_plane.canonical_lineage AS lineage
         INNER JOIN data_plane.ingestion_runs AS ingestion
             ON ingestion.run_id = lineage.run_id
@@ -1316,7 +1308,15 @@ transaction_source AS (
         geography.h3_res_9 AS h3_index,
         source.source_snapshot_ids,
         source.lineage_complete,
-        source.source_available_at
+        -- Point-in-time availability is source time (when the order happened
+        -- and was observed at the source, under the as-of store geography),
+        -- never platform ingestion/projection time, so backfilled history is
+        -- admitted exactly like history loaded as it happened.
+        greatest(
+            txn.event_time,
+            txn.observation_time,
+            geography.valid_from
+        ) AS source_available_at
     FROM core.transactions AS txn
     INNER JOIN core.stores AS store
         ON store.store_id = txn.store_id
@@ -1328,7 +1328,7 @@ transaction_source AS (
             place.source_snapshot_id,
             place.run_id,
             place.h3_res_9,
-            place.observed_at
+            place.valid_from
         FROM data_plane.place_geography AS place
         WHERE place.tenant_id = store.tenant_id
           AND place.store_id = store.store_id
@@ -1363,17 +1363,7 @@ transaction_source AS (
                 )
                 AND geography_run.status = 'SUCCEEDED'
                 AND geography_run.finished_at IS NOT NULL
-            ) AS lineage_complete,
-            max(
-                greatest(
-                    lineage.projected_at,
-                    ingestion.finished_at,
-                    txn.observation_time,
-                    txn.ingested_at,
-                    geography.observed_at,
-                    geography_run.finished_at
-                )
-            ) AS source_available_at
+            ) AS lineage_complete
         FROM data_plane.canonical_lineage AS lineage
         INNER JOIN data_plane.ingestion_runs AS ingestion
             ON ingestion.run_id = lineage.run_id
@@ -1427,18 +1417,12 @@ cell_origin AS (
             AND store_source.lineage_complete
             AND geography_run.status = 'SUCCEEDED'
             AND geography_run.finished_at IS NOT NULL
-            AND greatest(
-                store_source.source_available_at,
-                geography.observed_at,
-                geography_run.finished_at
-            ) <
+            AND geography.valid_from <
                 day.partition_date::timestamp AT TIME ZONE 'UTC'
         ) AS identity_lineage_complete,
-        max(greatest(
-            store_source.source_available_at,
-            geography.observed_at,
-            geography_run.finished_at
-        )) AS identity_available_at,
+        -- Each opened store's identity exists at the source from its as-of
+        -- place geography valid_from (the source place createdAt).
+        max(geography.valid_from) AS identity_available_at,
         array_agg(
             DISTINCT snapshot_id
             ORDER BY snapshot_id
@@ -1457,7 +1441,7 @@ cell_origin AS (
             place.latitude,
             place.longitude,
             place.geocode_confidence,
-            place.observed_at
+            place.valid_from
         FROM data_plane.place_geography AS place
         WHERE place.tenant_id = store_source.tenant_id
           AND place.store_id = store_source.store_id
@@ -1588,19 +1572,21 @@ evaluated AS (
         SELECT
             count(DISTINCT day.partition_date)::integer AS covered_days,
             array_agg(DISTINCT run_id ORDER BY run_id) AS run_ids,
-            max(day.finished_at) AS source_available_at
+            -- A UTC order day is available at the source once it closes.
+            max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')
+                AS source_available_at
         FROM authoritative_order_days AS day
         LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
         WHERE day.tenant_id = origin.tenant_id
           AND day.partition_date >= origin.origin_date - 91
           AND day.partition_date < origin.origin_date - 1
-          AND day.finished_at < origin.feature_cutoff_time
     ) AS prior_coverage ON TRUE
     LEFT JOIN LATERAL (
         SELECT
             count(DISTINCT day.partition_date)::integer AS covered_days,
             array_agg(DISTINCT run_id ORDER BY run_id) AS run_ids,
-            max(day.finished_at) AS source_available_at
+            max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')
+                AS source_available_at
         FROM authoritative_order_days AS day
         LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
         WHERE day.tenant_id = origin.tenant_id
@@ -1726,7 +1712,7 @@ SELECT
 FROM materialized;
 
 COMMENT ON VIEW model_ready.heatzone_training_view IS
-    'v2: tenant/H3/date HeatZone rows. Label is realized TWD cell net revenue, including legitimate zero outcomes, in the next 28 complete authoritative-order days; every feature and H3 assignment uses immutable evidence available strictly before origin.';
+    'v2: tenant/H3/date HeatZone rows. Label is realized TWD cell net revenue, including legitimate zero outcomes, in the next 28 complete authoritative-order days; every feature and H3 assignment uses immutable evidence available at the source (event/observation time, place valid_from, closed UTC order day) strictly before origin, independent of platform ingestion time.';
 DO $official_outcome_view$
 BEGIN
     IF to_regclass('external_data.real_estate_transactions') IS NOT NULL
