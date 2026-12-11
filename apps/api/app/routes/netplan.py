@@ -32,7 +32,10 @@ else:
         NetPlanNotFoundError,
         NetPlanProductionExecutor,
         NetPlanService,
+    )
+    from modules.netplan.application.production import (
         NetPlanSolverUnavailableError,
+        require_production_input_lineage,
     )
     from modules.netplan.infrastructure import InMemoryNetPlanRepository
     from solver.netplan import ManagementApprovalReceiptVerifier, NetPlanConstraints
@@ -168,6 +171,14 @@ else:
         def update_scenario(scenario_id: str, body: NetPlanUpdateScenarioPayload, request: Request) -> dict[str, Any]:
             with owned_service(request, Action.CREATE, body) as service:
                 try:
+                    if service.production_required:
+                        # Same lineage rule as create and the production solve,
+                        # applied to the entity options this update replaces.
+                        require_production_input_lineage(
+                            existing_stores=body.existing_stores,
+                            candidate_sites=body.candidate_sites,
+                            allow_empty=True,
+                        )
                     scenario = service.update_scenario(
                         scenario_id,
                         scenario_name=body.scenario_name,
@@ -361,6 +372,13 @@ else:
         have pinned/admitted ``body`` (tenant, actor, existing id, parents).
         """
         try:
+            if service.production_required:
+                # The production solve refuses options without source lineage;
+                # a scenario that can never be solved is refused before saving.
+                require_production_input_lineage(
+                    existing_stores=body.existing_stores,
+                    candidate_sites=body.candidate_sites,
+                )
             scenario = service.create_scenario(
                 tenant_id=body.tenant_id,
                 scenario_name=body.scenario_name,

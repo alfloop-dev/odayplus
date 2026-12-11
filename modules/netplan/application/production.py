@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from importlib.metadata import version
 from typing import Any
 
-from modules.netplan.domain.planning import NetPlanScenario
+from modules.netplan.domain.planning import NetPlanScenario, build_scenario_options
 from solver.evolutionary.pareto import (
     EvolutionaryPortfolioOption,
     EvolutionaryPortfolioResult,
@@ -99,6 +99,28 @@ def require_production_source_lineage(
             + ", ".join(missing_lineage)
         )
     return source_snapshot_ids
+
+
+def require_production_input_lineage(
+    *,
+    existing_stores: Sequence[Any] | None,
+    candidate_sites: Sequence[Any] | None,
+    allow_empty: bool = False,
+) -> None:
+    """Apply the production lineage rule to scenario inputs before they are saved.
+
+    An option's lineage is its entity input's ``source_snapshot_ids``; lease
+    evaluation only appends evidence snapshots to it. Building the plain
+    options therefore decides lineage exactly as the solve will see it.
+    ``allow_empty`` is for partial updates that replace no entity options.
+    """
+    options = build_scenario_options(
+        existing_stores=existing_stores or (),
+        candidate_sites=candidate_sites or (),
+    )
+    if allow_empty and not options:
+        return
+    require_production_source_lineage(options)
 
 
 NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v2"
@@ -678,5 +700,6 @@ __all__ = [
     "NetPlanProductionExecutor",
     "NetPlanProductionInputError",
     "NetPlanSolverUnavailableError",
+    "require_production_input_lineage",
     "require_production_source_lineage",
 ]

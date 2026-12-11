@@ -21,7 +21,6 @@ from modules.netplan.application.production import (
     NETPLAN_PRODUCTION_SOLVER_VERSION,
     NetPlanProductionExecutor,
     _build_lease_provenance_metadata,
-    require_production_source_lineage,
 )
 from modules.netplan.domain.planning import (
     VALID_TRANSITIONS,
@@ -325,10 +324,6 @@ class NetPlanService:
                 existing_stores=existing_stores,
                 candidate_sites=candidate_sites,
             )
-        if self.production_required:
-            # The production solve refuses options without source lineage; a
-            # scenario that can never be solved is refused before it is saved.
-            require_production_source_lineage(options_by_entity)
         scenario = NetPlanScenario.create(
             tenant_id=tenant_id,
             scenario_name=scenario_name,
@@ -435,9 +430,6 @@ class NetPlanService:
                         merged_options[entity_id] = opts
         else:
             merged_options = dict(scenario.options_by_entity)
-        if self.production_required and entities_changed:
-            # Same lineage rule as create_scenario and the production solve.
-            require_production_source_lineage(merged_options)
 
         if lease_active_after:
             has_unevaluated = any(
