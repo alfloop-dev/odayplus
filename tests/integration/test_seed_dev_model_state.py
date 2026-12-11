@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from models.shared_ml.validation import ValidationRun, ValidationStatus
 from modules.learninghub import InMemoryLearningHubRepository, MlflowRegistryAdapter
 from modules.learninghub.infrastructure import mlflow_cloud_run_auth
 from product_ops.modeling import install_views, release
@@ -39,7 +40,20 @@ def invoke(monkeypatch):
 
 @pytest.mark.parametrize("model", ["sitescore", "heatzone"])
 @pytest.mark.parametrize(
-    "failure", [None, "missing", "digest", "stage", "snapshot", "run", "alias", "pending"]
+    "failure",
+    [
+        None,
+        "missing",
+        "digest",
+        "stage",
+        "snapshot",
+        "run",
+        "alias",
+        "pending",
+        "missing-validation",
+        "failed-validation",
+        "foreign-validation",
+    ],
 )
 def test_state_reads_requested_candidate_from_both_registries(
     invoke, monkeypatch, capsys, model, failure
@@ -54,6 +68,22 @@ def test_state_reads_requested_candidate_from_both_registries(
     )
     repo.save_model_version(candidate)
     repo.save_model_card(model_card(version, "snapshot", "validation-run", model_name=name))
+    if failure != "missing-validation":
+        repo.save_validation_run(
+            ValidationRun(
+                validation_run_id="validation-run",
+                model_name=name,
+                model_version=version,
+                dataset_snapshot_id="another-snapshot"
+                if failure == "foreign-validation"
+                else "snapshot",
+                status=ValidationStatus.FAILED
+                if failure == "failed-validation"
+                else ValidationStatus.PASSED,
+                metrics={},
+                baseline_metrics={},
+            )
+        )
     client = Mock()
     registry = MlflowRegistryAdapter(
         repository=repo, tracking_uri="https://mlflow.invalid", client=client

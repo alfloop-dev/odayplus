@@ -121,7 +121,10 @@ def _cleanup_retired_versions(release) -> int:
     return 0
 
 
-def _print_state(release, model: str = "forecastops", versions: tuple[str, ...] = ()) -> int:
+def _print_state(
+    release, model: str = "forecastops", versions: tuple[str, ...] = (),
+    *, expected_validations: dict[str, str] | None = None,
+) -> int:
     """Read-only: durable (Postgres) vs remote (MLflow) registry state."""
     from models.shared_ml.registry import ModelAlias, ModelStage
 
@@ -147,6 +150,15 @@ def _print_state(release, model: str = "forecastops", versions: tuple[str, ...] 
                 card = repo.get_model_card(name, version)
                 if durable is None or match is None or card is None:
                     print(f"RESULT: FAILED (missing registration or card for {name}:{version})", flush=True)
+                    return 1
+                validation = repo.get_validation_run(card.validation_run_id)
+                if (
+                    validation is None or not validation.passed
+                    or (validation.model_name, validation.model_version, validation.dataset_snapshot_id)
+                    != (name, version, durable.dataset_snapshot_id)
+                    or (expected_validations is not None and expected_validations[version] != card.validation_run_id)
+                ):
+                    print(f"RESULT: FAILED (missing or mismatched passed validation for {name}:{version})", flush=True)
                     return 1
                 # MLflow search results can omit aliases. The numeric version read
                 # returns the authoritative aliases and registration status.
@@ -484,6 +496,7 @@ def main() -> int:
     if not versions:
         print("RESULT: FAILED (no MODEL_VERSIONS given for training)", flush=True)
         return 1
+    validations = {}
     for version in versions:
         rc, out, err = _run(
             f"TRAIN {model} {version}",
@@ -496,12 +509,13 @@ def main() -> int:
             print(f"RESULT: FAILED (training {version} refused or failed)", flush=True)
             return 1
         result = json.loads(out)
+        validations[version] = result["validation_run_id"]
         # The trainer returns the domain run ID; the registry read below supplies
         # the actual MLflow run ID even when the server created a different run.
         result["source_run_id"] = result.pop("mlflow_run_id")
         print(f"TRAIN result {version}:",
               json.dumps(result, sort_keys=True, default=str)[:8000], flush=True)
-    rc = _print_state(release, model, versions)
+    rc = _print_state(release, model, versions, expected_validations=validations)
     if rc == 0:
         print(f"RESULT: OK (registered {list(versions)}; NOT promoted)", flush=True)
     return rc
