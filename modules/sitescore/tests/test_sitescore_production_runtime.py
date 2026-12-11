@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from modules.sitescore.application.reporting import SiteScoreReportService
 from modules.sitescore.domain.scoring import (
     SITESCORE_FEATURE_VERSION,
     SiteScoreFeatureInput,
+    SiteScoreFeatureInputError,
     score_site,
     to_sitescore_model_row,
 )
@@ -282,11 +284,33 @@ def test_production_model_row_rejects_half_geocoded_location(
         to_sitescore_model_row(feature)
 
 
-@pytest.mark.parametrize(("observed", "expected"), [(0, 0), (2.0, 2), ("3", 3)])
-def test_model_row_preserves_exact_legacy_counts(observed, expected) -> None:
-    row = to_sitescore_model_row(_feature() | {"prior_90d_cell_transaction_count": observed})
-    assert row["prior_90d_cell_transaction_count"] == expected
-    assert type(row["prior_90d_cell_transaction_count"]) is int
+@pytest.mark.parametrize("field", ["prior_90d_cell_transaction_count", "prior_90d_cell_store_count"])
+@pytest.mark.parametrize(("observed", "expected"), [(0, 0), (2, 2), (2.0, 2), ("3", 3)])
+def test_model_row_preserves_exact_legacy_counts(field, observed, expected) -> None:
+    row = to_sitescore_model_row(_feature() | {field: observed})
+    assert row[field] == expected
+    assert type(row[field]) is int
+
+
+@pytest.mark.parametrize("field", ["prior_90d_cell_transaction_count", "prior_90d_cell_store_count"])
+@pytest.mark.parametrize("observed", [-1, -0.5, 0.5, True, False, "1.5"])
+@pytest.mark.parametrize("typed", [False, True], ids=["mapping", "typed"])
+def test_production_rejects_invalid_counts_before_inference(field, observed, typed) -> None:
+    feature = (
+        replace(SiteScoreFeatureInput.from_mapping(_feature()), **{field: observed})
+        if typed else _feature() | {field: observed}
+    )
+    runtime = RecordingRuntime()
+    repository = InMemorySiteScoreRepository()
+    service = SiteScoreReportService(
+        repository=repository, model_runtime=runtime, require_production_model=True,
+    )
+    with pytest.raises(SiteScoreFeatureInputError) as error:
+        service.score_candidates([feature], prediction_origin_time=NOW)
+    assert error.value.code == SiteScoreFeatureInputError.INVALID_FEATURES
+    assert field in str(error.value)
+    assert runtime.calls == []
+    assert repository.history("candidate-live-001") == []
 
 
 def test_production_report_rejects_features_observed_after_prediction_origin() -> None:

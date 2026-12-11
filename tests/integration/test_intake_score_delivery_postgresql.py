@@ -1366,30 +1366,36 @@ def test_native_sql_job_receipt_and_retry_routes_use_native_score_owner(intake_d
     [
         ("prior_90d_cell_transaction_count", None, "SITESCORE_FEATURES_MISSING"),
         ("feature_snapshot_time", "2000-01-01T00:00:00Z", "SITESCORE_FEATURE_SNAPSHOT_STALE"),
-        pytest.param(
-            "prior_90d_cell_transaction_count", -0.5, "SITESCORE_FEATURES_INVALID", id="invalid_count_fraction"
-        ),
-        pytest.param(
-            "prior_90d_cell_store_count", True, "SITESCORE_FEATURES_INVALID", id="invalid_count_boolean"
-        ),
-        pytest.param(
-            "prior_90d_cell_transaction_count", -1, "SITESCORE_FEATURES_INVALID", id="invalid_count_negative"
-        ),
+        *[
+            pytest.param(field, observed, "SITESCORE_FEATURES_INVALID", id=f"{field}-{label}")
+            for field in ("prior_90d_cell_transaction_count", "prior_90d_cell_store_count")
+            for label, observed in (
+                ("negative", -1), ("negative_fraction", -0.5), ("fraction", 0.5),
+                ("true", True), ("false", False), ("fraction_string", "1.5"),
+            )
+        ],
     ],
 )
 def test_native_worker_records_unusable_input_before_inference(
     intake_db, tmp_path, monkeypatch, feature, value, expected_error,
 ):
+    from modules.listing.application.intake_score_delivery import IntakeScoreJobRepository
     from modules.sitescore.application.intake_score_worker import handle_intake_score
     from shared.audit.canonical_postgresql import CanonicalPostgresAuditLog
     from tests.integration import test_operator_intake_promotion_postgresql as promotion_fixtures
 
     seed_native_ready_intake = promotion_fixtures._seed_native_ready_intake
+    original_values = {}
 
     def seed_unusable_input(db, **kwargs):
         ids = seed_native_ready_intake(db, **kwargs)
         with db.connect() as conn:
             conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            original_values.update(conn.execute(
+                "SELECT effective_values FROM expansion.listing_revisions "
+                "WHERE tenant_id=%s AND listing_revision_id=%s",
+                (TENANT, ids["revision_id"]),
+            ).fetchone()[0])
             conn.execute(
                 "UPDATE expansion.listing_revisions SET effective_values=effective_values || %s::jsonb "
                 "WHERE tenant_id=%s AND listing_revision_id=%s",
@@ -1398,9 +1404,10 @@ def test_native_worker_records_unusable_input_before_inference(
         return ids
 
     monkeypatch.setattr(promotion_fixtures, "_seed_native_ready_intake", seed_unusable_input)
-    bundle = promotion_fixtures._native_bundle(intake_db, tmp_path / "synthetic-input-validation-worm")
+    worm_dir = tmp_path / "synthetic-input-validation-worm"
+    bundle = promotion_fixtures._native_bundle(intake_db, worm_dir)
     try:
-        _, receipt = _approve_native_score(intake_db, bundle, retrieved=True)
+        ids, receipt = _approve_native_score(intake_db, bundle, retrieved=True)
         job_id, candidate_id = receipt["site_score_job_id"], receipt["candidate_site_id"]
         assert _physical(intake_db, job_id)["status"] == "QUEUED"
 
@@ -1434,8 +1441,66 @@ def test_native_worker_records_unusable_input_before_inference(
         assert audit["reason_code"] == expected_error
         assert audit["correlation_id"] == correlation
         assert audit["after_value"]["attempt"] == failed["attempt"]
+
+        # Synthetic correction at the existing hydration seam; not producer QA
+        # or approval of a production revision/repair workflow. Exercise legacy
+        # exact counts (including zero) through the original PostgreSQL owner.
+        repaired = {
+            feature: original_values[feature],
+            "prior_90d_cell_transaction_count": "720",
+            "prior_90d_cell_store_count": 0.0,
+        }
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            conn.execute(
+                "UPDATE expansion.listing_revisions SET effective_values=effective_values || %s::jsonb "
+                "WHERE tenant_id=%s AND listing_revision_id=%s",
+                (json.dumps(repaired), TENANT, ids["revision_id"]),
+            )
+        jobs = IntakeScoreJobRepository(bundle)
+        jobs.retry_score(
+            job_id, tenant_id=TENANT, actor_id=APPROVER, expected_version=failed["version"],
+            checkpoint="SCORE_QUEUED", reason="Synthetic correction of unusable feature evidence",
+            override_retry_budget=False, risk_acknowledged=True,
+            correlation_id=str(uuid4()), request_key="synthetic-input-validation-repair",
+        )
+        repaired_runtime = RecordingRuntime()
+        handle_intake_score(
+            promotion_fixtures._claim_native_score_job(bundle, job_id), bundle,
+            model_runtime=repaired_runtime,
+        )
+        succeeded = _physical(intake_db, job_id)
+        assert succeeded["status"] == "SUCCEEDED"
+        assert succeeded["attempt"] == failed["attempt"] + 1
+        assert len(_report_repository(bundle).history(candidate_id)) == 1
+        row, = repaired_runtime.calls[0]["rows"]
+        assert row["prior_90d_cell_transaction_count"] == 720
+        assert row["prior_90d_cell_store_count"] == 0
+        assert type(row["prior_90d_cell_transaction_count"]) is int
+        assert type(row["prior_90d_cell_store_count"]) is int
+
+        # Simulate transport pruning, without claiming to test retention policy.
+        # The immutable failure history must not depend on this outbox row.
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            assert conn.execute(
+                "DELETE FROM workflow.outbox_events WHERE tenant_id=%s AND event_type='sitescore.failed' "
+                "AND payload->'payload'->>'site_score_job_id'=%s",
+                (TENANT, job_id),
+            ).rowcount == 1
     finally:
         bundle.engine.close()
+
+    reopened = promotion_fixtures._native_bundle(intake_db, worm_dir)
+    try:
+        assert CanonicalPostgresAuditLog(reopened.engine).get_event(TENANT, audit["audit_event_id"]) == audit
+        assert len(_report_repository(reopened).history(candidate_id)) == 1
+        duplicate_runtime = RecordingRuntime()
+        handle_intake_score(reopened.job_queue.get(job_id), reopened, model_runtime=duplicate_runtime)
+        assert duplicate_runtime.calls == []
+        assert _physical(intake_db, job_id) == succeeded
+    finally:
+        reopened.engine.close()
 
 
 def test_native_sql_pre_acceptance_failure_and_retry_keep_promotion_reads_provable(intake_db, tmp_path):
