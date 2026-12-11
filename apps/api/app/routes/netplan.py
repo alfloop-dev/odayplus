@@ -165,6 +165,22 @@ else:
         @router.post("/scenarios", status_code=status.HTTP_201_CREATED, dependencies=[Depends(permission(Action.CREATE))])
         def create_scenario(body: NetPlanScenarioPayload, request: Request) -> dict[str, Any]:
             with owned_service(request, Action.CREATE, body) as service:
+                if service.production_required:
+                    # The production solve refuses options without source
+                    # lineage; a caller-supplied scenario that can never be
+                    # solved is refused before saving. Area-draft materialize
+                    # deliberately hands over an identifier-only DRAFT and is
+                    # still held to the same rule when it is solved.
+                    try:
+                        require_production_input_lineage(
+                            existing_stores=body.existing_stores,
+                            candidate_sites=body.candidate_sites,
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=str(exc),
+                        ) from exc
                 return create_native_scenario(service, body, request, active_audit_log)
 
         @router.put("/scenarios/{scenario_id}", dependencies=[Depends(permission(Action.CREATE))])
@@ -372,13 +388,6 @@ else:
         have pinned/admitted ``body`` (tenant, actor, existing id, parents).
         """
         try:
-            if service.production_required:
-                # The production solve refuses options without source lineage;
-                # a scenario that can never be solved is refused before saving.
-                require_production_input_lineage(
-                    existing_stores=body.existing_stores,
-                    candidate_sites=body.candidate_sites,
-                )
             scenario = service.create_scenario(
                 tenant_id=body.tenant_id,
                 scenario_name=body.scenario_name,
