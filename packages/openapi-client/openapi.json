@@ -13355,6 +13355,13 @@
             ],
             "title": "Sku Group"
           },
+          "source_snapshot_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Snapshot Ids",
+            "type": "array"
+          },
           "store_group": {
             "anyOf": [
               {

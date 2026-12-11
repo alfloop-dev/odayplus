@@ -175,6 +175,9 @@ else:
         max_price: float | None = None
         horizon: str = "4week"
         prediction_origin_time: str | None = None
+        # Price-input snapshot lineage. Production optimization requires it on
+        # every item; production plan creation rejects items without it.
+        source_snapshot_ids: list[str] = Field(default_factory=list)
 
 
     class PriceOpsPlanPayload(BaseModel):
@@ -584,6 +587,8 @@ else:
                         created_at=_parse_time(body.created_at),
                         created_by=request.state.operator_principal.subject_id,
                     )
+                except PriceOpsMissingSourceLineageError as exc:
+                    raise _missing_source_lineage_error() from exc
                 except PlanAlreadyExistsError as exc:
                     raise HTTPException(status_code=409, detail="plan id already exists") from exc
                 _record_audit(
@@ -1304,6 +1309,11 @@ else:
             ),
             baseline_demand=item.baseline_demand,
             elasticity=estimate,
+            # Blank ids are not lineage; drop them (and duplicates) so the
+            # shared production lineage rule sees only real references.
+            source_snapshot_ids=tuple(dict.fromkeys(
+                snapshot_id.strip() for snapshot_id in item.source_snapshot_ids if snapshot_id.strip()
+            )),
         )
         return plan_item, {
             "store_id": item.store_id,

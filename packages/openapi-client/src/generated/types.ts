@@ -2479,6 +2479,7 @@ export type PriceOpsPlanItemPayload = {
   price_demand_observations?: Record<string, number>[] | null;
   price_ladder_step?: number;
   sku_group?: string | null;
+  source_snapshot_ids?: string[];
   store_group?: string | null;
   store_id: string;
   unit_cost: number;

@@ -65,6 +65,7 @@ from modules.priceops.domain.pricing import (
 from modules.priceops.infrastructure.oss_optimizer import (
     PRICEOPS_OSS_SOLVER_VERSION,
     PriceOpsProductionOptimizer,
+    require_source_lineage,
 )
 from modules.priceops.infrastructure.repositories import InMemoryPriceOpsRepository
 from shared.governance.vocabularies import EvidenceLevel
@@ -177,9 +178,14 @@ class PriceOpsService:
     ) -> PricingPlan:
         if self.production_required and not (created_by and created_by.strip()):
             raise ValueError("production pricing plans require a verified creator")
+        items = tuple(items)
+        if self.production_required:
+            # Fail before persisting: the production optimizer refuses items
+            # without lineage, so such a plan could never be optimized.
+            require_source_lineage(items)
         plan = PricingPlan.create(
             tenant_id=tenant_id,
-            items=tuple(items),
+            items=items,
             correlation_id=correlation_id,
             plan_id=plan_id,
             created_at=created_at,

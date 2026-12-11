@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib.metadata import version
 from typing import Any
@@ -31,6 +32,23 @@ class PriceOpsMissingSourceLineageError(PriceOpsProductionExecutionError):
     """Production price inputs have no traceable snapshot lineage yet."""
 
 
+def require_source_lineage(items: Iterable[PricingPlanItem]) -> None:
+    """Reject production price items that carry no source snapshot lineage.
+
+    One rule for every production entry point: plan creation, batch preflight
+    and the optimizer itself all call this, so a plan that the optimizer
+    would refuse can no longer be persisted first.
+    """
+    missing_lineage = sorted(
+        item.item_id for item in items if not item.source_snapshot_ids
+    )
+    if missing_lineage:
+        raise PriceOpsMissingSourceLineageError(
+            "production PriceOps items require source snapshot lineage: "
+            + ", ".join(missing_lineage)
+        )
+
+
 @dataclass(frozen=True)
 class PriceOpsProductionExecution:
     results: tuple[tuple[PricingPlanItem, OptimizationResult], ...]
@@ -39,14 +57,7 @@ class PriceOpsProductionExecution:
 
 class PriceOpsProductionOptimizer:
     def optimize(self, plan: PricingPlan) -> PriceOpsProductionExecution:
-        missing_lineage = sorted(
-            item.item_id for item in plan.items if not item.source_snapshot_ids
-        )
-        if missing_lineage:
-            raise PriceOpsMissingSourceLineageError(
-                "production PriceOps items require source snapshot lineage: "
-                + ", ".join(missing_lineage)
-            )
+        require_source_lineage(plan.items)
         try:
             import cvxpy as cp
             import optuna
