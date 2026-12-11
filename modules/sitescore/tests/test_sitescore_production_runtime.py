@@ -282,6 +282,13 @@ def test_production_model_row_rejects_half_geocoded_location(
         to_sitescore_model_row(feature)
 
 
+@pytest.mark.parametrize(("observed", "expected"), [(0, 0), (2.0, 2), ("3", 3)])
+def test_model_row_preserves_exact_legacy_counts(observed, expected) -> None:
+    row = to_sitescore_model_row(_feature() | {"prior_90d_cell_transaction_count": observed})
+    assert row["prior_90d_cell_transaction_count"] == expected
+    assert type(row["prior_90d_cell_transaction_count"]) is int
+
+
 def test_production_report_rejects_features_observed_after_prediction_origin() -> None:
     runtime = RecordingRuntime()
     service = SiteScoreReportService(

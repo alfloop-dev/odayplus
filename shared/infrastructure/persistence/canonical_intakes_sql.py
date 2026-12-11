@@ -29,7 +29,7 @@ from modules.listing.domain.models import CandidateSiteDraft
 from shared.audit.backlog import CanonicalAuditBacklog
 from shared.auth import Principal, Role
 from shared.domain.events import DomainEvent
-from shared.domain.models import AddressLocation, CandidateSite, Listing
+from shared.domain.models import AddressLocation, CandidateSite, Listing, normalize_observed_count
 from shared.jobs.queue import JobStatus
 
 # Catalogued payload contracts for the events the shared workflow commands emit.
@@ -341,7 +341,9 @@ def _domain_listing_from_native_rows(
                 val = eff[key]
                 if attr == "feature_snapshot_time":
                     val = _parse_optional_datetime(val)
-                elif attr in {"prior_90d_cell_transaction_count", "prior_90d_cell_store_count", "rent_benchmark_sample_count"}:
+                elif attr in {"prior_90d_cell_transaction_count", "prior_90d_cell_store_count"}:
+                    val = normalize_observed_count(val)
+                elif attr == "rent_benchmark_sample_count":
                     val = int(val)
                 elif attr in {"prior_90d_cell_net_revenue", "rent_benchmark_median", "rent_benchmark_p25", "rent_benchmark_p75"}:
                     val = float(val)

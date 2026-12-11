@@ -8,6 +8,18 @@ from uuid import uuid4
 from shared.governance.vocabularies import EvidenceLevel
 
 
+def normalize_observed_count(value: Any) -> Any:
+    """Normalize exact legacy counts while retaining malformed values for rejection."""
+    if type(value) is float and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    return value
+
+
 @dataclass(frozen=True)
 class Tenant:
     """Group/organization tenant."""

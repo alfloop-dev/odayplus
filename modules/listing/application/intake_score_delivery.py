@@ -24,6 +24,7 @@ from modules.listing.application.intake_score_admission import validate_score_ad
 from modules.listing.application.intake_score_retry_policy import score_retry_policy
 from modules.listing.application.intake_workflow_bootstrap import record_workflow_change
 from modules.sitescore.application.candidate_features import feature_from_candidate
+from modules.sitescore.domain.scoring import SiteScoreFeatureInputError
 from shared.audit.backlog import CanonicalAuditBacklog
 from shared.domain.events import DomainEvent
 from shared.infrastructure.persistence.assisted_listing_intake import _STATE_COLLECTIONS
@@ -974,6 +975,9 @@ class IntakeScoreJobRepository:
         tenant = str(row["tenant_id"])
         CanonicalAuditBacklog(self.engine).require_available(tenant)
         admission = row["payload"].get("admission") or {}
+        failure_code = (row.get("last_error") or {}).get("code")
+        if audit["action"] == "sitescore.failed" and failure_code in SiteScoreFeatureInputError.CODES:
+            audit = {**audit, "reason_code": failure_code}
         self._native_graph().audit_sink.persist(
             {
                 **audit,

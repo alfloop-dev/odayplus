@@ -1366,12 +1366,22 @@ def test_native_sql_job_receipt_and_retry_routes_use_native_score_owner(intake_d
     [
         ("prior_90d_cell_transaction_count", None, "SITESCORE_FEATURES_MISSING"),
         ("feature_snapshot_time", "2000-01-01T00:00:00Z", "SITESCORE_FEATURE_SNAPSHOT_STALE"),
+        pytest.param(
+            "prior_90d_cell_transaction_count", -0.5, "SITESCORE_FEATURES_INVALID", id="invalid_count_fraction"
+        ),
+        pytest.param(
+            "prior_90d_cell_store_count", True, "SITESCORE_FEATURES_INVALID", id="invalid_count_boolean"
+        ),
+        pytest.param(
+            "prior_90d_cell_transaction_count", -1, "SITESCORE_FEATURES_INVALID", id="invalid_count_negative"
+        ),
     ],
 )
 def test_native_worker_records_unusable_input_before_inference(
     intake_db, tmp_path, monkeypatch, feature, value, expected_error,
 ):
     from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from shared.audit.canonical_postgresql import CanonicalPostgresAuditLog
     from tests.integration import test_operator_intake_promotion_postgresql as promotion_fixtures
 
     seed_native_ready_intake = promotion_fixtures._seed_native_ready_intake
@@ -1417,6 +1427,13 @@ def test_native_worker_records_unusable_input_before_inference(
         assert event["site_score_job_id"] == job_id
         assert event["attempt"] == failed["attempt"]
         assert event["error_code"] == expected_error
+        audit, = [
+            row for row in CanonicalPostgresAuditLog(bundle.engine).list_events(TENANT)
+            if row["resource_id"] == job_id and row["action"] == "sitescore.failed"
+        ]
+        assert audit["reason_code"] == expected_error
+        assert audit["correlation_id"] == correlation
+        assert audit["after_value"]["attempt"] == failed["attempt"]
     finally:
         bundle.engine.close()
 
