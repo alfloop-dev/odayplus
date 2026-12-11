@@ -30,13 +30,16 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 
 
-def _socket_dsn(raw: str, instance: str) -> str:
+def _socket_dsn(raw: str, instance: str, *, read_only: bool = False) -> str:
     u = urllib.parse.urlparse(raw)
     user = urllib.parse.quote(urllib.parse.unquote(u.username or ""), safe="")
     pw = urllib.parse.quote(urllib.parse.unquote(u.password or ""), safe="")
     db = (u.path or "/").lstrip("/") or "postgres"
     host = urllib.parse.quote(f"/cloudsql/{instance}", safe="/:")
-    return f"postgresql://{user}:{pw}@/{db}?host={host}"
+    dsn = f"postgresql://{user}:{pw}@/{db}?host={host}"
+    if read_only:
+        dsn += "&options=-c%20default_transaction_read_only%3Don"
+    return dsn
 
 
 def _run(label: str, fn, argv: list[str]) -> tuple[int, str, str]:
@@ -118,9 +121,17 @@ def _cleanup_retired_versions(release) -> int:
     return 0
 
 
-def _print_state(release) -> int:
+def _print_state(
+    release, model: str = "forecastops", versions: tuple[str, ...] = (),
+    *, expected_validations: dict[str, str] | None = None,
+) -> int:
     """Read-only: durable (Postgres) vs remote (MLflow) registry state."""
-    from models.shared_ml.registry import ModelAlias
+    from models.shared_ml.registry import ModelAlias, ModelStage
+
+    spec = release.MODEL_SPECS.get(model)
+    if spec is None:
+        print("RESULT: FAILED (state requires a single known model)", flush=True)
+        return 1
 
     settings = release.ProductionTrainingSettings.from_environment()
     resources = release.build_production_resources(settings)
@@ -128,7 +139,62 @@ def _print_state(release) -> int:
         service = resources.application.service
         repo = service.repository
         registry = service.registry
-        name = "forecast_revenue_interval"
+        name = spec.model_name
+        print(f"REGISTRY model={model} name={name}", flush=True)
+        if versions:
+            # Read each candidate from both stores again. A diagnostic listing can
+            # succeed for an empty registry and cannot confirm a training receipt.
+            for version in versions:
+                durable = repo.get_model_version(name, version)
+                match = registry._find_model_version(name, version)
+                card = repo.get_model_card(name, version)
+                if durable is None or match is None or card is None:
+                    print(f"RESULT: FAILED (missing registration or card for {name}:{version})", flush=True)
+                    return 1
+                validation = repo.get_validation_run(card.validation_run_id)
+                if (
+                    validation is None or not validation.passed
+                    or (validation.model_name, validation.model_version, validation.dataset_snapshot_id)
+                    != (name, version, durable.dataset_snapshot_id)
+                    or (expected_validations is not None and expected_validations[version] != card.validation_run_id)
+                ):
+                    print(f"RESULT: FAILED (missing or mismatched passed validation for {name}:{version})", flush=True)
+                    return 1
+                # MLflow search results can omit aliases. The numeric version read
+                # returns the authoritative aliases and registration status.
+                raw = registry._require_client().get_model_version(name, str(match.version))
+                remote = registry._to_domain(raw)
+                registry.validate_production_model_version(durable)
+                digest = registry._artifact_sha256(durable)
+                lineage_fields = (
+                    "model_id", "artifact_uri", "dataset_snapshot_id", "feature_schema_version",
+                    "label_version", "metrics", "run_id", "git_sha",
+                )
+                same_lineage = all(getattr(durable, field) == getattr(remote, field) for field in lineage_fields)
+                dev_only = (
+                    durable.stage == remote.stage == ModelStage.DEV
+                    and raw.status == "READY" and raw.current_stage == "None"
+                    and not raw.aliases and not durable.aliases
+                )
+                if not (
+                    same_lineage and dev_only
+                    and raw.source == durable.artifact_uri
+                    and raw.tags.get(registry._tag("artifact_sha256")) == digest
+                    and raw.run_id and raw.run_id == raw.tags.get(registry._tag("mlflow_run_id"))
+                    and card.is_complete and card.model_name == name and card.model_version == version
+                    and card.dataset_snapshot_id == durable.dataset_snapshot_id
+                ):
+                    print(f"RESULT: FAILED (candidate lineage or DEV stage differs for {name}:{version})", flush=True)
+                    return 1
+                print("DEV_CANDIDATE", json.dumps({
+                    "model": name, "version": version, "mlflow_version": str(raw.version),
+                    "mlflow_run_id": raw.run_id, "source_run_id": durable.run_id,
+                    "dataset_snapshot_id": durable.dataset_snapshot_id,
+                    "validation_run_id": card.validation_run_id, "artifact_sha256": digest,
+                    "git_sha": durable.git_sha, "metrics": durable.metrics, "stage": durable.stage.value,
+                }, sort_keys=True), flush=True)
+            print(f"RESULT: OK (verified DEV candidates for {name})", flush=True)
+            return 0
         for v in repo.list_model_versions(name):
             mc = dict(v.monitoring_config)
             print("DURABLE", v.version, "stage=", v.stage.value, "approved_by=", bool(v.approved_by),
@@ -318,10 +384,14 @@ def _diagnose(db_url: str) -> int:
 
 
 def main() -> int:
-    os.environ["ODAY_DATABASE_URL"] = _socket_dsn(
-        os.environ["RAW_DB_URL"], os.environ["CLOUD_SQL_INSTANCE"]
-    )
     action = os.environ.get("ACTION", "train").strip() or "train"
+    os.environ["ODAY_DATABASE_URL"] = _socket_dsn(
+        os.environ["RAW_DB_URL"], os.environ["CLOUD_SQL_INSTANCE"],
+        read_only=action in {"inventory", "diagnose", "state"},
+    )
+    if action not in {"diagnose", "train", "state", "install-views", "inventory", "cleanup", "promote"}:
+        print(f"RESULT: FAILED (unknown ACTION {action!r})", flush=True)
+        return 1
     if action == "diagnose":
         return _diagnose(os.environ["ODAY_DATABASE_URL"])
 
@@ -343,48 +413,51 @@ def main() -> int:
 
     from product_ops.modeling import install_views, release
 
-    if os.environ.get("ACTION", "train") == "state":
-        return _print_state(release)
-    if os.environ.get("ACTION", "train") == "cleanup":
+    model = os.environ.get("MODEL", "forecastops").strip() or "forecastops"
+    versions = tuple(v.strip() for v in os.environ.get("MODEL_VERSIONS", "").split(",") if v.strip())
+    if action == "state":
+        return _print_state(release, model, versions)
+    if action == "cleanup":
         rc = _cleanup_retired_versions(release)
         if rc != 0:
             return rc
         return _print_state(release)
-    from shared.governance.model_performance import (
-        MODEL_PERFORMANCE_DRIFT_POLICY_KIND,
-        MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID,
-    )
+    if action in {"train", "promote"}:
+        from shared.governance.model_performance import (
+            MODEL_PERFORMANCE_DRIFT_POLICY_KIND,
+            MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID,
+        )
 
-    # The trainer resolves its platform-wide drift policy in the registry scope
-    # MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID ("canonical deployment tenant").
-    # Dev never provisioned that tenant, so the policy was never seeded. Create
-    # the tenant row only; the migration-installed core.tenants trigger seeds
-    # the canonical v1 policies through workflow.seed_*_policy().
-    import psycopg
+        # The trainer resolves its platform-wide drift policy in the registry scope
+        # MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID ("canonical deployment tenant").
+        # Dev never provisioned that tenant, so the policy was never seeded. Create
+        # the tenant row only; the migration-installed core.tenants trigger seeds
+        # the canonical v1 policies through workflow.seed_*_policy().
+        import psycopg
 
-    with psycopg.connect(os.environ["ODAY_DATABASE_URL"], connect_timeout=30) as conn:
-        created = conn.execute(
-            "INSERT INTO core.tenants (tenant_id, tenant_name) VALUES (%s, %s) "
-            "ON CONFLICT (tenant_id) DO NOTHING RETURNING tenant_id",
-            (MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID, "platform-model-governance"),
-        ).fetchone()
-        in_force = conn.execute(
-            "SELECT count(*) FROM workflow.decision_policies WHERE policy_kind = %s "
-            "AND tenant_id = %s AND effective_to IS NULL",
-            (MODEL_PERFORMANCE_DRIFT_POLICY_KIND, MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID),
-        ).fetchone()[0]
-        conn.commit()
-    print(
-        f"PLATFORM_POLICY tenant_created={bool(created)} drift_policy_in_force={in_force}",
-        flush=True,
-    )
-    if in_force != 1:
-        print("RESULT: FAILED (platform drift policy not seeded by trigger)", flush=True)
-        return 1
+        with psycopg.connect(os.environ["ODAY_DATABASE_URL"], connect_timeout=30) as conn:
+            created = conn.execute(
+                "INSERT INTO core.tenants (tenant_id, tenant_name) VALUES (%s, %s) "
+                "ON CONFLICT (tenant_id) DO NOTHING RETURNING tenant_id",
+                (MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID, "platform-model-governance"),
+            ).fetchone()
+            in_force = conn.execute(
+                "SELECT count(*) FROM workflow.decision_policies WHERE policy_kind = %s "
+                "AND tenant_id = %s AND effective_to IS NULL",
+                (MODEL_PERFORMANCE_DRIFT_POLICY_KIND, MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID),
+            ).fetchone()[0]
+            conn.commit()
+        print(
+            f"PLATFORM_POLICY tenant_created={bool(created)} drift_policy_in_force={in_force}",
+            flush=True,
+        )
+        if in_force != 1:
+            print("RESULT: FAILED (platform drift policy not seeded by trigger)", flush=True)
+            return 1
 
     # The versioned views are already installed in dev (probe 43215309998);
     # only re-verify them read-only unless explicitly asked to install.
-    if os.environ.get("ACTION", "train").strip() == "install-views":
+    if action == "install-views":
         rc_inst, out_inst, err_inst = _run(
             "INSTALL_VIEWS install", install_views.main, ["install"]
         )
@@ -400,7 +473,6 @@ def main() -> int:
         print("RESULT: FAILED (model-ready views not ready)", flush=True)
         return 1
 
-    model = os.environ.get("MODEL", "forecastops").strip() or "forecastops"
     rc, out, err = _run(f"INVENTORY {model}", release.main, ["inventory", "--model", model])
     try:
         inv = json.loads(out)
@@ -409,10 +481,10 @@ def main() -> int:
     except ValueError:
         print(out[:2000], err[-2000:], flush=True)
 
-    if os.environ.get("ACTION", "train") == "inventory":
+    if action == "inventory":
         print("RESULT: OK (inventory only)" if rc == 0 else "RESULT: FAILED (inventory)", flush=True)
         return 0 if rc == 0 else 1
-    if os.environ.get("ACTION", "train") == "promote":
+    if action == "promote":
         return _promote(release)
 
     # Bound training to the date-ordered chunk-loaded stretch: one-batch
@@ -421,10 +493,10 @@ def main() -> int:
     end = os.environ.get("TRAIN_END", "").strip() or datetime.now(UTC).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
-    versions = [v.strip() for v in os.environ.get("MODEL_VERSIONS", "").split(",") if v.strip()]
     if not versions:
         print("RESULT: FAILED (no MODEL_VERSIONS given for training)", flush=True)
         return 1
+    validations = {}
     for version in versions:
         rc, out, err = _run(
             f"TRAIN {model} {version}",
@@ -437,10 +509,16 @@ def main() -> int:
             print(f"RESULT: FAILED (training {version} refused or failed)", flush=True)
             return 1
         result = json.loads(out)
+        validations[version] = result["validation_run_id"]
+        # The trainer returns the domain run ID; the registry read below supplies
+        # the actual MLflow run ID even when the server created a different run.
+        result["source_run_id"] = result.pop("mlflow_run_id")
         print(f"TRAIN result {version}:",
               json.dumps(result, sort_keys=True, default=str)[:8000], flush=True)
-    print(f"RESULT: OK (registered {versions}; NOT promoted)", flush=True)
-    return 0
+    rc = _print_state(release, model, versions, expected_validations=validations)
+    if rc == 0:
+        print(f"RESULT: OK (registered {list(versions)}; NOT promoted)", flush=True)
+    return rc
 
 
 if __name__ == "__main__":
