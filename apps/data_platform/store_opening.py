@@ -411,26 +411,12 @@ class StoreOpeningBackfillEngine:
             ON CONFLICT (run_id) DO NOTHING
         """
 
-        canonical_lineage_sql = (
-            """
-            INSERT INTO canonical_lineage (
+        canonical_lineage_sql = f"""
+            INSERT INTO {lineage_table} (
                 source_snapshot_id, source_kind, source_id, content_sha256,
                 run_id, tenant_id, canonical_table, canonical_id, projected_at
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (source_snapshot_id, canonical_table, canonical_id)
-            DO NOTHING
-            """
-            if is_sqlite
-            else """
-            INSERT INTO data_plane.canonical_lineage (
-                source_snapshot_id, source_kind, source_id, content_sha256,
-                run_id, tenant_id, canonical_table, canonical_id, projected_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (source_snapshot_id, canonical_table, canonical_id)
-            DO UPDATE SET content_sha256 = EXCLUDED.content_sha256, projected_at = CURRENT_TIMESTAMP
-            """
-        )
-
+        """
         intake_lineage_sql = (
             """
             INSERT INTO store_opening_authority_lineage (
@@ -654,8 +640,11 @@ class StoreOpeningBackfillEngine:
                             )
                 elif not dry_run:
                     raise UnauthoritativeStoreOpeningError("Conflicting store opening ingestion run")
-            if not dry_run:
-                cur.executemany(canonical_lineage_sql, canonical_rows)
+            if inserted:
+                # A fresh run owns its immutable lineage. A conflicting key
+                # from a different run aborts the transaction instead of
+                # overwriting that run's digest or projection timestamp.
+                cur.executemany(canonical_lineage_sql, list(dict.fromkeys(canonical_rows)))
             if not dry_run and hasattr(self.db_conn, "commit"):
                 self.db_conn.commit()
         except Exception:

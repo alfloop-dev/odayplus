@@ -319,6 +319,32 @@ def test_completed_snapshot_preserves_its_membership(test_db_conn):
     assert test_db_conn.execute("SELECT count(*) FROM canonical_lineage").fetchone() == (2,)
 
 
+def test_fresh_run_cannot_take_another_runs_projection(test_db_conn):
+    tenant, snapshot, store, prior_run = (uuid.uuid4() for _ in range(4))
+    test_db_conn.execute(
+        "INSERT INTO stores (store_id, tenant_id, store_name) VALUES (?, ?, 'Beta')",
+        (str(store), str(tenant)),
+    )
+    test_db_conn.execute(
+        "INSERT INTO ingestion_runs (run_id, source_database, source_kind, partition_key, status) "
+        "VALUES (?, 'fongniao_prod', 'another_source', ?, 'SUCCEEDED')", (str(prior_run), str(tenant)),
+    )
+    test_db_conn.execute(
+        "INSERT INTO canonical_lineage (source_snapshot_id, source_kind, source_id, content_sha256, "
+        "run_id, tenant_id, canonical_table, canonical_id) "
+        "VALUES (?, 'another_source', 'another_id', 'original', ?, ?, 'core.stores', ?)",
+        (str(snapshot), str(prior_run), str(tenant), str(store)),
+    )
+    test_db_conn.commit()
+    record = {"source_id": "SRC-AUTH-STORE-OPENING", "snapshot_id": str(snapshot),
+              "tenant_id": str(tenant), "store_id": str(store), "opened_on": "2025-10-01"}
+    with pytest.raises(sqlite3.IntegrityError):
+        StoreOpeningBackfillEngine(db_conn=test_db_conn).run_backfill(snapshot, tenant, [record])
+    assert test_db_conn.execute("SELECT content_sha256 FROM canonical_lineage").fetchone() == ("original",)
+    assert test_db_conn.execute("SELECT run_id FROM ingestion_runs").fetchall() == [(str(prior_run),)]
+    assert test_db_conn.execute("SELECT opened_on FROM stores").fetchone() == (None,)
+
+
 def test_same_snapshot_conflict_fails_closed_and_rolls_back(test_db_conn):
     snapshot_id = uuid.uuid4()
     tenant_id = uuid.uuid4()
