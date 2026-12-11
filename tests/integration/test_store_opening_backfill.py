@@ -825,7 +825,11 @@ def test_seed_opening_snapshot_is_immutable_across_expansion(opening_db, monkeyp
             return dict(conn.execute("SELECT source_snapshot_id, content_sha256 FROM intake.source_snapshots"))
 
         add_store(places[0])
+        monkeypatch.setenv("EXPECTED_STORE_COUNT", "2")
         monkeypatch.setenv("MODE", "register-dry-run")
+        with pytest.raises(ValueError, match="expected 2 simulated stores, found 1"):
+            main()
+        monkeypatch.setenv("EXPECTED_STORE_COUNT", "1")
         assert main() == 0
         assert not snapshots()
         assert conn.execute("SELECT count(*) FROM intake.intakes").fetchone() == (0,)
@@ -836,6 +840,7 @@ def test_seed_opening_snapshot_is_immutable_across_expansion(opening_db, monkeyp
         initial = snapshots()
         assert len(initial) == 1
 
+        monkeypatch.setenv("EXPECTED_STORE_COUNT", "2")
         places.append({"_id": f"{merchant}-002", "createdAt": "2026-07-15T00:00:00Z"})
         with pytest.raises(ValueError, match="canonical tenant stores differ"):
             main()

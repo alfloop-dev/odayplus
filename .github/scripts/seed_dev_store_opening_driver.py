@@ -19,7 +19,8 @@ is the owner's simulated-data decision, not a legal or licence approval.
 Registration and backfill share a transaction. Both preview modes roll back.
 
 Env: RAW_DB_URL, ODP_DATA_MONGO_URI, MERCHANT_SOURCE_ID,
-GCP_PROJECT, CLOUD_SQL_INSTANCE, MODE (dry-run|register-dry-run|apply).
+GCP_PROJECT, CLOUD_SQL_INSTANCE, optional EXPECTED_STORE_COUNT,
+MODE (dry-run|register-dry-run|apply).
 No secrets are printed.
 """
 
@@ -139,6 +140,9 @@ def main() -> int:
         })
     print(f"MERCHANT {merchant} tenant={tenant_id} places={len(places)} records={len(records)} "
           f"mode={mode}", flush=True)
+    expected_count = os.environ.get("EXPECTED_STORE_COUNT")
+    if expected_count is not None and len(records) != int(expected_count):
+        raise ValueError(f"expected {expected_count} simulated stores, found {len(records)}")
     if not records:
         print("RESULT: FAILED (no synthetic places found)", flush=True)
         return 1
