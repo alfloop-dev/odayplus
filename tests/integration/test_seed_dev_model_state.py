@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from modules.learninghub import InMemoryLearningHubRepository, MlflowRegistryAdapter
+from modules.learninghub.infrastructure import mlflow_cloud_run_auth
 from product_ops.modeling import install_views, release
 from tests.integration._learninghub_fixtures import model_card, model_version
 
@@ -19,6 +20,12 @@ DRIVER = Path(__file__).resolve().parents[2] / ".github/scripts/seed_dev_forecas
 
 @pytest.fixture
 def invoke(monkeypatch):
+    # The Actions entry point runs once per process and injects these two bindings.
+    # Restore them afterward so adjacent product tests retain their own bindings.
+    monkeypatch.setenv("ODAY_DATABASE_URL", "")
+    monkeypatch.setattr(
+        mlflow_cloud_run_auth, "fetch_id_token", mlflow_cloud_run_auth.fetch_id_token
+    )
     for key, value in {
         "RAW_DB_URL": "postgresql://reader@localhost/dev",
         "CLOUD_SQL_INSTANCE": "dev:region:instance",
