@@ -32,6 +32,7 @@ else:
         NetPlanNotFoundError,
         NetPlanProductionExecutor,
         NetPlanService,
+        NetPlanSolverUnavailableError,
     )
     from modules.netplan.infrastructure import InMemoryNetPlanRepository
     from solver.netplan import ManagementApprovalReceiptVerifier, NetPlanConstraints
@@ -433,9 +434,28 @@ else:
         except NetPlanNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except (NetPlanApprovalError, ValueError) as exc:
+            # Includes NetPlanProductionInputError: the production contract
+            # refused the scenario (lineage, undeclared resource, lease, zone).
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=str(exc),
+            ) from exc
+        except NetPlanSolverUnavailableError as exc:
+            correlation_id = getattr(request.state, "correlation_id", None) or "unknown"
+            logger.error(
+                "NetPlan solver runtime unavailable (scenario_id=%s, correlation_id=%s): %s",
+                scenario_id,
+                correlation_id,
+                exc,
+                exc_info=exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": exc.code,
+                    "message": str(exc),
+                    "correlation_id": correlation_id,
+                },
             ) from exc
         except RuntimeError as exc:
             correlation_id = getattr(request.state, "correlation_id", None) or "unknown"

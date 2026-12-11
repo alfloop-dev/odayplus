@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 from typing import Any
@@ -48,6 +49,58 @@ class NetPlanProductionExecutionError(RuntimeError):
     """Raised when the production OSS solver contract cannot complete."""
 
 
+class NetPlanProductionInputError(NetPlanProductionExecutionError, ValueError):
+    """The scenario is not an input the production contract accepts.
+
+    Missing source lineage, an option that does not declare the resource a cap
+    counts, an unevaluated lease, an opening in no catchment: the caller has to
+    change the scenario, and nothing about the solver runtime is wrong. It is a
+    ``ValueError`` so every caller that already reports input rejection (HTTP
+    422) does so for these too, and a ``NetPlanProductionExecutionError`` so
+    code that catches the production contract's failures still catches it.
+    """
+
+
+class NetPlanSolverUnavailableError(NetPlanProductionExecutionError):
+    """A solver runtime or library the production contract needs is missing."""
+
+    code = "NETPLAN_SOLVER_UNAVAILABLE"
+
+
+def require_production_source_lineage(
+    options_by_entity: Mapping[str, Sequence[ActionOption]],
+) -> list[str]:
+    """Return the scenario's source snapshot ids, refusing options without any.
+
+    The one lineage rule for production NetPlan: scenario creation applies it
+    before persisting and the executor applies it again before solving.
+    """
+    source_snapshot_ids = sorted(
+        {
+            snapshot_id
+            for options in options_by_entity.values()
+            for option in options
+            for snapshot_id in option.source_snapshot_ids
+        }
+    )
+    if not source_snapshot_ids:
+        raise NetPlanProductionInputError(
+            "production NetPlan requires source snapshot lineage"
+        )
+    missing_lineage = sorted(
+        option.entity_id
+        for options in options_by_entity.values()
+        for option in options
+        if not option.source_snapshot_ids
+    )
+    if missing_lineage:
+        raise NetPlanProductionInputError(
+            "production NetPlan options are missing source lineage: "
+            + ", ".join(missing_lineage)
+        )
+    return source_snapshot_ids
+
+
 NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v2"
 
 
@@ -68,41 +121,20 @@ class NetPlanProductionExecutor:
     ) -> NetPlanProductionExecution:
         if alternative_limit < 0:
             raise ValueError("alternative_limit must be non-negative")
-        source_snapshot_ids = sorted(
-            {
-                snapshot_id
-                for options in scenario.options_by_entity.values()
-                for option in options
-                for snapshot_id in option.source_snapshot_ids
-            }
-        )
-        if not source_snapshot_ids:
-            raise NetPlanProductionExecutionError(
-                "production NetPlan requires source snapshot lineage"
-            )
-        missing_lineage = sorted(
-            option.entity_id
-            for options in scenario.options_by_entity.values()
-            for option in options
-            if not option.source_snapshot_ids
-        )
-        if missing_lineage:
-            raise NetPlanProductionExecutionError(
-                "production NetPlan options are missing source lineage: "
-                + ", ".join(missing_lineage)
-            )
+        source_snapshot_ids = require_production_source_lineage(scenario.options_by_entity)
 
         try:
             primary = _solve_ortools_cp_sat(scenario)
-        except Exception as exc:
-            if isinstance(exc, NetPlanProductionExecutionError):
-                raise
-            # Carry the cause's message. An input the model refuses -- an option
-            # with no declared construction cost, an opening in no catchment --
-            # is a rejection, not a solver failure, and reporting it as
-            # "execution failed" sends the reader to look at OR-Tools. ODP-FR-NET-004
+        except NetPlanProductionExecutionError:
+            raise
+        except ValueError as exc:
+            # An input the model refuses -- an option with no declared
+            # construction cost, an opening in no catchment -- is a rejection,
+            # not a solver failure. Carry the cause's message: ODP-FR-NET-004
             # requires the reason for an unusable result to be reported, and a
             # reason reachable only through __cause__ is not reported.
+            raise NetPlanProductionInputError(f"NetPlan input rejected: {exc}") from exc
+        except Exception as exc:
             raise NetPlanProductionExecutionError(
                 f"OR-Tools NetPlan execution failed: {exc}"
             ) from exc
@@ -129,10 +161,18 @@ class NetPlanProductionExecutor:
             ROBUST_FAILED,
             STATUS_UNBOUNDED,
         }:
-            raise NetPlanProductionExecutionError(
-                "CVXPY robust NetPlan failed closed: "
-                + "; ".join(item.message for item in robust.diagnostics)
+            message = "CVXPY robust NetPlan failed closed: " + "; ".join(
+                item.message for item in robust.diagnostics
             )
+            if robust.solver_status == STATUS_SOLVER_UNAVAILABLE:
+                raise NetPlanSolverUnavailableError(message)
+            if (
+                robust.solver_status == ROBUST_FAILED
+                and robust.diagnostics
+                and all(item.code == "INVALID_INPUT" for item in robust.diagnostics)
+            ):
+                raise NetPlanProductionInputError(message)
+            raise NetPlanProductionExecutionError(message)
 
         admissible_frontier_options = tuple(
             EvolutionaryPortfolioOption(
@@ -168,6 +208,10 @@ class NetPlanProductionExecutor:
                     min_selected=len(scenario.options_by_entity),
                     max_selected=len(scenario.options_by_entity),
                 )
+            except ImportError as exc:
+                raise NetPlanSolverUnavailableError(
+                    "pymoo NSGA-II runtime is unavailable"
+                ) from exc
             except Exception as exc:
                 raise NetPlanProductionExecutionError(
                     "pymoo NSGA-II NetPlan frontier failed to execute"
@@ -282,7 +326,7 @@ def _solve_ortools_cp_sat(
     try:
         from ortools.sat.python import cp_model
     except Exception as exc:
-        raise NetPlanProductionExecutionError("OR-Tools CP-SAT runtime is unavailable") from exc
+        raise NetPlanSolverUnavailableError("OR-Tools CP-SAT runtime is unavailable") from exc
     if not scenario.options_by_entity or any(
         not options for options in scenario.options_by_entity.values()
     ):
@@ -632,4 +676,7 @@ __all__ = [
     "NetPlanProductionExecution",
     "NetPlanProductionExecutionError",
     "NetPlanProductionExecutor",
+    "NetPlanProductionInputError",
+    "NetPlanSolverUnavailableError",
+    "require_production_source_lineage",
 ]
