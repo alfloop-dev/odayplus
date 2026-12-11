@@ -1,6 +1,7 @@
 """Dev seed workflow readback against the product LearningHub registry adapter."""
 
 import os
+from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from runpy import run_path
@@ -37,7 +38,9 @@ def invoke(monkeypatch):
 
 
 @pytest.mark.parametrize("model", ["sitescore", "heatzone"])
-@pytest.mark.parametrize("failure", [None, "missing", "digest", "stage", "snapshot", "run"])
+@pytest.mark.parametrize(
+    "failure", [None, "missing", "digest", "stage", "snapshot", "run", "alias", "pending"]
+)
 def test_state_reads_requested_candidate_from_both_registries(
     invoke, monkeypatch, capsys, model, failure
 ):
@@ -60,6 +63,7 @@ def test_state_reads_requested_candidate_from_both_registries(
         name=name,
         version="17",
         current_stage="None",
+        status="READY",
         aliases=[],
         source=candidate.artifact_uri,
         tags=tags,
@@ -73,7 +77,13 @@ def test_state_reads_requested_candidate_from_both_registries(
         raw.current_stage = "Production"
     elif failure == "run":
         raw.run_id = "different-run"
-    client.search_model_versions.return_value = [] if failure == "missing" else [raw]
+    search_result = copy(raw)
+    if failure == "alias":
+        raw.aliases = ["champion"]
+    if failure == "pending":
+        raw.status = "PENDING_REGISTRATION"
+    client.search_model_versions.return_value = [] if failure == "missing" else [search_result]
+    client.get_model_version.return_value = raw
     resources = Mock()
     resources.application.service = SimpleNamespace(repository=repo, registry=registry)
     monkeypatch.setattr(release.ProductionTrainingSettings, "from_environment", Mock())

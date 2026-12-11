@@ -143,11 +143,14 @@ def _print_state(release, model: str = "forecastops", versions: tuple[str, ...] 
             # succeed for an empty registry and cannot confirm a training receipt.
             for version in versions:
                 durable = repo.get_model_version(name, version)
-                raw = registry._find_model_version(name, version)
+                match = registry._find_model_version(name, version)
                 card = repo.get_model_card(name, version)
-                if durable is None or raw is None or card is None:
+                if durable is None or match is None or card is None:
                     print(f"RESULT: FAILED (missing registration or card for {name}:{version})", flush=True)
                     return 1
+                # MLflow search results can omit aliases. The numeric version read
+                # returns the authoritative aliases and registration status.
+                raw = registry._require_client().get_model_version(name, str(match.version))
                 remote = registry._to_domain(raw)
                 registry.validate_production_model_version(durable)
                 digest = registry._artifact_sha256(durable)
@@ -158,7 +161,8 @@ def _print_state(release, model: str = "forecastops", versions: tuple[str, ...] 
                 same_lineage = all(getattr(durable, field) == getattr(remote, field) for field in lineage_fields)
                 dev_only = (
                     durable.stage == remote.stage == ModelStage.DEV
-                    and raw.current_stage == "None" and not raw.aliases and not durable.aliases
+                    and raw.status == "READY" and raw.current_stage == "None"
+                    and not raw.aliases and not durable.aliases
                 )
                 if not (
                     same_lineage and dev_only
@@ -172,7 +176,8 @@ def _print_state(release, model: str = "forecastops", versions: tuple[str, ...] 
                     return 1
                 print("DEV_CANDIDATE", json.dumps({
                     "model": name, "version": version, "mlflow_version": str(raw.version),
-                    "mlflow_run_id": raw.run_id, "dataset_snapshot_id": durable.dataset_snapshot_id,
+                    "mlflow_run_id": raw.run_id, "source_run_id": durable.run_id,
+                    "dataset_snapshot_id": durable.dataset_snapshot_id,
                     "validation_run_id": card.validation_run_id, "artifact_sha256": digest,
                     "git_sha": durable.git_sha, "metrics": durable.metrics, "stage": durable.stage.value,
                 }, sort_keys=True), flush=True)
@@ -491,6 +496,9 @@ def main() -> int:
             print(f"RESULT: FAILED (training {version} refused or failed)", flush=True)
             return 1
         result = json.loads(out)
+        # The trainer returns the domain run ID; the registry read below supplies
+        # the actual MLflow run ID even when the server created a different run.
+        result["source_run_id"] = result.pop("mlflow_run_id")
         print(f"TRAIN result {version}:",
               json.dumps(result, sort_keys=True, default=str)[:8000], flush=True)
     rc = _print_state(release, model, versions)
