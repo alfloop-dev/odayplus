@@ -17,6 +17,7 @@ from modules.priceops import (
     PriceElasticityEstimate,
     PriceOpsProductionExecutionError,
     PriceOpsService,
+    PricingPlan,
     PricingPlanItem,
 )
 
@@ -94,14 +95,24 @@ def test_production_priceops_missing_lineage_has_no_fallback(
     monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
     repository = InMemoryPriceOpsRepository()
     service = PriceOpsService(repository=repository)
-    plan = service.create_plan(
-        tenant_id="tenant-live",
-        items=[_item(snapshots=())],
-        correlation_id="corr-price-live",
-        created_by="synthetic-production-author",
-    )
+    with pytest.raises(PriceOpsProductionExecutionError, match="lineage"):
+        service.create_plan(
+            tenant_id="tenant-live",
+            items=[_item(snapshots=())],
+            correlation_id="corr-price-live",
+            created_by="synthetic-production-author",
+        )
+    assert repository.list_plans() == []
 
-    with pytest.raises(PriceOpsProductionExecutionError):
+    # A plan persisted before creation enforced lineage still fails closed
+    # at optimization instead of falling back to the legacy optimizer.
+    plan = repository.insert_plan(PricingPlan.create(
+        tenant_id="tenant-live",
+        items=(_item(snapshots=()),),
+        correlation_id="corr-price-legacy",
+        created_by="synthetic-production-author",
+    ))
+    with pytest.raises(PriceOpsProductionExecutionError, match="lineage"):
         service.optimize(plan.plan_id)
 
     assert repository.get_optimization(plan.plan_id) is None

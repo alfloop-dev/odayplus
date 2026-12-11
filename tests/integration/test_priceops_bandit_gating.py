@@ -443,15 +443,12 @@ def test_production_required_with_exploration() -> None:
         runtime_mode="production",
     )
 
-    # 1. Without source snapshot lineage, production optimization must fail closed
+    # 1. Without source snapshot lineage, a production plan is refused at
+    #    creation, before it can be persisted and never be optimizable.
     item_no_lineage = _make_item()
-    plan_no_lineage = prod_service.create_plan(
-        tenant_id=TENANT_ID, items=[item_no_lineage], correlation_id="corr-p1", created_by="synthetic-producer"
-    )
-    prod_service.simulate(plan_no_lineage.plan_id)
     with pytest.raises(PriceOpsProductionExecutionError, match="lineage"):
-        prod_service.optimize(
-            plan_no_lineage.plan_id
+        prod_service.create_plan(
+            tenant_id=TENANT_ID, items=[item_no_lineage], correlation_id="corr-p1", created_by="synthetic-producer"
         )
 
     # 2. With lineage, production optimization succeeds and outputs PRICEOPS_OSS_SOLVER_VERSION
