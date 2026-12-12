@@ -544,6 +544,7 @@ export function GovernanceWorkspace({
     if (!current() || verified && !await verified()) return false;
     const snapshot = await fetchGovernanceSnapshot(roleId);
     if (!current() || verified && !await verified()) return false;
+    setLoadedSnapshotContext(snapshotContext);
     setServerAuthority(snapshot?.actionAuthority ?? null);
     if (!snapshot) {
       setApiLoadState(fixturesAllowed ? "fixture" : "error");
@@ -601,7 +602,6 @@ export function GovernanceWorkspace({
         : apiApprovals[0]?.id ?? ""),
     );
     setApiActive(true);
-    setLoadedSnapshotContext(snapshotContext);
     if (inspection === "seed") {
       setApiLoadState(fixturesAllowed ? "fixture" : "seed");
     } else {
@@ -650,10 +650,11 @@ export function GovernanceWorkspace({
   // retain their established deep links and full navigation once entered.
   const visibleTabs = ["approvals", "decisions", "audit"].includes(activeTab) ? tabs.slice(0, 3) : tabs;
   const pendingCount = localApprovals.filter((approval) => approval.status === "pending").length;
+  const currentSnapshotSettled = loadedSnapshotContext === snapshotContext;
   const decisionAuthority = resolveGovernanceDecisionAuthority({
     callerAllows: callerAllowsDecision,
-    fixturesAllowed,
-    serverAuthority,
+    fixturesAllowed: fixturesAllowed && currentSnapshotSettled,
+    serverAuthority: currentSnapshotSettled ? serverAuthority : null,
   });
   const canDecide = decisionAuthority.canDecide;
   const sortedApprovals = useMemo(
@@ -867,7 +868,7 @@ export function GovernanceWorkspace({
     ].filter((value): value is string => Boolean(value));
 
   const handleExport = async () => {
-    if (unavailable || exportBusyRef.current) return;
+    if (unavailable || !decisionAuthority.canExport || exportBusyRef.current) return;
     exportBusyRef.current = true;
     setEvdRunning(true);
     setEvdResult(null);

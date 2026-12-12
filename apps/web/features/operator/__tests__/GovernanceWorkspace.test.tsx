@@ -325,6 +325,53 @@ describe("GovernanceWorkspace high-risk failures", () => {
     expect(onDecisionConfirmed).not.toHaveBeenCalled();
   });
 
+  it.each(["online", "offline", "read-only"] as const)("waits for the first snapshot before choosing an export owner (%s)", async (connection) => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    let resolveSnapshot!: (response: Response) => void;
+    const firstSnapshot = new Promise<Response>((resolve) => { resolveSnapshot = resolve; });
+    let exported = false;
+    const serverAudit = { ...snapshot.auditRows[0], id: "AUD-EXPORT", action: "Export Evidence Package", correlationId: "server-export-correlation" };
+    const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/snapshot")) {
+        if (exported) return Response.json({ ...decidingSnapshot, auditRows: [serverAudit] });
+        const response = await firstSnapshot;
+        if (connection === "offline") throw new TypeError("Offline test transport");
+        return response;
+      }
+      if (String(input).endsWith("/evidence-package") && init?.method === "POST") {
+        exported = true;
+        const scope = JSON.parse(init.body as string);
+        return Response.json({ package: { id: "EVD-API", file: "EVD-API.pdf", size: "1 MB", format: scope.format,
+          scope, range: scope.dateFrom + " – " + scope.dateTo, generatedAt: "2026-07-24 12:00",
+          correlationId: serverAudit.correlationId, retentionPolicy: "7 days" } });
+      }
+      throw new Error("Unexpected governance request");
+    });
+    stubAuthenticatedFetch(transport);
+    render(<GovernanceWorkspace roleId="ops-lead"
+      viewState={readGovernanceViewState(new URLSearchParams("ws=govern&tab=evidencePackage"))} />);
+    const button = screen.getByTestId("governance-export-button");
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(screen.queryByTestId("evidence-package-result")).not.toBeInTheDocument();
+    await act(async () => resolveSnapshot(Response.json(connection === "read-only" ? readAdminSnapshot : decidingSnapshot)));
+    if (connection === "read-only") {
+      expect(button).toBeDisabled();
+      expect(screen.getByTestId("governance-export-readonly")).toHaveTextContent("此帳號的伺服器授權不含");
+      expect(transport.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+      return;
+    }
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    const result = await screen.findByTestId("evidence-package-result");
+    expect(result).toHaveTextContent(connection === "online" ? "EVD-API.pdf" : "EVD-2026-0705-");
+    fireEvent.click(screen.getByTestId("governance-tab-audit"));
+    const audit = screen.getByRole("region", { name: "Audit Trail" });
+    await waitFor(() => expect(audit).toHaveTextContent("Export Evidence Package"));
+    expect(audit).toHaveTextContent(connection === "online" ? serverAudit.correlationId : "離線");
+    expect(transport.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(connection === "online" ? 1 : 0);
+  });
+
   it("retains export scope/key after failure and creates no local package", async () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
     let settle!: (value: Response) => void;

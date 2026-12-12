@@ -187,6 +187,15 @@ test("Govern approval return is blocked without a sufficient reason", async ({
   await page
     .getByRole("button", { name: "Approve SiteScore override" })
     .click();
+  const detail = page.getByRole("article", { name: "Approval detail" });
+  const moduleRight = await detail.getByText("Network", { exact: true })
+    .evaluate(badge => badge.getBoundingClientRect().right);
+  const riskLeft = await detail.getByText(/^風險\s/)
+    .evaluate(badge => badge.getBoundingClientRect().left);
+  expect(riskLeft - moduleRight).toBeCloseTo(8, 0);
+  const statusInset = await detail.getByText("待核准", { exact: true }).evaluate(badge =>
+    badge.parentElement!.getBoundingClientRect().right - badge.getBoundingClientRect().right);
+  expect(statusInset).toBeCloseTo(0, 0);
   await page.locator("#governance-reason").fill("Too short");
   await page.getByRole("button", { name: "駁回", exact: true }).click();
   await expect(page.getByText("退回或駁回理由需至少 10 個字")).toBeVisible();

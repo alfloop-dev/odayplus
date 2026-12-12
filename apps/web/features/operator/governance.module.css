@@ -257,7 +257,6 @@
 .detailHeader {
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
   gap: 12px;
 }
 
@@ -1617,7 +1616,7 @@
 .approvalGrid .detailHeader .approvalId { font-size: 11px; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .approvalGrid .detailHeader .badge,
 .approvalGrid .detailHeader .moduleBadge { padding: 2px 9px; font-size: 10.5px; }
-.approvalGrid .detailHeader > .badge { margin-left: auto; }
+.approvalGrid .detailHeader > .badge:last-child { margin-left: auto; }
 .approvalGrid .detailTitle { margin: 8px 0 0; }
 .approvalGrid .detailMeta { margin-top: 12px; }
 .approvalGrid .detailMeta dd { white-space: normal; overflow: visible; overflow-wrap: anywhere; }

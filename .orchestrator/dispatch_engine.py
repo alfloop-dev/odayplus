@@ -2374,27 +2374,23 @@ def reassign_unavailable_reviewers(
         claimed_agent = str(task.get(claimed_field) or "").strip()
         if not claimed_agent or is_human_gate_agent(claimed_agent):
             continue
+        auto_block_reason = agent_auto_dispatch_block_reason(
+            config,
+            state,
+            normalize_agent_id(claimed_agent),
+            provider_report,
+        )
+        # Occupancy delays dispatch for either role; it is not a durable
+        # assignment fault. Reviewer independence is still checked separately.
+        claimed_block_reason = (
+            auto_block_reason
+            if not auto_dispatch_block_is_temporary_capacity(auto_block_reason)
+            else None
+        )
         if claimed_role == "owner":
-            claimed_id = normalize_agent_id(claimed_agent)
-            auto_block_reason = agent_auto_dispatch_block_reason(
-                config,
-                state,
-                claimed_id,
-                provider_report,
-            )
-            if auto_block_reason and not auto_dispatch_block_is_temporary_capacity(auto_block_reason):
-                claimed_block_reason = auto_block_reason
-            else:
-                claimed_block_reason = None
             reviewer_same_pool = False
             source_block_reason = None
         else:
-            claimed_block_reason = agent_auto_dispatch_block_reason(
-                config,
-                state,
-                normalize_agent_id(claimed_agent),
-                provider_report,
-            )
             source_block_reason = review_source_block_reason(config, task, claimed_agent)
             reviewer_same_pool = bool(
                 counterpart
