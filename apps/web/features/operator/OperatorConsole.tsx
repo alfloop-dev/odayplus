@@ -392,10 +392,8 @@ export function OperatorConsole({
   const [confirmedTaskCount, setConfirmedTaskCount] = useState<number | null>(null);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [taskCenterLoadState, setTaskCenterLoadState] = useState<TaskCenterLoadState>("idle");
-  const [taskCenterSource, setTaskCenterSource] = useState<TaskCenterSource>(
-    fixturesAllowed ? "fixture" : "api",
-  );
-  const [liveTasks, setLiveTasks] = useState<OperatorTask[]>(fixturesAllowed ? taskCenterFixtures : []);
+  const [taskCenterSource, setTaskCenterSource] = useState<TaskCenterSource>("api");
+  const [liveTasks, setLiveTasks] = useState<OperatorTask[]>([]);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [commandQuery, setCommandQuery] = useState("");
   const [activeCommandIndex, setActiveCommandIndex] = useState(0);
@@ -416,9 +414,7 @@ export function OperatorConsole({
   const [shellEnvelope, setShellEnvelope] = useState<OperatorShellEnvelope>(() =>
     normalizeShellEnvelope(undefined, { allowFixtureFallback: fixturesAllowed }),
   );
-  const [shellDataStatus, setShellDataStatus] = useState<OperatorDataAvailability>(
-    fixturesAllowed ? "fixture" : "loading",
-  );
+  const [shellDataStatus, setShellDataStatus] = useState<OperatorDataAvailability>("loading");
   const [shellLoadFailure, setShellLoadFailure] = useState<OperatorLoadFailure | null>(null);
   const [shellWarmingUp, setShellWarmingUp] = useState(false);
   const [shellReloadToken, setShellReloadToken] = useState(0);
@@ -836,14 +832,17 @@ export function OperatorConsole({
           bootstrapAccount.current = subject;
           setBootstrapAuthMode("authenticated"); setShellDataStatus("loading"); clearAuthenticatedRows();
         } else {
-          // Local issue examples are not a production shell dependency. Use
-          // only the original anonymous fixture premise, and re-pin it after
-          // the deferred import before exposing those same existing rows.
+          // Local examples are not a production shell dependency. Use only
+          // the original anonymous fixture premise, and re-pin it after the
+          // deferred import before exposing rows to workspaces or shell tools.
           if (fixturesAllowed) {
             const { ISSUE_FIXTURES } = await import("./issueFixtures");
             await pinAccount(subject);
             if (!current()) throw accountChanged;
             setLiveIssues(ISSUE_FIXTURES);
+            setLiveTasks(taskCenterFixtures);
+            setTaskCenterSource("fixture");
+            setShellDataStatus((status) => status === "loading" ? "fixture" : status);
           }
           setBootstrapAuthMode("fixture");
         }
