@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { downloadCanonicalEvidence } from "../../../../features/operator/governance/canonicalEvidenceApi";
 import { resolveGoogleMetadataIdentityToken } from "../cloudRunIdentity";
 import { localJwtExpiresAt, mintLocalJwt } from "../localAuth";
 import { buildUpstreamHeaders, proxyApiRequest } from "../proxy";
@@ -578,6 +579,45 @@ describe("retained AVM integrity through the actual production response proxy", 
     expect(actualBytes).toEqual(bytes);
     expect(createHash("sha256").update(actualBytes).digest("hex")).toBe(response.headers.get("x-content-sha256"));
   });
+});
+
+it.each([
+  ["pdf", true], ["pdf", false], ["csv", true], ["csv", false],
+] as const)("validates the Governance %s download through the BFF (matching digest: %s)", async (format, matches) => {
+  vi.stubEnv("ODP_WEB_SESSION_SECRET", SECRET);
+  const path = "/api/v1/audit/evidence/exports/test-retained-export/download";
+  const request = new NextRequest(`https://web.example${path}?format=${format}`);
+  request.cookies.set(webSessionCookieName, await productionSessionCookie());
+  const bytes = new TextEncoder().encode(format === "pdf" ? "%PDF-test" : "PK\u0003\u0004test");
+  const { createHash } = await import("node:crypto");
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const media = format === "pdf" ? "application/pdf" : "application/zip";
+  const upstream = vi.fn(async (url: URL, init?: RequestInit) => {
+    expect(url.pathname + url.search).toBe(`${path}?format=${format}`);
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer real-access-token");
+    return new Response(bytes, { headers: {
+      "content-type": media, "x-artifact-sha256": matches ? digest : "0".repeat(64),
+      "x-internal-debug": "private-upstream-information",
+    } });
+  });
+  vi.stubGlobal("fetch", upstream);
+  const response = await proxyApiRequest(request, path, {
+    NODE_ENV: "production", ODP_API_BASE_URL: "https://api.internal.example",
+    ODP_API_SERVICE_AUDIENCE: "https://api.internal.example",
+  }, { resolveServiceIdentityToken: async () => "trusted-service-token" });
+  expect(upstream).toHaveBeenCalledOnce();
+  expect(response.headers.get("x-internal-debug")).toBeNull();
+  expect(response.headers.get("x-artifact-sha256")).toBe(matches ? digest : "0".repeat(64));
+
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+  const download = downloadCanonicalEvidence("test-retained-export", format);
+  if (matches) {
+    const { blob, filename } = await download;
+    expect(filename).toBe(`audit-evidence.${format === "pdf" ? "pdf" : "zip"}`);
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes);
+  } else {
+    await expect(download).rejects.toThrow("正式證據來源尚未完整驗證");
+  }
 });
 
 

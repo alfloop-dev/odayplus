@@ -175,6 +175,9 @@ else:
         max_price: float | None = None
         horizon: str = "4week"
         prediction_origin_time: str | None = None
+        # Price-input snapshot lineage. Production optimization requires it on
+        # every item; production plan creation rejects items without it.
+        source_snapshot_ids: list[str] = Field(default_factory=list)
 
 
     class PriceOpsPlanPayload(BaseModel):
@@ -575,6 +578,8 @@ else:
                         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
                     ) from exc
                 bindings = [binding for _item, binding in resolved]
+                if production_required:
+                    _require_source_lineage(plan_item for plan_item, _binding in resolved)
                 try:
                     plan = service.create_plan(
                         tenant_id=body.tenant_id,
@@ -606,7 +611,7 @@ else:
                 key=effective_key,
                 scope="priceops:create_plan",
                 payload={"verified_actor": request.state.operator_principal.subject_id,
-                         "body": body.model_dump(mode="json")},
+                         "body": _creation_command_body(body)},
                 operation=_execute,
             )
 
@@ -647,6 +652,11 @@ else:
                     raise HTTPException(
                         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
                     ) from exc
+                if production_required:
+                    # Every plan of the batch, before any plan is created.
+                    _require_source_lineage(
+                        item for plan_request in plan_requests for item in plan_request.items
+                    )
                 try:
                     result = run_priceops_optimizer_batch(
                         requests=plan_requests,
@@ -685,7 +695,7 @@ else:
                 key=effective_key,
                 scope="priceops:create_optimizer_job",
                 payload={"verified_actor": request.state.operator_principal.subject_id,
-                         "body": body.model_dump(mode="json")},
+                         "body": _creation_command_body(body)},
                 operation=_execute,
             )
 
@@ -1249,7 +1259,7 @@ else:
                 active_store, tenant_id=active_tid, correlation_id=request.state.correlation_id,
                 key=idempotency_key, scope="priceops:exploration_preview",
                 payload={"verified_actor": request.state.operator_principal.subject_id,
-                         "body": body.model_dump(mode="json")}, operation=_execute,
+                         "body": _creation_command_body(body)}, operation=_execute,
             )
 
         @router.get("/plans/{plan_id}/activation-receipt", dependencies=[Depends(require_plan_permission(Action.VIEW))])
@@ -1304,6 +1314,11 @@ else:
             ),
             baseline_demand=item.baseline_demand,
             elasticity=estimate,
+            # Blank ids are not lineage; drop them (and duplicates) so the
+            # shared production lineage rule sees only real references.
+            source_snapshot_ids=tuple(dict.fromkeys(
+                snapshot_id.strip() for snapshot_id in item.source_snapshot_ids if snapshot_id.strip()
+            )),
         )
         return plan_item, {
             "store_id": item.store_id,
@@ -1358,6 +1373,20 @@ else:
             code=ErrorCode.IDEMPOTENCY_CONFLICT,
             next_action="Use a new Idempotency-Key, or resend the original request body.",
         )
+
+    def _creation_command_body(
+        body: PriceOpsPlanPayload | PriceOpsOptimizerJobPayload | PriceOpsExplorationCandidatesPayload,
+    ) -> dict[str, Any]:
+        payload = body.model_dump(mode="json")
+        # Empty lineage had no field in pre-lineage command fingerprints. Keep
+        # all other defaults and non-empty source ids (and the caller's actor
+        # envelope) in the comparison; exclude_unset would change old defaults.
+        plans = payload["plans"] if isinstance(body, PriceOpsOptimizerJobPayload) else [payload]
+        for plan in plans:
+            for item in plan["items"]:
+                if not item["source_snapshot_ids"]:
+                    item.pop("source_snapshot_ids")
+        return payload
 
     def _guard_creation(
         command_store: TenantScopedCommandReceiptStore,
@@ -1580,6 +1609,15 @@ else:
         except CommandReceiptPersistenceError as exc:
             raise _persistence_error(exc) from exc
         return apply_replay_marker(outcome.value, replayed=outcome.replayed)
+
+    def _require_source_lineage(items: Any) -> None:
+        """Reject production creation before persisting a plan that can never optimize.
+
+        Mirrors the precondition of PriceOpsProductionOptimizer.optimize, which
+        stays the authoritative check for plans already stored without lineage.
+        """
+        if any(not item.source_snapshot_ids for item in items):
+            raise _missing_source_lineage_error()
 
     def _missing_source_lineage_error() -> ApiError:
         return ApiError(
