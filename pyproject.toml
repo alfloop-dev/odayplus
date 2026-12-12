@@ -73,7 +73,7 @@ dev = [
 # wheel, so no [build-system] is declared. Add one if you later package it.
 
 # Packaging-only build; upstream runtime and simplejson implementation unchanged.
-# Provenance, reproducible rebuild and retirement policy: infra/vendor/dlt/rebuild.py.
+# Provenance, reproducible rebuild and retirement: delivery_toolchain/security/rebuild_dlt.py.
 [tool.uv.sources]
 dlt = { path = "infra/vendor/dlt/dlt-1.31.0-1oday1-py3-none-any.whl" }
 

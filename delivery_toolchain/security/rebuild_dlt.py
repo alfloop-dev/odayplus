@@ -9,7 +9,7 @@
 # ///
 """Rebuild/check the Apache-2.0 dlt packaging-only build; never used at runtime.
 
-Run: TMPDIR=<scratch> uv run --script infra/vendor/dlt/rebuild.py --work-dir <scratch>
+Run: TMPDIR=<scratch> uv run --script delivery_toolchain/security/rebuild_dlt.py --work-dir <scratch>
 Downloads only the two hash-pinned official PyPI release files, verifies before
 unpacking, builds twice and checks every member against the official wheel.
 By default also checks the bundled wheel; --output PATH writes the verified build.
@@ -171,7 +171,7 @@ def main() -> None:
         if args.output:
             shutil.copyfile(outputs[0], args.output)
         else:
-            check_wheel(reference, Path(__file__).with_name(WHEEL_NAME))
+            check_wheel(reference, Path(__file__).resolve().parents[2] / "infra/vendor/dlt" / WHEEL_NAME)
         print(f"PASS: two reproducible builds; 613 identical runtime files; SHA256 {OUTPUT_SHA}")
 
 
