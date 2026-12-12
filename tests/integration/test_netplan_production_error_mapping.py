@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import sys
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,12 +23,11 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from apps.api.app.routes.netplan import create_netplan_router
+from models.shared_ml.oss_capabilities import OssCapabilityStatus
 from modules.netplan.application import NetPlanProductionExecutor
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
-
-pytest.importorskip("ortools", reason="the production solver needs OR-Tools CP-SAT")
 
 TENANT = "netplan-error-mapping-tenant"
 
@@ -196,6 +196,52 @@ class TestSolveMapsInputRejectionAndUnavailability:
         assert "OR-Tools CP-SAT runtime is unavailable" in detail["message"]
         assert detail["correlation_id"] == "corr-solve"
         assert api.repository.get_solve(created.json()["scenario_id"]) is None
+
+    def test_legacy_scenario_without_lineage_is_422_at_solve(self, api) -> None:
+        created = _create(api, stores=[_store("store-a")])
+        assert created.status_code == 201, created.text
+        scenario_id = created.json()["scenario_id"]
+        scenario = api.repository.get_scenario(scenario_id)
+        api.repository.save_scenario(replace(
+            scenario,
+            options_by_entity={
+                entity: tuple(replace(option, source_snapshot_ids=()) for option in options)
+                for entity, options in scenario.options_by_entity.items()
+            },
+        ))
+
+        response = _solve(api, scenario_id)
+
+        assert response.status_code == 422, response.text
+        assert "source snapshot lineage" in response.json()["detail"]
+        assert api.repository.get_solve(scenario_id) is None
+
+    @pytest.mark.parametrize("runtime", ["cvxpy", "mip", "pymoo-import", "pymoo-capability"])
+    def test_other_missing_solver_runtimes_are_503(self, api, monkeypatch, runtime) -> None:
+        created = _create(api, stores=[_store("store-a")])
+        assert created.status_code == 201, created.text
+        scenario_id = created.json()["scenario_id"]
+        if runtime == "cvxpy":
+            monkeypatch.setitem(sys.modules, "cvxpy", None)
+        elif runtime == "mip":
+            monkeypatch.setattr("solver.netplan.robust._select_mip_solver", lambda *_args: None)
+        elif runtime == "pymoo-import":
+            monkeypatch.setattr("solver.evolutionary.pareto.require_oss_capability", lambda *_args: None)
+            monkeypatch.setitem(sys.modules, "pymoo.algorithms.moo.nsga2", None)
+        else:
+            # Exercise the existing capability guard, not an artificial
+            # ImportError: missing pymoo normally fails before its import.
+            monkeypatch.setattr(
+                "models.shared_ml.oss_capabilities.inspect_oss_capability",
+                lambda capability: OssCapabilityStatus(capability, False, {"pymoo": None}),
+            )
+
+        response = _solve(api, scenario_id)
+
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
+        assert response.json()["detail"]["correlation_id"] == "corr-solve"
+        assert api.repository.get_solve(scenario_id) is None
 
     def test_unexpected_executor_failure_stays_500_with_correlation(self, api, monkeypatch) -> None:
         created = _create(api, stores=[_store("store-a")])

@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from importlib.metadata import version
 from typing import Any
 
+from models.shared_ml.oss_capabilities import OssCapabilityUnavailable
 from modules.netplan.domain.planning import NetPlanScenario, build_scenario_options
 from solver.evolutionary.pareto import (
     EvolutionaryPortfolioOption,
@@ -230,7 +231,7 @@ class NetPlanProductionExecutor:
                     min_selected=len(scenario.options_by_entity),
                     max_selected=len(scenario.options_by_entity),
                 )
-            except ImportError as exc:
+            except (ImportError, OssCapabilityUnavailable) as exc:
                 raise NetPlanSolverUnavailableError(
                     "pymoo NSGA-II runtime is unavailable"
                 ) from exc
@@ -347,7 +348,7 @@ def _solve_ortools_cp_sat(
 ) -> NetworkPlanSolveResult:
     try:
         from ortools.sat.python import cp_model
-    except Exception as exc:
+    except ImportError as exc:
         raise NetPlanSolverUnavailableError("OR-Tools CP-SAT runtime is unavailable") from exc
     if not scenario.options_by_entity or any(
         not options for options in scenario.options_by_entity.values()
