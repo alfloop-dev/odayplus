@@ -92,8 +92,9 @@ def registry_refused() -> Any:
     )
 
 
-def api_routes(**overrides: Any) -> dict[str, Any]:
+def api_routes(*, tenant_id: str = base.WORKER_TENANT, **overrides: Any) -> dict[str, Any]:
     return base.disabled_routes(
+        tenant_id=tenant_id,
         **{
             "anon GET /readiness": base.response(200, missing_model_readiness()),
             "GET /api/v1/learninghub/models": registry_refused(),
