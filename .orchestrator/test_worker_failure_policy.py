@@ -422,6 +422,113 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
             datetime(2027, 1, 2, tzinfo=UTC),
         )
 
+    def test_claude_weekly_limit_poll_fences_only_its_account_with_capped_probe(self) -> None:
+        banner = "You've hit your weekly limit · resets Dec 14, 12pm (UTC)"
+        result = {
+            "type": "result", "is_error": True, "api_error_origin": "first_party",
+            "api_error_status": 429, "api_error": "usage_limit_reached", "result": banner,
+        }
+        now = datetime(2026, 12, 11, 23, 45, 23, tzinfo=UTC)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        for provider, pool_id in (("claude", "claude_main"), ("claude2", "claude_lupin")):
+            with self.subTest(provider=provider):
+                tmpdir, worker = self._make_worker_log(json.dumps(result))
+                self.addCleanup(tmpdir.cleanup)
+                worker.update(provider=provider, agent_id=provider, mode="claude_cli",
+                              status="running", runner_status="failed", exit_code=1)
+                config = {
+                    **self.config,
+                    "providers": {name: {"delivery_mode": "claude_cli"} for name in ("claude", "claude2")},
+                    "agents": {
+                        "claude": {"provider": "claude", "account_pool": "claude_main"},
+                        "claude2": {"provider": "claude2", "account_pool": "claude_lupin"},
+                    },
+                    "account_pools": {
+                        "claude_main": {"enabled": True, "max_concurrent": 5},
+                        "claude_lupin": {"enabled": True, "max_concurrent": 2},
+                    },
+                    "provider_guardrails": {**self.config["provider_guardrails"],
+                                            "quota_terminal_hint_max_seconds": 3600},
+                }
+                state = {"workers": {worker["run_id"]: worker}}
+                task = {"id": worker["task_id"], "owner": provider, "status": "in_progress"}
+                # Exercise the production poll branch. Only external I/O and
+                # actor reassignment are mocked; detection, streak accounting,
+                # retry decision, pause writer and pool admission remain real.
+                with (
+                    mock.patch.object(supervisor, "load_approval_state", return_value={}),
+                    mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
+                    mock.patch.object(supervisor, "pid_is_alive", return_value=False),
+                    mock.patch.object(supervisor, "preserve_dead_worker_worktree"),
+                    mock.patch.object(supervisor, "observe_worker_worktree_activity", return_value=False),
+                    mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+                    mock.patch.object(supervisor, "utc_now", return_value=now.isoformat()),
+                    mock.patch.object(supervisor, "datetime", Clock),
+                    mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None) as reassign,
+                    mock.patch.object(supervisor, "maybe_trigger_retry_or_fallback") as retry,
+                ):
+                    self.assertTrue(supervisor.poll_workers(config, state, provider_report={}))
+                    retry.assert_not_called()
+                    self.assertTrue(reassign.call_args.kwargs["force"])
+                    self.assertEqual(worker["status"], "failed")
+                    self.assertEqual(worker_failure_policy.record_task_failure_streak(
+                        state, worker, banner, failure_kind="quota_terminal"), 0)
+                    pause = supervisor.current_provider_dispatch_pause(state, provider, config)
+                    self.assertEqual(pause["failure_kind"], "quota_terminal")
+                    self.assertEqual(pause["hint_blocked_until"], "2026-12-14T12:00:00Z")
+                    self.assertTrue(pause["hint_capped"])
+                    self.assertEqual(pause["blocked_until"], "2026-12-12T00:45:23Z")
+                    self.assertEqual(state["account_pool_runtime"][pool_id]["next_probe_at"], pause["blocked_until"])
+                    self.assertEqual(supervisor.account_pool_effective_concurrency(config, state, provider), 0)
+                    other = "claude2" if provider == "claude" else "claude"
+                    self.assertFalse(supervisor.provider_dispatch_paused(config, state, other))
+                    self.assertGreater(supervisor.account_pool_effective_concurrency(config, state, other), 0)
+
+    def test_claude_weekly_limit_preserves_capacity_and_log_authority(self) -> None:
+        banner = "You've hit your weekly limit · resets Dec 14, 12pm (UTC)"
+        quota_result = {
+            "type": "result", "is_error": True, "api_error_origin": "first_party",
+            "api_error_status": 429, "api_error": "usage_limit_reached", "result": banner,
+        }
+        for text, updates, expected_kind in (
+            (json.dumps({"type": "assistant", "error": "rate_limit", "api_error_status": 429}) + "\n"
+             + json.dumps({**quota_result, "api_error": "rate_limit_error", "result": "Status: 429"}), {}, "capacity_retryable"),
+            ("Status: 429\n", {}, "capacity_retryable"),
+            (json.dumps({"type": "user", "message": {"role": "user", "content": [quota_result]}}), {}, "terminal"),
+            ("Exited 1 in 0.1s:\n" + json.dumps(quota_result), {}, "terminal"),
+            (json.dumps({**quota_result, "event_id": "quoted-fixture"}), {}, "terminal"),
+            (json.dumps(quota_result), {"runner_signal": 15}, "terminal"),
+            ("AssertionError: expected " + banner + " to be hidden", {}, "terminal"),
+        ):
+            with self.subTest(text=text, updates=updates):
+                tmpdir, worker = self._make_worker_log(text)
+                self.addCleanup(tmpdir.cleanup)
+                worker.update(provider="claude", runner_status="failed", exit_code=1, **updates)
+                reason = supervisor.detect_worker_failure(worker)
+                failure = supervisor.classify_worker_failure(self.config, worker, reason)
+                self.assertEqual(failure["kind"], expected_kind)
+                self.assertEqual(failure["transient"], expected_kind == "capacity_retryable")
+
+    def test_quota_dated_resets_preserve_session_codex_and_stale_hints(self) -> None:
+        now = datetime(2026, 12, 11, 23, tzinfo=UTC)
+        for reason, base, expected in (
+            ("You've hit your session limit · resets 5pm (UTC)", now, datetime(2026, 12, 12, 17, tzinfo=UTC)),
+            ("Try again at Dec 14, 2026 12pm UTC", now, datetime(2026, 12, 14, 12, tzinfo=UTC)),
+            ("resets Dec 14, 12pm (UTC)", now, datetime(2026, 12, 14, 12, tzinfo=UTC)),
+            ("resets Dec 14, 12am (Asia/Taipei)", now, datetime(2026, 12, 13, 16, tzinfo=UTC)),
+            ("resets Dec 31, 12pm (UTC)", datetime(2027, 1, 1, tzinfo=UTC), datetime(2026, 12, 31, 12, tzinfo=UTC)),
+            ("resets Dec 10, 12pm (UTC)", now, datetime(2026, 12, 10, 12, tzinfo=UTC)),
+            ("resets Dec 32, 12pm (UTC)", now, None),
+            ("resets Dec 14, 25:00 (UTC)", now, None),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(supervisor.parse_quota_retry_hint(reason, now=base), expected)
+
     def test_real_copilot_no_quota_classified_as_quota_terminal(self) -> None:
         """Real Copilot no quota error must classify as quota_terminal."""
         worker = {"provider": "copilot"}
