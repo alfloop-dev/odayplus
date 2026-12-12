@@ -5211,6 +5211,7 @@ class StagingLiveE2EGateTests(unittest.TestCase):
         readiness = self.fx.missing_model_readiness(profile)
         readiness["details"]["deploymentMode"] = "staging"
         return self.fx.api_routes(
+            tenant_id=self.outputs["staging_tenant_id"],
             **{"anon GET /readiness": self.fx.base.response(200, readiness), **overrides}
         )
 
@@ -5915,7 +5916,10 @@ class StagingLiveE2EGateTests(unittest.TestCase):
         readiness = self.fx.missing_model_readiness("core-ops")
         readiness["details"]["deploymentMode"] = "staging"
         readiness["details"]["persistence"]["reachable"] = False
-        return self.fx.api_routes(**{"anon GET /readiness": self.fx.base.response(200, readiness)})
+        return self.fx.api_routes(
+            tenant_id=self.outputs["staging_tenant_id"],
+            **{"anon GET /readiness": self.fx.base.response(200, readiness)},
+        )
 
     def test_a_profile_staging_may_not_serve_never_reaches_the_gate(self) -> None:
         for profile in ("", "dev-admin"):
@@ -6423,7 +6427,7 @@ class StagingSmokeAudienceIntegrationTests(unittest.TestCase):
         base = self.fx.base
         readiness = self.fx.missing_model_readiness(profile)
         readiness["details"]["deploymentMode"] = "staging"
-        return base.FakeHttp(self.fx.api_routes(**{
+        return base.FakeHttp(self.fx.api_routes(tenant_id=self.outputs["staging_tenant_id"], **{
             "anon GET /readiness": base.response(200, readiness),
             "anon GET /platform/health": base.response(200, {"status": "ok"}),
             "anon GET /platform/version": base.response(
@@ -6643,7 +6647,11 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
 
         def job_readback(_body: Any, _headers: Any) -> Any:
             status = processed_status if worker["executions"] else "queued"
-            return base.terminal_job(base.JOB_ID, status=status)
+            return base.terminal_job(
+                base.JOB_ID, status=status, attempts=worker["executions"],
+                provider_id=base.disabled_config().probe_provider_id,
+                tenant_id=self.outputs["staging_tenant_id"],
+            )
 
         return StagingLiveE2EGateTests._core_ops_routes(self, **{
             f"GET /api/v1/jobs/{base.JOB_ID}": job_readback,
@@ -6771,7 +6779,10 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
         base = self.fx.base
 
         def always_new(_body: Any, _headers: Any) -> Any:
-            return base.response(202, base.enqueue_payload(created=True))
+            return base.response(202, base.enqueue_payload(
+                created=True, provider_id=base.disabled_config().probe_provider_id,
+                tenant_id=self.outputs["staging_tenant_id"],
+            ))
 
         result, _ = self._run_stage(self._routes(**{"POST /api/v1/jobs": always_new}))
 
