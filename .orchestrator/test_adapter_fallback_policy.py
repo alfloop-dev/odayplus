@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -415,6 +417,119 @@ class AdapterFallbackPolicyTests(unittest.TestCase):
             self.assertTrue(clean, detail)
             head = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
             self.assertEqual(head, base)
+
+    def test_native_inbox_run_replacement_preserves_payloads_and_releases_original_branch(self) -> None:
+        import runtime_state
+        import supervisor
+        from worker_workspace import _refresh_reused_worker_worktree
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config, request, _ = self._inbox_case(root, None, None)
+            config["paths"].update(
+                state_file=str(root / ".orchestrator" / "state.json"),
+                activity_log=str(root / "activity.jsonl"),
+            )
+            repo = Path(request.metadata["workspace_path"])
+            worktree = root / "leased"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            git = ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+            subprocess.run([*git, "commit", "-qm", "base", "--allow-empty"], check=True)
+            subprocess.run([*git, "worktree", "add", "-qb", "task/inbox", str(worktree)], check=True)
+            request.metadata.update(
+                workspace_mode="isolated_worktree", workspace_path=str(worktree), workspace_branch="task/inbox"
+            )
+            request.context_files = ["AI_COLLABORATION_GUIDE.md"]
+            config["providers"]["claude"]["file_inbox"] = {"path": ".llm-inbox/claude.md"}
+            state = {"workers": {}, "queue": {"events": {"local-wake": {"status": "queued"}}}}
+            runs = []
+            for index, slot in enumerate(("claude_slot_1", "claude_slot_2")):
+                request.agent_id = slot
+                config.setdefault("agents", {})[slot] = {
+                    "provider": "claude", "adapter": "file_inbox", "display_name": slot
+                }
+                request.message = f"Native wake for {slot}"
+                if runs:
+                    old = state["workers"][runs[0][0]]
+                    runtime_state._reset_queue_record_for_redispatch(
+                        state["queue"]["events"]["local-wake"], reason="fixture redispatch"
+                    )
+                    self.assertTrue(supervisor.supersede_worker_without_queue_event(config, state, old))
+                    self.assertEqual(old["status"], "superseded")
+                    # The next lease must use the original branch, even as its
+                    # immutable cycle base advances. No inbox cleanup is needed.
+                    subprocess.run([*git, "commit", "-qm", "next base", "--allow-empty"], check=True)
+                base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+                clean, detail = _refresh_reused_worker_worktree(repo, worktree, base, "task/inbox")
+                self.assertTrue(clean, detail)
+                ok, run_id, result = supervisor.start_worker_for_request(
+                    config, state, {}, request, queue_event_id="local-wake",
+                    attempt_count=index + 1, event_id_for_log="local-wake",
+                )
+                self.assertTrue(ok, result)
+                worker = state["workers"][run_id]
+                self.assertEqual(worker["status"], "manual_pending")
+                self.assertEqual(worker["agent_id"], slot)
+                self.assertEqual(result["target"], slot)
+                self.assertEqual(worker["payload_path"], result["payload_path"])
+                path = Path(worker["payload_path"])
+                self.assertFalse(path.is_relative_to(worktree))
+                body = path.read_bytes()
+                self.assertIn(request.message.encode(), body)
+                self.assertIn(b"`AI_COLLABORATION_GUIDE.md`", body)
+                runs.append((run_id, path, hashlib.sha256(body).hexdigest()))
+                state["queue"]["events"]["local-wake"].update(
+                    status="manual_pending", run_id=run_id, lease_owner=run_id
+                )
+                runtime_state.save_runtime_state(config, state)
+
+            persisted = json.loads(Path(config["paths"]["state_file"]).read_text())
+            self.assertEqual(persisted["workers"][runs[0][0]]["status"], "superseded")
+            self.assertEqual(persisted["queue"]["events"]["local-wake"]["run_id"], runs[1][0])
+            self.assertNotEqual(runs[0][1], runs[1][1])
+            for run_id, path, digest in runs:
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+                self.assertEqual(persisted["workers"][run_id]["payload_path"], str(path))
+            activity = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+            self.assertEqual(
+                [entry["payload_path"] for entry in activity if entry["type"] == "worker_started"],
+                [str(path) for _, path, _ in runs],
+            )
+            self.assertEqual(subprocess.check_output(["git", "-C", str(worktree), "status", "--porcelain"]), b"")
+            self.assertEqual(subprocess.check_output(["git", "-C", str(worktree), "branch", "--show-current"], text=True).strip(), "task/inbox")
+            self.assertEqual(subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip(), base)
+            # Ordinary user dirt and an unrelated repository still refuse.
+            (worktree / "user-work.txt").write_text("keep me")
+            clean, _ = _refresh_reused_worker_worktree(repo, worktree, base, "task/inbox")
+            self.assertFalse(clean)
+            self.assertEqual((worktree / "user-work.txt").read_text(), "keep me")
+            foreign = root / "foreign"
+            subprocess.run(["git", "init", "-q", str(foreign)], check=True)
+            clean, detail = _refresh_reused_worker_worktree(foreign, worktree, base, "task/inbox")
+            self.assertFalse(clean)
+            self.assertIn("wrong_worktree", detail)
+
+    def test_concurrent_standard_mailboxes_keep_each_delivery_and_recipient(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, request, _ = self._inbox_case(Path(tmpdir), None, None)
+            worktree = Path(request.metadata["workspace_path"])
+            request.metadata["workspace_mode"] = "isolated_worktree"
+            config["agents"] = {"claude_slot_1": {"provider": "claude", "display_name": "First slot"}}
+            config["providers"]["claude"]["file_inbox"] = {"path": ".llm-inbox/claude.md"}
+            adapter = FileInboxAdapter(config=config, provider_capabilities={})
+            requests = [DeliveryRequest(
+                agent_id="claude_slot_1", provider="claude", delivery_mode="file_inbox",
+                message=f"Concurrent wake {index}", task_id=request.task_id, metadata=dict(request.metadata),
+            ) for index in range(2)]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(adapter.deliver, requests))
+            self.assertEqual(len({result.run_id for result in results}), 2)
+            self.assertEqual(len({result.payload_path for result in results}), 2)
+            for item, result in zip(requests, results, strict=True):
+                self.assertTrue(result.ok, result.error)
+                self.assertEqual(result.target, "First slot")
+                self.assertIn(item.message, Path(result.payload_path).read_text())
+            self.assertEqual(list(worktree.iterdir()), [])
 
     def test_isolated_inbox_preserves_explicit_custom_mailboxes(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
