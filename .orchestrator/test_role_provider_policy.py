@@ -1754,16 +1754,19 @@ def _codex_command(config: dict[str, Any], agent_id: str) -> list[str]:
     return list(captured["command"])
 
 
-def test_codex_command_carries_the_configured_model_and_ultra_effort() -> None:
-    """Effort travels as a config key, next to the model, in one argv."""
-    command = _codex_command(build_config(), "codex")
+@pytest.mark.parametrize("approval_policy", ["never", "on-request"])
+def test_codex_command_carries_model_effort_and_approval_policy(approval_policy: str) -> None:
+    config = build_config()
+    config["providers"]["codex"]["codex"]["ask_for_approval"] = approval_policy
+    command = _codex_command(config, "codex")
+    approval_index = command.index(f'approval_policy="{approval_policy}"')
+    assert command[approval_index - 1] == "-c"
+    assert not any(arg.startswith("ask_for_approval=") for arg in command)
     assert "-c" in command
     assert 'model_reasoning_effort="ultra"' in command
     effort_index = command.index('model_reasoning_effort="ultra"')
     assert command[effort_index - 1] == "-c"
     assert command[command.index("--model") + 1] == "gpt-6-astra"
-    # `ask_for_approval` and the sandbox mode are untouched by this change.
-    assert 'ask_for_approval="never"' in command
     assert command[command.index("-s") + 1] == "workspace-write"
 
 
