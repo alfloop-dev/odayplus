@@ -34,6 +34,50 @@ from solver.netplan import robust
 TENANT = "netplan-error-mapping-tenant"
 
 
+def _robust_backend_worker(fault: str, **kwargs):
+    """Inject before status/error conversion, inside the real isolated child."""
+    import builtins
+    import os
+
+    import cvxpy as cp
+
+    from solver.netplan import robust as child_robust
+
+    original_solve = cp.Problem.solve
+    original_import = builtins.__import__
+
+    def solve(problem, **solve_kwargs):
+        if fault == "user_limit":
+            # Run the actual backend with no solve time, not a prebuilt result.
+            solve_kwargs["time_limit"] = 0.0
+        elif fault == "infeasible_or_unbounded":
+            problem._status = cp.INFEASIBLE_OR_UNBOUNDED
+            return None
+        elif fault == "unexpected":
+            raise RuntimeError("unexpected backend state")
+        return original_solve(problem, **solve_kwargs)
+
+    def delayed_import(name, *args, **import_kwargs):
+        if name == "highspy":
+            raise ImportError("highspy unavailable during solve_via_data")
+        return original_import(name, *args, **import_kwargs)
+
+    assert "HIGHS" in cp.installed_solvers()
+    cp.Problem.solve = solve
+    if fault == "late_import":
+        # CVXPY has already discovered HIGHS. Its actual solve_via_data now
+        # imports highspy, exercising the late import rather than discovery.
+        builtins.__import__ = delayed_import
+    try:
+        result = child_robust._solve_robust_network_plan_impl(
+            **kwargs, preferred_solver="HIGHS",
+        )
+        return os.getpid(), result
+    finally:
+        cp.Problem.solve = original_solve
+        builtins.__import__ = original_import
+
+
 class _RequestOwnerDouble:
     """Admit every request and bind the one durable repository."""
 
@@ -351,6 +395,64 @@ class TestSolveMapsInputRejectionAndUnavailability:
         assert expected_engine in response.json()["detail"]["message"]
         _assert_unsolved(api, scenario_id)
 
+    @pytest.mark.parametrize(
+        ("fault", "http_status", "robust_status", "diagnostic_code", "message"),
+        [
+            ("user_limit", 503, robust.STATUS_SOLVER_UNAVAILABLE,
+             "UNSUPPORTED_SOLVER_STATUS", "user_limit"),
+            ("infeasible_or_unbounded", 503, robust.STATUS_SOLVER_UNAVAILABLE,
+             "UNSUPPORTED_SOLVER_STATUS", "infeasible_or_unbounded"),
+            ("late_import", 503, robust.STATUS_SOLVER_UNAVAILABLE,
+             "SOLVER_UNAVAILABLE", "highspy unavailable during solve_via_data"),
+            ("unexpected", 500, robust.STATUS_FAILED,
+             "SOLVER_EXECUTION_FAILED", "unexpected backend state"),
+            ("healthy", 200, robust.STATUS_OPTIMAL, None, None),
+        ],
+    )
+    def test_robust_backend_classification_survives_isolation(
+        self, api, monkeypatch, caplog, fault, http_status, robust_status, diagnostic_code, message,
+    ) -> None:
+        import os
+
+        created = _create(api, stores=[_store(f"store-{index}") for index in range(4)])
+        assert created.status_code == 201, created.text
+        scenario_id = created.json()["scenario_id"]
+        original_isolation = robust.run_in_process_isolation
+        results = []
+
+        def isolated_backend(func, **kwargs):
+            assert func is robust._solve_robust_network_plan_impl
+            pid, result = original_isolation(_robust_backend_worker, fault, **kwargs)
+            assert pid != os.getpid()
+            results.append(result)
+            return result
+
+        monkeypatch.setattr(robust, "run_in_process_isolation", isolated_backend)
+        response = _solve(api, scenario_id)
+        assert response.status_code == http_status, response.text
+        assert len(results) == 1
+        result = results[0]
+        assert result.solver_name == "HIGHS"
+        assert result.solver_status == robust_status
+        if http_status == 200:
+            assert not result.diagnostics
+            assert response.json()["execution_metadata"]["engines"]["robust"]["status"] == robust_status
+            assert api.repository.get_solve(scenario_id) is not None
+        else:
+            assert [item.code for item in result.diagnostics] == [diagnostic_code]
+            assert message in result.diagnostics[0].message
+            assert "corr-solve" in caplog.text
+            _assert_unsolved(api, scenario_id)
+            if http_status == 503:
+                detail = response.json()["detail"]
+                assert detail["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
+                assert detail["correlation_id"] == "corr-solve"
+                assert message in detail["message"]
+                assert "NetPlan solver runtime unavailable" in caplog.text
+            else:
+                assert response.json()["detail"] == "NetPlan execution failed; correlation_id=corr-solve"
+                assert "Unexpected runtime error" in caplog.text
+
     def test_confirmed_infeasible_is_still_saved(self, api) -> None:
         created = _create(
             api, stores=[_store("store-a")],
@@ -361,6 +463,7 @@ class TestSolveMapsInputRejectionAndUnavailability:
         response = _solve(api, scenario_id)
         assert response.status_code == 200, response.text
         assert response.json()["result"]["solver_status"] == "infeasible"
+        assert response.json()["execution_metadata"]["engines"]["robust"]["status"] == robust.STATUS_INFEASIBLE
         assert api.repository.get_solve(scenario_id) is not None
         assert api.repository.get_scenario(scenario_id).status.value == "infeasible"
 
