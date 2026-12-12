@@ -350,7 +350,11 @@ def test_existing_native_id_keeps_original_refusal_and_rolls_back_the_link(case)
     scenario_id = DurableAreaPlanningDraftRepository.scenario_id_for_draft(draft["draftId"])
     squatter = case.client.post(NATIVE, headers=headers(case, "executive", key="synthetic-native-squatter"), json={
         "tenant_id": case.tenant, "scenario_name": "Pre-existing native", "planning_horizon": "2027Q1",
-        "constraints": {"max_budget": 1}, "candidate_sites": [{"candidate_site_id": case.candidate}],
+        # A direct production create carries option lineage (refused with 422
+        # otherwise); only area-draft materialize hands over an ID-only DRAFT.
+        "constraints": {"max_budget": 1},
+        "candidate_sites": [{"candidate_site_id": case.candidate,
+                             "source_snapshot_ids": ["synthetic-squatter-snapshot"]}],
         "scenario_id": scenario_id,
     })
     assert squatter.status_code == 201, squatter.text

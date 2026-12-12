@@ -33,6 +33,10 @@ else:
         NetPlanProductionExecutor,
         NetPlanService,
     )
+    from modules.netplan.application.production import (
+        NetPlanSolverUnavailableError,
+        require_production_input_lineage,
+    )
     from modules.netplan.infrastructure import InMemoryNetPlanRepository
     from solver.netplan import ManagementApprovalReceiptVerifier, NetPlanConstraints
 
@@ -161,12 +165,36 @@ else:
         @router.post("/scenarios", status_code=status.HTTP_201_CREATED, dependencies=[Depends(permission(Action.CREATE))])
         def create_scenario(body: NetPlanScenarioPayload, request: Request) -> dict[str, Any]:
             with owned_service(request, Action.CREATE, body) as service:
+                if service.production_required:
+                    # The production solve refuses options without source
+                    # lineage; a caller-supplied scenario that can never be
+                    # solved is refused before saving. Area-draft materialize
+                    # deliberately hands over an identifier-only DRAFT and is
+                    # still held to the same rule when it is solved.
+                    try:
+                        require_production_input_lineage(
+                            existing_stores=body.existing_stores,
+                            candidate_sites=body.candidate_sites,
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=str(exc),
+                        ) from exc
                 return create_native_scenario(service, body, request, active_audit_log)
 
         @router.put("/scenarios/{scenario_id}", dependencies=[Depends(permission(Action.CREATE))])
         def update_scenario(scenario_id: str, body: NetPlanUpdateScenarioPayload, request: Request) -> dict[str, Any]:
             with owned_service(request, Action.CREATE, body) as service:
                 try:
+                    if service.production_required:
+                        # Same lineage rule as create and the production solve,
+                        # applied to the entity options this update replaces.
+                        require_production_input_lineage(
+                            existing_stores=body.existing_stores,
+                            candidate_sites=body.candidate_sites,
+                            allow_empty=True,
+                        )
                     scenario = service.update_scenario(
                         scenario_id,
                         scenario_name=body.scenario_name,
@@ -433,9 +461,28 @@ else:
         except NetPlanNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except (NetPlanApprovalError, ValueError) as exc:
+            # Includes NetPlanProductionInputError: the production contract
+            # refused the scenario (lineage, undeclared resource, lease, zone).
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=str(exc),
+            ) from exc
+        except NetPlanSolverUnavailableError as exc:
+            correlation_id = getattr(request.state, "correlation_id", None) or "unknown"
+            logger.error(
+                "NetPlan solver runtime unavailable (scenario_id=%s, correlation_id=%s): %s",
+                scenario_id,
+                correlation_id,
+                exc,
+                exc_info=exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": exc.code,
+                    "message": str(exc),
+                    "correlation_id": correlation_id,
+                },
             ) from exc
         except RuntimeError as exc:
             correlation_id = getattr(request.state, "correlation_id", None) or "unknown"
