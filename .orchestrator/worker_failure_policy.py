@@ -152,7 +152,9 @@ def is_tool_command_output_failure_line(lines: list[str], idx: int) -> bool:
     return False
 
 
-def _is_authoritative_log_line(lines: list[str], idx: int) -> tuple[bool, str]:
+def _is_authoritative_log_line(
+    lines: list[str], idx: int, *, claude_cli_failure: bool = False,
+) -> tuple[bool, str]:
     """Return (True, stripped_line) only for authoritative CLI/system lines, ignoring quotations and fixtures."""
     line = lines[idx]
     stripped = line.strip()
@@ -187,6 +189,19 @@ def _is_authoritative_log_line(lines: list[str], idx: int) -> tuple[bool, str]:
         role = message.get("role") if isinstance(message, dict) else None
         if stream_payload.get("type") == "user" or role == "user":
             return False, ""
+        # Claude's final API error carries the provider's own diagnostic.
+        # An assistant message or generic HTTP 429 can describe a temporary
+        # rate limit even when the next event records an exhausted allowance.
+        if (
+            claude_cli_failure
+            and stream_payload.get("type") == "result"
+            and stream_payload.get("is_error") is True
+            and stream_payload.get("api_error_origin") == "first_party"
+            and stream_payload.get("api_error_status") == 429
+            and stream_payload.get("api_error") == "usage_limit_reached"
+            and isinstance(stream_payload.get("result"), str)
+        ):
+            stripped = stream_payload["result"].strip()
     if SEARCH_RESULT_JSON_FIELD_PATTERN.search(stripped):
         return False, ""
     if JSON_FIELD_LINE_PATTERN.search(stripped):
@@ -383,9 +398,11 @@ def detect_worker_failure(worker: dict[str, Any]) -> str | None:
     if not lines:
         return None
 
+    provider = worker.get("provider") or worker.get("agent_id")
+    claude_cli_failure = worker.get("mode") == "claude_cli" or is_claude_provider(None, provider)
     fallback: str | None = None
     for idx in range(len(lines) - 1, -1, -1):
-        is_auth, stripped = _is_authoritative_log_line(lines, idx)
+        is_auth, stripped = _is_authoritative_log_line(lines, idx, claude_cli_failure=claude_cli_failure)
         if not is_auth:
             continue
         if any(pattern.search(stripped) for pattern in WORKER_FAILURE_PATTERNS):
@@ -440,7 +457,7 @@ def is_claude_provider(config: dict[str, Any] | None, provider: str | None) -> b
 
 @_entrypoint
 def is_claude_session_limit_banner(config: dict[str, Any] | None, provider: str | None, reason: str | None) -> bool:
-    """True only for the Claude CLI session-limit banner on a Claude provider."""
+    """Recognize Claude CLI session and weekly allowance banners for this provider."""
     if not reason or not is_claude_provider(config, provider):
         return False
     return bool(CLAUDE_SESSION_LIMIT_PATTERN.search(str(reason)))
@@ -821,6 +838,7 @@ def parse_quota_retry_hint(reason: str | None, *, now: datetime | None = None) -
     if not reason:
         return None
     hint_tz = UTC if re.search(r"\(\s*UTC\s*\)|\bUTC\b", reason, re.IGNORECASE) else LOCAL_TZ
+    base = now.astimezone(hint_tz) if now else datetime.now(hint_tz)
     date_match = _QUOTA_RETRY_AT_DATE_PATTERN.search(reason)
     if date_match:
         month = _MONTH_NAME_TO_NUMBER.get(date_match.group("month").lower())
@@ -835,9 +853,18 @@ def parse_quota_retry_hint(reason: str | None, *, now: datetime | None = None) -
             hour = 0
         if not (0 <= hour < 24 and 0 <= minute < 60):
             return None
+        year = date_match.group("year")
+        hint_year = int(year) if year else base.year
+        if not year:
+            # Claude gives a month and day for its weekly reset, including
+            # weeks spanning New Year. Keep a stale December hint in the past.
+            if base.month == 12 and month == 1:
+                hint_year += 1
+            elif base.month == 1 and month == 12:
+                hint_year -= 1
         try:
             return datetime(
-                int(date_match.group("year")),
+                hint_year,
                 month,
                 int(date_match.group("day")),
                 hour,
@@ -859,7 +886,6 @@ def parse_quota_retry_hint(reason: str | None, *, now: datetime | None = None) -
         hour = 0
     if not (0 <= hour < 24 and 0 <= minute < 60):
         return None
-    base = (now.astimezone(hint_tz) if now else datetime.now(hint_tz))
     candidate = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if candidate <= base:
         candidate += timedelta(days=1)
