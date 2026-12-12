@@ -2,10 +2,29 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
 from shared.governance.vocabularies import EvidenceLevel
+
+
+def normalize_observed_count(value: Any) -> Any:
+    """Normalize exact legacy counts while retaining malformed values for rejection."""
+    if isinstance(value, Decimal):
+        # SQL JSON numbers must be checked before any binary-float rounding.
+        # Keep invalid decimals losslessly JSON-serializable for parent fences.
+        if value.is_finite() and value == value.to_integral_value():
+            return int(value)
+        return str(value)
+    if type(value) is float and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    return value
 
 
 @dataclass(frozen=True)
