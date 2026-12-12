@@ -4,13 +4,17 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "dagster>=1.12,<2",
-    "dlt[postgres]>=1.20,<2",
+    "dlt[postgres]==1.31.0",
     "psycopg[binary,pool]>=3.2,<4",
     "pymongo>=4.10,<5",
 ]
 
 [project.entry-points]
 "dagster.repository" = { oday_data_platform = "apps.data_platform.definitions:defs" }
+
+# Same packaging-only wheel as the root project and all four images.
+[tool.uv.sources]
+dlt = { path = "../../infra/vendor/dlt/dlt-1.31.0-1oday1-py3-none-any.whl" }
 
 [tool.pytest.ini_options]
 pythonpath = ["../.."]

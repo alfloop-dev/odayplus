@@ -23,7 +23,7 @@ dependencies = [
     "ortools>=9.15.6755,<9.16",
     # Data
     "duckdb>=1.0",
-    "dlt[postgres]>=1.20,<2",
+    "dlt[postgres]==1.31.0",
     "sqlalchemy>=2.0",
     "psycopg[binary,pool]>=3.2,<4",
     "google-cloud-storage>=2.19,<4",
@@ -69,6 +69,11 @@ dev = [
 
 # This repo is run as a set of scripts/services, not built as a distributable
 # wheel, so no [build-system] is declared. Add one if you later package it.
+
+# Packaging-only build; upstream runtime and simplejson implementation unchanged.
+# Provenance, reproducible rebuild and retirement policy: infra/vendor/dlt/rebuild.py.
+[tool.uv.sources]
+dlt = { path = "infra/vendor/dlt/dlt-1.31.0-1oday1-py3-none-any.whl" }
 
 [tool.ruff]
 target-version = "py312"

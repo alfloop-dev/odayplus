@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import importlib.metadata
 import importlib.util
+import tomllib
+import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 
 import pytest
@@ -69,6 +74,58 @@ def test_image_build_requires_immutable_base_and_full_release_sha() -> None:
     assert 'org.opencontainers.image.revision="${ODP_RELEASE_SHA}"' in dockerfile
     assert "USER 65532:65532" in dockerfile
     assert "data-platform.Dockerfile" not in dockerfile
+
+
+def test_dlt_packaging_build_is_shared_and_hash_authenticated() -> None:
+    relative = "infra/vendor/dlt/dlt-1.31.0-1oday1-py3-none-any.whl"
+    digest = "6bd3c542f11d4df4023822756484af2a0ec20c29fd19d4e15121cfc815bf9a3a"
+    wheel = ROOT / relative
+    assert hashlib.sha256(wheel.read_bytes()).hexdigest() == digest
+    for manifest_path in (ROOT / "pyproject.toml", ROOT / "apps/data_platform/pyproject.toml"):
+        manifest = tomllib.loads(manifest_path.read_text())
+        assert "dlt[postgres]==1.31.0" in manifest["project"]["dependencies"]
+        source = manifest["tool"]["uv"]["sources"]["dlt"]["path"]
+        assert (manifest_path.parent / source).resolve() == wheel
+        assert "exclude-dependencies" not in manifest["tool"]["uv"]
+        assert "override-dependencies" not in manifest["tool"]["uv"]
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    package = next(item for item in lock["package"] if item["name"] == "dlt")
+    assert package["version"] == "1.31.0"
+    assert package["source"] == {"path": relative}
+    assert package["wheels"] == [{"filename": wheel.name, "hash": "sha256:" + digest}]
+    assert "orjson" not in {item["name"] for item in lock["package"]}
+    copy = f"COPY {relative} infra/vendor/dlt/"
+    for role in ("api", "worker", "scheduler"):
+        source = (ROOT / f"infra/docker/{role}.Dockerfile").read_text()
+        assert source.index(copy) < source.index("RUN uv export --frozen --no-dev --no-emit-project")
+        assert "--require-hashes -r /tmp/requirements.txt" in source
+    standalone = DOCKERFILE.read_text()
+    assert standalone.index(copy) < standalone.index("python -m pip install")
+    assert f'"dlt[postgres] @ file:///app/{relative}#sha256={digest}"' in standalone
+
+
+def test_dlt_packaging_retains_upstream_backend_and_complete_runtime() -> None:
+    wheel = ROOT / "infra/vendor/dlt/dlt-1.31.0-1oday1-py3-none-any.whl"
+    with zipfile.ZipFile(wheel) as archive:
+        names = archive.namelist()
+        assert len([name for name in names if name.startswith("dlt/")]) == 613
+        dist = "dlt-1.31.0.dist-info/"
+        metadata = BytesParser().parsebytes(archive.read(dist + "METADATA"))
+        assert metadata["Name"] == "dlt"
+        assert metadata["Version"] == "1.31.0"
+        requirements = metadata.get_all("Requires-Dist")
+        assert any(item.startswith("simplejson>=") for item in requirements)
+        assert not any(item.startswith("orjson") for item in requirements)
+        assert b"Apache License" in archive.read(dist + "licenses/LICENSE.txt")
+        assert b"No dlt runtime file changes" in archive.read(dist + "extra_metadata/ODAY-BUILD.txt")
+        assert b"Build: 1oday1\n" in archive.read(dist + "WHEEL")
+        # Test the installed distribution, not merely the manifest/lock intent.
+        assert importlib.metadata.version("dlt") == "1.31.0"
+        assert importlib.metadata.requires("dlt") == requirements
+    from dlt.common import json
+
+    assert importlib.util.find_spec("orjson") is None
+    assert json._impl_name == "simplejson"
 
 
 def test_alembic_database_url_accepts_encoded_production_passwords() -> None:
