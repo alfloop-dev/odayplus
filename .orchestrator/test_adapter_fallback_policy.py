@@ -551,6 +551,42 @@ class AdapterFallbackPolicyTests(unittest.TestCase):
                     self.assertEqual(Path(result.payload_path), worktree / target)
                     self.assertIn(request.message, Path(result.payload_path).read_text())
 
+    def test_isolated_mailbox_selection_keeps_existing_precedence(self) -> None:
+        cases = (
+            (None, {}, "claude_slot_1.md"),
+            (None, {"path": ".llm-inbox/claude.md"}, "claude.md"),
+            (None, {"path": "custom.md", "agent_paths": {"claude_slot_1": ".llm-inbox/claude_slot_1.md"}}, "claude_slot_1.md"),
+            (".llm-inbox/claude.md", {"path": "custom.md", "agent_paths": {"claude_slot_1": "mapped.md"}}, "claude.md"),
+        )
+        for agent_path, settings, filename in cases:
+            with self.subTest(agent_path=agent_path, settings=settings), tempfile.TemporaryDirectory() as tmpdir:
+                config, request, _ = self._inbox_case(Path(tmpdir), None, None)
+                request.agent_id = "claude_slot_1"
+                request.metadata["workspace_mode"] = "isolated_worktree"
+                config["agents"] = {"claude_slot_1": {"provider": "claude", "file_inbox_path": agent_path}}
+                config["providers"]["claude"]["file_inbox"] = settings
+                result = FileInboxAdapter(config=config, provider_capabilities={}).deliver(request)
+                self.assertTrue(result.ok, result.error)
+                self.assertEqual(Path(result.payload_path).name, filename)
+                self.assertIn(result.run_id, Path(result.payload_path).parts)
+                self.assertEqual(list(Path(request.metadata["workspace_path"]).iterdir()), [])
+
+    def test_isolated_delivery_does_not_overwrite_or_delete_a_previous_fixed_mailbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, request, inbox = self._inbox_case(Path(tmpdir), None, None)
+            adapter = FileInboxAdapter(config=config, provider_capabilities={})
+            previous = adapter.deliver(request)
+            self.assertTrue(previous.ok, previous.error)
+            self.assertEqual(Path(previous.payload_path), inbox)
+            original = inbox.read_bytes()
+            request.metadata["workspace_mode"] = "isolated_worktree"
+            request.message = "A later isolated wake"
+            result = adapter.deliver(request)
+            self.assertTrue(result.ok, result.error)
+            self.assertNotEqual(result.payload_path, previous.payload_path)
+            self.assertEqual(inbox.read_bytes(), original)
+            self.assertIn(request.message, Path(result.payload_path).read_text())
+
     def test_isolated_standard_inbox_refuses_a_runtime_directory_inside_the_leased_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             config, request, _ = self._inbox_case(Path(tmpdir), None, None)
