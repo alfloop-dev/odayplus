@@ -37,11 +37,19 @@ RUN base_digest="${PYTHON_BASE_IMAGE##*@sha256:}" \
       "dagster==1.13.15" \
       "dlt[postgres] @ file:///app/infra/vendor/dlt/dlt-1.31.0-1oday1-py3-none-any.whl#sha256=6bd3c542f11d4df4023822756484af2a0ec20c29fd19d4e15121cfc815bf9a3a" \
       "psycopg[binary,pool]==3.3.4" \
-      "pymongo==4.17.0"
+      "pymongo==4.18.3" \
+      "httpx==0.28.1" \
+      "h3==4.5.0"
 
 COPY apps/data_platform /app/apps/data_platform
 COPY product_ops/data_platform /app/product_ops/data_platform
 COPY shared /app/shared
+# Existing data-platform mapping and its imported notification/feed modules.
+COPY modules/__init__.py /app/modules/__init__.py
+COPY modules/external_data /app/modules/external_data
+COPY modules/integration /app/modules/integration
+COPY modules/listing /app/modules/listing
+COPY modules/notifications /app/modules/notifications
 COPY infra/db/migrations /app/infra/db/migrations
 COPY docs/data /app/docs/data
 COPY delivery_toolchain/governance/validate_assisted_listing_intake_schema.sql \

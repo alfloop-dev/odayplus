@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import importlib.util
+import json
 import tomllib
 import zipfile
 from email.parser import BytesParser
@@ -94,6 +95,11 @@ def test_dlt_packaging_build_is_shared_and_hash_authenticated() -> None:
     assert package["source"] == {"path": relative}
     assert package["wheels"] == [{"filename": wheel.name, "hash": "sha256:" + digest}]
     assert "orjson" not in {item["name"] for item in lock["package"]}
+    bom = json.loads((ROOT / "docs/evidence/sbom.json").read_text())
+    component = next(item for item in bom["components"] if item["name"] == "dlt")
+    assert component["hashes"] == [{"alg": "SHA256", "content": digest}]
+    assert component["licenses"] == [{"license": {"id": "Apache-2.0"}}]
+    assert "orjson" not in {item["name"] for item in bom["components"]}
     copy = f"COPY {relative} infra/vendor/dlt/"
     for role in ("api", "worker", "scheduler"):
         source = (ROOT / f"infra/docker/{role}.Dockerfile").read_text()
@@ -102,6 +108,21 @@ def test_dlt_packaging_build_is_shared_and_hash_authenticated() -> None:
     standalone = DOCKERFILE.read_text()
     assert standalone.index(copy) < standalone.index("python -m pip install")
     assert f'"dlt[postgres] @ file:///app/{relative}#sha256={digest}"' in standalone
+
+
+def test_standalone_data_platform_retains_its_runtime_import_dependencies() -> None:
+    manifest = tomllib.loads((ROOT / "apps/data_platform/pyproject.toml").read_text())
+    requirements = manifest["project"]["dependencies"]
+    assert "pymongo>=4.18.3,<5" in requirements
+    dockerfile = DOCKERFILE.read_text()
+    assert '"pymongo==4.18.3"' in dockerfile
+    for requirement in ("httpx==0.28.1", "h3==4.5.0"):
+        assert requirement in requirements
+        assert f'"{requirement}"' in dockerfile
+    assert "COPY modules/__init__.py /app/modules/__init__.py" in dockerfile
+    for module in ("external_data", "integration", "listing", "notifications"):
+        assert f"COPY modules/{module} /app/modules/{module}" in dockerfile
+    assert "COPY . ." not in dockerfile
 
 
 def test_dlt_packaging_retains_upstream_backend_and_complete_runtime() -> None:

@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:sha256-1f838690b467061bfec2d8901c0a2ab0",
+  "serialNumber": "urn:uuid:sha256-213efba407740549bdf391feba873cc7",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-06T13:23:54.405930+00:00",
+    "timestamp": "2026-12-12T13:53:21.925445+00:00",
     "tools": [
       {
         "vendor": "ODay Plus",
@@ -16,21 +16,21 @@
       "name": "oday-plus",
       "version": "0.1.0",
       "type": "application",
-      "purl": "pkg:generic/alfloop-dev/odayplus@8943bf817dba14d73281d3ab24eeac7753acc9b2",
-      "bom-ref": "pkg:generic/alfloop-dev/odayplus@8943bf817dba14d73281d3ab24eeac7753acc9b2"
+      "purl": "pkg:generic/alfloop-dev/odayplus@a41a62c04074289250873eb84e692b9d51ca790a",
+      "bom-ref": "pkg:generic/alfloop-dev/odayplus@a41a62c04074289250873eb84e692b9d51ca790a"
     },
     "properties": [
       {
         "name": "git-sha",
-        "value": "8943bf817dba14d73281d3ab24eeac7753acc9b2"
+        "value": "a41a62c04074289250873eb84e692b9d51ca790a"
       },
       {
         "name": "sbom-hash",
-        "value": "1f838690b467061bfec2d8901c0a2ab0c090b0b0dc8f47a37e7a00f8e9155aa7"
+        "value": "213efba407740549bdf391feba873cc723a67d44fdf925de3878a939020296ea"
       },
       {
         "name": "sbom-content-digest",
-        "value": "sha256:75f870c8d1a9fcd330e8bd93e7081b0918745f039a57d250f54e2f8886020c8d"
+        "value": "sha256:d4de0b141f57d0a9d407cb70e42de16ef6203112fbcb7b169b16f66bee8bd80b"
       },
       {
         "name": "container-base-images",
@@ -5905,6 +5905,34 @@
       }
     },
     {
+      "name": "croniter",
+      "version": "7.0.0",
+      "type": "library",
+      "purl": "pkg:pypi/croniter@7.0.0",
+      "bom-ref": "pkg:pypi/croniter@7.0.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA256",
+          "content": "a0b2568303c774f6a4ea2d4ce2e72b1ee911029c7070d64a1befe05cdb107f5a"
+        },
+        {
+          "alg": "SHA256",
+          "content": "92090bce3cef195a037a46b78430c4cdd6250e90671d9d7dcd9e486147daaca4"
+        }
+      ],
+      "supplier": {
+        "name": "Matsumoto Taichi <taichino@gmail.com>, kiorky <kiorky@cryptelium.net>, Ash Berlin-Taylor <ash@apache.org>, Jarek Potiuk <jarek@potiuk.com>"
+      }
+    },
+    {
       "name": "cross-env",
       "version": "10.1.0",
       "type": "library",
@@ -6485,10 +6513,10 @@
     },
     {
       "name": "dlt",
-      "version": "1.29.1",
+      "version": "1.31.0",
       "type": "library",
-      "purl": "pkg:pypi/dlt@1.29.1",
-      "bom-ref": "pkg:pypi/dlt@1.29.1",
+      "purl": "pkg:pypi/dlt@1.31.0",
+      "bom-ref": "pkg:pypi/dlt@1.31.0",
       "scope": "required",
       "licenses": [
         {
@@ -6500,11 +6528,7 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "d3eba771dfd940c5fe1adc3c125cd586daa218bd2fb31c3a2f4d5e5d447ac26b"
-        },
-        {
-          "alg": "SHA256",
-          "content": "b61aacb4fe18a08e1d6e6a76870e2d28e5befde452ac339a23dea936e0e20a59"
+          "content": "6bd3c542f11d4df4023822756484af2a0ec20c29fd19d4e15121cfc815bf9a3a"
         }
       ],
       "supplier": {
@@ -12952,29 +12976,6 @@
       }
     },
     {
-      "name": "orjson",
-      "version": "3.11.9",
-      "type": "library",
-      "purl": "pkg:pypi/orjson@3.11.9",
-      "bom-ref": "pkg:pypi/orjson@3.11.9",
-      "scope": "required",
-      "licenses": [
-        {
-          "expression": "MPL-2.0 AND (Apache-2.0 OR MIT)"
-        }
-      ],
-      "hashes": [
-        {
-          "alg": "SHA256",
-          "content": "4fef17e1f8722c11587a6ef18e35902450221da0028e65dbaaa543619e68e48f"
-        },
-        {
-          "alg": "SHA256",
-          "content": "9ef6fe90aadef185c7b128859f40beb24720b4ecea95379fc9000931179c3a49"
-        }
-      ]
-    },
-    {
       "name": "ortools",
       "version": "9.15.6755",
       "type": "library",
@@ -18645,7 +18646,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:generic/alfloop-dev/odayplus@8943bf817dba14d73281d3ab24eeac7753acc9b2",
+      "ref": "pkg:generic/alfloop-dev/odayplus@a41a62c04074289250873eb84e692b9d51ca790a",
       "dependsOn": [
         "pkg:npm/@deck.gl/core@9.3.7",
         "pkg:npm/@deck.gl/layers@9.3.7",
@@ -18664,7 +18665,7 @@
         "pkg:pypi/cryptography@50.0.1",
         "pkg:pypi/cvxpy@1.7.5",
         "pkg:pypi/dagster@1.13.15",
-        "pkg:pypi/dlt@1.29.1",
+        "pkg:pypi/dlt@1.31.0",
         "pkg:pypi/duckdb@1.5.4",
         "pkg:pypi/fastapi@0.138.1",
         "pkg:pypi/google-auth@2.56.2",
@@ -21106,6 +21107,12 @@
       ]
     },
     {
+      "ref": "pkg:pypi/croniter@7.0.0",
+      "dependsOn": [
+        "pkg:pypi/python-dateutil@2.9.0.post0"
+      ]
+    },
+    {
       "ref": "pkg:pypi/cryptography@50.0.1",
       "dependsOn": [
         "pkg:pypi/cffi@2.1.0"
@@ -21181,15 +21188,15 @@
       ]
     },
     {
-      "ref": "pkg:pypi/dlt@1.29.1",
+      "ref": "pkg:pypi/dlt@1.31.0",
       "dependsOn": [
         "pkg:pypi/click@8.4.2",
+        "pkg:pypi/croniter@7.0.0",
         "pkg:pypi/fsspec@2026.6.0",
         "pkg:pypi/gitpython@3.2.1",
         "pkg:pypi/giturlparse@0.15.0",
         "pkg:pypi/humanize@4.16.0",
         "pkg:pypi/jsonpath-ng@1.8.0",
-        "pkg:pypi/orjson@3.11.9",
         "pkg:pypi/packaging@26.2",
         "pkg:pypi/pathvalidate@3.3.1",
         "pkg:pypi/pendulum@3.2.0",
@@ -21593,7 +21600,7 @@
         "pkg:pypi/cryptography@50.0.1",
         "pkg:pypi/cvxpy@1.7.5",
         "pkg:pypi/dagster@1.13.15",
-        "pkg:pypi/dlt@1.29.1",
+        "pkg:pypi/dlt@1.31.0",
         "pkg:pypi/duckdb@1.5.4",
         "pkg:pypi/fastapi@0.138.1",
         "pkg:pypi/google-auth@2.56.2",
