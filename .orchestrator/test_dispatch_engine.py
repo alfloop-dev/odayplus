@@ -336,6 +336,110 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
         task.update(overrides)
         return {"tasks": [task]}
 
+    @staticmethod
+    def _busy_codex_state() -> dict[str, Any]:
+        return {
+            "workers": {
+                "run-other": {
+                    "status": "running",
+                    "agent_id": "codex",
+                    "logical_agent_id": "codex",
+                    "quota_group": "codex_bjoe",
+                    "task_id": "T-OTHER",
+                    "request_snapshot": {"reason": "review_ready_dispatch"},
+                }
+            },
+            "queue": {"events": {}},
+        }
+
+    def test_temporary_pool_occupancy_preserves_both_assigned_roles(self) -> None:
+        config = self._config()
+        state = self._busy_codex_state()
+        self.assertEqual(
+            supervisor.agent_auto_dispatch_block_reason(config, state, "codex"),
+            "quota group codex_bjoe already has 1/1 active worker(s)",
+        )
+        for status in (
+            self._owned_task(),
+            self._owned_task(status="review_approved"),
+            self._submitted_review("Claude"),
+        ):
+            with self.subTest(status=status["tasks"][0]["status"]):
+                self.assertIsNone(self._run(config, state, status))
+
+    def test_busy_reviewer_still_fails_over_for_nonindependent_work(self) -> None:
+        for label, authors, overrides in (
+            ("source_author", ("Claude", "Codex"), {}),
+            ("submitter", ("Claude",), {"submitted_by": "Codex"}),
+            ("owner_pool", ("Codex",), {"owner": "Codex"}),
+        ):
+            with self.subTest(label=label):
+                reassignment = self._run(
+                    self._config(), self._busy_codex_state(),
+                    self._submitted_review(*authors, **overrides),
+                )
+                self.assertEqual((reassignment or {}).get("new_reviewer"), "Codex2")
+
+    def _review_tick(
+        self, config: dict[str, Any], state: dict[str, Any], status: dict[str, Any],
+        *, ci: str = "success",
+    ) -> list[dict[str, Any]]:
+        """Run the real failover and dispatcher; fake only board I/O and remote reads."""
+        queued: list[dict[str, Any]] = []
+        head = status["tasks"][0]["review_submission"]["remote_sha"]
+        with contextlib.ExitStack() as stack:
+            enter = stack.enter_context
+            for name, value in (
+                ("repair_open_task_metadata", False),
+                ("repair_unsubmitted_review_tasks", False),
+                ("release_dead_helper_claims", (False, True)),
+                ("reassign_tasks_after_review_churn", False),
+                ("normalize_task_assignment_integrity", False),
+                ("normalize_mainline_task_assignment", False),
+            ):
+                enter(mock.patch.object(supervisor, name, return_value=value))
+            enter(mock.patch.object(supervisor, "load_status", return_value=status))
+            enter(mock.patch.object(supervisor, "load_event_queue", return_value=[]))
+            enter(mock.patch.object(supervisor, "scan_live_worker_pids_by_agent", return_value={}))
+            enter(mock.patch.object(supervisor, "queue_delivery_event", side_effect=lambda _c, e: queued.append(e) or True))
+            persist = enter(mock.patch.object(supervisor, "persist_task_reassignment", return_value=True))
+            enter(mock.patch.object(supervisor, "write_activity_log"))
+            enter(mock.patch.object(supervisor, "console_log"))
+            enter(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
+            enter(mock.patch.object(dispatch_engine, "_commit_advisory_status_transition", return_value=True))
+            enter(mock.patch.object(supervisor.runtime_ai_status, "resolve_task_sha", return_value=head))
+            enter(mock.patch.object(supervisor.runtime_ai_status, "task_pr_ci_status", return_value=("OPEN", ci)))
+            supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            persist.assert_not_called()
+        return queued
+
+    def test_original_reviewer_dispatches_only_after_pool_release_and_green_ci(self) -> None:
+        config = self._config()
+        status = self._submitted_review("Claude")
+        state = self._busy_codex_state()
+        self.assertEqual(self._review_tick(config, state, status), [])
+        self.assertEqual(status["tasks"][0]["reviewer"], "Codex")
+
+        state["workers"].clear()
+        for label, ci, overrides in (
+            ("pending_ci", "pending", {}),
+            ("failed_ci", "failure", {}),
+            ("unknown_ci", "unknown", {}),
+            ("approved_head", "success", {"approved_head": "a" * 40}),
+            ("merge_route", "success", {"merge_route": {}}),
+        ):
+            with self.subTest(label=label):
+                guarded = copy.deepcopy(status)
+                guarded["tasks"][0].update(overrides)
+                self.assertEqual(self._review_tick(config, copy.deepcopy(state), guarded, ci=ci), [])
+
+        events = self._review_tick(config, state, status)
+        self.assertEqual(
+            [(e["task_id"], e["target_agent"], e["reason"]) for e in events],
+            [("T-2", "Codex", "review_ready_dispatch")],
+        )
+        self.assertEqual(status["tasks"][0]["reviewer"], "Codex")
+
     def test_reviewer_failover_order_is_unchanged(self) -> None:
         """The reviewer branch is not an implementation-owner decision."""
         reassignment = self._run(self._config(), self._paused_codex_state(), self._submitted_review("Claude"))
@@ -371,7 +475,8 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
             ("rewritten", rewritten),
         ):
             with self.subTest(label=label):
-                self.assertIsNone(self._run(self._config(), self._paused_codex_state(), status))
+                for state in (self._paused_codex_state(), self._busy_codex_state()):
+                    self.assertIsNone(self._run(self._config(), state, status))
 
 
 class ReviewDispatchStateReloadTests(unittest.TestCase):
