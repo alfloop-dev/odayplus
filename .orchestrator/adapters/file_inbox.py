@@ -12,6 +12,7 @@ from common import (
     normalize_agent_id,
     protected_execution_paths,
     relpath,
+    worker_runtime_paths,
 )
 from provider_runtime import provider_config
 from worktree_cleanliness import ProtectedExecutionUnavailable
@@ -60,14 +61,37 @@ class FileInboxAdapter(BaseAdapter):
                 error=reason,
             )
         agent = agent_config_for(self.config, request.agent_id)
-        provider = provider_config(self.config, agent.get("provider", request.provider))
+        provider_id = agent.get("provider", request.provider)
+        provider = provider_config(self.config, provider_id)
         inbox_settings = provider.get("file_inbox", {})
         inbox_map = inbox_settings.get("agent_paths", {}) or {}
         inbox_value = agent.get("file_inbox_path") or inbox_map.get(agent.get("id")) or inbox_settings.get("path")
-        inbox_path = Path(inbox_value or f".llm-inbox/{normalize_agent_id(request.agent_id)}.md")
+        default_inbox = Path(".llm-inbox") / f"{normalize_agent_id(request.agent_id)}.md"
+        selected_inbox = Path(inbox_value or default_inbox)
         workspace_root = delivery_workspace_root(self.config, request.metadata)
-        if not inbox_path.is_absolute():
-            inbox_path = workspace_root / inbox_path
+        inbox_path = workspace_root / selected_inbox
+        run_id = new_runtime_id("inbox")
+        # Physical slots share the provider's mailbox. Keep each standard wake
+        # in runner scratch so it survives reuse of the task's Git worktree.
+        provider_inbox = Path(".llm-inbox") / f"{normalize_agent_id(provider_id)}.md"
+        if (
+            request.metadata.get("workspace_mode") == "isolated_worktree"
+            and selected_inbox in (default_inbox, provider_inbox)
+        ):
+            runtime_root = worker_runtime_paths(self.config, run_id)["status_path"].parents[1]
+            inbox_path = runtime_root / "scratch" / run_id / selected_inbox.name
+            if inbox_path.resolve().is_relative_to(workspace_root):
+                reason = f"Supervisor runtime directory {runtime_root} is inside the isolated worktree {workspace_root}."
+                return DeliveryResult(
+                    ok=False,
+                    adapter=self.name,
+                    mode="file_inbox",
+                    target=request.agent_id,
+                    auto_delivered=False,
+                    manual_confirmation_required=False,
+                    error=reason,
+                    notes=reason,
+                )
         ensure_parent(inbox_path)
         body = "\n".join(
             [
@@ -102,5 +126,5 @@ class FileInboxAdapter(BaseAdapter):
             notes=f"Inbox written to {relpath(inbox_path)}",
             command=command,
             payload_path=str(inbox_path),
-            run_id=new_runtime_id("inbox"),
+            run_id=run_id,
         )

@@ -375,6 +375,88 @@ class AdapterFallbackPolicyTests(unittest.TestCase):
                 self.assertEqual(result.mode, "file_inbox")
                 self.assertTrue(inbox.is_file())
 
+    def test_isolated_inbox_deliveries_survive_handoff_on_the_original_branch(self) -> None:
+        from worker_workspace import _refresh_reused_worker_worktree
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config, request, _ = self._inbox_case(root, None, None)
+            repo = Path(request.metadata["workspace_path"])
+            worktree = root / "leased"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            git = ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+            subprocess.run([*git, "commit", "-qm", "base", "--allow-empty"], check=True)
+            base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run([*git, "worktree", "add", "-qb", "task/inbox", str(worktree)], check=True)
+            request.metadata.update(workspace_mode="isolated_worktree", workspace_path=str(worktree))
+            config["providers"]["claude"]["file_inbox"] = {"path": ".llm-inbox/claude.md", "open_in_vscode": True}
+
+            deliveries = []
+            with mock.patch("adapters.file_inbox.command_exists", return_value=True):
+                for slot, route in (("claude_slot_1", "claude"), ("claude_slot_2", "shared"), ("claude", "direct")):
+                    request.agent_id = slot
+                    config.setdefault("agents", {})[slot] = {"provider": "claude"}
+                    request.message = f"Wake through {route}"
+                    with mock.patch("adapters.file_inbox.subprocess.Popen") as ide:
+                        result = self._inbox_routes(config, request)[route]()
+                    self.assertTrue(result.ok, result.error)
+                    path = Path(result.payload_path)
+                    self.assertEqual(ide.call_args.args[0], ["code", "-r", str(path)])
+                    self.assertEqual(ide.call_args.kwargs["cwd"], str(worktree))
+                    self.assertIn(result.run_id, path.parts)
+                    self.assertEqual(path.name, "claude.md")
+                    self.assertFalse(path.is_relative_to(worktree))
+                    deliveries.append((path, request.message))
+
+            self.assertEqual(len({path for path, _ in deliveries}), 3)
+            for path, message in deliveries:
+                self.assertIn(message, path.read_text())
+            clean, detail = _refresh_reused_worker_worktree(repo, worktree, base, "task/inbox")
+            self.assertTrue(clean, detail)
+            head = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+            self.assertEqual(head, base)
+
+    def test_isolated_inbox_preserves_explicit_custom_mailboxes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config, request, _ = self._inbox_case(root, None, None)
+            worktree = Path(request.metadata["workspace_path"])
+            request.metadata["workspace_mode"] = "isolated_worktree"
+            config["providers"]["claude"]["file_inbox"] = {"path": str(root / "external.md")}
+            deliver = self._inbox_routes(config, request)["direct"]
+            external = deliver()
+            self.assertTrue(external.ok, external.error)
+            self.assertEqual(Path(external.payload_path), root / "external.md")
+            self.assertTrue(Path(external.payload_path).is_file())
+            for target in ("custom.md", str(worktree / "custom.md"), ".llm-inbox/custom.md"):
+                with self.subTest(target=target):
+                    config["providers"]["claude"]["file_inbox"]["path"] = target
+                    result = deliver()
+                    self.assertTrue(result.ok, result.error)
+                    self.assertEqual(Path(result.payload_path), worktree / target)
+                    self.assertIn(request.message, Path(result.payload_path).read_text())
+
+    def test_isolated_standard_inbox_refuses_a_runtime_directory_inside_the_leased_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, request, _ = self._inbox_case(Path(tmpdir), None, None)
+            worktree = Path(request.metadata["workspace_path"])
+            config["paths"]["state_file"] = str(worktree / "state.json")
+            request.metadata["workspace_mode"] = "isolated_worktree"
+            result = self._inbox_routes(config, request)["direct"]()
+            self.assertFalse(result.ok)
+            self.assertIn("isolated worktree", result.error)
+            self.assertIsNone(result.payload_path)
+            self.assertEqual(list(worktree.iterdir()), [])
+
+    def test_isolated_protected_task_writes_no_runtime_mailbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, request, _ = self._inbox_case(Path(tmpdir), ["guarded/zone"], ["guarded/zone"])
+            request.metadata["workspace_mode"] = "isolated_worktree"
+            result = self._inbox_routes(config, request)["claude"]()
+            self.assertFalse(result.ok)
+            self.assertIsNone(result.payload_path)
+            self.assertFalse(common.worker_runtime_paths(config, "probe")["status_path"].parents[1].exists())
+
     def test_protected_malformed_or_drifted_tasks_never_reach_an_inbox_file(self) -> None:
         cases = {
             "protected": (["guarded/zone"], ["guarded/zone"]),
