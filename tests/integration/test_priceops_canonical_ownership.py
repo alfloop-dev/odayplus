@@ -301,11 +301,12 @@ def _assert_source_not_ready(response):
     assert response.json()["error"]["correlation_id"] == "synthetic-lineage-http"
 
 
-@pytest.mark.parametrize("snapshot_ids", [None, ["arbitrary-not-a-snapshot"]])
-def test_production_missing_lineage_returns_actionable_422_without_effects(production_lineage_context, snapshot_ids):
+def test_production_legacy_plan_missing_lineage_returns_actionable_422_without_effects(production_lineage_context):
+    """A plan persisted before creation enforced lineage still fails closed at optimize."""
     client, repository, audit, _optimizer = production_lineage_context
-    _created_simulated_lineage_plan(client, _lineage_proposal(snapshot_ids))
-    assert repository.get_plan("missing-lineage-plan").items[0].source_snapshot_ids == ()
+    _created_simulated_lineage_plan(client, _lineage_proposal(["synthetic-price-snapshot"]))
+    plan = repository.get_plan("missing-lineage-plan")
+    repository.save_plan(replace(plan, items=tuple(replace(item, source_snapshot_ids=()) for item in plan.items)))
     for _attempt in range(2):
         response = client.post("/priceops/plans/missing-lineage-plan/optimize",
                                json={"reason": "synthetic verification"},
@@ -316,7 +317,7 @@ def test_production_missing_lineage_returns_actionable_422_without_effects(produ
     assert not [event for event in audit.list_events() if event.event_type == "priceops.optimized.v1"]
 
 
-@pytest.mark.parametrize("snapshot_ids", [None, ["arbitrary-not-a-snapshot"]])
+@pytest.mark.parametrize("snapshot_ids", [None, [], ["  "]])
 def test_production_batch_missing_lineage_422_rolls_back_creation(production_lineage_context, snapshot_ids):
     client, repository, audit, _optimizer = production_lineage_context
     for _attempt in range(2):
@@ -333,10 +334,7 @@ def test_missing_solver_dependency_remains_500(production_lineage_context, monke
     import builtins
 
     client, repository, audit, _optimizer = production_lineage_context
-    _created_simulated_lineage_plan(client, _lineage_proposal(None))
-    plan = repository.get_plan("missing-lineage-plan")
-    repository.save_plan(replace(plan, items=tuple(replace(item, source_snapshot_ids=("synthetic-dependency-control",))
-                                                  for item in plan.items)))
+    _created_simulated_lineage_plan(client, _lineage_proposal(["synthetic-dependency-control"]))
     original_import = builtins.__import__
     calls = []
 
@@ -370,11 +368,11 @@ def test_unrelated_production_execution_error_is_not_lineage_422(production_line
 
     monkeypatch.setattr(optimizer, "optimize", unavailable)
     if batch:
-        response = client.post("/priceops/optimizer-jobs", json={"plans": [_lineage_proposal(None)]},
+        response = client.post("/priceops/optimizer-jobs", json={"plans": [_lineage_proposal(["synthetic-control"])]},
                                headers={"Idempotency-Key": "unrelated-batch"})
         assert repository.get_plan("missing-lineage-plan") is None
     else:
-        _created_simulated_lineage_plan(client, _lineage_proposal(None))
+        _created_simulated_lineage_plan(client, _lineage_proposal(["synthetic-control"]))
         response = client.post("/priceops/plans/missing-lineage-plan/optimize", json={"reason": "synthetic verification"},
                                headers={"Idempotency-Key": "unrelated-single"})
         assert repository.get_plan("missing-lineage-plan").status.value == "simulated"
