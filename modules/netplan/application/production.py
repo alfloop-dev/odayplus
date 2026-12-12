@@ -36,6 +36,15 @@ from solver.netplan.robust import (
     STATUS_FAILED as ROBUST_FAILED,
 )
 from solver.netplan.robust import (
+    STATUS_FEASIBLE as ROBUST_FEASIBLE,
+)
+from solver.netplan.robust import (
+    STATUS_INFEASIBLE as ROBUST_INFEASIBLE,
+)
+from solver.netplan.robust import (
+    STATUS_OPTIMAL as ROBUST_OPTIMAL,
+)
+from solver.netplan.robust import (
     STATUS_SOLVER_UNAVAILABLE,
     STATUS_UNBOUNDED,
     RobustNetPlanConstraints,
@@ -211,7 +220,7 @@ class NetPlanProductionExecutor:
             ):
                 raise NetPlanProductionInputError(message)
             raise NetPlanProductionExecutionError(message)
-        if robust.solver_status not in {STATUS_OPTIMAL, STATUS_FEASIBLE, STATUS_INFEASIBLE}:
+        if robust.solver_status not in {ROBUST_OPTIMAL, ROBUST_FEASIBLE, ROBUST_INFEASIBLE}:
             raise NetPlanSolverUnavailableError(
                 f"CVXPY robust NetPlan returned unsupported status {robust.solver_status!r}"
             )

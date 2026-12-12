@@ -25,8 +25,7 @@ from fastapi.testclient import TestClient
 
 from apps.api.app.routes.netplan import create_netplan_router
 from models.shared_ml.oss_capabilities import OssCapabilityStatus
-from modules.netplan.application import NetPlanProductionExecutor
-from modules.netplan.application import production
+from modules.netplan.application import NetPlanProductionExecutor, production
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
@@ -306,19 +305,21 @@ class TestSolveMapsInputRejectionAndUnavailability:
         assert response.json()["detail"]["correlation_id"] == "corr-solve"
         assert api.repository.get_solve(scenario_id) is None
 
-    def test_cp_sat_unknown_or_invalid_is_503_not_infeasible(self, api, monkeypatch, caplog) -> None:
+    @pytest.mark.parametrize("status_name", ["UNKNOWN", "MODEL_INVALID"])
+    def test_cp_sat_unknown_or_invalid_is_503_not_infeasible(
+        self, api, monkeypatch, caplog, status_name,
+    ) -> None:
         from ortools.sat.python import cp_model
 
         created = _create(api, stores=[_store("store-a")])
         assert created.status_code == 201, created.text
         scenario_id = created.json()["scenario_id"]
-        for status in (cp_model.UNKNOWN, cp_model.MODEL_INVALID):
-            monkeypatch.setattr(cp_model.CpSolver, "solve", lambda *_a, **_k: status)
-            response = _solve(api, scenario_id)
-            assert response.status_code == 503, response.text
-            assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
-            assert response.json()["detail"]["correlation_id"] == "corr-solve"
-            _assert_unsolved(api, scenario_id)
+        monkeypatch.setattr(cp_model.CpSolver, "solve", lambda *_a, **_k: getattr(cp_model, status_name))
+        response = _solve(api, scenario_id)
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
+        assert response.json()["detail"]["correlation_id"] == "corr-solve"
+        _assert_unsolved(api, scenario_id)
         assert "corr-solve" in caplog.text
         assert "NetPlan solver runtime unavailable" in caplog.text
 
@@ -345,6 +346,9 @@ class TestSolveMapsInputRejectionAndUnavailability:
         response = _solve(api, scenario_id)
         assert response.status_code == 503, response.text
         assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
+        assert "unsupported status" in response.json()["detail"]["message"]
+        expected_engine = {"primary": "OR-Tools", "frontier": "pymoo", "robust": "CVXPY"}[engine]
+        assert expected_engine in response.json()["detail"]["message"]
         _assert_unsolved(api, scenario_id)
 
     def test_confirmed_infeasible_is_still_saved(self, api) -> None:
@@ -356,7 +360,7 @@ class TestSolveMapsInputRejectionAndUnavailability:
         scenario_id = created.json()["scenario_id"]
         response = _solve(api, scenario_id)
         assert response.status_code == 200, response.text
-        assert response.json()["result"]["solver_status"] == "INFEASIBLE"
+        assert response.json()["result"]["solver_status"] == "infeasible"
         assert api.repository.get_solve(scenario_id) is not None
         assert api.repository.get_scenario(scenario_id).status.value == "infeasible"
 
@@ -397,6 +401,7 @@ class TestSolveMapsInputRejectionAndUnavailability:
         assert response.status_code == 503, response.text
         assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
         assert response.json()["detail"]["correlation_id"] == "corr-solve"
+        assert "metadata is unavailable" in response.json()["detail"]["message"]
         assert "corr-solve" in caplog.text
         assert "NetPlan solver runtime unavailable" in caplog.text
         _assert_unsolved(api, scenario_id)
