@@ -277,7 +277,8 @@ def test_pre_lineage_durable_receipt_replays_without_reexecuting(
         ),
     )
     plans_before = [plan.to_dict() for plan in repository.list_plans()]
-    events_before = audit.list_events()
+    business_events = ("priceops.plan_created.v1", "priceops.optimized.v1", "priceops.exploration_previewed.v1")
+    events_before = _events(audit, *business_events)
     headers = {"Idempotency-Key": "pre-lineage-key"}
     active_client = client(mode)
     replay = active_client.post(endpoint, json=_command(kind, snapshot_ids), headers=headers)
@@ -292,7 +293,8 @@ def test_pre_lineage_durable_receipt_replays_without_reexecuting(
         assert conflict.status_code == 409, conflict.text
         assert conflict.json()["error"]["code"] == "idempotency_conflict"
     assert [plan.to_dict() for plan in repository.list_plans()] == plans_before
-    assert audit.list_events() == events_before
+    # Authorization still audits every request, including a replay or conflict.
+    assert _events(audit, *business_events) == events_before
 
 
 @pytest.mark.parametrize("kind,mode,status_code", [
@@ -309,7 +311,8 @@ def test_nonempty_lineage_and_verified_actor_remain_in_command_fingerprint(durab
     body = _command(kind, ["synthetic-source-a"])
     first = active_client.post(endpoint, json=body, headers=headers)
     assert first.status_code == status_code, first.text
-    events_before = audit.list_events()
+    business_events = ("priceops.plan_created.v1", "priceops.optimized.v1", "priceops.exploration_previewed.v1")
+    events_before = _events(audit, *business_events)
     replay = active_client.post(endpoint, json=body, headers=headers)
     assert replay.status_code == status_code, replay.text
     assert replay.json()["idempotent_replay"] is True
@@ -321,4 +324,4 @@ def test_nonempty_lineage_and_verified_actor_remain_in_command_fingerprint(durab
         conflict = active_client.post(endpoint, json=changed_body, headers={**headers, "x-subject-id": actor})
         assert conflict.status_code == 409, conflict.text
         assert conflict.json()["error"]["code"] == "idempotency_conflict"
-    assert audit.list_events() == events_before
+    assert _events(audit, *business_events) == events_before
