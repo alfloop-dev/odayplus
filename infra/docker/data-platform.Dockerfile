@@ -33,6 +33,7 @@ RUN base_digest="${PYTHON_BASE_IMAGE##*@sha256:}" \
       *) test "${#ODP_RELEASE_SHA}" -eq 40 ;; \
     esac \
     && python -m pip install --no-cache-dir \
+      "pip==26.3.1" \
       "alembic==1.18.5" \
       "dagster==1.13.15" \
       "dlt[postgres] @ file:///app/infra/vendor/dlt/dlt-1.31.0-1oday1-py3-none-any.whl#sha256=6bd3c542f11d4df4023822756484af2a0ec20c29fd19d4e15121cfc815bf9a3a" \

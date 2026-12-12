@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:sha256-213efba407740549bdf391feba873cc7",
+  "serialNumber": "urn:uuid:sha256-c29f75aa58fc9045a80b325f4b555988",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-12T13:53:21.925445+00:00",
+    "timestamp": "2026-12-12T14:14:14.295893+00:00",
     "tools": [
       {
         "vendor": "ODay Plus",
@@ -16,21 +16,21 @@
       "name": "oday-plus",
       "version": "0.1.0",
       "type": "application",
-      "purl": "pkg:generic/alfloop-dev/odayplus@a41a62c04074289250873eb84e692b9d51ca790a",
-      "bom-ref": "pkg:generic/alfloop-dev/odayplus@a41a62c04074289250873eb84e692b9d51ca790a"
+      "purl": "pkg:generic/alfloop-dev/odayplus@e013c4e105d7dcb4603a4fb7ff72a12c7ac77a2b",
+      "bom-ref": "pkg:generic/alfloop-dev/odayplus@e013c4e105d7dcb4603a4fb7ff72a12c7ac77a2b"
     },
     "properties": [
       {
         "name": "git-sha",
-        "value": "a41a62c04074289250873eb84e692b9d51ca790a"
+        "value": "e013c4e105d7dcb4603a4fb7ff72a12c7ac77a2b"
       },
       {
         "name": "sbom-hash",
-        "value": "213efba407740549bdf391feba873cc723a67d44fdf925de3878a939020296ea"
+        "value": "c29f75aa58fc9045a80b325f4b5559884dddac1a8e325a49b5ebe989933f9345"
       },
       {
         "name": "sbom-content-digest",
-        "value": "sha256:d4de0b141f57d0a9d407cb70e42de16ef6203112fbcb7b169b16f66bee8bd80b"
+        "value": "sha256:d91b5b89c8ccec491763daa0a9589053cc79d1f68b94321a295770efadc22f53"
       },
       {
         "name": "container-base-images",
@@ -13766,6 +13766,34 @@
       }
     },
     {
+      "name": "pip",
+      "version": "26.3.1",
+      "type": "library",
+      "purl": "pkg:pypi/pip@26.3.1",
+      "bom-ref": "pkg:pypi/pip@26.3.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA256",
+          "content": "ee241985dd691cdaad474d27452e5014a546fb24b174c8b6419f8b77792c6a79"
+        },
+        {
+          "alg": "SHA256",
+          "content": "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"
+        }
+      ],
+      "supplier": {
+        "name": "The pip developers <distutils-sig@python.org>"
+      }
+    },
+    {
       "name": "platformdirs",
       "version": "4.11.0",
       "type": "library",
@@ -18646,7 +18674,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:generic/alfloop-dev/odayplus@a41a62c04074289250873eb84e692b9d51ca790a",
+      "ref": "pkg:generic/alfloop-dev/odayplus@e013c4e105d7dcb4603a4fb7ff72a12c7ac77a2b",
       "dependsOn": [
         "pkg:npm/@deck.gl/core@9.3.7",
         "pkg:npm/@deck.gl/layers@9.3.7",
@@ -18686,6 +18714,7 @@
         "pkg:pypi/ortools@9.15.6755",
         "pkg:pypi/pandas@2.3.3",
         "pkg:pypi/pgserver@0.1.4",
+        "pkg:pypi/pip@26.3.1",
         "pkg:pypi/psycopg@3.3.4",
         "pkg:pypi/pydantic@2.13.4",
         "pkg:pypi/pymoo@0.6.2",
@@ -21617,6 +21646,7 @@
         "pkg:pypi/optuna@4.9.0",
         "pkg:pypi/ortools@9.15.6755",
         "pkg:pypi/pandas@2.3.3",
+        "pkg:pypi/pip@26.3.1",
         "pkg:pypi/psycopg@3.3.4",
         "pkg:pypi/pydantic@2.13.4",
         "pkg:pypi/pymoo@0.6.2",

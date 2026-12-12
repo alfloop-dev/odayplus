@@ -7,6 +7,8 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "bjoe734", email = "bjoe734@gmail.com" }]
 dependencies = [
+    # Patch the pip already shipped in all four Python base images.
+    "pip==26.3.1",
     # API
     "fastapi>=0.115",
     "pyyaml>=6.0.3",

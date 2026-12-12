@@ -85,6 +85,7 @@ def test_dlt_packaging_build_is_shared_and_hash_authenticated() -> None:
     for manifest_path in (ROOT / "pyproject.toml", ROOT / "apps/data_platform/pyproject.toml"):
         manifest = tomllib.loads(manifest_path.read_text())
         assert "dlt[postgres]==1.31.0" in manifest["project"]["dependencies"]
+        assert "pip==26.3.1" in manifest["project"]["dependencies"]
         source = manifest["tool"]["uv"]["sources"]["dlt"]["path"]
         assert (manifest_path.parent / source).resolve() == wheel
         assert "exclude-dependencies" not in manifest["tool"]["uv"]
@@ -92,6 +93,11 @@ def test_dlt_packaging_build_is_shared_and_hash_authenticated() -> None:
     lock = tomllib.loads((ROOT / "uv.lock").read_text())
     package = next(item for item in lock["package"] if item["name"] == "dlt")
     assert package["version"] == "1.31.0"
+    pip = next(item for item in lock["package"] if item["name"] == "pip")
+    assert pip["version"] == "26.3.1"
+    assert pip["wheels"][0]["hash"] == (
+        "sha256:5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"
+    )
     assert package["source"] == {"path": relative}
     assert package["wheels"] == [{"filename": wheel.name, "hash": "sha256:" + digest}]
     assert "orjson" not in {item["name"] for item in lock["package"]}
@@ -116,6 +122,7 @@ def test_standalone_data_platform_retains_its_runtime_import_dependencies() -> N
     assert "pymongo>=4.18.3,<5" in requirements
     dockerfile = DOCKERFILE.read_text()
     assert '"pymongo==4.18.3"' in dockerfile
+    assert '"pip==26.3.1"' in dockerfile
     for requirement in ("httpx==0.28.1", "h3==4.5.0"):
         assert requirement in requirements
         assert f'"{requirement}"' in dockerfile
