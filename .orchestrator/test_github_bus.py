@@ -7912,5 +7912,358 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         poll_mg.assert_called_once()
 
 
+class UpstreamReleaseWatchTests(unittest.TestCase):
+    """Exercise the existing outbound loop, durable bus and real resume queue.
+
+    Only GitHub/template transports are replaced. The original supervisor's
+    owner-notification gates and queue custody checks remain in the call chain.
+    All writes target a synthetic board under the test temporary directory.
+    """
+
+    def setUp(self) -> None:
+        import supervisor
+
+        self.supervisor = supervisor
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.config = {
+            "paths": {key: str(root / key) for key in (
+                "status_file", "event_queue", "activity_log", "github_bus_state",
+            )},
+            "agents": {
+                "worker": {"id": "worker", "display_name": "Worker", "provider": "codex"},
+                "reviewer": {"id": "reviewer", "display_name": "Reviewer", "provider": "claude"},
+            },
+            "providers": {"codex": {}, "claude": {}},
+            "branch_workflow": {"task_pr": {"auto_merge": False}},
+        }
+        self.now = datetime(2026, 12, 12, 12, tzinfo=UTC)
+        self.baseline = "2026-12-01T00:00:00Z"
+        self.new_release = "2026-12-12T10:00:00Z"
+        self.watch = {
+            "blocker_created_at": "2026-12-02T00:00:00Z",
+            "owner": "Worker", "reviewer": "Reviewer",
+            "repositories": {"upstream/project": self.baseline},
+        }
+        self.task = {
+            "id": "RELEASE-WATCH-001", "status": "blocked", "owner": "Worker",
+            "reviewer": "Reviewer", "depends_on": [], "title": "Original task",
+            "next": "Original blocker and installation evidence still required",
+            "upstream_release_watch": copy.deepcopy(self.watch),
+        }
+        self.status = {
+            "tasks": [self.task], "handoffs": [],
+            "blockers": [{
+                "task_id": self.task["id"], "owner": "Worker", "status": "open",
+                "created_at": self.watch["blocker_created_at"],
+                "waiting_for": "Reviewer", "message": "Original blocker",
+            }],
+        }
+        self.bus = github_bus.default_bus_state()
+        self.runtime = {"workers": {}, "queue": {"events": {}}}
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(github_bus, "_iso_now_dt", side_effect=lambda: self.now))
+        stack.enter_context(mock.patch.object(github_bus, "render_wakeup_message", return_value="Original task wakeup"))
+        stack.enter_context(mock.patch.object(github_bus, "execution_context_files", return_value=["task-brief"]))
+        self.ops = stack.enter_context(mock.patch.object(github_bus, "upsert_ops_issue", return_value=False))
+        self.gh = stack.enter_context(mock.patch.object(github_bus, "gh_json", return_value=self.response(self.new_release)))
+        self.transition = stack.enter_context(mock.patch.object(github_bus, "run_ai_status", side_effect=AssertionError("no lifecycle mutations")))
+
+    def response(self, published, slug="upstream/project"):
+        return {"data": {"repository": {
+            "nameWithOwner": slug, "isPrivate": False,
+            "latestRelease": {
+                "isDraft": False, "isPrerelease": False, "publishedAt": published,
+                "name": "UNTRUSTED TITLE", "tagName": "UNTRUSTED TAG",
+                "description": "UNTRUSTED BODY", "url": "https://untrusted.invalid",
+            },
+        }}}
+
+    def sync(self):
+        before = copy.deepcopy(self.status)
+        Path(self.config["paths"]["status_file"]).write_text(json.dumps(self.status), encoding="utf-8")
+        changed = github_bus.sync_outbound(self.config, self.bus, self.status, self.runtime, "local/control")
+        self.assertEqual(self.status, before)
+        self.assertEqual(json.loads(Path(self.config["paths"]["status_file"]).read_text()), before)
+        self.transition.assert_not_called()
+        return changed
+
+    def events(self):
+        return load_jsonl(Path(self.config["paths"]["event_queue"]))
+
+    def restart(self):
+        github_bus.save_bus_state(self.config, self.bus)
+        self.bus = github_bus.load_bus_state(self.config)
+
+    def complete_queue(self):
+        for event in self.events():
+            self.runtime["queue"]["events"][event["event_id"]] = {"status": "completed"}
+
+    def saved(self):
+        return self.bus["tasks"].get(self.task["id"], {}).get("upstream_release_watch")
+
+    def test_without_explicit_watch_only_original_opsbus_runs(self):
+        self.task.pop("upstream_release_watch")
+        self.ops.return_value = True
+        self.assertTrue(self.sync())
+        self.ops.assert_called_once_with(
+            self.config, self.bus, "local/control", self.task, "Original blocker", "Waiting for: Reviewer",
+        )
+        self.gh.assert_not_called()
+        self.assertEqual(self.events(), [])
+        self.assertIsNone(self.saved())
+
+    def test_unchanged_release_is_throttled_across_restart(self):
+        self.gh.return_value = self.response(self.baseline)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.saved()["notified_releases"], {})
+        self.restart()  # no OpsBus hash exists: watch state itself must survive pruning
+        self.now += timedelta(seconds=3599)
+        self.assertFalse(self.sync())
+        self.assertEqual(self.gh.call_count, 1)
+        self.now += timedelta(seconds=1)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.gh.call_count, 2)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.ops.call_count, 3)
+
+    def test_two_new_releases_coalesce_and_same_release_never_repeats(self):
+        self.task["upstream_release_watch"]["repositories"]["another/project-two"] = self.baseline
+
+        def answer(args):
+            fields = {arg.split("=", 1)[0]: arg.split("=", 1)[1] for arg in args if "=" in arg}
+            self.assertEqual(args[:4], ["api", "graphql", "-f", (
+                "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name)"
+                "{nameWithOwner isPrivate latestRelease{isDraft isPrerelease publishedAt}}}"
+            )])
+            return self.response(self.new_release, f"{fields['owner']}/{fields['name']}")
+
+        self.gh.side_effect = answer
+        self.assertTrue(self.sync())
+        events = self.events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(self.gh.call_count, 2)
+        event = events[0]
+        self.assertEqual(event["reason"], "github_retry")
+        self.assertEqual(event["target_agent"], "worker")
+        self.assertEqual(event["metadata"]["task"], {"id": self.task["id"], "owner": "Worker", "reviewer": "Reviewer"})
+        self.assertIn("installation evidence once", event["message"])
+        self.assertNotIn("UNTRUSTED", json.dumps(event))
+        self.assertNotIn("untrusted.invalid", json.dumps(event))
+        self.assertEqual(self.saved()["notified_releases"], {
+            "upstream/project": self.new_release, "another/project-two": self.new_release,
+        })
+        self.complete_queue()
+        self.restart()
+        self.now += timedelta(hours=1)
+        self.sync()
+        self.assertEqual(self.gh.call_count, 4)
+        self.assertEqual(len(self.events()), 1)
+        self.new_release = "2026-12-12T11:00:00Z"
+        self.now += timedelta(hours=1)
+        self.sync()
+        self.assertEqual(len(self.events()), 2)
+
+    def test_unknown_or_failed_evidence_never_notifies_or_disrupts_opsbus(self):
+        responses = [None, [], {}, {"data": None}, {"data": {"repository": None}},
+                     {"errors": [{"message": "UNTRUSTED FAILURE"}], **self.response(self.new_release)}]
+        for field, value in (("nameWithOwner", "other/repo"), ("isPrivate", True), ("isPrivate", None),
+                             ("latestRelease", None), ("latestRelease", [])):
+            response = self.response(self.new_release)
+            response["data"]["repository"][field] = value
+            responses.append(response)
+        for field in ("nameWithOwner", "isPrivate", "latestRelease"):
+            response = self.response(self.new_release)
+            del response["data"]["repository"][field]
+            responses.append(response)
+        for field, value in (("isDraft", True), ("isPrerelease", True), ("isDraft", 0),
+                             ("isPrerelease", None), ("publishedAt", "2026-11-30T00:00:00Z"),
+                             ("publishedAt", "2026-12-13T00:00:00Z"),
+                             ("publishedAt", "2026-12-12T10:00:00"),
+                             ("publishedAt", "2026-12-12T10:00:00+00:00"),
+                             ("publishedAt", "2026-02-30T10:00:00Z"), ("publishedAt", 1)):
+            response = self.response(self.new_release)
+            response["data"]["repository"]["latestRelease"][field] = value
+            responses.append(response)
+        for field in ("isDraft", "isPrerelease", "publishedAt"):
+            response = self.response(self.new_release)
+            del response["data"]["repository"]["latestRelease"][field]
+            responses.append(response)
+        for response in responses:
+            with self.subTest(response=response):
+                self.bus = github_bus.default_bus_state()
+                self.gh.return_value = response
+                self.assertTrue(self.sync())
+                self.assertEqual(self.events(), [])
+                self.assertEqual(self.saved()["notified_releases"], {})
+                self.assertIsNone(self.bus["offline_until"])
+        for error in (github_bus.GitHubBusOffline("offline"), github_bus.GitHubBusError("unknown"), ValueError("bad json")):
+            with self.subTest(error=error):
+                self.bus = github_bus.default_bus_state()
+                self.gh.side_effect = error
+                self.sync()
+                self.assertEqual(self.events(), [])
+                self.restart()
+                self.assertFalse(self.sync())
+                self.assertIsNone(self.bus["offline_until"])
+
+    def test_partial_two_repo_evidence_and_rollback_fail_closed(self):
+        self.task["upstream_release_watch"]["repositories"]["another/repo"] = self.baseline
+        self.gh.side_effect = [self.response(self.new_release), None]
+        self.sync()
+        self.assertEqual(self.events(), [])
+        self.gh.side_effect = [self.response(self.new_release), self.response(self.new_release, "another/repo")]
+        self.now += timedelta(hours=1)
+        self.sync()
+        self.assertEqual(len(self.events()), 1)
+        self.complete_queue()
+        self.restart()
+        self.gh.side_effect = [self.response("2026-12-12T11:00:00Z"), self.response(self.baseline, "another/repo")]
+        self.now += timedelta(hours=1)
+        self.sync()
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.saved()["notified_releases"]["another/repo"], self.new_release)
+
+    def test_malformed_or_stale_watch_cannot_probe(self):
+        original = copy.deepcopy(self.status)
+        invalid_watches = [None, [], {}, {**self.watch, "owner": "SomeoneElse"},
+                           {**self.watch, "reviewer": "SomeoneElse"}]
+        for key in self.watch:
+            watch = copy.deepcopy(self.watch)
+            del watch[key]
+            invalid_watches.append(watch)
+        for stamp in (None, 123, "2026-12-02", "2026-12-02T00:00:00", "2026-12-02T00:00:00+00:00", "2026-12-02T00:00:01Z"):
+            invalid_watches.append({**self.watch, "blocker_created_at": stamp})
+        for repos in ({}, [], {"one/repo": self.baseline, "two/repo": self.baseline, "three/repo": self.baseline},
+                      {"https://github.com/upstream/project": self.baseline}, {"upstream/project/extra": self.baseline},
+                      {"-owner/project": self.baseline}, {"upstream/..": self.baseline},
+                      {"upstream/project\n": self.baseline}, {"upstream/project": None},
+                      {"upstream/project": "2026-12-01T00:00:00"}, {"upstream/project": "2027-01-01T00:00:00Z"}):
+            invalid_watches.append({**self.watch, "repositories": repos})
+        for watch in invalid_watches:
+            with self.subTest(watch=watch):
+                self.task["upstream_release_watch"] = watch
+                self.sync()
+                self.gh.assert_not_called()
+                self.assertIsNone(self.saved())
+        self.task.update(copy.deepcopy(original["tasks"][0]))
+        for blockers in ([], [dict(self.status["blockers"][0], owner="Other")],
+                         [dict(self.status["blockers"][0], status="resolved")],
+                         self.status["blockers"] * 2):
+            with self.subTest(blockers=blockers):
+                self.status["blockers"] = blockers
+                self.sync()
+                self.gh.assert_not_called()
+        self.assertEqual(self.events(), [])
+
+    def test_normal_owner_policy_human_and_dependency_gates_are_reused(self):
+        changes = [
+            {"non_dispatchable": True}, {"task_class": "human_gate"}, {"gate_status": "pending_human_signoff"},
+            {"human_required_roles": ["ops"]}, {"human_continuation_approval": {}},
+            {"requires_human_approval": True}, {"waiting_for": "Human/Ops"}, {"human_gate": "pending"},
+            {"review_churn_escalated_at_count": 2, "review_churn_reassigned_at_count": 1},
+            {"review_churn_previous_owner": "Worker", "review_churn_last_reassigned_at": self.watch["blocker_created_at"]},
+            {"depends_on": ["DEP-WATCH-001"]},
+        ]
+        original = copy.deepcopy(self.task)
+        self.status["tasks"].append({"id": "DEP-WATCH-001", "status": "todo"})
+        for change in changes:
+            with self.subTest(change=change):
+                self.task.clear()
+                self.task.update(copy.deepcopy(original))
+                self.task.update(change)
+                self.sync()
+                self.gh.assert_not_called()
+        self.task.clear()
+        self.task.update(original)
+        self.config["ready_dispatcher"] = {"disabled_agents": ["Worker"]}
+        self.sync()
+        self.gh.assert_not_called()
+        self.config["ready_dispatcher"] = {"role_provider_policy": {"enabled": True, "roles": {"owner": {"allowed_providers": []}}}}
+        self.sync()  # malformed or denied policy must also fail closed
+        self.gh.assert_not_called()
+        self.assertEqual(self.events(), [])
+
+    def test_busy_or_queued_owner_is_not_probed_and_does_not_consume_release(self):
+        self.runtime["workers"] = {"run": {"agent_id": "worker", "status": "running", "task_id": "OTHER-TASK"}}
+        self.assertFalse(self.sync())
+        self.gh.assert_not_called()
+        self.assertIsNone(self.saved())
+        self.runtime["workers"] = {}
+        self.sync()
+        self.assertEqual(len(self.events()), 1)
+        self.restart()
+        self.now += timedelta(hours=2)
+        self.assertFalse(self.sync())  # the undelivered resume stays in original queue custody
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.gh.call_count, 1)
+
+    def test_existing_unrelated_owner_queue_does_not_consume_release(self):
+        github_bus.enqueue_event(self.config, {
+            "task_id": "OTHER-QUEUED-TASK", "target_agent": "worker", "provider": "codex",
+            "reason": "owned_ready_dispatch", "message": "Existing queue custody",
+        })
+        self.assertFalse(self.sync())
+        self.gh.assert_not_called()
+        self.assertIsNone(self.saved())
+        self.complete_queue()
+        self.sync()
+        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.saved()["notified_releases"], {"upstream/project": self.new_release})
+
+    def test_human_blocker_and_busy_logical_slot_do_not_probe(self):
+        blocker = self.status["blockers"][0]
+        for change in ({"waiting_for": "Human/Ops"}, {"requires_human_approval": True}):
+            with self.subTest(change=change):
+                original = dict(blocker)
+                blocker.update(change)
+                self.sync()
+                self.gh.assert_not_called()
+                blocker.clear()
+                blocker.update(original)
+        self.runtime["workers"] = {"slot": {
+            "agent_id": "worker_slot", "logical_agent_id": "worker", "status": "running",
+        }}
+        self.assertFalse(self.sync())
+        self.gh.assert_not_called()
+        self.assertIsNone(self.saved())
+
+    def test_failed_queue_admission_does_not_consume_release(self):
+        with mock.patch.object(github_bus, "queue_resume_for_task", return_value=False):
+            self.sync()
+        self.assertEqual(self.saved()["notified_releases"], {})
+        self.restart()
+        self.now += timedelta(hours=1)
+        self.sync()
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.saved()["notified_releases"], {"upstream/project": self.new_release})
+
+    def test_original_launch_gate_rechecks_notification_identity_and_gates(self):
+        self.sync()
+        event = self.events()[0]
+        task_map = {self.task["id"]: self.task}
+        self.assertIsNone(self.supervisor.stale_dispatch_skip_message(self.config, event, task_map))
+        for change in ({"owner": "Reviewer"}, {"reviewer": "Worker"}, {"task_class": "human_gate"},
+                       {"status": "review"}, {"non_dispatchable": True}):
+            with self.subTest(change=change):
+                task = {**self.task, **change}
+                self.assertIsNotNone(self.supervisor.stale_dispatch_skip_message(self.config, event, {task["id"]: task}))
+        dependent = {**self.task, "depends_on": ["DEP-WATCH-001"]}
+        self.assertIsNotNone(self.supervisor.stale_dispatch_skip_message(
+            self.config, event, {dependent["id"]: dependent, "DEP-WATCH-001": {"id": "DEP-WATCH-001", "status": "todo"}},
+        ))
+
+    def test_upstream_failure_does_not_skip_other_ops_work(self):
+        other = {"id": "OTHER-OPS-001", "status": "blocked", "owner": "Worker", "next": "unchanged"}
+        self.status["tasks"].append(other)
+        self.gh.side_effect = github_bus.GitHubBusOffline("upstream unavailable")
+        self.sync()
+        self.assertEqual(self.ops.call_count, 2)
+        self.assertIsNone(self.bus["offline_until"])
+        self.assertEqual(self.events(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

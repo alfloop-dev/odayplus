@@ -2719,6 +2719,12 @@ def check_upstream_release_watch(
     # revalidation, and itself imports this bus. Do not restate its gates here.
     import supervisor
 
+    if supervisor.is_human_gate_agent(watch["reviewer"]) or any(
+        supervisor.is_human_gate_agent(record.get("waiting_for"))
+        or supervisor.runtime_ai_status.task_unresolved_human_or_independent_gate_reason(record)
+        for record in (task, blockers[0])
+    ):
+        return False
     agent = agent_config_for(config, watch["owner"])
     task_map = supervisor.task_index_from_status(config, status)
     event = {
@@ -2739,7 +2745,7 @@ def check_upstream_release_watch(
         return False
 
     entry = task_bus_entry(bus_state, task["id"])
-    saved = entry.get("upstream_release_watch") or {}
+    saved = entry.get("upstream_release_watch", {})
     if not isinstance(saved, dict):
         return False
     if saved.get("last_checked_at") is not None:
