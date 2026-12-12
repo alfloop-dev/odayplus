@@ -761,6 +761,101 @@ def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
         bundle.engine.close()
 
 
+def test_postgresql_summarize_transactions_sums_numeric_without_float_drift(
+    intake_blank_db: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """core.transactions.net_amount is NUMERIC(12,2); SUM must stay exact.
+
+    Casting each row to DOUBLE PRECISION before SUM adds in float8 and drifts:
+    200,000 x 1234.56 gives 246912000.0003961 instead of 246912000.0, the value
+    the old Python sum() over list_transactions produced.
+    """
+
+    _provision_canonical_schema(intake_blank_db)
+    database_url = intake_blank_db.url()
+    apply_upgrade_to_database(database_url)
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    monkeypatch.setenv("ODAY_DATABASE_URL", database_url)
+    bundle = build_persistence(mode="postgresql")
+
+    tenant = Tenant(tenant_name=f"Tenant Bulk Summary {uuid4()}")
+    brand = Brand(
+        tenant_id=tenant.tenant_id,
+        brand_code=f"brand-bulk-sum-{uuid4()}",
+        brand_name="Brand Bulk Summary",
+    )
+    address = AddressLocation(
+        raw_address="台北市大安區大量路 1 號",
+        normalized_address="台北市大安區大量路1號",
+        city="台北市",
+        district="大安區",
+        latitude=25.0330,
+        longitude=121.5430,
+        geocode_precision="rooftop",
+        geocode_confidence=0.98,
+    )
+    store = Store(
+        tenant_id=tenant.tenant_id,
+        brand_id=brand.brand_id,
+        store_name="Tenant Bulk Store",
+        store_status="open",
+        address_id=address.address_id,
+    )
+    succeeded_count = 200_000
+
+    try:
+        bundle.tenant_repository.save_tenant(tenant)
+        bundle.brand_repository.save_brand(brand)
+        bundle.address_location_repository.save_address(address)
+        bundle.store_repository.save_store(store)
+        column_type = bundle.engine.query_one(
+            "SELECT format_type(atttypid, atttypmod) AS column_type "
+            "FROM pg_attribute "
+            "WHERE attrelid = 'core.transactions'::regclass AND attname = 'net_amount'"
+        )
+        assert column_type == {"column_type": "numeric(12,2)"}
+        bundle.engine.execute(
+            "INSERT INTO transactions ("
+            "  store_id, event_time, observation_time, net_amount, "
+            "  transaction_status, source_system"
+            ") SELECT ?, now(), now(), 1234.56, 'succeeded', 'pos' "
+            f"FROM generate_series(1, {succeeded_count})",
+            (store.store_id,),
+        )
+        bundle.transaction_repository.save_transaction(
+            Transaction(
+                store_id=store.store_id,
+                event_time=datetime.now(UTC),
+                observation_time=datetime.now(UTC),
+                net_amount=999.99,
+                transaction_status="failed",
+                source_system="pos",
+            )
+        )
+
+        expected_net = float(
+            sum(
+                float(item.net_amount or 0.0)
+                for item in bundle.transaction_repository.list_transactions(
+                    tenant_id=tenant.tenant_id,
+                )
+                if str(item.transaction_status or "").strip().lower() == "succeeded"
+            )
+        )
+        assert expected_net == 246912000.0
+
+        count, net = bundle.transaction_repository.summarize_transactions(
+            tenant_id=tenant.tenant_id,
+            store_ids=(store.store_id,),
+        )
+        assert count == succeeded_count + 1
+        assert net == expected_net
+        assert type(net) is float
+    finally:
+        bundle.engine.close()
+
+
 def test_postgresql_manual_correction_readback_and_rollback(
     intake_blank_db: Any,
     monkeypatch: pytest.MonkeyPatch,

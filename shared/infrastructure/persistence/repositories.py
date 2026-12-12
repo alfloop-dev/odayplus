@@ -4335,18 +4335,27 @@ class InMemoryTransactionRepository:
         if tenant_id is not None and not store_ids:
             return 0, 0.0
         allowed_stores = set(store_ids) if store_ids else None
-        transaction_count = 0
-        succeeded_net_amount = 0.0
-        for transaction in self._transactions.values():
-            if allowed_stores is not None and transaction.store_id not in allowed_stores:
-                continue
-            transaction_count += 1
+        scoped = [
+            transaction
+            for transaction in self._transactions.values()
+            if allowed_stores is None or transaction.store_id in allowed_stores
+        ]
+
+        def _is_succeeded(transaction: Transaction) -> bool:
             raw_status = transaction.transaction_status
             if isinstance(raw_status, Enum):
                 raw_status = raw_status.value
-            if str(raw_status or "").strip().lower() == "succeeded":
-                succeeded_net_amount += float(transaction.net_amount or 0.0)
-        return transaction_count, float(succeeded_net_amount)
+            return str(raw_status or "").strip().lower() == "succeeded"
+
+        # Built-in sum() is the summation the operator read model used before
+        # (compensated for floats since Python 3.12); a running += drifts on
+        # large volumes of repeated decimal amounts.
+        succeeded_net_amount = sum(
+            float(transaction.net_amount or 0.0)
+            for transaction in scoped
+            if _is_succeeded(transaction)
+        )
+        return len(scoped), float(succeeded_net_amount)
 
 
 class DurableTransactionRepository:
@@ -4496,8 +4505,11 @@ class DurableTransactionRepository:
             store_ids=store_ids,
         )
         # Both expressions contain only fixed table names and bound predicates.
-        # Cast net_amount to DOUBLE PRECISION before summing so PostgreSQL REAL
-        # (float4) columns accumulate in float8, matching Python float summation.
+        # Sum net_amount in its column type and convert to float only once:
+        # PostgreSQL core.transactions.net_amount is NUMERIC(12,2), so SUM is
+        # exact; SQLite REAL SUM uses compensated (Kahan-Babuska-Neumaier)
+        # summation. Both match the Python sum() over list_transactions that
+        # this replaces; a per-row DOUBLE PRECISION cast drifts on large volumes.
         # SQL's default TRIM only removes spaces; match Python str.strip(),
         # including control and Unicode whitespace, on both database engines.
         strip_characters = (
@@ -4510,9 +4522,9 @@ class DurableTransactionRepository:
             "COUNT(*) AS transaction_count, "
             "COALESCE(SUM(CASE "
             "WHEN LOWER(TRIM(COALESCE(transaction_row.transaction_status, ''), ?)) = 'succeeded' "
-            "THEN CAST(COALESCE(transaction_row.net_amount, 0.0) AS DOUBLE PRECISION) "
-            "ELSE 0.0 "
-            "END), 0.0) AS succeeded_net_amount "
+            "THEN COALESCE(transaction_row.net_amount, 0) "
+            "ELSE 0 "
+            "END), 0) AS succeeded_net_amount "
             f"FROM {table_expression}{where_clause}",  # nosec B608
             (strip_characters, *params),
         )

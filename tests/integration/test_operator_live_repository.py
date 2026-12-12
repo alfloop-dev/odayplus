@@ -1591,3 +1591,113 @@ def test_operator_transaction_summary_unavailable_semantics(monkeypatch: Any) ->
         is float
     )
     summarize_spy.assert_not_called()
+
+
+def test_operator_transaction_summary_matches_python_sum_for_large_repeated_decimals(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Many repeated decimal amounts must not drift from the old Python sum().
+
+    A running ``+=`` (or a per-row float8 SUM on PostgreSQL) accumulates
+    rounding error: 50,000 x 123.45 gives 6172500.000005591 instead of the
+    6172500.0 the operator read model produced from list_transactions.
+    """
+
+    succeeded_count = 50_000
+    amount = 123.45
+
+    def _seed_and_verify(bundle: Any) -> None:
+        bundle.tenant_repository.save_tenant(
+            Tenant(tenant_id="tenant-bulk", tenant_name="Tenant Bulk")
+        )
+        bundle.brand_repository.save_brand(
+            Brand(
+                brand_id="brand-bulk",
+                tenant_id="tenant-bulk",
+                brand_code="brand-bulk",
+                brand_name="Brand Bulk",
+            )
+        )
+        bundle.address_location_repository.save_address(
+            AddressLocation(
+                address_id="addr-bulk",
+                raw_address="1 Bulk Rd",
+                city="Taipei",
+            )
+        )
+        bundle.store_repository.save_store(
+            Store(
+                store_id="store-bulk",
+                tenant_id="tenant-bulk",
+                brand_id="brand-bulk",
+                store_name="Store Bulk",
+                store_status="open",
+                address_id="addr-bulk",
+            )
+        )
+        rows = [
+            Transaction(
+                transaction_id=f"txn-bulk-{index:06d}",
+                store_id="store-bulk",
+                net_amount=amount,
+                transaction_status="succeeded",
+                source_system="pos",
+            )
+            for index in range(succeeded_count)
+        ]
+        rows.append(
+            Transaction(
+                transaction_id="txn-bulk-failed",
+                store_id="store-bulk",
+                net_amount=999.99,
+                transaction_status="failed",
+                source_system="pos",
+            )
+        )
+        engine = getattr(bundle, "engine", None)
+        if engine is not None:
+            with engine.transaction():
+                for txn in rows:
+                    bundle.transaction_repository.save_transaction(txn)
+        else:
+            for txn in rows:
+                bundle.transaction_repository.save_transaction(txn)
+
+        scope = {"tenant_id": "tenant-bulk", "store_ids": ("store-bulk",)}
+        # Oracle: the summation load_state performed over list_transactions.
+        expected_net = float(
+            sum(
+                float(item.net_amount or 0.0)
+                for item in bundle.transaction_repository.list_transactions(**scope)
+                if str(item.transaction_status or "").strip().lower() == "succeeded"
+            )
+        )
+        assert expected_net == 6172500.0
+
+        count, net = bundle.transaction_repository.summarize_transactions(**scope)
+        assert count == succeeded_count + 1
+        assert net == expected_net
+        assert type(net) is float
+
+        list_transactions = Mock(wraps=bundle.transaction_repository.list_transactions)
+        monkeypatch.setattr(
+            bundle.transaction_repository,
+            "list_transactions",
+            list_transactions,
+        )
+        counts = OperatorLiveRepository(bundle).load_state(tenant_id="tenant-bulk")["_meta"][
+            "recordCounts"
+        ]
+        assert counts["transactions"] == succeeded_count + 1
+        assert counts["successfulTransactionNet"] == expected_net
+        assert type(counts["successfulTransactionNet"]) is float
+        list_transactions.assert_not_called()
+
+    durable = _durable_bundle(tmp_path / "txn_bulk.sqlite3")
+    try:
+        _seed_and_verify(durable)
+    finally:
+        durable.engine.close()
+
+    _seed_and_verify(_memory_bundle())
