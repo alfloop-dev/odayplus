@@ -3833,6 +3833,61 @@ def test_ci_failure_review_is_returned_to_its_owner_with_actionable_diagnostics(
         assert call[call.index("--repo") + 1] == FAILED_CI_REPO
 
 
+def test_failed_review_returns_to_owner_once_after_shared_dependency_finishes() -> None:
+    """A failure bound to a real prerequisite waits for it, then returns once on the bare SHA."""
+    task = _failed_ci_review_task()
+    task["depends_on"] = ["T-UPSTREAM"]
+    upstream = {"id": "T-UPSTREAM", "status": "blocked", "depends_on": []}
+    status = {"tasks": [task, upstream], "handoffs": []}
+
+    changed, calls, _, _ = _run_ci_failure_recovery(task, status=status)
+    assert not changed and not calls
+    assert task["status"] == "review"
+    assert dispatch_engine.REVIEW_CI_FAILURE_RECOVERY_HEAD_FIELD not in task
+
+    upstream["status"] = "done"
+    changed, _, logged, _ = _run_ci_failure_recovery(task, status=status)
+    assert changed and task["status"] == "in_progress"
+    # The marker keeps its pure-SHA meaning; no dependency text is folded in.
+    assert task[dispatch_engine.REVIEW_CI_FAILURE_RECOVERY_HEAD_FIELD] == FAILED_CI_HEAD
+    assert "set_dependencies" in task["next"]
+    assert "existing" in task["next"]
+    assert [e["type"] for e in logged] == ["ci_repair_requeued", "review_ci_failure_recovered"]
+
+    # The owner resubmits the identical failing head: it is not bounced again.
+    task["status"] = "review"
+    changed, calls, _, _ = _run_ci_failure_recovery(task, status=status)
+    assert not changed and not calls
+    assert task["status"] == "review"
+
+
+def test_legacy_sha_marker_is_not_rebounced_once_dependencies_complete() -> None:
+    """A marker written before dependency gating already recorded this head's single return."""
+    task = _failed_ci_review_task()
+    task["depends_on"] = ["T-UPSTREAM"]
+    task[dispatch_engine.REVIEW_CI_FAILURE_RECOVERY_HEAD_FIELD] = FAILED_CI_HEAD.upper()
+    upstream = {"id": "T-UPSTREAM", "status": "done", "depends_on": []}
+    status = {"tasks": [task, upstream], "handoffs": []}
+
+    changed, calls, _, _ = _run_ci_failure_recovery(task, status=status)
+
+    assert not changed and not calls
+    assert task["status"] == "review"
+    assert task[dispatch_engine.REVIEW_CI_FAILURE_RECOVERY_HEAD_FIELD] == FAILED_CI_HEAD.upper()
+
+
+def test_unknown_dependency_keeps_failed_review_waiting() -> None:
+    """A dependency the board cannot resolve is not done; nothing is guessed."""
+    task = _failed_ci_review_task()
+    task["depends_on"] = ["T-MISSING"]
+    status = {"tasks": [task], "handoffs": []}
+
+    changed, calls, _, _ = _run_ci_failure_recovery(task, status=status)
+
+    assert not changed and not calls
+    assert task["status"] == "review"
+
+
 def test_ci_failure_recovery_declines_pending_in_progress_checks() -> None:
     """When a CI run is still in-progress (e.g. 1 failure + 1 in_progress), do not recover."""
     task = _failed_ci_review_task()
@@ -4781,6 +4836,30 @@ def test_role_policy_that_excludes_the_reviewer_lane_is_not_a_preemption_reason(
             supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state)
             is False
         )
+
+
+def test_review_wakes_after_prerequisite_and_requires_successful_ci() -> None:
+    config = _preemption_config()
+    work = _review_task("P0-READY", "P0")
+    work["depends_on"] = ["T-UPSTREAM"]
+    upstream = {"id": "T-UPSTREAM", "status": "blocked", "depends_on": []}
+    tasks = {row["id"]: row for row in (work, upstream)}
+    event = {"task_id": work["id"], "target_display_name": "Codex2", "reason": "review_ready_dispatch"}
+    with (
+        mock.patch.object(supervisor, "resolve_task_progress_head", return_value=PREEMPT_REVIEW_HEAD),
+        mock.patch.object(supervisor.runtime_ai_status, "resolve_task_sha", return_value=PREEMPT_REVIEW_HEAD),
+        mock.patch.object(supervisor.runtime_ai_status, "task_pr_ci_status", return_value=("OPEN", "success")) as ci,
+    ):
+        assert supervisor.dispatch_priority_for_task(config, work, "Codex2", task_map=tasks) is None
+        assert supervisor.current_dispatch_event_key(config, event, tasks) is None
+        upstream["status"] = "done"
+        ci.return_value = ("OPEN", "failure")
+        assert supervisor.current_dispatch_event_key(config, event, tasks) is None
+        ci.return_value = ("OPEN", "success")
+        assert supervisor.dispatch_priority_for_task(config, work, "Codex2", task_map=tasks) == 0
+        assert supervisor.current_dispatch_event_key(config, event, tasks)
+        upstream["status"] = "blocked"
+        assert supervisor.current_dispatch_event_key(config, event, tasks) is None
 
 
 def test_p0_owned_work_preempts_only_once_its_dependencies_are_done() -> None:
@@ -5919,3 +5998,383 @@ def test_diagnostic_cas_advance_advisory_failure_preserves_canonical_freshness(t
     assert disk["external_marker"] == "preserved"
     records = [(event["task_id"], event["target_agent"], event["task"]["reviewer"]) for event in events]
     assert not records, f"Stale reviewer queued after advance advisory failure: {records}"
+
+
+# --- Stalled merge route: proven failed-checks removal returns to owner once ---
+
+STALL_HEAD = "b" * 40
+STALL_GROUP = "c" * 40
+STALL_BASE_PARENT = "d" * 40
+STALL_TASK_ID = "ODP-STALL-RETURN-001"
+STALL_PR = 4242
+
+
+def _stall_config() -> dict:
+    cfg = _base_test_config()
+    cfg["github_bus"] = {"repo": FAILED_CI_REPO}
+    cfg["branch_workflow"] = {
+        "enabled": True,
+        "dev_branch": "dev",
+        "task_pr": {"target_branch": "dev", "auto_merge": False},
+    }
+    return cfg
+
+
+def _stall_stamp(seconds_ago: float) -> str:
+    return (datetime.now(UTC) - timedelta(seconds=seconds_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stalled_approved_task(**overrides) -> dict:
+    task = {
+        "id": STALL_TASK_ID,
+        "status": "review_approved",
+        "owner": "Claude",
+        "reviewer": "Codex",
+        "repository": FAILED_CI_REPO,
+        "branch": f"task/{STALL_TASK_ID}",
+        "pr_number": STALL_PR,
+        "depends_on": [],
+        "approved_head": STALL_HEAD,
+        "review_submission": {
+            "pr_number": STALL_PR,
+            "pr_url": f"https://github.com/{FAILED_CI_REPO}/pull/{STALL_PR}",
+            "branch": f"task/{STALL_TASK_ID}",
+            "base_branch": "dev",
+            "remote_sha": STALL_HEAD,
+            **_source_evidence(STALL_HEAD, "Claude"),
+        },
+        "merge_route": {
+            "head": STALL_HEAD,
+            "route": "queued",
+            "pr_number": STALL_PR,
+            "at": _stall_stamp(7200),
+            "attempts": dispatch_engine.MERGE_ROUTE_MAX_ATTEMPTS,
+        },
+    }
+    task.update(overrides)
+    return task
+
+
+def _removal_node(**overrides) -> dict:
+    event = {
+        "__typename": "RemovedFromMergeQueueEvent",
+        "createdAt": _stall_stamp(3600),
+        "reason": "FAILED_CHECKS",
+        "beforeCommit": {"oid": STALL_GROUP},
+    }
+    event.update(overrides)
+    return event
+
+
+def _queue_node(task: dict, timeline_nodes) -> dict:
+    return {
+        "number": STALL_PR,
+        "state": "OPEN",
+        "merged": False,
+        "baseRefName": "dev",
+        "headRefName": task["branch"],
+        "headRefOid": STALL_HEAD,
+        "isInMergeQueue": False,
+        "mergeQueueEntry": None,
+        "timelineItems": {"nodes": timeline_nodes},
+    }
+
+
+def _run_stalled_advance(
+    task: dict,
+    *,
+    timeline_nodes=None,
+    parents=(STALL_BASE_PARENT, STALL_HEAD),
+    status=None,
+    busy_task_ids=frozenset(),
+    commit_ok=True,
+    pr_view=None,
+):
+    """Drive the real advance_approved_prs_to_merge -> route_approved_pr_to_merge."""
+    import github_bus
+    import github_reconciliation
+
+    cfg = _stall_config()
+    if status is None:
+        status = {"tasks": [task], "handoffs": []}
+    if timeline_nodes is None:
+        timeline_nodes = [_removal_node()]
+    dispatch_engine._sync_supervisor_scope()
+    view = {
+        "number": STALL_PR,
+        "state": "OPEN",
+        "isDraft": False,
+        "autoMergeRequest": None,
+        "baseRefName": "dev",
+        "headRefName": task["branch"],
+        "headRefOid": STALL_HEAD,
+        "mergeStateStatus": "BLOCKED",
+    }
+    if pr_view is not None:
+        view.update(pr_view)
+    node = _queue_node(task, timeline_nodes)
+    parent_reads: list[str] = []
+
+    def fake_parents(_repo, sha):
+        parent_reads.append(sha)
+        if isinstance(parents, Exception):
+            raise parents
+        return list(parents) if parents is not None else None
+
+    logged: list[dict] = []
+    record = lambda _cfg, event: logged.append(event)  # noqa: E731
+    issue = mock.Mock(side_effect=AssertionError("no admission may be issued past the cap"))
+    with (
+        mock.patch.object(github_bus, "read_pr_merge_admission", return_value=dict(view)),
+        mock.patch.object(github_bus, "fetch_pr_merge_queue_status", return_value=node),
+        mock.patch.object(github_bus, "issue_pr_merge_admission", issue),
+        mock.patch.object(github_reconciliation, "fetch_commit_parent_shas", side_effect=fake_parents),
+        mock.patch.object(
+            supervisor.runtime_ai_status, "task_pr_ci_status", return_value=("OPEN", "success")
+        ),
+        mock.patch.object(supervisor, "commit_canonical_task_transition", return_value=commit_ok),
+        mock.patch.object(dispatch_engine, "commit_canonical_task_transition", return_value=commit_ok, create=True),
+        mock.patch.object(dispatch_engine, "_commit_advisory_status_transition", return_value=True),
+        mock.patch.object(supervisor, "load_status", return_value={"tasks": [dict(task)]}),
+        mock.patch.object(supervisor, "write_activity_log", side_effect=record),
+        mock.patch.object(dispatch_engine, "write_activity_log", create=True, side_effect=record),
+    ):
+        changed = dispatch_engine.advance_approved_prs_to_merge(
+            cfg,
+            status,
+            {"review_approved"},
+            busy_task_ids=None if busy_task_ids is None else set(busy_task_ids),
+        )
+    assert not issue.called
+    return changed, logged, parent_reads
+
+
+def test_proven_failed_checks_stall_returns_to_owner_once_without_fifth_enqueue() -> None:
+    task = _stalled_approved_task()
+
+    changed, logged, parent_reads = _run_stalled_advance(task)
+
+    assert changed is True
+    assert parent_reads == [STALL_GROUP]
+    assert task["status"] == "in_progress"
+    assert task["owner"] == "Claude" and task["reviewer"] == "Codex"
+    assert "approved_head" not in task and "merge_route" not in task
+    assert task[dispatch_engine.MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD] == STALL_HEAD
+    assert task["last_reopened_reason"] == status_transition.REOPEN_REASON_CONTROL_PLANE_RECOVERY
+    assert "failed checks" in task["next"] and "new head" in task["next"]
+    # A confirmed shared cause is bound with the existing set_dependencies, not retried.
+    assert "set_dependencies" in task["next"] and "keeping the existing list" in task["next"]
+    assert [e["type"] for e in logged] == ["ci_repair_requeued"]
+    assert logged[0]["approval_cleared"] is True
+    assert dispatch_engine.MERGE_ROUTE_MAX_ATTEMPTS == 4
+
+
+def test_reapproved_returned_head_is_never_admitted_again() -> None:
+    """Re-approving the same commit does not reset its count or return it twice."""
+    task = _stalled_approved_task(
+        merge_route=None,
+        **{dispatch_engine.MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD: STALL_HEAD},
+    )
+    task.pop("merge_route")
+
+    changed, logged, parent_reads = _run_stalled_advance(task)
+
+    assert task["status"] == "review_approved"
+    assert task["approved_head"] == STALL_HEAD
+    assert "merge_route" not in task
+    assert parent_reads == []
+    assert "already returned" in task["next"]
+    assert [e["type"] for e in logged] == ["merge_route_stalled"]
+    assert changed is True
+
+
+def test_new_head_after_return_routes_normally() -> None:
+    new_head = "e" * 40
+    task = _stalled_approved_task(
+        approved_head=new_head,
+        **{dispatch_engine.MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD: STALL_HEAD},
+    )
+    task.pop("merge_route")
+    dispatch_engine._sync_supervisor_scope()
+    import github_bus
+
+    with mock.patch.object(github_bus, "read_pr_merge_admission", return_value=None):
+        route, detail = dispatch_engine.route_approved_pr_to_merge(_stall_config(), task)
+
+    # Not short-circuited by the old head's marker: the normal readback runs.
+    assert route == "unknown" and "could not be read back" in detail
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reason_other",
+        "reason_freetext",
+        "removal_before_last_admission",
+        "latest_event_is_added",
+        "no_timeline",
+        "two_events",
+        "group_lacks_head",
+        "group_is_base_parent_only",
+        "parents_unknown",
+        "parents_offline",
+        "bad_group_sha",
+        "route_other_pr",
+        "route_pr_number_missing",
+        "route_pr_number_unusable",
+        "submission_pr_url_other_repo",
+        "submission_pr_url_other_pr",
+        "submission_pr_url_missing",
+        "task_pr_url_other_repo",
+        "task_repository_other",
+        "submission_pr_number_missing",
+        "submission_branch_other",
+        "submission_base_other",
+    ],
+)
+def test_unproven_stall_stays_terminal_and_is_not_returned(case: str) -> None:
+    import github_bus
+
+    task = _stalled_approved_task()
+    kwargs: dict = {}
+    if case == "reason_other":
+        kwargs["timeline_nodes"] = [_removal_node(reason="MERGE_CONFLICT")]
+    elif case == "reason_freetext":
+        kwargs["timeline_nodes"] = [_removal_node(reason="checks failed, probably flaky")]
+    elif case == "removal_before_last_admission":
+        kwargs["timeline_nodes"] = [_removal_node(createdAt=_stall_stamp(9000))]
+    elif case == "latest_event_is_added":
+        kwargs["timeline_nodes"] = [{"__typename": "AddedToMergeQueueEvent"}]
+    elif case == "no_timeline":
+        kwargs["timeline_nodes"] = []
+    elif case == "two_events":
+        kwargs["timeline_nodes"] = [_removal_node(), _removal_node()]
+    elif case == "group_lacks_head":
+        kwargs["parents"] = (STALL_BASE_PARENT, "f" * 40)
+    elif case == "group_is_base_parent_only":
+        kwargs["parents"] = (STALL_HEAD, "f" * 40)
+    elif case == "parents_unknown":
+        kwargs["parents"] = None
+    elif case == "parents_offline":
+        kwargs["parents"] = github_bus.GitHubBusOffline("offline")
+    elif case == "bad_group_sha":
+        kwargs["timeline_nodes"] = [_removal_node(beforeCommit={"oid": "not-a-sha"})]
+    elif case == "route_other_pr":
+        task["merge_route"]["pr_number"] = STALL_PR + 1
+    elif case == "route_pr_number_missing":
+        # A route record that cannot name its PR proves nothing about it.
+        task["merge_route"].pop("pr_number")
+    elif case == "route_pr_number_unusable":
+        task["merge_route"]["pr_number"] = True
+    elif case == "submission_pr_url_other_repo":
+        # Same PR number in another repository: never this task's PR.
+        task["review_submission"]["pr_url"] = f"https://github.com/alfloop-dev/other/pull/{STALL_PR}"
+    elif case == "submission_pr_url_other_pr":
+        task["review_submission"]["pr_url"] = f"https://github.com/{FAILED_CI_REPO}/pull/{STALL_PR + 1}"
+    elif case == "submission_pr_url_missing":
+        task["review_submission"].pop("pr_url")
+    elif case == "task_pr_url_other_repo":
+        task["pr_url"] = f"https://github.com/alfloop-dev/other/pull/{STALL_PR}"
+    elif case == "task_repository_other":
+        task["repository"] = "alfloop-dev/other"
+    elif case == "submission_pr_number_missing":
+        task["review_submission"].pop("pr_number")
+    elif case == "submission_branch_other":
+        task["review_submission"]["branch"] = f"task/{STALL_TASK_ID}-other"
+    elif case == "submission_base_other":
+        task["review_submission"]["base_branch"] = "main"
+
+    changed, logged, _ = _run_stalled_advance(task, **kwargs)
+
+    assert task["status"] == "review_approved"
+    assert task["approved_head"] == STALL_HEAD
+    assert task["merge_route"]["attempts"] == dispatch_engine.MERGE_ROUTE_MAX_ATTEMPTS
+    assert dispatch_engine.MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD not in task
+    assert "has not merged after being enqueued repeatedly" in task["next"]
+    assert [e["type"] for e in logged] == ["merge_route_stalled"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "busy_worker",
+        "busy_unknown",
+        "human_gate",
+        "non_dispatchable",
+        "helper_lease",
+        "self_review",
+        "submission_other_head",
+        "submission_other_pr",
+        "submission_missing",
+        "reviewer_is_source_author",
+        "submitter_unrecorded",
+        "source_not_bound_to_head",
+    ],
+)
+def test_proven_stall_is_not_returned_when_a_gate_holds(case: str) -> None:
+    task = _stalled_approved_task()
+    kwargs: dict = {}
+    if case == "busy_worker":
+        kwargs["busy_task_ids"] = {STALL_TASK_ID}
+    elif case == "busy_unknown":
+        kwargs["busy_task_ids"] = None
+    elif case == "human_gate":
+        task["gate_status"] = "pending_human_signoff"
+    elif case == "non_dispatchable":
+        task["non_dispatchable"] = True
+    elif case == "helper_lease":
+        task["helper_execution_lease"] = {
+            "claimed_by": "Codex2",
+            "lease_expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+    elif case == "self_review":
+        task["reviewer"] = task["owner"]
+    elif case == "submission_other_head":
+        task["review_submission"]["remote_sha"] = "a" * 40
+    elif case == "submission_other_pr":
+        task["review_submission"]["pr_number"] = STALL_PR + 1
+    elif case == "submission_missing":
+        task.pop("review_submission")
+    elif case == "reviewer_is_source_author":
+        # Independence is the one review_source_block_reason rule, not owner != reviewer.
+        task["review_submission"]["source_authors"] = ["Claude", "Codex"]
+    elif case == "submitter_unrecorded":
+        task["review_submission"].pop("submitted_by")
+    elif case == "source_not_bound_to_head":
+        task["review_submission"]["source_head"] = "a" * 40
+
+    _changed, logged, _ = _run_stalled_advance(task, **kwargs)
+
+    assert task["status"] == "review_approved"
+    assert task["approved_head"] == STALL_HEAD
+    assert dispatch_engine.MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD not in task
+    assert [e["type"] for e in logged] == ["merge_route_stalled"]
+
+
+def test_proven_stall_cas_conflict_stays_closed_and_writes_no_marker() -> None:
+    task = _stalled_approved_task()
+
+    changed, logged, _ = _run_stalled_advance(task, commit_ok=False)
+
+    assert changed is False
+    assert dispatch_engine.MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD not in task
+    assert logged == []
+
+
+def test_approved_pr_with_unfinished_dependency_is_not_admitted() -> None:
+    """Merge admission shares the dependency gate: no enqueue, no count, no message."""
+    task = _stalled_approved_task(depends_on=["T-UPSTREAM"])
+    upstream = {"id": "T-UPSTREAM", "status": "in_progress", "depends_on": []}
+    status = {"tasks": [task, upstream], "handoffs": []}
+    before = dict(task["merge_route"])
+
+    changed, logged, parent_reads = _run_stalled_advance(task, status=status)
+
+    assert changed is False and logged == [] and parent_reads == []
+    assert task["merge_route"] == before and "next" not in task
+
+    upstream["status"] = "done"
+    changed, logged, _ = _run_stalled_advance(task, status=status)
+
+    assert changed is True and task["status"] == "in_progress"
+    assert [e["type"] for e in logged] == ["ci_repair_requeued"]
