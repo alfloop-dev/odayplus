@@ -130,6 +130,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
                 entry.get("last_merge_group_failure"),
+                entry.get("upstream_release_watch"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -2373,7 +2374,7 @@ def queue_coordination_command(
     )
 
 
-def queue_resume_for_task(config: dict[str, Any], task: dict[str, Any]) -> bool:
+def queue_resume_for_task(config: dict[str, Any], task: dict[str, Any], *, notification: str | None = None) -> bool:
     target_agent = task.get("owner")
     if not target_agent:
         return False
@@ -2389,6 +2390,8 @@ def queue_resume_for_task(config: dict[str, Any], task: dict[str, Any]) -> bool:
         },
     }
     message = render_wakeup_message(config, event, target_agent)
+    if notification:
+        message += f"\n\n{notification}\n"
     payload = {
         "event_key": event["key"],
         "task_id": task.get("id"),
@@ -2399,7 +2402,7 @@ def queue_resume_for_task(config: dict[str, Any], task: dict[str, Any]) -> bool:
         "message": message,
         "context_files": execution_context_files(config, task.get("id")),
         "target_files": task.get("artifacts") or [],
-        "metadata": {"task": {"id": task.get("id")}},
+        "metadata": {"task": {key: task.get(key) for key in ("id", "owner", "reviewer")}},
     }
     payload = enqueue_event(config, payload)
     write_activity_log(
@@ -2671,6 +2674,130 @@ def consume_cloud_relay_commands(
     return changed
 
 
+def _release_watch_timestamp(value: Any) -> datetime | None:
+    # Unlike the general orchestrator parser, release evidence must name UTC
+    # explicitly; do not silently assign a timezone to incomplete evidence.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", value
+    ):
+        return None
+    return parse_utc_timestamp(value)
+
+
+def check_upstream_release_watch(
+    config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any],
+    runtime_state: dict[str, Any], task: dict[str, Any],
+) -> bool:
+    watch = task.get("upstream_release_watch")
+    if not isinstance(watch, dict) or task.get("status") != "blocked":
+        return False
+    now = _iso_now_dt()
+    blocked_at = _release_watch_timestamp(watch.get("blocker_created_at"))
+    if blocked_at is None or blocked_at > now or any(
+        not isinstance(watch.get(key), str) or not watch[key] or watch[key] != task.get(key)
+        for key in ("owner", "reviewer")
+    ):
+        return False
+    blockers = [b for b in status.get("blockers", []) if b.get("task_id") == task["id"] and b.get("status") == "open"]
+    if len(blockers) != 1 or blockers[0].get("created_at") != watch["blocker_created_at"] or blockers[0].get("owner") != watch["owner"]:
+        return False
+    repositories = watch.get("repositories")
+    if not isinstance(repositories, dict) or not 1 <= len(repositories) <= 2:
+        return False
+    baselines = {}
+    for slug, published_at in repositories.items():
+        if not isinstance(slug, str) or not re.fullmatch(
+            r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}", slug
+        ) or "--" in slug.split("/")[0] or slug.split("/")[1] in {".", ".."}:
+            return False
+        baseline = _release_watch_timestamp(published_at)
+        if baseline is None or baseline > now:
+            return False
+        baselines[slug] = baseline
+
+    # Import lazily: the supervisor owns both notification policy and launch
+    # revalidation, and itself imports this bus. Do not restate its gates here.
+    import supervisor
+
+    agent = agent_config_for(config, watch["owner"])
+    task_map = supervisor.task_index_from_status(config, status)
+    event = {
+        "task_id": task["id"], "reason": "github_retry",
+        "target_agent": agent["id"], "target_display_name": watch["owner"],
+        "provider": agent.get("provider", watch["owner"]),
+        "metadata": {"task": {key: task.get(key) for key in ("id", "owner", "reviewer")}},
+    }
+    if supervisor.owner_notification_block_reason(config, event, task_map) is not None:
+        return False
+    active, _ = supervisor.active_worker_indexes(runtime_state, supervisor.active_worker_statuses(config), config)
+    pending, _, _ = supervisor.outstanding_delivery_indexes(config, runtime_state)
+    if agent["id"] in active | pending or any(
+        supervisor.worker_logical_dispatch_agent_id(config, worker) == agent["id"]
+        and supervisor.worker_counts_as_active_capacity(config, worker)
+        for worker in runtime_state.get("workers", {}).values()
+    ):
+        return False
+
+    entry = task_bus_entry(bus_state, task["id"])
+    saved = entry.get("upstream_release_watch") or {}
+    if not isinstance(saved, dict):
+        return False
+    if saved.get("last_checked_at") is not None:
+        last_checked = _release_watch_timestamp(saved["last_checked_at"])
+        if last_checked is None or (now - last_checked).total_seconds() < 3600:
+            return False
+    scope = {key: watch[key] for key in ("blocker_created_at", "owner", "reviewer")}
+    scope["repositories"] = dict(repositories)
+    notified = saved.get("notified_releases", {}) if saved.get("scope") == scope else {}
+    if not isinstance(notified, dict):
+        return False
+    thresholds = dict(baselines)
+    for slug, published_at in notified.items():
+        previous = _release_watch_timestamp(published_at)
+        if slug not in thresholds or previous is None or previous > now:
+            return False
+        thresholds[slug] = max(thresholds[slug], previous)
+    saved = entry["upstream_release_watch"] = {
+        "scope": scope, "last_checked_at": now.isoformat().replace("+00:00", "Z"),
+        "notified_releases": dict(notified),
+    }
+    try:
+        releases = {}
+        for slug in repositories:
+            owner, name = slug.split("/")
+            response = gh_json([
+                "api", "graphql", "-f",
+                "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner isPrivate latestRelease{isDraft isPrerelease publishedAt}}}",
+                "-f", f"owner={owner}", "-f", f"name={name}",
+            ])
+            if not isinstance(response, dict) or response.get("errors"):
+                return True
+            data = response.get("data")
+            node = data.get("repository") if isinstance(data, dict) else None
+            if not isinstance(node, dict) or node.get("nameWithOwner") != slug or node.get("isPrivate") is not False:
+                return True
+            release = node.get("latestRelease")
+            if not isinstance(release, dict) or release.get("isDraft") is not False or release.get("isPrerelease") is not False:
+                return True
+            published = _release_watch_timestamp(release.get("publishedAt"))
+            if published is None or published > now or published < thresholds[slug]:
+                return True
+            releases[slug] = release["publishedAt"]
+        if not any(_release_watch_timestamp(releases[slug]) > thresholds[slug] for slug in releases):
+            return True
+        if queue_resume_for_task(config, task, notification=(
+            "Upstream formal release evidence has advanced. Re-check the watched official releases "
+            "and installation evidence once against this task's original blocker. This is only an "
+            "owner notification: do not automatically reopen, change dependencies, approve, or run product work."
+        )):
+            saved["notified_releases"] = releases
+    except (GitHubBusError, ValueError, OSError):
+        # An optional upstream probe must never put the OpsBus into offline
+        # backoff, leak external text into a wakeup, or consume a notification.
+        pass
+    return True
+
+
 def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], runtime_state: dict[str, Any], repo: str) -> bool:
     changed = False
     blocked_tasks = {task.get("id"): task for task in status.get("tasks", []) if task.get("status") == "blocked"}
@@ -2723,6 +2850,8 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
                     "github_repo": repo,
                 },
             )
+
+        changed = check_upstream_release_watch(config, bus_state, status, runtime_state, task) or changed
 
     if (config.get("github_bus", {}) or {}).get("close_resolved_issues", True):
         for task_id, entry in bus_state.get("tasks", {}).items():
