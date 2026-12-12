@@ -28,6 +28,7 @@ from modules.netplan.application import NetPlanProductionExecutor
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
+from solver.netplan import robust
 
 TENANT = "netplan-error-mapping-tenant"
 
@@ -221,10 +222,18 @@ class TestSolveMapsInputRejectionAndUnavailability:
         created = _create(api, stores=[_store("store-a")])
         assert created.status_code == 201, created.text
         scenario_id = created.json()["scenario_id"]
-        if runtime == "cvxpy":
-            monkeypatch.setitem(sys.modules, "cvxpy", None)
-        elif runtime == "mip":
-            monkeypatch.setattr("solver.netplan.robust._select_mip_solver", lambda *_args: None)
+        if runtime in {"cvxpy", "mip"}:
+            # The robust solver normally spawns a fresh process; parent
+            # monkeypatches do not reach it. Exercise its real unavailable
+            # result contract without importing either C++ solver in-process.
+            monkeypatch.setattr(
+                "modules.netplan.application.production.solve_robust_network_plan",
+                robust._solve_robust_network_plan_impl,
+            )
+            monkeypatch.setattr(
+                robust, "_load_cvxpy",
+                lambda: None if runtime == "cvxpy" else SimpleNamespace(installed_solvers=lambda: []),
+            )
         elif runtime == "pymoo-import":
             monkeypatch.setattr("solver.evolutionary.pareto.require_oss_capability", lambda *_args: None)
             monkeypatch.setitem(sys.modules, "pymoo.algorithms.moo.nsga2", None)
