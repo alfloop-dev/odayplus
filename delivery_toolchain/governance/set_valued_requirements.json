@@ -208,10 +208,11 @@
         },
         {
           "name": "LEASE",
-          "status": "absent",
-          "note": "Per-option lease availability windows and early termination cost schedules are absent across candidate site feeds and core.stores schemas per ODP_NET002_LEASE_DATA_READINESS_2026-09-03.md. No decorative constraint is wired. ConstraintClass.LEASE is reported in unmodelled_constraint_classes on every solve, displayed in Operator UI, and requires explicit acknowledgement/policy governance. Formal handback HB-NET002-LEASE-001 submitted to Human/Ops and Architecture Board per docs/evidence/ODP_NET002_LEASE_DISPOSITION_2026-09-03.md. User confirmed decision D18 on 2026-09-08 (Option A: implement lease contract). Stage 32A engineering prep delivered in ODP-NET002-LEASE-CONTRACT-PREP-001 (PR #1256); Stage 32B implementation task ODP-NET002-LEASE-IMPLEMENTATION-001 awaits H05 minimal authorized lease export.",
+          "status": "satisfied",
+          "note": "Program delivered on SIMULATED inputs only: PR #1804 (merge 5849860379fd9bca97018bdf8a8f5c0aaadc56e5, ODP-NET002-LEASE-IMPLEMENTATION-001) added the StoreLeaseContract/CandidateSiteLeaseTerms contract and LeaseAdmissibilityChecker (missing values fail closed as UNMEASURED; measured zero stays feasible), core.store_leases (Alembic 0032) with durable repository methods, and identical lease-admissibility guards in the MIP and production CP-SAT solvers. ConstraintClass.LEASE moves to modelled_constraint_classes only when NetPlanConstraints.enforce_lease_admissibility is on; with enforcement off (the default) it is still reported in unmodelled_constraint_classes. Solve metadata reports data_provenance SIMULATED_ONLY vs AUTHORITATIVE. End-to-end validation ran only on the SIMULATED pilot dataset docs/evidence/human-decisions/ODP-NET002-LEASE-IMPLEMENTATION-001/pilot_simulated_leases.json. Real H05 lease data has not been provided, live database/production validation was not performed, and the named human sign-offs (Product Owner, ML Risk, Store Ops, Real Estate Finance, business acceptance) do not exist. Satisfied as code only; not VERIFIED. Earlier audit trail (2026-09-03 to 2026-09-08, kept): Per-option lease availability windows and early termination cost schedules are absent across candidate site feeds and core.stores schemas per ODP_NET002_LEASE_DATA_READINESS_2026-09-03.md. No decorative constraint is wired. ConstraintClass.LEASE is reported in unmodelled_constraint_classes on every solve, displayed in Operator UI, and requires explicit acknowledgement/policy governance. Formal handback HB-NET002-LEASE-001 submitted to Human/Ops and Architecture Board per docs/evidence/ODP_NET002_LEASE_DISPOSITION_2026-09-03.md. User confirmed decision D18 on 2026-09-08 (Option A: implement lease contract). Stage 32A engineering prep delivered in ODP-NET002-LEASE-CONTRACT-PREP-001 (PR #1256); Stage 32B implementation task ODP-NET002-LEASE-IMPLEMENTATION-001 awaits H05 minimal authorized lease export.",
           "disposition": {
             "state": "BLOCKED_BY_EVIDENCE",
+            "previous_state": "BLOCKED_BY_EVIDENCE",
             "history": [
               {
                 "state": "BLOCKED_BY_EVIDENCE",
@@ -222,16 +223,25 @@
                 "state": "BLOCKED_BY_EVIDENCE",
                 "date": "2026-09-08",
                 "note": "User confirmed decision D18 (implement lease contract); Stage 32A completed in ODP-NET002-LEASE-CONTRACT-PREP-001 (PR #1256); Stage 32B assigned to ODP-NET002-LEASE-IMPLEMENTATION-001 pending H05 data."
+              },
+              {
+                "state": "BLOCKED_BY_EVIDENCE",
+                "date": "2026-12-09",
+                "observed_ref": "d3485177fc45c7d850f4e71c866f06d42bc6ba59",
+                "source_sha": "5849860379fd9bca97018bdf8a8f5c0aaadc56e5",
+                "note": "Registry writeback of the merged SIMULATED implementation (PR #1804, merge 5849860379fd9bca97018bdf8a8f5c0aaadc56e5): reclassified satisfied in code, still blocked on real H05 lease data and named human sign-offs."
               }
             ],
-            "evidence_needed": "Store lease contract master data (lease_expiry_date, break clauses, termination penalties in core.store_leases/CLM) and automated candidate site lease feed with freshness SLA and signing deadlines",
+            "evidence_needed": "Store lease contract master data (lease_expiry_date, break clauses, termination penalties in core.store_leases/CLM) and automated candidate site lease feed with freshness SLA and signing deadlines; then an AUTHORITATIVE (non-simulated) lease dataset loaded into core.store_leases and a solve with enforce_lease_admissibility on in both solvers, plus named Product Owner, ML Risk, Store Ops, Real Estate Finance and business-acceptance sign-offs",
             "evidence_owner": "Store Operations Lead / Real Estate Finance Lead / Data Platform Lead",
             "next_review_date": "2026-10-01",
             "evidence_ref": "docs/evidence/human-decisions/ODP-NET002-LEASE-CONTRACT-PREP-001/README.md",
-            "rationale": "Batch 0 audit confirmed production system lacks per-store lease expiry/penalties and automated candidate listing feed. Wiring fake constraints or treating None as 0.0 violates fail-closed principles. Maintained in unmodelled_constraint_classes; handback package HB-NET002-LEASE-001 submitted to Human/Ops and Architecture Board per ODP_NET002_LEASE_DISPOSITION_2026-09-03.md. User confirmed D18 implementation direction; Stage 32A delivered under ODP-NET002-LEASE-CONTRACT-PREP-001.",
+            "rationale": "The lease contract, admissibility checker, persistence and dual-solver guards are merged (PR #1804) and tested offline on SIMULATED pilot inputs only, so the member is satisfied as code. No real H05 lease export exists, enforcement is off by default, and no named human sign-off was produced, so it stays BLOCKED_BY_EVIDENCE and is not VERIFIED. Earlier rationale (kept): Batch 0 audit confirmed production system lacks per-store lease expiry/penalties and automated candidate listing feed. Wiring fake constraints or treating None as 0.0 violates fail-closed principles. Maintained in unmodelled_constraint_classes; handback package HB-NET002-LEASE-001 submitted to Human/Ops and Architecture Board per ODP_NET002_LEASE_DISPOSITION_2026-09-03.md. User confirmed D18 implementation direction; Stage 32A delivered under ODP-NET002-LEASE-CONTRACT-PREP-001.",
             "formal_handback_ref": "docs/evidence/ODP_NET002_LEASE_DISPOSITION_2026-09-03.md#2-人類授權移交單human-authority-handback-package",
-            "reopen_trigger": "Store lease contract master table (core.store_leases or CLM) is deployed with per-store lease_expiry_date and early termination penalty formula, and candidate site partner feed is contracted with signing deadline and fitout grace days."
-          }
+            "reopen_trigger": "Store lease contract master table (core.store_leases or CLM) is deployed with per-store lease_expiry_date and early termination penalty formula, and candidate site partner feed is contracted with signing deadline and fitout grace days.",
+            "implementation_evidence_ref": "docs/evidence/human-decisions/ODP-NET002-LEASE-IMPLEMENTATION-001/README.md"
+          },
+          "evidence": "solver/netplan/lease.py::LeaseAdmissibilityChecker"
         },
         {
           "name": "SEQUENCING",
@@ -492,10 +502,11 @@
         },
         {
           "name": "BRAND_TRANSFER",
-          "status": "absent",
-          "note": "core.brands holds static metadata only; brand_transfer_view.sql is a synthetic mock view (cross join with fixed 0.15 transfer_ratio and 1.0 confidence) unconsumed by SiteScore; no producer in repo. Evidence request ER-SITE001-BRAND-TRANSFER-001 and formal handback HB-SITE001-BRAND-TRANSFER-001 submitted to Human/Ops and Architecture Board per docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed decision D16 on 2026-09-08 (Option A: implement brand transfer contract). Stage 30A delivered in ODP-BRAND-TRANSFER-CONTRACT-PREP-001 (PR #1254); Stage 30B assigned to ODP-BRAND-TRANSFER-IMPLEMENTATION-001 pending H03.",
+          "status": "satisfied",
+          "note": "Program delivered on SIMULATED inputs only: PR #1802 (merge f3366948d2d998090700bf666d9ba4297961824d, ODP-BRAND-TRANSFER-IMPLEMENTATION-001) added core.brand_transfer_observations (Alembic 0030), the BrandTransferObservation contract with freshness/sample/classification gates, BrandTransferIngestionService and BrandTransferFeatureResolver, wired into the SiteScore report, scoring-worker and intake-score paths. Missing, stale or unbound observations fail closed with no 0.15/1.0 default, and brand_transfer_view.sql stays unwired. End-to-end validation ran only on the SIMULATED dataset docs/evidence/human-decisions/ODP-BRAND-TRANSFER-IMPLEMENTATION-001/simulated_brand_transfer_observations.json (data_origin=simulated). Real H03 cross-brand transfer data has not been provided, no external source was enabled, live/production capability is not validated, and the named human sign-offs (Product Owner, ML Risk, Commercial Strategy source owner, business acceptance) do not exist. Satisfied as code only; not VERIFIED. Earlier audit trail (2026-09-03 to 2026-09-08, kept): core.brands holds static metadata only; brand_transfer_view.sql is a synthetic mock view (cross join with fixed 0.15 transfer_ratio and 1.0 confidence) unconsumed by SiteScore; no producer in repo. Evidence request ER-SITE001-BRAND-TRANSFER-001 and formal handback HB-SITE001-BRAND-TRANSFER-001 submitted to Human/Ops and Architecture Board per docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed decision D16 on 2026-09-08 (Option A: implement brand transfer contract). Stage 30A delivered in ODP-BRAND-TRANSFER-CONTRACT-PREP-001 (PR #1254); Stage 30B assigned to ODP-BRAND-TRANSFER-IMPLEMENTATION-001 pending H03.",
           "disposition": {
             "state": "BLOCKED_BY_EVIDENCE",
+            "previous_state": "BLOCKED_BY_EVIDENCE",
             "history": [
               {
                 "state": "BLOCKED_BY_EVIDENCE",
@@ -506,23 +517,33 @@
                 "state": "BLOCKED_BY_EVIDENCE",
                 "date": "2026-09-08",
                 "note": "User confirmed decision D16 (implement brand transfer); Stage 30A delivered in ODP-BRAND-TRANSFER-CONTRACT-PREP-001 (PR #1254); Stage 30B assigned to ODP-BRAND-TRANSFER-IMPLEMENTATION-001 pending H03."
+              },
+              {
+                "state": "BLOCKED_BY_EVIDENCE",
+                "date": "2026-12-09",
+                "observed_ref": "d3485177fc45c7d850f4e71c866f06d42bc6ba59",
+                "source_sha": "f3366948d2d998090700bf666d9ba4297961824d",
+                "note": "Registry writeback of the merged SIMULATED implementation (PR #1802, merge f3366948d2d998090700bf666d9ba4297961824d): reclassified satisfied in code, still blocked on real H03 data and named human sign-offs."
               }
             ],
-            "evidence_needed": "External consumer panel feed (e.g. receipt/panel provider) or cross-brand POS loyalty dataset confirmation with versioned schema, producer SLA, and feature specification",
+            "evidence_needed": "External consumer panel feed (e.g. receipt/panel provider) or cross-brand POS loyalty dataset confirmation with versioned schema, producer SLA, and feature specification; then a run of BrandTransferIngestionService on real data_origin=measured observations with the resulting SiteScore readback, plus named Product Owner, ML Risk, Commercial Strategy source-owner and business-acceptance sign-offs",
             "evidence_owner": "Market Intelligence Lead / Commercial Strategy Lead",
             "next_review_date": "2026-10-01",
             "evidence_ref": "docs/evidence/human-decisions/ODP-BRAND-TRANSFER-CONTRACT-PREP-001/README.md",
-            "rationale": "Repo contains only static brand metadata and synthetic cross-join mock view; no real producer exists. Handback package HB-SITE001-BRAND-TRANSFER-001 submitted to Human/Ops and Architecture Board for data ingestion contract or formal amendment per ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed D16 implementation direction; Stage 30A delivered under ODP-BRAND-TRANSFER-CONTRACT-PREP-001.",
+            "rationale": "The observation contract, persistence, gates and SiteScore consumer are merged (PR #1802) and tested offline on SIMULATED inputs only, so the member is satisfied as code. No real H03 feed exists and no named human sign-off was produced, so it stays BLOCKED_BY_EVIDENCE and is not VERIFIED. Earlier rationale (kept): Repo contains only static brand metadata and synthetic cross-join mock view; no real producer exists. Handback package HB-SITE001-BRAND-TRANSFER-001 submitted to Human/Ops and Architecture Board for data ingestion contract or formal amendment per ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed D16 implementation direction; Stage 30A delivered under ODP-BRAND-TRANSFER-CONTRACT-PREP-001.",
             "formal_handback_ref": "docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md#2-member-1brand-transfer既有品牌客群移轉處置",
-            "reopen_trigger": "External consumer panel feed or cross-brand POS loyalty dataset is contracted and ingested into raw data platform with versioned schema, verified producer SLA, and formal feature extraction specification approved by Commercial Strategy Lead."
-          }
+            "reopen_trigger": "External consumer panel feed or cross-brand POS loyalty dataset is contracted and ingested into raw data platform with versioned schema, verified producer SLA, and formal feature extraction specification approved by Commercial Strategy Lead.",
+            "implementation_evidence_ref": "docs/evidence/human-decisions/ODP-BRAND-TRANSFER-IMPLEMENTATION-001/README.md"
+          },
+          "evidence": "modules/sitescore/application/brand_transfer.py::BrandTransferFeatureResolver"
         },
         {
           "name": "FORMAT_CONVERSION",
-          "status": "absent",
-          "note": "PostgreSQL (000001) and SQLite (000004) schemas maintain static store_format_code with no format conversion event or renovation history tables; TargetFormatRegistry only selects format by area (new store selection, not conversion); simulator.py only models greenfield new stores. Production-path conversion hits are Listing-to-Candidate conversion or Evidence Level migration notes. Evidence request ER-SITE001-FORMAT-CONVERSION-001 and formal handback HB-SITE001-FORMAT-CONVERSION-001 submitted per docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed decision D17 on 2026-09-08 (Option A: implement format conversion events and financial models). Stage 31A delivered in ODP-FORMAT-CONVERSION-CONTRACT-PREP-001 (PR #1252); Stage 31B assigned to ODP-FORMAT-CONVERSION-IMPLEMENTATION-001 pending H04.",
+          "status": "satisfied",
+          "note": "Program delivered on SIMULATED inputs only: PR #1803 (merge db39f9a8768b4b6126bcbfedcfe79d578bda7c67, ODP-FORMAT-CONVERSION-IMPLEMENTATION-001) added the FormatConversionEvent contract, core.store_format_conversions (Alembic 0031) with SqlFormatConversionRepository, FormatConversionService, and SiteEconomicsSimulator.simulate_conversion (downtime loss, net capex, conversion-only ramp curve; missing inputs are flagged unquantified, never zero-filled). End-to-end validation ran only on the SIMULATED bundle docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-IMPLEMENTATION-001/simulated-conversion-events.json. Real H04 conversion events and financial parameters have not been provided, live PostgreSQL/production validation was not performed, and the named human sign-offs (Product Owner, ML Risk, Store Operations Lead, Finance / Real Estate Lead, business acceptance) do not exist. Satisfied as code only; not VERIFIED. Earlier audit trail (2026-09-03 to 2026-09-08, kept): PostgreSQL (000001) and SQLite (000004) schemas maintain static store_format_code with no format conversion event or renovation history tables; TargetFormatRegistry only selects format by area (new store selection, not conversion); simulator.py only models greenfield new stores. Production-path conversion hits are Listing-to-Candidate conversion or Evidence Level migration notes. Evidence request ER-SITE001-FORMAT-CONVERSION-001 and formal handback HB-SITE001-FORMAT-CONVERSION-001 submitted per docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed decision D17 on 2026-09-08 (Option A: implement format conversion events and financial models). Stage 31A delivered in ODP-FORMAT-CONVERSION-CONTRACT-PREP-001 (PR #1252); Stage 31B assigned to ODP-FORMAT-CONVERSION-IMPLEMENTATION-001 pending H04.",
           "disposition": {
             "state": "BLOCKED_BY_EVIDENCE",
+            "previous_state": "BLOCKED_BY_EVIDENCE",
             "history": [
               {
                 "state": "BLOCKED_BY_EVIDENCE",
@@ -533,16 +554,25 @@
                 "state": "BLOCKED_BY_EVIDENCE",
                 "date": "2026-09-08",
                 "note": "User confirmed decision D17 (implement format conversion); Stage 31A delivered in ODP-FORMAT-CONVERSION-CONTRACT-PREP-001 (PR #1252); Stage 31B assigned to ODP-FORMAT-CONVERSION-IMPLEMENTATION-001 pending H04."
+              },
+              {
+                "state": "BLOCKED_BY_EVIDENCE",
+                "date": "2026-12-09",
+                "observed_ref": "d3485177fc45c7d850f4e71c866f06d42bc6ba59",
+                "source_sha": "db39f9a8768b4b6126bcbfedcfe79d578bda7c67",
+                "note": "Registry writeback of the merged SIMULATED implementation (PR #1803, merge db39f9a8768b4b6126bcbfedcfe79d578bda7c67): reclassified satisfied in code, still blocked on real H04 events/financial parameters and named human sign-offs."
               }
             ],
-            "evidence_needed": "Active store format conversion operational workflow playbook, brownfield financial simulation parameters (downtime loss, capex schedules), and conversion event schema confirmation",
+            "evidence_needed": "Active store format conversion operational workflow playbook, brownfield financial simulation parameters (downtime loss, capex schedules), and conversion event schema confirmation; then real conversion events ingested through FormatConversionService with a simulate_conversion readback on approved parameters, plus named Product Owner, ML Risk, Store Operations, Finance / Real Estate and business-acceptance sign-offs",
             "evidence_owner": "Retail Operations Lead / Site Economics Lead",
             "next_review_date": "2026-10-01",
             "evidence_ref": "docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-001/README.md",
-            "rationale": "Repo contains only static store format codes and greenfield simulation logic; no format conversion event tracking or remodeling financial model exists in repo. Handback package HB-SITE001-FORMAT-CONVERSION-001 submitted to Human/Ops and Architecture Board for operational playbook confirmation or formal amendment per ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed D17 implementation direction; Stage 31A delivered under ODP-FORMAT-CONVERSION-CONTRACT-PREP-001.",
+            "rationale": "The conversion event contract, durable repository and brownfield simulator are merged (PR #1803) and tested offline on SIMULATED inputs only, so the member is satisfied as code. No real H04 conversion events or approved financial parameters exist and no named human sign-off was produced, so it stays BLOCKED_BY_EVIDENCE and is not VERIFIED. Earlier rationale (kept): Repo contains only static store format codes and greenfield simulation logic; no format conversion event tracking or remodeling financial model exists in repo. Handback package HB-SITE001-FORMAT-CONVERSION-001 submitted to Human/Ops and Architecture Board for operational playbook confirmation or formal amendment per ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md. User confirmed D17 implementation direction; Stage 31A delivered under ODP-FORMAT-CONVERSION-CONTRACT-PREP-001.",
             "formal_handback_ref": "docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md#3-member-2format-conversion店型轉換業務事件處置",
-            "reopen_trigger": "Store Operations formally approves a brownfield format conversion playbook with remodeling cost schedules and downtime impact parameters; schema migration introduces store format transition event tables and tracking with authoritative owner sign-off."
-          }
+            "reopen_trigger": "Store Operations formally approves a brownfield format conversion playbook with remodeling cost schedules and downtime impact parameters; schema migration introduces store format transition event tables and tracking with authoritative owner sign-off.",
+            "implementation_evidence_ref": "docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-IMPLEMENTATION-001/README.md"
+          },
+          "evidence": "modules/site_economics/domain/simulator.py::SiteEconomicsSimulator.simulate_conversion"
         }
       ]
     },
@@ -754,12 +784,35 @@
         {
           "name": "ROOT_CAUSE_CANDIDATE",
           "status": "absent",
-          "note": "No automated root-cause deduction producer exists in the current production tree. Keep the schema field explicitly marked RESERVED (unproduced), with designated Owner (ForecastOps / Platform Ops) and Target Milestone (Wave 5+). Do not synthesize a fake producer.",
+          "note": "Requirement amendment, owner decision 2026-12-09 (Open Decisions section 8): root_cause stays RESERVED (unproduced) and no fake heuristic producer is wired. No automated root-cause deduction producer exists in the production tree; WorkOrder.root_cause, the maintenance_work_order_event root_cause field, core.work_orders.root_cause and RootCauseEvidenceCardContract.causeCandidate remain RESERVED (unproduced) contracts that may carry manual/field maintenance annotations only. Those contracts still name ForecastOps / Platform Ops and Wave 5+ as where a real producer would land if the requirement is reopened. The member stays absent: the amendment does not assert that root-cause candidates are produced.",
           "disposition": {
-            "state": "IMPLEMENTATION_READY",
-            "assigned_to": "ForecastOps / Platform Ops",
-            "target_phase": "Wave 5+",
-            "rationale": "Full-tree lineage trace confirms no automated root-cause producer exists. The compatible WorkOrder, presentation, and database contracts are explicitly marked RESERVED (unproduced), and the real producer work is assigned to ForecastOps / Platform Ops for Wave 5+; do not manufacture a fake heuristic producer."
+            "state": "DECIDED",
+            "previous_state": "OPEN",
+            "history": [
+              {
+                "state": "IMPLEMENTATION_READY",
+                "date": "2026-09-03",
+                "note": "ODP-FCT-ROOT-CAUSE-CONTRACT-001 reserved the root_cause contracts and recorded engineering readiness; Open Decisions section 8 itself stayed OPEN.",
+                "assigned_to": "ForecastOps / Platform Ops",
+                "target_phase": "Wave 5+",
+                "rationale": "Full-tree lineage trace confirms no automated root-cause producer exists. The compatible WorkOrder, presentation, and database contracts are explicitly marked RESERVED (unproduced), and the real producer work is assigned to ForecastOps / Platform Ops for Wave 5+; do not manufacture a fake heuristic producer."
+              },
+              {
+                "state": "OPEN",
+                "date": "2026-12-09",
+                "note": "Reopened for disposition by the same 2026-12-09 owner review that took the ruling below (Open Decisions section 8 had never left OPEN); no separate OPEN period existed."
+              }
+            ],
+            "formal_decision_ref": "docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md#fct004-root-cause-amendment-2026-12-09",
+            "decider": "蔡尚志 (負責人 / Owner)",
+            "decision_date": "2026-12-09",
+            "scope": "ODP-FR-FCT-004::ROOT_CAUSE_CANDIDATE only: the member is amended to a reserved, unproduced field. The existing RESERVED (unproduced) contracts stay as merged and may carry manual/field maintenance annotations; no automated or heuristic producer is wired. Does not cover TRAJECTORY_CLASS, TURNING_POINT_PROBABILITY or ANOMALY_EVIDENCE, and does not assert that root-cause derivation exists.",
+            "risk_owner": "蔡尚志 (負責人 / Owner)",
+            "expiry": "2027-12-09",
+            "reopen_trigger": "A real root-cause candidate capability is approved with a named derivation method, input data and acceptance evidence (the reserved contracts name ForecastOps / Platform Ops, Wave 5+ as its landing), or the owner revises the decision; the amendment also lapses after 2027-12-09 and the member then returns to OPEN.",
+            "decision_record": "Pantheon canonical task ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001, activity note 2026-12-09T12:25:46Z item (1), in which the coordinator recorded the owner decision; written back by ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209.",
+            "writeback_disclosure": "The recorded owner decision fixes the outcome (root_cause stays RESERVED (unproduced) as a requirement amendment, with no fake producer) and its date. It does not state scope, risk_owner, expiry or reopen_trigger; this writeback filled those narrowly so the checker can audit the record, and they stand for owner confirmation in review.",
+            "rationale": "Root-cause derivation is a whole capability, not a field. Wiring a heuristic producer would make the schema claim an ability the system does not have; keeping the field reserved and recording the amendment makes the gap explicit instead."
           }
         }
       ]

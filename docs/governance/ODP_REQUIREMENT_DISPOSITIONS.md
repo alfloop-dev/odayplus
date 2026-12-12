@@ -131,7 +131,10 @@ stateDiagram-v2
   現行採用商圈內開店數上限（`max_open_per_dilution_zone`）作為稀釋約束。完整的門市配對稀釋形式需引入 $O(n^2)$ 輔助變數，且配對稀釋係數本身帶有實質不確定性，對其過度優化屬於製造假精度。投資於 `ODP-FR-HZ-004` 熱區吸收率的真實量測是更優路徑。
 
 #### 成員：`LEASE`（租約條件限制）
-- **處置狀態**：`BLOCKED_BY_EVIDENCE`（已確認實作方向 D18；A 階段工程準備已交付；等待 H05 真實租約資料）
+- **處置狀態**：`BLOCKED_BY_EVIDENCE`（`status: satisfied`；B 階段實作已於 PR #1804 合併，只在 `SIMULATED` 試點資料上驗證；等待 H05 真實租約資料與具名人類簽核）
+- **實作證據 (Evidence)**: `solver/netplan/lease.py::LeaseAdmissibilityChecker`（PR #1804，merge `5849860379fd9bca97018bdf8a8f5c0aaadc56e5`，`ODP-NET002-LEASE-IMPLEMENTATION-001`）：`StoreLeaseContract`／`CandidateSiteLeaseTerms` 契約、缺值以 `UNMEASURED` fail closed（實測 0 仍可行）、`core.store_leases`（Alembic `0032`）與 durable repository，以及 MIP 與 production CP-SAT 兩個求解器一致的租約准入防線。只有 `NetPlanConstraints.enforce_lease_admissibility` 開啟時 `ConstraintClass.LEASE` 才移入 `modelled_constraint_classes`；預設關閉時仍列於 `unmodelled_constraint_classes`。solve metadata 以 `data_provenance` 區分 `SIMULATED_ONLY` 與 `AUTHORITATIVE`。
+- **實作交付文件 (Implementation Evidence Ref)**: [`docs/evidence/human-decisions/ODP-NET002-LEASE-IMPLEMENTATION-001/README.md`](../evidence/human-decisions/ODP-NET002-LEASE-IMPLEMENTATION-001/README.md)（模擬資料集 `pilot_simulated_leases.json` 與 `SIMULATED_ASSUMPTIONS.md`）
+- **2026-12-09 清冊寫回**: 依負責人 2026-12-01 決定以明確標示 `SIMULATED` 的輸入推進，實作已合併，故本成員以程式而言改為 `satisfied`。端到端驗證只跑在模擬試點資料；真實 H05 租約資料未提供、未做 live 資料庫或 production 驗證、具名人類簽核（Product Owner、ML Risk、Store Ops、Real Estate Finance、業務驗收）都不存在，因此維持 `BLOCKED_BY_EVIDENCE`，不得標為 `VERIFIED`。
 - **Formal Handback Ref**: `docs/evidence/ODP_NET002_LEASE_DISPOSITION_2026-09-03.md#2-人類授權移交單human-authority-handback-package`
 - **Evidence Request Ref**: `docs/evidence/ODP_NET002_LEASE_DATA_READINESS_2026-09-03.md#六決策記錄與重啟觸發條件-disposition--reopen-triggers`
 - **Handback Package ID**: `HB-NET002-LEASE-001`
@@ -140,10 +143,10 @@ stateDiagram-v2
 - **A 階段交付成果 (Stage 32A)**:
   `ODP-NET002-LEASE-CONTRACT-PREP-001` (PR [#1256](https://github.com/alfloop-dev/odayplus/pull/1256)，Approved HEAD `d70563166e344e2d560ea7cac2eb236ddd118892`，已合併入 `dev`)，交付目錄：[`docs/evidence/human-decisions/ODP-NET002-LEASE-CONTRACT-PREP-001/`](../evidence/human-decisions/ODP-NET002-LEASE-CONTRACT-PREP-001/)。
   包含 `lease-contract-draft.json`、`field-dictionary.md`、`solver-acceptance-matrix.md`、`human-input-request-H05.md` 與 `implementation-handoff.md`。
-- **待確認證據 (Evidence Needed / H05 請求)**: 門市租約合約主檔（`core.store_leases` 或 CLM 系統，含 `lease_expiry_date`、解約金公式與續約權）及具備生產新鮮度保證與簽約截止日之候選新址 Feed 生產者。
+- **待確認證據 (Evidence Needed / H05 請求)**: 門市租約合約主檔（`core.store_leases` 或 CLM 系統，含 `lease_expiry_date`、解約金公式與續約權）及具備生產新鮮度保證與簽約截止日之候選新址 Feed 生產者；之後以非模擬（`AUTHORITATIVE`）租約資料載入 `core.store_leases`，在兩個求解器開啟 `enforce_lease_admissibility` 執行並讀回，並取得上述具名人類簽核。
 - **證據／風險負責人 (Evidence & Risk Owner)**: `Store Operations Lead / Real Estate Finance Lead / Data Platform Lead`
 - **下次檢視日期 (Next Review Date)**: `2026-10-01`
-- **B 階段接續實作任務 (Stage 32B)**: `ODP-NET002-LEASE-IMPLEMENTATION-001`（目前處於 `blocked`，待收到 H05 授權匯出資料後入場）。
+- **B 階段實作任務 (Stage 32B)**: `ODP-NET002-LEASE-IMPLEMENTATION-001`，已於 PR #1804 以模擬資料交付並合併（先前本節記載其為 `blocked` 待 H05，已過時）。
 - **重啟條件 (Reopen Trigger)**:
   1. 企業建立或導入門市租約合約主檔 (`core.store_leases`)，提供每家門市之 `lease_expiry_date`、解約違約金公式與續約狀態。
   2. 建立具備生產新鮮度保證之候選新址 Feed 生產者（如完成 `listing.partner_feed` 簽約配置），並擴展資料模型納入簽約截止日 (`signing_deadline`) 與免租裝潢期。
@@ -157,7 +160,10 @@ stateDiagram-v2
 ### 4.2 `ODP-FR-SITE-001`：SiteScore 需求因子
 
 #### 成員：`BRAND_TRANSFER`（品牌移轉）
-- **處置狀態**：`BLOCKED_BY_EVIDENCE`（已確認實作方向 D16；A 階段工程準備已交付；等待 H03 真實跨品牌資料）
+- **處置狀態**：`BLOCKED_BY_EVIDENCE`（`status: satisfied`；B 階段實作已於 PR #1802 合併，只在 `SIMULATED` 資料上驗證；等待 H03 真實跨品牌資料與具名人類簽核）
+- **實作證據 (Evidence)**: `modules/sitescore/application/brand_transfer.py::BrandTransferFeatureResolver`（PR #1802，merge `f3366948d2d998090700bf666d9ba4297961824d`，`ODP-BRAND-TRANSFER-IMPLEMENTATION-001`）：`core.brand_transfer_observations`（Alembic `0030`）、`BrandTransferObservation` 契約與 freshness／樣本／品牌分類閘、`BrandTransferIngestionService`，並接進 SiteScore 報表、scoring worker 與 intake score 路徑。觀測缺失、過期或品牌綁定不明時 fail closed，不回退 `0.15`／`1.0`；`brand_transfer_view.sql` 仍未接線。
+- **實作交付文件 (Implementation Evidence Ref)**: [`docs/evidence/human-decisions/ODP-BRAND-TRANSFER-IMPLEMENTATION-001/README.md`](../evidence/human-decisions/ODP-BRAND-TRANSFER-IMPLEMENTATION-001/README.md)（模擬資料集 `simulated_brand_transfer_observations.json` 與 `SIMULATED_ASSUMPTIONS.md`）
+- **2026-12-09 清冊寫回**: 依負責人 2026-12-01 決定以明確標示 `SIMULATED` 的輸入推進，實作已合併，故本成員以程式而言改為 `satisfied`。端到端驗證只跑在 `data_origin=simulated` 的資料；真實 H03 資料未提供、外部來源未啟用、live／production 能力未驗證、具名人類簽核（Product Owner、ML Risk、Commercial Strategy 來源 owner、業務驗收）都不存在，因此維持 `BLOCKED_BY_EVIDENCE`，不得標為 `VERIFIED`。
 - **Formal Handback Ref**: `docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md#2-member-1brand-transfer既有品牌客群移轉處置`
 - **Evidence Request Ref**: `docs/evidence/ODP_SITE001_DATA_READINESS_2026-09-03.md#34-待查證需求單evidence-request`（`ER-SITE001-BRAND-TRANSFER-001`）
 - **Handback Package ID**: `HB-SITE001-BRAND-TRANSFER-001`
@@ -166,16 +172,19 @@ stateDiagram-v2
 - **A 階段交付成果 (Stage 30A)**:
   `ODP-BRAND-TRANSFER-CONTRACT-PREP-001` (PR [#1254](https://github.com/alfloop-dev/odayplus/pull/1254)，Approved HEAD `961225f63afc462cd55e474eda7fc4b0e300faa9`，已合併入 `dev`)，交付目錄：[`docs/evidence/human-decisions/ODP-BRAND-TRANSFER-CONTRACT-PREP-001/`](../evidence/human-decisions/ODP-BRAND-TRANSFER-CONTRACT-PREP-001/)。
   包含 `contract-draft.json`、`field-dictionary.md`、`source-consumer-map.json`、`human-input-request-H03.md` 與 `implementation-handoff.md`。
-- **待確認證據 (Evidence Needed / H03 請求)**: 外部會員跨店消費數據/市調發票面板數據接入協議、資料綱要與特徵提取規格。
+- **待確認證據 (Evidence Needed / H03 請求)**: 外部會員跨店消費數據/市調發票面板數據接入協議、資料綱要與特徵提取規格；之後以真實 `data_origin=measured` 觀測經 `BrandTransferIngestionService` 匯入並讀回 SiteScore 結果，並取得上述具名人類簽核。
 - **證據／風險負責人 (Evidence & Risk Owner)**: `Market Intelligence Lead / Commercial Strategy Lead`
 - **下次檢視日期 (Next Review Date)**: `2026-10-01`
-- **B 階段接續實作任務 (Stage 30B)**: `ODP-BRAND-TRANSFER-IMPLEMENTATION-001`（目前處於 `blocked`，待收到 H03 真實資料後入場）。
+- **B 階段實作任務 (Stage 30B)**: `ODP-BRAND-TRANSFER-IMPLEMENTATION-001`，已於 PR #1802 以模擬資料交付並合併（先前本節記載其為 `blocked` 待 H03，已過時）。
 - **重啟條件 (Reopen Trigger)**: 外部消費者面板數據源或跨品牌 POS 會員數據庫正式簽約並接入 raw data platform，具備可驗證之生產 SLA 與特徵規格。
 - **裁決理由 (Rationale)**:
   Repo 內僅有 `core.brands` 靜態代碼主檔；`brand_transfer_view.sql` 僅為基於笛卡兒積的 mock 視圖（`transfer_ratio = 0.15`），無真實生產者與消費路徑。為避免注入裝飾性固定常數與偽造假精度，拒絕將合成視圖接進生產評分模型。已建立人類授權移交單提報至 `Human/Ops`、`Architecture Board` 與 `Commercial Strategy Lead`，並依 D16 完成 A 階段契約草案與資料字典準備。
 
 #### 成員：`FORMAT_CONVERSION`（店型轉換）
-- **處置狀態**：`BLOCKED_BY_EVIDENCE`（已確認實作方向 D17；A 階段工程準備已交付；等待 H04 真實轉型事件與財務定義）
+- **處置狀態**：`BLOCKED_BY_EVIDENCE`（`status: satisfied`；B 階段實作已於 PR #1803 合併，只在 `SIMULATED` 資料上驗證；等待 H04 真實轉型事件、財務定義與具名人類簽核）
+- **實作證據 (Evidence)**: `modules/site_economics/domain/simulator.py::SiteEconomicsSimulator.simulate_conversion`（PR #1803，merge `db39f9a8768b4b6126bcbfedcfe79d578bda7c67`，`ODP-FORMAT-CONVERSION-IMPLEMENTATION-001`）：`FormatConversionEvent` 契約、`core.store_format_conversions`（Alembic `0031`）與 `SqlFormatConversionRepository`、`FormatConversionService`，以及 Brownfield 模擬（停業損失、淨資本支出、轉型專用 ramp curve；缺值標為未量化，不補 0）。
+- **實作交付文件 (Implementation Evidence Ref)**: [`docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-IMPLEMENTATION-001/README.md`](../evidence/human-decisions/ODP-FORMAT-CONVERSION-IMPLEMENTATION-001/README.md)（模擬資料集 `simulated-conversion-events.json` 與 `SIMULATED_ASSUMPTIONS.md`）
+- **2026-12-09 清冊寫回**: 依負責人 2026-12-01 決定以明確標示 `SIMULATED` 的輸入推進，實作已合併，故本成員以程式而言改為 `satisfied`。端到端驗證只跑在模擬資料；真實 H04 轉型事件與財務參數未提供、未做 live PostgreSQL 或 production 驗證、具名人類簽核（Product Owner、ML Risk、Store Operations Lead、Finance／Real Estate Lead、業務驗收）都不存在，因此維持 `BLOCKED_BY_EVIDENCE`，不得標為 `VERIFIED`。
 - **Formal Handback Ref**: `docs/evidence/ODP_SITE001_COMPONENT_DISPOSITIONS_2026-09-03.md#3-member-2format-conversion店型轉換業務事件處置`
 - **Evidence Request Ref**: `docs/evidence/ODP_SITE001_DATA_READINESS_2026-09-03.md#44-待查證需求單evidence-request`（`ER-SITE001-FORMAT-CONVERSION-001`）
 - **Handback Package ID**: `HB-SITE001-FORMAT-CONVERSION-001`
@@ -184,10 +193,10 @@ stateDiagram-v2
 - **A 階段交付成果 (Stage 31A)**:
   `ODP-FORMAT-CONVERSION-CONTRACT-PREP-001` (PR [#1252](https://github.com/alfloop-dev/odayplus/pull/1252)，Approved HEAD `a64b26c4b11a8cc8d3170eda9dd9e970ff4538d3`，已合併入 `dev`)，交付目錄：[`docs/evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-001/`](../evidence/human-decisions/ODP-FORMAT-CONVERSION-CONTRACT-PREP-001/)。
   包含 `event-contract-draft.json`、`field-dictionary.md`、`source-consumer-map.json`、`human-input-request-H04.md` 與 `implementation-handoff.md`。
-- **待確認證據 (Evidence Needed / H04 請求)**: 門市營運端之既有店型改裝轉型（Brownfield Conversion）標準作業手冊（Playbook）、停業期營收折損與改裝財務模型參數。
+- **待確認證據 (Evidence Needed / H04 請求)**: 門市營運端之既有店型改裝轉型（Brownfield Conversion）標準作業手冊（Playbook）、停業期營收折損與改裝財務模型參數；之後以真實轉型事件經 `FormatConversionService` 匯入，以核准參數讀回 `simulate_conversion` 結果，並取得上述具名人類簽核。
 - **證據／風險負責人 (Evidence & Risk Owner)**: `Retail Operations Lead / Site Economics Lead`
 - **下次檢視日期 (Next Review Date)**: `2026-10-01`
-- **B 階段接續實作任務 (Stage 31B)**: `ODP-FORMAT-CONVERSION-IMPLEMENTATION-001`（目前處於 `blocked`，待收到 H04 轉型事件與財務參數後入場）。
+- **B 階段實作任務 (Stage 31B)**: `ODP-FORMAT-CONVERSION-IMPLEMENTATION-001`，已於 PR #1803 以模擬資料交付並合併（先前本節記載其為 `blocked` 待 H04，已過時）。
 - **重啟條件 (Reopen Trigger)**: 門市營運端正式核准 Brownfield 店型改裝轉型作業規範與改裝成本/停業損失排程，且資料庫完成 `core.store_format_conversions` 轉型履歷表之 schema migration。
 - **裁決理由 (Rationale)**:
   PostgreSQL（`000001`）與 SQLite（`000004`）Schema 僅存靜態 `store_format_code`，無改裝轉型歷程表；`TargetFormatRegistry` 僅依坪數推薦新設店型（選型非轉型）；`simulator.py` 僅模擬 Greenfield 新店經濟效益，無 Brownfield 停業損失與設備殘值折抵邏輯。已明確排除房源流轉與證據等級遷移註記等非店型語境假陽性。已建立人類授權移交單提報至 `Human/Ops`、`Architecture Board` 與 `Retail Operations Lead`，並依 D17 完成 A 階段事件契約與來源地圖準備。
@@ -339,14 +348,24 @@ stateDiagram-v2
 ### 4.8 `ODP-FR-FCT-004`：ForecastOps 預測特徵與根因契約
 
 #### 成員：`ROOT_CAUSE_CANDIDATE`（根因候選）
-- **處置狀態**：`IMPLEMENTATION_READY`
-- **負責人 (Assigned To)**: `ForecastOps / Platform Ops`
-- **目標交付批次 (Target Phase)**: `Wave 5+`
+- **處置狀態**：`DECIDED`（正式 Requirement Amendment；`status: absent`；`root_cause` 維持 `RESERVED (unproduced)`，不接假生產者）
+- **Formal Decision Ref**: `docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md#fct004-root-cause-amendment-2026-12-09`
+- **權威紀錄 (Decision Record)**: Pantheon canonical task `ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001`，activity note `2026-12-09T12:25:46Z` 第 (1) 項（coordinator 記錄的負責人裁決）；由 `ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209` 寫回本清冊。
+- **裁決者 (Decider)**: `蔡尚志 (負責人 / Owner)`
+- **裁決日期 (Decision Date)**: `2026-12-09`
+- **適用範圍 (Scope)**: 僅 `ODP-FR-FCT-004::ROOT_CAUSE_CANDIDATE`：本成員修訂為保留、無生產者的欄位。既有 `RESERVED (unproduced)` 契約維持原狀，只承載人工／現場維修註記；不接任何自動化或 Heuristic 生產者。不涵蓋 `TRAJECTORY_CLASS`、`TURNING_POINT_PROBABILITY`、`ANOMALY_EVIDENCE`，不宣稱根因推導已存在。
+- **風險擁有者 (Risk Owner)**: `蔡尚志 (負責人 / Owner)`
+- **有效期限 (Expiry)**: `2027-12-09`（2027-12-10 起 checker 拒絕，須回 `OPEN` 重新處置）
+- **重啟條件 (Reopen Trigger)**: 真實根因候選能力經核准，且具名推導方法、輸入資料與驗收證據（保留契約記載的落點為 `ForecastOps / Platform Ops`、`Wave 5+`），或負責人修訂裁決。
+- **寫回揭露 (Writeback Disclosure)**: 負責人裁決紀錄載明的是結果（保留欄位、正式 amendment、不接假生產者）與日期；範圍、風險擁有者、有效期限與重啟條件未在紀錄中載明，由本寫回依最窄解讀填入以供 checker 稽核，送審時請負責人確認。
 - **工程處置 (Engineering Disposition)**:
   全樹追溯證實目前代碼庫中沒有自動化根因推導生產者。保留相容的
-  `WorkOrder.root_cause`、`RootCauseEvidenceCardContract.causeCandidate` 與資料庫欄位，並在各契約明確標示為 `RESERVED (unproduced)`；不得製造裝飾性 Heuristic 假生產者。
-- **裁決狀態 (Decision Status)**:
-  `ODP_OPEN_DECISIONS_2026-09-03.md` § 8 仍為 `OPEN`。本項是已具備 owner／target phase 的工程實作準備，不是本任務代替人類治理角色建立 Waiver 或 Requirement Amendment。
+  `WorkOrder.root_cause`、`maintenance_work_order_event.root_cause`、`core.work_orders.root_cause` 與 `RootCauseEvidenceCardContract.causeCandidate`，並在各契約明確標示為 `RESERVED (unproduced)`；不得製造裝飾性 Heuristic 假生產者。
+- **理由 (Rationale)**: 根因推導是一整個功能，不是一個欄位。接上 Heuristic 生產者會讓 schema 宣稱系統沒有的能力；維持保留欄位並登錄正式 amendment，才能讓缺口明確可見。
+- **歷史 (History，保留)**:
+  - 2026-09-03 `ODP-FCT-ROOT-CAUSE-CONTRACT-001` 登錄為 `absent`／`IMPLEMENTATION_READY`（`ForecastOps / Platform Ops`，`Wave 5+`）。當時 `ODP_OPEN_DECISIONS_2026-09-03.md` §8 仍為 `OPEN`；該紀錄是工程實作準備，不是代替人類治理角色建立 Waiver 或 Requirement Amendment。
+  - 2026-12-09 同一次負責人檢視先將本成員重新開啟（`OPEN`），隨即裁定 `DECIDED`；中間沒有另外的 `OPEN` 期間。狀態機不允許 `IMPLEMENTATION_READY` 直接轉 `DECIDED`，故 history 記錄這一步。
+- **回歸測試**: `tests/contract/test_root_cause_contract_disposition.py`、`tests/governance/test_remediation_truth_reconciliation.py`。
 
 ---
 

@@ -8,6 +8,10 @@ Acceptance checks:
 5. In full resource availability, unmodelled_constraint_classes is exactly {LEASE, SEQUENCING}.
 6. LEASE constraint class is synchronized across shared governance disclosure, OpsBoard transport, and NetPlan approval.
 7. Zero decorative lease constraints are injected in solver or domain models.
+
+2026-12-09 (ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209): the Stage 32B implementation merged
+on SIMULATED pilot inputs only (PR #1804). LEASE is now satisfied as code and stays
+BLOCKED_BY_EVIDENCE: no real H05 data, enforcement off by default, no named human sign-off.
 """
 
 from __future__ import annotations
@@ -18,8 +22,13 @@ from delivery_toolchain.governance.check_requirement_members import (
     MANIFEST_PATH,
     REPO_ROOT,
     check,
+    resolve,
     resolve_decision_ref,
 )
+
+LEASE_EVIDENCE = "solver/netplan/lease.py::LeaseAdmissibilityChecker"
+LEASE_MERGE = "5849860379fd9bca97018bdf8a8f5c0aaadc56e5"
+LEASE_README = "docs/evidence/human-decisions/ODP-NET002-LEASE-IMPLEMENTATION-001/README.md"
 from shared.governance.netplan_disclosure import (
     NETPLAN_ACKNOWLEDGEABLE_CONSTRAINT_CLASSES,
     NETPLAN_REQUIRED_CONSTRAINT_CLASSES,
@@ -51,7 +60,7 @@ class TestNet002LeaseRequirementGovernance:
         assert "LEASE" in members
         lease = members["LEASE"]
 
-        assert lease["status"] == "absent"
+        assert lease["status"] == "satisfied"
         assert lease.get("note", "").strip()
         disp = lease.get("disposition", {})
         assert disp.get("state") == "BLOCKED_BY_EVIDENCE"
@@ -66,6 +75,29 @@ class TestNet002LeaseRequirementGovernance:
         assert handback_ref, "LEASE disposition must carry a formal_handback_ref"
         err = resolve_decision_ref(REPO_ROOT, handback_ref, field="formal_handback_ref")
         assert err is None, f"formal_handback_ref failed to resolve: {err}"
+
+    def test_lease_simulated_implementation_is_recorded_without_overclaiming(self) -> None:
+        payload = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        req = next(r for r in payload["requirements"] if r["id"] == "ODP-FR-NET-002")
+        lease = next(m for m in req["members"] if m["name"] == "LEASE")
+        disp = lease["disposition"]
+
+        assert lease["evidence"] == LEASE_EVIDENCE
+        assert resolve(REPO_ROOT, LEASE_EVIDENCE) is None
+        assert LEASE_MERGE in lease["note"]
+        assert "PR #1804" in lease["note"]
+        assert disp["implementation_evidence_ref"] == LEASE_README
+        assert (REPO_ROOT / LEASE_README).is_file()
+        # Simulated, enforcement off by default, not verified, not signed.
+        assert "SIMULATED" in lease["note"]
+        assert "unmodelled_constraint_classes" in lease["note"]
+        assert "not VERIFIED" in lease["note"]
+        assert disp["state"] == "BLOCKED_BY_EVIDENCE"
+        assert disp["previous_state"] == "BLOCKED_BY_EVIDENCE"
+        assert "sign-off" in disp["evidence_needed"]
+        history = disp["history"]
+        assert [h["date"] for h in history] == ["2026-09-03", "2026-09-08", "2026-12-09"]
+        assert history[-1]["source_sha"] == LEASE_MERGE
 
     def test_lease_disposition_forbids_ai_self_signed_waiver(self) -> None:
         payload = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
