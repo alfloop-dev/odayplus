@@ -3,11 +3,11 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from models.shared_ml.oss_capabilities import OssCapabilityUnavailable
-from modules.netplan.domain.planning import NetPlanScenario, build_scenario_options
+from modules.netplan.domain.planning import NetPlanScenario
 from solver.evolutionary.pareto import (
     EvolutionaryPortfolioOption,
     EvolutionaryPortfolioResult,
@@ -76,30 +76,37 @@ def require_production_source_lineage(
     The one lineage rule for production NetPlan: scenario creation applies it
     before persisting and the executor applies it again before solving.
     """
-    source_snapshot_ids = sorted(
-        {
-            snapshot_id
-            for options in options_by_entity.values()
-            for option in options
-            for snapshot_id in option.source_snapshot_ids
-        }
-    )
+    return _require_source_lineage([
+        (option.entity_id, option.source_snapshot_ids)
+        for options in options_by_entity.values()
+        for option in options
+    ])
+
+
+def _require_source_lineage(lineage: Sequence[tuple[str, Any]]) -> list[str]:
+    # Check raw IDs before domain mapping can turn None into "None". The
+    # same rule also guards persisted/directly constructed solve options.
+    source_snapshot_ids: set[str] = set()
+    missing_lineage: set[str] = set()
+    for entity_id, snapshot_ids in lineage:
+        if (
+            isinstance(snapshot_ids, (list, tuple))
+            and snapshot_ids
+            and all(isinstance(value, str) and value.strip() for value in snapshot_ids)
+        ):
+            source_snapshot_ids.update(snapshot_ids)
+        else:
+            missing_lineage.add(entity_id)
     if not source_snapshot_ids:
         raise NetPlanProductionInputError(
             "production NetPlan requires source snapshot lineage"
         )
-    missing_lineage = sorted(
-        option.entity_id
-        for options in options_by_entity.values()
-        for option in options
-        if not option.source_snapshot_ids
-    )
     if missing_lineage:
         raise NetPlanProductionInputError(
             "production NetPlan options are missing source lineage: "
-            + ", ".join(missing_lineage)
+            + ", ".join(sorted(missing_lineage))
         )
-    return source_snapshot_ids
+    return sorted(source_snapshot_ids)
 
 
 def require_production_input_lineage(
@@ -111,17 +118,25 @@ def require_production_input_lineage(
     """Apply the production lineage rule to scenario inputs before they are saved.
 
     An option's lineage is its entity input's ``source_snapshot_ids``; lease
-    evaluation only appends evidence snapshots to it. Building the plain
-    options therefore decides lineage exactly as the solve will see it.
-    ``allow_empty`` is for partial updates that replace no entity options.
+    evaluation only appends evidence snapshots to it. Inspect these IDs before
+    domain mapping coerces them to strings. ``allow_empty`` is for partial
+    updates that replace no entity options, including area-draft handovers.
     """
-    options = build_scenario_options(
-        existing_stores=existing_stores or (),
-        candidate_sites=candidate_sites or (),
-    )
-    if allow_empty and not options:
+    lineage = [
+        (
+            str(raw[id_field]) if isinstance(raw, Mapping) else getattr(raw, id_field),
+            raw.get("source_snapshot_ids") if isinstance(raw, Mapping)
+            else raw.source_snapshot_ids,
+        )
+        for inputs, id_field in (
+            (existing_stores or (), "store_id"),
+            (candidate_sites or (), "candidate_site_id"),
+        )
+        for raw in inputs
+    ]
+    if allow_empty and not lineage:
         return
-    require_production_source_lineage(options)
+    _require_source_lineage(lineage)
 
 
 NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v2"
@@ -166,7 +181,7 @@ class NetPlanProductionExecutor:
             STATUS_FEASIBLE,
             STATUS_INFEASIBLE,
         }:
-            raise NetPlanProductionExecutionError(
+            raise NetPlanSolverUnavailableError(
                 f"OR-Tools returned unsupported status {primary.solver_status!r}"
             )
 
@@ -196,6 +211,10 @@ class NetPlanProductionExecutor:
             ):
                 raise NetPlanProductionInputError(message)
             raise NetPlanProductionExecutionError(message)
+        if robust.solver_status not in {STATUS_OPTIMAL, STATUS_FEASIBLE, STATUS_INFEASIBLE}:
+            raise NetPlanSolverUnavailableError(
+                f"CVXPY robust NetPlan returned unsupported status {robust.solver_status!r}"
+            )
 
         admissible_frontier_options = tuple(
             EvolutionaryPortfolioOption(
@@ -235,16 +254,24 @@ class NetPlanProductionExecutor:
                 raise NetPlanSolverUnavailableError(
                     "pymoo NSGA-II runtime is unavailable"
                 ) from exc
+            except ValueError as exc:
+                raise NetPlanProductionInputError(f"NetPlan input rejected: {exc}") from exc
             except Exception as exc:
                 raise NetPlanProductionExecutionError(
                     "pymoo NSGA-II NetPlan frontier failed to execute"
                 ) from exc
         if frontier.status not in {"optimal_frontier", "infeasible"}:
-            raise NetPlanProductionExecutionError(
+            raise NetPlanSolverUnavailableError(
                 f"pymoo NSGA-II returned unsupported status {frontier.status!r}"
             )
 
         lease_metadata = _build_lease_provenance_metadata(scenario)
+        try:
+            library_versions = {library: version(library) for library in ("ortools", "cvxpy", "pymoo")}
+        except PackageNotFoundError as exc:
+            raise NetPlanSolverUnavailableError(
+                "NetPlan solver library metadata is unavailable"
+            ) from exc
 
         metadata = {
             "mode": "production_oss",
@@ -256,14 +283,14 @@ class NetPlanProductionExecutor:
             "engines": {
                 "authoritative": {
                     "library": "ortools",
-                    "library_version": version("ortools"),
+                    "library_version": library_versions["ortools"],
                     "solver": "CP-SAT",
                     "contract_version": primary.solver_version,
                     "status": primary.solver_status,
                 },
                 "robust": {
                     "library": "cvxpy",
-                    "library_version": version("cvxpy"),
+                    "library_version": library_versions["cvxpy"],
                     "solver": robust.solver_name,
                     "contract_version": robust.solver_version,
                     "status": robust.solver_status,
@@ -276,7 +303,7 @@ class NetPlanProductionExecutor:
                 },
                 "frontier": {
                     "library": "pymoo",
-                    "library_version": version("pymoo"),
+                    "library_version": library_versions["pymoo"],
                     "solver": frontier.engine,
                     "status": frontier.status,
                     "population_size": frontier.population_size,
@@ -515,8 +542,12 @@ def _solve_ortools_cp_sat(
     )
     solver = cp_model.CpSolver()
     status = solver.solve(model)
-    if status not in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
+    if status == cp_model.INFEASIBLE:
         return _infeasible_primary(scenario)
+    if status not in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
+        raise NetPlanSolverUnavailableError(
+            f"OR-Tools CP-SAT returned unsupported status {status!r}"
+        )
     selected = tuple(
         option
         for entity_id, options in scenario.options_by_entity.items()

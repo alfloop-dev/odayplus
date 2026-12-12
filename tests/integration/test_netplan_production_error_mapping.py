@@ -15,6 +15,7 @@ from __future__ import annotations
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
+from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,6 +26,7 @@ from fastapi.testclient import TestClient
 from apps.api.app.routes.netplan import create_netplan_router
 from models.shared_ml.oss_capabilities import OssCapabilityStatus
 from modules.netplan.application import NetPlanProductionExecutor
+from modules.netplan.application import production
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
@@ -51,7 +53,7 @@ class _RequestOwnerDouble:
 
 
 @pytest.fixture
-def api(tmp_path, monkeypatch):
+def api(tmp_path, monkeypatch, request):
     for key in ("ODP_REQUIRE_LIVE_DATA", "ODP_DEPLOY_ENV", "ODAY_ENV", "ODP_ENV", "APP_ENV"):
         monkeypatch.delenv(key, raising=False)
     engine = SqliteEngine(tmp_path / "netplan-error-mapping.sqlite")
@@ -67,7 +69,7 @@ def api(tmp_path, monkeypatch):
         app.include_router(
             create_netplan_router(
                 repository=repository,
-                runtime_mode="production",
+                runtime_mode=getattr(request, "param", "production"),
                 production_executor=NetPlanProductionExecutor(),
                 request_owner=_RequestOwnerDouble(repository),
             )
@@ -91,14 +93,17 @@ def _store(store_id: str, *, lineage: tuple[str, ...] = ("snap-2026-12",)) -> di
     return payload
 
 
-def _create(api, *, stores: list[dict[str, Any]], constraints: dict[str, Any] | None = None):
+def _create(
+    api, *, stores: list[dict[str, Any]], constraints: dict[str, Any] | None = None,
+    planning_horizon: str = "2026-Q4",
+):
     return api.client.post(
         "/netplan/scenarios",
         headers={"X-Correlation-Id": "corr-create"},
         json={
             "tenant_id": TENANT,
             "scenario_name": "error mapping",
-            "planning_horizon": "2026-Q4",
+            "planning_horizon": planning_horizon,
             "constraints": constraints or {"max_budget": 1_000_000},
             "existing_stores": stores,
         },
@@ -113,7 +118,55 @@ def _solve(api, scenario_id: str):
     )
 
 
+def _assert_unsolved(api, scenario_id: str) -> None:
+    assert api.repository.get_solve(scenario_id) is None
+    saved = api.repository.get_scenario(scenario_id)
+    assert saved.status.value == "draft"
+    assert saved.status_history == ()
+
+
 class TestMissingLineageIsRefusedAtCreate:
+    @pytest.mark.parametrize("lineage", [None, [""], ["  "], [None], "snapshot", ["valid", None]])
+    @pytest.mark.parametrize("entity_kind", ["existing_stores", "candidate_sites"])
+    @pytest.mark.parametrize("operation", ["create", "update"])
+    def test_invalid_raw_lineage_is_422_without_writing(
+        self, api, lineage, entity_kind, operation,
+    ) -> None:
+        entity = (
+            _store("store-a") if entity_kind == "existing_stores"
+            else {"candidate_site_id": "site-a", "expected_gross_margin": 100_000}
+        )
+        entity["source_snapshot_ids"] = lineage
+        if operation == "create":
+            response = api.client.post("/netplan/scenarios", json={
+                "tenant_id": TENANT,
+                "scenario_name": "invalid raw lineage",
+                "planning_horizon": "2026Q4",
+                "constraints": {"max_budget": 1_000_000},
+                entity_kind: [entity],
+            })
+            assert response.status_code == 422, response.text
+            assert "source snapshot lineage" in response.json()["detail"]
+            assert api.repository.list_scenarios() == []
+        else:
+            created = _create(api, stores=[_store("store-a")])
+            assert created.status_code == 201, created.text
+            scenario_id = created.json()["scenario_id"]
+            before = api.repository.get_scenario(scenario_id).to_dict()
+            response = api.client.put(
+                f"/netplan/scenarios/{scenario_id}", json={entity_kind: [entity]},
+            )
+            assert response.status_code == 422, response.text
+            assert "source snapshot lineage" in response.json()["detail"]
+            assert api.repository.get_scenario(scenario_id).to_dict() == before
+            _assert_unsolved(api, scenario_id)
+
+    @pytest.mark.parametrize("api", ["development"], indirect=True)
+    def test_non_production_create_still_accepts_missing_lineage(self, api) -> None:
+        response = _create(api, stores=[_store("store-a", lineage=())])
+        assert response.status_code == 201, response.text
+        assert len(api.repository.list_scenarios()) == 1
+
     def test_scenario_without_any_lineage_is_422_and_not_persisted(self, api) -> None:
         response = _create(api, stores=[_store("store-a", lineage=())])
 
@@ -198,7 +251,8 @@ class TestSolveMapsInputRejectionAndUnavailability:
         assert detail["correlation_id"] == "corr-solve"
         assert api.repository.get_solve(created.json()["scenario_id"]) is None
 
-    def test_legacy_scenario_without_lineage_is_422_at_solve(self, api) -> None:
+    @pytest.mark.parametrize("lineage", [(), ("",), ("  ",)])
+    def test_legacy_scenario_without_lineage_is_422_at_solve(self, api, lineage) -> None:
         created = _create(api, stores=[_store("store-a")])
         assert created.status_code == 201, created.text
         scenario_id = created.json()["scenario_id"]
@@ -206,7 +260,7 @@ class TestSolveMapsInputRejectionAndUnavailability:
         api.repository.save_scenario(replace(
             scenario,
             options_by_entity={
-                entity: tuple(replace(option, source_snapshot_ids=()) for option in options)
+                entity: tuple(replace(option, source_snapshot_ids=lineage) for option in options)
                 for entity, options in scenario.options_by_entity.items()
             },
         ))
@@ -251,6 +305,101 @@ class TestSolveMapsInputRejectionAndUnavailability:
         assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
         assert response.json()["detail"]["correlation_id"] == "corr-solve"
         assert api.repository.get_solve(scenario_id) is None
+
+    def test_cp_sat_unknown_or_invalid_is_503_not_infeasible(self, api, monkeypatch, caplog) -> None:
+        from ortools.sat.python import cp_model
+
+        created = _create(api, stores=[_store("store-a")])
+        assert created.status_code == 201, created.text
+        scenario_id = created.json()["scenario_id"]
+        for status in (cp_model.UNKNOWN, cp_model.MODEL_INVALID):
+            monkeypatch.setattr(cp_model.CpSolver, "solve", lambda *_a, **_k: status)
+            response = _solve(api, scenario_id)
+            assert response.status_code == 503, response.text
+            assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
+            assert response.json()["detail"]["correlation_id"] == "corr-solve"
+            _assert_unsolved(api, scenario_id)
+        assert "corr-solve" in caplog.text
+        assert "NetPlan solver runtime unavailable" in caplog.text
+
+    @pytest.mark.parametrize("engine", ["primary", "frontier", "robust"])
+    def test_unsupported_solver_result_is_503(self, api, monkeypatch, engine) -> None:
+        created = _create(api, stores=[_store("store-a")])
+        assert created.status_code == 201, created.text
+        scenario_id = created.json()["scenario_id"]
+        if engine == "primary":
+            monkeypatch.setattr(
+                production, "_solve_ortools_cp_sat",
+                lambda *_a, **_k: SimpleNamespace(solver_status="UNKNOWN"),
+            )
+        elif engine == "robust":
+            monkeypatch.setattr(
+                production, "_run_robust_contract",
+                lambda *_a, **_k: SimpleNamespace(solver_status="UNKNOWN"),
+            )
+        else:
+            monkeypatch.setattr(
+                production, "solve_portfolio_frontier",
+                lambda **_k: SimpleNamespace(status="UNKNOWN"),
+            )
+        response = _solve(api, scenario_id)
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
+        _assert_unsolved(api, scenario_id)
+
+    def test_confirmed_infeasible_is_still_saved(self, api) -> None:
+        created = _create(
+            api, stores=[_store("store-a")],
+            constraints={"max_budget": 1_000_000, "min_expected_gross_margin": 1_000_000},
+        )
+        assert created.status_code == 201, created.text
+        scenario_id = created.json()["scenario_id"]
+        response = _solve(api, scenario_id)
+        assert response.status_code == 200, response.text
+        assert response.json()["result"]["solver_status"] == "INFEASIBLE"
+        assert api.repository.get_solve(scenario_id) is not None
+        assert api.repository.get_scenario(scenario_id).status.value == "infeasible"
+
+    def test_frontier_input_rejection_is_422_with_reason(self, api) -> None:
+        created = _create(
+            api, stores=[_store("store-a")], constraints={"max_budget": 0},
+        )
+        assert created.status_code == 201, created.text
+        scenario_id = created.json()["scenario_id"]
+        response = _solve(api, scenario_id)
+        assert response.status_code == 422, response.text
+        assert "max_budget must be positive" in response.json()["detail"]
+        _assert_unsolved(api, scenario_id)
+
+    @pytest.mark.parametrize("enforce_lease", [False, True])
+    def test_missing_pymoo_metadata_is_503_even_when_frontier_is_skipped(
+        self, api, monkeypatch, caplog, enforce_lease,
+    ) -> None:
+        created = _create(
+            api, stores=[_store("store-a")], planning_horizon="2026Q4",
+            constraints={"max_budget": 1_000_000, "enforce_lease_admissibility": enforce_lease},
+        )
+        assert created.status_code == 201, created.text
+        scenario_id = created.json()["scenario_id"]
+        original_version = production.version
+
+        def missing_version(library):
+            if library == "pymoo":
+                raise PackageNotFoundError(library)
+            return original_version(library)
+
+        monkeypatch.setattr(production, "version", missing_version)
+        if enforce_lease:
+            def unexpected_frontier(**_kwargs):
+                pytest.fail("lease-infeasible scenario must skip the frontier")
+            monkeypatch.setattr(production, "solve_portfolio_frontier", unexpected_frontier)
+        response = _solve(api, scenario_id)
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["code"] == "NETPLAN_SOLVER_UNAVAILABLE"
+        assert response.json()["detail"]["correlation_id"] == "corr-solve"
+        assert "corr-solve" in caplog.text
+        assert "NetPlan solver runtime unavailable" in caplog.text
+        _assert_unsolved(api, scenario_id)
 
     def test_unexpected_executor_failure_stays_500_with_correlation(self, api, monkeypatch) -> None:
         created = _create(api, stores=[_store("store-a")])
