@@ -2699,7 +2699,12 @@ def check_upstream_release_watch(
     ):
         return False
     blockers = [b for b in status.get("blockers", []) if b.get("task_id") == task["id"] and b.get("status") == "open"]
-    if len(blockers) != 1 or blockers[0].get("created_at") != watch["blocker_created_at"] or blockers[0].get("owner") != watch["owner"]:
+    if (
+        len(blockers) != 1
+        or blockers[0].get("created_at") != watch["blocker_created_at"]
+        or blockers[0].get("owner") != watch["owner"]
+        or blockers[0].get("waiting_for") != task.get("waiting_for")
+    ):
         return False
     repositories = watch.get("repositories")
     if not isinstance(repositories, dict) or not 1 <= len(repositories) <= 2:

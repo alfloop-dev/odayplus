@@ -7948,7 +7948,7 @@ class UpstreamReleaseWatchTests(unittest.TestCase):
         }
         self.task = {
             "id": "RELEASE-WATCH-001", "status": "blocked", "owner": "Worker",
-            "reviewer": "Reviewer", "depends_on": [], "title": "Original task",
+            "reviewer": "Reviewer", "depends_on": [], "title": "Original task", "waiting_for": "Reviewer",
             "next": "Original blocker and installation evidence still required",
             "upstream_release_watch": copy.deepcopy(self.watch),
         }
@@ -7967,6 +7967,7 @@ class UpstreamReleaseWatchTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(github_bus, "_iso_now_dt", side_effect=lambda: self.now))
         stack.enter_context(mock.patch.object(github_bus, "render_wakeup_message", return_value="Original task wakeup"))
         stack.enter_context(mock.patch.object(github_bus, "execution_context_files", return_value=["task-brief"]))
+        self.real_ops = github_bus.upsert_ops_issue
         self.ops = stack.enter_context(mock.patch.object(github_bus, "upsert_ops_issue", return_value=False))
         self.gh = stack.enter_context(mock.patch.object(github_bus, "gh_json", return_value=self.response(self.new_release)))
         self.transition = stack.enter_context(mock.patch.object(github_bus, "run_ai_status", side_effect=AssertionError("no lifecycle mutations")))
@@ -8014,6 +8015,23 @@ class UpstreamReleaseWatchTests(unittest.TestCase):
         self.gh.assert_not_called()
         self.assertEqual(self.events(), [])
         self.assertIsNone(self.saved())
+
+    def test_without_watch_real_opsbus_still_upserts_and_deduplicates(self):
+        self.task.pop("upstream_release_watch")
+        with (
+            mock.patch.object(github_bus, "upsert_ops_issue", side_effect=self.real_ops),
+            mock.patch.object(github_bus, "build_template_body", return_value="Original OpsBus body"),
+            mock.patch.object(github_bus, "find_existing_issue", return_value={"number": 42, "url": "https://example.invalid/42"}),
+            mock.patch.object(github_bus, "run_gh", return_value=subprocess.CompletedProcess([], 0, "", "")) as run_gh,
+        ):
+            self.assertTrue(self.sync())
+            self.restart()
+            self.assertFalse(self.sync())
+        run_gh.assert_called_once()
+        self.assertEqual(run_gh.call_args.args[0][:3], ["issue", "edit", "42"])
+        self.assertEqual(self.bus["tasks"][self.task["id"]]["ops_issue"]["state"], "open")
+        self.gh.assert_not_called()
+        self.assertEqual(self.events(), [])
 
     def test_unchanged_release_is_throttled_across_restart(self):
         self.gh.return_value = self.response(self.baseline)
@@ -8229,6 +8247,25 @@ class UpstreamReleaseWatchTests(unittest.TestCase):
         self.assertFalse(self.sync())
         self.gh.assert_not_called()
         self.assertIsNone(self.saved())
+
+    def test_disagreeing_task_and_blocker_waiters_cannot_probe_or_consume(self):
+        blocker = self.status["blockers"][0]
+        for task_waiter, blocker_waiter in (
+            ("Worker", "Reviewer"), ("Reviewer", "Worker"),
+            (None, "Reviewer"), ("Reviewer", None),
+            ("Human/Ops", "Reviewer"), ("Reviewer", "Human/Ops"),
+            ("Human/Ops", "Human/Ops"),
+        ):
+            with self.subTest(task_waiter=task_waiter, blocker_waiter=blocker_waiter):
+                self.task["waiting_for"] = task_waiter
+                blocker["waiting_for"] = blocker_waiter
+                self.assertFalse(self.sync())
+                self.gh.assert_not_called()
+                self.assertIsNone(self.saved())
+                self.assertEqual(self.events(), [])
+        self.task["waiting_for"] = blocker["waiting_for"] = "Reviewer"
+        self.sync()
+        self.assertEqual(len(self.events()), 1)
 
     def test_failed_queue_admission_does_not_consume_release(self):
         with mock.patch.object(github_bus, "queue_resume_for_task", return_value=False):
