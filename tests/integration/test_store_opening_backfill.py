@@ -263,7 +263,10 @@ def test_backfill_is_idempotent(test_db_conn):
     assert cur.fetchone()[0] == 1
 
 
-@pytest.mark.parametrize("damaged", ["partial_replay", "other_snapshot", "other_tenant", "failed_run"])
+@pytest.mark.parametrize("damaged", [
+    "partial_replay", "other_snapshot", "other_tenant", "failed_run",
+    "canonical_fingerprint", "authority_fingerprint", "missing_authority",
+])
 def test_legacy_run_requires_complete_scoped_replay(test_db_conn, damaged):
     tenant, snapshot = uuid.uuid4(), uuid.uuid4()
     stores = [uuid.uuid4(), uuid.uuid4()]
@@ -290,12 +293,46 @@ def test_legacy_run_requires_complete_scoped_replay(test_db_conn, damaged):
         test_db_conn.execute("UPDATE canonical_lineage SET tenant_id = ?", (str(uuid.uuid4()),))
     elif damaged == "failed_run":
         test_db_conn.execute("UPDATE ingestion_runs SET status = 'FAILED'")
+    elif damaged == "canonical_fingerprint":
+        test_db_conn.execute("UPDATE canonical_lineage SET content_sha256 = ?", ("0" * 64,))
+    elif damaged == "authority_fingerprint":
+        test_db_conn.execute("UPDATE store_opening_authority_lineage SET content_sha256 = ?", ("0" * 64,))
+    elif damaged == "missing_authority":
+        test_db_conn.execute("DELETE FROM store_opening_authority_lineage")
     test_db_conn.commit()
     replay = records[:1] if damaged == "partial_replay" else records
     for dry_run in (True, False):
         with pytest.raises(UnauthoritativeStoreOpeningError):
             engine.run_backfill(snapshot, tenant, replay, dry_run=dry_run)
     assert test_db_conn.execute("SELECT finished_at FROM ingestion_runs").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("autocommit", [False, True])
+def test_connector_completes_legacy_sqlite_run(test_db_conn, autocommit):
+    if autocommit:
+        test_db_conn.isolation_level = None
+    tenant, snapshot, store = (uuid.uuid4() for _ in range(3))
+    test_db_conn.execute(
+        "INSERT INTO stores (store_id, tenant_id, store_name) VALUES (?, ?, 'Legacy')",
+        (str(store), str(tenant)),
+    )
+    test_db_conn.commit()
+    records = [{"source_id": "SRC-AUTH-STORE-OPENING", "snapshot_id": str(snapshot),
+                "tenant_id": str(tenant), "store_id": str(store), "opened_on": "2025-10-01"}]
+    connector = StoreOpeningAuthorityConnector(db_conn=test_db_conn)
+    connector.backfill(snapshot, tenant, records)
+    test_db_conn.execute("UPDATE ingestion_runs SET finished_at = NULL")
+    test_db_conn.commit()
+    before = test_db_conn.execute("SELECT * FROM canonical_lineage").fetchall()
+    started = test_db_conn.execute("SELECT started_at FROM ingestion_runs").fetchone()[0]
+    connector.backfill(snapshot, tenant, records, dry_run=True)
+    assert test_db_conn.execute("SELECT finished_at FROM ingestion_runs").fetchone() == (None,)
+    connector.backfill(snapshot, tenant, records)
+    clocks = test_db_conn.execute("SELECT started_at, finished_at FROM ingestion_runs").fetchone()
+    assert clocks[0] == started and clocks[1] >= started
+    connector.backfill(snapshot, tenant, records)
+    assert test_db_conn.execute("SELECT started_at, finished_at FROM ingestion_runs").fetchone() == clocks
+    assert test_db_conn.execute("SELECT * FROM canonical_lineage").fetchall() == before
 
 
 def test_completed_snapshot_preserves_its_membership(test_db_conn):
