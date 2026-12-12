@@ -364,6 +364,64 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
         self.assertEqual(res.get("kind"), "quota_terminal")
         self.assertTrue(worker_failure_policy.should_pause_dispatch_for_failure_kind(res.get("kind")))
 
+    def test_claude_weekly_limit_uses_the_failed_cli_result(self) -> None:
+        banner = "You've hit your weekly limit · resets Dec 14, 12pm (UTC)"
+        rate_event = {"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1797249600,
+        }}
+        result = {"type": "result", "is_error": True, "api_error_origin": "first_party",
+                  "api_error_status": 429, "api_error": "usage_limit_reached", "result": banner}
+        events = [rate_event, {"type": "assistant", "error": "rate_limit"}, result]
+        tmpdir, worker = self._make_worker_log("\n".join(map(json.dumps, events)))
+        self.addCleanup(tmpdir.cleanup)
+        worker.update(provider="claude2", exit_code=1)
+        reason = worker_failure_policy.detect_worker_failure(worker)
+        self.assertEqual(reason, banner)
+        failure = worker_failure_policy.classify_worker_failure(self.config, worker, reason)
+        self.assertEqual(failure["kind"], "quota_terminal")
+        self.assertFalse(failure["transient"])
+        self.assertEqual(
+            worker_failure_policy.parse_quota_retry_hint(reason, now=datetime(2026, 12, 11, tzinfo=UTC)),
+            datetime.fromtimestamp(rate_event["rate_limit_info"]["resetsAt"], UTC),
+        )
+
+        worker.update(exit_code=0, runner_status="completed")
+        self.assertIsNone(worker_failure_policy.detect_worker_failure(worker))
+        self.assertIsNone(worker_failure_policy.detect_zero_exit_provider_quota_banner(self.config, worker))
+        worker.update(provider="pi", exit_code=1, runner_status="failed")
+        self.assertNotEqual(worker_failure_policy.detect_worker_failure(worker), banner)
+
+    def test_weekly_limit_quotation_cannot_pause_a_provider(self) -> None:
+        banner = "You've hit your weekly limit · resets Dec 14, 12pm (UTC)"
+        for record in (
+            {"type": "assistant", "error": "rate_limit", "message": {"content": banner}},
+            {"type": "result", "is_error": False, "result": banner},
+            {"type": "result", "is_error": True, "result": banner},
+            {"type": "result", "is_error": True, "api_error": "usage_limit_reached",
+             "api_error_origin": "gateway", "api_error_status": 429, "result": banner},
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "seven_day"}},
+        ):
+            with self.subTest(record=record):
+                tmpdir, worker = self._make_worker_log(json.dumps(record))
+                self.addCleanup(tmpdir.cleanup)
+                worker.update(provider="claude", exit_code=1)
+                reason = worker_failure_policy.detect_worker_failure(worker)
+                failure = worker_failure_policy.classify_worker_failure(self.config, worker, reason)
+                self.assertNotEqual(failure["kind"], "quota_terminal")
+        self.assertNotEqual(
+            worker_failure_policy.classify_worker_failure(self.config, {"provider": "pi"}, banner)["kind"],
+            "quota_terminal",
+        )
+
+    def test_claude_weekly_limit_reset_at_year_boundary(self) -> None:
+        self.assertEqual(
+            worker_failure_policy.parse_quota_retry_hint(
+                "You've hit your weekly limit · resets Jan 2, 12am (UTC)",
+                now=datetime(2026, 12, 30, tzinfo=UTC),
+            ),
+            datetime(2027, 1, 2, tzinfo=UTC),
+        )
+
     def test_real_copilot_no_quota_classified_as_quota_terminal(self) -> None:
         """Real Copilot no quota error must classify as quota_terminal."""
         worker = {"provider": "copilot"}

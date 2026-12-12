@@ -3088,7 +3088,7 @@ AGY_QUOTA_SIGNATURE_PATTERN = re.compile(
 # continuation (observed separator: "·"; also accept the plain/dash forms and
 # an explicit "resets at"), mirroring AGY_QUOTA_SIGNATURE_PATTERN above.
 CLAUDE_SESSION_LIMIT_PATTERN = re.compile(
-    r"hit\s+your\s+session\s+limit\b"
+    r"(?:hit\s+your\s+session|^(?:error:\s*)?you(?:'ve| have)\s+hit\s+your\s+weekly)\s+limit\b"
     r"[\s.,!·•|\-–—]*"
     r"(?:resets?\b|try\s+again\s+(?:in|at|after)\b)",
     re.IGNORECASE,
@@ -3147,11 +3147,11 @@ _QUOTA_RETRY_AT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _QUOTA_RETRY_AT_DATE_PATTERN = re.compile(
-    r"\btry again at\s+"
+    r"\b(?:try again at|resets(?: at)?)\s+"
     r"(?P<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|"
     r"sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+"
     r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,\s*|\s+)"
-    r"(?P<year>\d{4})\s+"
+    r"(?:(?P<year>\d{4})\s+)?"
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<meridiem>[ap]\.?m\.?)?",
     re.IGNORECASE,
 )
