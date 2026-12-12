@@ -137,11 +137,13 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
     await screen.findByText("Live unresolved");
     expect(screen.getByText("目前顯示的是經驗證的正式營運資料。")).toBeInTheDocument();
   });
-  it("keeps actual seed data explicitly labelled as a local fixture in a no-auth POC session", async () => {
+  it("shows loading before a POC session resolves, then labels permitted anonymous fixture data", async () => {
+    let resolveSession!: () => void;
+    const pendingSession = new Promise<void>((resolve) => { resolveSession = resolve; });
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/auth/session") {
-        return Promise.resolve(new Response(JSON.stringify({ detail: "unauthenticated" }), {
+        return pendingSession.then(() => new Response(JSON.stringify({ detail: "unauthenticated" }), {
           status: 401,
           headers: { "Content-Type": "application/json" },
         }));
@@ -155,6 +157,14 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
       return Promise.resolve(new Response(null, { status: 404 }));
     }));
     render(<OperatorConsole searchParams={{ ws: "today" }} />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/auth/session", expect.anything()));
+    const pending = await screen.findByTestId("operator-data-unavailable");
+    expect(pending).toHaveAttribute("data-status", "loading");
+    expect(pending).toHaveAttribute("role", "status");
+    expect(pending).toHaveTextContent("營運資料載入中");
+    expect(screen.queryByText("Local fixture mode")).not.toBeInTheDocument();
+    expect(screen.queryByText("Seed KPI")).not.toBeInTheDocument();
+    resolveSession();
     await screen.findByText("Seed KPI");
     const banner = screen.getByTestId("operator-console").querySelector('[data-data-status="fixture"]');
     expect(banner).toBeInTheDocument();
@@ -166,9 +176,6 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
   it("blocks seed data with the unavailable gate and unready banner for an authenticated session", async () => {
     reads(envelopes.seed);
     render(<OperatorConsole searchParams={{ ws: "today" }} />);
-    // The first render already gates with data-status="seed" (initial fixture
-    // status maps to "seed"), so wait for the banner's final authenticated
-    // state instead of the gate, which would resolve before bootstrap settles.
     await waitFor(() => expect(
       screen.getByTestId("operator-console").querySelector('[data-data-status="seed"]'),
     ).toBeInTheDocument());

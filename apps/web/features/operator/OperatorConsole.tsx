@@ -416,9 +416,7 @@ export function OperatorConsole({
   const [shellEnvelope, setShellEnvelope] = useState<OperatorShellEnvelope>(() =>
     normalizeShellEnvelope(undefined, { allowFixtureFallback: fixturesAllowed }),
   );
-  const [shellDataStatus, setShellDataStatus] = useState<OperatorDataAvailability>(
-    fixturesAllowed ? "fixture" : "loading",
-  );
+  const [shellDataStatus, setShellDataStatus] = useState<OperatorDataAvailability>("loading");
   const [shellLoadFailure, setShellLoadFailure] = useState<OperatorLoadFailure | null>(null);
   const [shellWarmingUp, setShellWarmingUp] = useState(false);
   const [shellReloadToken, setShellReloadToken] = useState(0);
@@ -844,6 +842,7 @@ export function OperatorConsole({
             await pinAccount(subject);
             if (!current()) throw accountChanged;
             setLiveIssues(ISSUE_FIXTURES);
+            setShellDataStatus((status) => status === "loading" ? "fixture" : status);
           }
           setBootstrapAuthMode("fixture");
         }
