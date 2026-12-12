@@ -337,6 +337,22 @@ def _solve_robust_network_plan_impl(
     started = monotonic()
     try:
         problem.solve(solver=solver_name, verbose=False)
+    except ImportError as exc:
+        # A backend can be advertised by installed_solvers() yet fail its
+        # delayed native-library import when solve actually starts.
+        return _empty_result(
+            status=STATUS_SOLVER_UNAVAILABLE,
+            objective=objective,
+            diagnostics=(
+                SolverDiagnostic(
+                    code="SOLVER_UNAVAILABLE",
+                    constraint="solver_runtime",
+                    message=f"{solver_name} runtime is unavailable: {exc}",
+                ),
+            ),
+            solver_name=solver_name,
+            solve_time=monotonic() - started,
+        )
     except Exception as exc:
         return _empty_result(
             status=STATUS_FAILED,
@@ -357,7 +373,20 @@ def _solve_robust_network_plan_impl(
         return _empty_result(
             status=status,
             objective=objective,
-            diagnostics=_diagnose_infeasible(options_by_entity, scenarios, constraints),
+            diagnostics=(
+                _diagnose_infeasible(options_by_entity, scenarios, constraints)
+                if status == STATUS_INFEASIBLE
+                else (
+                    SolverDiagnostic(
+                        code=(
+                            "UNSUPPORTED_SOLVER_STATUS"
+                            if status == STATUS_SOLVER_UNAVAILABLE else status
+                        ),
+                        constraint="solver_runtime",
+                        message=f"{solver_name} returned unsupported status {problem.status!r}.",
+                    ),
+                )
+            ),
             solver_name=solver_name,
             solve_time=solve_time,
         )
@@ -794,6 +823,8 @@ def _is_scenario_stable(
 
 
 def _cvxpy_status(cp: Any, status: str) -> str:
+    # Limits and ambiguous results are not proven infeasible or unexpected
+    # execution failures. Preserve their runtime classification across isolation.
     return {
         cp.OPTIMAL: STATUS_OPTIMAL,
         cp.OPTIMAL_INACCURATE: STATUS_FEASIBLE,
@@ -801,7 +832,7 @@ def _cvxpy_status(cp: Any, status: str) -> str:
         cp.INFEASIBLE_INACCURATE: STATUS_INFEASIBLE,
         cp.UNBOUNDED: STATUS_UNBOUNDED,
         cp.UNBOUNDED_INACCURATE: STATUS_UNBOUNDED,
-    }.get(status, STATUS_FAILED)
+    }.get(status, STATUS_SOLVER_UNAVAILABLE)
 
 
 def _empty_result(
