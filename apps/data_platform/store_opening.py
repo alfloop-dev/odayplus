@@ -401,19 +401,65 @@ class StoreOpeningBackfillEngine:
         )
 
         ingestion_run_sql = (
-            "INSERT INTO ingestion_runs (run_id, source_database, source_kind, partition_key, status, started_at) VALUES (%s, 'fongniao_prod', 'store_opening_authority', %s, 'SUCCEEDED', CURRENT_TIMESTAMP) ON CONFLICT (run_id) DO NOTHING"
+            """
+            INSERT INTO ingestion_runs
+                (run_id, source_database, source_kind, partition_key, status, started_at, finished_at)
+            VALUES (?, 'fongniao_prod', 'store_opening_authority', ?, 'SUCCEEDED', ?, CURRENT_TIMESTAMP)
+            ON CONFLICT (run_id) DO NOTHING
+            """
             if is_sqlite
-            else "INSERT INTO data_plane.ingestion_runs (run_id, source_database, source_kind, partition_key, status, started_at) VALUES (%s, 'fongniao_prod', 'store_opening_authority', %s, 'SUCCEEDED', CURRENT_TIMESTAMP) ON CONFLICT (source_kind, partition_key, run_id) DO NOTHING"
+            else """
+            INSERT INTO data_plane.ingestion_runs
+                (run_id, source_database, source_kind, partition_key, status, started_at, finished_at)
+            VALUES (%s, 'fongniao_prod', 'store_opening_authority', %s, 'SUCCEEDED', %s, clock_timestamp())
+            ON CONFLICT (run_id) DO NOTHING
+            """
         )
-
+        prior_run_sql = (
+            """
+            SELECT source_database, source_kind, partition_key, status, finished_at
+            FROM ingestion_runs WHERE run_id = ?
+            """
+            if is_sqlite
+            else """
+            SELECT source_database, source_kind, partition_key, status, finished_at
+            FROM data_plane.ingestion_runs WHERE run_id = %s
+            """
+        )
+        run_lineage_sql = (
+            """
+            SELECT source_snapshot_id, source_kind, source_id, content_sha256,
+                   run_id, tenant_id, canonical_table, canonical_id
+            FROM canonical_lineage WHERE run_id = ?
+            """
+            if is_sqlite
+            else """
+            SELECT source_snapshot_id, source_kind, source_id, content_sha256,
+                   run_id, tenant_id, canonical_table, canonical_id
+            FROM data_plane.canonical_lineage WHERE run_id = %s
+            """
+        )
+        finish_run_sql = (
+            """
+            UPDATE ingestion_runs SET finished_at = CURRENT_TIMESTAMP
+            WHERE run_id = ? AND source_database = 'fongniao_prod'
+              AND source_kind = 'store_opening_authority' AND partition_key = ?
+              AND status = 'SUCCEEDED' AND finished_at IS NULL
+            """
+            if is_sqlite
+            else """
+            UPDATE data_plane.ingestion_runs SET finished_at = clock_timestamp()
+            WHERE run_id = %s AND source_database = 'fongniao_prod'
+              AND source_kind = 'store_opening_authority' AND partition_key = %s
+              AND status = 'SUCCEEDED' AND finished_at IS NULL
+            """
+        )
         canonical_lineage_sql = (
             """
             INSERT INTO canonical_lineage (
                 source_snapshot_id, source_kind, source_id, content_sha256,
                 run_id, tenant_id, canonical_table, canonical_id, projected_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (source_snapshot_id, canonical_table, canonical_id)
-            DO NOTHING
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             """
             if is_sqlite
             else """
@@ -421,11 +467,8 @@ class StoreOpeningBackfillEngine:
                 source_snapshot_id, source_kind, source_id, content_sha256,
                 run_id, tenant_id, canonical_table, canonical_id, projected_at
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (source_snapshot_id, canonical_table, canonical_id)
-            DO UPDATE SET content_sha256 = EXCLUDED.content_sha256, projected_at = CURRENT_TIMESTAMP
             """
         )
-
         intake_lineage_sql = (
             """
             INSERT INTO store_opening_authority_lineage (
@@ -471,12 +514,24 @@ class StoreOpeningBackfillEngine:
         if is_sqlite:
             select_sql = select_sql.replace("%s", "?")
             update_sql = update_sql.replace("%s", "?")
-            ingestion_run_sql = ingestion_run_sql.replace("%s", "?")
-            canonical_lineage_sql = canonical_lineage_sql.replace("%s", "?")
             intake_lineage_sql = intake_lineage_sql.replace("%s", "?")
             existing_authority_sql = existing_authority_sql.replace("%s", "?")
 
+        canonical_rows = []
+        all_authorities_existed = True
         try:
+            # Autocommit connections also need atomic projections and completion.
+            if not dry_run and (
+                (is_sqlite and not self.db_conn.in_transaction)
+                or (
+                    not is_sqlite
+                    and self.db_conn.autocommit
+                    and self.db_conn.info.transaction_status.name == "IDLE"
+                )
+            ):
+                cur.execute("BEGIN")
+            cur.execute("SELECT CURRENT_TIMESTAMP")
+            started_at = cur.fetchone()[0]
             if not is_sqlite:
                 for auth in validated_records:
                     cur.execute(
@@ -500,10 +555,6 @@ class StoreOpeningBackfillEngine:
                             f"Snapshot {target_snapshot_id} is not bound to an enabled, "
                             f"approved source registry identity {auth.source_id!r}"
                         )
-
-            # Insert ingestion_runs first so canonical_lineage's FK is satisfied.
-            if not dry_run:
-                cur.execute(ingestion_run_sql, (str(run_id), str(target_tenant_id)))
 
             for auth in validated_records:
                 # Check store existence & tenant safety even during dry-run.
@@ -537,6 +588,8 @@ class StoreOpeningBackfillEngine:
                     (str(target_snapshot_id), str(auth.store_id)),
                 )
                 existing_authority = cur.fetchone()
+                if existing_authority is None:
+                    all_authorities_existed = False
                 if existing_authority is not None:
                     existing_fingerprint = (
                         str(existing_authority[0]),
@@ -558,23 +611,14 @@ class StoreOpeningBackfillEngine:
                             f"{target_snapshot_id}"
                         )
 
+                canonical_rows.append((
+                    str(target_snapshot_id), "store_opening_authority", auth.source_id, content_sha,
+                    str(run_id), str(target_tenant_id), "core.stores", str(auth.store_id),
+                ))
                 if not dry_run:
                     cur.execute(
                         update_sql,
                         (opened_val, str(auth.store_id), str(target_tenant_id)),
-                    )
-                    cur.execute(
-                        canonical_lineage_sql,
-                        (
-                            str(target_snapshot_id),
-                            "store_opening_authority",
-                            auth.source_id,
-                            content_sha,
-                            str(run_id),
-                            str(target_tenant_id),
-                            "core.stores",
-                            str(auth.store_id),
-                        ),
                     )
                     lineage_id = uuid.uuid5(
                         STORE_OPENING_LINEAGE_NAMESPACE,
@@ -608,6 +652,41 @@ class StoreOpeningBackfillEngine:
                     })
                 updated_store_ids.append(auth.store_id)
 
+            # Record completion after processing every authority. Its FK children
+            # and the successful run become visible together on commit.
+            inserted = False
+            if not dry_run:
+                cur.execute(ingestion_run_sql, (str(run_id), str(target_tenant_id), started_at))
+                inserted = cur.rowcount == 1
+            if not inserted:
+                cur.execute(prior_run_sql, (str(run_id),))
+                prior = cur.fetchone()
+                if prior is not None:
+                    identity = ("fongniao_prod", "store_opening_authority", str(target_tenant_id), "SUCCEEDED")
+                    if tuple(prior[:4]) != identity:
+                        raise UnauthoritativeStoreOpeningError("Conflicting store opening ingestion run")
+                    cur.execute(run_lineage_sql, (str(run_id),))
+                    stored = {tuple(map(str, row)) for row in cur.fetchall()}
+                    replay = set(canonical_rows)
+                    # An already completed run permits reads/replays of its members,
+                    # but new members cannot inherit its earlier completion time.
+                    if not all_authorities_existed or not replay.issubset(stored):
+                        raise UnauthoritativeStoreOpeningError("Replay does not match stored ingestion run membership")
+                    if prior[4] is None:
+                        if not stored or replay != stored:
+                            raise UnauthoritativeStoreOpeningError("Replay does not match complete legacy ingestion run")
+                        if not dry_run:
+                            cur.execute(
+                                finish_run_sql,
+                                (str(run_id), str(target_tenant_id)),
+                            )
+                elif not dry_run:
+                    raise UnauthoritativeStoreOpeningError("Conflicting store opening ingestion run")
+            if inserted:
+                # A fresh run owns its immutable lineage. A conflicting key
+                # from a different run aborts the transaction instead of
+                # overwriting that run's digest or projection timestamp.
+                cur.executemany(canonical_lineage_sql, list(dict.fromkeys(canonical_rows)))
             if not dry_run and hasattr(self.db_conn, "commit"):
                 self.db_conn.commit()
         except Exception:
