@@ -611,7 +611,7 @@ else:
                 key=effective_key,
                 scope="priceops:create_plan",
                 payload={"verified_actor": request.state.operator_principal.subject_id,
-                         "body": body.model_dump(mode="json")},
+                         "body": _creation_command_body(body)},
                 operation=_execute,
             )
 
@@ -695,7 +695,7 @@ else:
                 key=effective_key,
                 scope="priceops:create_optimizer_job",
                 payload={"verified_actor": request.state.operator_principal.subject_id,
-                         "body": body.model_dump(mode="json")},
+                         "body": _creation_command_body(body)},
                 operation=_execute,
             )
 
@@ -1259,7 +1259,7 @@ else:
                 active_store, tenant_id=active_tid, correlation_id=request.state.correlation_id,
                 key=idempotency_key, scope="priceops:exploration_preview",
                 payload={"verified_actor": request.state.operator_principal.subject_id,
-                         "body": body.model_dump(mode="json")}, operation=_execute,
+                         "body": _creation_command_body(body)}, operation=_execute,
             )
 
         @router.get("/plans/{plan_id}/activation-receipt", dependencies=[Depends(require_plan_permission(Action.VIEW))])
@@ -1373,6 +1373,20 @@ else:
             code=ErrorCode.IDEMPOTENCY_CONFLICT,
             next_action="Use a new Idempotency-Key, or resend the original request body.",
         )
+
+    def _creation_command_body(
+        body: PriceOpsPlanPayload | PriceOpsOptimizerJobPayload | PriceOpsExplorationCandidatesPayload,
+    ) -> dict[str, Any]:
+        payload = body.model_dump(mode="json")
+        # Empty lineage had no field in pre-lineage command fingerprints. Keep
+        # all other defaults and non-empty source ids (and the caller's actor
+        # envelope) in the comparison; exclude_unset would change old defaults.
+        plans = payload["plans"] if isinstance(body, PriceOpsOptimizerJobPayload) else [payload]
+        for plan in plans:
+            for item in plan["items"]:
+                if not item["source_snapshot_ids"]:
+                    item.pop("source_snapshot_ids")
+        return payload
 
     def _guard_creation(
         command_store: TenantScopedCommandReceiptStore,
