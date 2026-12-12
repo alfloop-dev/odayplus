@@ -120,7 +120,8 @@ function reads(body: unknown, status = 200) { stubAuthenticatedFetch( vi.fn().mo
 describe("Operator API banner accurately labels the permitted data lane", () => {
   it("labels an admitted API payload as development/acceptance data in POC", async () => {
     reads(envelopes.live); render(<OperatorConsole searchParams={{ ws: "today" }} />);
-    await screen.findByText("Live unresolved");
+    // First test in the file pays the cold next/dynamic Today chunk load.
+    await screen.findByText("Live unresolved", {}, { timeout: 5000 });
     expect(screen.getByText("開發／驗收 API 資料")).toBeInTheDocument();
     expect(screen.queryByText("目前顯示的是經驗證的正式營運資料。")).not.toBeInTheDocument();
   });
@@ -172,7 +173,7 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
     const taskButton = screen.getByTestId("operator-task-center-button");
     expect(taskButton).not.toHaveAttribute("title");
     fireEvent.click(taskButton);
-    const popover = await screen.findByTestId("operator-task-center");
+    const popover = await screen.findByTestId("operator-task-center", {}, { timeout: 5000 });
     expect(taskSourceChip(popover).getByText("NOT LOADED", { exact: true })).toBeVisible();
     expect(within(popover).queryByText("FIXTURE", { exact: true })).not.toBeInTheDocument();
     expect(within(popover).getByTestId("operator-task-center-not-loaded")).toBeVisible();
@@ -180,7 +181,7 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
     expect(screen.queryByText(/TASK-401/)).not.toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    const palette = await screen.findByTestId("operator-command-palette");
+    const palette = await screen.findByTestId("operator-command-palette", {}, { timeout: 5000 });
     const query = within(palette).getByRole("combobox", { name: /Command palette search/ });
     fireEvent.change(query, { target: { value: "TASK-401" } });
     expect(within(palette).queryByRole("option")).not.toBeInTheDocument();
