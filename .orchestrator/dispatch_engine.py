@@ -3,6 +3,7 @@ from __future__ import annotations
 """Dispatch-focused logic extracted from legacy supervisor."""
 # ruff: noqa: F821
 
+import re
 from typing import Any
 
 import ai_status as runtime_ai_status
@@ -748,6 +749,145 @@ def _merge_route_attempts(record: dict[str, Any]) -> int:
         return 1
 
 
+def _task_dependencies_done(
+    config: dict[str, Any],
+    status: dict[str, Any] | None,
+    task: dict[str, Any],
+    task_map: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """The one dependency gate every review, CI-return and merge lane asks.
+
+    Reads only the task's declared `depends_on` through `dependencies_satisfied`
+    with the configured `dependency_done_statuses`; a task declaring nothing is
+    satisfied. A status that cannot be indexed answers False, never "ready".
+    """
+    if not task.get("depends_on"):
+        return True
+    if task_map is None:
+        try:
+            if status is None:
+                status = load_status(config)
+            task_map = task_index_from_status(config, status)
+        except Exception:
+            return False
+    done_statuses = normalized_status_set(
+        ready_dispatch_settings(config).get("dependency_done_statuses"), ["done"]
+    )
+    return bool(dependencies_satisfied(task, task_map, done_statuses))
+
+
+#: Set to the approved head a stalled merge route returned to its owner after
+#: GitHub removed it from the queue on failed checks. That head is never
+#: admitted again: it has spent its MERGE_ROUTE_MAX_ATTEMPTS, and a re-approval
+#: of the same commit would otherwise start a fresh count for the old version.
+MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD = "merge_queue_failed_checks_return_head"
+
+_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _merge_queue_failed_checks_removal(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    repo: str,
+    pr_number: int,
+    pr: dict[str, Any],
+    queue: dict[str, Any] | None,
+    approved_head: str,
+    previous: dict[str, Any],
+) -> dict[str, str] | None:
+    """Proof that GitHub removed exactly this reviewed head on failed checks.
+
+    The task must first be bound to this PR on `repo`: the one
+    task->repository rule (`merge_group_task_repository_verdict`) must answer
+    `proven`, so a submission or task PR URL naming another repository or PR
+    refutes it. The PR number recorded on the merge route and on the review
+    submission, and the submission's branch, base and SHA, must each equal
+    what the readback `pr` shows for this admission - a field that is missing
+    is not a match.
+
+    `queue` is the GraphQL node `pr_merge_admission` already bound to that
+    same PR number, head, base and source branch. Its newest merge queue
+    timeline item (added or removed) must be a removal recorded no earlier
+    than this head's latest admission, for reason `failed_checks`, and its
+    group commit must carry `approved_head` as a non-base parent
+    (`merge_group_incorporates_head`). Anything missing, conflicting, older,
+    differently worded, unreadable or offline is None: no proof, nothing
+    returned.
+    """
+    from github_bus import GitHubBusError, GitHubBusOffline
+    from github_reconciliation import (
+        LEGACY_CAUSE_PROVEN,
+        merge_group_incorporates_head,
+        merge_group_task_repository_verdict,
+    )
+
+    if not isinstance(queue, dict) or queue.get("number") != pr_number:
+        return None
+    try:
+        verdict, _reason = merge_group_task_repository_verdict(config, task, repo, pr_number)
+    except Exception:
+        return None
+    if verdict != LEGACY_CAUSE_PROVEN:
+        return None
+    head = approved_head.strip().lower()
+    if str(previous.get("head") or "").strip().lower() != head:
+        return None
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        return None
+    for recorded in (previous.get("pr_number"), submission.get("pr_number")):
+        if isinstance(recorded, bool):
+            return None
+        try:
+            if int(recorded) != pr_number:
+                return None
+        except (TypeError, ValueError):
+            return None
+    pr_branch = str(pr.get("headRefName") or "").strip()
+    pr_base = str(pr.get("baseRefName") or "").strip()
+    if (
+        not pr_branch
+        or not pr_base
+        or str(submission.get("branch") or "").strip() != pr_branch
+        or str(submission.get("base_branch") or "").strip() != pr_base
+        or str(submission.get("remote_sha") or "").strip().lower() != head
+        or str(pr.get("headRefOid") or "").strip().lower() != head
+    ):
+        return None
+    timeline = queue.get("timelineItems")
+    nodes = timeline.get("nodes") if isinstance(timeline, dict) else None
+    if not isinstance(nodes, list) or len(nodes) != 1 or not isinstance(nodes[0], dict):
+        return None
+    removal = nodes[0]
+    if removal.get("__typename") != "RemovedFromMergeQueueEvent":
+        return None
+    reason = removal.get("reason")
+    if not isinstance(reason, str) or reason.strip().lower() != "failed_checks":
+        return None
+    removed_at = parse_runtime_timestamp(str(removal.get("createdAt") or "") or None)
+    routed_at = parse_runtime_timestamp(str(previous.get("at") or "") or None)
+    if removed_at is None or routed_at is None or removed_at < routed_at:
+        return None
+    group = removal.get("beforeCommit")
+    group_sha = str(group.get("oid") or "").strip().lower() if isinstance(group, dict) else ""
+    if not _GIT_SHA_RE.fullmatch(group_sha):
+        return None
+    try:
+        if merge_group_incorporates_head(repo, group_sha, approved_head) is not True:
+            return None
+    except (GitHubBusError, GitHubBusOffline):
+        return None
+    return {
+        "removed_at": removed_at.isoformat(),
+        "group_sha": group_sha,
+        "detail": (
+            f"GitHub removed it from the merge queue at {removed_at.isoformat()} for "
+            f"failed checks on merge group {group_sha[:12]} "
+            f"(https://github.com/{repo}/actions?query=event%3Amerge_group+sha%3A{group_sha})"
+        ),
+    }
+
+
 @_entrypoint
 def route_approved_pr_to_merge(
     config: dict[str, Any],
@@ -817,6 +957,15 @@ def route_approved_pr_to_merge(
     task_id = str(task.get("id") or "").strip()
     previous = task.get(MERGE_ROUTE_FIELD)
     same_head = isinstance(previous, dict) and str(previous.get("head") or "") == approved_head
+    returned_head = str(task.get(MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD) or "").strip().lower()
+    if returned_head and returned_head == approved_head.lower():
+        # This head already spent its admissions and went back to its owner on
+        # failed merge-queue checks. Re-approving the same commit does not
+        # buy it another count; only a new head, its CI and a new review do.
+        return "stalled", (
+            f"approved head {approved_head[:12]} was already returned to its owner after "
+            "failing merge queue checks; a new head with its own CI and review is required"
+        )
 
     slug = _task_repository_slug(config, task)
     declared_repository = str(task.get("repository") or "").strip()
@@ -861,7 +1010,7 @@ def route_approved_pr_to_merge(
                 f"PR #{pr_number} head {pr_head[:12]} is not the approved head "
                 f"{approved_head[:12]}; the new head needs its own review"
             )
-        admission, _queue = pr_merge_admission(slug, pr_number, pr)
+        admission, queue = pr_merge_admission(slug, pr_number, pr)
     except GitHubBusOffline:
         # Kept free of the exception text: the explanation is written to the
         # task only when it changes, and a varying error string would rewrite
@@ -912,9 +1061,17 @@ def route_approved_pr_to_merge(
         # MERGE_ROUTE_MAX_ATTEMPTS the admission is demonstrably not the
         # missing step and the caller reports that instead of issuing another.
         if attempts >= MERGE_ROUTE_MAX_ATTEMPTS:
-            return "stalled", (
-                f"enqueued {attempts} times for this reviewed head without merging"
+            detail = f"enqueued {attempts} times for this reviewed head without merging"
+            # Still terminal: nothing is issued. When GitHub's own readback
+            # proves the last admission of this exact head was removed for
+            # failed checks, the caller may hand it back to its owner instead
+            # of leaving it parked; otherwise it stays `stalled`.
+            removal = _merge_queue_failed_checks_removal(
+                config, task, slug, pr_number, pr, queue, approved_head, previous
             )
+            if removal is not None:
+                return "failed_checks", f"{detail}; {removal['detail']}"
+            return "stalled", detail
         routed_at = parse_runtime_timestamp(str(previous.get("at") or "") or None)
         if (
             routed_at is not None
@@ -1022,10 +1179,63 @@ def route_approved_pr_to_merge(
     return result, f"scope={scope}"
 
 
+def _stalled_route_may_return_to_owner(
+    config: dict[str, Any],
+    status: dict[str, Any],
+    task: dict[str, Any],
+    busy_task_ids: set[str] | None,
+) -> bool:
+    """Whether a proven failed-checks stall may go back to its owner now.
+
+    Fails closed: the caller must have said which tasks are busy, and the task
+    must carry complete review provenance for exactly its approved head and PR,
+    a reviewer the one independence rule (`review_source_block_reason`) admits
+    for that head, no live worker or helper lease, no Human gate or freeze, and
+    no unfinished dependency.
+    """
+    if busy_task_ids is None:
+        return False
+    task_id = str(task.get("id") or "").strip()
+    if not task_id or task_id in busy_task_ids:
+        return False
+    if (
+        task_is_human_gate(task)
+        or bool(task.get("non_dispatchable"))
+        or is_human_gate_agent(task.get("owner"))
+        or is_human_gate_agent(task.get("waiting_for"))
+    ):
+        return False
+    if helper_claim_is_live(task.get("helper_execution_lease")):
+        return False
+    owner = str(task.get("owner") or "").strip()
+    reviewer = str(task.get("reviewer") or "").strip()
+    if not owner or not reviewer or owner == reviewer:
+        return False
+    if not review_submission_is_complete(config, task):
+        return False
+    submission = task.get("review_submission") or {}
+    approved_head = str(task.get("approved_head") or "").strip().lower()
+    if str(submission.get("remote_sha") or "").strip().lower() != approved_head:
+        return False
+    try:
+        if int(submission.get("pr_number") or 0) != int(task.get("pr_number") or 0):
+            return False
+    except (TypeError, ValueError):
+        return False
+    try:
+        if review_source_block_reason(config, task, reviewer, approved_head) is not None:
+            return False
+    except Exception:
+        return False
+    return _task_dependencies_done(config, status, task)
+
+
 def advance_approved_prs_to_merge(
     config: dict[str, Any],
     status: dict[str, Any],
     finalize_statuses: set[str],
+    *,
+    busy_task_ids: set[str] | None = None,
 ) -> bool | None:
     """Route every reviewed PR onto its merge path - the only caller that does.
 
@@ -1043,6 +1253,11 @@ def advance_approved_prs_to_merge(
     A changed `merge_route` is persisted on its own account, not only when the
     `next` text changes: the record is the retry window and attempt cap, and a
     counter that rode along with an unchanged explanation would be lost.
+
+    A task whose declared dependencies are not done is not admitted at all: it
+    is neither enqueued nor counted, and is routed on a later tick once they
+    are. `busy_task_ids` names tasks a worker is executing or about to; only a
+    caller that supplies it can authorize a stalled route's return to its owner.
     """
     from github_bus import task_pr_auto_merge_enabled
 
@@ -1094,6 +1309,8 @@ def advance_approved_prs_to_merge(
             continue
         if not str(task.get("approved_head") or "").strip():
             continue
+        if not _task_dependencies_done(config, status, task):
+            continue
         try:
             pr_status, ci_status = runtime_ai_status.task_pr_ci_status(task_id, task=task)
         except Exception:
@@ -1123,6 +1340,53 @@ def advance_approved_prs_to_merge(
         checks = "is CI-green" if ci_status == "success" else "has required checks pending"
         msg = ""
         log_type = ""
+        if route == "failed_checks":
+            approved_head = str(task.get("approved_head") or "").strip().lower()
+            if _stalled_route_may_return_to_owner(config, status, task, busy_task_ids):
+                previous_marker = task.get(
+                    MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD, _MARKER_UNSET
+                )
+                # Written in the same canonical commit as the transition, so the
+                # head can never be returned twice or re-admitted for a fifth try.
+                task[MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD] = approved_head
+                if requeue_task_for_ci_repair(
+                    config,
+                    status,
+                    task,
+                    message=(
+                        f"PR for task {task_id} {detail}. Returned to owner: the approved "
+                        "head will not be enqueued again; repair the failing checks on a "
+                        "new head, let its CI run and resubmit via task_finalize.sh for "
+                        "an independent review. If the failure has a confirmed cause shared "
+                        "with other work, bind it to the real task that fixes it with "
+                        "`set_dependencies <task-id> <existing deps>,<fixing task> <message>` "
+                        "(keeping the existing list) instead of retrying; a text blocker "
+                        "does not replace the dependency."
+                    ),
+                    clear_approval=True,
+                ):
+                    changed = True
+                    advisory_changed = False
+                    continue
+                if previous_marker is _MARKER_UNSET:
+                    task.pop(MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD, None)
+                else:
+                    task[MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD] = previous_marker
+                # Same as a failed ejection requeue: the CAS may have committed
+                # before its sync failed, so nothing more is routed from this
+                # snapshot and the advisory write is not retried.
+                try:
+                    fresh = load_status(config)
+                except Exception:
+                    return None
+                if not isinstance(fresh, dict) or tasks_path not in fresh:
+                    return None
+                sync_status_snapshot_dict(config, status, fresh)
+                advisory_changed = False
+                continue
+            # Proven, but not returnable now (a live worker, a gate, missing
+            # review provenance): it stays exactly as terminal as `stalled`.
+            route = "stalled"
         if route == "queued":
             msg = (
                 f"PR for task {task_id} was enqueued in the dev merge queue ({detail}); "
@@ -1458,8 +1722,17 @@ def recover_failed_ci_review_prs(
             continue
         # One recovery per head. Repeated polls and supervisor restarts see the
         # marker the transition's own commit persisted; an owner who resubmits
-        # the identical failing head is not bounced a second time.
+        # the identical failing head is not bounced a second time. The marker
+        # stays a bare SHA: folding anything else into it would make every
+        # record written before that change look unrecovered and bounce it again.
         if str(task.get(REVIEW_CI_FAILURE_RECOVERY_HEAD_FIELD) or "").strip().lower() == submitted_sha:
+            continue
+        # A failure whose shared cause the owner has bound to a real prerequisite
+        # task (`set_dependencies`) waits for that task's formal completion, then
+        # returns to its owner here once, on the same marker, so the owner can
+        # pick up the repaired base. Only the declared `depends_on` list is read;
+        # nothing is inferred from free text.
+        if not _task_dependencies_done(config, status, task):
             continue
         slug = _task_repository_slug(config, task)
         if not slug:
@@ -1510,7 +1783,11 @@ def recover_failed_ci_review_prs(
             f"Review PR #{pr_number} for task {task_id} failed required CI check(s) on "
             f"submitted head {submitted_sha[:8]}: {failed_summary}. "
             "Returned to owner to repair CI or boundedly retry transient infra failures, "
-            "and resubmit via task_finalize.sh."
+            "and resubmit via task_finalize.sh. If the failure has a confirmed cause shared "
+            "with other work, the owner binds it to the real task that fixes it with "
+            "`set_dependencies <task-id> <existing deps>,<fixing task> <message>` (keeping "
+            "the existing list) and returns to dependency-gated work; a text blocker does "
+            "not replace the dependency."
         )
         previous_marker = task.get(REVIEW_CI_FAILURE_RECOVERY_HEAD_FIELD, _MARKER_UNSET)
         task[REVIEW_CI_FAILURE_RECOVERY_HEAD_FIELD] = submitted_sha
@@ -1587,6 +1864,7 @@ def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], ta
             target_agent,
             review_statuses=review_statuses,
             finalize_statuses=finalize_statuses,
+            task_map=task_map,
         )
     elif reason == REASON_OWNED_FINALIZE:
         eligible = task_status in finalize_statuses and task.get(owner_field) == target_agent
@@ -1700,6 +1978,7 @@ def is_task_review_dispatch_eligible(
     review_statuses: set[str] | None = None,
     finalize_statuses: set[str] | None = None,
     readiness_force_refresh: bool = True,
+    task_map: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
     """Return whether a task is eligible for reviewer dispatch (review_ready_dispatch).
 
@@ -1735,6 +2014,11 @@ def is_task_review_dispatch_eligible(
     if task_status not in rev_statuses or task_status in fin_statuses:
         return False
     if task.get("approved_head"):
+        return False
+    # Review of work whose declared prerequisite is not done is not dispatched:
+    # its CI cannot pass on a base that lacks the fix, so the review would only
+    # spin. It is reconsidered once the dependency formally completes.
+    if not _task_dependencies_done(config, None, task, task_map):
         return False
     schema = config.get("schema", {})
     owner_field = schema.get("assignee_field", "owner")
@@ -1855,6 +2139,7 @@ def dispatch_priority_for_task(
         review_statuses=review_statuses,
         finalize_statuses=finalize_statuses,
         readiness_force_refresh=readiness_force_refresh,
+        task_map=task_map,
     ):
         return 0
     if task_status in finalize_statuses and task_owner == norm_target:
@@ -3104,7 +3389,9 @@ def dispatch_ready_tasks(
             tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
             task_map = {task.get(task_id_field): task for task in tasks}
 
-    advance_res = advance_approved_prs_to_merge(config, status, finalize_statuses)
+    advance_res = advance_approved_prs_to_merge(
+        config, status, finalize_statuses, busy_task_ids=active_task_ids | pending_task_ids
+    )
     if advance_res is None:
         return changed
     elif advance_res:
@@ -3245,6 +3532,7 @@ def dispatch_ready_tasks(
                         target_agent,
                         review_statuses=review_statuses,
                         finalize_statuses=finalize_statuses,
+                        task_map=task_map,
                     ):
                         reason = "review_ready_dispatch"
                         priority = 0
@@ -3275,7 +3563,12 @@ def dispatch_ready_tasks(
                             pass
 
                         msg = None
-                        if not submission or not submitted_sha:
+                        if not _task_dependencies_done(config, status, task, task_map):
+                            msg = (
+                                f"Task {task_id} is waiting for its declared dependencies; "
+                                "review dispatch will recheck after they complete."
+                            )
+                        elif not submission or not submitted_sha:
                             msg = (
                                 f"Task {task_id} is in review but has no verified review submission; "
                                 "review dispatch suppressed until owner publishes via task_finalize.sh."

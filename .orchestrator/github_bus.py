@@ -1335,6 +1335,16 @@ query($owner: String!, $name: String!, $number: Int!) {
           oid
         }
       }
+      timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes {
+          __typename
+          ... on RemovedFromMergeQueueEvent {
+            createdAt
+            reason
+            beforeCommit { oid }
+          }
+        }
+      }
     }
   }
 }
