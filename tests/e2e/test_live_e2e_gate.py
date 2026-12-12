@@ -1865,7 +1865,10 @@ def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(
     from product_ops.deployment import cloud_run_job_entrypoint as entry
     from shared.infrastructure.persistence.factory import build_persistence
     from shared.jobs.queue import JobRequest
-    from tests.integration.test_external_fetch_enqueue_tenant_binding import OPERATOR_HEADERS, OPERATOR_TENANT
+    from tests.integration.test_external_fetch_enqueue_tenant_binding import (
+        OPERATOR_HEADERS,
+        OPERATOR_TENANT,
+    )
 
     monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "disabled")
     monkeypatch.setenv("ODAY_MARKET_DATA_FACADE_MODE", "LEGACY_ONLY")
