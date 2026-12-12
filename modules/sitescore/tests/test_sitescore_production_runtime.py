@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -285,7 +286,11 @@ def test_production_model_row_rejects_half_geocoded_location(
 
 
 @pytest.mark.parametrize("field", ["prior_90d_cell_transaction_count", "prior_90d_cell_store_count"])
-@pytest.mark.parametrize(("observed", "expected"), [(0, 0), (2, 2), (2.0, 2), ("3", 3)])
+@pytest.mark.parametrize(
+    ("observed", "expected"),
+    [(0, 0), (2, 2), (2.0, 2), ("3", 3), (Decimal("2.00000000000000000"), 2),
+     (Decimal("9007199254740993.0"), 9007199254740993), (Decimal("0.0"), 0)],
+)
 def test_model_row_preserves_exact_legacy_counts(field, observed, expected) -> None:
     row = to_sitescore_model_row(_feature() | {field: observed})
     assert row[field] == expected
@@ -293,7 +298,11 @@ def test_model_row_preserves_exact_legacy_counts(field, observed, expected) -> N
 
 
 @pytest.mark.parametrize("field", ["prior_90d_cell_transaction_count", "prior_90d_cell_store_count"])
-@pytest.mark.parametrize("observed", [-1, -0.5, 0.5, True, False, "1.5"])
+@pytest.mark.parametrize(
+    "observed",
+    [-1, -0.5, 0.5, True, False, "1.5", "2.0",
+     Decimal("720.00000000000001"), Decimal("1.00000000000000001"), Decimal("1e-400")],
+)
 @pytest.mark.parametrize("typed", [False, True], ids=["mapping", "typed"])
 def test_production_rejects_invalid_counts_before_inference(field, observed, typed) -> None:
     feature = (
