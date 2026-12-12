@@ -40,10 +40,12 @@ def _robust_backend_worker(fault: str, **kwargs):
     import os
 
     import cvxpy as cp
+    from cvxpy.reductions.solvers.conic_solvers.highs_conif import HIGHS
 
     from solver.netplan import robust as child_robust
 
     original_solve = cp.Problem.solve
+    original_via_data = HIGHS.solve_via_data
     original_import = builtins.__import__
 
     def solve(problem, **solve_kwargs):
@@ -51,7 +53,7 @@ def _robust_backend_worker(fault: str, **kwargs):
             # Run the actual backend with no solve time, not a prebuilt result.
             solve_kwargs["time_limit"] = 0.0
         elif fault == "infeasible_or_unbounded":
-            problem._status = cp.INFEASIBLE_OR_UNBOUNDED
+            problem._status = "infeasible_or_unbounded"
             return None
         elif fault == "unexpected":
             raise RuntimeError("unexpected backend state")
@@ -62,19 +64,26 @@ def _robust_backend_worker(fault: str, **kwargs):
             raise ImportError("highspy unavailable during solve_via_data")
         return original_import(name, *args, **import_kwargs)
 
+    def solve_via_data(backend, *args, **solve_kwargs):
+        # Discovery and compilation have succeeded. Only the real backend's
+        # delayed import fails, not installed_solvers()'s discovery import.
+        builtins.__import__ = delayed_import
+        try:
+            return original_via_data(backend, *args, **solve_kwargs)
+        finally:
+            builtins.__import__ = original_import
+
     assert "HIGHS" in cp.installed_solvers()
     cp.Problem.solve = solve
     if fault == "late_import":
-        # CVXPY has already discovered HIGHS. Its actual solve_via_data now
-        # imports highspy, exercising the late import rather than discovery.
-        builtins.__import__ = delayed_import
+        HIGHS.solve_via_data = solve_via_data
     try:
-        result = child_robust._solve_robust_network_plan_impl(
-            **kwargs, preferred_solver="HIGHS",
-        )
+        kwargs["preferred_solver"] = "HIGHS"
+        result = child_robust._solve_robust_network_plan_impl(**kwargs)
         return os.getpid(), result
     finally:
         cp.Problem.solve = original_solve
+        HIGHS.solve_via_data = original_via_data
         builtins.__import__ = original_import
 
 
@@ -432,7 +441,7 @@ class TestSolveMapsInputRejectionAndUnavailability:
         assert response.status_code == http_status, response.text
         assert len(results) == 1
         result = results[0]
-        assert result.solver_name == "HIGHS"
+        assert result.solver_name == ("CVXPY_HIGHS" if http_status == 200 else "HIGHS")
         assert result.solver_status == robust_status
         if http_status == 200:
             assert not result.diagnostics
