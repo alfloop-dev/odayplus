@@ -42,6 +42,7 @@ const FORWARDED_RESPONSE_HEADERS = [
   "location",
   "retry-after",
   "www-authenticate",
+  "x-artifact-sha256",
   "x-correlation-id",
   "x-avm-export-id",
   "x-content-sha256",
