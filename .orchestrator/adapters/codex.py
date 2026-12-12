@@ -34,7 +34,7 @@ def _reasoning_effort_config_args(codex_settings: dict) -> list[str]:
 
     Reasoning effort is a Codex *config* key, not a CLI flag -- there is no
     `--effort` on `codex exec` -- so it travels the same `-c key="value"` channel
-    as `ask_for_approval`. Reading it from the provider's `codex` section is what
+    as `approval_policy`. Reading it from the provider's `codex` section is what
     makes one setting cover every pool and every physical slot that resolves to
     that provider, instead of each launch path carrying its own preference.
 
@@ -136,7 +136,7 @@ class CodexAdapter(BaseAdapter):
             "-C",
             str(workspace_root),
             "-c",
-            f'ask_for_approval="{codex_settings.get("ask_for_approval", "never")}"',
+            f'approval_policy="{codex_settings.get("ask_for_approval", "never")}"',
             "-s",
             codex_settings.get("sandbox_mode", "workspace-write"),
             "--skip-git-repo-check",
