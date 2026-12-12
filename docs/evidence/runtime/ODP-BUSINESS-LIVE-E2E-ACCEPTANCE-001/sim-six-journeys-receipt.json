@@ -1,0 +1,715 @@
+{
+  "flag": "SIMULATED",
+  "task_id": "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001",
+  "executed_at": "2026-12-09T13:07:42.829222+00:00",
+  "run_tag": "sim3-20261209T130446Z-612919",
+  "web_url": "https://oday-web-767864276141.asia-east1.run.app",
+  "sim_tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+  "foreign_tenant_id": "e34f2117-de4b-478c-82fd-13c4ef428d42",
+  "release_identity": {
+    "status": "ok",
+    "service": "oday-api",
+    "api_version": "0.1.0",
+    "release_sha": "11e0c13acce2537810f673acd382f4ea431b039e",
+    "time": "2026-12-09T13:05:29.710811+00:00",
+    "correlation_id": "a4b5c592-5e7f-4047-a19f-d2f688eb90df",
+    "release_profile": "dev-admin",
+    "release_profile_valid": true,
+    "manifest_digest": "sha256:9cc5d8e142a7f3fb09ee7cc41f66f038f9ab6fe09b6bf382d3b91f4073361651",
+    "web_release_sha": "11e0c13acce2537810f673acd382f4ea431b039e",
+    "web_release_profile": "dev-admin",
+    "web_manifest_digest": "sha256:9cc5d8e142a7f3fb09ee7cc41f66f038f9ab6fe09b6bf382d3b91f4073361651"
+  },
+  "actors": {
+    "sim-ops-mgr": {
+      "login_status": 303,
+      "principal_status": 200,
+      "subject_id": "c25e9f34-ea6c-570b-aabc-2f99bc622052",
+      "tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+      "roles": [
+        "operations_manager"
+      ],
+      "is_platform_admin": false,
+      "operator_users_status": 403
+    },
+    "sim-pricing-mgr": {
+      "login_status": 303,
+      "principal_status": 200,
+      "subject_id": "5e61ab9f-d11a-540e-9e43-4b773c72da1a",
+      "tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+      "roles": [
+        "marketing_manager",
+        "pricing_manager"
+      ],
+      "is_platform_admin": false,
+      "operator_users_status": 403
+    },
+    "sim-expansion-user": {
+      "login_status": 303,
+      "principal_status": 200,
+      "subject_id": "82da3ab9-0d3a-51de-be79-c36b794bd3ee",
+      "tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+      "roles": [
+        "expansion_user"
+      ],
+      "is_platform_admin": false,
+      "operator_users_status": 403
+    },
+    "sim-site-reviewer": {
+      "login_status": 303,
+      "principal_status": 200,
+      "subject_id": "95e4acdd-b44a-5de6-b4a4-3132439f58c3",
+      "tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+      "roles": [
+        "site_reviewer"
+      ],
+      "is_platform_admin": false,
+      "operator_users_status": 403
+    },
+    "sim-exec-approver": {
+      "login_status": 303,
+      "principal_status": 200,
+      "subject_id": "9bebff43-13e5-5743-8ed7-9af0f61d7fc7",
+      "tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+      "roles": [
+        "executive"
+      ],
+      "is_platform_admin": false,
+      "operator_users_status": 403
+    },
+    "sim-franchisee-s1": {
+      "login_status": 303,
+      "principal_status": 200,
+      "subject_id": "c39f5b43-9004-5d35-8c27-71bacb62d02a",
+      "tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+      "roles": [
+        "franchisee"
+      ],
+      "is_platform_admin": false,
+      "operator_users_status": 403
+    },
+    "sim-viewer-denied": {
+      "login_status": 303,
+      "principal_status": 200,
+      "subject_id": "57401864-dfd2-5d45-adb8-89fb29aa7acc",
+      "tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+      "roles": [
+        "operator_viewer"
+      ],
+      "is_platform_admin": false,
+      "operator_users_status": 403
+    }
+  },
+  "all_actors_non_admin": true,
+  "all_actors_operator_users_403": true,
+  "journeys": {
+    "operations": {
+      "journey_id": "operations",
+      "actor": "sim-ops-mgr",
+      "denied_actor": "sim-pricing-mgr",
+      "read_issues_status": 200,
+      "store_count": 15,
+      "issue_count": 27,
+      "issue_id": "ISS-FC-forecast-alert-7137050a-4667-5a7b-9f3c-a1a5d8a4867e",
+      "before_status": "new",
+      "denied_write": {
+        "status": 403,
+        "elapsed_s": 0.147,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "role does not permit create on intervention"
+      },
+      "triage_write": {
+        "status": 200,
+        "elapsed_s": 0.331,
+        "keys": [
+          "auditDelivery",
+          "auditEvent",
+          "auditEvents",
+          "count",
+          "evidence",
+          "filters",
+          "fourLightSummary",
+          "healthAvailability",
+          "idempotentReplay",
+          "issue",
+          "issues",
+          "stores"
+        ]
+      },
+      "readback": {
+        "status": 200,
+        "issue_status": "triaged"
+      },
+      "cross_tenant_or_missing_probe": {
+        "status": 404,
+        "elapsed_s": 0.148,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "issue not found: ISS-FOREIGN-0019e315"
+      },
+      "passed": true
+    },
+    "growth": {
+      "journey_id": "growth",
+      "actor": "sim-pricing-mgr",
+      "denied_actor": "sim-ops-mgr",
+      "plans_list_before": {
+        "status": 200,
+        "elapsed_s": 0.156,
+        "keys": [
+          "count",
+          "has_more",
+          "items",
+          "limit",
+          "offset",
+          "total"
+        ]
+      },
+      "create_plan": {
+        "status": 201,
+        "elapsed_s": 0.225,
+        "keys": [
+          "correlation_id",
+          "created",
+          "created_at",
+          "created_by",
+          "elasticity_bindings",
+          "idempotent_replay",
+          "items",
+          "plan_id",
+          "status",
+          "status_history",
+          "tenant_id"
+        ]
+      },
+      "denied_plan_submit": {
+        "status": 403,
+        "elapsed_s": 0.15,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "role does not permit create on priceops"
+      },
+      "simulate_plan": {
+        "status": 200,
+        "elapsed_s": 0.217,
+        "keys": [
+          "audit_event_id",
+          "correlation_id",
+          "expected_gross_margin",
+          "generated_at",
+          "idempotent_replay",
+          "items",
+          "plan_id"
+        ]
+      },
+      "optimize_plan": {
+        "status": 422,
+        "elapsed_s": 0.186,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "價格輸入來源尚未備妥，無法執行正式最佳化。"
+      },
+      "submit_plan": {
+        "status": 422,
+        "elapsed_s": 0.196,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "cannot move plan sim-plan-8a3747e0 from simulated to pending_approval"
+      },
+      "approve_plan": {
+        "status": 403,
+        "elapsed_s": 0.167,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": {
+          "code": "PRICEOPS_APPROVAL_SEPARATION_REQUIRED",
+          "message": "plan creator cannot approve their own pricing plan"
+        }
+      },
+      "readback_plan": {
+        "status": 200,
+        "elapsed_s": 0.242,
+        "keys": [
+          "approvals",
+          "correlation_id",
+          "created_at",
+          "created_by",
+          "decision_writebacks",
+          "evaluation",
+          "execution",
+          "handoffs",
+          "items",
+          "label_entries",
+          "observation_window",
+          "optimization",
+          "plan_id",
+          "rollback_plan",
+          "simulation"
+        ],
+        "plan_status": "simulated"
+      },
+      "foreign_plan_probe": {
+        "status": 404,
+        "elapsed_s": 0.166,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "plan not found"
+      },
+      "create_campaign": {
+        "status": 201,
+        "elapsed_s": 0.227,
+        "keys": [
+          "audit_event_id",
+          "authorized_budget_revision",
+          "budget_proposals",
+          "campaign_id",
+          "channel",
+          "created_at",
+          "created_by",
+          "creative_reference",
+          "external_execution_acknowledged",
+          "name",
+          "period_end",
+          "period_start",
+          "replayed",
+          "revision",
+          "status"
+        ]
+      },
+      "adlift_job": {
+        "status": 202,
+        "elapsed_s": 3.421,
+        "keys": [
+          "audit_event_id",
+          "completed_at",
+          "correlation_id",
+          "created",
+          "job_id",
+          "reports",
+          "status"
+        ]
+      },
+      "adlift_job_read": {
+        "status": 200,
+        "elapsed_s": 0.173,
+        "keys": [
+          "completed_at",
+          "job_id",
+          "reports",
+          "status"
+        ],
+        "job_status": "succeeded",
+        "reports_count": 1
+      },
+      "adlift_report_read": {
+        "status": 404,
+        "elapsed_s": 0.213,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "campaign report not found"
+      }
+    },
+    "expansion": {
+      "journey_id": "expansion",
+      "actor": "sim-exec-approver",
+      "denied_actors": [
+        "sim-expansion-user",
+        "sim-pricing-mgr"
+      ],
+      "denied_expansion_user_netplan": {
+        "status": 403,
+        "elapsed_s": 0.161,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "role does not permit view on netplan"
+      },
+      "denied_pricing_mgr_netplan": {
+        "status": 403,
+        "elapsed_s": 0.127,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "role does not permit create on netplan"
+      },
+      "create_scenario": {
+        "status": 201,
+        "elapsed_s": 0.195,
+        "keys": [
+          "audit_event_id",
+          "constraints",
+          "correlation_id",
+          "created_at",
+          "evaluation_date",
+          "feature_version",
+          "model_version",
+          "options_by_entity",
+          "planning_horizon",
+          "scenario_id",
+          "scenario_name",
+          "selected_candidate_id",
+          "solver_version",
+          "status",
+          "status_history"
+        ]
+      },
+      "solve_scenario": {
+        "status": 500,
+        "elapsed_s": 0.182,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "NetPlan execution failed; correlation_id=cb738a44-bc2a-41df-9fc3-34e8468416ee"
+      },
+      "submit_scenario": {
+        "status": 422,
+        "elapsed_s": 0.201,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "cannot move scenario sim-scn-b833ff83 from draft to pending_approval"
+      },
+      "readback_scenario": {
+        "status": 200,
+        "elapsed_s": 0.189,
+        "keys": [
+          "approval_disclosure_readiness",
+          "approvals",
+          "constraints",
+          "correlation_id",
+          "created_at",
+          "evaluation_date",
+          "execution",
+          "feature_version",
+          "model_version",
+          "options_by_entity",
+          "outcome",
+          "planning_horizon",
+          "scenario_id",
+          "scenario_name",
+          "selected_candidate_id"
+        ]
+      },
+      "network_rebalance": {
+        "status": 200,
+        "elapsed_s": 0.186,
+        "keys": [
+          "auditEvents",
+          "correlationId",
+          "counts",
+          "governApprovals",
+          "metadata",
+          "models",
+          "selectedScenario",
+          "selectedStore",
+          "selectedStoreId",
+          "source",
+          "stores"
+        ],
+        "store_count": 0
+      },
+      "foreign_scenario_probe": {
+        "status": 404,
+        "elapsed_s": 0.148,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "NATIVE_OBJECT_NOT_FOUND"
+      }
+    },
+    "governance": {
+      "journey_id": "governance",
+      "actor": "sim-ops-mgr",
+      "denied_actors": [
+        "sim-expansion-user",
+        "sim-viewer-denied"
+      ],
+      "snapshot": {
+        "status": 200,
+        "elapsed_s": 3.351,
+        "keys": [
+          "actionAuthority",
+          "approvals",
+          "auditRows",
+          "correlation_id",
+          "counts",
+          "decisions",
+          "evidencePackages",
+          "role_id",
+          "source",
+          "statusBoard"
+        ]
+      },
+      "denied_decision": {
+        "status": 403,
+        "elapsed_s": 1.393,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "role does not permit approve on intervention"
+      },
+      "denied_export": {
+        "status": 403,
+        "elapsed_s": 0.153,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "role does not permit export on audit"
+      },
+      "evidence_package_export": {
+        "status": 403,
+        "elapsed_s": 0.139,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "role does not permit export on audit"
+      },
+      "evidence_packages_readback": {
+        "status": 200,
+        "elapsed_s": 3.682,
+        "keys": [
+          "correlation_id",
+          "count",
+          "items"
+        ]
+      },
+      "foreign_approval_probe": {
+        "status": 404,
+        "elapsed_s": 5.084,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "approval unavailable"
+      }
+    },
+    "franchise": {
+      "journey_id": "franchise",
+      "actor": "sim-franchisee-s1",
+      "denied_actor": "sim-ops-mgr",
+      "own_store_id": "43c5bb03-30ac-5d75-8e5d-25144f1c06e8",
+      "foreign_store_id": "dd3f0382-bb6c-595d-991c-7472ee5290a6",
+      "read_own_store": {
+        "status": 200,
+        "elapsed_s": 1.387,
+        "keys": [
+          "meta",
+          "notifications",
+          "reportCategories",
+          "reports",
+          "store",
+          "tasks"
+        ]
+      },
+      "foreign_store_denied": {
+        "status": 403,
+        "elapsed_s": 0.159,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "store outside principal scope"
+      },
+      "denied_write": {
+        "status": 403,
+        "elapsed_s": 0.126,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "role does not permit create on franchisee_portal"
+      },
+      "report_write": {
+        "status": 200,
+        "elapsed_s": 0.197,
+        "keys": [
+          "auditEvent",
+          "correlationId",
+          "idempotentReplay",
+          "report"
+        ]
+      },
+      "report_id": "FR-C3A0888D",
+      "readback_status": 200,
+      "readback_found_report": true,
+      "passed": true
+    },
+    "intake": {
+      "journey_id": "intake",
+      "actor": "sim-site-reviewer",
+      "denied_actor": "sim-pricing-mgr",
+      "denied_write": {
+        "status": 403,
+        "elapsed_s": 0.185,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "ROLE_DENIED"
+      },
+      "manual_submit": {
+        "status": 503,
+        "elapsed_s": 0.177,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "CANONICAL_AUDIT_UNAVAILABLE"
+      },
+      "manual_readback": null,
+      "blocked_source_probe": {
+        "status": 503,
+        "elapsed_s": 0.157,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "CANONICAL_AUDIT_UNAVAILABLE"
+      },
+      "blocked_source_readback": null,
+      "operator_intake_list": {
+        "status": 200,
+        "elapsed_s": 1.125,
+        "keys": [
+          "counts",
+          "evidenceState",
+          "items",
+          "page",
+          "pageSize",
+          "total"
+        ]
+      },
+      "foreign_intake_probe": {
+        "status": 404,
+        "elapsed_s": 0.812,
+        "keys": [
+          "detail",
+          "error"
+        ],
+        "detail": "assisted intake record 00000000-0000-0000-0000-000000009999 not found"
+      }
+    }
+  },
+  "recent_audit_events_count": 2419,
+  "recent_audit_event_types": [
+    "security.authentication",
+    "security.authentication",
+    "security.authorization",
+    "security.authentication",
+    "security.authorization",
+    "security.authentication",
+    "security.authorization",
+    "security.authentication",
+    "security.authorization",
+    "security.authentication",
+    "security.authorization",
+    "security.authentication",
+    "security.authorization",
+    "security.authentication",
+    "security.authorization"
+  ],
+  "ui_checks": [
+    {
+      "check": "operations",
+      "actor": "sim-ops-mgr",
+      "target_path": "/operator?ws=store",
+      "http_status": 200,
+      "final_url": "https://oday-web-767864276141.asia-east1.run.app/operator?ws=store",
+      "title": "Operator Console | Oday Plus",
+      "body_text_len": 200,
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "check": "growth",
+      "actor": "sim-pricing-mgr",
+      "target_path": "/operator?ws=growth&gtab=priceops",
+      "http_status": 200,
+      "final_url": "https://oday-web-767864276141.asia-east1.run.app/operator?ws=growth&gtab=priceops",
+      "title": "Operator Console | Oday Plus",
+      "body_text_len": 200,
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "check": "expansion",
+      "actor": "sim-exec-approver",
+      "target_path": "/operator?ws=network",
+      "http_status": 200,
+      "final_url": "https://oday-web-767864276141.asia-east1.run.app/operator?ws=network",
+      "title": "Operator Console | Oday Plus",
+      "body_text_len": 200,
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "check": "governance",
+      "actor": "sim-ops-mgr",
+      "target_path": "/operator?ws=govern",
+      "http_status": 200,
+      "final_url": "https://oday-web-767864276141.asia-east1.run.app/operator?ws=govern",
+      "title": "Operator Console | Oday Plus",
+      "body_text_len": 200,
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "check": "franchise",
+      "actor": "sim-franchisee-s1",
+      "target_path": "/franchisee",
+      "http_status": 200,
+      "final_url": "https://oday-web-767864276141.asia-east1.run.app/franchisee",
+      "title": "Oday Plus",
+      "body_text_len": 129,
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "check": "intake",
+      "actor": "sim-site-reviewer",
+      "target_path": "/operator?ws=network&tab=intake",
+      "http_status": 200,
+      "final_url": "https://oday-web-767864276141.asia-east1.run.app/operator?ws=network&tab=intake",
+      "title": "Operator Console | Oday Plus",
+      "body_text_len": 200,
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "check": "denied_users_boundary",
+      "actor": "sim-ops-mgr",
+      "target_path": "/operator/users",
+      "http_status": 404,
+      "final_url": "https://oday-web-767864276141.asia-east1.run.app/operator/users",
+      "title": "Oday Plus",
+      "body_text_len": 72,
+      "page_errors": [],
+      "passed": true
+    }
+  ]
+}
