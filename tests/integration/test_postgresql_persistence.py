@@ -535,9 +535,11 @@ def test_postgresql_address_store_and_transaction_contracts_are_tenant_scoped(
         bundle.engine.close()
 
 
+@pytest.mark.parametrize("padded_status", ["Succeeded ", "\t\r\nSucceeded\u00a0\u3000"])
 def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
     intake_blank_db: Any,
     monkeypatch: pytest.MonkeyPatch,
+    padded_status: str,
 ) -> None:
     _provision_canonical_schema(intake_blank_db)
     database_url = intake_blank_db.url()
@@ -614,7 +616,7 @@ def test_postgresql_summarize_transactions_is_tenant_and_status_scoped(
             event_time=now,
             observation_time=now,
             net_amount=10.1,
-            transaction_status="Succeeded ",
+            transaction_status=padded_status,
             source_system="pos",
         ),
         Transaction(

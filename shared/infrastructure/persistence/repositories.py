@@ -4498,16 +4498,23 @@ class DurableTransactionRepository:
         # Both expressions contain only fixed table names and bound predicates.
         # Cast net_amount to DOUBLE PRECISION before summing so PostgreSQL REAL
         # (float4) columns accumulate in float8, matching Python float summation.
+        # SQL's default TRIM only removes spaces; match Python str.strip(),
+        # including control and Unicode whitespace, on both database engines.
+        strip_characters = (
+            "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+            "\u2028\u2029\u202f\u205f\u3000"
+        )
         row = self._engine.query_one(
             "SELECT "
             "COUNT(*) AS transaction_count, "
             "COALESCE(SUM(CASE "
-            "WHEN LOWER(TRIM(COALESCE(transaction_row.transaction_status, ''))) = 'succeeded' "
+            "WHEN LOWER(TRIM(COALESCE(transaction_row.transaction_status, ''), ?)) = 'succeeded' "
             "THEN CAST(COALESCE(transaction_row.net_amount, 0.0) AS DOUBLE PRECISION) "
             "ELSE 0.0 "
             "END), 0.0) AS succeeded_net_amount "
             f"FROM {table_expression}{where_clause}",  # nosec B608
-            params,
+            (strip_characters, *params),
         )
         if not row:
             return 0, 0.0

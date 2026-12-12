@@ -1389,9 +1389,11 @@ def test_unpartitioned_in_memory_stores_remain_unavailable() -> None:
     assert state["_meta"]["dataOrigin"]["complete"] is False
 
 
+@pytest.mark.parametrize("padded_status", ["Succeeded ", "\t\r\nSucceeded\u00a0\u3000"])
 def test_operator_transaction_summary_aggregates_mixed_statuses_and_enforces_scope(
     tmp_path: Path,
     monkeypatch: Any,
+    padded_status: str,
 ) -> None:
     def _seed_and_verify(bundle: Any) -> None:
         bundle.tenant_repository.save_tenant(
@@ -1463,7 +1465,7 @@ def test_operator_transaction_summary_aggregates_mixed_statuses_and_enforces_sco
                 transaction_id="txn-a1-padded",
                 store_id="store-a1",
                 net_amount=49.25,
-                transaction_status="Succeeded ",
+                transaction_status=padded_status,
                 source_system="pos",
             ),
             Transaction(
