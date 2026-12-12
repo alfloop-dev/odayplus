@@ -26,6 +26,7 @@ API_URL = "https://oday-api.dev.alfloop.internal"
 WEB_URL = "https://oday-web.dev.alfloop.internal"
 CORRELATION_ID = "corr-live-e2e-bbbbbbbbbbbb-1"
 JOB_ID = "job-01HZZ0000000000000000001"
+WORKER_TENANT = "synthetic"
 NOW = "2026-07-26T15:00:00Z"
 # What `runtime_mode.deployment_mode()` reports under the dev deploy workflow:
 # ODP_DEPLOY_ENV=dev. It is the deploy env, not the product mode -- a dev deploy
@@ -68,6 +69,7 @@ class FakeHttp:
         body: Any = None,
         headers: Any = None,
         follow_redirects: bool = True,
+        time_remaining: float | None = None,
     ) -> Any:
         key = f"{'' if authenticated else 'anon '}{method.upper()} {path}"
         self.calls.append(key)
@@ -400,7 +402,8 @@ def disabled_ingestion_payload() -> dict[str, Any]:
 
 
 def enqueue_payload(
-    *, created: bool = True, status: str = "queued", job_id: str = JOB_ID
+    *, created: bool = True, status: str = "queued", job_id: str = JOB_ID,
+    provider_id: str | None = None, tenant_id: str = WORKER_TENANT,
 ) -> dict[str, Any]:
     return {
         "job_id": job_id,
@@ -415,6 +418,8 @@ def enqueue_payload(
             "status": status,
             "correlation_id": CORRELATION_ID,
             "attempts": 0,
+            "payload": {"provider_id": provider_id or probe_provider_id(),
+                        "schedule_id": "live-e2e-gate", "tenant_id": tenant_id},
         },
     }
 
@@ -456,12 +461,12 @@ def jobs_enqueue_route() -> Any:
         )
         created = key not in issued
         issued[key] = job_id
-        return response(202, enqueue_payload(created=created, job_id=job_id))
+        return response(202, enqueue_payload(created=created, job_id=job_id, provider_id=provider_id))
 
     return handler
 
 
-def disabled_jobs_enqueue_route() -> Any:
+def disabled_jobs_enqueue_route(*, tenant_id: str) -> Any:
     issued: set[str] = set()
 
     def handler(body: Any, headers: Any) -> Any:
@@ -470,22 +475,17 @@ def disabled_jobs_enqueue_route() -> Any:
         key = str(request.get("idempotency_key") or "")
         created = key not in issued
         issued.add(key)
-        return response(202, enqueue_payload(created=created, job_id=JOB_ID))
+        return response(202, enqueue_payload(created=created, job_id=JOB_ID,
+                        provider_id=request["payload"]["provider_id"], tenant_id=tenant_id))
 
     return handler
 
 
-def terminal_job(job_id: str, *, status: str = "succeeded") -> Any:
-    return response(
-        200,
-        {
-            "job_id": job_id,
-            "job_type": "external-fetch",
-            "status": status,
-            "attempts": 1,
-            "error_message": None,
-        },
-    )
+def terminal_job(job_id: str, *, status: str = "succeeded", attempts: int = 1,
+                 provider_id: str | None = None, tenant_id: str = WORKER_TENANT,
+                 error_message: str | None = None) -> Any:
+    job = enqueue_payload(job_id=job_id, status=status, provider_id=provider_id, tenant_id=tenant_id)["job"]
+    return response(200, {**job, "attempts": attempts, "error_message": error_message})
 
 
 def audit_payload(*, integrity: bool = True) -> dict[str, Any]:
@@ -554,19 +554,22 @@ def live_routes(**overrides: Any) -> dict[str, Any]:
     }
     for provider_id in secondary_provider_ids():
         job_id = secondary_job_id(provider_id)
-        routes[f"GET /api/v1/jobs/{job_id}"] = terminal_job(job_id)
+        routes[f"GET /api/v1/jobs/{job_id}"] = terminal_job(job_id, provider_id=provider_id)
     routes.update(overrides)
     return routes
 
 
-def disabled_routes(**overrides: Any) -> dict[str, Any]:
+def disabled_routes(*, tenant_id: str = WORKER_TENANT, **overrides: Any) -> dict[str, Any]:
     routes = live_routes(
         **{
             "anon GET /readiness": response(200, disabled_readiness_payload()),
             "GET /api/v1/external-data/ingestion-runs?limit=100": response(
                 200, disabled_ingestion_payload()
             ),
-            "POST /api/v1/jobs": disabled_jobs_enqueue_route(),
+            "POST /api/v1/jobs": disabled_jobs_enqueue_route(tenant_id=tenant_id),
+            f"GET /api/v1/jobs/{JOB_ID}": terminal_job(
+                JOB_ID, provider_id=disabled_config().probe_provider_id, tenant_id=tenant_id,
+            ),
         }
     )
     routes.update(overrides)
@@ -1821,14 +1824,8 @@ def test_non_idempotent_replay_blocks() -> None:
 def test_worker_that_never_reaches_terminal_success_blocks() -> None:
     routes = live_routes(
         **{
-            f"GET /api/v1/jobs/{JOB_ID}": response(
-                200,
-                {
-                    "job_id": JOB_ID,
-                    "status": "queued",
-                    "attempts": 0,
-                    "error_message": None,
-                },
+            f"GET /api/v1/jobs/{JOB_ID}": terminal_job(
+                JOB_ID, status="queued", attempts=0, error_message=None,
             )
         }
     )
@@ -1842,14 +1839,8 @@ def test_worker_that_never_reaches_terminal_success_blocks() -> None:
 def test_failed_job_blocks_immediately() -> None:
     routes = live_routes(
         **{
-            f"GET /api/v1/jobs/{JOB_ID}": response(
-                200,
-                {
-                    "job_id": JOB_ID,
-                    "status": "failed",
-                    "attempts": 3,
-                    "error_message": "provider timeout",
-                },
+            f"GET /api/v1/jobs/{JOB_ID}": terminal_job(
+                JOB_ID, status="failed", attempts=3, error_message="provider timeout",
             )
         }
     )
@@ -1865,6 +1856,197 @@ def test_worker_drain_trigger_failure_blocks() -> None:
 
     assert driver.calls == 1
     assert "worker:drain_trigger" in blocker_names(report)
+
+
+def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from apps.api.oday_api.main import create_app
+    from product_ops.deployment import cloud_run_job_entrypoint as entry
+    from shared.infrastructure.persistence.factory import build_persistence
+    from shared.jobs.queue import JobRequest
+    from tests.integration.test_external_fetch_enqueue_tenant_binding import (
+        OPERATOR_HEADERS,
+        OPERATOR_TENANT,
+    )
+
+    monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "disabled")
+    monkeypatch.setenv("ODAY_MARKET_DATA_FACADE_MODE", "LEGACY_ONLY")
+    bundle = build_persistence(mode="sqlite", db_path=tmp_path / "queue.sqlite")
+    monkeypatch.setattr(entry, "bootstrap_runtime", lambda: bundle)
+    headers = {**OPERATOR_HEADERS, "x-correlation-id": CORRELATION_ID}
+    results = []
+    try:
+        routes = disabled_routes()
+        for index in range(4):
+            bundle.job_queue.enqueue(JobRequest("external-fetch", {
+                "tenant_id": OPERATOR_TENANT,
+                "provider_id": "listing.partner_feed",
+                "schedule_id": "background",
+            }), correlation_id=f"backlog-{index}")
+
+        with TestClient(create_app(persistence=bundle)) as client:
+            probe_ids = set()
+
+            def enqueue(body, request_headers):
+                sent = client.post("/api/v1/jobs", headers={**headers, **request_headers}, json=body)
+                assert sent.status_code == 202, sent.text
+                receipt = sent.json()
+                job_id = receipt["job_id"]
+                probe_ids.add(job_id)
+                path = f"/api/v1/jobs/{job_id}"
+
+                def get_job(_body, _headers):
+                    result = client.get(path, headers=headers)
+                    return response(result.status_code, result.json())
+
+                routes[f"GET {path}"] = get_job
+                return response(sent.status_code, receipt)
+
+            routes["POST /api/v1/jobs"] = enqueue
+            audit_path = f"/api/v1/audit/events?correlation_id={CORRELATION_ID}"
+
+            def audit(_body, _headers):
+                result = client.get(audit_path, headers=headers)
+                return response(result.status_code, result.json())
+
+            routes[f"GET {audit_path}"] = audit
+
+            def runner(argv, timeout):
+                assert argv[-1].endswith(",--max-jobs,4") and 0 < timeout <= 60
+                assert len(probe_ids) == 1
+                code = entry.run_worker(max_jobs=4, require_job=False)
+                record = bundle.job_queue.get(next(iter(probe_ids)))
+                assert record.payload == {
+                    "provider_id": "listing.partner_feed",
+                    "schedule_id": "live-e2e-gate",
+                    "tenant_id": OPERATOR_TENANT,
+                }
+                assert record.correlation_id == CORRELATION_ID
+                results.append((code, record.status.value, record.attempts))
+                return code, ""
+
+            driver = gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", max_jobs=4, runner=runner)
+            _, report = run_gate(routes, cfg=disabled_config(), worker_driver=driver)
+            assert report["ok"], report["blockers"]
+            assert results == [(0, "queued", 0), (0, "succeeded", 1)]
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("field", ["worker_deadline_seconds", "poll_interval_seconds"])
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_nonfinite_worker_config_refused_before_dispatch(field, value):
+    driver = FakeWorkerDriver()
+    _, report = run_gate({}, cfg=disabled_config(**{field: value}), worker_driver=driver)
+    assert "config:worker_polling" in blocker_names(report)
+    assert driver.calls == 0
+
+
+@pytest.mark.parametrize("status", ["queued", "succeeded"])
+@pytest.mark.parametrize("field", ["correlation_id", "job_type", "tenant_id", "schedule_id", "provider_id"])
+def test_worker_readback_with_wrong_binding_cannot_trigger_or_pass(field, status):
+    cfg = disabled_config()
+    receipt = terminal_job(JOB_ID, provider_id=cfg.probe_provider_id, status=status, attempts=int(status == "succeeded"))
+    target = receipt.payload if field in ("correlation_id", "job_type") else receipt.payload["payload"]
+    target[field] = "unrelated"
+    calls = []
+
+    def runner(argv, timeout):
+        calls.append(argv)
+        return 0, ""
+
+    driver = gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", runner=runner)
+    _, report = run_gate(disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": receipt}), cfg=cfg, worker_driver=driver)
+    assert len(calls) == 1
+    assert "worker:terminal_disabled" in blocker_names(report)
+
+
+@pytest.mark.parametrize(("status","attempts","read_id","runner_codes","expected_calls","passes"), [
+    ("succeeded", 1, JOB_ID, [0], 1, True),
+    ("succeeded", 0, JOB_ID, [0], 1, False),
+    ("succeeded", None, JOB_ID, [0], 1, False),
+    ("queued", False, JOB_ID, [0], 1, False),
+    ("queued", 0, JOB_ID, [0, 0], 2, False),
+    ("queued", 0, JOB_ID, [0, 1], 2, False),
+    ("queued", 0, JOB_ID, [1], 1, False),
+    ("queued", 1, JOB_ID, [0], 1, False),
+    ("running", 1, JOB_ID, [0], 1, False),
+    ("failed", 1, JOB_ID, [0], 1, False),
+    ("succeeded", 1, "another-job", [0], 1, False),
+    ("queued", 0, "another-job", [0], 1, False),
+])
+def test_worker_bounded_executions_require_exact_probe(status, attempts, read_id, runner_codes, expected_calls, passes):
+    timeouts = []
+
+    def runner(argv, timeout):
+        timeouts.append(timeout)
+        return runner_codes[len(timeouts) - 1], "test execution"
+
+    driver = gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", runner=runner)
+    routes = disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": terminal_job(
+        read_id, provider_id=disabled_config().probe_provider_id, status=status, attempts=attempts,
+    )})
+    _, report = run_gate(routes, cfg=disabled_config(), worker_driver=driver)
+    assert report["ok"] is passes
+    assert len(timeouts) == expected_calls
+    if len(runner_codes) == 2 and runner_codes[1] == 1:
+        assert "worker:backlog_drain_trigger" in blocker_names(report)
+
+
+@pytest.mark.parametrize(("follow_up_seconds", "passes"), [(1.5, True), (2.0, False)])
+def test_worker_drains_share_deadline_and_reject_late_success(follow_up_seconds, passes):
+    clock = FakeClock()
+    timeouts = []
+
+    def runner(argv, timeout):
+        timeouts.append(timeout)
+        clock.sleep(58 if len(timeouts) == 1 else follow_up_seconds)
+        return 0, ""
+
+    routes = disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": [
+        terminal_job(JOB_ID, provider_id=disabled_config().probe_provider_id, status="queued", attempts=0),
+        terminal_job(JOB_ID, provider_id=disabled_config().probe_provider_id),
+    ]})
+    _, report = gate.evaluate_gate(
+        disabled_config(), http=FakeHttp(routes), web_http=passing_web_http(),
+        worker_driver=gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", runner=runner),
+        now=NOW, correlation_id=CORRELATION_ID, monotonic=clock.monotonic, sleep=clock.sleep,
+    )
+    assert timeouts == [60, 2]
+    assert report["ok"] is passes
+    assert ("worker:terminal_disabled" in blocker_names(report)) is (not passes)
+
+
+def test_worker_one_extra_batch_is_shared_with_secondary_probes():
+    calls = []
+
+    def runner(argv, timeout):
+        calls.append(timeout)
+        return 0, ""
+
+    first_secondary = secondary_job_id(secondary_provider_ids()[0])
+    routes = live_routes()
+    for job_id, provider_id in [(JOB_ID, probe_provider_id()), (first_secondary, secondary_provider_ids()[0])]:
+        routes[f"GET /api/v1/jobs/{job_id}"] = [
+            terminal_job(job_id, provider_id=provider_id, status="queued", attempts=0),
+            terminal_job(job_id, provider_id=provider_id),
+        ]
+    _, report = run_gate(routes, worker_driver=gate.CloudRunWorkerDriver(
+        job="candidate", project="local", region="local", runner=runner,
+    ))
+    assert report["ok"], report["blockers"]
+    assert len(calls) == 2
+
+
+def test_scheduled_worker_waits_for_the_same_unclaimed_probe():
+    routes = disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": [
+        terminal_job(JOB_ID, provider_id=disabled_config().probe_provider_id, status="queued", attempts=0),
+        terminal_job(JOB_ID, provider_id=disabled_config().probe_provider_id),
+    ]})
+    checks, report = run_gate(routes, cfg=disabled_config(), worker_driver=gate.ScheduledWorkerDriver())
+    assert report["ok"], report["blockers"]
+    assert all(c.name != "worker:backlog_drain_trigger" for c in checks)
 
 
 def test_missing_durable_audit_receipt_blocks() -> None:
@@ -2520,14 +2702,8 @@ def test_a_secondary_ingestion_probe_that_never_succeeds_blocks() -> None:
     job_id = secondary_job_id(provider_id)
     routes = live_routes(
         **{
-            f"GET /api/v1/jobs/{job_id}": response(
-                200,
-                {
-                    "job_id": job_id,
-                    "status": "failed",
-                    "attempts": 3,
-                    "error_message": "provider_unreachable",
-                },
+            f"GET /api/v1/jobs/{job_id}": terminal_job(
+                job_id, status="failed", attempts=3, error_message="provider_unreachable", provider_id=provider_id,
             )
         }
     )

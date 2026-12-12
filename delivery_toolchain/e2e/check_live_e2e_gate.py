@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess  # noqa: S404 - fixed argv, no shell, CI-controlled worker trigger
@@ -504,6 +505,7 @@ class HttpClient(Protocol):
         body: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
         follow_redirects: bool = True,
+        time_remaining: float | None = None,
     ) -> HttpResponse: ...
 
 
@@ -589,6 +591,7 @@ class UrllibHttpClient:
         body: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
         follow_redirects: bool = True,
+        time_remaining: float | None = None,
     ) -> HttpResponse:
         try:
             safe_path = _safe_request_path(path)
@@ -632,7 +635,8 @@ class UrllibHttpClient:
             else urllib.request.build_opener(_NoRedirect)
         )
         try:
-            with opener.open(request, timeout=self._timeout) as response:
+            timeout = self._timeout if time_remaining is None else min(time_remaining, self._timeout)
+            with opener.open(request, timeout=timeout) as response:
                 return _to_response(response.status, response.headers, response.read())
         except _CrossOriginRedirectRefused:
             return HttpResponse(
@@ -730,6 +734,12 @@ class CloudRunWorkerDriver:
         self._runner = runner or _run_subprocess
 
     def drain(self) -> tuple[bool, str]:
+        return self.drain_within(self._timeout)
+
+    def drain_within(self, time_remaining: float) -> tuple[bool, str]:
+        timeout = min(time_remaining, self._timeout)
+        if timeout <= 0:
+            return False, "worker deadline exhausted before execution"
         argv = [
             "gcloud",
             "run",
@@ -745,7 +755,7 @@ class CloudRunWorkerDriver:
                 f"--max-jobs,{self._max_jobs}"
             ),
         ]
-        code, output = self._runner(argv, self._timeout)
+        code, output = self._runner(argv, timeout)
         if code == 0:
             return True, f"worker job {self._job} execution completed"
         return False, f"worker job {self._job} execution exit={code}: {output.strip()[-500:]}"
@@ -986,7 +996,9 @@ def validate_config(config: GateConfig) -> list[CheckResult]:
     )
     _check(
         checks,
-        config.worker_deadline_seconds > 0 and config.poll_interval_seconds > 0,
+        all(math.isfinite(value) and value > 0 for value in (
+            config.worker_deadline_seconds, config.poll_interval_seconds,
+        )),
         "config:worker_polling",
         (
             f"deadline={config.worker_deadline_seconds}s "
@@ -2859,31 +2871,63 @@ def _enqueue_body(
     }
 
 
+def _matches_worker_probe(
+    job: Mapping[str, Any], job_id: str, correlation_id: str, expected_payload: Mapping[str, Any],
+) -> bool:
+    """Bind enqueue and status receipts to the same authorized ingestion operation."""
+    payload = _as_dict(job.get("payload"))
+    return bool(
+        job_id and job.get("job_id") == job_id
+        and job.get("job_type") == WORKER_PROBE_JOB_TYPE
+        and job.get("correlation_id") == correlation_id
+        and isinstance(expected_payload.get("tenant_id"), str) and expected_payload["tenant_id"].strip()
+        and all(payload.get(key) == value for key, value in expected_payload.items())
+    )
+
+
 def _await_terminal_status(
     *,
     http: HttpClient,
     job_id: str,
-    status_value: str,
+    correlation_id: str,
+    expected_payload: Mapping[str, Any],
+    deadline: float,
+    on_unclaimed: Callable[[float], bool] | None,
     config: GateConfig,
     monotonic: Callable[[], float],
     sleep: Callable[[float], None],
 ) -> tuple[str, str]:
-    """Poll one job to a terminal state, returning (status, last detail)."""
+    """Read the exact persisted probe, within the shared worker deadline."""
 
-    deadline = monotonic() + config.worker_deadline_seconds
-    last_detail = f"status={status_value or '<missing>'}"
-    while status_value not in TERMINAL_JOB_STATUSES and monotonic() < deadline:
-        sleep(config.poll_interval_seconds)
-        polled = http.request("GET", f"/api/v1/jobs/{urllib.parse.quote(job_id)}")
+    status_value, last_detail = "unverified", "no job readback before deadline"
+    path = f"/api/v1/jobs/{urllib.parse.quote(job_id, safe='')}"
+    while (remaining := deadline - monotonic()) > 0:
+        polled = http.request("GET", path, time_remaining=remaining)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
         if polled.failed or polled.status != 200:
             last_detail = polled.error or f"status={polled.status}"
-            continue
-        status_value = str(polled.payload.get("status") or "").lower()
-        last_detail = (
-            f"status={status_value or '<missing>'} "
-            f"attempts={polled.payload.get('attempts')} "
-            f"error={polled.payload.get('error_message') or 'none'}"
-        )
+        else:
+            if not _matches_worker_probe(polled.payload, job_id, correlation_id, expected_payload):
+                return "unverified", "job readback identity mismatch"
+            status_value = str(polled.payload.get("status") or "").lower()
+            attempts = polled.payload.get("attempts")
+            last_detail = (
+                f"status={status_value or '<missing>'} attempts={attempts} "
+                f"error={polled.payload.get('error_message') or 'none'}"
+            )
+            if status_value == "succeeded" and (type(attempts) is not int or attempts < 1):
+                return "unverified", f"{last_detail} successful job has no recorded attempt"
+            if status_value in TERMINAL_JOB_STATUSES:
+                return status_value, last_detail
+            if (on_unclaimed is not None and status_value == "queued"
+                    and type(attempts) is int and attempts == 0):
+                if not on_unclaimed(remaining):
+                    return status_value, f"{last_detail} follow-up worker execution failed"
+                on_unclaimed = None
+                continue  # The explicit execution waited for completion; read its receipt now.
+        sleep(min(config.poll_interval_seconds, max(0.0, deadline - monotonic())))
     return status_value, last_detail
 
 
@@ -2945,18 +2989,23 @@ def _check_worker_and_audit(
 
     job_id = str(enqueue.payload.get("job_id") or "")
     job = _as_dict(enqueue.payload.get("job"))
+    # When the caller omits the tenant, POST binds it to its authenticated
+    # principal. Pin that value for replay, all sibling probes and status reads.
+    probe_payload = dict(body["payload"])
+    probe_payload.setdefault("tenant_id", _as_dict(job.get("payload")).get("tenant_id"))
     audit_event_id = str(enqueue.payload.get("audit_event_id") or "")
     report["worker"] = {
         "job_id": job_id,
         "job_type": WORKER_PROBE_JOB_TYPE,
         "idempotency_key_configured": bool(idempotency_key),
     }
-    _check(
-        checks,
-        bool(job_id)
+    valid_enqueue = (
+        _matches_worker_probe(job, job_id, correlation_id, probe_payload)
         and str(job.get("status") or "").lower() in ACCEPTED_ENQUEUE_STATUSES
-        and str(job.get("correlation_id") or "") == correlation_id
-        and bool(audit_event_id),
+        and bool(audit_event_id)
+    )
+    _check(
+        checks, valid_enqueue,
         "worker:enqueue",
         (
             f"status={enqueue.status} jobId={'present' if job_id else 'missing'} "
@@ -2965,16 +3014,19 @@ def _check_worker_and_audit(
         ),
         "worker",
     )
-    if not job_id:
+    if not valid_enqueue:
         return
 
     replay = http.request("POST", "/api/v1/jobs", body=body, headers=headers)
-    _check(
-        checks,
+    valid_replay = (
         (not replay.failed)
         and replay.status == 202
         and str(replay.payload.get("job_id") or "") == job_id
-        and replay.payload.get("created") is False,
+        and replay.payload.get("created") is False
+        and _matches_worker_probe(_as_dict(replay.payload.get("job")), job_id, correlation_id, probe_payload)
+    )
+    _check(
+        checks, valid_replay,
         "worker:idempotent_replay",
         (
             replay.error
@@ -2987,16 +3039,18 @@ def _check_worker_and_audit(
         ),
         "worker",
     )
+    if not valid_replay:
+        return
 
     # Every required snapshot provider needs a persisted ingestion run, and the
     # scheduled worker path is the only thing that writes one in a deployed
     # environment (the Cloud Scheduler cron only enqueues
     # ``listing.partner_feed``). So the gate enqueues the same ``external-fetch``
-    # job for the remaining snapshot providers here, before the single drain,
+    # job for the remaining snapshot providers here, before draining the queue,
     # instead of demanding history that nobody would have produced. This is what
     # makes ``_check_source_data`` assert real live ingestion rather than a
     # manual POST somebody had to remember.
-    secondary_jobs: list[tuple[str, str, str]] = []
+    secondary_jobs: list[tuple[str, str]] = []
     for provider_id in config.snapshot_provider_ids:
         if provider_id == config.probe_provider_id:
             continue
@@ -3017,30 +3071,51 @@ def _check_worker_and_audit(
             )
             continue
         provider_job_id = str(response.payload.get("job_id") or "")
-        if not provider_job_id:
+        provider_job = _as_dict(response.payload.get("job"))
+        if (provider_job_id == job_id
+                or any(other_id == provider_job_id for _, other_id in secondary_jobs)
+                or not _matches_worker_probe(provider_job, provider_job_id, correlation_id,
+                                             {**probe_payload, "provider_id": provider_id})):
             _check(
                 checks,
                 False,
                 f"worker:ingestion_probe:{provider_id}",
-                "enqueue accepted without a job id",
+                "enqueue returned a missing, duplicate, or mismatched job identity",
                 "worker",
             )
             continue
-        secondary_jobs.append(
-            (
-                provider_id,
-                provider_job_id,
-                str(_as_dict(response.payload.get("job")).get("status") or "").lower(),
-            )
-        )
+        secondary_jobs.append((provider_id, provider_job_id))
 
-    drained, drain_detail = worker_driver.drain()
+    deadline = monotonic() + config.worker_deadline_seconds
+    # Only an explicitly configured driver provides the bounded execution operation.
+    # Existing scheduler and custom one-shot drivers retain the original drain contract.
+    bounded_drain = getattr(worker_driver, "drain_within", None)
+    if callable(bounded_drain):
+        drained, drain_detail = bounded_drain(deadline - monotonic())
+    else:
+        drained, drain_detail = worker_driver.drain()
     _check(checks, drained, "worker:drain_trigger", drain_detail, "worker")
+
+    # Across all probes, permit one more batch at the same existing size. The
+    # scheduled-only path never starts a Cloud Run execution.
+    extra_batch_available = drained and callable(bounded_drain)
+
+    def drain_unclaimed(remaining: float) -> bool:
+        nonlocal extra_batch_available
+        if not extra_batch_available:
+            return True
+        extra_batch_available = False
+        ok, detail = bounded_drain(remaining)
+        _check(checks, ok, "worker:backlog_drain_trigger", detail, "worker")
+        return ok
 
     status_value, last_detail = _await_terminal_status(
         http=http,
         job_id=job_id,
-        status_value=str(job.get("status") or "").lower(),
+        correlation_id=correlation_id,
+        expected_payload=probe_payload,
+        deadline=deadline,
+        on_unclaimed=drain_unclaimed if extra_batch_available else None,
         config=config,
         monotonic=monotonic,
         sleep=sleep,
@@ -3059,11 +3134,14 @@ def _check_worker_and_audit(
         report["worker"]["expected_terminal_status"] = "succeeded"
         report["worker"]["ingestion_probe_provider_ids"] = list(config.snapshot_provider_ids)
 
-    for provider_id, provider_job_id, initial_status in secondary_jobs:
+    for provider_id, provider_job_id in secondary_jobs:
         provider_status, provider_detail = _await_terminal_status(
             http=http,
             job_id=provider_job_id,
-            status_value=initial_status,
+            correlation_id=correlation_id,
+            expected_payload={**probe_payload, "provider_id": provider_id},
+            deadline=deadline,
+            on_unclaimed=drain_unclaimed if extra_batch_available else None,
             config=config,
             monotonic=monotonic,
             sleep=sleep,
