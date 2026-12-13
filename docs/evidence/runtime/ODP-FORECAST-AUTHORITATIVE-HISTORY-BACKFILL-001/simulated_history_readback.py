@@ -1,27 +1,22 @@
-"""SIMULATED Forecast history readback through the original backfill path.
+"""SIMULATED Forecast history readback and unified simulation contracts.
 
 Every input here is SIMULATED. This is not real-data or live validation.
 
 Inputs are produced by the deterministic dev seed generator from seed commit
 181f614275c2 (``product_ops/data_platform/synthetic_source.py`` and
 ``seed_sample_mongo.coerce_dates``), materialized from git into a scratch
-directory and loaded by file path, never added to the product tree. The fixed
-``SyntheticConfig`` below is the whole assumption table (see the README).
+directory and loaded by file path, never added to the product tree.
 
-Path exercised, unchanged:
-``product_ops.data_platform.backfill.main`` (the real CLI loop, Taipei order
-windows) -> ``DataPlaneRunner`` -> ``MongoSource`` (its real window query)
--> ``PsycopgCanonicalStore`` (production constructor) -> installed
-``model_ready`` views -> ``PostgresModelReadySource.load`` (forecastops spec)
--> ``expand_forecast_horizon_rows``.
-
-Doubles, same as the 2026-12-04 Codex receipts: the Mongo collection is an
-in-process double that evaluates the exact query MongoSource emits; raw
-landing writes the original ``raw_<kind>`` shape. PostgreSQL is a disposable
-database on the loopback PostGIS container, dropped afterwards. No cloud
-read/write, training, promotion or activation happens here.
-
-The receipt publishes aggregates only.
+Modes:
+- ``readback``: exercises ``product_ops.data_platform.backfill.main`` ->
+  ``DataPlaneRunner`` -> ``MongoSource`` -> ``PsycopgCanonicalStore`` ->
+  ``model_ready`` views -> ``PostgresModelReadySource.load`` ->
+  ``expand_forecast_horizon_rows`` against a disposable PostgreSQL database.
+- ``manifest``: materializes the pinned 181f614275c2 dataset, validates point-in-time
+  (``as_of``) boundaries, tenant/store identities, Forecast 10 vs SiteScore 360
+  non-pairing audit, isolated scenario events, and source->canonical->lineage
+  reconciliation with replay, writing an isolated JSON receipt (never overwriting
+  the historical ``simulated_history_readback.json``).
 """
 
 from __future__ import annotations
@@ -37,7 +32,9 @@ import sys
 import time
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,13 +42,50 @@ from typing import Any
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(REPO))
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 
 from apps.data_platform.config import DataPlaneConfig  # noqa: E402
-from apps.data_platform.contracts import ORDERS_BUSINESS_TIMEZONE, SourceKind  # noqa: E402
+from apps.data_platform.contracts import (  # noqa: E402
+    ORDERS_BUSINESS_TIMEZONE,
+    BackfillWindow,
+    ProjectionBatchResult,
+    QuarantineReason,
+    ReconciliationResult,
+    SourceEnvelope,
+    SourceKind,
+)
 from apps.data_platform.dlt_runtime import RawLoadResult  # noqa: E402
+from apps.data_platform.identifiers import (  # noqa: E402
+    brand_id_for_merchant,
+    snapshot_id_for_content,
+    store_id_for_place,
+    tenant_id_for_merchant,
+    transaction_id_for_source,
+)
+from apps.data_platform.mapping import (  # noqa: E402
+    MachineIdentity,
+    MappingLookup,
+    MerchantIdentity,
+    MissingMappingError,
+    SourceContractError,
+    StoreIdentity,
+    project_device,
+    project_merchant,
+    project_place,
+    project_transaction,
+)
 from apps.data_platform.pipeline import DataPlaneRunner  # noqa: E402
-from apps.data_platform.source import MongoSource  # noqa: E402
+from apps.data_platform.serialization import (  # noqa: E402
+    aggregate_checksum,
+    parse_datetime,
+    sha256_json,
+)
+from apps.data_platform.source import (  # noqa: E402
+    MongoSource,
+    envelope_for_document,
+    source_id_for_document,
+)
 from apps.data_platform.store import PsycopgCanonicalStore  # noqa: E402
 from models.model_ready.contracts import MODEL_SPECS, DataBounds  # noqa: E402
 from models.model_ready.storage import ModelReadyDataError, PostgresModelReadySource  # noqa: E402
@@ -68,7 +102,822 @@ GENERATOR_FILES = (
     "product_ops/data_platform/synthetic_source.py",
     "product_ops/data_platform/seed_sample_mongo.py",
 )
+EXPECTED_GENERATOR_SHA256: dict[str, str] = {
+    "product_ops/data_platform/synthetic_source.py": (
+        "86560e9419dcde011d2a0aeb5d4683bf4cd94f60ce25557661cdb86afae5a44d"
+    ),
+    "product_ops/data_platform/seed_sample_mongo.py": (
+        "3c374ffe55b1e7e8a9626035f80dd6d332d069a330a5d653f9da2e63bd8d0210"
+    ),
+}
+HISTORICAL_READBACK_PATH = Path(__file__).resolve().with_name("simulated_history_readback.json")
+SIMULATION_SCHEMA_VERSION = "odp.simulated_snapshot_manifest.v1"
+SIMULATED_LABEL = "SIMULATED"
+FORECAST_MERCHANT_ID = "ODP-DEMO-FONGNIAO-001"
+SITESCORE_MERCHANT_ID = "ODP-DEMO-SITESCORE-001"
+DEFAULT_SEED = 20261111
+DEFAULT_AS_OF = "2026-12-02T00:00:00+00:00"
+ALLOWED_SCENARIO_EVENT_TYPES = frozenset({"outage", "promotion", "construction", "lease"})
+SCENARIO_CONTAMINATION_KEYS = frozenset(
+    {"scenario_id", "fault_injection", "injected_event_type", "isolation_channel"}
+)
 REFERENCE_KINDS = (SourceKind.MERCHANT, SourceKind.PLACE, SourceKind.DEVICE)
+_OPENING_SOURCE_ID = "store_opening_authority"
+_OPENING_AUTHORITY_TYPE = "SIMULATED_ASSUMPTION"
+_QUERY_DATE_FIELDS: dict[SourceKind, tuple[str, ...]] = {
+    SourceKind.MERCHANT: ("createdAt", "updatedAt"),
+    SourceKind.PLACE: ("createdAt", "updatedAt"),
+    SourceKind.DEVICE: ("createdAt", "updatedAt"),
+    SourceKind.DEVICE_DAILY_STATISTICS: ("startDatetime", "endDatetime", "createdAt", "updatedAt"),
+    SourceKind.AI_REVENUE_STATS: ("date", "createdAt", "updatedAt"),
+    SourceKind.ORDERS: ("createdAt", "updatedAt"),
+    SourceKind.CAMPAIGN: ("startDatetime", "endDatetime", "createdAt", "updatedAt"),
+    SourceKind.PRODUCTS: ("createdAt", "updatedAt"),
+    SourceKind.PROMOTIONS: ("start", "end", "createdAt", "updatedAt"),
+    SourceKind.MEMBER: ("createdAt", "updatedAt"),
+    SourceKind.DEVICE_LOG: ("createdAt", "updatedAt"),
+}
+
+
+class SimulatedDataValidationError(ValueError):
+    """Fail-closed validation error for simulated data lineage, identity, or isolation."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+
+
+def _parse_as_of(value: datetime | str) -> datetime:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise SimulatedDataValidationError(
+                "INVALID_AS_OF", "as_of datetime must be timezone-aware"
+            )
+        return value.astimezone(UTC)
+    text = str(value).strip()
+    if not text:
+        raise SimulatedDataValidationError("INVALID_AS_OF", "as_of must not be empty")
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class SimulatedDatasetSpec:
+    """Shared deterministic configuration for SIMULATED Forecast and SiteScore datasets."""
+
+    profile_id: str
+    dataset_version: str
+    merchant_source_id: str
+    store_count: int
+    as_of: datetime
+    devices_per_store: int = 2
+    years_of_history: int = 3
+    order_history_days: int = 180
+    orders_per_store_per_day: int = 2
+    seed: int = DEFAULT_SEED
+    seed_commit: str = SEED_COMMIT
+    label: str = SIMULATED_LABEL
+    opening_start: date | None = None
+    opening_end: date | None = None
+    opening_baseline_count: int | None = None
+    order_days_after_opening: int | None = None
+    order_step_days: int = 1
+    site_driven_demand: bool = False
+    requires_extended_generator_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.label != SIMULATED_LABEL:
+            raise SimulatedDataValidationError(
+                "NON_SIMULATED_LABEL",
+                f"SimulatedDatasetSpec requires label={SIMULATED_LABEL!r}, got {self.label!r}",
+            )
+        for field_name in ("profile_id", "dataset_version", "merchant_source_id", "seed_commit"):
+            if not str(getattr(self, field_name) or "").strip():
+                raise SimulatedDataValidationError(
+                    "INVALID_DATASET_SPEC", f"{field_name} must be non-empty"
+                )
+        for count_name in (
+            "store_count",
+            "devices_per_store",
+            "years_of_history",
+            "order_history_days",
+            "orders_per_store_per_day",
+            "order_step_days",
+        ):
+            if int(getattr(self, count_name)) <= 0:
+                raise SimulatedDataValidationError(
+                    "INVALID_DATASET_SPEC", f"{count_name} must be positive"
+                )
+        if self.as_of.tzinfo is None:
+            raise SimulatedDataValidationError(
+                "INVALID_AS_OF", "as_of datetime must be timezone-aware"
+            )
+        object.__setattr__(self, "as_of", self.as_of.astimezone(UTC))
+        if (
+            self.opening_start is not None
+            and self.opening_end is not None
+            and self.opening_start > self.opening_end
+        ):
+            raise SimulatedDataValidationError(
+                "INVALID_DATASET_SPEC", "opening_start must not exceed opening_end"
+            )
+
+    @property
+    def tenant_id(self) -> uuid.UUID:
+        return tenant_id_for_merchant(self.merchant_source_id)
+
+    @property
+    def brand_id(self) -> uuid.UUID:
+        return brand_id_for_merchant(self.merchant_source_id)
+
+    def to_synthetic_config_kwargs(self) -> dict[str, Any]:
+        """Return exact kwargs accepted by the pinned 181f614275c2 SyntheticConfig."""
+        return {
+            "merchant_source_id": self.merchant_source_id,
+            "store_count": self.store_count,
+            "devices_per_store": self.devices_per_store,
+            "years_of_history": self.years_of_history,
+            "as_of": self.as_of,
+            "order_history_days": self.order_history_days,
+            "orders_per_store_per_day": self.orders_per_store_per_day,
+            "seed": self.seed,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "profile_id": self.profile_id,
+            "dataset_version": self.dataset_version,
+            "merchant_source_id": self.merchant_source_id,
+            "tenant_id": str(self.tenant_id),
+            "brand_id": str(self.brand_id),
+            "store_count": self.store_count,
+            "devices_per_store": self.devices_per_store,
+            "years_of_history": self.years_of_history,
+            "as_of": self.as_of.isoformat(),
+            "order_history_days": self.order_history_days,
+            "orders_per_store_per_day": self.orders_per_store_per_day,
+            "seed": self.seed,
+            "seed_commit": self.seed_commit,
+            "opening_start": self.opening_start.isoformat() if self.opening_start else None,
+            "opening_end": self.opening_end.isoformat() if self.opening_end else None,
+            "opening_baseline_count": self.opening_baseline_count,
+            "order_days_after_opening": self.order_days_after_opening,
+            "order_step_days": self.order_step_days,
+            "site_driven_demand": self.site_driven_demand,
+            "requires_extended_generator_ref": self.requires_extended_generator_ref,
+        }
+
+    def config_sha256(self) -> str:
+        return sha256_json(self.to_dict())
+
+
+def forecast_simulated_spec(
+    *,
+    as_of: datetime | str = DEFAULT_AS_OF,
+    store_count: int = 10,
+    order_history_days: int = 180,
+    seed: int = DEFAULT_SEED,
+    dataset_version: str = "sim-unified-v1",
+) -> SimulatedDatasetSpec:
+    """Build the canonical Forecast 10-store SIMULATED configuration."""
+    return SimulatedDatasetSpec(
+        profile_id="forecast_10_store_backfill",
+        dataset_version=dataset_version,
+        merchant_source_id=FORECAST_MERCHANT_ID,
+        store_count=store_count,
+        as_of=_parse_as_of(as_of),
+        devices_per_store=2,
+        years_of_history=3,
+        order_history_days=order_history_days,
+        orders_per_store_per_day=2,
+        seed=seed,
+    )
+
+
+def sitescore_1899_simulated_spec(
+    *,
+    as_of: datetime | str = "2026-10-14T00:00:00+00:00",
+    store_count: int = 360,
+    seed: int = DEFAULT_SEED,
+    dataset_version: str = "sim-unified-v1",
+) -> SimulatedDatasetSpec:
+    """Build the PR #1899 SiteScore 360-store SIMULATED configuration for identity/compat audit."""
+    return SimulatedDatasetSpec(
+        profile_id="sitescore_360_store_1899",
+        dataset_version=dataset_version,
+        merchant_source_id=SITESCORE_MERCHANT_ID,
+        store_count=store_count,
+        as_of=_parse_as_of(as_of),
+        devices_per_store=2,
+        years_of_history=3,
+        order_history_days=298,
+        orders_per_store_per_day=1,
+        seed=seed,
+        opening_start=date(2025, 12, 20),
+        opening_end=date(2026, 7, 15),
+        opening_baseline_count=280,
+        order_days_after_opening=90,
+        order_step_days=14,
+        site_driven_demand=True,
+        requires_extended_generator_ref="#1899@6d0e0d9f1",
+    )
+
+
+def expected_store_source_ids(merchant_source_id: str, store_count: int) -> list[str]:
+    """Return deterministic synthetic place source IDs emitted for a merchant."""
+    return [f"{merchant_source_id}-STORE-{index + 1:03d}" for index in range(store_count)]
+
+
+def build_store_inventory(
+    merchant_source_id: str,
+    place_source_ids: Sequence[str],
+) -> list[dict[str, str]]:
+    """Derive deterministic tenant and canonical store UUID inventory without forced pairing."""
+    tenant_id = str(tenant_id_for_merchant(merchant_source_id))
+    entries = [
+        {
+            "label": SIMULATED_LABEL,
+            "merchant_source_id": merchant_source_id,
+            "tenant_id": tenant_id,
+            "source_store_id": place_id,
+            "store_id": str(store_id_for_place(place_id)),
+        }
+        for place_id in sorted(set(place_source_ids))
+    ]
+    return entries
+
+
+def content_addressed_opening_snapshot_id(
+    merchant_source_id: str,
+    records: Sequence[dict[str, str]],
+) -> uuid.UUID:
+    """Derive #1899's order-independent content-addressed opening snapshot UUID."""
+    for row in records:
+        if not str(row.get("store_id") or "").strip():
+            raise SimulatedDataValidationError(
+                "INVALID_OPENING_RECORD", "opening record requires non-empty store_id"
+            )
+    ordered = sorted(records, key=lambda row: str(row["store_id"]))
+    payload = json.dumps(ordered, sort_keys=True).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening/{merchant_source_id}/{digest}"
+    )
+
+
+def validate_simulated_opening_records(
+    merchant_source_id: str,
+    records: Sequence[dict[str, str]],
+) -> dict[str, Any]:
+    """Validate simulated store-opening authority records and compute snapshot digest."""
+    expected_tenant = str(tenant_id_for_merchant(merchant_source_id))
+    seen_stores: set[str] = set()
+    for row in records:
+        if row.get("source_id") != _OPENING_SOURCE_ID:
+            raise SimulatedDataValidationError(
+                "UNAUTHORITATIVE_OPENING_SOURCE",
+                f"Expected opening source_id={_OPENING_SOURCE_ID!r}, got {row.get('source_id')!r}",
+            )
+        if row.get("authority_type") != _OPENING_AUTHORITY_TYPE:
+            raise SimulatedDataValidationError(
+                "NON_SIMULATED_OPENING_AUTHORITY",
+                f"Expected authority_type={_OPENING_AUTHORITY_TYPE!r}, got {row.get('authority_type')!r}",
+            )
+        if str(row.get("tenant_id")) != expected_tenant:
+            raise SimulatedDataValidationError(
+                "TENANT_OWNERSHIP_MISMATCH",
+                f"Opening record tenant {row.get('tenant_id')!r} != {expected_tenant!r}",
+            )
+        store_id = str(row.get("store_id") or "").strip()
+        if not store_id:
+            raise SimulatedDataValidationError(
+                "INVALID_OPENING_RECORD", "opening record store_id is required"
+            )
+        if store_id in seen_stores:
+            raise SimulatedDataValidationError(
+                "DUPLICATE_OPENING_STORE", f"Duplicate store_id in opening batch: {store_id}"
+            )
+        seen_stores.add(store_id)
+    ordered = sorted(records, key=lambda row: str(row["store_id"]))
+    payload = json.dumps(ordered, sort_keys=True).encode("utf-8")
+    snapshot_id = content_addressed_opening_snapshot_id(merchant_source_id, ordered)
+    return {
+        "label": SIMULATED_LABEL,
+        "merchant_source_id": merchant_source_id,
+        "tenant_id": expected_tenant,
+        "snapshot_id": str(snapshot_id),
+        "record_count": len(ordered),
+        "content_sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def compare_store_populations(
+    left_spec: SimulatedDatasetSpec,
+    left_place_ids: Sequence[str],
+    right_spec: SimulatedDatasetSpec,
+    right_place_ids: Sequence[str],
+    *,
+    allow_forced_pairing: bool = False,
+) -> dict[str, Any]:
+    """Compare two SIMULATED store populations and explain exact mappable vs non-mappable basis."""
+    if allow_forced_pairing:
+        raise SimulatedDataValidationError(
+            "FORCED_PAIRING_FORBIDDEN",
+            "Forced cross-population store pairing is strictly forbidden",
+        )
+    left_inv = build_store_inventory(left_spec.merchant_source_id, left_place_ids)
+    right_inv = build_store_inventory(right_spec.merchant_source_id, right_place_ids)
+
+    left_exact = {(row["tenant_id"], row["source_store_id"], row["store_id"]): row for row in left_inv}
+    right_exact = {(row["tenant_id"], row["source_store_id"], row["store_id"]): row for row in right_inv}
+
+    mappable_keys = sorted(set(left_exact) & set(right_exact))
+    mappable_stores = [left_exact[key] for key in mappable_keys]
+
+    left_by_source = {row["source_store_id"]: row for row in left_inv}
+    right_by_source = {row["source_store_id"]: row for row in right_inv}
+    left_by_canonical = {row["store_id"]: row for row in left_inv}
+    right_by_canonical = {row["store_id"]: row for row in right_inv}
+
+    conflicts: list[dict[str, str]] = []
+    for source_id in sorted(set(left_by_source) & set(right_by_source)):
+        if left_by_source[source_id]["tenant_id"] != right_by_source[source_id]["tenant_id"]:
+            conflicts.append(
+                {
+                    "conflict_type": "CROSS_TENANT_SAME_SOURCE_ID",
+                    "source_store_id": source_id,
+                    "left_tenant_id": left_by_source[source_id]["tenant_id"],
+                    "right_tenant_id": right_by_source[source_id]["tenant_id"],
+                }
+            )
+    for store_id in sorted(set(left_by_canonical) & set(right_by_canonical)):
+        if left_by_canonical[store_id]["tenant_id"] != right_by_canonical[store_id]["tenant_id"]:
+            conflicts.append(
+                {
+                    "conflict_type": "STORE_ID_TENANT_CONFLICT",
+                    "store_id": store_id,
+                    "left_tenant_id": left_by_canonical[store_id]["tenant_id"],
+                    "right_tenant_id": right_by_canonical[store_id]["tenant_id"],
+                }
+            )
+
+    non_mappable_reasons: list[str] = []
+    if left_spec.tenant_id != right_spec.tenant_id:
+        non_mappable_reasons.append("DIFFERENT_TENANT_IDENTITY")
+    if not mappable_stores:
+        non_mappable_reasons.append("DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS")
+    if (
+        left_spec.as_of != right_spec.as_of
+        or left_spec.site_driven_demand != right_spec.site_driven_demand
+        or left_spec.opening_baseline_count != right_spec.opening_baseline_count
+        or left_spec.order_step_days != right_spec.order_step_days
+        or left_spec.requires_extended_generator_ref != right_spec.requires_extended_generator_ref
+    ):
+        non_mappable_reasons.append("DIFFERENT_AS_OF_AND_GENERATION_LAYOUT")
+    if (left_spec.opening_baseline_count is not None) != (
+        right_spec.opening_baseline_count is not None
+    ):
+        non_mappable_reasons.append("NO_SHARED_OPENING_SNAPSHOT")
+
+    return {
+        "label": SIMULATED_LABEL,
+        "forced_pairing_forbidden": True,
+        "left": {
+            "profile_id": left_spec.profile_id,
+            "merchant_source_id": left_spec.merchant_source_id,
+            "tenant_id": str(left_spec.tenant_id),
+            "store_count": len(left_inv),
+            "as_of": left_spec.as_of.isoformat(),
+        },
+        "right": {
+            "profile_id": right_spec.profile_id,
+            "merchant_source_id": right_spec.merchant_source_id,
+            "tenant_id": str(right_spec.tenant_id),
+            "store_count": len(right_inv),
+            "as_of": right_spec.as_of.isoformat(),
+            "requires_extended_generator_ref": right_spec.requires_extended_generator_ref,
+        },
+        "mappable_stores": mappable_stores,
+        "mappable_count": len(mappable_stores),
+        "unmappable_left_count": len(left_inv) - len(mappable_stores),
+        "unmappable_right_count": len(right_inv) - len(mappable_stores),
+        "identity_conflicts": conflicts,
+        "has_identity_conflict": bool(conflicts),
+        "mappable_basis": (
+            ["EXACT_TENANT_SOURCE_AND_CANONICAL_STORE_MATCH"] if mappable_stores else []
+        ),
+        "non_mappable_reasons": non_mappable_reasons,
+    }
+
+
+@dataclass(frozen=True)
+class SimulatedScenarioEvent:
+    """Replayable fault-injection or business scenario event isolated from orders."""
+
+    scenario_id: str
+    event_id: str
+    event_type: str
+    tenant_id: str
+    store_id: str
+    effective_from: datetime
+    effective_until: datetime
+    injected_at: datetime
+    expected_observations: dict[str, Any]
+    label: str = SIMULATED_LABEL
+    isolation_channel: str = "scenario_injection"
+
+    def __post_init__(self) -> None:
+        if self.label != SIMULATED_LABEL:
+            raise SimulatedDataValidationError(
+                "NON_SIMULATED_LABEL",
+                f"Scenario event must carry label={SIMULATED_LABEL!r}, got {self.label!r}",
+            )
+        if self.isolation_channel != "scenario_injection":
+            raise SimulatedDataValidationError(
+                "INVALID_SCENARIO_EVENT",
+                "Scenario event must stay on isolation_channel='scenario_injection'",
+            )
+        if self.event_type not in ALLOWED_SCENARIO_EVENT_TYPES:
+            raise SimulatedDataValidationError(
+                "INVALID_SCENARIO_EVENT",
+                f"Unsupported scenario event_type={self.event_type!r}",
+            )
+        for field_name in ("scenario_id", "event_id", "tenant_id", "store_id"):
+            if not str(getattr(self, field_name) or "").strip():
+                raise SimulatedDataValidationError(
+                    "INVALID_SCENARIO_EVENT", f"{field_name} is required"
+                )
+        if not isinstance(self.expected_observations, dict) or not self.expected_observations:
+            raise SimulatedDataValidationError(
+                "INVALID_SCENARIO_EVENT",
+                "expected_observations must be a non-empty mapping",
+            )
+        for dt_name in ("effective_from", "effective_until", "injected_at"):
+            dt_value = getattr(self, dt_name)
+            if not isinstance(dt_value, datetime) or dt_value.tzinfo is None:
+                raise SimulatedDataValidationError(
+                    "INVALID_SCENARIO_EVENT",
+                    f"{dt_name} must be a timezone-aware datetime",
+                )
+            object.__setattr__(self, dt_name, dt_value.astimezone(UTC))
+        if self.effective_until <= self.effective_from:
+            raise SimulatedDataValidationError(
+                "INVALID_SCENARIO_EVENT", "effective_until must be after effective_from"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "isolation_channel": self.isolation_channel,
+            "scenario_id": self.scenario_id,
+            "event_id": self.event_id,
+            "event_type": self.event_type,
+            "tenant_id": self.tenant_id,
+            "store_id": self.store_id,
+            "effective_from": self.effective_from.isoformat(),
+            "effective_until": self.effective_until.isoformat(),
+            "injected_at": self.injected_at.isoformat(),
+            "expected_observations": self.expected_observations,
+        }
+
+    def content_sha256(self) -> str:
+        return sha256_json(self.to_dict())
+
+    def source_snapshot_id(self) -> str:
+        return str(
+            snapshot_id_for_content(
+                "scenario_event",
+                f"{self.scenario_id}:{self.event_id}",
+                self.content_sha256(),
+            )
+        )
+
+
+def default_simulated_scenario_events(
+    spec: SimulatedDatasetSpec,
+    place_source_ids: Sequence[str],
+) -> list[SimulatedScenarioEvent]:
+    """Build deterministic replayable outage, promotion, construction, and lease events."""
+    ordered_places = sorted(set(place_source_ids))
+    if not ordered_places:
+        raise SimulatedDataValidationError(
+            "INVALID_SCENARIO_EVENT", "At least one place_source_id is required for scenario events"
+        )
+    tenant = str(spec.tenant_id)
+    as_of = spec.as_of
+    templates = (
+        (
+            "SCN-OUTAGE-001",
+            "EVT-OUTAGE-001",
+            "outage",
+            as_of - timedelta(days=45),
+            as_of - timedelta(days=44),
+            {
+                "zero_revenue_reason": "DEVICE_OUTAGE",
+                "affected_device_index": 0,
+                "excluded_from_normal_baseline": True,
+            },
+        ),
+        (
+            "SCN-PROMO-001",
+            "EVT-PROMO-001",
+            "promotion",
+            as_of - timedelta(days=30),
+            as_of - timedelta(days=16),
+            {
+                "discount_percentage": 20,
+                "expected_uplift_direction": "positive",
+                "confounder_tag": "promotion",
+            },
+        ),
+        (
+            "SCN-CONSTRUCTION-001",
+            "EVT-CONSTRUCTION-001",
+            "construction",
+            as_of - timedelta(days=20),
+            as_of - timedelta(days=5),
+            {
+                "access_restriction": "road_lane_closure",
+                "expected_footfall_impact": "negative",
+                "confounder_tag": "construction",
+            },
+        ),
+        (
+            "SCN-LEASE-001",
+            "EVT-LEASE-001",
+            "lease",
+            as_of - timedelta(days=10),
+            as_of - timedelta(days=1),
+            {
+                "lease_action": "renewal_notice_window",
+                "constraint_scope": "netplan_multiperiod",
+                "simulated_only": True,
+            },
+        ),
+    )
+    events: list[SimulatedScenarioEvent] = []
+    for idx, (scn_id, evt_id, evt_type, eff_from, eff_until, expected) in enumerate(templates):
+        place_id = ordered_places[idx % len(ordered_places)]
+        events.append(
+            SimulatedScenarioEvent(
+                scenario_id=scn_id,
+                event_id=evt_id,
+                event_type=evt_type,
+                tenant_id=tenant,
+                store_id=str(store_id_for_place(place_id)),
+                effective_from=eff_from,
+                effective_until=eff_until,
+                injected_at=eff_from,
+                expected_observations=expected,
+            )
+        )
+    return events
+
+
+def filter_point_in_time_events(
+    events: Sequence[SimulatedScenarioEvent],
+    as_of: datetime,
+) -> tuple[list[SimulatedScenarioEvent], list[dict[str, Any]]]:
+    """Exclude scenario events injected or taking effect after ``as_of``."""
+    cutoff = _parse_as_of(as_of)
+    admitted: list[SimulatedScenarioEvent] = []
+    excluded: list[dict[str, Any]] = []
+    for event in events:
+        if event.injected_at > cutoff or event.effective_from > cutoff:
+            excluded.append(
+                {
+                    "scenario_id": event.scenario_id,
+                    "event_id": event.event_id,
+                    "reason": "FUTURE_INFORMATION_EXCLUDED",
+                    "injected_at": event.injected_at.isoformat(),
+                    "effective_from": event.effective_from.isoformat(),
+                    "as_of": cutoff.isoformat(),
+                }
+            )
+            continue
+        admitted.append(event)
+    return admitted, excluded
+
+
+def validate_and_separate_scenario_events(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    events: Sequence[SimulatedScenarioEvent],
+    *,
+    allow_future_events: bool = False,
+) -> dict[str, Any]:
+    """Ensure scenario events remain isolated from operational transactions and replay deterministically."""
+    orders = documents_by_kind.get(SourceKind.ORDERS, [])
+    order_ids: set[str] = set()
+    for doc in orders:
+        contaminated = sorted(SCENARIO_CONTAMINATION_KEYS & set(doc.keys()))
+        if contaminated:
+            raise SimulatedDataValidationError(
+                "SCENARIO_CONTAMINATION_IN_ORDERS",
+                f"Operational order {doc.get('_id')!r} carries scenario keys {contaminated}",
+            )
+        for key in ("_id", "id", "orderId"):
+            value = str(doc.get(key) or "").strip()
+            if value:
+                order_ids.add(value)
+
+    expected_tenant = str(spec.tenant_id)
+    valid_store_ids = {
+        str(store_id_for_place(source_id_for_document(SourceKind.PLACE, doc)))
+        for doc in documents_by_kind.get(SourceKind.PLACE, [])
+    }
+
+    seen_keys: set[tuple[str, str]] = set()
+    serialized_events: list[dict[str, Any]] = []
+    ordered_events = sorted(events, key=lambda evt: (evt.scenario_id, evt.event_id))
+    for event in ordered_events:
+        key = (event.scenario_id, event.event_id)
+        if key in seen_keys:
+            raise SimulatedDataValidationError(
+                "DUPLICATE_SCENARIO_EVENT", f"Duplicate scenario event key: {key}"
+            )
+        seen_keys.add(key)
+        if event.event_id in order_ids:
+            raise SimulatedDataValidationError(
+                "SCENARIO_ORDER_ID_COLLISION",
+                f"Scenario event_id {event.event_id!r} collides with operational order ID",
+            )
+        if event.tenant_id != expected_tenant or (
+            valid_store_ids and event.store_id not in valid_store_ids
+        ):
+            raise SimulatedDataValidationError(
+                "SCENARIO_TENANT_OR_STORE_MISMATCH",
+                f"Scenario event {event.event_id!r} does not belong to {expected_tenant!r}",
+            )
+        if not allow_future_events and (
+            event.injected_at > spec.as_of or event.effective_from > spec.as_of
+        ):
+            raise SimulatedDataValidationError(
+                "FUTURE_INFORMATION_LEAKAGE",
+                f"Scenario event {event.event_id!r} crosses as_of={spec.as_of.isoformat()}",
+            )
+        payload = event.to_dict()
+        payload["content_sha256"] = event.content_sha256()
+        payload["source_snapshot_id"] = event.source_snapshot_id()
+        serialized_events.append(payload)
+
+    return {
+        "label": SIMULATED_LABEL,
+        "isolation_channel": "scenario_injection",
+        "excluded_from_operational_transactions": True,
+        "event_count": len(serialized_events),
+        "event_types_present": sorted({evt["event_type"] for evt in serialized_events}),
+        "scenario_content_sha256": sha256_json(serialized_events),
+        "events": serialized_events,
+    }
+
+
+def _operational_document_timestamps(
+    kind: SourceKind,
+    doc: dict[str, Any],
+) -> list[tuple[str, datetime]]:
+    # AI_REVENUE_STATS carries forward forecast target ``date``; check issuance metadata only.
+    if kind is SourceKind.AI_REVENUE_STATS:
+        fields = ("createdAt", "updatedAt")
+    else:
+        fields = _QUERY_DATE_FIELDS.get(kind, ("createdAt", "updatedAt"))
+    timestamps: list[tuple[str, datetime]] = []
+    for field_name in fields:
+        raw = doc.get(field_name)
+        if raw is not None and raw != "":
+            timestamps.append((field_name, parse_datetime(raw, field_name=f"{kind.value}.{field_name}")))
+    return timestamps
+
+
+def filter_point_in_time_documents(
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    as_of: datetime,
+) -> tuple[dict[SourceKind, list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Exclude documents whose operational timestamps exceed ``as_of``."""
+    cutoff = _parse_as_of(as_of)
+    admitted: dict[SourceKind, list[dict[str, Any]]] = {}
+    excluded: list[dict[str, Any]] = []
+    for kind, docs in documents_by_kind.items():
+        kept: list[dict[str, Any]] = []
+        for doc in docs:
+            future_fields = [
+                (name, dt.isoformat())
+                for name, dt in _operational_document_timestamps(kind, doc)
+                if dt > cutoff
+            ]
+            if future_fields:
+                excluded.append(
+                    {
+                        "source_kind": kind.value,
+                        "source_id": source_id_for_document(kind, doc),
+                        "reason": "FUTURE_INFORMATION_EXCLUDED",
+                        "fields": dict(future_fields),
+                        "as_of": cutoff.isoformat(),
+                    }
+                )
+                continue
+            kept.append(doc)
+        if kept:
+            admitted[kind] = kept
+    return admitted, excluded
+
+
+def validate_no_future_leakage(
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    as_of: datetime,
+) -> None:
+    """Fail closed if any operational document contains timestamps after ``as_of``."""
+    _, excluded = filter_point_in_time_documents(documents_by_kind, as_of)
+    if excluded:
+        sample = excluded[0]
+        raise SimulatedDataValidationError(
+            "FUTURE_INFORMATION_LEAKAGE",
+            f"Found {len(excluded)} future-dated operational documents beyond {as_of.isoformat()} "
+            f"(first: {sample['source_kind']}:{sample['source_id']})",
+        )
+
+
+def _extract_ref(value: Any) -> str:
+    if isinstance(value, dict):
+        return str(value.get("_id") or value.get("id") or "").strip()
+    return str(value or "").strip()
+
+
+def validate_source_identities(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Validate unique source IDs, canonical transaction IDs, and single-tenant ownership."""
+    per_kind_counts: dict[str, int] = {}
+    place_ids: set[str] = set()
+    device_ids: set[str] = set()
+
+    for kind, docs in documents_by_kind.items():
+        seen_source_ids: set[str] = set()
+        for doc in docs:
+            sid = source_id_for_document(kind, doc)
+            if sid in seen_source_ids:
+                raise SimulatedDataValidationError(
+                    "DUPLICATE_SOURCE_ID",
+                    f"Duplicate source_id {sid!r} in collection {kind.value}",
+                )
+            seen_source_ids.add(sid)
+            if kind is SourceKind.MERCHANT:
+                if sid != spec.merchant_source_id:
+                    raise SimulatedDataValidationError(
+                        "TENANT_OWNERSHIP_MISMATCH",
+                        f"Merchant {sid!r} != expected {spec.merchant_source_id!r}",
+                    )
+            else:
+                merchant_ref = _extract_ref(doc.get("merchant") or doc.get("merchantId"))
+                if merchant_ref != spec.merchant_source_id:
+                    raise SimulatedDataValidationError(
+                        "TENANT_OWNERSHIP_MISMATCH",
+                        f"{kind.value} {sid!r} references merchant {merchant_ref!r} != {spec.merchant_source_id!r}",
+                    )
+            if kind is SourceKind.PLACE:
+                place_ids.add(sid)
+            elif kind is SourceKind.DEVICE:
+                device_ids.add(sid)
+        per_kind_counts[kind.value] = len(docs)
+
+    seen_tx_ids: set[str] = set()
+    for order in documents_by_kind.get(SourceKind.ORDERS, []):
+        order_key = str(order.get("orderId") or order.get("transactionId") or order.get("_id") or "").strip()
+        tx_uuid = str(transaction_id_for_source(order_key))
+        if tx_uuid in seen_tx_ids:
+            raise SimulatedDataValidationError(
+                "DUPLICATE_TRANSACTION_ID",
+                f"Duplicate canonical transaction UUID {tx_uuid} for order {order_key!r}",
+            )
+        seen_tx_ids.add(tx_uuid)
+        place_ref = _extract_ref(order.get("place"))
+        if place_ids and place_ref not in place_ids:
+            raise SimulatedDataValidationError(
+                "TENANT_OWNERSHIP_MISMATCH",
+                f"Order {order_key!r} references unknown place {place_ref!r}",
+            )
+
+    for device in documents_by_kind.get(SourceKind.DEVICE, []):
+        place_ref = _extract_ref(device.get("place"))
+        if place_ids and place_ref not in place_ids:
+            raise SimulatedDataValidationError(
+                "TENANT_OWNERSHIP_MISMATCH",
+                f"Device {source_id_for_document(SourceKind.DEVICE, device)!r} references unknown place {place_ref!r}",
+            )
+
+    return {
+        "label": SIMULATED_LABEL,
+        "tenant_id": str(spec.tenant_id),
+        "merchant_source_id": spec.merchant_source_id,
+        "store_count": len(place_ids),
+        "device_count": len(device_ids),
+        "distinct_transactions": len(seen_tx_ids),
+        "per_kind_counts": dict(sorted(per_kind_counts.items())),
+    }
 
 
 def _git(*args: str) -> str:
@@ -76,20 +925,44 @@ def _git(*args: str) -> str:
 
 
 def _load_generator(scratch: Path) -> tuple[Any, Any, dict[str, str]]:
+    scratch.mkdir(parents=True, exist_ok=True)
     digests: dict[str, str] = {}
-    modules = {}
+    modules: dict[str, Any] = {}
     for relative in GENERATOR_FILES:
-        text = _git("show", f"{SEED_COMMIT}:{relative}")
+        try:
+            text = _git("show", f"{SEED_COMMIT}:{relative}")
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"Unable to load pinned generator file {relative!r} at {SEED_COMMIT}; "
+                "ensure pinned seed commit history is fetched locally."
+            ) from exc
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        expected = EXPECTED_GENERATOR_SHA256[relative]
+        if digest != expected:
+            raise ValueError(
+                f"Pinned generator sha256 mismatch for {relative}: expected {expected}, got {digest}"
+            )
         target = scratch / Path(relative).name
         target.write_text(text, encoding="utf-8")
-        digests[relative] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        digests[relative] = digest
         name = "product_ops.data_platform." + target.stem
         spec = importlib.util.spec_from_file_location(name, target)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not create module spec for {target}")
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         spec.loader.exec_module(module)
         modules[target.stem] = module
     return modules["synthetic_source"], modules["seed_sample_mongo"], digests
+
+
+def _coerce_query_dates(kind: SourceKind, document: dict[str, Any]) -> dict[str, Any]:
+    out = dict(document)
+    for field_name in _QUERY_DATE_FIELDS.get(kind, ()):
+        value = out.get(field_name)
+        if isinstance(value, str) and value.strip():
+            out[field_name] = parse_datetime(value, field_name=f"{kind.value}.{field_name}")
+    return out
 
 
 class _Collection:
@@ -174,6 +1047,570 @@ class _Client:
         return rows[0] if rows else None
 
 
+class _StrictLineageCanonicalStore(MappingLookup):
+    """In-memory canonical store enforcing PsycopgCanonicalStore lineage and tenant invariants."""
+
+    def __init__(self) -> None:
+        self.merchants: dict[str, MerchantIdentity] = {}
+        self.places: dict[str, StoreIdentity] = {}
+        self.devices: dict[str, MachineIdentity] = {}
+        self.transactions: dict[uuid.UUID, dict[str, Any]] = {}
+        self.raw_loaded: dict[str, list[tuple[str, str]]] = {}
+        self.checkpoints: dict[tuple[SourceKind, str], str] = {}
+        self.run_valid: dict[str, list[str]] = {}
+        self.run_quarantine: dict[str, dict[str, str]] = {}
+        self.lineage_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.canonical_owners: dict[tuple[str, str], uuid.UUID] = {}
+        self.completed_runs: list[str] = []
+
+    def require_merchant(self, source_merchant_id: str) -> MerchantIdentity:
+        try:
+            return self.merchants[source_merchant_id]
+        except KeyError as exc:
+            raise MissingMappingError(
+                QuarantineReason.MISSING_MERCHANT_MAPPING,
+                f"Missing merchant mapping for {source_merchant_id}",
+            ) from exc
+
+    def require_place(self, source_place_id: str) -> StoreIdentity:
+        try:
+            return self.places[source_place_id]
+        except KeyError as exc:
+            raise MissingMappingError(
+                QuarantineReason.MISSING_PLACE_MAPPING,
+                f"Missing place mapping for {source_place_id}",
+            ) from exc
+
+    def require_device(self, source_device_id: str) -> MachineIdentity:
+        try:
+            return self.devices[source_device_id]
+        except KeyError as exc:
+            raise MissingMappingError(
+                QuarantineReason.MISSING_DEVICE_MAPPING,
+                f"Missing device mapping for {source_device_id}",
+            ) from exc
+
+    def install(self) -> None:
+        return None
+
+    def load_raw(self, kind: SourceKind, envelopes: Sequence[SourceEnvelope]) -> RawLoadResult:
+        for env in envelopes:
+            self.raw_loaded.setdefault(env.run_id, []).append(
+                (env.source_snapshot_id, env.content_sha256)
+            )
+        return RawLoadResult(kind, len(envelopes), ("strict-memory-raw",))
+
+    def begin_run(
+        self,
+        run_id: str,
+        source_kind: SourceKind,
+        partition_key: str,
+        resumed_from: str | None,
+        started_at: datetime,
+        *,
+        window: BackfillWindow | None = None,
+    ) -> None:
+        del source_kind, partition_key, resumed_from, started_at, window
+        self.run_valid[run_id] = []
+        self.run_quarantine[run_id] = {}
+
+    def _record_lineage(
+        self,
+        envelope: SourceEnvelope,
+        tenant_id: uuid.UUID,
+        canonical_table: str,
+        canonical_id: uuid.UUID,
+    ) -> None:
+        owner_key = (canonical_table, str(canonical_id))
+        prior_owner = self.canonical_owners.get(owner_key)
+        if prior_owner is not None and prior_owner != tenant_id:
+            raise ValueError(
+                f"Canonical identity conflict across tenants for {canonical_table}:{canonical_id}"
+            )
+        self.canonical_owners[owner_key] = tenant_id
+
+        lineage_key = (envelope.source_snapshot_id, canonical_table, str(canonical_id))
+        existing = self.lineage_by_key.get(lineage_key)
+        if existing is not None:
+            if (
+                existing["source_kind"] != envelope.source_kind.value
+                or existing["source_id"] != envelope.source_id
+                or existing["content_sha256"] != envelope.content_sha256
+                or existing["tenant_id"] != str(tenant_id)
+            ):
+                raise ValueError(
+                    f"Lineage snapshot conflict for {envelope.source_snapshot_id}"
+                )
+            return
+        self.lineage_by_key[lineage_key] = {
+            "source_snapshot_id": envelope.source_snapshot_id,
+            "source_kind": envelope.source_kind.value,
+            "source_id": envelope.source_id,
+            "content_sha256": envelope.content_sha256,
+            "tenant_id": str(tenant_id),
+            "canonical_table": canonical_table,
+            "canonical_id": str(canonical_id),
+            "run_id": envelope.run_id,
+        }
+
+    def apply_batch(
+        self,
+        source_kind: SourceKind,
+        envelopes: Sequence[SourceEnvelope],
+        *,
+        partition_key: str,
+    ) -> ProjectionBatchResult:
+        del partition_key
+        valid: list[str] = []
+        reasons: dict[str, int] = {}
+        for envelope in envelopes:
+            try:
+                if source_kind is SourceKind.MERCHANT:
+                    proj = project_merchant(envelope)
+                    self.merchants[proj.source_id] = MerchantIdentity(
+                        proj.source_id, proj.tenant_id, proj.brand_id
+                    )
+                    self._record_lineage(envelope, proj.tenant_id, "core.tenants", proj.tenant_id)
+                elif source_kind is SourceKind.PLACE:
+                    proj = project_place(envelope, self)
+                    self.places[proj.source_id] = StoreIdentity(
+                        proj.source_id,
+                        proj.source_merchant_id,
+                        proj.tenant_id,
+                        proj.brand_id,
+                        proj.store_id,
+                    )
+                    self._record_lineage(envelope, proj.tenant_id, "core.stores", proj.store_id)
+                elif source_kind is SourceKind.DEVICE:
+                    proj = project_device(envelope, self)
+                    self.devices[proj.source_id] = MachineIdentity(
+                        proj.source_id, proj.tenant_id, proj.store_id, proj.machine_id
+                    )
+                    self._record_lineage(envelope, proj.tenant_id, "core.machines", proj.machine_id)
+                elif source_kind is SourceKind.ORDERS:
+                    proj = project_transaction(envelope, self)
+                    self._record_lineage(
+                        envelope, proj.tenant_id, "core.transactions", proj.transaction_id
+                    )
+                    self.transactions[proj.transaction_id] = {
+                        "tenant_id": str(proj.tenant_id),
+                        "store_id": str(proj.store_id),
+                        "source_id": proj.source_id,
+                        "status": proj.transaction_status,
+                        "gross_amount": str(proj.gross_amount),
+                    }
+                else:
+                    raise AssertionError(f"Unsupported source kind in reconciler: {source_kind}")
+            except SourceContractError as exc:
+                reason = exc.reason_code.value
+                reasons[reason] = reasons.get(reason, 0) + 1
+                self.run_quarantine[envelope.run_id][envelope.source_snapshot_id] = reason
+                continue
+            checksum = f"{envelope.source_snapshot_id}:{envelope.content_sha256}"
+            valid.append(checksum)
+            self.run_valid[envelope.run_id].append(checksum)
+        return ProjectionBatchResult(tuple(valid), reasons)
+
+    def get_checkpoint(
+        self,
+        source_kind: SourceKind,
+        partition_key: str,
+        *,
+        window: BackfillWindow | None = None,
+    ) -> str | None:
+        del window
+        return self.checkpoints.get((source_kind, partition_key))
+
+    def record_checkpoint(
+        self,
+        source_kind: SourceKind,
+        partition_key: str,
+        envelope: SourceEnvelope,
+        processed_count: int,
+    ) -> None:
+        del processed_count
+        self.checkpoints[(source_kind, partition_key)] = str(envelope.source_document["_id"])
+
+    def reconcile(
+        self,
+        run_id: str,
+        source_kind: SourceKind,
+        source_count: int,
+        source_checksum: str,
+        valid_checksum: str,
+    ) -> ReconciliationResult:
+        raw_rows = self.raw_loaded.get(run_id, [])
+        quarantined = self.run_quarantine.get(run_id, {})
+        matched_checksums: list[str] = []
+        for snap_id, content_sha in raw_rows:
+            if snap_id in quarantined:
+                continue
+            has_lineage = any(
+                row["source_snapshot_id"] == snap_id
+                and row["source_kind"] == source_kind.value
+                and row["content_sha256"] == content_sha
+                for row in self.lineage_by_key.values()
+            )
+            if has_lineage:
+                matched_checksums.append(f"{snap_id}:{content_sha}")
+
+        raw_checksum = aggregate_checksum([f"{snap}:{sha}" for snap, sha in raw_rows])
+        canonical_checksum = aggregate_checksum(matched_checksums)
+        reason_counts: dict[str, int] = {}
+        for reason in quarantined.values():
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        return ReconciliationResult(
+            source_total=source_count,
+            valid_loaded=len(self.run_valid.get(run_id, [])),
+            quarantined_count=len(quarantined),
+            raw_count=len(raw_rows),
+            canonical_count=len(matched_checksums),
+            source_checksum=source_checksum,
+            raw_checksum=raw_checksum,
+            valid_checksum=valid_checksum,
+            canonical_checksum=canonical_checksum,
+            quarantine_reason_counts=reason_counts,
+        )
+
+    def complete_run(self, run_id: str, **_: Any) -> None:
+        self.completed_runs.append(run_id)
+
+    def fail_run(self, *_: Any, **__: Any) -> None:
+        return None
+
+
+def _run_backfill_pass(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    store: _StrictLineageCanonicalStore,
+    *,
+    resume: bool,
+) -> dict[str, Any]:
+    config = DataPlaneConfig(
+        mongo_uri="mongodb+srv://simulated@approved.example/fongniao_prod",
+        postgres_dsn="postgresql://simulated@sql.example/oday",
+        batch_size=5000,
+        max_records_per_run=250_000,
+    )
+    coerced = {
+        kind: [_coerce_query_dates(kind, doc) for doc in documents_by_kind.get(kind, [])]
+        for kind in (*REFERENCE_KINDS, SourceKind.ORDERS)
+    }
+    database = _Database({kind.value: _Collection(docs) for kind, docs in coerced.items()})
+    runner = DataPlaneRunner(
+        config,
+        source=MongoSource(config, database=database),
+        raw_loader=SimpleNamespace(load=store.load_raw),
+        canonical_store=store,
+    )
+
+    ref_window = BackfillWindow(
+        spec.as_of - timedelta(days=1),
+        spec.as_of,
+        f"{(spec.as_of - timedelta(days=1)).date().isoformat()}__{spec.as_of.date().isoformat()}",
+    )
+    for kind in REFERENCE_KINDS:
+        if coerced[kind]:
+            summary = runner.run_partition(kind, ref_window, resume=resume)
+            if summary.status != "SUCCEEDED":
+                raise SimulatedDataValidationError(
+                    "RECONCILIATION_FAILED", f"Reference run failed for {kind.value}"
+                )
+
+    orders = coerced[SourceKind.ORDERS]
+    order_summaries = []
+    if orders:
+        order_days = sorted({_taipei_day(o["createdAt"]) for o in orders})
+        cursor_day = order_days[0]
+        last_day = order_days[-1] + timedelta(days=1)
+        while cursor_day <= last_day:
+            summary = runner.run_partition(
+                SourceKind.ORDERS,
+                BackfillWindow.for_orders_business_day(cursor_day),
+                resume=resume,
+            )
+            order_summaries.append(summary)
+            cursor_day += timedelta(days=1)
+
+    return {
+        "order_runs_count": len(order_summaries),
+        "order_statuses": dict(Counter(s.status for s in order_summaries)),
+        "processed_total": sum(s.processed_count for s in order_summaries),
+        "quarantined_count": sum(s.reconciliation.quarantined_count for s in order_summaries),
+        "quarantine_reason_counts": dict(
+            sum(
+                (Counter(s.reconciliation.quarantine_reason_counts) for s in order_summaries),
+                Counter(),
+            )
+        ),
+        "order_checksums": [
+            (s.partition_key, s.reconciliation.source_checksum, s.reconciliation.canonical_checksum)
+            for s in order_summaries
+        ],
+    }
+
+
+def reconcile_simulated_dataset(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    *,
+    replay: bool = True,
+    extra_order_documents: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Run source->canonical->lineage reconciliation via real DataPlaneRunner + MongoSource."""
+    orders = list(documents_by_kind.get(SourceKind.ORDERS, []))
+    if extra_order_documents:
+        orders.extend(extra_order_documents)
+    effective_docs = {**documents_by_kind, SourceKind.ORDERS: orders}
+
+    store = _StrictLineageCanonicalStore()
+    first = _run_backfill_pass(spec, effective_docs, store, resume=True)
+
+    order_lineage = [
+        row
+        for row in store.lineage_by_key.values()
+        if row["source_kind"] == SourceKind.ORDERS.value
+    ]
+    tx_count_before = len(store.transactions)
+    lineage_before = {k: dict(v) for k, v in store.lineage_by_key.items()}
+
+    replay_verified = False
+    replay_checksums_equal = False
+    if replay:
+        second = _run_backfill_pass(spec, effective_docs, store, resume=False)
+        replay_checksums_equal = first["order_checksums"] == second["order_checksums"]
+        replay_verified = (
+            replay_checksums_equal
+            and len(store.transactions) == tx_count_before
+            and store.lineage_by_key == lineage_before
+        )
+
+    cross_day = sum(
+        1
+        for o in orders
+        if _taipei_day(parse_datetime(o["createdAt"], field_name="orders.createdAt"))
+        != _taipei_day(parse_datetime(o["updatedAt"], field_name="orders.updatedAt"))
+    )
+    distinct_sources = len({row["source_id"] for row in order_lineage})
+    every_order_landed_once = (
+        len(orders) == len(store.transactions) == len(order_lineage) == distinct_sources
+        and first["quarantined_count"] == 0
+    )
+    reconciled = (
+        not orders or set(first["order_statuses"]) == {"SUCCEEDED"}
+    ) and (not replay or replay_verified)
+
+    return {
+        "label": SIMULATED_LABEL,
+        "source_orders": len(orders),
+        "canonical_transactions": len(store.transactions),
+        "order_lineage_rows": len(order_lineage),
+        "order_lineage_distinct_sources": distinct_sources,
+        "order_lineage_owner_runs": len({row["run_id"] for row in order_lineage}),
+        "cross_taipei_midnight_orders": cross_day,
+        "every_order_landed_once": every_order_landed_once,
+        "reconciled": reconciled,
+        "replay_verified": replay_verified,
+        "replay_checksums_equal": replay_checksums_equal,
+        "order_runs_count": first["order_runs_count"],
+        "processed_total": first["processed_total"],
+        "quarantined_count": first["quarantined_count"],
+        "quarantine_reason_counts": first["quarantine_reason_counts"],
+    }
+
+
+def build_simulated_snapshot_manifest(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    *,
+    generator_digests: dict[str, str] | None = None,
+    scenario_events: Sequence[SimulatedScenarioEvent] = (),
+    comparison_target_spec: SimulatedDatasetSpec | None = None,
+    comparison_target_place_ids: Sequence[str] | None = None,
+    filter_future: bool = False,
+) -> dict[str, Any]:
+    """Build deterministic SIMULATED manifest with content hashes, store inventory, and scenarios."""
+    if filter_future:
+        effective_docs, excluded_docs = filter_point_in_time_documents(documents_by_kind, spec.as_of)
+        effective_events, excluded_events = filter_point_in_time_events(scenario_events, spec.as_of)
+    else:
+        validate_no_future_leakage(documents_by_kind, spec.as_of)
+        effective_docs = documents_by_kind
+        effective_events = list(scenario_events)
+        excluded_docs = []
+        excluded_events = []
+
+    identity_summary = validate_source_identities(spec, effective_docs)
+    scenario_summary = validate_and_separate_scenario_events(
+        spec,
+        effective_docs,
+        effective_events,
+        allow_future_events=False,
+    )
+
+    run_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"odp-sim-manifest/{spec.config_sha256()}"))
+    per_kind_sha256: dict[str, str] = {}
+    per_kind_snapshot_ids: dict[str, list[str]] = {}
+    for kind in sorted(effective_docs, key=lambda k: k.value):
+        envelopes = [
+            envelope_for_document(kind, doc, run_id=run_id, observed_at=spec.as_of)
+            for doc in effective_docs[kind]
+        ]
+        envelopes.sort(key=lambda env: (env.source_id, env.source_snapshot_id))
+        per_kind_snapshot_ids[kind.value] = [env.source_snapshot_id for env in envelopes]
+        per_kind_sha256[kind.value] = sha256_json(
+            [
+                {
+                    "source_id": env.source_id,
+                    "source_snapshot_id": env.source_snapshot_id,
+                    "content_sha256": env.content_sha256,
+                }
+                for env in envelopes
+            ]
+        )
+
+    place_source_ids = [
+        source_id_for_document(SourceKind.PLACE, doc)
+        for doc in effective_docs.get(SourceKind.PLACE, [])
+    ]
+    store_inventory = build_store_inventory(spec.merchant_source_id, place_source_ids)
+
+    target_spec = comparison_target_spec
+    target_places = comparison_target_place_ids
+    if target_spec is None and spec.merchant_source_id == FORECAST_MERCHANT_ID:
+        target_spec = sitescore_1899_simulated_spec(dataset_version=spec.dataset_version)
+        target_places = expected_store_source_ids(target_spec.merchant_source_id, target_spec.store_count)
+
+    population_comparison: dict[str, Any] | None = None
+    if target_spec is not None:
+        resolved_target_places = (
+            list(target_places)
+            if target_places is not None
+            else expected_store_source_ids(target_spec.merchant_source_id, target_spec.store_count)
+        )
+        population_comparison = compare_store_populations(
+            spec,
+            place_source_ids,
+            target_spec,
+            resolved_target_places,
+        )
+
+    operational_content_sha256 = sha256_json(per_kind_sha256)
+    manifest_core = {
+        "schema_version": SIMULATION_SCHEMA_VERSION,
+        "config_sha256": spec.config_sha256(),
+        "operational_content_sha256": operational_content_sha256,
+        "scenario_content_sha256": scenario_summary["scenario_content_sha256"],
+        "store_inventory_sha256": sha256_json(store_inventory),
+        "per_kind_sha256": per_kind_sha256,
+        "excluded_future_documents": excluded_docs,
+        "excluded_future_events": excluded_events,
+    }
+    manifest_version_sha256 = sha256_json(manifest_core)
+
+    return {
+        "schema_version": SIMULATION_SCHEMA_VERSION,
+        "label": SIMULATED_LABEL,
+        "statement": "SIMULATED data manifest only. Not real-data, live, cloud, or production validation.",
+        "proves_real_or_live_data": False,
+        "config": spec.to_dict(),
+        "config_sha256": spec.config_sha256(),
+        "generator": {
+            "seed_commit": spec.seed_commit,
+            "sha256": dict(generator_digests or EXPECTED_GENERATOR_SHA256),
+        },
+        "operational_content_sha256": operational_content_sha256,
+        "scenario_content_sha256": scenario_summary["scenario_content_sha256"],
+        "manifest_version_sha256": manifest_version_sha256,
+        "per_kind_counts": identity_summary["per_kind_counts"],
+        "per_kind_sha256": per_kind_sha256,
+        "store_inventory": store_inventory,
+        "store_population_comparison": population_comparison,
+        "scenario_isolation": scenario_summary,
+        "excluded_future_documents": excluded_docs,
+        "excluded_future_events": excluded_events,
+        "downstream_contract": {
+            "schema_version": SIMULATION_SCHEMA_VERSION,
+            "command": (
+                "env UV_PYTHON=3.12 uv run --frozen python "
+                "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py "
+                "--mode manifest --as-of 2026-12-02 --stores 10 --order-days 180 "
+                "--seed 20261111 --include-default-scenarios "
+                "--scratch /tmp/odp-sim-scratch --out /tmp/odp-sim-manifest.json"
+            ),
+            "print_schema_command": (
+                "env UV_PYTHON=3.12 uv run --frozen python "
+                "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py "
+                "--print-schema"
+            ),
+        },
+    }
+
+
+MANIFEST_OUTPUT_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "ODP Simulated Snapshot Manifest Receipt",
+    "type": "object",
+    "required": [
+        "schema_version",
+        "label",
+        "statement",
+        "proves_real_or_live_data",
+        "config",
+        "config_sha256",
+        "generator",
+        "operational_content_sha256",
+        "scenario_content_sha256",
+        "manifest_version_sha256",
+        "per_kind_counts",
+        "per_kind_sha256",
+        "store_inventory",
+        "store_population_comparison",
+        "scenario_isolation",
+        "reconciliation",
+        "excluded_future_documents",
+        "excluded_future_events",
+        "downstream_contract",
+    ],
+    "properties": {
+        "schema_version": {"const": SIMULATION_SCHEMA_VERSION},
+        "label": {"const": SIMULATED_LABEL},
+        "proves_real_or_live_data": {"const": False},
+        "config_sha256": {"type": "string", "minLength": 64},
+        "operational_content_sha256": {"type": "string", "minLength": 64},
+        "scenario_content_sha256": {"type": "string", "minLength": 64},
+        "manifest_version_sha256": {"type": "string", "minLength": 64},
+        "store_inventory": {"type": "array"},
+        "scenario_isolation": {
+            "type": "object",
+            "required": [
+                "label",
+                "isolation_channel",
+                "excluded_from_operational_transactions",
+                "event_count",
+                "event_types_present",
+                "scenario_content_sha256",
+                "events",
+            ],
+        },
+        "reconciliation": {
+            "type": "object",
+            "required": [
+                "label",
+                "source_orders",
+                "canonical_transactions",
+                "order_lineage_rows",
+                "order_lineage_distinct_sources",
+                "every_order_landed_once",
+                "reconciled",
+                "replay_verified",
+                "replay_checksums_equal",
+            ],
+        },
+    },
+}
+
+
 def _taipei_day(value: datetime) -> date:
     return value.astimezone(ORDERS_BUSINESS_TIMEZONE).date()
 
@@ -190,6 +1627,41 @@ def _continuity(days: list[date]) -> dict[str, Any]:
     }
 
 
+def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
+    """Generate pinned SIMULATED dataset, manifest, and offline runner reconciliation receipt."""
+    started = time.monotonic()
+    scratch = Path(args.scratch)
+    scratch.mkdir(parents=True, exist_ok=True)
+    synthetic, seeder, digests = _load_generator(scratch)
+    spec = forecast_simulated_spec(
+        as_of=args.as_of,
+        store_count=args.stores,
+        order_history_days=args.order_days,
+        seed=args.seed,
+        dataset_version=args.dataset_version,
+    )
+    dataset = synthetic.SyntheticDataset(synthetic.SyntheticConfig(**spec.to_synthetic_config_kwargs()))
+    documents = seeder.bson_documents(dataset)
+    place_ids = [source_id_for_document(SourceKind.PLACE, doc) for doc in documents[SourceKind.PLACE]]
+    events = (
+        default_simulated_scenario_events(spec, place_ids)
+        if args.include_default_scenarios
+        else []
+    )
+    manifest = build_simulated_snapshot_manifest(
+        spec,
+        documents,
+        generator_digests=digests,
+        scenario_events=events,
+        filter_future=True,
+    )
+    reconciliation = reconcile_simulated_dataset(spec, documents, replay=True)
+    manifest["head_sha"] = _git("rev-parse", "HEAD").strip()
+    manifest["reconciliation"] = reconciliation
+    manifest["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    return manifest
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     import psycopg
 
@@ -197,17 +1669,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     scratch = Path(args.scratch)
     scratch.mkdir(parents=True, exist_ok=True)
     synthetic, seeder, digests = _load_generator(scratch)
-    as_of = datetime.fromisoformat(args.as_of).replace(tzinfo=UTC)
-    config_values = {
-        "merchant_source_id": "ODP-DEMO-FONGNIAO-001",
-        "store_count": args.stores,
-        "devices_per_store": 2,
-        "years_of_history": 3,
-        "as_of": as_of,
-        "order_history_days": args.order_days,
-        "orders_per_store_per_day": 2,
-        "seed": 20261111,
-    }
+    spec = forecast_simulated_spec(
+        as_of=args.as_of,
+        store_count=args.stores,
+        order_history_days=args.order_days,
+        seed=getattr(args, "seed", DEFAULT_SEED),
+        dataset_version=getattr(args, "dataset_version", "sim-unified-v1"),
+    )
+    as_of = spec.as_of
+    config_values = spec.to_synthetic_config_kwargs()
     dataset = synthetic.SyntheticDataset(synthetic.SyntheticConfig(**config_values))
     documents = seeder.bson_documents(dataset)
     orders = documents[SourceKind.ORDERS]
@@ -313,14 +1783,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "SELECT tenant_id, store_id, date, is_training_eligible, exclusion_reason "
                 "FROM model_ready.forecast_training_view"
             )
-            spec = MODEL_SPECS["forecastops"]
+            model_spec = MODEL_SPECS["forecastops"]
             bounds = DataBounds(
                 datetime.combine(first_day, datetime.min.time(), tzinfo=UTC),
                 datetime.combine(last_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
                 100_000,
             )
             try:
-                loaded = PostgresModelReadySource(client).load(spec, bounds)
+                loaded = PostgresModelReadySource(client).load(model_spec, bounds)
                 load_error = None
             except ModelReadyDataError as exc:
                 loaded, load_error = None, str(exc)
@@ -351,21 +1821,26 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "horizon_weeks": list(FORECASTOPS_HORIZON_WEEKS),
                 "horizon_rows": len(expanded),
                 "horizon_rows_by_weeks": {str(k): v for k, v in sorted(per_horizon.items())},
-                "minimum_rows": spec.minimum_rows,
-                "minimum_rows_met": len(expanded) >= spec.minimum_rows,
-                "minimum_segment_rows": spec.minimum_segment_rows,
+                "minimum_rows": model_spec.minimum_rows,
+                "minimum_rows_met": len(expanded) >= model_spec.minimum_rows,
+                "minimum_segment_rows": model_spec.minimum_segment_rows,
                 "stores_below_minimum_segment_rows": sum(
-                    1 for count in per_store.values() if count < spec.minimum_segment_rows
+                    1 for count in per_store.values() if count < model_spec.minimum_segment_rows
                 ),
             }
         receipt = {
-            "label": "SIMULATED",
+            "label": SIMULATED_LABEL,
             "statement": "Validated on SIMULATED data only. Not real-data, live, cloud or production validation.",
             "head_sha": _git("rev-parse", "HEAD").strip(),
             "worktree_clean": _git("status", "--porcelain", "--untracked-files=no").strip() == "",
-            "generator": {"seed_commit": SEED_COMMIT, "sha256": digests, "config": {
-                **{k: v for k, v in config_values.items() if k != "as_of"}, "as_of": as_of.isoformat(),
-            }},
+            "generator": {
+                "seed_commit": SEED_COMMIT,
+                "sha256": digests,
+                "config": {
+                    **{k: v for k, v in config_values.items() if k != "as_of"},
+                    "as_of": as_of.isoformat(),
+                },
+            },
             "source": {
                 "orders": len(orders),
                 "orders_selected_by_two_taipei_windows": cross_day,
@@ -437,17 +1912,55 @@ def synthetic_tenant(dataset: Any) -> Any:
     return tenant_id_for_merchant(dataset.config.merchant_source_id)
 
 
+def _assert_isolated_output(out_path: Path) -> None:
+    if out_path.resolve() == HISTORICAL_READBACK_PATH.resolve():
+        raise SimulatedDataValidationError(
+            "HISTORICAL_READBACK_OVERWRITE_FORBIDDEN",
+            f"Refusing to overwrite historical {HISTORICAL_READBACK_PATH}",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--admin-dsn", required=True, help="Loopback PostgreSQL admin DSN (trust, no secret)")
+    parser.add_argument("--mode", choices=("readback", "manifest"), default="readback")
+    parser.add_argument("--admin-dsn", help="Loopback PostgreSQL admin DSN (required for --mode readback)")
     parser.add_argument("--as-of", default="2026-12-02")
     parser.add_argument("--stores", type=int, default=10)
     parser.add_argument("--order-days", type=int, default=180)
-    parser.add_argument("--scratch", required=True)
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--dataset-version", default="sim-unified-v1")
+    parser.add_argument("--include-default-scenarios", action="store_true")
+    parser.add_argument("--print-schema", action="store_true")
+    parser.add_argument("--scratch")
+    parser.add_argument("--out")
     args = parser.parse_args(argv)
+
+    if args.print_schema:
+        print(json.dumps(MANIFEST_OUTPUT_SCHEMA, indent=2, ensure_ascii=False, sort_keys=True))
+        return 0
+
+    if not args.scratch or not args.out:
+        parser.error("--scratch and --out are required unless --print-schema is set")
+    out_path = Path(args.out)
+    _assert_isolated_output(out_path)
+
+    if args.mode == "manifest":
+        manifest = run_manifest(args)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+        rec = manifest["reconciliation"]
+        ok = bool(
+            rec.get("every_order_landed_once")
+            and rec.get("reconciled")
+            and rec.get("replay_verified")
+        )
+        return 0 if ok else 1
+
+    if not args.admin_dsn:
+        parser.error("--admin-dsn is required when --mode readback")
     receipt = run(args)
-    Path(args.out).write_text(json.dumps(receipt, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
     ok = (
         receipt.get("canonical", {}).get("every_order_landed_once")
         and receipt.get("training_contract", {}).get("minimum_rows_met")

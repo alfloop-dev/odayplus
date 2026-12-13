@@ -1,0 +1,577 @@
+"""Offline CI-safe integration tests for unified SIMULATED dataset contracts and lineage.
+
+These tests never rely on un-fetched Git history in CI and never mutate historical
+``simulated_history_readback.json`` or live/cloud environments. Every dataset here
+is strictly labeled ``SIMULATED``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from apps.data_platform.contracts import BackfillWindow, SourceKind
+from apps.data_platform.identifiers import store_id_for_place
+from apps.data_platform.pipeline import DataPlaneRunner
+from apps.data_platform.source import MongoSource, envelope_for_document
+
+_READBACK_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py"
+)
+
+
+@lru_cache(maxsize=1)
+def _load_readback():
+    spec = importlib.util.spec_from_file_location("odp_simulated_history_readback", _READBACK_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _build_fixture_documents(
+    *,
+    merchant_id: str = "ODP-DEMO-FONGNIAO-001",
+    store_count: int = 3,
+    as_of: datetime = datetime(2026, 12, 2, 0, 0, tzinfo=UTC),
+    seed: int = 20261111,
+) -> dict[SourceKind, list[dict[str, Any]]]:
+    """Build deterministic SIMULATED fongniao_prod-shaped docs without requiring git history."""
+    opened = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    merchant_doc = {
+        "_id": merchant_id,
+        "id": merchant_id,
+        "companyName": f"SIMULATED {merchant_id}",
+        "country": "TW",
+        "currency": "TWD",
+        "operation": "active",
+        "createdAt": opened,
+        "updatedAt": opened,
+    }
+    places: list[dict[str, Any]] = []
+    devices: list[dict[str, Any]] = []
+    orders: list[dict[str, Any]] = []
+
+    for idx in range(store_count):
+        place_id = f"{merchant_id}-STORE-{idx + 1:03d}"
+        places.append(
+            {
+                "_id": place_id,
+                "id": place_id,
+                "title": f"Simulated Store {idx + 1}",
+                "address": {
+                    "city": "台北市",
+                    "district": "信義區",
+                    "full": f"台北市信義區示範路{idx + 1}號",
+                },
+                "geolocation": {"type": "Point", "coordinates": [121.568 + idx * 0.001, 25.033]},
+                "merchant": {"_id": merchant_id},
+                "merchantId": merchant_id,
+                "operation": "active",
+                "publish": True,
+                "type": "laundry",
+                "createdAt": opened,
+                "updatedAt": opened,
+            }
+        )
+        device_id = f"{place_id}-DEV-01"
+        devices.append(
+            {
+                "_id": device_id,
+                "id": device_id,
+                "hwid": f"HW-{seed}-{idx + 1:03d}",
+                "merchant": {"_id": merchant_id},
+                "place": {"_id": place_id},
+                "product": {"_id": "WASHER-STD"},
+                "model": "FN-W200",
+                "modelStatus": "online",
+                "machineType": "washer",
+                "enable": True,
+                "connection": "online",
+                "operation": "active",
+                "createdAt": opened,
+                "updatedAt": opened,
+            }
+        )
+        # Regular daytime order (in UTC and Taipei).
+        day_ts = as_of - timedelta(days=2, hours=10)
+        order_id = f"{place_id}-ORD-{seed}-1"
+        orders.append(
+            {
+                "_id": order_id,
+                "id": order_id,
+                "orderId": order_id,
+                "merchant": {"_id": merchant_id},
+                "place": {"_id": place_id},
+                "device": {"_id": device_id},
+                "amount": 120 + idx * 10,
+                "currency": "TWD",
+                "state": "TRADE_SUCCESS",
+                "payment": {"payGateway": "linepay", "currency": "TWD"},
+                "createdAt": day_ts,
+                "updatedAt": day_ts + timedelta(minutes=2),
+            }
+        )
+
+    # Cross-Taipei-midnight order on store 1: 23:59 Taipei (15:59 UTC) -> 00:01 Taipei (16:01 UTC).
+    boundary_created = datetime(
+        as_of.year, as_of.month, as_of.day, 15, 59, tzinfo=UTC
+    ) - timedelta(days=2)
+    boundary_id = f"{merchant_id}-STORE-001-ORD-{seed}-BOUNDARY"
+    orders.append(
+        {
+            "_id": boundary_id,
+            "id": boundary_id,
+            "orderId": boundary_id,
+            "merchant": {"_id": merchant_id},
+            "place": {"_id": f"{merchant_id}-STORE-001"},
+            "device": {"_id": f"{merchant_id}-STORE-001-DEV-01"},
+            "amount": 180,
+            "currency": "TWD",
+            "state": "TRADE_SUCCESS",
+            "payment": {"payGateway": "jkopay", "currency": "TWD"},
+            "createdAt": boundary_created,
+            "updatedAt": boundary_created + timedelta(minutes=2),
+        }
+    )
+
+    return {
+        SourceKind.MERCHANT: [merchant_doc],
+        SourceKind.PLACE: places,
+        SourceKind.DEVICE: devices,
+        SourceKind.ORDERS: orders,
+    }
+
+
+def test_deterministic_rerun_produces_identical_hashes_and_detects_seed_or_as_of_change() -> None:
+    readback = _load_readback()
+    spec_a = readback.forecast_simulated_spec(store_count=3)
+    docs_a = _build_fixture_documents(store_count=3, as_of=spec_a.as_of, seed=spec_a.seed)
+    places_a = [doc["_id"] for doc in docs_a[SourceKind.PLACE]]
+    events_a = readback.default_simulated_scenario_events(spec_a, places_a)
+
+    manifest_1 = readback.build_simulated_snapshot_manifest(
+        spec_a, docs_a, scenario_events=events_a
+    )
+    # Reversed input document/event order must produce byte-identical content hashes.
+    docs_reversed = {kind: list(reversed(docs)) for kind, docs in docs_a.items()}
+    manifest_2 = readback.build_simulated_snapshot_manifest(
+        spec_a, docs_reversed, scenario_events=list(reversed(events_a))
+    )
+
+    assert manifest_1["label"] == "SIMULATED"
+    assert manifest_1["proves_real_or_live_data"] is False
+    assert manifest_1["config_sha256"] == manifest_2["config_sha256"]
+    assert manifest_1["operational_content_sha256"] == manifest_2["operational_content_sha256"]
+    assert manifest_1["scenario_content_sha256"] == manifest_2["scenario_content_sha256"]
+    assert manifest_1["manifest_version_sha256"] == manifest_2["manifest_version_sha256"]
+
+    spec_seed_2 = readback.forecast_simulated_spec(store_count=3, seed=20261112)
+    docs_seed_2 = _build_fixture_documents(
+        store_count=3, as_of=spec_seed_2.as_of, seed=spec_seed_2.seed
+    )
+    manifest_seed_2 = readback.build_simulated_snapshot_manifest(
+        spec_seed_2,
+        docs_seed_2,
+        scenario_events=readback.default_simulated_scenario_events(spec_seed_2, places_a),
+    )
+    assert manifest_seed_2["config_sha256"] != manifest_1["config_sha256"]
+    assert manifest_seed_2["operational_content_sha256"] != manifest_1["operational_content_sha256"]
+    assert manifest_seed_2["manifest_version_sha256"] != manifest_1["manifest_version_sha256"]
+
+    spec_as_of_2 = readback.forecast_simulated_spec(
+        store_count=3, as_of="2026-12-03T00:00:00+00:00"
+    )
+    docs_as_of_2 = _build_fixture_documents(
+        store_count=3, as_of=spec_as_of_2.as_of, seed=spec_as_of_2.seed
+    )
+    manifest_as_of_2 = readback.build_simulated_snapshot_manifest(
+        spec_as_of_2,
+        docs_as_of_2,
+        scenario_events=readback.default_simulated_scenario_events(spec_as_of_2, places_a),
+    )
+    assert manifest_as_of_2["config_sha256"] != manifest_1["config_sha256"]
+    assert manifest_as_of_2["manifest_version_sha256"] != manifest_1["manifest_version_sha256"]
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="NON_SIMULATED_LABEL"):
+        readback.SimulatedDatasetSpec(
+            profile_id="invalid",
+            dataset_version="v1",
+            merchant_source_id="ODP-DEMO-FONGNIAO-001",
+            store_count=1,
+            as_of=datetime(2026, 12, 2, tzinfo=UTC),
+            label="LIVE",
+        )
+
+
+def test_source_to_canonical_and_lineage_reconciliation_with_idempotent_replay_and_no_duplicate_transactions() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=3)
+    docs = _build_fixture_documents(store_count=3, as_of=spec.as_of, seed=spec.seed)
+
+    rec = readback.reconcile_simulated_dataset(spec, docs, replay=True)
+    assert rec["label"] == "SIMULATED"
+    assert rec["source_orders"] == 4
+    assert rec["canonical_transactions"] == 4
+    assert rec["order_lineage_rows"] == 4
+    assert rec["order_lineage_distinct_sources"] == 4
+    assert rec["cross_taipei_midnight_orders"] == 1
+    assert rec["every_order_landed_once"] is True
+    assert rec["reconciled"] is True
+    assert rec["replay_verified"] is True
+    assert rec["replay_checksums_equal"] is True
+    assert rec["quarantined_count"] == 0
+
+    duplicate_order = deepcopy(docs[SourceKind.ORDERS][0])
+    docs_with_dup = {
+        **docs,
+        SourceKind.ORDERS: [*docs[SourceKind.ORDERS], duplicate_order],
+    }
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_SOURCE_ID"):
+        readback.validate_source_identities(spec, docs_with_dup)
+
+
+def test_forecast_10_vs_sitescore_360_store_population_comparison_forbids_forced_pairing() -> None:
+    readback = _load_readback()
+    forecast_spec = readback.forecast_simulated_spec(store_count=10)
+    sitescore_spec = readback.sitescore_1899_simulated_spec(store_count=360)
+
+    forecast_places = readback.expected_store_source_ids(forecast_spec.merchant_source_id, 10)
+    sitescore_places = readback.expected_store_source_ids(sitescore_spec.merchant_source_id, 360)
+
+    comparison = readback.compare_store_populations(
+        forecast_spec,
+        forecast_places,
+        sitescore_spec,
+        sitescore_places,
+    )
+    assert comparison["label"] == "SIMULATED"
+    assert comparison["forced_pairing_forbidden"] is True
+    assert comparison["left"]["store_count"] == 10
+    assert comparison["right"]["store_count"] == 360
+    assert comparison["mappable_count"] == 0
+    assert comparison["unmappable_left_count"] == 10
+    assert comparison["unmappable_right_count"] == 360
+    assert comparison["mappable_basis"] == []
+    assert set(comparison["non_mappable_reasons"]) >= {
+        "DIFFERENT_TENANT_IDENTITY",
+        "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS",
+        "DIFFERENT_AS_OF_AND_GENERATION_LAYOUT",
+        "NO_SHARED_OPENING_SNAPSHOT",
+    }
+
+    # Same-tenant stores with identical source and canonical IDs DO map with explicit basis.
+    same_tenant_b = readback.forecast_simulated_spec(
+        store_count=5, as_of="2026-12-03T00:00:00+00:00"
+    )
+    same_cmp = readback.compare_store_populations(
+        forecast_spec,
+        forecast_places,
+        same_tenant_b,
+        forecast_places[:5],
+    )
+    assert same_cmp["mappable_count"] == 5
+    assert same_cmp["unmappable_left_count"] == 5
+    assert same_cmp["mappable_basis"] == ["EXACT_TENANT_SOURCE_AND_CANONICAL_STORE_MATCH"]
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="FORCED_PAIRING_FORBIDDEN"):
+        readback.compare_store_populations(
+            forecast_spec,
+            forecast_places,
+            sitescore_spec,
+            sitescore_places,
+            allow_forced_pairing=True,
+        )
+
+
+def test_cross_tenant_same_id_and_identity_conflict_fail_closed() -> None:
+    readback = _load_readback()
+    forecast_spec = readback.forecast_simulated_spec(store_count=2)
+    sitescore_spec = readback.sitescore_1899_simulated_spec(store_count=2)
+
+    shared_source_store_id = "SHARED-COLLISION-STORE-001"
+    conflict_cmp = readback.compare_store_populations(
+        forecast_spec,
+        [shared_source_store_id],
+        sitescore_spec,
+        [shared_source_store_id],
+    )
+    assert conflict_cmp["has_identity_conflict"] is True
+    assert conflict_cmp["mappable_count"] == 0
+    assert conflict_cmp["identity_conflicts"][0]["conflict_type"] == "CROSS_TENANT_SAME_SOURCE_ID"
+
+    # Cross-tenant order referencing a foreign merchant for an owned place must fail reconciliation.
+    docs = _build_fixture_documents(store_count=2, as_of=forecast_spec.as_of, seed=forecast_spec.seed)
+    foreign_order = deepcopy(docs[SourceKind.ORDERS][0])
+    foreign_order["_id"] = "FOREIGN-TENANT-ORDER-001"
+    foreign_order["id"] = "FOREIGN-TENANT-ORDER-001"
+    foreign_order["orderId"] = "FOREIGN-TENANT-ORDER-001"
+    foreign_order["merchant"] = {"_id": sitescore_spec.merchant_source_id}
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="TENANT_OWNERSHIP_MISMATCH"):
+        readback.validate_source_identities(
+            forecast_spec,
+            {**docs, SourceKind.ORDERS: [*docs[SourceKind.ORDERS], foreign_order]},
+        )
+
+    rec = readback.reconcile_simulated_dataset(
+        forecast_spec,
+        docs,
+        replay=False,
+        extra_order_documents=[foreign_order],
+    )
+    assert rec["quarantined_count"] == 1
+    assert rec["quarantine_reason_counts"] == {"TENANT_OWNERSHIP_MISMATCH": 1}
+    assert rec["every_order_landed_once"] is False
+
+    # Direct lineage identity conflict across tenants in _StrictLineageCanonicalStore raises and keeps owner.
+    store = readback._StrictLineageCanonicalStore()
+    docs_a = _build_fixture_documents(
+        merchant_id=forecast_spec.merchant_source_id,
+        store_count=1,
+        as_of=forecast_spec.as_of,
+    )
+    readback._run_backfill_pass(forecast_spec, docs_a, store, resume=True)
+    orig_lineage = dict(store.lineage_by_key)
+
+    runner_store = readback._StrictLineageCanonicalStore()
+    assert runner_store is not store
+    conflicting_place_env = envelope_for_document(
+        SourceKind.PLACE,
+        {
+            **docs_a[SourceKind.PLACE][0],
+            "merchant": {"_id": sitescore_spec.merchant_source_id},
+            "merchantId": sitescore_spec.merchant_source_id,
+        },
+        run_id="run-conflict",
+        observed_at=forecast_spec.as_of,
+    )
+    with pytest.raises(ValueError, match="identity conflict"):
+        store._record_lineage(
+            conflicting_place_env,
+            sitescore_spec.tenant_id,
+            "core.stores",
+            store_id_for_place(docs_a[SourceKind.PLACE][0]["_id"]),
+        )
+    assert store.lineage_by_key == orig_lineage
+
+    # Confirm DataPlaneRunner + MongoSource stays unaffected on valid single-tenant pass.
+    config = readback.DataPlaneConfig(
+        mongo_uri="mongodb+srv://simulated@approved.example/fongniao_prod",
+        postgres_dsn="postgresql://simulated@sql.example/oday",
+        batch_size=100,
+        max_records_per_run=1000,
+    )
+    db = readback._Database({k.value: readback._Collection(v) for k, v in docs_a.items()})
+    runner = DataPlaneRunner(
+        config,
+        source=MongoSource(config, database=db),
+        raw_loader=type("L", (), {"load": staticmethod(runner_store.load_raw)})(),
+        canonical_store=runner_store,
+    )
+    summary = runner.run_partition(
+        SourceKind.MERCHANT,
+        BackfillWindow(forecast_spec.as_of - timedelta(days=1), forecast_spec.as_of, "ref-1"),
+    )
+    assert summary.status == "SUCCEEDED"
+
+
+def test_scenario_event_injection_isolation_replay_and_all_four_event_types() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=4)
+    docs = _build_fixture_documents(store_count=4, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    manifest_no_events = readback.build_simulated_snapshot_manifest(spec, docs, scenario_events=[])
+    manifest_with_events = readback.build_simulated_snapshot_manifest(
+        spec, docs, scenario_events=events
+    )
+    manifest_reordered = readback.build_simulated_snapshot_manifest(
+        spec, docs, scenario_events=list(reversed(events))
+    )
+
+    assert manifest_no_events["operational_content_sha256"] == manifest_with_events["operational_content_sha256"]
+    assert manifest_with_events["scenario_content_sha256"] == manifest_reordered["scenario_content_sha256"]
+    isolation = manifest_with_events["scenario_isolation"]
+    assert isolation["label"] == "SIMULATED"
+    assert isolation["isolation_channel"] == "scenario_injection"
+    assert isolation["excluded_from_operational_transactions"] is True
+    assert isolation["event_types_present"] == ["construction", "lease", "outage", "promotion"]
+    for evt in isolation["events"]:
+        assert evt["scenario_id"].startswith("SCN-")
+        assert evt["effective_from"] < evt["effective_until"]
+        assert evt["expected_observations"]
+
+    # Operational order carrying scenario contamination fails closed.
+    contaminated = deepcopy(docs)
+    contaminated[SourceKind.ORDERS][0]["scenario_id"] = "SCN-OUTAGE-001"
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.validate_and_separate_scenario_events(spec, contaminated, events)
+
+    # Event ID colliding with operational order ID fails closed.
+    colliding_event = readback.SimulatedScenarioEvent(
+        scenario_id="SCN-COLLIDE-001",
+        event_id=docs[SourceKind.ORDERS][0]["_id"],
+        event_type="outage",
+        tenant_id=str(spec.tenant_id),
+        store_id=str(store_id_for_place(place_ids[0])),
+        effective_from=spec.as_of - timedelta(days=3),
+        effective_until=spec.as_of - timedelta(days=2),
+        injected_at=spec.as_of - timedelta(days=3),
+        expected_observations={"zero_revenue_reason": "DEVICE_OUTAGE"},
+    )
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_ORDER_ID_COLLISION"):
+        readback.validate_and_separate_scenario_events(spec, docs, [colliding_event])
+
+    # Non-SIMULATED event or wrong tenant fails closed.
+    with pytest.raises(readback.SimulatedDataValidationError, match="NON_SIMULATED_LABEL"):
+        readback.SimulatedScenarioEvent(
+            scenario_id="SCN-BAD",
+            event_id="EVT-BAD",
+            event_type="outage",
+            tenant_id=str(spec.tenant_id),
+            store_id=str(store_id_for_place(place_ids[0])),
+            effective_from=spec.as_of - timedelta(days=3),
+            effective_until=spec.as_of - timedelta(days=2),
+            injected_at=spec.as_of - timedelta(days=3),
+            expected_observations={"x": 1},
+            label="REAL",
+        )
+
+    wrong_tenant_evt = readback.SimulatedScenarioEvent(
+        scenario_id="SCN-TENANT",
+        event_id="EVT-TENANT",
+        event_type="lease",
+        tenant_id=str(readback.sitescore_1899_simulated_spec().tenant_id),
+        store_id=str(store_id_for_place(place_ids[0])),
+        effective_from=spec.as_of - timedelta(days=3),
+        effective_until=spec.as_of - timedelta(days=2),
+        injected_at=spec.as_of - timedelta(days=3),
+        expected_observations={"lease_action": "exit"},
+    )
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_TENANT_OR_STORE_MISMATCH"):
+        readback.validate_and_separate_scenario_events(spec, docs, [wrong_tenant_evt])
+
+
+def test_point_in_time_future_information_exclusion_for_orders_and_scenarios() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    valid_events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    future_order = deepcopy(docs[SourceKind.ORDERS][0])
+    future_order["_id"] = "FUTURE-ORDER-001"
+    future_order["id"] = "FUTURE-ORDER-001"
+    future_order["orderId"] = "FUTURE-ORDER-001"
+    future_order["createdAt"] = spec.as_of + timedelta(hours=1)
+    future_order["updatedAt"] = spec.as_of + timedelta(hours=1, minutes=2)
+
+    docs_with_future = {
+        **docs,
+        SourceKind.ORDERS: [*docs[SourceKind.ORDERS], future_order],
+    }
+    with pytest.raises(readback.SimulatedDataValidationError, match="FUTURE_INFORMATION_LEAKAGE"):
+        readback.validate_no_future_leakage(docs_with_future, spec.as_of)
+
+    future_event = readback.SimulatedScenarioEvent(
+        scenario_id="SCN-FUTURE-001",
+        event_id="EVT-FUTURE-001",
+        event_type="construction",
+        tenant_id=str(spec.tenant_id),
+        store_id=str(store_id_for_place(place_ids[0])),
+        effective_from=spec.as_of + timedelta(days=1),
+        effective_until=spec.as_of + timedelta(days=2),
+        injected_at=spec.as_of + timedelta(days=1),
+        expected_observations={"access_restriction": "future"},
+    )
+    with pytest.raises(readback.SimulatedDataValidationError, match="FUTURE_INFORMATION_LEAKAGE"):
+        readback.validate_and_separate_scenario_events(spec, docs, [*valid_events, future_event])
+
+    manifest = readback.build_simulated_snapshot_manifest(
+        spec,
+        docs_with_future,
+        scenario_events=[*valid_events, future_event],
+        filter_future=True,
+    )
+    assert manifest["per_kind_counts"]["orders"] == len(docs[SourceKind.ORDERS])
+    assert manifest["excluded_future_documents"] == [
+        {
+            "source_kind": "orders",
+            "source_id": "FUTURE-ORDER-001",
+            "reason": "FUTURE_INFORMATION_EXCLUDED",
+            "fields": {
+                "createdAt": (spec.as_of + timedelta(hours=1)).isoformat(),
+                "updatedAt": (spec.as_of + timedelta(hours=1, minutes=2)).isoformat(),
+            },
+            "as_of": spec.as_of.isoformat(),
+        }
+    ]
+    assert manifest["excluded_future_events"] == [
+        {
+            "scenario_id": "SCN-FUTURE-001",
+            "event_id": "EVT-FUTURE-001",
+            "reason": "FUTURE_INFORMATION_EXCLUDED",
+            "injected_at": (spec.as_of + timedelta(days=1)).isoformat(),
+            "effective_from": (spec.as_of + timedelta(days=1)).isoformat(),
+            "as_of": spec.as_of.isoformat(),
+        }
+    ]
+    assert manifest["scenario_isolation"]["event_count"] == len(valid_events)
+
+
+def test_pinned_generator_loader_verifies_digests_and_protects_historical_readback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    readback = _load_readback()
+
+    # Digest mismatch must fail closed BEFORE writing or executing scratch modules.
+    monkeypatch.setattr(readback, "_git", lambda *args: "tampered-generator-source\n")
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        readback._load_generator(tmp_path / "tampered")
+    assert not (tmp_path / "tampered" / "synthetic_source.py").exists()
+
+    # Missing git commit in shallow CI clones produces an explicit error rather than silent fallback.
+    def _missing_commit(*args: str) -> str:
+        raise subprocess.CalledProcessError(128, ["git", *args], stderr="fatal: bad object")
+
+    monkeypatch.setattr(readback, "_git", _missing_commit)
+    with pytest.raises(RuntimeError, match="181f614275c2"):
+        readback._load_generator(tmp_path / "missing")
+
+    # Overwriting historical readback JSON must be refused.
+    with pytest.raises(
+        readback.SimulatedDataValidationError, match="HISTORICAL_READBACK_OVERWRITE_FORBIDDEN"
+    ):
+        readback.main(
+            [
+                "--mode",
+                "manifest",
+                "--scratch",
+                str(tmp_path / "s"),
+                "--out",
+                str(readback.HISTORICAL_READBACK_PATH),
+            ]
+        )
+
+    # --print-schema exposes downstream JSON schema cleanly without git history.
+    assert readback.main(["--print-schema"]) == 0
+    schema = json.loads(capsys.readouterr().out)
+    assert schema["properties"]["schema_version"]["const"] == readback.SIMULATION_SCHEMA_VERSION
+    assert schema["properties"]["label"]["const"] == "SIMULATED"
+    assert hashlib.sha256(b"x").hexdigest()  # sanity check sha256 formatting availability
