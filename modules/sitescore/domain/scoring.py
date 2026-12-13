@@ -22,7 +22,11 @@ from modules.sitescore.domain.brand_transfer import (
     BrandTransferState,
     compute_transfer_confidence,
 )
-from shared.domain.models import MEASUREMENT_MEASURED, MEASUREMENT_UNMEASURED
+from shared.domain.models import (
+    MEASUREMENT_MEASURED,
+    MEASUREMENT_UNMEASURED,
+    normalize_observed_count,
+)
 
 SITESCORE_MODEL_VERSION = "sitescore-baseline-v1"
 SITESCORE_FEATURE_VERSION = "candidate-site-view-v2"
@@ -63,6 +67,11 @@ class SiteScoreRecommendation(StrEnum):
 
 class SiteScoreFeatureInputError(ValueError):
     """An input validation error with a stable reason for the score job receipt."""
+
+    MISSING_FEATURES = "SITESCORE_FEATURES_MISSING"
+    STALE_SNAPSHOT = "SITESCORE_FEATURE_SNAPSHOT_STALE"
+    INVALID_FEATURES = "SITESCORE_FEATURES_INVALID"
+    CODES = (MISSING_FEATURES, STALE_SNAPSHOT, INVALID_FEATURES)
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -218,8 +227,8 @@ class SiteScoreFeatureInput:
             longitude=float(data.get("longitude") or 0.0),
             geocode_confidence=_bounded(_first_present(data, "geocode_confidence", default=0.0)),
             prior_90d_cell_net_revenue=float(prior_rev) if prior_rev is not None else None,
-            prior_90d_cell_transaction_count=int(prior_tx) if prior_tx is not None else None,
-            prior_90d_cell_store_count=int(prior_st) if prior_st is not None else None,
+            prior_90d_cell_transaction_count=normalize_observed_count(prior_tx),
+            prior_90d_cell_store_count=normalize_observed_count(prior_st),
             heat_zone_score=float(
                 _first_present(data, "heat_zone_score", "heatZoneScore", default=0.0)
             ),
@@ -1138,7 +1147,13 @@ def _coerce_feature(
     feature: SiteScoreFeatureInput | Mapping[str, Any],
 ) -> SiteScoreFeatureInput:
     if isinstance(feature, SiteScoreFeatureInput):
+        # Typed rows (e.g. retained candidates) keep their stored count types;
+        # apply the same exact-count normalization as ``from_mapping``.
         return replace(feature,
+            prior_90d_cell_transaction_count=normalize_observed_count(
+                feature.prior_90d_cell_transaction_count
+            ),
+            prior_90d_cell_store_count=normalize_observed_count(feature.prior_90d_cell_store_count),
             monthly_rent=_financial_number(feature.monthly_rent),
             buildout_capex=_financial_number(feature.buildout_capex),
             gross_margin_ratio=_financial_number(feature.gross_margin_ratio, maximum=1),
@@ -1196,8 +1211,22 @@ def to_sitescore_model_row(
 
     if missing:
         raise SiteScoreFeatureInputError(
-            "SITESCORE_FEATURES_MISSING",
+            SiteScoreFeatureInputError.MISSING_FEATURES,
             "SiteScore v2 model input is missing features: " + ", ".join(missing),
+        )
+
+    invalid = [
+        field
+        for field, count in (
+            ("prior_90d_cell_transaction_count", value.prior_90d_cell_transaction_count),
+            ("prior_90d_cell_store_count", value.prior_90d_cell_store_count),
+        )
+        if type(count) is not int or count < 0
+    ]
+    if invalid:
+        raise SiteScoreFeatureInputError(
+            SiteScoreFeatureInputError.INVALID_FEATURES,
+            "SiteScore v2 model input requires nonnegative integer counts: " + ", ".join(invalid),
         )
 
     if (
@@ -1219,7 +1248,7 @@ def to_sitescore_model_row(
         )
     if now - snap_time > SITESCORE_FEATURE_MAX_AGE:
         raise SiteScoreFeatureInputError(
-            "SITESCORE_FEATURE_SNAPSHOT_STALE",
+            SiteScoreFeatureInputError.STALE_SNAPSHOT,
             f"SiteScore v2 feature snapshot is stale (snapshot_time={snap_time.isoformat()} exceeds max age {SITESCORE_FEATURE_MAX_AGE})",
         )
     if as_of is not None and snap_time.astimezone(UTC) > _parse_datetime(as_of).astimezone(UTC):

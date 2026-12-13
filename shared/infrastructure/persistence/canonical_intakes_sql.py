@@ -4,6 +4,7 @@ import hashlib
 import json
 from copy import deepcopy
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -29,7 +30,7 @@ from modules.listing.domain.models import CandidateSiteDraft
 from shared.audit.backlog import CanonicalAuditBacklog
 from shared.auth import Principal, Role
 from shared.domain.events import DomainEvent
-from shared.domain.models import AddressLocation, CandidateSite, Listing
+from shared.domain.models import AddressLocation, CandidateSite, Listing, normalize_observed_count
 from shared.jobs.queue import JobStatus
 
 # Catalogued payload contracts for the events the shared workflow commands emit.
@@ -341,7 +342,9 @@ def _domain_listing_from_native_rows(
                 val = eff[key]
                 if attr == "feature_snapshot_time":
                     val = _parse_optional_datetime(val)
-                elif attr in {"prior_90d_cell_transaction_count", "prior_90d_cell_store_count", "rent_benchmark_sample_count"}:
+                elif attr in {"prior_90d_cell_transaction_count", "prior_90d_cell_store_count"}:
+                    val = normalize_observed_count(val)
+                elif attr == "rent_benchmark_sample_count":
                     val = int(val)
                 elif attr in {"prior_90d_cell_net_revenue", "rent_benchmark_median", "rent_benchmark_p25", "rent_benchmark_p75"}:
                     val = float(val)
@@ -458,11 +461,27 @@ def load_native_listing_bundle(
     ):
         raise DomainValidationError(DenialCode.SOURCE_POLICY_DENIED, "NATIVE_LISTING_LINEAGE_INCOMPLETE")
     revision_row = engine.query_one(
-        "SELECT * FROM expansion.listing_revisions WHERE tenant_id=? AND listing_id=? AND listing_revision_id=?" + suffix,  # nosec B608
+        "SELECT *,jsonb_build_object("  # nosec B608 -- fixed literal lock suffix; values bound as ?.
+        "'prior_90d_cell_transaction_count',effective_values->'prior_90d_cell_transaction_count',"
+        "'prior90dCellTransactionCount',effective_values->'prior90dCellTransactionCount',"
+        "'prior_90d_cell_store_count',effective_values->'prior_90d_cell_store_count',"
+        "'prior90dCellStoreCount',effective_values->'prior90dCellStoreCount'"
+        ")::text AS observed_counts_json FROM expansion.listing_revisions "
+        "WHERE tenant_id=? AND listing_id=? AND listing_revision_id=?" + suffix,
         (clean_tenant, lid, listing_row["current_revision_id"]),
     )
     if revision_row is None:
         raise DomainValidationError(DenialCode.SOURCE_POLICY_DENIED, "NATIVE_LISTING_REVISION_UNAVAILABLE")
+    # psycopg's default JSONB decoder rounds fractional numbers to float. Read
+    # these counts as JSON text in the same tenant/version/lock-qualified row,
+    # preserving JSON types until the shared exact-count normalization runs.
+    observed_counts = json.loads(
+        revision_row.pop("observed_counts_json"),
+        parse_float=lambda text: normalize_observed_count(Decimal(text)),
+    )
+    effective_values = _json_value(revision_row.get("effective_values"))
+    if isinstance(effective_values, dict):
+        revision_row["effective_values"] = {**effective_values, **observed_counts}
     prop_row = engine.query_one(
         "SELECT * FROM identity.properties WHERE tenant_id=? AND property_id=?" + suffix,  # nosec B608
         (clean_tenant, listing_row["property_id"]),
