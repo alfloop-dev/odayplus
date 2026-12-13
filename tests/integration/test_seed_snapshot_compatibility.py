@@ -368,6 +368,15 @@ def test_legacy_v1_settle_then_content_addressed_expansion_preserves_prior_snaps
         (str(snapshot_v2),),
     ).fetchone() == (3,)
     assert opening_sqlite_conn.execute("SELECT COUNT(*) FROM canonical_lineage").fetchone() == (5,)
+    assert opening_sqlite_conn.execute(
+        "SELECT DISTINCT source_id, authority_type FROM store_opening_authority_lineage"
+    ).fetchall() == [(SIMULATED_SOURCE_ID, "SIMULATED_ASSUMPTION")]
+    lineage_before_replay = opening_sqlite_conn.execute(
+        "SELECT * FROM canonical_lineage ORDER BY source_snapshot_id, canonical_id"
+    ).fetchall()
+    authority_before_replay = opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage ORDER BY source_snapshot_id, store_id"
+    ).fetchall()
 
     # Replay expanded batch in reversed order: deterministic snapshot ID & idempotent.
     reordered = [dict(row, snapshot_id=str(snapshot_v2)) for row in reversed(base_expanded)]
@@ -385,7 +394,53 @@ def test_legacy_v1_settle_then_content_addressed_expansion_preserves_prior_snaps
     assert opening_sqlite_conn.execute(
         "SELECT started_at, finished_at FROM ingestion_runs WHERE run_id = ?", (str(run_v2),)
     ).fetchone() == (v2_started, v2_finished)
-    assert opening_sqlite_conn.execute("SELECT COUNT(*) FROM canonical_lineage").fetchone() == (5,)
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM canonical_lineage ORDER BY source_snapshot_id, canonical_id"
+    ).fetchall() == lineage_before_replay
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage ORDER BY source_snapshot_id, store_id"
+    ).fetchall() == authority_before_replay
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_opening_record_snapshot_mismatch_leaves_no_projection(
+    opening_sqlite_conn: sqlite3.Connection,
+    dry_run: bool,
+) -> None:
+    tenant_id = tenant_id_for_merchant(MERCHANT_SITESCORE)
+    store_ids = [store_id_for_place(f"{MERCHANT_SITESCORE}-00{i}") for i in (1, 2)]
+    opening_sqlite_conn.executemany(
+        "INSERT INTO stores (store_id, tenant_id, store_name) VALUES (?, ?, ?)",
+        [(str(sid), str(tenant_id), f"Store {i}") for i, sid in enumerate(store_ids)],
+    )
+    opening_sqlite_conn.commit()
+    base = [
+        _opening_record(tenant_id=tenant_id, store_id=sid, opened_on="2026-03-10")
+        for sid in store_ids
+    ]
+    target = _content_addressed_snapshot_id(MERCHANT_SITESCORE, base)
+    foreign = uuid.uuid5(uuid.NAMESPACE_URL, "odayplus/offline/foreign-opening-snapshot")
+    records = [dict(row, snapshot_id=str(target)) for row in base]
+    records[1]["snapshot_id"] = str(foreign)
+    stores_before = opening_sqlite_conn.execute("SELECT * FROM stores ORDER BY store_id").fetchall()
+
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="does not match target snapshot"):
+        StoreOpeningAuthorityConnector(db_conn=opening_sqlite_conn).backfill(
+            snapshot_id=target,
+            tenant_id=tenant_id,
+            records=records,
+            eligible_store_ids=store_ids,
+            dry_run=dry_run,
+        )
+
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM stores ORDER BY store_id"
+    ).fetchall() == stores_before
+    assert opening_sqlite_conn.execute("SELECT COUNT(*) FROM ingestion_runs").fetchone() == (0,)
+    assert opening_sqlite_conn.execute("SELECT COUNT(*) FROM canonical_lineage").fetchone() == (0,)
+    assert opening_sqlite_conn.execute(
+        "SELECT COUNT(*) FROM store_opening_authority_lineage"
+    ).fetchone() == (0,)
 
 
 def test_expanded_snapshot_conflict_rolls_back_without_mutating_new_or_existing_stores(
@@ -419,10 +474,17 @@ def test_expanded_snapshot_conflict_rolls_back_without_mutating_new_or_existing_
         eligible_store_ids=store_ids[:2],
     )
 
+    prior_runs = opening_sqlite_conn.execute("SELECT * FROM ingestion_runs").fetchall()
+    prior_canonical = opening_sqlite_conn.execute("SELECT * FROM canonical_lineage").fetchall()
+    prior_authority = opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage"
+    ).fetchall()
+    # Process the new store first so the later conflict must roll back a real
+    # store update and authority-lineage insert, not just reject before writes.
     conflicting_base = [
-        _opening_record(tenant_id=tenant_id, store_id=store_ids[0], opened_on="2026-09-09"),
-        _opening_record(tenant_id=tenant_id, store_id=store_ids[1], opened_on="2026-04-01"),
         _opening_record(tenant_id=tenant_id, store_id=store_ids[2], opened_on="2026-07-15"),
+        _opening_record(tenant_id=tenant_id, store_id=store_ids[1], opened_on="2026-04-01"),
+        _opening_record(tenant_id=tenant_id, store_id=store_ids[0], opened_on="2026-09-09"),
     ]
     snapshot_v2 = _content_addressed_snapshot_id(MERCHANT_SITESCORE, conflicting_base)
     v2_records = [dict(row, snapshot_id=str(snapshot_v2)) for row in conflicting_base]
@@ -447,7 +509,11 @@ def test_expanded_snapshot_conflict_rolls_back_without_mutating_new_or_existing_
         "SELECT COUNT(*) FROM store_opening_authority_lineage WHERE source_snapshot_id = ?",
         (str(snapshot_v2),),
     ).fetchone() == (0,)
-    assert opening_sqlite_conn.execute("SELECT COUNT(*) FROM canonical_lineage").fetchone() == (2,)
+    assert opening_sqlite_conn.execute("SELECT * FROM ingestion_runs").fetchall() == prior_runs
+    assert opening_sqlite_conn.execute("SELECT * FROM canonical_lineage").fetchall() == prior_canonical
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage"
+    ).fetchall() == prior_authority
 
 
 # ---------------------------------------------------------------------------
