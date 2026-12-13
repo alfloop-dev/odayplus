@@ -213,3 +213,45 @@ def test_healthy_auth_join_recovery_fence_survives_stale_disk_writer(tmp_path):
         assert saved["account_pool_runtime"]["pool_b"]["state"] == "recovering"
         assert supervisor.account_pool_effective_concurrency(config, saved, "codex2") == 0
         assert supervisor.account_pool_effective_concurrency(config, saved, "codex") == 1
+
+
+def test_recovered_review_does_not_repeat_admission_or_start_twice():
+    config, state = fixture()
+    task = dict(id="REVIEW-A", status="review", owner="Codex", reviewer="Codex2", depends_on=[])
+    index = {task["id"]: task}
+    event = supervisor.build_dispatch_event(task, "Codex2", "review_ready_dispatch", index)
+    event.update(event_id="ev", task_id="REVIEW-A", event_key=event["key"],
+                 target_agent="codex2", target_display_name="Codex2")
+    state["workers"]["run"] = dict(run_id="run", queue_event_id="ev", status="running")
+    with (
+        mock.patch.object(supervisor, "load_event_queue", return_value=[event]),
+        mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
+        mock.patch.object(supervisor, "task_index_from_status", return_value=index),
+        mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value="no longer launchable"),
+        mock.patch.object(supervisor, "start_worker_for_request") as launch,
+        mock.patch.object(supervisor, "sync_dispatched_task_status") as sync,
+    ):
+        assert supervisor.process_queue(config, state, {})
+        supervisor.process_queue(config, state, {})
+    assert state["queue"]["events"]["ev"]["status"] == "started"
+    assert state["queue"]["events"]["ev"]["run_id"] == "run"
+    launch.assert_not_called()
+    sync.assert_called_once_with(config, event)
+
+
+def test_stale_owner_cannot_start_after_dependency_changes(tmp_path):
+    import status_transition
+    from dispatch_policy import REASON_OWNED_READY
+    config, _ = fixture()
+    config["paths"] = {"status_file": str(tmp_path / "board")}
+    task = dict(id="A", status="todo", owner="Codex", reviewer="Codex2", depends_on=["B"])
+    index = {"A": task, "B": dict(id="B", status="blocked")}
+    event = dict(reason=REASON_OWNED_READY, task_id="A", target_agent="codex", target_display_name="Codex")
+    with (
+        mock.patch.object(status_transition, "_resolve_status_launcher", return_value=(tmp_path / "launcher", None)),
+        mock.patch.object(supervisor, "load_status", return_value={"tasks": list(index.values())}),
+        mock.patch.object(status_transition, "_task_index_from_status", return_value=index),
+        mock.patch.object(status_transition.subprocess, "run", side_effect=AssertionError("stale launch")) as run,
+    ):
+        assert not status_transition.sync_dispatched_task_status(config, event)
+        run.assert_not_called()

@@ -492,7 +492,9 @@ def process_queue(
                 record["lease_acquired_at"] = record.get("lease_acquired_at") or active_worker.get("lease_acquired_at") or utc_now()
                 record["lease_expires_at"] = active_worker.get("lease_expires_at") or queue_lease_expiry(config)
                 record["processed_at"] = record.get("processed_at") or utc_now()
-                if desired_status == "started" and not stale_dispatch_skip_message(config, event, task_map):
+                # This run has already started. Restore its binding once;
+                # the status writer validates mutable actions on fresh data.
+                if desired_status == "started":
                     sync_dispatched_task_status(config, event)
                 changed = True
             continue
