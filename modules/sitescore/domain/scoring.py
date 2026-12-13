@@ -1147,7 +1147,13 @@ def _coerce_feature(
     feature: SiteScoreFeatureInput | Mapping[str, Any],
 ) -> SiteScoreFeatureInput:
     if isinstance(feature, SiteScoreFeatureInput):
+        # Typed rows (e.g. retained candidates) keep their stored count types;
+        # apply the same exact-count normalization as ``from_mapping``.
         return replace(feature,
+            prior_90d_cell_transaction_count=normalize_observed_count(
+                feature.prior_90d_cell_transaction_count
+            ),
+            prior_90d_cell_store_count=normalize_observed_count(feature.prior_90d_cell_store_count),
             monthly_rent=_financial_number(feature.monthly_rent),
             buildout_capex=_financial_number(feature.buildout_capex),
             gross_margin_ratio=_financial_number(feature.gross_margin_ratio, maximum=1),

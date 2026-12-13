@@ -291,10 +291,38 @@ def test_production_model_row_rejects_half_geocoded_location(
     [(0, 0), (2, 2), (2.0, 2), ("3", 3), (Decimal("2.00000000000000000"), 2),
      (Decimal("9007199254740993.0"), 9007199254740993), (Decimal("0.0"), 0)],
 )
-def test_model_row_preserves_exact_legacy_counts(field, observed, expected) -> None:
-    row = to_sitescore_model_row(_feature() | {field: observed})
+@pytest.mark.parametrize("typed", [False, True], ids=["mapping", "typed"])
+def test_model_row_preserves_exact_legacy_counts(field, observed, expected, typed) -> None:
+    # Typed rows mirror retained candidates, whose adapters keep stored types.
+    feature = (
+        replace(SiteScoreFeatureInput.from_mapping(_feature()), **{field: observed})
+        if typed else _feature() | {field: observed}
+    )
+    row = to_sitescore_model_row(feature)
     assert row[field] == expected
     assert type(row[field]) is int
+
+
+@pytest.mark.parametrize(
+    "counts", [("720", 4), (720, 0.0), (720.0, "0")], ids=["string_tx", "float_zero", "float_tx_string_zero"],
+)
+def test_production_scores_typed_exact_legacy_counts(counts) -> None:
+    feature = replace(
+        SiteScoreFeatureInput.from_mapping(_feature()),
+        prior_90d_cell_transaction_count=counts[0],
+        prior_90d_cell_store_count=counts[1],
+    )
+    runtime = RecordingRuntime()
+    repository = InMemorySiteScoreRepository()
+    service = SiteScoreReportService(
+        repository=repository, model_runtime=runtime, require_production_model=True,
+    )
+    service.score_candidates([feature], prediction_origin_time=NOW)
+    row, = runtime.calls[0]["rows"]
+    observed = (row["prior_90d_cell_transaction_count"], row["prior_90d_cell_store_count"])
+    assert observed == (720, int(float(counts[1])))
+    assert all(type(value) is int for value in observed)
+    assert len(repository.history("candidate-live-001")) == 1
 
 
 @pytest.mark.parametrize("field", ["prior_90d_cell_transaction_count", "prior_90d_cell_store_count"])

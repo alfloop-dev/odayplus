@@ -53,7 +53,7 @@ def explicit_local_signing_key(monkeypatch):
     }))
 
 
-def _score_proposal(db, bundle, client, *, retrieved=False, available_from=None):
+def _score_proposal(db, bundle, client, *, retrieved=False, available_from=None, counts=(720, 4)):
     intake, listing_id = _ready_intake(db, bundle, client)
     repo = bundle.listing_repository_for_tenant(TENANT)
     listing = repo.get_listing(listing_id)
@@ -65,8 +65,8 @@ def _score_proposal(db, bundle, client, *, retrieved=False, available_from=None)
     for name, value in {
         "snapshot_id": str(uuid4()),
         "prior_90d_cell_net_revenue": 1_800_000.0,
-        "prior_90d_cell_transaction_count": 720,
-        "prior_90d_cell_store_count": 4,
+        "prior_90d_cell_transaction_count": counts[0],
+        "prior_90d_cell_store_count": counts[1],
         "feature_snapshot_time": datetime.now(UTC) - timedelta(minutes=10),
     }.items():
         object.__setattr__(listing, name, value)
@@ -81,8 +81,10 @@ def _score_proposal(db, bundle, client, *, retrieved=False, available_from=None)
     return intake, listing_id, proposed.json()
 
 
-def _approved_score(db, bundle, client, *, retrieved=False, available_from=None):
-    intake, listing_id, proposed = _score_proposal(db, bundle, client, retrieved=retrieved, available_from=available_from)
+def _approved_score(db, bundle, client, *, retrieved=False, available_from=None, counts=(720, 4)):
+    intake, listing_id, proposed = _score_proposal(
+        db, bundle, client, retrieved=retrieved, available_from=available_from, counts=counts,
+    )
     reviewed = _review(client, proposed)
     assert reviewed.status_code in (200, 202), reviewed.text
     receipt = reviewed.json()
@@ -287,6 +289,49 @@ def test_actual_worker_commits_one_result_and_duplicate_restart_is_read_only(bri
         restored = _report_repository(bundle).get_report(report.report_id)
         assert restored is not None and restored.payback_p50_months is None
         assert restored.m12 == report.m12
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        (("720", 4), (720, 4)),
+        ((720, 0.0), (720, 0)),
+        ((720.0, "0"), (720, 0)),
+        ((True, 4), None),
+        ((720, 0.5), None),
+        ((-1, 4), None),
+    ],
+    ids=["string_tx", "float_zero_store", "float_tx_string_zero", "bool_tx", "fraction_store", "negative_tx"],
+)
+def test_retained_candidate_counts_use_shared_exact_count_rule(bridge_database, monkeypatch, counts, expected):
+    """Typed candidates keep stored count types; the worker applies the shared exact-count rule."""
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        _, _, receipt = _approved_score(bridge_database, bundle, _promotion_client(bundle), counts=counts)
+        job_id, candidate_id = receipt["site_score_job_id"], receipt["candidate_site_id"]
+        draft, = bundle.listing_repository_for_tenant(TENANT).list_candidates()
+        retained = (draft.prior_90d_cell_transaction_count, draft.prior_90d_cell_store_count)
+        assert json.dumps(retained) == json.dumps(counts), "Fixture must reach the worker as a retained typed row"
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, job_id), bundle, model_runtime=runtime)
+        job = _physical(bridge_database, job_id)
+        assert job["attempt"] == 1
+        if expected is None:
+            assert job["status"] == "FAILED"
+            assert job["last_error"] == {"code": "SITESCORE_FEATURES_INVALID", "retryable": False}
+            assert runtime.calls == []
+            _assert_no_result(bundle, candidate_id)
+            return
+        assert job["status"] == "SUCCEEDED", job["last_error"]
+        assert len(_report_repository(bundle).history(candidate_id)) == 1
+        row, = runtime.calls[0]["rows"]
+        observed = (row["prior_90d_cell_transaction_count"], row["prior_90d_cell_store_count"])
+        assert observed == expected
+        assert all(type(value) is int for value in observed)
     finally:
         bundle.engine.close()
 
