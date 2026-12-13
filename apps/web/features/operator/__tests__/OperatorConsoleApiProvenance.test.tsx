@@ -219,6 +219,63 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
     });
     expect(await within(admittedPalette).findByRole("option", { name: /TASK-401/ })).toBeVisible();
   });
+  it("keeps a same-role anonymous API task read across a reset-view re-bootstrap", async () => {
+    let bootstrapReads = 0;
+    let sessionReadsAfterReset = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/auth/session") {
+        if (bootstrapReads >= 2) sessionReadsAfterReset++;
+        return Promise.resolve(new Response(JSON.stringify({ detail: "unauthenticated" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        }));
+      }
+      if (url === "/api/v1/operator/bootstrap") {
+        bootstrapReads++;
+        return Promise.resolve(new Response(JSON.stringify(envelopes.seed), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }));
+      }
+      if (url === "/api/v1/operator/shell/tasks") {
+        return Promise.resolve(new Response(JSON.stringify({
+          items: [{ id: "API-902", title: "API reset survivor", status: "blocked", priority: "P0" }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }));
+    render(<OperatorConsole searchParams={{ ws: "today" }} />);
+    await screen.findByText("Seed KPI", {}, { timeout: 5000 });
+    fireEvent.click(screen.getByTestId("operator-task-center-button"));
+    const popover = await screen.findByTestId("operator-task-center", {}, { timeout: 5000 });
+    await waitFor(() => expect(taskSourceChip(popover).getByText("API", { exact: true })).toBeVisible());
+    expect(within(popover).getByText(/API-902/)).toBeVisible();
+    expect(within(popover).queryByText(/TASK-401/)).not.toBeInTheDocument();
+
+    // Same default role, task center still open: the second anonymous
+    // bootstrap must not replace the admitted API rows with demo tasks.
+    fireEvent.click(screen.getByRole("button", { name: "重設視角" }));
+    await waitFor(() => expect(bootstrapReads).toBe(2));
+    // Bootstrap response, JSON body and payload admission each re-pin.
+    await waitFor(() => expect(sessionReadsAfterReset).toBeGreaterThanOrEqual(3));
+    await act(async () => {});
+    expect(screen.queryByTestId("operator-data-unavailable")).not.toBeInTheDocument();
+
+    const resetPopover = screen.getByTestId("operator-task-center");
+    expect(resetPopover).toHaveAttribute("data-task-read-state", "ready");
+    expect(taskSourceChip(resetPopover).getByText("API", { exact: true })).toBeVisible();
+    expect(within(resetPopover).getByText(/API-902/)).toBeVisible();
+    expect(screen.queryByText(/TASK-401/)).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette = await screen.findByTestId("operator-command-palette");
+    const query = within(palette).getByRole("combobox", { name: /Command palette search/ });
+    fireEvent.change(query, { target: { value: "API-902" } });
+    expect(await within(palette).findByRole("option", { name: /API-902/ })).toBeVisible();
+    fireEvent.change(query, { target: { value: "TASK-401" } });
+    expect(within(palette).queryByRole("option", { name: /TASK-401/ })).not.toBeInTheDocument();
+  });
   it("blocks seed data with the unavailable gate and unready banner for an authenticated session", async () => {
     reads(envelopes.seed);
     render(<OperatorConsole searchParams={{ ws: "today" }} />);

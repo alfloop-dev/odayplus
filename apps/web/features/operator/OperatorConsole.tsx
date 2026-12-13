@@ -840,8 +840,13 @@ export function OperatorConsole({
             await pinAccount(subject);
             if (!current()) throw accountChanged;
             setLiveIssues(ISSUE_FIXTURES);
-            setLiveTasks(taskCenterFixtures);
-            setTaskCenterSource("fixture");
+            // Initialize demo tasks only while the task center has no rows. A
+            // same-account re-bootstrap (e.g. reset view) keeps rows the
+            // existing task read already loaded for this anonymous epoch.
+            if (liveTasks.length === 0) {
+              setLiveTasks(taskCenterFixtures);
+              setTaskCenterSource("fixture");
+            }
             setShellDataStatus((status) => status === "loading" ? "fixture" : status);
           }
           setBootstrapAuthMode("fixture");
