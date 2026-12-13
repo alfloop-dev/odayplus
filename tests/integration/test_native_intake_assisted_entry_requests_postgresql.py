@@ -539,7 +539,9 @@ def manual_source_case(source_policy_case, authority, monkeypatch):
 def test_pure_manual_same_uuid_assisted_entry_revocation_tenant_isolation_and_capture(
     manual_source_case, source_policy_case, monkeypatch,
 ):
-    from modules.listing.application.native_intake_assisted_entry import NativeIntakeAssistedEntryOwner
+    from modules.listing.application.native_intake_assisted_entry import (
+        NativeIntakeAssistedEntryOwner,
+    )
     from tests.integration.test_native_intake_assisted_entry_execution_postgresql import Provider
     from tests.integration.test_native_intake_source_policy_postgresql import drive_upstream
 
@@ -731,10 +733,18 @@ def test_two_tenants_own_distinct_manual_uuids_cannot_share_global_source_permis
 def test_manual_source_revocation_is_rechecked_before_proposals_io_and_snapshot_save(
     manual_source_case, boundary, revocation,
 ):
-    from modules.listing.application.native_intake_assisted_entry import NativeIntakeAssistedEntryOwner
-    from modules.listing.application.native_intake_assisted_entry_io import NativeIntakeAssistedEntryIO
-    from modules.listing.application.native_intake_assisted_entry_leases import NativeAssistedCompositeLeases
-    from modules.listing.application.native_intake_assisted_entry_results import commit_assisted_result
+    from modules.listing.application.native_intake_assisted_entry import (
+        NativeIntakeAssistedEntryOwner,
+    )
+    from modules.listing.application.native_intake_assisted_entry_io import (
+        NativeIntakeAssistedEntryIO,
+    )
+    from modules.listing.application.native_intake_assisted_entry_leases import (
+        NativeAssistedCompositeLeases,
+    )
+    from modules.listing.application.native_intake_assisted_entry_results import (
+        commit_assisted_result,
+    )
     from tests.integration.test_native_intake_assisted_entry_execution_postgresql import Provider
     from tests.integration.test_native_intake_identity_postgresql import defer_audit
 

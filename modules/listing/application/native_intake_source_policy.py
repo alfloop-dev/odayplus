@@ -733,8 +733,12 @@ class NativeIntakeSourcePolicyOwner:
             expected_source_id=intake["source_id"], host_match_count=host_match_count,
             now=self._clock(), intake_method=intake["intake_method"])
         if intake["intake_method"] == "MANUAL" and classified.target_state == "AWAITING_ASSISTED_ENTRY":
-            from modules.listing.application.intake_registry_calendar import RegistryIntakeWorkflowPolicy
-            from modules.listing.application.native_intake_requester_authority import current_native_identity_store
+            from modules.listing.application.intake_registry_calendar import (
+                RegistryIntakeWorkflowPolicy,
+            )
+            from modules.listing.application.native_intake_requester_authority import (
+                current_native_identity_store,
+            )
             from shared.auth import Role
 
             identities = current_native_identity_store(self.engine, intake["tenant_id"], before=before)
