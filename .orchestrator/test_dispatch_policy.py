@@ -2556,7 +2556,49 @@ def test_genuine_review_state_dispatches_reviewer() -> None:
     assert queued_events[0]["reason"] == "review_ready_dispatch"
 
 
-def test_review_dispatch_suppressed_when_ci_is_pending() -> None:
+def test_single_pre_review_then_green_final_review() -> None:
+    cfg = _base_test_config()
+    head = "a" * 40
+    task = {
+        "id": "TEST-PRE-REVIEW", "status": "review", "owner": "Claude", "reviewer": "Codex",
+        "review_submission": {
+            "pr_number": 123, "remote_sha": head, "verified_at": "2026-12-01T01:00:00Z",
+            "branch": "task/TEST-PRE-REVIEW", "base_branch": "dev", **_source_evidence(head, "Claude"),
+        },
+    }
+    tasks = {task["id"]: task}
+    api = supervisor.runtime_ai_status
+    with (
+        mock.patch.object(api, "resolve_task_sha", return_value=head),
+        mock.patch.object(api, "task_pr_ci_status", return_value=("OPEN", "pending")) as ci,
+        mock.patch.object(supervisor, "resolve_task_progress_head", return_value=head),
+    ):
+        eligible = supervisor.is_task_review_dispatch_eligible
+        assert eligible(cfg, task, "Codex")
+        assert not eligible(cfg, task, "Claude")
+        first = supervisor.build_dispatch_event(task, "Codex", REASON_REVIEW_READY, tasks)
+        task["pre_review"] = {"binding": api.pre_review_binding(task), "at": "now", "message": "checked"}
+        assert not eligible(cfg, task, "Codex")
+        worker = {"request_snapshot": {"reason": REASON_REVIEW_READY, "metadata": first}}
+        outcome = supervisor.successful_worker_exit_outcome
+        assert outcome(worker, task, terminal_statuses=set()) == "review_decided"
+        for status in ("failure", "unknown", "none"):
+            ci.return_value = ("OPEN", status)
+            assert not eligible(cfg, task, "Codex")
+        ci.return_value = ("OPEN", "success")
+        assert eligible(cfg, task, "Codex")
+        final = supervisor.build_dispatch_event(task, "Codex", REASON_REVIEW_READY, tasks)
+        assert first["key"] != final["key"]
+        worker["request_snapshot"]["metadata"] = final
+        assert outcome(worker, task, terminal_statuses=set()) == "no_progress"
+        ci.return_value = ("OPEN", "pending")
+        task["review_submission"]["verified_at"] = "2026-12-01T02:00:00Z"
+        assert eligible(cfg, task, "Codex")
+        task["review_submission"]["remote_sha"] = "b" * 40
+        assert not eligible(cfg, task, "Codex")
+
+
+def test_review_dispatch_suppressed_when_ci_is_pending_without_verified_submission() -> None:
     cfg = _base_test_config()
     task = {
         "id": "TASK-CI-PENDING-001",
@@ -2866,6 +2908,7 @@ def test_review_dispatch_eligible_when_task_review_gate_pending_but_other_ci_gre
     def fake_gh_json(args, *, cwd=None):
         return {
             "state": "OPEN",
+            "headRefOid": "7" * 40,
             "statusCheckRollup": [
                 {
                     "__typename": "CheckRun",

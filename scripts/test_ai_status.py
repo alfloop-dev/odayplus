@@ -354,6 +354,35 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         self.assertEqual(pending[0]["to"], "Codex")
         self.assertIn("finalize", pending[0]["message"].lower())
 
+    def test_pre_review_is_not_approval_and_cannot_be_replayed(self) -> None:
+        api = ai_status
+        task = api.get_task(self.state, "REG-002")
+        sub = task["review_submission"]
+        sub["verified_at"] = "now"
+        head = sub["remote_sha"]
+        args = ["REG-002", head, "Reviewed tests and changes"]
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude"}),
+            mock.patch.object(api, "resolve_task_sha", return_value=head),
+            mock.patch.object(api, "task_pr_ci_status", return_value=("OPEN", "pending")) as ci,
+        ):
+            with self.assertRaises(SystemExit):
+                api.command_pre_review(self.state, ["REG-002", "b" * 40, "different version"])
+            self.assertNotIn("pre_review", task)
+            api.command_pre_review(self.state, args)
+            self.assertEqual(api.current_pre_review(task)["message"], args[-1])
+            self.assertEqual(task["status"], "review")
+            self.assertNotIn("approved_head", task)
+            with self.assertRaises(SystemExit):
+                api.command_pre_review(self.state, args)
+            with self.assertRaises(SystemExit):
+                api.command_approve(self.state, ["REG-002", "too early"])
+            self.assertIsNone(api.current_pre_review(dict(task, reviewer="Codex")))
+            ci.return_value = ("OPEN", "success")
+            api.command_approve(self.state, ["REG-002", "verified"])
+            ci.assert_called_with("REG-002", task=task, expected_head=head, max_age_seconds=0)
+            self.assertEqual(task["approved_head"], head)
+
     def test_approve_rejects_pending_or_failing_ci(self) -> None:
         # CI Pending
         with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False), \
@@ -11019,6 +11048,7 @@ class ActorCommandMutationGuardTests(unittest.TestCase):
         "done_tooling": [TASK_ID, "1305", "1" * 40, "finished tooling"],
         "supersede": [TASK_ID, "superseded"],
         "approve": [TASK_ID, "approved"],
+        "pre_review": [TASK_ID, "a" * 40, "inspected"],
         "approve_continuation": [TASK_ID, "operator approved review-churn continuation", "2099-01-01T00:00:00Z", "nonce-test"],
         "archive_migrate": [],
         "archive_recovery_apply": [
@@ -12720,6 +12750,26 @@ class TaskPrLookupScopeTests(unittest.TestCase):
         """A checkout without an orchestrator config must degrade, not crash."""
         with mock.patch.object(ai_status, "status_runtime_config", side_effect=RuntimeError("no config")):
             self.assertEqual(ai_status.task_pr_lookup_scope("T-1"), (ai_status.ROOT, [], None))
+
+    def test_review_rollup_requires_exact_pr_head_and_all_required_jobs(self) -> None:
+        api = ai_status
+        head = "d" * 40
+        task = {"id": "R", "review_submission": {"pr_number": 64, "remote_sha": head}}
+        checks = [
+            {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}
+            for name in ("orchestrator", "product", "product-e2e-gate")
+        ]
+        pr = {"state": "OPEN", "headRefOid": head, "statusCheckRollup": checks}
+        api._CI_STATUS_CACHE.clear()
+        with (
+            mock.patch.object(api, "task_pr_lookup_scope", return_value=(api.ROOT, [], 64)),
+            mock.patch.object(api, "run_gh_json_command", return_value=pr) as gh,
+        ):
+            self.assertEqual(api.task_pr_ci_status("R", task=task, expected_head=head)[1], "success")
+            gh.assert_called_once_with(["pr", "view", "64", "--json", "state,statusCheckRollup,headRefOid"], cwd=api.ROOT)
+            self.assertEqual(api.task_pr_ci_status("R", task=task, expected_head="f" * 40)[1], "unknown")
+            checks.pop()
+            self.assertEqual(api.task_pr_ci_status("R", task=task, expected_head=head, max_age_seconds=0)[1], "unknown")
 
     def test_ci_status_asks_the_task_repository_by_pr_number_first(self) -> None:
         calls: list[list[str]] = []

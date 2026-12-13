@@ -2196,6 +2196,13 @@ def successful_worker_exit_outcome(
     if worker_is_review_dispatch(worker):
         if status in {"in_progress", "todo", "blocked"}:
             return "review_decided"
+        note = runtime_ai_status.current_pre_review(task)
+        dispatched = worker_dispatch_task_snapshot(worker)
+        if (note and not dispatched.get("pre_review_at")
+                and dispatched.get("review_head") == note["binding"]["remote_sha"]
+                and normalize_agent_id(str(dispatched.get("reviewer") or ""))
+                == normalize_agent_id(str(note["binding"]["reviewer"]))):
+            return "review_decided"
         return "no_progress"
     if status == "review":
         return "lifecycle_complete"

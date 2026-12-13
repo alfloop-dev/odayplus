@@ -603,8 +603,10 @@ class ReviewDispatchStateReloadTests(unittest.TestCase):
         def gh_pr(args: list[str], *, cwd: Any = None) -> dict[str, Any]:
             return {
                 "state": "OPEN",
+                "headRefOid": self.HEADS.get(f"R-{args[2]}"),
                 "statusCheckRollup": [
-                    {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
+                    {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}
+                    for name in ("orchestrator", "product", "product-e2e-gate")
                 ],
             }
 
