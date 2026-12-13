@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -346,33 +347,67 @@ class NetPlanConstraints:
     enforce_lease_admissibility: bool = False
     max_lease_overlap_days: int | None = None
 
+    # Multi-period sequencing & per-period resource caps (ODP-FR-NET-002).
+    # Empty/False defaults preserve the exact single-period contract and hash.
+    enforce_multiperiod_sequencing: bool = False
+    max_budget_by_period: Mapping[str, float] = field(default_factory=dict)
+    max_construction_days_by_period: Mapping[str, float] = field(default_factory=dict)
+    max_equipment_units_by_period: Mapping[str, float] = field(default_factory=dict)
+    max_labour_headcount_by_period: Mapping[str, float] = field(default_factory=dict)
+
     policy_version: str = NETPLAN_POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        _require_bool(
+            self.enforce_multiperiod_sequencing,
+            field_name="enforce_multiperiod_sequencing",
+        )
+        for field_name in (
+            "max_budget_by_period",
+            "max_construction_days_by_period",
+            "max_equipment_units_by_period",
+            "max_labour_headcount_by_period",
+        ):
+            normalized = _period_cap_mapping(
+                getattr(self, field_name), field_name=field_name
+            )
+            object.__setattr__(self, field_name, normalized)
 
     @property
     def lease_constraint_active(self) -> bool:
         return bool(self.enforce_lease_admissibility or self.max_lease_overlap_days is not None)
 
+    @property
+    def sequencing_constraint_active(self) -> bool:
+        return bool(
+            self.enforce_multiperiod_sequencing
+            or self.max_budget_by_period
+            or self.max_construction_days_by_period
+            or self.max_equipment_units_by_period
+            or self.max_labour_headcount_by_period
+        )
+
     def modelled_classes(self) -> tuple[ConstraintClass, ...]:
         """Which of the eight classes this constraint set actually binds.
 
         Capital is always bound: ``max_budget`` is required. The rest appear
-        only when a cap or enforcement flag was supplied for them. Sequencing
-        never appears -- the model has no time dimension yet, so a plan from
-        this solver has never been tested against sequencing.
+        only when a cap or enforcement flag was supplied for them.
         """
         present = [ConstraintClass.CAPITAL]
         if self.lease_constraint_active:
             present.append(ConstraintClass.LEASE)
-        if self.max_construction_days is not None:
+        if self.max_construction_days is not None or bool(self.max_construction_days_by_period):
             present.append(ConstraintClass.CONSTRUCTION)
-        if self.max_equipment_units is not None:
+        if self.max_equipment_units is not None or bool(self.max_equipment_units_by_period):
             present.append(ConstraintClass.EQUIPMENT)
-        if self.max_labour_headcount is not None:
+        if self.max_labour_headcount is not None or bool(self.max_labour_headcount_by_period):
             present.append(ConstraintClass.LABOUR)
         if self.min_coverage_delta is not None:
             present.append(ConstraintClass.COVERAGE)
         if self.max_open_per_dilution_zone is not None:
             present.append(ConstraintClass.DILUTION)
+        if self.sequencing_constraint_active:
+            present.append(ConstraintClass.SEQUENCING)
         return tuple(present)
 
     def unmodelled_classes(self) -> tuple[ConstraintClass, ...]:
@@ -399,6 +434,14 @@ class NetPlanConstraints:
                 field_name="enforce_lease_admissibility",
             ),
             max_lease_overlap_days=_optional_int(data.get("max_lease_overlap_days")),
+            enforce_multiperiod_sequencing=_require_bool(
+                data.get("enforce_multiperiod_sequencing", False),
+                field_name="enforce_multiperiod_sequencing",
+            ),
+            max_budget_by_period=data.get("max_budget_by_period") or {},
+            max_construction_days_by_period=data.get("max_construction_days_by_period") or {},
+            max_equipment_units_by_period=data.get("max_equipment_units_by_period") or {},
+            max_labour_headcount_by_period=data.get("max_labour_headcount_by_period") or {},
             policy_version=str(data.get("policy_version", NETPLAN_POLICY_VERSION)),
         )
 
@@ -422,6 +465,16 @@ class NetPlanConstraints:
         if self.enforce_lease_admissibility or self.max_lease_overlap_days is not None:
             payload["enforce_lease_admissibility"] = self.enforce_lease_admissibility
             payload["max_lease_overlap_days"] = self.max_lease_overlap_days
+        if self.enforce_multiperiod_sequencing:
+            payload["enforce_multiperiod_sequencing"] = True
+        if self.max_budget_by_period:
+            payload["max_budget_by_period"] = dict(self.max_budget_by_period)
+        if self.max_construction_days_by_period:
+            payload["max_construction_days_by_period"] = dict(self.max_construction_days_by_period)
+        if self.max_equipment_units_by_period:
+            payload["max_equipment_units_by_period"] = dict(self.max_equipment_units_by_period)
+        if self.max_labour_headcount_by_period:
+            payload["max_labour_headcount_by_period"] = dict(self.max_labour_headcount_by_period)
         return payload
 
 
@@ -821,6 +874,25 @@ def _optional_int(value: Any) -> int | None:
 
 def _action_count_mapping(data: Mapping[str, Any]) -> dict[NetworkAction, int]:
     return {NetworkAction(str(action).upper()): int(count) for action, count in data.items()}
+
+
+def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{field_name} must be a mapping of period_key to non-negative float")
+    normalized: dict[str, float] = {}
+    for raw_key, raw_value in sorted(data.items(), key=lambda item: str(item[0])):
+        period_key = str(raw_key or "").strip()
+        if not period_key:
+            raise ValueError(f"{field_name} keys must be non-empty period_key strings")
+        if isinstance(raw_value, bool):
+            raise ValueError(f"{field_name}[{period_key!r}] must be numeric, got bool")
+        numeric = float(raw_value)
+        if not math.isfinite(numeric) or numeric < 0.0:
+            raise ValueError(
+                f"{field_name}[{period_key!r}] must be a finite number >= 0.0, got {raw_value!r}"
+            )
+        normalized[period_key] = numeric
+    return normalized
 
 
 def canonical_sha256(payload: Mapping[str, Any]) -> str:

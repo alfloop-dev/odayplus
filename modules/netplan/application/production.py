@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -23,13 +22,24 @@ from solver.netplan import (
     NetworkPlanSolveResult,
 )
 from solver.netplan.optimizer import (
+    _action_signature_for_actions,
     _candidate_from_selected,
+    _decision_slot_count,
     _destination_site_option_groups,
     _effective_budget_cost,
+    _entity_period_groups,
+    _is_candidate_entity_options,
+    _is_multiperiod_domain,
+    _normalized_period_key,
     _option_is_lease_admissible,
+    _ordered_periods,
+    _period_sort_key,
     _require_declared_resource,
     _require_lease_admissibility,
     _require_open_options_declare_zone,
+    _require_sequencing_inputs,
+    _validate_option_domain,
+    compute_solver_problem_hash,
     diagnose_infeasible,
 )
 from solver.netplan.robust import (
@@ -225,9 +235,16 @@ class NetPlanProductionExecutor:
                 f"CVXPY robust NetPlan returned unsupported status {robust.solver_status!r}"
             )
 
+        is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
+        slot_count = _decision_slot_count(scenario.options_by_entity)
+        ordered_periods = _ordered_periods(scenario.options_by_entity)
         admissible_frontier_options = tuple(
             EvolutionaryPortfolioOption(
-                option_id=f"{option.entity_id}:{option.action.value}",
+                option_id=(
+                    f"{option.entity_id}@{_normalized_period_key(option.period_key)}:{option.action.value}"
+                    if is_multiperiod
+                    else f"{option.entity_id}:{option.action.value}"
+                ),
                 expected_gross_margin=option.expected_gross_margin,
                 budget_cost=_effective_budget_cost(option, scenario.constraints),
                 risk_score=option.risk_score,
@@ -243,7 +260,12 @@ class NetPlanProductionExecutor:
             )
             for options in scenario.options_by_entity.values()
         )
-        if not admissible_frontier_options or has_entity_without_admissible:
+        min_frontier_selected = len(scenario.options_by_entity)
+        if (
+            not admissible_frontier_options
+            or has_entity_without_admissible
+            or len(admissible_frontier_options) < min_frontier_selected
+        ):
             frontier = EvolutionaryPortfolioResult(
                 status="infeasible",
                 candidates=(),
@@ -256,8 +278,8 @@ class NetPlanProductionExecutor:
                 frontier = solve_portfolio_frontier(
                     options=admissible_frontier_options,
                     max_budget=scenario.constraints.max_budget,
-                    min_selected=len(scenario.options_by_entity),
-                    max_selected=len(scenario.options_by_entity),
+                    min_selected=min_frontier_selected,
+                    max_selected=min(slot_count, len(admissible_frontier_options)),
                 )
             except (ImportError, OssCapabilityUnavailable) as exc:
                 raise NetPlanSolverUnavailableError(
@@ -282,12 +304,21 @@ class NetPlanProductionExecutor:
                 "NetPlan solver library metadata is unavailable"
             ) from exc
 
+        problem_hash = compute_solver_problem_hash(
+            scenario.options_by_entity,
+            scenario.constraints,
+            100_000.0,
+            alternative_limit,
+            scenario.model_version,
+        )
         metadata = {
             "mode": "production_oss",
             "model_version": scenario.model_version,
             "feature_version": scenario.feature_version,
             "policy_version": scenario.constraints.policy_version,
+            "problem_hash": problem_hash,
             "source_snapshot_ids": source_snapshot_ids,
+            **({"periods": list(ordered_periods)} if ordered_periods else {}),
             **({"lease_admissibility": lease_metadata} if lease_metadata is not None else {}),
             "engines": {
                 "authoritative": {
@@ -334,6 +365,23 @@ class NetPlanProductionExecutor:
         return NetPlanProductionExecution(result=primary, metadata=metadata)
 
 
+def _selection_key_set(
+    options_by_entity: Mapping[str, tuple[ActionOption, ...]],
+    selected_actions: tuple[ActionOption, ...],
+) -> frozenset[tuple[str, int]]:
+    selected_identities = {
+        (option.entity_id, _normalized_period_key(option.period_key), option.action)
+        for option in selected_actions
+    }
+    return frozenset(
+        (entity_id, index)
+        for entity_id, options in options_by_entity.items()
+        for index, option in enumerate(options)
+        if (entity_id, _normalized_period_key(option.period_key), option.action)
+        in selected_identities
+    )
+
+
 def _solve_cp_sat_alternatives(
     scenario: NetPlanScenario,
     *,
@@ -349,38 +397,46 @@ def _solve_cp_sat_alternatives(
     manufacture production evidence.
     """
     excluded = {_selected_action_signature(primary.selected_actions)}
+    excluded_selections = {_selection_key_set(scenario.options_by_entity, primary.selected_actions)}
+    slot_count = _decision_slot_count(scenario.options_by_entity)
     alternatives: list[NetworkPlanCandidate] = []
     for _ in range(alternative_limit):
         candidate_result = _solve_ortools_cp_sat(
             scenario,
-            excluded_signatures=excluded,
+            excluded_selections=excluded_selections,
         )
         if candidate_result.solver_status not in {STATUS_OPTIMAL, STATUS_FEASIBLE}:
             break
         candidate = _candidate_from_selected(
-            sorted(candidate_result.selected_actions, key=lambda action: action.entity_id),
+            sorted(
+                candidate_result.selected_actions,
+                key=lambda action: (action.entity_id, _period_sort_key(action.period_key)),
+            ),
             scenario.constraints,
             100_000.0,
+            decision_slot_count=slot_count,
         )
         if candidate.action_signature in excluded:
             break
         alternatives.append(candidate)
         excluded.add(candidate.action_signature)
+        excluded_selections.add(
+            _selection_key_set(scenario.options_by_entity, candidate.actions)
+        )
     return tuple(alternatives)
 
 
 def _selected_action_signature(
     selected_actions: tuple[ActionOption, ...],
 ) -> tuple[tuple[str, str], ...]:
-    return tuple(
-        sorted((action.entity_id, action.action.value) for action in selected_actions)
-    )
+    return _action_signature_for_actions(selected_actions)
 
 
 def _solve_ortools_cp_sat(
     scenario: NetPlanScenario,
     *,
     excluded_signatures: set[tuple[tuple[str, str], ...]] | None = None,
+    excluded_selections: set[frozenset[tuple[str, int]]] | None = None,
 ) -> NetworkPlanSolveResult:
     try:
         from ortools.sat.python import cp_model
@@ -390,6 +446,8 @@ def _solve_ortools_cp_sat(
         not options for options in scenario.options_by_entity.values()
     ):
         return _infeasible_primary(scenario)
+    _validate_option_domain(dict(scenario.options_by_entity))
+    _require_sequencing_inputs(scenario.options_by_entity, scenario.constraints)
     if scenario.constraints.lease_constraint_active:
         _require_lease_admissibility(scenario.options_by_entity)
 
@@ -401,8 +459,46 @@ def _solve_ortools_cp_sat(
         for entity_id, options in scenario.options_by_entity.items()
         for index, _option in enumerate(options)
     }
-    for entity_id, options in scenario.options_by_entity.items():
-        model.add(sum(variables[(entity_id, index)] for index in range(len(options))) == 1)
+    entity_groups = _entity_period_groups(scenario.options_by_entity)
+    slot_count = _decision_slot_count(scenario.options_by_entity)
+
+    # Per-period selection with terminal EXIT state continuity and candidate lifecycle.
+    for entity_id, period_groups in entity_groups.items():
+        for period_idx, (_period_key, members) in enumerate(period_groups):
+            prior_exits = [
+                variables[(entity_id, idx)]
+                for prev_idx in range(period_idx)
+                for idx, opt in period_groups[prev_idx][1]
+                if opt.action is NetworkAction.EXIT
+            ]
+            model.add(
+                sum(variables[(entity_id, idx)] for idx, _ in members) + sum(prior_exits) == 1
+            )
+
+        open_vars = [
+            variables[(entity_id, idx)]
+            for _p, members in period_groups
+            for idx, opt in members
+            if opt.action is NetworkAction.OPEN
+        ]
+        if len(open_vars) > 1:
+            model.add(sum(open_vars) <= 1)
+        if _is_candidate_entity_options(scenario.options_by_entity[entity_id]) and len(period_groups) > 1:
+            for period_idx, (_period_key, members) in enumerate(period_groups):
+                post_open_vars = [
+                    variables[(entity_id, idx)]
+                    for idx, opt in members
+                    if opt.action in {NetworkAction.IMPROVE, NetworkAction.MOVE, NetworkAction.EXIT}
+                ]
+                if post_open_vars:
+                    prior_open_vars = [
+                        variables[(entity_id, idx)]
+                        for prev_idx in range(period_idx)
+                        for idx, opt in period_groups[prev_idx][1]
+                        if opt.action is NetworkAction.OPEN
+                    ]
+                    model.add(sum(post_open_vars) <= sum(prior_open_vars))
+
     if scenario.constraints.lease_constraint_active:
         for entity_id, options in scenario.options_by_entity.items():
             for index, option in enumerate(options):
@@ -412,15 +508,30 @@ def _solve_ortools_cp_sat(
         scenario.options_by_entity
     ).items():
         model.add(sum(variables[(entity_id, index)] for entity_id, index in members) <= 1)
+
+    all_var_keys = list(variables)
+    for selection in excluded_selections or set():
+        model.add(
+            sum(1 - variables[key] for key in selection)
+            + sum(variables[key] for key in all_var_keys if key not in selection)
+            >= 1
+        )
     for signature in excluded_signatures or set():
         selected_variables = [
             variables[(entity_id, index)]
-            for entity_id, action in signature
+            for key, action in signature
+            for entity_id in (key.rsplit("@", 1)[0] if "@" in key else key,)
+            if entity_id in scenario.options_by_entity
             for index, option in enumerate(scenario.options_by_entity[entity_id])
             if option.action.value == action
+            and (
+                "@" not in key
+                or _normalized_period_key(option.period_key) == key.rsplit("@", 1)[1]
+            )
         ]
-        if len(selected_variables) == len(scenario.options_by_entity):
-            model.add(sum(selected_variables) <= len(scenario.options_by_entity) - 1)
+        if selected_variables:
+            model.add(sum(selected_variables) <= len(selected_variables) - 1)
+
     model.add(
         sum(
             variables[(entity_id, index)]
@@ -430,6 +541,17 @@ def _solve_ortools_cp_sat(
         )
         <= round(scenario.constraints.max_budget * money_scale)
     )
+    for period_key, cap in scenario.constraints.max_budget_by_period.items():
+        model.add(
+            sum(
+                variables[(entity_id, index)]
+                * round(_effective_budget_cost(option, scenario.constraints) * money_scale)
+                for entity_id, options in scenario.options_by_entity.items()
+                for index, option in enumerate(options)
+                if _normalized_period_key(option.period_key) == period_key
+            )
+            <= round(cap * money_scale)
+        )
     if scenario.constraints.min_expected_gross_margin is not None:
         model.add(
             sum(
@@ -448,7 +570,6 @@ def _solve_ortools_cp_sat(
             )
             >= scenario.constraints.min_capacity_delta
         )
-    entity_count = len(scenario.options_by_entity)
     if scenario.constraints.max_average_risk is not None:
         model.add(
             sum(
@@ -456,7 +577,7 @@ def _solve_ortools_cp_sat(
                 for entity_id, options in scenario.options_by_entity.items()
                 for index, option in enumerate(options)
             )
-            <= round(scenario.constraints.max_average_risk * entity_count * risk_scale)
+            <= round(scenario.constraints.max_average_risk * slot_count * risk_scale)
         )
     for action, minimum in scenario.constraints.min_action_counts.items():
         model.add(
@@ -480,30 +601,48 @@ def _solve_ortools_cp_sat(
         )
 
     # ODP-FR-NET-002 in the production solver.
-    #
-    # These duplicate `solver/netplan/optimizer.py`, which is the shape that let
-    # the gap open: the pywraplp model there and this CP-SAT model are two
-    # implementations of one requirement, and a constraint added to one is
-    # simply absent from the other. NetPlanService routes production solves
-    # through here, so constraints that exist only in the other file are
-    # constraints production does not have.
-    for attribute, cap, label in (
-        ("construction_days", scenario.constraints.max_construction_days, "max_construction_days"),
-        ("equipment_units", scenario.constraints.max_equipment_units, "max_equipment_units"),
-        ("labour_headcount", scenario.constraints.max_labour_headcount, "max_labour_headcount"),
+    for attribute, cap, label, period_caps in (
+        (
+            "construction_days",
+            scenario.constraints.max_construction_days,
+            "max_construction_days",
+            scenario.constraints.max_construction_days_by_period,
+        ),
+        (
+            "equipment_units",
+            scenario.constraints.max_equipment_units,
+            "max_equipment_units",
+            scenario.constraints.max_equipment_units_by_period,
+        ),
+        (
+            "labour_headcount",
+            scenario.constraints.max_labour_headcount,
+            "max_labour_headcount",
+            scenario.constraints.max_labour_headcount_by_period,
+        ),
     ):
-        if cap is None:
-            continue
-        _require_declared_resource(scenario.options_by_entity, attribute, label)
-        model.add(
-            sum(
-                variables[(entity_id, index)]
-                * round(float(getattr(option, attribute)) * money_scale)
-                for entity_id, options in scenario.options_by_entity.items()
-                for index, option in enumerate(options)
+        if cap is not None:
+            _require_declared_resource(scenario.options_by_entity, attribute, label)
+            model.add(
+                sum(
+                    variables[(entity_id, index)]
+                    * round(float(getattr(option, attribute)) * money_scale)
+                    for entity_id, options in scenario.options_by_entity.items()
+                    for index, option in enumerate(options)
+                )
+                <= round(cap * money_scale)
             )
-            <= round(cap * money_scale)
-        )
+        for period_key, period_cap in period_caps.items():
+            model.add(
+                sum(
+                    variables[(entity_id, index)]
+                    * round(float(getattr(option, attribute)) * money_scale)
+                    for entity_id, options in scenario.options_by_entity.items()
+                    for index, option in enumerate(options)
+                    if _normalized_period_key(option.period_key) == period_key
+                )
+                <= round(period_cap * money_scale)
+            )
 
     if scenario.constraints.min_coverage_delta is not None:
         _require_declared_resource(
@@ -542,14 +681,16 @@ def _solve_ortools_cp_sat(
         sum(
             variables[(entity_id, index)]
             * (
-                round(option.expected_gross_margin * money_scale)
-                - round(option.risk_score * 100_000 * money_scale / entity_count)
+                round(option.expected_gross_margin * money_scale) * slot_count
+                - round(option.risk_score * 100_000 * money_scale)
             )
             for entity_id, options in scenario.options_by_entity.items()
             for index, option in enumerate(options)
         )
     )
     solver = cp_model.CpSolver()
+    solver.parameters.num_search_workers = 1
+    solver.parameters.random_seed = 42
     status = solver.solve(model)
     if status == cp_model.INFEASIBLE:
         return _infeasible_primary(scenario)
@@ -557,43 +698,33 @@ def _solve_ortools_cp_sat(
         raise NetPlanSolverUnavailableError(
             f"OR-Tools CP-SAT returned unsupported status {status!r}"
         )
-    selected = tuple(
-        option
-        for entity_id, options in scenario.options_by_entity.items()
-        for index, option in enumerate(options)
-        if solver.value(variables[(entity_id, index)])
+    selected = sorted(
+        (
+            option
+            for entity_id, options in scenario.options_by_entity.items()
+            for index, option in enumerate(options)
+            if solver.value(variables[(entity_id, index)])
+        ),
+        key=lambda option: (option.entity_id, _period_sort_key(option.period_key)),
     )
-    expected = round(sum(option.expected_gross_margin for option in selected), 4)
-    budget = round(
-        sum(_effective_budget_cost(option, scenario.constraints) for option in selected),
-        4,
+    candidate = _candidate_from_selected(
+        selected,
+        scenario.constraints,
+        100_000.0,
+        decision_slot_count=slot_count,
     )
-    average_risk = round(
-        sum(option.risk_score for option in selected) / len(selected),
-        4,
-    )
-    capacity = sum(option.capacity_delta for option in selected)
-    counts = dict(Counter(option.action for option in selected))
-    bindings: list[str] = []
-    if abs(budget - scenario.constraints.max_budget) <= 0.01:
-        bindings.append("max_budget")
-    if (
-        scenario.constraints.min_expected_gross_margin is not None
-        and abs(expected - scenario.constraints.min_expected_gross_margin) <= 0.01
-    ):
-        bindings.append("min_expected_gross_margin")
     return NetworkPlanSolveResult(
         modelled_constraint_classes=scenario.constraints.modelled_classes(),
         unmodelled_constraint_classes=scenario.constraints.unmodelled_classes(),
         solver_status=(STATUS_OPTIMAL if status == cp_model.OPTIMAL else STATUS_FEASIBLE),
-        objective_value=round(float(solver.objective_value) / money_scale, 4),
-        selected_actions=selected,
-        expected_gross_margin=expected,
-        budget_usage=budget,
-        average_risk=average_risk,
-        capacity_delta=capacity,
-        action_counts=counts,
-        binding_constraints=tuple(bindings),
+        objective_value=candidate.objective_value,
+        selected_actions=candidate.actions,
+        expected_gross_margin=candidate.expected_gross_margin,
+        budget_usage=candidate.budget_usage,
+        average_risk=candidate.average_risk,
+        capacity_delta=candidate.capacity_delta,
+        action_counts=candidate.action_counts,
+        binding_constraints=candidate.binding_constraints,
         solver_version=NETPLAN_PRODUCTION_SOLVER_VERSION,
     )
 
@@ -628,38 +759,44 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
         Scenario("expected", 0.5),
         Scenario("upside", 0.25),
     )
-    options = {
-        entity_id: tuple(
-            ScenarioActionOption(
-                option_id=f"{option.entity_id}:{option.action.value}",
-                entity_id=option.entity_id,
-                action=option.action,
-                scenario_values={
-                    "downside": max(
-                        0.0,
-                        option.expected_gross_margin * (1.0 - option.risk_score),
-                    ),
-                    "expected": option.expected_gross_margin,
-                    "upside": option.expected_gross_margin
-                    * (1.0 + (1.0 - option.risk_score) * 0.1),
-                },
-                budget_cost=_effective_budget_cost(option, scenario.constraints),
-                risk_score=option.risk_score,
-                capacity_delta=option.capacity_delta,
-                admissible=_option_is_lease_admissible(option, scenario.constraints),
-                destination_site_id=option.destination_site_id,
+    is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
+    options: dict[str, list[ScenarioActionOption]] = {}
+    for entity_id in sorted(scenario.options_by_entity):
+        for option in scenario.options_by_entity[entity_id]:
+            period = _normalized_period_key(option.period_key)
+            slot_entity_id = f"{entity_id}@{period}" if is_multiperiod else entity_id
+            dest_site = option.destination_site_id or (
+                option.entity_id if option.action is NetworkAction.OPEN else None
             )
-            for option in entity_options
-        )
-        for entity_id, entity_options in scenario.options_by_entity.items()
-    }
+            options.setdefault(slot_entity_id, []).append(
+                ScenarioActionOption(
+                    option_id=f"{slot_entity_id}:{option.action.value}",
+                    entity_id=slot_entity_id,
+                    action=option.action,
+                    scenario_values={
+                        "downside": max(
+                            0.0,
+                            option.expected_gross_margin * (1.0 - option.risk_score),
+                        ),
+                        "expected": option.expected_gross_margin,
+                        "upside": option.expected_gross_margin
+                        * (1.0 + (1.0 - option.risk_score) * 0.1),
+                    },
+                    budget_cost=_effective_budget_cost(option, scenario.constraints),
+                    risk_score=option.risk_score,
+                    capacity_delta=option.capacity_delta,
+                    admissible=_option_is_lease_admissible(option, scenario.constraints),
+                    destination_site_id=dest_site,
+                )
+            )
+    grouped_options = {key: tuple(items) for key, items in options.items()}
     minimums = (
         {"expected": scenario.constraints.min_expected_gross_margin}
         if scenario.constraints.min_expected_gross_margin is not None
         else {}
     )
     return solve_robust_network_plan(
-        options_by_entity=options,
+        options_by_entity=grouped_options,
         scenarios=scenarios,
         constraints=RobustNetPlanConstraints(
             max_budget=scenario.constraints.max_budget,

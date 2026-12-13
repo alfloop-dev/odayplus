@@ -34,6 +34,9 @@ from modules.netplan import (
     LeaseAdmissibilityChecker,
     LeaseAdmissibilityStatus,
     LeaseDataset,
+    ManagementApprovalReceipt,
+    ManagementBaselineInput,
+    NetPlanApprovalError,
     NetPlanConstraints,
     NetPlanProductionExecutionError,
     NetPlanProductionExecutor,
@@ -43,10 +46,15 @@ from modules.netplan import (
     NetworkAction,
     StoreLeaseContract,
     build_scenario_options,
+    compute_solver_problem_hash,
     load_lease_dataset,
     parse_planning_horizon,
 )
 from shared.auth import Role
+from shared.governance import (
+    InMemoryDecisionPolicyRepository,
+    default_netplan_disclosure_policy,
+)
 from shared.infrastructure.persistence import (
     DurableNetPlanRepository,
     SqliteDocumentStore,
@@ -57,6 +65,7 @@ from solver.netplan import (
     STATUS_INFEASIBLE,
     STATUS_OPTIMAL,
     ActionOption,
+    FixedManagementApprovalReceiptVerifier,
     solve_network_plan,
 )
 from tests.integration._authz import auth_headers
@@ -2815,3 +2824,362 @@ class TestReviewRegressionR13BreakClauseExitWithinHorizon:
         assert early_nat_eval.is_admissible, early_nat_eval.reason
         assert early_nat_eval.overlap_window_days == 14
         assert "exit=2026-10-15" in early_nat_eval.reason
+
+
+class TestMultiPeriodLeaseAdmissibilityAndSimulatedGuard:
+    """Multi-period lease blocking + SIMULATED lease cannot masquerade as authoritative."""
+
+    def test_multiperiod_lease_expiry_blocks_keep_and_forces_or_blocks_exit_in_both_solvers(
+        self,
+    ) -> None:
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        base_store = dataset.stores_by_id["STR-KHH-002"]
+        # Expires end of 2026Q4 without renewal option -> KEEP inadmissible in 2027Q1.
+        expiring_q4 = replace(
+            base_store,
+            lease_expiry_date=date(2026, 12, 31),
+            renewal_option_flag=False,
+            early_termination_penalty=0.0,
+            restoration_cost_estimate=0.0,
+        )
+        checker = LeaseAdmissibilityChecker()
+
+        def _period_store_options(contract: StoreLeaseContract) -> dict[str, tuple[ActionOption, ...]]:
+            opts: list[ActionOption] = []
+            for pkey in ("2026Q4", "2027Q1"):
+                p_start, p_end = parse_planning_horizon(pkey)
+                keep_eval = checker.evaluate_existing_store(
+                    contract, NetworkAction.KEEP, evaluation_date=p_start, horizon_end=p_end
+                )
+                exit_eval = checker.evaluate_existing_store(
+                    contract, NetworkAction.EXIT, evaluation_date=p_start, horizon_end=p_end
+                )
+                opts.extend(
+                    (
+                        ActionOption(
+                            entity_id=contract.store_id,
+                            action=NetworkAction.KEEP,
+                            expected_gross_margin=100_000.0,
+                            budget_cost=(
+                                keep_eval.adjusted_budget_cost
+                                if keep_eval.adjusted_budget_cost is not None
+                                else 0.0
+                            ),
+                            risk_score=0.1,
+                            period_key=pkey,
+                            source_snapshot_ids=("snap-khh-mp",),
+                            lease_admissibility=keep_eval,
+                        ),
+                        ActionOption(
+                            entity_id=contract.store_id,
+                            action=NetworkAction.EXIT,
+                            expected_gross_margin=0.0,
+                            budget_cost=(
+                                exit_eval.adjusted_budget_cost
+                                if exit_eval.adjusted_budget_cost is not None
+                                else 0.0
+                            ),
+                            risk_score=0.05,
+                            capacity_delta=-1,
+                            period_key=pkey,
+                            source_snapshot_ids=("snap-khh-mp",),
+                            lease_admissibility=exit_eval,
+                        ),
+                    )
+                )
+            return {contract.store_id: tuple(opts)}
+
+        constraints = NetPlanConstraints(
+            max_budget=200_000.0,
+            enforce_lease_admissibility=True,
+            enforce_multiperiod_sequencing=True,
+        )
+        # 1. Lease expires end of 2026Q4: KEEP is admissible in 2026Q4, blocked in 2027Q1
+        #    (forcing EXIT in 2027Q1 rather than KEEP@2027Q1).
+        expiring_opts = _period_store_options(expiring_q4)
+        keep_q1 = next(
+            o for o in expiring_opts[expiring_q4.store_id]
+            if o.period_key == "2027Q1" and o.action is NetworkAction.KEEP
+        )
+        assert keep_q1.lease_admissibility is not None
+        assert not keep_q1.lease_admissibility.is_admissible
+        assert keep_q1.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+        mip_ok, cpsat_ok, meta_ok = _solve_both(
+            expiring_opts, constraints, alternative_limit=1
+        )
+        _assert_dual_solver_parity(mip_ok, cpsat_ok)
+        assert cpsat_ok.solver_status == STATUS_OPTIMAL
+        assert [(a.period_key, a.action) for a in cpsat_ok.selected_actions] == [
+            ("2026Q4", NetworkAction.KEEP),
+            ("2027Q1", NetworkAction.EXIT),
+        ]
+        assert meta_ok["lease_admissibility"]["simulated_data_only"] is True
+        assert meta_ok["lease_admissibility"]["data_provenance"] == "SIMULATED_ONLY"
+
+        # 2. If EXIT in 2026Q4 is blocked (break_clause_allowed=False) and in 2027Q1
+        #    KEEP is blocked (expiry 2027-01-15) and EXIT is blocked (unmeasured penalty)
+        #    -> INFEASIBLE with DIAG_LEASE_INADMISSIBLE.
+        blocked_both = replace(
+            base_store,
+            lease_expiry_date=date(2027, 1, 15),
+            renewal_option_flag=False,
+            break_clause_allowed=False,
+            early_termination_penalty=None,
+        )
+        mip_inf, cpsat_inf, _ = _solve_both(
+            _period_store_options(blocked_both), constraints, alternative_limit=1
+        )
+        _assert_dual_solver_parity(mip_inf, cpsat_inf)
+        assert cpsat_inf.solver_status == STATUS_INFEASIBLE
+        assert any(
+            d.violated_constraint == "DIAG_LEASE_INADMISSIBLE" for d in cpsat_inf.diagnostics
+        )
+
+    def test_simulated_lease_cannot_be_approved_as_authoritative_decision(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+        dataset = load_lease_dataset(PILOT_LEASE_DATASET_PATH)
+        sim_store = dataset.stores_by_id["STR-KHH-002"]
+        repo = InMemoryNetPlanRepository()
+        tenant = "tenant-sim-guard"
+        principal = "principal://network-director"
+        role = "network-planning-authority"
+        policy_repo = InMemoryDecisionPolicyRepository(
+            [
+                replace(
+                    default_netplan_disclosure_policy(tenant),
+                    effective_from=datetime(2020, 1, 1, tzinfo=UTC),
+                )
+            ]
+        )
+        constraints = NetPlanConstraints(
+            max_budget=500_000.0,
+            max_construction_days=100.0,
+            max_equipment_units=10.0,
+            max_labour_headcount=10.0,
+            min_coverage_delta=-5.0,
+            max_open_per_dilution_zone=1,
+            enforce_lease_admissibility=True,
+        )
+        store_in = ExistingStoreInput(
+            store_id="STR-KHH-002",
+            baseline_gross_margin=100_000.0,
+            source_snapshot_ids=("snap-store-khh",),
+        )
+        sim_opts = build_scenario_options(
+            existing_stores=(store_in,),
+            store_leases={"STR-KHH-002": sim_store},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        sim_opts = {
+            k: tuple(
+                replace(
+                    o,
+                    construction_days=0.0,
+                    equipment_units=0.0,
+                    labour_headcount=0.0,
+                    coverage_delta=0.0,
+                )
+                for o in v
+            )
+            for k, v in sim_opts.items()
+        }
+        scenario_id = "scn-sim-guard-001"
+        moment = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
+        solved_sim = NetPlanProductionExecutor().execute(
+            _scenario(sim_opts, constraints, scenario_id=scenario_id),
+            alternative_limit=1,
+        ).result
+        baseline = ManagementBaselineInput(
+            baseline_id=scenario_id,
+            baseline_name="sim guard",
+            scenario_id=scenario_id,
+            actions_by_entity={a.entity_id: a.action for a in solved_sim.selected_actions},
+            approval_receipt_id="rcpt-sim-guard-1",
+            source_snapshot_ids=tuple(
+                sorted({s for a in solved_sim.selected_actions for s in a.source_snapshot_ids})
+            ),
+            scope=f"tenant:{tenant}",
+            release_id=HORIZON,
+        )
+        receipt = ManagementApprovalReceipt(
+            receipt_id="rcpt-sim-guard-1",
+            source_system="mgmt",
+            principal_id=principal,
+            principal_role=role,
+            decision="APPROVED",
+            approval_reference_id="APR-SIM-1",
+            issued_at="2026-09-01T00:00:00Z",
+            expires_at="2026-12-31T00:00:00Z",
+            scenario_id=scenario_id,
+            baseline_id=scenario_id,
+            baseline_name="sim guard",
+            scope=baseline.scope,
+            release_id=HORIZON,
+            policy_version=constraints.policy_version,
+            actions_by_entity=baseline.actions_by_entity,
+            source_snapshot_ids=baseline.source_snapshot_ids,
+            baseline_content_hash=baseline.compute_canonical_hash(constraints=constraints),
+            solver_problem_hash=compute_solver_problem_hash(sim_opts, constraints, 100_000.0, 1),
+            receipt_hash="",
+        )
+        receipt = replace(receipt, receipt_hash=receipt.compute_receipt_hash())
+        verifier = FixedManagementApprovalReceiptVerifier(
+            receipts={receipt.receipt_id: receipt},
+            source_system="mgmt",
+            principal_id=principal,
+            principal_role=role,
+            clock=lambda: moment,
+        )
+        service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            approval_verifier=verifier,
+            policy_repository=policy_repo,
+        )
+        scn = NetPlanScenario(
+            scenario_id=scenario_id,
+            tenant_id=tenant,
+            scenario_name="sim guard",
+            planning_horizon=HORIZON,
+            options_by_entity=sim_opts,
+            constraints=constraints,
+            status=NetPlanScenarioStatus.DRAFT,
+            created_at=moment,
+            correlation_id="corr-sim-guard",
+            evaluation_date=EVAL_DATE,
+        )
+        repo.save_scenario(scn)
+        service.solve(scenario_id, solved_at=moment, alternative_limit=1)
+        service.acknowledge_unmodelled_constraints(
+            scenario_id,
+            actor_id=principal,
+            reason="sequencing accepted",
+            acknowledged_classes=("SEQUENCING",),
+            approval_receipt_id=receipt.receipt_id,
+            acknowledged_at=moment,
+        )
+        service.submit_for_approval(scenario_id, actor="planner", occurred_at=moment)
+        with pytest.raises(NetPlanApprovalError, match="simulated"):
+            service.decide(
+                scenario_id,
+                actor_id=principal,
+                reason="attempt to approve simulated lease solve",
+                approval_receipt_id=receipt.receipt_id,
+                decided_at=moment,
+            )
+
+        # Counterfactual: authoritative (is_simulated=False) lease record allows approval.
+        auth_store = replace(
+            sim_store,
+            source_system="ERP_SAP",
+            source_snapshot_id="SAP-AUTH-001",
+            is_simulated=False,
+        )
+        auth_opts = build_scenario_options(
+            existing_stores=(store_in,),
+            store_leases={"STR-KHH-002": auth_store},
+            planning_horizon=HORIZON,
+            evaluation_date=EVAL_DATE,
+            enforce_lease_admissibility=True,
+        )
+        auth_opts = {
+            k: tuple(
+                replace(
+                    o,
+                    construction_days=0.0,
+                    equipment_units=0.0,
+                    labour_headcount=0.0,
+                    coverage_delta=0.0,
+                )
+                for o in v
+            )
+            for k, v in auth_opts.items()
+        }
+        auth_id = "scn-auth-guard-001"
+        solved_auth = NetPlanProductionExecutor().execute(
+            _scenario(auth_opts, constraints, scenario_id=auth_id),
+            alternative_limit=1,
+        ).result
+        auth_baseline = ManagementBaselineInput(
+            baseline_id=auth_id,
+            baseline_name="auth guard",
+            scenario_id=auth_id,
+            actions_by_entity={a.entity_id: a.action for a in solved_auth.selected_actions},
+            approval_receipt_id="rcpt-auth-guard-1",
+            source_snapshot_ids=tuple(
+                sorted({s for a in solved_auth.selected_actions for s in a.source_snapshot_ids})
+            ),
+            scope=f"tenant:{tenant}",
+            release_id=HORIZON,
+        )
+        auth_receipt = ManagementApprovalReceipt(
+            receipt_id="rcpt-auth-guard-1",
+            source_system="mgmt",
+            principal_id=principal,
+            principal_role=role,
+            decision="APPROVED",
+            approval_reference_id="APR-AUTH-1",
+            issued_at="2026-09-01T00:00:00Z",
+            expires_at="2026-12-31T00:00:00Z",
+            scenario_id=auth_id,
+            baseline_id=auth_id,
+            baseline_name="auth guard",
+            scope=auth_baseline.scope,
+            release_id=HORIZON,
+            policy_version=constraints.policy_version,
+            actions_by_entity=auth_baseline.actions_by_entity,
+            source_snapshot_ids=auth_baseline.source_snapshot_ids,
+            baseline_content_hash=auth_baseline.compute_canonical_hash(constraints=constraints),
+            solver_problem_hash=compute_solver_problem_hash(auth_opts, constraints, 100_000.0, 1),
+            receipt_hash="",
+        )
+        auth_receipt = replace(auth_receipt, receipt_hash=auth_receipt.compute_receipt_hash())
+        auth_service = NetPlanService(
+            repository=repo,
+            production_executor=NetPlanProductionExecutor(),
+            approval_verifier=FixedManagementApprovalReceiptVerifier(
+                receipts={auth_receipt.receipt_id: auth_receipt},
+                source_system="mgmt",
+                principal_id=principal,
+                principal_role=role,
+                clock=lambda: moment,
+            ),
+            policy_repository=policy_repo,
+        )
+        repo.save_scenario(
+            NetPlanScenario(
+                scenario_id=auth_id,
+                tenant_id=tenant,
+                scenario_name="auth guard",
+                planning_horizon=HORIZON,
+                options_by_entity=auth_opts,
+                constraints=constraints,
+                status=NetPlanScenarioStatus.DRAFT,
+                created_at=moment,
+                correlation_id="corr-auth-guard",
+                evaluation_date=EVAL_DATE,
+            )
+        )
+        auth_service.solve(auth_id, solved_at=moment, alternative_limit=1)
+        auth_service.acknowledge_unmodelled_constraints(
+            auth_id,
+            actor_id=principal,
+            reason="sequencing accepted",
+            acknowledged_classes=("SEQUENCING",),
+            approval_receipt_id=auth_receipt.receipt_id,
+            acknowledged_at=moment,
+        )
+        auth_service.submit_for_approval(auth_id, actor="planner", occurred_at=moment)
+        approval = auth_service.decide(
+            auth_id,
+            actor_id=principal,
+            reason="authoritative lease data approved",
+            approval_receipt_id=auth_receipt.receipt_id,
+            decided_at=moment,
+        )
+        assert approval.authentic_approval_verified is True

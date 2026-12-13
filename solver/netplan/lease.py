@@ -46,7 +46,8 @@ VALID_CANDIDATE_SOURCE_FEEDS = frozenset(
     {"PARTNER_FEED_EXPANSION", "ASSISTED_INTAKE_VERIFIED", "SIMULATED_PILOT", "MOCK_FIXTURE"}
 )
 
-_QUARTER_RE = re.compile(r"^(?P<year>\d{4})Q(?P<quarter>[1-4])$")
+_QUARTER_RE = re.compile(r"^(?P<year>\d{4})-?Q(?P<quarter>[1-4])$")
+_MONTH_RE = re.compile(r"^(?P<year>\d{4})-(?P<month>0[1-9]|1[0-2])$")
 _DATE_RANGE_RE = re.compile(
     r"^(?P<start>\d{4}-\d{2}-\d{2})\.\.(?P<end>\d{4}-\d{2}-\d{2})$"
 )
@@ -133,7 +134,7 @@ def _optional_non_negative_int(value: Any, *, field_name: str) -> int | None:
 
 
 def parse_planning_horizon(planning_horizon: str) -> tuple[date, date]:
-    """Resolve a planning horizon string (e.g. '2026Q4' or 'YYYY-MM-DD..YYYY-MM-DD')."""
+    """Resolve a planning horizon string (e.g. '2026Q4', '2026-Q4', '2026-10', or 'YYYY-MM-DD..YYYY-MM-DD')."""
     cleaned = str(planning_horizon or "").strip()
     quarter_match = _QUARTER_RE.fullmatch(cleaned)
     if quarter_match:
@@ -147,6 +148,17 @@ def parse_planning_horizon(planning_horizon: str) -> tuple[date, date]:
             end_date = date(year, start_month + 3, 1) - timedelta(days=1)
         return start_date, end_date
 
+    month_match = _MONTH_RE.fullmatch(cleaned)
+    if month_match:
+        year = int(month_match.group("year"))
+        month = int(month_match.group("month"))
+        start_date = date(year, month, 1)
+        if month == 12:
+            end_date = date(year, 12, 31)
+        else:
+            end_date = date(year, month + 1, 1) - timedelta(days=1)
+        return start_date, end_date
+
     range_match = _DATE_RANGE_RE.fullmatch(cleaned)
     if range_match:
         start_date = date.fromisoformat(range_match.group("start"))
@@ -158,7 +170,7 @@ def parse_planning_horizon(planning_horizon: str) -> tuple[date, date]:
         return start_date, end_date
 
     raise ValueError(
-        f"unsupported planning_horizon {planning_horizon!r}; expected 'YYYYQn' or 'YYYY-MM-DD..YYYY-MM-DD'"
+        f"unsupported planning_horizon {planning_horizon!r}; expected 'YYYYQn', 'YYYY-Qn', 'YYYY-MM', or 'YYYY-MM-DD..YYYY-MM-DD'"
     )
 
 

@@ -72,6 +72,7 @@ from solver.netplan import (
     solve_network_plan,
     validate_network_plan_solve_result,
 )
+from solver.netplan.optimizer import _action_signature_for_actions, _normalized_period_key
 
 
 class NetPlanNotFoundError(LookupError):
@@ -154,9 +155,24 @@ class _ApprovalSubject:
 
     @property
     def action_signature(self) -> tuple[tuple[str, str], ...]:
-        return tuple(
-            sorted((action.entity_id, action.action.value) for action in self.actions)
-        )
+        return _action_signature_for_actions(self.actions)
+
+
+def _has_simulated_lease_data(
+    scenario: NetPlanScenario,
+    solve: ScenarioSolveRecord,
+) -> bool:
+    lease_meta = (solve.execution_metadata or {}).get("lease_admissibility")
+    if isinstance(lease_meta, Mapping) and (
+        lease_meta.get("simulated_data_only") is True
+        or lease_meta.get("data_provenance") == "SIMULATED_ONLY"
+    ):
+        return True
+    return any(
+        option.lease_admissibility is not None and option.lease_admissibility.is_simulated
+        for options in scenario.options_by_entity.values()
+        for option in options
+    )
 
 
 def _serialized_scenario_mutation(method):
@@ -873,6 +889,10 @@ class NetPlanService:
                 raise NetPlanApprovalError(
                     "stale solve result cannot be approved: scenario parameters have changed since last solve"
                 )
+            if _has_simulated_lease_data(scenario, solve):
+                raise NetPlanApprovalError(
+                    "simulated lease data cannot be approved or executed as an authoritative network plan decision"
+                )
             subject = self._selected_approval_subject(scenario, solve)
             verification = self._verify_authoritative_solve(
                 scenario,
@@ -959,6 +979,10 @@ class NetPlanService:
     ) -> ExecutionRecord:
         scenario = self._require_scenario(scenario_id)
         solve = self._require_solve(scenario_id)
+        if _has_simulated_lease_data(scenario, solve):
+            raise NetPlanApprovalError(
+                "simulated lease data cannot be approved or executed as an authoritative network plan decision"
+            )
         subject = self._selected_approval_subject(scenario, solve)
         approval = self._require_authentic_approval(scenario_id)
         assert approval.authority_receipt is not None
@@ -1419,8 +1443,22 @@ class NetPlanService:
             solve,
             selected_candidate_id=selected_candidate_id,
         )
+        non_empty_periods = {
+            _normalized_period_key(action.period_key)
+            for action in subject.actions
+            if _normalized_period_key(action.period_key)
+        }
+        use_period_key = (
+            len(non_empty_periods) > 1
+            or len({action.entity_id for action in subject.actions}) != len(subject.actions)
+        )
         actions_by_entity = {
-            action.entity_id: action.action for action in subject.actions
+            (
+                f"{action.entity_id}@{_normalized_period_key(action.period_key)}"
+                if use_period_key
+                else action.entity_id
+            ): action.action
+            for action in subject.actions
         }
         source_snapshot_ids = tuple(
             sorted(

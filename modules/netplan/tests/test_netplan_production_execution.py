@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from ortools.sat.python import cp_model
 
 import modules.netplan.application.planning as planning
 import modules.netplan.application.production as production
 from modules.netplan import (
+    ActionOption,
     CandidateSiteInput,
+    ConstraintClass,
     ExistingStoreInput,
     InMemoryNetPlanRepository,
     NetPlanProductionExecutionError,
+    NetPlanScenario,
     NetPlanScenarioStatus,
     NetPlanService,
+    NetworkAction,
+    compute_solver_problem_hash,
 )
-from solver.netplan import NetPlanConstraints
+from solver.netplan import NetPlanConstraints, validate_network_plan_solve_result
 
 
 def _service() -> tuple[NetPlanService, InMemoryNetPlanRepository, str]:
@@ -123,3 +130,166 @@ def test_production_netplan_runtime_failure_leaves_scenario_draft(
 
     assert repository.get_solve(scenario_id) is None
     assert repository.get_scenario(scenario_id).status is NetPlanScenarioStatus.DRAFT
+
+
+def test_production_netplan_multiperiod_executes_all_engines_and_is_replayable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    options = {
+        "store-a": (
+            ActionOption(
+                entity_id="store-a",
+                action=NetworkAction.KEEP,
+                expected_gross_margin=300_000.0,
+                budget_cost=0.0,
+                risk_score=0.1,
+                construction_days=0.0,
+                equipment_units=0.0,
+                labour_headcount=0.0,
+                coverage_delta=0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("store-a-q4",),
+            ),
+            ActionOption(
+                entity_id="store-a",
+                action=NetworkAction.IMPROVE,
+                expected_gross_margin=390_000.0,
+                budget_cost=90_000.0,
+                risk_score=0.2,
+                construction_days=15.0,
+                equipment_units=2.0,
+                labour_headcount=2.0,
+                coverage_delta=0.1,
+                period_key="2026Q4",
+                source_snapshot_ids=("store-a-q4",),
+            ),
+            ActionOption(
+                entity_id="store-a",
+                action=NetworkAction.KEEP,
+                expected_gross_margin=310_000.0,
+                budget_cost=0.0,
+                risk_score=0.1,
+                construction_days=0.0,
+                equipment_units=0.0,
+                labour_headcount=0.0,
+                coverage_delta=0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("store-a-q1",),
+            ),
+        ),
+        "site-b": (
+            ActionOption(
+                entity_id="site-b",
+                action=NetworkAction.OPEN,
+                expected_gross_margin=240_000.0,
+                budget_cost=140_000.0,
+                risk_score=0.2,
+                capacity_delta=1,
+                construction_days=25.0,
+                equipment_units=4.0,
+                labour_headcount=4.0,
+                coverage_delta=0.5,
+                dilution_zone_id="hz-1",
+                period_key="2026Q4",
+                source_snapshot_ids=("site-b-q4",),
+            ),
+            ActionOption(
+                entity_id="site-b",
+                action=NetworkAction.KEEP,
+                expected_gross_margin=0.0,
+                budget_cost=0.0,
+                risk_score=0.0,
+                capacity_delta=0,
+                construction_days=0.0,
+                equipment_units=0.0,
+                labour_headcount=0.0,
+                coverage_delta=0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("site-b-q4",),
+                notes=("defer_candidate_site",),
+            ),
+            ActionOption(
+                entity_id="site-b",
+                action=NetworkAction.KEEP,
+                expected_gross_margin=0.0,
+                budget_cost=0.0,
+                risk_score=0.0,
+                capacity_delta=0,
+                construction_days=0.0,
+                equipment_units=0.0,
+                labour_headcount=0.0,
+                coverage_delta=0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("site-b-q1",),
+                notes=("defer_candidate_site",),
+            ),
+        ),
+    }
+    constraints = NetPlanConstraints(
+        max_budget=250_000.0,
+        max_construction_days=50.0,
+        max_equipment_units=8.0,
+        max_labour_headcount=8.0,
+        min_coverage_delta=0.0,
+        max_open_per_dilution_zone=1,
+        enforce_multiperiod_sequencing=True,
+        max_budget_by_period={"2026Q4": 250_000.0, "2027Q1": 50_000.0},
+    )
+    repository = InMemoryNetPlanRepository()
+    service = NetPlanService(repository=repository)
+    scenario = NetPlanScenario(
+        scenario_id="scn-mp-prod-001",
+        tenant_id="tenant-live",
+        scenario_name="multiperiod live network plan",
+        planning_horizon="2026-10-01..2027-03-31",
+        options_by_entity=options,
+        constraints=constraints,
+        status=NetPlanScenarioStatus.DRAFT,
+        created_at=datetime(2026, 10, 1, tzinfo=UTC),
+        correlation_id="corr-mp-live",
+    )
+    repository.save_scenario(scenario)
+
+    solve_1 = service.solve(scenario.scenario_id, alternative_limit=2)
+    repository.save_scenario(scenario)
+    solve_2 = service.solve(scenario.scenario_id, alternative_limit=2)
+
+    expected_hash = compute_solver_problem_hash(
+        options, constraints, 100_000.0, 2, scenario.model_version
+    )
+    assert solve_1.problem_hash == expected_hash
+    assert solve_1.execution_metadata["problem_hash"] == expected_hash
+    assert solve_1.execution_metadata["periods"] == ["2026Q4", "2027Q1"]
+    engines = solve_1.execution_metadata["engines"]
+    assert engines["authoritative"]["library"] == "ortools"
+    assert engines["authoritative"]["contract_version"] == solve_1.result.solver_version
+    assert engines["robust"]["library"] == "cvxpy"
+    assert engines["frontier"]["library"] == "pymoo"
+    assert ConstraintClass.SEQUENCING in solve_1.result.modelled_constraint_classes
+    assert solve_1.result.to_dict() == solve_2.result.to_dict()
+    assert validate_network_plan_solve_result(
+        options_by_entity=options,
+        constraints=constraints,
+        solve_result=solve_1.result,
+        alternative_limit=None,
+        expected_solver_version=solve_1.result.solver_version,
+    ) == ()
+
+    # Input digest changes when period_key or per-period cap changes.
+    shifted_constraints = NetPlanConstraints(
+        max_budget=250_000.0,
+        max_construction_days=50.0,
+        max_equipment_units=8.0,
+        max_labour_headcount=8.0,
+        min_coverage_delta=0.0,
+        max_open_per_dilution_zone=1,
+        enforce_multiperiod_sequencing=True,
+        max_budget_by_period={"2026Q4": 240_000.0, "2027Q1": 50_000.0},
+    )
+    assert (
+        compute_solver_problem_hash(
+            options, shifted_constraints, 100_000.0, 2, scenario.model_version
+        )
+        != expected_hash
+    )

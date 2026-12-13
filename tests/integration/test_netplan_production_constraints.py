@@ -22,10 +22,13 @@ from __future__ import annotations
 import pytest
 
 from modules.netplan.application.production import (
+    NETPLAN_PRODUCTION_SOLVER_VERSION,
     NetPlanProductionExecutionError,
     NetPlanProductionExecutor,
+    NetPlanProductionInputError,
 )
 from modules.netplan.domain.planning import NetPlanScenario, NetPlanScenarioStatus
+from solver.netplan import STATUS_INFEASIBLE, STATUS_OPTIMAL, validate_network_plan_solve_result
 from solver.netplan.model import (
     ActionOption,
     ConstraintClass,
@@ -230,3 +233,410 @@ class TestMixedDilutionMetadataIsRefused:
             options, NetPlanConstraints(max_budget=1_000_000.0, max_open_per_dilution_zone=1)
         )
         assert len(result.selected_actions) == 2
+
+
+class TestMultiPeriodProductionCpSat:
+    """Multi-period CP-SAT sequencing, state continuity, and resource caps."""
+
+    @staticmethod
+    def _mp_option(
+        entity: str,
+        action: NetworkAction,
+        period_key: str,
+        *,
+        gm: float = 100_000.0,
+        cost: float = 0.0,
+        risk: float = 0.1,
+        capacity_delta: int = 0,
+        construction_days: float | None = 0.0,
+        equipment_units: float | None = 0.0,
+        labour_headcount: float | None = 0.0,
+        coverage_delta: float | None = 0.0,
+        dilution_zone_id: str = "",
+        destination_site_id: str | None = None,
+        notes: tuple[str, ...] = (),
+    ) -> ActionOption:
+        return ActionOption(
+            entity_id=entity,
+            action=action,
+            expected_gross_margin=gm,
+            budget_cost=cost,
+            risk_score=risk,
+            capacity_delta=capacity_delta,
+            construction_days=construction_days,
+            equipment_units=equipment_units,
+            labour_headcount=labour_headcount,
+            coverage_delta=coverage_delta,
+            dilution_zone_id=dilution_zone_id,
+            period_key=period_key,
+            source_snapshot_ids=("snap-mp-2026q4",),
+            destination_site_id=destination_site_id,
+            notes=notes,
+        )
+
+    def test_two_period_feasible_plan_honours_cumulative_and_per_period_caps(self) -> None:
+        options = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4", gm=200_000.0, cost=0.0),
+                self._mp_option(
+                    "store-a", NetworkAction.IMPROVE, "2026Q4",
+                    gm=280_000.0, cost=100_000.0,
+                    construction_days=20.0, equipment_units=3.0, labour_headcount=4.0,
+                ),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1", gm=200_000.0, cost=0.0),
+                self._mp_option(
+                    "store-a", NetworkAction.IMPROVE, "2027Q1",
+                    gm=290_000.0, cost=100_000.0,
+                    construction_days=20.0, equipment_units=3.0, labour_headcount=4.0,
+                ),
+            ),
+            "site-b": (
+                self._mp_option(
+                    "site-b", NetworkAction.OPEN, "2026Q4",
+                    gm=400_000.0, cost=150_000.0, capacity_delta=1,
+                    construction_days=30.0, equipment_units=5.0, labour_headcount=6.0,
+                    dilution_zone_id="hz-1",
+                ),
+                self._mp_option(
+                    "site-b", NetworkAction.KEEP, "2026Q4",
+                    gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
+                ),
+                self._mp_option(
+                    "site-b", NetworkAction.OPEN, "2027Q1",
+                    gm=360_000.0, cost=150_000.0, capacity_delta=1,
+                    construction_days=30.0, equipment_units=5.0, labour_headcount=6.0,
+                    dilution_zone_id="hz-1",
+                ),
+                self._mp_option(
+                    "site-b", NetworkAction.KEEP, "2027Q1",
+                    gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
+                ),
+            ),
+        }
+        tight = NetPlanConstraints(
+            max_budget=260_000.0,
+            max_construction_days=60.0,
+            max_equipment_units=9.0,
+            max_labour_headcount=12.0,
+            enforce_multiperiod_sequencing=True,
+            max_budget_by_period={"2026Q4": 160_000.0, "2027Q1": 120_000.0},
+            max_construction_days_by_period={"2026Q4": 35.0, "2027Q1": 25.0},
+            max_equipment_units_by_period={"2026Q4": 5.0, "2027Q1": 4.0},
+            max_labour_headcount_by_period={"2026Q4": 6.0, "2027Q1": 5.0},
+        )
+        res = _solve(options, tight)
+        assert res.solver_status == STATUS_OPTIMAL
+        assert ConstraintClass.SEQUENCING in res.modelled_constraint_classes
+        assert ConstraintClass.SEQUENCING not in res.unmodelled_constraint_classes
+        selected_map = {(a.entity_id, a.period_key): a.action for a in res.selected_actions}
+        assert selected_map == {
+            ("store-a", "2026Q4"): NetworkAction.KEEP,
+            ("store-a", "2027Q1"): NetworkAction.IMPROVE,
+            ("site-b", "2026Q4"): NetworkAction.OPEN,
+            ("site-b", "2027Q1"): NetworkAction.KEEP,
+        }
+        assert validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=tight,
+            solve_result=res,
+            alternative_limit=None,
+            expected_solver_version=NETPLAN_PRODUCTION_SOLVER_VERSION,
+        ) == ()
+
+        # Counterfactual: raising 2026Q4 caps allows store-a IMPROVE in 2026Q4 alongside site-b OPEN.
+        relaxed = NetPlanConstraints(
+            max_budget=360_000.0,
+            max_construction_days=80.0,
+            max_equipment_units=12.0,
+            max_labour_headcount=16.0,
+            enforce_multiperiod_sequencing=True,
+            max_budget_by_period={"2026Q4": 260_000.0, "2027Q1": 120_000.0},
+            max_construction_days_by_period={"2026Q4": 55.0, "2027Q1": 25.0},
+            max_equipment_units_by_period={"2026Q4": 8.0, "2027Q1": 4.0},
+            max_labour_headcount_by_period={"2026Q4": 10.0, "2027Q1": 5.0},
+        )
+        res_relaxed = _solve(options, relaxed)
+        selected_relaxed = {
+            (a.entity_id, a.period_key): a.action for a in res_relaxed.selected_actions
+        }
+        assert selected_relaxed[("store-a", "2026Q4")] is NetworkAction.IMPROVE
+        assert selected_relaxed[("site-b", "2026Q4")] is NetworkAction.OPEN
+
+    def test_state_continuity_prevents_exit_then_operate_and_double_exit(self) -> None:
+        # 1. Counterfactual: store-a loses -50k in Q4 vs 0 EXIT, but makes +500k in Q1.
+        # Continuity forbids EXIT@2026Q4 + KEEP@2027Q1, forcing KEEP@2026Q4 + KEEP@2027Q1.
+        recovering = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4", gm=-50_000.0, risk=0.1),
+                self._mp_option(
+                    "store-a", NetworkAction.EXIT, "2026Q4",
+                    gm=0.0, cost=10_000.0, risk=0.0, capacity_delta=-1,
+                ),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1", gm=500_000.0, risk=0.1),
+                self._mp_option(
+                    "store-a", NetworkAction.EXIT, "2027Q1",
+                    gm=0.0, cost=10_000.0, risk=0.0, capacity_delta=-1,
+                ),
+            ),
+        }
+        c = NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True)
+        res_keep = _solve(recovering, c)
+        assert res_keep.solver_status == STATUS_OPTIMAL
+        assert [(a.period_key, a.action) for a in res_keep.selected_actions] == [
+            ("2026Q4", NetworkAction.KEEP),
+            ("2027Q1", NetworkAction.KEEP),
+        ]
+
+        # 2. Optimal exit in Q4: no Q1 action may be selected (no double-counting EXIT).
+        chronic_loss = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4", gm=-200_000.0, risk=0.2),
+                self._mp_option(
+                    "store-a", NetworkAction.EXIT, "2026Q4",
+                    gm=0.0, cost=25_000.0, risk=0.05, capacity_delta=-1,
+                ),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1", gm=-200_000.0, risk=0.2),
+                self._mp_option(
+                    "store-a", NetworkAction.EXIT, "2027Q1",
+                    gm=0.0, cost=25_000.0, risk=0.05, capacity_delta=-1,
+                ),
+            ),
+        }
+        res_exit = _solve(chronic_loss, c)
+        assert res_exit.solver_status == STATUS_OPTIMAL
+        assert [(a.period_key, a.action) for a in res_exit.selected_actions] == [
+            ("2026Q4", NetworkAction.EXIT),
+        ]
+        assert res_exit.budget_usage == 25_000.0
+        assert res_exit.capacity_delta == -1
+        assert res_exit.action_counts == {NetworkAction.EXIT: 1}
+        assert validate_network_plan_solve_result(
+            options_by_entity=chronic_loss,
+            constraints=c,
+            solve_result=res_exit,
+            alternative_limit=None,
+            expected_solver_version=NETPLAN_PRODUCTION_SOLVER_VERSION,
+        ) == ()
+
+        # 3. Infeasible exit-then-operate: only EXIT in Q4, only KEEP in Q1, floor requires Q1 GM.
+        exit_then_keep = {
+            "store-a": (
+                self._mp_option(
+                    "store-a", NetworkAction.EXIT, "2026Q4",
+                    gm=0.0, cost=10_000.0, risk=0.0, capacity_delta=-1,
+                ),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1", gm=300_000.0, risk=0.1),
+            ),
+        }
+        res_inf = _solve(
+            exit_then_keep,
+            NetPlanConstraints(
+                max_budget=500_000.0,
+                min_expected_gross_margin=100_000.0,
+                enforce_multiperiod_sequencing=True,
+            ),
+        )
+        assert res_inf.solver_status == STATUS_INFEASIBLE
+        assert res_inf.infeasible is True
+        assert any(
+            d.violated_constraint == "min_expected_gross_margin" for d in res_inf.diagnostics
+        )
+
+    def test_candidate_lifecycle_and_cross_period_destination_exclusivity(self) -> None:
+        # Candidate site cannot OPEN twice across periods, nor IMPROVE before OPEN.
+        # Also store MOVE into site-b in 2026Q4 excludes site-b OPEN in 2027Q1.
+        options = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4", gm=100_000.0),
+                self._mp_option(
+                    "store-a", NetworkAction.MOVE, "2026Q4",
+                    gm=300_000.0, cost=50_000.0, destination_site_id="site-b",
+                ),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1", gm=100_000.0),
+            ),
+            "site-b": (
+                self._mp_option(
+                    "site-b", NetworkAction.KEEP, "2026Q4",
+                    gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
+                ),
+                self._mp_option(
+                    "site-b", NetworkAction.IMPROVE, "2026Q4",
+                    gm=999_999.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
+                ),
+                self._mp_option(
+                    "site-b", NetworkAction.OPEN, "2027Q1",
+                    gm=250_000.0, cost=50_000.0, risk=0.1, capacity_delta=1,
+                ),
+                self._mp_option(
+                    "site-b", NetworkAction.KEEP, "2027Q1",
+                    gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
+                ),
+            ),
+        }
+        c = NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True)
+        res = _solve(options, c)
+        assert res.solver_status == STATUS_OPTIMAL
+        selected_map = {(a.entity_id, a.period_key): a.action for a in res.selected_actions}
+        assert selected_map[("site-b", "2026Q4")] is NetworkAction.KEEP
+        assert not (
+            selected_map[("store-a", "2026Q4")] is NetworkAction.MOVE
+            and selected_map[("site-b", "2027Q1")] is NetworkAction.OPEN
+        )
+
+        # Candidate site cannot OPEN in both periods.
+        double_open = {
+            "site-c": (
+                self._mp_option("site-c", NetworkAction.OPEN, "2026Q4", gm=200_000.0, cost=50_000.0),
+                self._mp_option(
+                    "site-c", NetworkAction.KEEP, "2026Q4",
+                    gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
+                ),
+                self._mp_option("site-c", NetworkAction.OPEN, "2027Q1", gm=200_000.0, cost=50_000.0),
+                self._mp_option(
+                    "site-c", NetworkAction.KEEP, "2027Q1",
+                    gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
+                ),
+            ),
+        }
+        res_single_open = _solve(double_open, c)
+        assert sum(1 for a in res_single_open.selected_actions if a.action is NetworkAction.OPEN) == 1
+
+    def test_cumulative_and_per_period_overage_infeasible_reveals_violated_constraints(self) -> None:
+        options = {
+            "store-a": (
+                self._mp_option(
+                    "store-a", NetworkAction.IMPROVE, "2026Q4",
+                    gm=200_000.0, cost=150_000.0,
+                    construction_days=30.0, equipment_units=5.0, labour_headcount=6.0,
+                ),
+                self._mp_option(
+                    "store-a", NetworkAction.IMPROVE, "2027Q1",
+                    gm=200_000.0, cost=150_000.0,
+                    construction_days=30.0, equipment_units=5.0, labour_headcount=6.0,
+                ),
+            ),
+        }
+        # Cumulative budget / construction / equipment / labour overage
+        res_cum = _solve(
+            options,
+            NetPlanConstraints(
+                max_budget=250_000.0,
+                max_construction_days=50.0,
+                max_equipment_units=8.0,
+                max_labour_headcount=10.0,
+                enforce_multiperiod_sequencing=True,
+            ),
+        )
+        assert res_cum.solver_status == STATUS_INFEASIBLE
+        assert {d.violated_constraint for d in res_cum.diagnostics} >= {
+            "max_budget",
+            "max_construction_days",
+            "max_equipment_units",
+            "max_labour_headcount",
+        }
+
+        # Per-period cap overage in 2026Q4
+        res_period = _solve(
+            options,
+            NetPlanConstraints(
+                max_budget=500_000.0,
+                max_budget_by_period={"2026Q4": 100_000.0},
+                max_construction_days_by_period={"2026Q4": 20.0},
+                max_equipment_units_by_period={"2026Q4": 4.0},
+                max_labour_headcount_by_period={"2026Q4": 5.0},
+            ),
+        )
+        assert res_period.solver_status == STATUS_INFEASIBLE
+        assert {d.violated_constraint for d in res_period.diagnostics} >= {
+            "max_budget_by_period.2026Q4",
+            "max_construction_days_by_period.2026Q4",
+            "max_equipment_units_by_period.2026Q4",
+            "max_labour_headcount_by_period.2026Q4",
+        }
+
+    def test_multiperiod_alternatives_all_respect_continuity_and_caps(self) -> None:
+        options = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4", gm=100_000.0, cost=0.0),
+                self._mp_option("store-a", NetworkAction.IMPROVE, "2026Q4", gm=180_000.0, cost=80_000.0),
+                self._mp_option("store-a", NetworkAction.EXIT, "2026Q4", gm=0.0, cost=10_000.0, capacity_delta=-1),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1", gm=110_000.0, cost=0.0),
+                self._mp_option("store-a", NetworkAction.IMPROVE, "2027Q1", gm=190_000.0, cost=80_000.0),
+            ),
+            "site-b": (
+                self._mp_option("site-b", NetworkAction.OPEN, "2026Q4", gm=200_000.0, cost=100_000.0, capacity_delta=1),
+                self._mp_option("site-b", NetworkAction.KEEP, "2026Q4", gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",)),
+                self._mp_option("site-b", NetworkAction.OPEN, "2027Q1", gm=190_000.0, cost=100_000.0, capacity_delta=1),
+                self._mp_option("site-b", NetworkAction.KEEP, "2027Q1", gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",)),
+            ),
+        }
+        c = NetPlanConstraints(max_budget=250_000.0, enforce_multiperiod_sequencing=True)
+        res = _solve(options, c)
+        assert res.solver_status == STATUS_OPTIMAL
+        assert len(res.alternatives) >= 2
+        assert validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=c,
+            solve_result=res,
+            alternative_limit=None,
+            expected_solver_version=NETPLAN_PRODUCTION_SOLVER_VERSION,
+        ) == ()
+        for alt in res.alternatives:
+            store_actions = [a for a in alt.actions if a.entity_id == "store-a"]
+            if any(a.action is NetworkAction.EXIT and a.period_key == "2026Q4" for a in store_actions):
+                assert len(store_actions) == 1
+
+    def test_multiperiod_input_validation_fails_closed_as_input_error(self) -> None:
+        # 1. Mixed blank and non-blank period_key
+        mixed = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4"),
+                self._mp_option("store-a", NetworkAction.IMPROVE, ""),
+            ),
+        }
+        with pytest.raises(NetPlanProductionInputError, match="period_key"):
+            _solve(mixed, NetPlanConstraints(max_budget=500_000.0))
+
+        # 2. Duplicate (entity_id, period_key, action)
+        dup = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4"),
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4"),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1"),
+            ),
+        }
+        with pytest.raises(NetPlanProductionInputError, match="duplicate"):
+            _solve(dup, NetPlanConstraints(max_budget=500_000.0))
+
+        # 3. enforce_multiperiod_sequencing with < 2 periods
+        one_period = {
+            "store-a": (self._mp_option("store-a", NetworkAction.KEEP, "2026Q4"),),
+        }
+        with pytest.raises(NetPlanProductionInputError, match="enforce_multiperiod_sequencing"):
+            _solve(one_period, NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True))
+
+        # 4. Unknown period_key in per-period cap
+        two_period = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4"),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1"),
+            ),
+        }
+        with pytest.raises(NetPlanProductionInputError, match="2028Q1"):
+            _solve(two_period, NetPlanConstraints(max_budget=500_000.0, max_budget_by_period={"2028Q1": 100.0}))
+
+        # 5. Undeclared resource cost in capped period
+        undeclared = {
+            "store-a": (
+                self._mp_option("store-a", NetworkAction.KEEP, "2026Q4", construction_days=None),
+                self._mp_option("store-a", NetworkAction.KEEP, "2027Q1", construction_days=5.0),
+            ),
+        }
+        with pytest.raises(NetPlanProductionInputError, match="max_construction_days_by_period"):
+            _solve(
+                undeclared,
+                NetPlanConstraints(
+                    max_budget=500_000.0,
+                    max_construction_days_by_period={"2026Q4": 10.0},
+                ),
+            )
