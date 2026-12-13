@@ -944,3 +944,108 @@ def test_exact_url_ready_reserves_native_geo_in_the_same_identity_unit(identity_
         "correction_added": "NATIVE_GEO_CURRENT_LINEAGE_CHANGED",
         "redirect_reversed": "NATIVE_GEO_CURRENT_IDENTITY_GRAPH_CHANGED"}[geo]
     _assert_no_geo_evidence(case)
+
+
+def test_manual_source_binding_preserves_fail_closed_submission_and_identity_handoff(identity_case):
+    from modules.listing.application.native_intake_source_policy_rules import (
+        NATIVE_MANUAL_SOURCE_RULE_VERSION,
+    )
+
+    start, owner = identity_case
+    graph, ids, _, db = start[0]
+    client = start[1][0]
+
+    # Unregistered source_id on MANUAL fails closed without creating an Intake or registering a source.
+    before_unreg = snapshot(start[0])
+    unregistered = client.post("/api/v1/canonical-intakes",
+        json=command(intake_method="MANUAL", source_id="unregistered-manual-source"),
+        headers={"Idempotency-Key": "synthetic-manual-unregistered-001"})
+    assert unregistered.status_code == 409 and unregistered.json()["detail"] == "CANONICAL_INTAKE_SOURCE_UNREGISTERED"
+    assert snapshot(start[0]) == before_unreg
+
+    # URL submission must never claim a caller-supplied source_id.
+    url_with_source = client.post("/api/v1/canonical-intakes",
+        json=command(intake_method="URL", original_url="https://synthetic.example/item", source_id="synthetic-feed"),
+        headers={"Idempotency-Key": "synthetic-url-claimed-source-001"})
+    assert url_with_source.status_code == 422
+
+    # Register synthetic manual source (no hosts, manual rule version) and a bad URL-host source.
+    manual_source_id = "synthetic-manual-no-url"
+    bad_hosts_source_id = "synthetic-manual-with-hosts"
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO intake.source_registry (source_id,display_name,allowed_hosts,canonicalization_rule_version,"
+            "retrieval_mode,legal_approval_ref,license_approval_ref,review_expires_at,policy_owner_subject_id,"
+            "production_enabled,kill_switch,requests_per_minute,concurrent_requests,version) VALUES "
+            "(%s,'Synthetic no-URL manual source',ARRAY[]::text[],%s,'ASSISTED_ENTRY_ONLY','synthetic-legal',"
+            "'synthetic-license',clock_timestamp()+interval '1 hour',%s,true,false,0,0,3)",
+            (manual_source_id, NATIVE_MANUAL_SOURCE_RULE_VERSION, ids["actor"]),
+        )
+        conn.execute(
+            "INSERT INTO intake.source_registry (source_id,display_name,allowed_hosts,canonicalization_rule_version,"
+            "retrieval_mode,legal_approval_ref,license_approval_ref,review_expires_at,policy_owner_subject_id,"
+            "production_enabled,kill_switch,requests_per_minute,concurrent_requests,version) VALUES "
+            "(%s,'Synthetic host-bearing source',ARRAY['host.example'],%s,'ASSISTED_ENTRY_ONLY','synthetic-legal',"
+            "'synthetic-license',clock_timestamp()+interval '1 hour',%s,true,false,0,0,2)",
+            (bad_hosts_source_id, NATIVE_MANUAL_SOURCE_RULE_VERSION, ids["actor"]),
+        )
+
+    # A MANUAL intake bound to a host-bearing source fails safely in identity without advancing.
+    bad_resp = client.post("/api/v1/canonical-intakes",
+        json=command(intake_method="MANUAL", source_id=bad_hosts_source_id),
+        headers={"Idempotency-Key": "synthetic-manual-bad-hosts-001"})
+    assert bad_resp.status_code == 201, bad_resp.text
+    bad_sub = bad_resp.json()
+    bad_start_job = start[3].admit_event(ids["tenant"], bad_sub["outbox_event_id"])
+    defer_audit(graph)
+    assert ODayWorker(persistence=start[2], heartbeat_interval_seconds=0.01).run_once() is True
+    with graph.transaction(ids["tenant"]):
+        bad_start_res = json.loads(graph.engine.query_one(
+            "SELECT result FROM workflow.jobs WHERE job_id=?", (bad_start_job["job_id"],))["result"])
+    bad_id_job = owner.admit_event(ids["tenant"], bad_start_res["outbox_event_id"])
+    assert run_native_intake_identity_delivery(claim_identity(identity_case, bad_id_job), owner) is None
+    with graph.transaction(ids["tenant"]):
+        err = json.loads(graph.engine.query_one(
+            "SELECT last_error FROM workflow.jobs WHERE job_id=?", (bad_id_job["job_id"],))["last_error"])
+    assert err["code"] == "NATIVE_IDENTITY_MANUAL_SOURCE_HOSTS_UNSUPPORTED"
+    assert native_row(start, bad_sub["intake_id"])["processing_state"] == "CHECKING_IDENTITY"
+
+    # Valid no-URL manual source submits idempotently and transitions CHECKING_IDENTITY -> CHECKING_SOURCE_POLICY
+    # with NULL URLs and exact source_id + source_version binding.
+    key = "synthetic-manual-approved-001"
+    good_resp = client.post("/api/v1/canonical-intakes",
+        json=command(intake_method="MANUAL", source_id=manual_source_id),
+        headers={"Idempotency-Key": key})
+    assert good_resp.status_code == 201, good_resp.text
+    good_sub = good_resp.json()
+    replay = client.post("/api/v1/canonical-intakes",
+        json=command(intake_method="MANUAL", source_id=manual_source_id),
+        headers={"Idempotency-Key": key})
+    assert replay.status_code == 201 and replay.json() == good_sub and replay.headers["Idempotency-Replayed"] == "true"
+    conflict = client.post("/api/v1/canonical-intakes",
+        json=command(intake_method="MANUAL", source_id=bad_hosts_source_id),
+        headers={"Idempotency-Key": key})
+    assert conflict.status_code == 409 and conflict.json()["detail"] == "IDEMPOTENCY_KEY_REUSED"
+
+    good_start_job = start[3].admit_event(ids["tenant"], good_sub["outbox_event_id"])
+    defer_audit(graph)
+    assert ODayWorker(persistence=start[2], heartbeat_interval_seconds=0.01).run_once() is True
+    with graph.transaction(ids["tenant"]):
+        good_start_res = json.loads(graph.engine.query_one(
+            "SELECT result FROM workflow.jobs WHERE job_id=?", (good_start_job["job_id"],))["result"])
+    good_id_job = owner.admit_event(ids["tenant"], good_start_res["outbox_event_id"])
+    delivery = claim_identity(identity_case, good_id_job)
+    result = owner.execute(delivery)
+    assert result["processing_state"] == "CHECKING_SOURCE_POLICY"
+    assert result["intake_id"] == good_sub["intake_id"]
+    evidence = result["identity_evidence"]
+    assert evidence["source_id"] == manual_source_id and evidence["source_version"] == 3
+    assert evidence["source_host"] is None and evidence["canonical_url_sha256"] is None
+    assert evidence["normalization_rule_version"] == NATIVE_MANUAL_SOURCE_RULE_VERSION
+    assert evidence["reason"] == "MANUAL_SOURCE_POLICY_REQUIRED"
+    row = native_row(start, good_sub["intake_id"])
+    assert row["processing_state"] == "CHECKING_SOURCE_POLICY" and row["source_id"] == manual_source_id
+    assert row["original_url"] is None and row["canonical_url"] is None and row["canonical_url_sha256"] is None
+    assert row["resolved_listing_id"] is None
+    assert owner.execute(delivery) == result
+    assert graph.audit_sink.writer.verify_chain(ids["tenant"]).ok

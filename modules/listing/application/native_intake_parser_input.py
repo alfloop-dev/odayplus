@@ -80,7 +80,12 @@ class NativeParserManualInputReader:
             _reject()
         try:
             tenant, intake_id = native_intake_uuid(intake["tenant_id"]), native_intake_uuid(intake["intake_id"])
-            if (intake["processing_state"] != "PARSING" or intake["intake_method"] != "URL"
+            if (intake["processing_state"] != "PARSING"
+                    or intake["intake_method"] not in {"URL", "MANUAL"}
+                    or (intake["intake_method"] == "MANUAL" and (
+                        not isinstance(intake["source_id"], str) or not intake["source_id"]
+                        or any(intake[name] is not None for name in (
+                            "original_url", "canonical_url", "canonical_url_sha256"))))
                     or type(intake["version"]) is not int or intake["version"] < 2
                     or any(intake[name] is not None for name in ("deleted_at", "resolved_listing_id", "completed_at"))):
                 _reject()
