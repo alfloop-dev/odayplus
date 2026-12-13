@@ -688,10 +688,10 @@ def test_manual_source_scope_is_proved_for_the_actual_case_not_just_the_tenant(m
 
 
 def test_two_tenants_own_distinct_manual_uuids_cannot_share_global_source_permission(manual_source_case, monkeypatch):
-    from shared.auth import Principal, Scope
     from modules.listing.application.native_intake_identity import POLICY_ENV as IDENTITY_POLICY
     from modules.listing.application.native_intake_source_policy import POLICY_ENV as SOURCE_POLICY
     from modules.listing.application.native_intake_start import POLICY_ENV as START_POLICY
+    from shared.auth import Principal, Scope
 
     start, source_id, _, advance = manual_source_case
     graph, ids, _, db = start[0]
@@ -700,6 +700,9 @@ def test_two_tenants_own_distinct_manual_uuids_cannot_share_global_source_permis
     for env in (START_POLICY, IDENTITY_POLICY, SOURCE_POLICY, POLICY_ENV):
         config = json.loads(os.environ[env])
         monkeypatch.setenv(env, json.dumps({**config, "tenant_ids": [ids["tenant"], foreign_tenant]}))
+    storage = json.loads(os.environ[STORAGE_ENV])
+    storage["storage_bindings"].append({**storage["storage_bindings"][0], "tenant_id": foreign_tenant})
+    monkeypatch.setenv(STORAGE_ENV, json.dumps(storage))
     with db.connect() as conn:
         conn.execute("INSERT INTO identity.accounts (account_id,tenant_id,username,email,status,created_by) "
             "VALUES (%s,%s,'synthetic-other-tenant-owner','other@example.invalid','active','synthetic')", (foreign_actor, foreign_tenant))
