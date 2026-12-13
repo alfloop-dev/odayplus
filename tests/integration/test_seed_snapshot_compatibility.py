@@ -19,7 +19,6 @@ import sqlite3
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
-from copy import copy
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -59,7 +58,6 @@ from apps.data_platform.store_opening import (
     UnauthoritativeStoreOpeningError,
 )
 from models.shared_ml.registry import ModelStage
-from models.shared_ml.validation import ValidationRun, ValidationStatus
 from modules.external_data.connectors.store_opening import StoreOpeningAuthorityConnector
 from modules.learninghub import InMemoryLearningHubRepository, MlflowRegistryAdapter
 from modules.learninghub.infrastructure.mlflow_adapter import (
@@ -68,7 +66,7 @@ from modules.learninghub.infrastructure.mlflow_adapter import (
 from product_ops.data_platform.backfill import BACKFILL_RECEIPT_PREFIX
 from product_ops.data_platform.backfill import main as backfill_main
 from product_ops.modeling.release import MODEL_SPECS
-from tests.integration._learninghub_fixtures import model_card, model_version
+from tests.integration._learninghub_fixtures import model_version
 
 MERCHANT_SITESCORE = "ODP-DEMO-SITESCORE-001"
 SIMULATED_SOURCE_ID = "store_opening_authority"
@@ -341,6 +339,18 @@ def test_legacy_v1_settle_then_content_addressed_expansion_preserves_prior_snaps
     ).fetchone()
     assert v1_finished is not None and v1_finished >= v1_started
 
+    # Capture BOTH v1 lineage tables before v2 can rewrite any prior evidence.
+    v1_canonical = opening_sqlite_conn.execute(
+        "SELECT * FROM canonical_lineage WHERE source_snapshot_id = ? ORDER BY canonical_id",
+        (str(snapshot_v1),),
+    ).fetchall()
+    v1_authority = opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage "
+        "WHERE source_snapshot_id = ? ORDER BY store_id",
+        (str(snapshot_v1),),
+    ).fetchall()
+    assert len(v1_canonical) == len(v1_authority) == 2
+
     # Apply expanded content-addressed snapshot.
     applied = connector.backfill(
         snapshot_id=snapshot_v2,
@@ -350,6 +360,15 @@ def test_legacy_v1_settle_then_content_addressed_expansion_preserves_prior_snaps
         dry_run=False,
     )
     assert applied.updated_count == 3
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM canonical_lineage WHERE source_snapshot_id = ? ORDER BY canonical_id",
+        (str(snapshot_v1),),
+    ).fetchall() == v1_canonical
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage "
+        "WHERE source_snapshot_id = ? ORDER BY store_id",
+        (str(snapshot_v1),),
+    ).fetchall() == v1_authority
     run_v2 = uuid.uuid5(STORE_OPENING_RUN_NAMESPACE, f"{tenant_id}:{snapshot_v2}")
     v2_started, v2_finished = opening_sqlite_conn.execute(
         "SELECT started_at, finished_at FROM ingestion_runs WHERE run_id = ?", (str(run_v2),)
@@ -388,6 +407,15 @@ def test_legacy_v1_settle_then_content_addressed_expansion_preserves_prior_snaps
         dry_run=False,
     )
     assert replay.updated_count == 3
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM canonical_lineage WHERE source_snapshot_id = ? ORDER BY canonical_id",
+        (str(snapshot_v1),),
+    ).fetchall() == v1_canonical
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage "
+        "WHERE source_snapshot_id = ? ORDER BY store_id",
+        (str(snapshot_v1),),
+    ).fetchall() == v1_authority
     assert opening_sqlite_conn.execute(
         "SELECT started_at, finished_at FROM ingestion_runs WHERE run_id = ?", (str(run_v1),)
     ).fetchone() == (v1_started, v1_finished)
@@ -589,11 +617,12 @@ class _FakeMongoDatabase:
     def __init__(self, collections: dict[str, _FakeMongoCollection]) -> None:
         self._collections = collections
         self.snapshot_requests: list[bool] = []
+        self.snapshot_session = object()
         self.client = self
 
     def start_session(self, *, snapshot: bool = False):
         self.snapshot_requests.append(snapshot)
-        return nullcontext(f"session(snapshot={snapshot})")
+        return nullcontext(self.snapshot_session)
 
     def __getitem__(self, name: str) -> _FakeMongoCollection:
         return self._collections[name]
@@ -648,6 +677,7 @@ class _MemoryCanonicalStore:
         self.run_valid: dict[str, list[str]] = {}
         self.run_quarantine: dict[str, dict[str, str]] = {}
         self.canonical_snapshots: set[str] = set()
+        self.place_store_ids: set[uuid.UUID] = set()
         self.completed: list[tuple[str, dict[str, object]]] = []
 
     def install(self) -> None:
@@ -683,7 +713,8 @@ class _MemoryCanonicalStore:
                 if source_kind is SourceKind.ORDERS:
                     project_transaction(envelope, self._lookup)
                 elif source_kind is SourceKind.PLACE:
-                    project_place(envelope, self._lookup)
+                    place = project_place(envelope, self._lookup)
+                    self.place_store_ids.add(place.store_id)
                 else:
                     raise AssertionError(f"Unsupported test source kind: {source_kind}")
             except SourceContractError as exc:
@@ -899,6 +930,9 @@ def test_daily_incremental_orders_runner_idempotent_replay_and_window_isolation(
     for summary in (summary_1, summary_2, summary_1_replay):
         assert summary.status == "SUCCEEDED"
         assert summary.processed_count == 1
+        assert summary.reconciliation.valid_loaded == 1
+        assert summary.reconciliation.canonical_count == 1
+        assert summary.reconciliation.quarantined_count == 0
         assert summary.reconciliation.reconciled is True
 
     assert summary_1_replay.reconciliation.source_checksum == summary_1.reconciliation.source_checksum
@@ -996,88 +1030,27 @@ def test_dimension_no_resume_backfill_reloads_expanded_places_without_window_bou
     assert summary.status == "SUCCEEDED"
     assert summary.resumed_from is None
     assert summary.processed_count == 3
+    assert summary.reconciliation.valid_loaded == 3
+    assert summary.reconciliation.canonical_count == 3
+    assert summary.reconciliation.quarantined_count == 0
+    assert summary.reconciliation.quarantine_reason_counts == {}
     assert summary.reconciliation.reconciled is True
+    assert store.place_store_ids == {store_id_for_place(pid) for pid in place_ids}
+    assert len(store.canonical_snapshots) == 3
     assert db.snapshot_requests == [True]
     assert place_collection.queries == [{}]
+    assert place_collection.used_sessions == [db.snapshot_session]
     assert store.run_windows == [(SourceKind.PLACE, window.partition_key, None)]
-    assert aggregate_checksum(list(store.canonical_snapshots)) != ""
 
 
 # ---------------------------------------------------------------------------
-# 3. DEV candidate dual-registry readback compatibility (#1899 vs origin/dev)
+# 3. Existing adapter: four seed model names round-trip as unaliased DEV versions
+# Driver validation stays in #1899's test_seed_dev_model_state.py, not a copy here.
 # ---------------------------------------------------------------------------
-
-
-def _verify_dev_candidate_readback(
-    repo: InMemoryLearningHubRepository,
-    registry: MlflowRegistryAdapter,
-    model_name: str,
-    version: str,
-) -> dict[str, object]:
-    """Mirror #1899 seed_dev_forecast_train_driver._print_state dual-store check."""
-    durable = repo.get_model_version(model_name, version)
-    match = registry._find_model_version(model_name, version)
-    card = repo.get_model_card(model_name, version)
-    if durable is None or match is None or card is None:
-        raise ValueError(f"missing registration or card for {model_name}:{version}")
-
-    validation = repo.get_validation_run(card.validation_run_id)
-    if (
-        validation is None
-        or not validation.passed
-        or (validation.model_name, validation.model_version, validation.dataset_snapshot_id)
-        != (model_name, version, durable.dataset_snapshot_id)
-    ):
-        raise ValueError(f"missing or mismatched passed validation for {model_name}:{version}")
-
-    raw = registry._require_client().get_model_version(model_name, str(match.version))
-    remote = registry._to_domain(raw)
-    registry.validate_production_model_version(durable)
-    digest = registry._artifact_sha256(durable)
-
-    lineage_fields = (
-        "model_id",
-        "artifact_uri",
-        "dataset_snapshot_id",
-        "feature_schema_version",
-        "label_version",
-        "metrics",
-        "run_id",
-        "git_sha",
-    )
-    same_lineage = all(getattr(durable, f) == getattr(remote, f) for f in lineage_fields)
-    dev_only = (
-        durable.stage == remote.stage == ModelStage.DEV
-        and raw.status == "READY"
-        and raw.current_stage == "None"
-        and not raw.aliases
-        and not durable.aliases
-    )
-    if not (
-        same_lineage
-        and dev_only
-        and raw.source == durable.artifact_uri
-        and raw.tags.get(registry._tag("artifact_sha256")) == digest
-        and raw.run_id
-        and raw.run_id == raw.tags.get(registry._tag("mlflow_run_id"))
-        and card.is_complete
-        and card.model_name == model_name
-        and card.model_version == version
-        and card.dataset_snapshot_id == durable.dataset_snapshot_id
-    ):
-        raise ValueError(f"candidate lineage or DEV stage differs for {model_name}:{version}")
-
-    return {
-        "model": model_name,
-        "version": version,
-        "mlflow_version": str(raw.version),
-        "artifact_sha256": digest,
-        "stage": durable.stage.value,
-    }
 
 
 @pytest.mark.parametrize("model_key", ["forecastops", "avm", "sitescore", "heatzone"])
-def test_dev_candidate_mlflow_adapter_readback_matches_seed_state_contract(
+def test_seed_model_names_round_trip_through_existing_mlflow_adapter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     model_key: str,
@@ -1093,22 +1066,6 @@ def test_dev_candidate_mlflow_adapter_readback_matches_seed_state_contract(
         aliases=frozenset(),
         monitoring_config={"artifact_sha256": digest},
     )
-    repo.save_model_version(candidate)
-    repo.save_model_card(
-        model_card(version, "snapshot-202612", "validation-run-1", model_name=model_name)
-    )
-    repo.save_validation_run(
-        ValidationRun(
-            validation_run_id="validation-run-1",
-            model_name=model_name,
-            model_version=version,
-            dataset_snapshot_id="snapshot-202612",
-            status=ValidationStatus.PASSED,
-            metrics={"w4_smape": 0.11},
-            baseline_metrics={"w4_smape": 0.15},
-        )
-    )
-
     sqlite_uri = f"sqlite:///{tmp_path / f'{model_key}.db'}"
     local_adapter = MlflowRegistryAdapter(
         repository=repo,
@@ -1121,7 +1078,8 @@ def test_dev_candidate_mlflow_adapter_readback_matches_seed_state_contract(
     ):
         local_adapter.validate_production_model_version(candidate)
 
-    # Register through real SQLite MLflow client, then exercise production-bound readback.
+    # Inject a real SQLite MLflow client; the HTTPS URI only exercises the
+    # binding guard offline. This is NOT remote MLflow or workflow validation.
     client = MlflowClient(tracking_uri=sqlite_uri, registry_uri=sqlite_uri)
     remote_bound = MlflowRegistryAdapter(
         repository=repo,
@@ -1129,104 +1087,20 @@ def test_dev_candidate_mlflow_adapter_readback_matches_seed_state_contract(
         client=client,
         experiment_name=f"compat-{model_key}",
     )
-    remote_bound.register_model_version(candidate)
+    registered = remote_bound.register_model_version(candidate)
+    assert registered.to_dict() == candidate.to_dict()
+    assert repo.get_model_version(model_name, version) == registered
 
-    receipt = _verify_dev_candidate_readback(repo, remote_bound, model_name, version)
-    assert receipt["model"] == model_name
-    assert receipt["version"] == version
-    assert receipt["artifact_sha256"] == digest
-    assert receipt["stage"] == "dev"
-
-
-@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
-@pytest.mark.parametrize(
-    "failure",
-    [
-        None,
-        "missing",
-        "digest",
-        "stage",
-        "snapshot",
-        "run",
-        "alias",
-        "pending",
-        "missing-validation",
-        "failed-validation",
-        "foreign-validation",
-    ],
-)
-def test_dev_candidate_readback_fails_closed_on_registry_or_validation_drift(
-    model_key: str,
-    failure: str | None,
-) -> None:
-    model_name = MODEL_SPECS[model_key].model_name
-    version = "sim-202612"
-    digest = "sha256:" + "b" * 64
-    repo = InMemoryLearningHubRepository()
-    candidate = replace(
-        model_version(version, "snapshot", model_name=model_name),
-        stage=ModelStage.DEV,
-        aliases=frozenset(),
-        monitoring_config={"artifact_sha256": digest},
-    )
-    repo.save_model_version(candidate)
-    repo.save_model_card(model_card(version, "snapshot", "validation-run", model_name=model_name))
-    if failure != "missing-validation":
-        repo.save_validation_run(
-            ValidationRun(
-                validation_run_id="validation-run",
-                model_name=model_name,
-                model_version=version,
-                dataset_snapshot_id=(
-                    "another-snapshot" if failure == "foreign-validation" else "snapshot"
-                ),
-                status=(
-                    ValidationStatus.FAILED
-                    if failure == "failed-validation"
-                    else ValidationStatus.PASSED
-                ),
-                metrics={},
-                baseline_metrics={},
-            )
-        )
-
-    client = Mock()
-    registry = MlflowRegistryAdapter(
-        repository=repo,
-        tracking_uri="https://mlflow.invalid",
-        client=client,
-    )
-    tags = registry._lineage_tags(candidate, mlflow_run_id="mlflow-server-run")
-    raw = SimpleNamespace(
-        name=model_name,
-        version="17",
-        current_stage="None",
-        status="READY",
-        aliases=[],
-        source=candidate.artifact_uri,
-        tags=tags,
-        run_id="mlflow-server-run",
-    )
-    if failure == "digest":
-        tags[registry._tag("artifact_sha256")] = "sha256:" + "e" * 64
-    elif failure == "snapshot":
-        tags[registry._tag("dataset_snapshot_id")] = "different"
-    elif failure == "stage":
-        raw.current_stage = "Production"
-    elif failure == "run":
-        raw.run_id = "different-run"
-    search_result = copy(raw)
-    if failure == "alias":
-        raw.aliases = ["champion"]
-    elif failure == "pending":
-        raw.status = "PENDING_REGISTRATION"
-
-    client.search_model_versions.return_value = [] if failure == "missing" else [search_result]
-    client.get_model_version.return_value = raw
-
-    if failure is None:
-        receipt = _verify_dev_candidate_readback(repo, registry, model_name, version)
-        assert receipt["stage"] == "dev"
-    else:
-        with pytest.raises(ValueError):
-            _verify_dev_candidate_readback(repo, registry, model_name, version)
+    versions = client.search_model_versions(f"name = '{model_name}'")
+    assert len(versions) == 1
+    raw = client.get_model_version(model_name, versions[0].version)
+    assert raw.source == candidate.artifact_uri
+    assert raw.current_stage == "None"
+    assert raw.status == "READY"
+    assert not raw.aliases
+    assert raw.tags["oday.model_version.domain_version"] == version
+    assert raw.tags["oday.model_version.artifact_sha256"] == digest
+    assert raw.tags["oday.model_version.dataset_snapshot_id"] == candidate.dataset_snapshot_id
+    assert raw.tags["oday.model_version.source_run_id"] == candidate.run_id
+    assert raw.run_id == raw.tags["oday.model_version.mlflow_run_id"]
+    remote_bound.validate_production_model_version(registered)
