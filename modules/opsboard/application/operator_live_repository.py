@@ -434,24 +434,38 @@ class OperatorLiveRepository:
         visible_store_ids = tuple(
             sorted(str(_value(store, "store_id")) for store in stores)
         )
-        transactions = []
+        transaction_net = 0.0
         if not sections["stores"].available:
             sections["transactions"] = self._unavailable(
-                "transaction_repository.list_transactions",
+                "transaction_repository.summarize_transactions",
                 reason_code="OPERATOR_STORES_DEPENDENCY_UNAVAILABLE",
                 message="transactions require an available tenant-scoped store set",
             )
         elif not visible_store_ids:
             # No transactions can belong to an empty authorized store set.
-            sections["transactions"] = self._available(sections["stores"].source, transactions)
+            sections["transactions"] = self._available(sections["stores"].source, 0)
         else:
-            transactions, sections["transactions"] = self._read_list(
-                "transactions",
-                self._persistence.transaction_repository,
-                "list_transactions",
-                tenant_id=scope.tenant_id,
-                store_ids=visible_store_ids,
-            )
+            tx_repo = self._persistence.transaction_repository
+            tx_source = f"{type(tx_repo).__name__}.summarize_transactions"
+            try:
+                tx_count, tx_net = self._call(
+                    "transactions",
+                    tx_repo,
+                    "summarize_transactions",
+                    tenant_id=scope.tenant_id,
+                    store_ids=visible_store_ids,
+                )
+                transaction_count = int(tx_count)
+                transaction_net = float(tx_net)
+            except (OperatorLiveRepositoryError, TypeError, ValueError):
+                transaction_net = 0.0
+                sections["transactions"] = self._unavailable(
+                    tx_source,
+                    reason_code="OPERATOR_TRANSACTIONS_UNAVAILABLE",
+                    message=OPERATOR_DATA_UNAVAILABLE_MESSAGE,
+                )
+            else:
+                sections["transactions"] = self._available(tx_source, transaction_count)
 
         interventions: list[Any] = []
         alerts: list[Any] = []
@@ -686,7 +700,7 @@ class OperatorLiveRepository:
             )
         return {
             "stores": stores,
-            "transactions": transactions,
+            "successful_transaction_net": transaction_net,
             "interventions": interventions,
             "forecast_alerts": alerts,
             "listings": listings,
@@ -741,7 +755,6 @@ class OperatorLiveRepository:
         )
         sources = self._read_sources(scope)
         stores = list(sources["stores"])
-        transactions = list(sources["transactions"])
         interventions = list(sources["interventions"])
         alerts = list(sources["forecast_alerts"])
         listings = list(sources["listings"])
@@ -776,15 +789,7 @@ class OperatorLiveRepository:
             *self._ingestion_notifications(ingestion_runs),
         ]
         audit_feed = self._audit_feed(audit_events)
-        successful_transactions = [
-            item
-            for item in transactions
-            if _status(_value(item, "transaction_status")).lower() == "succeeded"
-        ]
-        transaction_net = sum(
-            float(_value(item, "net_amount", 0.0) or 0.0)
-            for item in successful_transactions
-        )
+        transaction_net = float(sources["successful_transaction_net"])
         open_listings = sum(
             1
             for item in listings

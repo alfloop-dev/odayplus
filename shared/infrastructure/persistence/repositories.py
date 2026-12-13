@@ -16,6 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from enum import Enum
 from functools import wraps
 from inspect import signature
 from pathlib import Path
@@ -4324,6 +4325,38 @@ class InMemoryTransactionRepository:
             ]
         return transactions
 
+    def summarize_transactions(
+        self,
+        *,
+        tenant_id: str | None = None,
+        store_ids: tuple[str, ...] = (),
+    ) -> tuple[int, float]:
+        # In-memory transactions carry scope through the tenant-filtered store ids.
+        if tenant_id is not None and not store_ids:
+            return 0, 0.0
+        allowed_stores = set(store_ids) if store_ids else None
+        scoped = [
+            transaction
+            for transaction in self._transactions.values()
+            if allowed_stores is None or transaction.store_id in allowed_stores
+        ]
+
+        def _is_succeeded(transaction: Transaction) -> bool:
+            raw_status = transaction.transaction_status
+            if isinstance(raw_status, Enum):
+                raw_status = raw_status.value
+            return str(raw_status or "").strip().lower() == "succeeded"
+
+        # Built-in sum() is the summation the operator read model used before
+        # (compensated for floats since Python 3.12); a running += drifts on
+        # large volumes of repeated decimal amounts.
+        succeeded_net_amount = sum(
+            float(transaction.net_amount or 0.0)
+            for transaction in scoped
+            if _is_succeeded(transaction)
+        )
+        return len(scoped), float(succeeded_net_amount)
+
 
 class DurableTransactionRepository:
     def __init__(self, engine: SqliteEngine) -> None:
@@ -4436,14 +4469,12 @@ class DurableTransactionRepository:
             ingested_at=datetime.fromisoformat(row["ingested_at"]),
         )
 
-    def list_transactions(
+    def _transaction_scope_query(
         self,
         *,
         tenant_id: str | None = None,
         store_ids: tuple[str, ...] = (),
-    ) -> list[Transaction]:
-        from datetime import datetime
-
+    ) -> tuple[str, str, tuple[Any, ...]]:
         tenant_id = _require_tenant_scope(self._engine, tenant_id)
         clauses: list[str] = []
         params: list[Any] = []
@@ -4461,12 +4492,64 @@ class DurableTransactionRepository:
             store_ids,
         )
         where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return table_expression, where_clause, tuple(params)
+
+    def summarize_transactions(
+        self,
+        *,
+        tenant_id: str | None = None,
+        store_ids: tuple[str, ...] = (),
+    ) -> tuple[int, float]:
+        table_expression, where_clause, params = self._transaction_scope_query(
+            tenant_id=tenant_id,
+            store_ids=store_ids,
+        )
+        # Both expressions contain only fixed table names and bound predicates.
+        # Sum net_amount in its column type and convert to float only once:
+        # PostgreSQL core.transactions.net_amount is NUMERIC(12,2), so SUM is
+        # exact; SQLite REAL SUM uses compensated (Kahan-Babuska-Neumaier)
+        # summation. Both match the Python sum() over list_transactions that
+        # this replaces; a per-row DOUBLE PRECISION cast drifts on large volumes.
+        # SQL's default TRIM only removes spaces; match Python str.strip(),
+        # including control and Unicode whitespace, on both database engines.
+        strip_characters = (
+            "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+            "\u2028\u2029\u202f\u205f\u3000"
+        )
+        row = self._engine.query_one(
+            "SELECT "
+            "COUNT(*) AS transaction_count, "
+            "COALESCE(SUM(CASE "
+            "WHEN LOWER(TRIM(COALESCE(transaction_row.transaction_status, ''), ?)) = 'succeeded' "
+            "THEN COALESCE(transaction_row.net_amount, 0) "
+            "ELSE 0 "
+            "END), 0) AS succeeded_net_amount "
+            f"FROM {table_expression}{where_clause}",  # nosec B608
+            (strip_characters, *params),
+        )
+        if not row:
+            return 0, 0.0
+        return int(row["transaction_count"] or 0), float(row["succeeded_net_amount"] or 0.0)
+
+    def list_transactions(
+        self,
+        *,
+        tenant_id: str | None = None,
+        store_ids: tuple[str, ...] = (),
+    ) -> list[Transaction]:
+        from datetime import datetime
+
+        table_expression, where_clause, params = self._transaction_scope_query(
+            tenant_id=tenant_id,
+            store_ids=store_ids,
+        )
         # Both expressions contain only fixed table names and bound predicates.
         rows = self._engine.query(
             "SELECT transaction_row.* FROM "
             f"{table_expression}{where_clause} "
             "ORDER BY transaction_row.event_time, transaction_row.transaction_id",  # nosec B608
-            tuple(params),
+            params,
         )
         return [
             Transaction(
