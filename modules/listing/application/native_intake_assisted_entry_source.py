@@ -20,9 +20,6 @@ from modules.listing.application.native_intake_source_policy import NativeIntake
 from modules.listing.application.native_intake_source_policy_recheck_history import (
     HistoricalSourcePolicyProof,
 )
-from modules.listing.application.native_intake_source_policy_rules import (
-    evaluate_native_source_policy,
-)
 from modules.listing.application.native_intake_url_identity import normalize_native_intake_url
 from shared.domain.events import validate_event
 from shared.infrastructure.persistence.identity_graph_sql import NATIVE_OUTBOX_PROOF_COLUMNS
@@ -176,9 +173,8 @@ class NativeAssistedEntrySourceProof:
         before()
         source = self.graph._one("SELECT * FROM intake.source_registry WHERE source_id=? FOR SHARE", (intake["source_id"],))
         before()
-        classified = evaluate_native_source_policy(source, source_host=source_host,
-            expected_source_id=intake["source_id"], host_match_count=match_count, now=self.source._clock(),
-            intake_method=method)
+        classified = self.source.classify_current_source(source, intake, source_host=source_host,
+            host_match_count=match_count, before=before)
         if (classified.target_state != "AWAITING_ASSISTED_ENTRY"
                 or classified.effective_policy not in allowed_policies
                 or classified.valid_until is None):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4, uuid5
@@ -715,6 +716,40 @@ class NativeIntakeSourcePolicyOwner:
                 and (target != "AWAITING_ASSISTED_ENTRY" or proof["effective_policy"] == "ASSISTED_ENTRY_ONLY"))))
 
 
+    def classify_current_source(self, source, intake, *, source_host, host_match_count, before):
+        """Registry recognition is not a tenant's permission to record evidence.
+
+        ASSISTED_ENTRY_ONLY explicitly supplies the manual purpose, but its
+        recorded owner must still be a current SQL DATA_OWNER in this tenant
+        with an explicit listing grant covering every axis of this Intake.
+        The global registry has no separate cross-tenant manual-use grant;
+        another tenant cannot inherit this owner's approval from source_id.
+        Reuse the workflow registry's identity/scope rules inside the caller's
+        SERIALIZABLE root, at policy classification and every later positive
+        manual boundary (request, admission, IO, persistence and parser reads).
+        URL policy retains its existing distinct source-approval contract.
+        """
+        classified = evaluate_native_source_policy(source, source_host=source_host,
+            expected_source_id=intake["source_id"], host_match_count=host_match_count,
+            now=self._clock(), intake_method=intake["intake_method"])
+        if intake["intake_method"] == "MANUAL" and classified.target_state == "AWAITING_ASSISTED_ENTRY":
+            from modules.listing.application.intake_registry_calendar import RegistryIntakeWorkflowPolicy
+            from modules.listing.application.native_intake_requester_authority import current_native_identity_store
+            from shared.auth import Role
+
+            identities = current_native_identity_store(self.engine, intake["tenant_id"], before=before)
+            registry = RegistryIntakeWorkflowPolicy(None, identities)
+            try:
+                _, roles = registry._account(source["policy_owner_subject_id"], intake)
+                if Role.DATA_OWNER not in roles:
+                    raise PermissionError("Manual source requires a current DATA_OWNER")
+            except (PermissionError, ValueError):
+                return replace(classified, target_state="QUARANTINED", effective_policy="POLICY_UNKNOWN",
+                    reason_code="MANUAL_SOURCE_TENANT_SCOPE_UNVERIFIED", permission="intake.quarantine",
+                    audit_action="intake.quarantined.v1", valid_until=None)
+        before()
+        return classified
+
     def _resolve(self, intake: dict, job: dict, current) -> tuple[dict, Any, dict]:
         method = intake["intake_method"]
         if method == "URL":
@@ -736,9 +771,9 @@ class NativeIntakeSourcePolicyOwner:
             raise NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_INTAKE_BINDING_CONFLICT")
         self._budget(job["timeout_at"], current.lease_expires_at)
         source = self.graph._one("SELECT * FROM intake.source_registry WHERE source_id=? FOR SHARE", (intake["source_id"],))
+        classified = self.classify_current_source(source, intake, source_host=source_host,
+            host_match_count=match_count, before=lambda: self._budget(job["timeout_at"], current.lease_expires_at))
         at = self._clock()
-        classified = evaluate_native_source_policy(source, source_host=source_host,
-            expected_source_id=intake["source_id"], host_match_count=match_count, now=at, intake_method=method)
         proof = {"policy_decision_id": self._decision_id(job["job_id"]),
                  "policy_rule_version": POLICY_RULE_VERSION, "policy_rule_sha256": POLICY_RULE_SOURCE_SHA256,
                  "source_id": source["source_id"], "source_version": source["version"],
@@ -794,6 +829,11 @@ class NativeIntakeSourcePolicyOwner:
     def _ensure_source_proof(self, current, job, payload, intake, proof, *, stage, version):
         self._budget(job["timeout_at"], current.lease_expires_at)
         row = self.graph._one("SELECT * FROM intake.source_registry WHERE source_id=? FOR SHARE", (intake["source_id"],))
+        if intake["intake_method"] == "MANUAL" and proof["target_state"] == "AWAITING_ASSISTED_ENTRY":
+            classified = self.classify_current_source(row, intake, source_host=None, host_match_count=0,
+                before=lambda: self._budget(job["timeout_at"], current.lease_expires_at))
+            if classified.target_state != "AWAITING_ASSISTED_ENTRY":
+                raise NativeSourcePolicyReevaluationRequired("NATIVE_SOURCE_POLICY_MANUAL_AUTHORITY_CHANGED")
         if (hashlib.sha256(source_policy_snapshot_json(row).encode()).hexdigest() != proof["source_snapshot_sha256"]
                 or (proof["valid_until"] is not None and _time(proof["valid_until"]) <= self._clock())):
             self._cas_rejected(current, job, payload, intake, proof, expected_stage=stage, expected_version=version)
