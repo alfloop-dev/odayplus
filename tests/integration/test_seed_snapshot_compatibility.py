@@ -50,7 +50,6 @@ from apps.data_platform.mapping import (
     project_transaction,
 )
 from apps.data_platform.pipeline import DataPlaneRunner
-from apps.data_platform.serialization import aggregate_checksum
 from apps.data_platform.source import SNAPSHOT_SOURCE_KINDS, MongoSource
 from apps.data_platform.store_opening import (
     STORE_OPENING_RUN_NAMESPACE,
