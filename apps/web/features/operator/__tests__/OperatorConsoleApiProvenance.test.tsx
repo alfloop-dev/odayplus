@@ -120,7 +120,8 @@ function reads(body: unknown, status = 200) { stubAuthenticatedFetch( vi.fn().mo
 describe("Operator API banner accurately labels the permitted data lane", () => {
   it("labels an admitted API payload as development/acceptance data in POC", async () => {
     reads(envelopes.live); render(<OperatorConsole searchParams={{ ws: "today" }} />);
-    await screen.findByText("Live unresolved");
+    // First test in the file pays the cold next/dynamic Today chunk load.
+    await screen.findByText("Live unresolved", {}, { timeout: 5000 });
     expect(screen.getByText("開發／驗收 API 資料")).toBeInTheDocument();
     expect(screen.queryByText("目前顯示的是經驗證的正式營運資料。")).not.toBeInTheDocument();
   });
@@ -137,11 +138,17 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
     await screen.findByText("Live unresolved");
     expect(screen.getByText("目前顯示的是經驗證的正式營運資料。")).toBeInTheDocument();
   });
-  it("keeps actual seed data explicitly labelled as a local fixture in a no-auth POC session", async () => {
+  it("shows loading before a POC session resolves, then labels permitted anonymous fixture data", async () => {
+    let resolveSession!: () => void;
+    let resolvePin!: () => void;
+    let sessionReads = 0;
+    const pendingSession = new Promise<void>((resolve) => { resolveSession = resolve; });
+    const pendingPin = new Promise<void>((resolve) => { resolvePin = resolve; });
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/auth/session") {
-        return Promise.resolve(new Response(JSON.stringify({ detail: "unauthenticated" }), {
+        const pending = sessionReads++ === 0 ? pendingSession : pendingPin;
+        return pending.then(() => new Response(JSON.stringify({ detail: "unauthenticated" }), {
           status: 401,
           headers: { "Content-Type": "application/json" },
         }));
@@ -155,6 +162,46 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
       return Promise.resolve(new Response(null, { status: 404 }));
     }));
     render(<OperatorConsole searchParams={{ ws: "today" }} />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/auth/session", expect.anything()));
+    const pending = await screen.findByTestId("operator-data-unavailable");
+    expect(pending).toHaveAttribute("data-status", "loading");
+    expect(pending).toHaveAttribute("role", "status");
+    expect(pending).toHaveTextContent("營運資料載入中");
+    expect(screen.queryByText("Local fixture mode")).not.toBeInTheDocument();
+    expect(screen.queryByText("Seed KPI")).not.toBeInTheDocument();
+    expectUnknownHeader();
+    const taskButton = screen.getByTestId("operator-task-center-button");
+    expect(taskButton).not.toHaveAttribute("title");
+    fireEvent.click(taskButton);
+    const popover = await screen.findByTestId("operator-task-center", {}, { timeout: 5000 });
+    expect(taskSourceChip(popover).getByText("NOT LOADED", { exact: true })).toBeVisible();
+    expect(within(popover).queryByText("FIXTURE", { exact: true })).not.toBeInTheDocument();
+    expect(within(popover).getByTestId("operator-task-center-not-loaded")).toBeVisible();
+    expect(within(popover).getByLabelText("Task center summary")).toHaveTextContent(/—\s*Urgent/);
+    expect(screen.queryByText(/TASK-401/)).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette = await screen.findByTestId("operator-command-palette", {}, { timeout: 5000 });
+    const query = within(palette).getByRole("combobox", { name: /Command palette search/ });
+    fireEvent.change(query, { target: { value: "TASK-401" } });
+    expect(within(palette).queryByRole("option")).not.toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveSession(); });
+    await waitFor(() => expect(sessionReads).toBe(2));
+    // An anonymous first response is insufficient until the existing deferred
+    // import/account pin has also completed in the same Console epoch.
+    expect(pending).toHaveAttribute("data-status", "loading");
+    expect(taskButton).not.toHaveAttribute("title");
+    expectUnknownHeader();
+    expect(within(palette).queryByRole("option")).not.toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(taskButton);
+    const pinnedPopover = await screen.findByTestId("operator-task-center");
+    expect(taskSourceChip(pinnedPopover).getByText("NOT LOADED", { exact: true })).toBeVisible();
+    expect(within(pinnedPopover).queryByText(/TASK-401/)).not.toBeInTheDocument();
+    await act(async () => { resolvePin(); });
     await screen.findByText("Seed KPI");
     const banner = screen.getByTestId("operator-console").querySelector('[data-data-status="fixture"]');
     expect(banner).toBeInTheDocument();
@@ -162,13 +209,76 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
     expect(banner).toHaveTextContent("本機示範資料，僅供開發與測試使用。");
     expect(screen.queryByText("開發／驗收 API 資料")).not.toBeInTheDocument();
     expect(screen.queryByTestId("operator-data-unavailable")).not.toBeInTheDocument();
+    await within(pinnedPopover).findByText("FIXTURE", { exact: true });
+    expect(within(pinnedPopover).getByText(/TASK-401/)).toBeVisible();
+    expect(taskButton).toHaveAttribute("title", expect.stringMatching(/項緊急/));
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const admittedPalette = await screen.findByTestId("operator-command-palette");
+    fireEvent.change(within(admittedPalette).getByRole("combobox", { name: /Command palette search/ }), {
+      target: { value: "TASK-401" },
+    });
+    expect(await within(admittedPalette).findByRole("option", { name: /TASK-401/ })).toBeVisible();
+  });
+  it("keeps a same-role anonymous API task read across a reset-view re-bootstrap", async () => {
+    let bootstrapReads = 0;
+    let sessionReadsAfterReset = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/auth/session") {
+        if (bootstrapReads >= 2) sessionReadsAfterReset++;
+        return Promise.resolve(new Response(JSON.stringify({ detail: "unauthenticated" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        }));
+      }
+      if (url === "/api/v1/operator/bootstrap") {
+        bootstrapReads++;
+        return Promise.resolve(new Response(JSON.stringify(envelopes.seed), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }));
+      }
+      if (url === "/api/v1/operator/shell/tasks") {
+        return Promise.resolve(new Response(JSON.stringify({
+          items: [{ id: "API-902", title: "API reset survivor", status: "blocked", priority: "P0" }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }));
+    render(<OperatorConsole searchParams={{ ws: "today" }} />);
+    await screen.findByText("Seed KPI", {}, { timeout: 5000 });
+    fireEvent.click(screen.getByTestId("operator-task-center-button"));
+    const popover = await screen.findByTestId("operator-task-center", {}, { timeout: 5000 });
+    await waitFor(() => expect(taskSourceChip(popover).getByText("API", { exact: true })).toBeVisible());
+    expect(within(popover).getByText(/API-902/)).toBeVisible();
+    expect(within(popover).queryByText(/TASK-401/)).not.toBeInTheDocument();
+
+    // Same default role, task center still open: the second anonymous
+    // bootstrap must not replace the admitted API rows with demo tasks.
+    fireEvent.click(screen.getByRole("button", { name: "重設視角" }));
+    await waitFor(() => expect(bootstrapReads).toBe(2));
+    // Bootstrap response, JSON body and payload admission each re-pin.
+    await waitFor(() => expect(sessionReadsAfterReset).toBeGreaterThanOrEqual(3));
+    await act(async () => {});
+    expect(screen.queryByTestId("operator-data-unavailable")).not.toBeInTheDocument();
+
+    const resetPopover = screen.getByTestId("operator-task-center");
+    expect(resetPopover).toHaveAttribute("data-task-read-state", "ready");
+    expect(taskSourceChip(resetPopover).getByText("API", { exact: true })).toBeVisible();
+    expect(within(resetPopover).getByText(/API-902/)).toBeVisible();
+    expect(screen.queryByText(/TASK-401/)).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette = await screen.findByTestId("operator-command-palette");
+    const query = within(palette).getByRole("combobox", { name: /Command palette search/ });
+    fireEvent.change(query, { target: { value: "API-902" } });
+    expect(await within(palette).findByRole("option", { name: /API-902/ })).toBeVisible();
+    fireEvent.change(query, { target: { value: "TASK-401" } });
+    expect(within(palette).queryByRole("option", { name: /TASK-401/ })).not.toBeInTheDocument();
   });
   it("blocks seed data with the unavailable gate and unready banner for an authenticated session", async () => {
     reads(envelopes.seed);
     render(<OperatorConsole searchParams={{ ws: "today" }} />);
-    // The first render already gates with data-status="seed" (initial fixture
-    // status maps to "seed"), so wait for the banner's final authenticated
-    // state instead of the gate, which would resolve before bootstrap settles.
     await waitFor(() => expect(
       screen.getByTestId("operator-console").querySelector('[data-data-status="seed"]'),
     ).toBeInTheDocument());
@@ -177,6 +287,18 @@ describe("Operator API banner accurately labels the permitted data lane", () => 
     expect(banner).toHaveTextContent("正式資料未就緒");
     expect(screen.queryByText("Local fixture mode")).not.toBeInTheDocument();
     expect(screen.queryByText("Seed KPI")).not.toBeInTheDocument();
+    const taskButton = screen.getByTestId("operator-task-center-button");
+    expect(taskButton).not.toHaveAttribute("title");
+    fireEvent.click(taskButton);
+    const popover = await screen.findByTestId("operator-task-center");
+    expect(taskSourceChip(popover).getByText("NOT LOADED", { exact: true })).toBeVisible();
+    expect(screen.queryByText(/TASK-401/)).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette = await screen.findByTestId("operator-command-palette");
+    fireEvent.change(within(palette).getByRole("combobox", { name: /Command palette search/ }), {
+      target: { value: "TASK-401" },
+    });
+    expect(within(palette).queryByRole("option")).not.toBeInTheDocument();
   });
   it("retains production auth-denied admission and cannot label a rejected payload as live", async () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true"); reads({ detail: "denied" }, 403);

@@ -229,3 +229,58 @@ def test_manual_approval_change_without_version_bump_changes_exact_proof_digest(
         changed = evaluate({**row, field: replacement})
         assert changed.source_snapshot_sha256 != before.source_snapshot_sha256
     assert evaluate({**row, "assisted_entry_approval_ref": None}).target_state == "AWAITING_SOURCE_AUTHORIZATION"
+
+
+def manual_source():
+    return {
+        "source_id": "synthetic-manual-source", "allowed_hosts": [],
+        "canonicalization_rule_version": rules.NATIVE_MANUAL_SOURCE_RULE_VERSION,
+        "retrieval_mode": "ASSISTED_ENTRY_ONLY",
+        "legal_approval_ref": "synthetic-manual-legal", "license_approval_ref": "synthetic-manual-license",
+        "policy_owner_subject_id": str(uuid4()), "review_expires_at": NOW + timedelta(hours=1),
+        "requests_per_minute": 0, "concurrent_requests": 0,
+        "kill_switch": False, "production_enabled": True, "version": 2,
+    }
+
+
+def test_manual_no_url_source_requires_empty_hosts_manual_rule_and_assisted_entry_only():
+    row = manual_source()
+    result = rules.evaluate_native_source_policy(
+        row, source_host=None, expected_source_id=row["source_id"], host_match_count=0,
+        now=NOW, intake_method="MANUAL",
+    )
+    assert (result.target_state, result.effective_policy, result.reason_code,
+            result.permission, result.audit_action, result.valid_until) == (
+        "AWAITING_ASSISTED_ENTRY", "ASSISTED_ENTRY_ONLY", "ASSISTED_ENTRY_APPROVED",
+        "intake.assisted_entry", "intake.assisted_entry_required.v1", row["review_expires_at"],
+    )
+
+
+@pytest.mark.parametrize(("patch", "kwargs", "expected_policy", "expected_reason"), [
+    ({"kill_switch": True}, {}, "SOURCE_BLOCKED", "SOURCE_ACCESS_BLOCKED"),
+    ({"production_enabled": False}, {}, "SOURCE_BLOCKED", "SOURCE_ACCESS_BLOCKED"),
+    ({"retrieval_mode": "SOURCE_BLOCKED"}, {}, "SOURCE_BLOCKED", "SOURCE_ACCESS_BLOCKED"),
+    ({"allowed_hosts": ["synthetic.example"]}, {}, "POLICY_UNKNOWN", "SOURCE_ASSOCIATION_UNVERIFIED"),
+    ({"canonicalization_rule_version": "native-url-exact-v2"}, {}, "POLICY_UNKNOWN", "SOURCE_ASSOCIATION_UNVERIFIED"),
+    ({"canonicalization_rule_version": "v1.0"}, {}, "POLICY_UNKNOWN", "SOURCE_ASSOCIATION_UNVERIFIED"),
+    ({}, {"source_host": "synthetic.example"}, "POLICY_UNKNOWN", "SOURCE_ASSOCIATION_UNVERIFIED"),
+    ({}, {"host_match_count": 1}, "POLICY_UNKNOWN", "SOURCE_ASSOCIATION_UNVERIFIED"),
+    ({"legal_approval_ref": None}, {}, "POLICY_UNKNOWN", "SOURCE_APPROVAL_UNVERIFIED"),
+    ({"review_expires_at": NOW}, {}, "POLICY_UNKNOWN", "SOURCE_APPROVAL_UNVERIFIED"),
+    ({"retrieval_mode": "APPROVED_RETRIEVAL", "requests_per_minute": 5, "concurrent_requests": 1},
+     {}, "POLICY_UNKNOWN", "SOURCE_POLICY_UNKNOWN"),
+    ({"retrieval_mode": "AUTH_REQUIRED", "assisted_entry_approval_ref": "ref",
+      "assisted_entry_approved_by": str(uuid4()), "assisted_entry_review_expires_at": NOW + timedelta(hours=1)},
+     {}, "POLICY_UNKNOWN", "SOURCE_POLICY_UNKNOWN"),
+])
+def test_manual_no_url_source_fails_closed_for_blocks_hosts_wrong_rule_or_non_manual_mode(
+    patch, kwargs, expected_policy, expected_reason,
+):
+    row = {**manual_source(), **patch}
+    result = rules.evaluate_native_source_policy(
+        row, source_host=kwargs.get("source_host", None), expected_source_id=row["source_id"],
+        host_match_count=kwargs.get("host_match_count", 0), now=NOW, intake_method="MANUAL",
+    )
+    assert (result.target_state, result.effective_policy, result.reason_code, result.valid_until) == (
+        "QUARANTINED", expected_policy, expected_reason, None,
+    )

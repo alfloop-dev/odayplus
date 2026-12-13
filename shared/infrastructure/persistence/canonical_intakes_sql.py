@@ -2064,29 +2064,42 @@ class CanonicalIntakeRepository:
             return receipt
 
     def submit(self, tenant: str, actor: str, *, method: str, original_url: str | None,
-               scope: dict, reason: str, idempotency_key: str) -> dict:
+               scope: dict, reason: str, idempotency_key: str, source_id: str | None = None) -> dict:
         """Commit SUBMITTED, its transition, audit and event in one SQL unit.
 
         Admission is not retrieval, parsing, matching or execution. In particular
         the submitted URL is not asserted to be canonical, no source/policy is
         guessed, and no match case, Listing or worker-success receipt is made.
+        An optional manual source_id references an existing registry row only;
+        it grants no source-use or manual-entry permission.
         The HTTP owner commits its idempotency receipt in this same root unit.
         """
         UUID(actor)
         if (method not in {"URL", "MANUAL"} or not reason.strip() or not idempotency_key
-                or (method == "URL") != (original_url is not None)):
+                or (method == "URL") != (original_url is not None)
+                or (method == "URL" and source_id is not None)):
             raise ValueError("Explicit Intake method and submission intent are required")
+        if source_id is not None and (
+                not isinstance(source_id, str) or not 1 <= len(source_id) <= 256
+                or source_id != source_id.strip()
+                or any(ord(c) < 32 or ord(c) == 127 or c in "<>" for c in source_id)):
+            raise ValueError("Explicit registered source_id is required")
         scope = {key: scope.get(key) for key in ("brand_id", "region_id", "assigned_area_id", "heat_zone_id")}
         for value in scope.values():
             if value is not None:
                 UUID(value)
         with self.graph.transaction(tenant):
+            if source_id is not None and self.engine.query_one(
+                "SELECT source_id FROM intake.source_registry WHERE source_id=? FOR SHARE",
+                (source_id,),
+            ) is None:
+                raise IdentityConflictError("CANONICAL_INTAKE_SOURCE_UNREGISTERED")
             intake_id, correlation, transition_id, audit_id = (str(uuid4()) for _ in range(4))
             row = self.engine.query_one(
                 "INSERT INTO intake.intakes (intake_id,tenant_id,submitter_subject_id,intake_method,original_url,"
-                "brand_id,region_id,assigned_area_id,heat_zone_id,processing_state,correlation_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,'SUBMITTED',?) RETURNING *",
-                (intake_id, tenant, actor, method, original_url, scope["brand_id"], scope["region_id"],
+                "source_id,brand_id,region_id,assigned_area_id,heat_zone_id,processing_state,correlation_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,'SUBMITTED',?) RETURNING *",
+                (intake_id, tenant, actor, method, original_url, source_id, scope["brand_id"], scope["region_id"],
                  scope["assigned_area_id"], scope["heat_zone_id"], correlation),
             )
             at, version = row["submitted_at"], row["version"]
@@ -2113,7 +2126,8 @@ class CanonicalIntakeRepository:
                 schema_ref="#/payloads/IntakeSubmittedV1",
                 sensitive_fields=["payload.original_url"],
                 payload={"intake_id": intake_id, "intake_method": method, "submitter_subject_id": actor,
-                         "submitted_at": at, "scope": native_scope},
+                         "submitted_at": at, "scope": native_scope,
+                         **({"source_id": source_id} if source_id is not None else {})},
             )
             self.graph._outbox(event)
             self._initialize_workflow(row, reason=reason, idempotency_key=idempotency_key)

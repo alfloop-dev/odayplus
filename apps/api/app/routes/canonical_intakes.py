@@ -107,6 +107,7 @@ class SubmitCanonicalIntakeRequest(BaseModel):
 
     intake_method: Literal["URL", "MANUAL"]
     original_url: str | None = Field(default=None, min_length=1, max_length=4096)
+    source_id: str | None = Field(default=None, min_length=1, max_length=256)
     scope: NativeIntakeScope
     reason: str = Field(min_length=3, max_length=4000)
 
@@ -124,7 +125,13 @@ class SubmitCanonicalIntakeRequest(BaseModel):
         if self.intake_method == "MANUAL":
             if self.original_url is not None:
                 raise ValueError("A manual Intake must not claim a URL submission")
+            if self.source_id is not None and (
+                    self.source_id != self.source_id.strip()
+                    or any(ord(c) < 32 or ord(c) == 127 or c in "<>" for c in self.source_id)):
+                raise ValueError("A manual Intake source_id must be trimmed printable text")
         else:
+            if self.source_id is not None:
+                raise ValueError("A URL Intake must not claim a source_id")
             validate_native_intake_url(self.original_url)
         return self
 
@@ -938,7 +945,10 @@ def create_canonical_intakes_router(store) -> APIRouter:
             principal, repo = context(request)
             tenant, actor = principal.tenant_id, principal.subject_id
             scope = body.scope.model_dump(mode="json")
-            digest = hashlib.sha256(json.dumps(body.model_dump(mode="json"), sort_keys=True,
+            request_payload = body.model_dump(mode="json")
+            if request_payload.get("source_id") is None:
+                request_payload.pop("source_id", None)
+            digest = hashlib.sha256(json.dumps(request_payload, sort_keys=True,
                 separators=(",", ":")).encode()).hexdigest()
             replay_key = store.command_replay_key(tenant, actor, "submitCanonicalIntake", key)
             with repo.graph.transaction(tenant):
@@ -956,7 +966,7 @@ def create_canonical_intakes_router(store) -> APIRouter:
                     else:
                         CanonicalAuditBacklog(repo.engine).require_available(tenant)
                         result = repo.submit(tenant, actor, method=body.intake_method, original_url=body.original_url,
-                            scope=scope, reason=body.reason, idempotency_key=key)
+                            source_id=body.source_id, scope=scope, reason=body.reason, idempotency_key=key)
                         result = CanonicalIntakeReceipt.model_validate(result).model_dump(mode="json")
                         store.replays[replay_key] = (digest, result, 201)
                         store.flush()

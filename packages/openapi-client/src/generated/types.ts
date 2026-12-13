@@ -3019,6 +3019,7 @@ export type SubmitCanonicalIntakeRequest = {
   original_url?: string | null;
   reason: string;
   scope: NativeIntakeScope;
+  source_id?: string | null;
 };
 
 /** SubmitFieldEvidence */

@@ -16603,6 +16603,19 @@
           },
           "scope": {
             "$ref": "#/components/schemas/NativeIntakeScope"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
           }
         },
         "required": [

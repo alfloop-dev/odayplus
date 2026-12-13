@@ -77,7 +77,7 @@ class NativeAssistedEntryPartition:
                 "JOIN intake.intakes i ON i.tenant_id=e.tenant_id AND i.intake_id::text=e.payload->'payload'->>'intake_id' "
                 "WHERE e.tenant_id=? AND e.event_type='intake.assisted_entry_requested' "
                 "AND e.aggregate_type='intake_assisted_entry' AND i.deleted_at IS NULL "
-                "AND i.processing_state='AWAITING_ASSISTED_ENTRY' AND i.intake_method='URL' "
+                "AND i.processing_state='AWAITING_ASSISTED_ENTRY' AND i.intake_method IN ('URL','MANUAL') "
                 "AND i.source_policy_state IN ('AUTH_REQUIRED','ASSISTED_ENTRY_ONLY') "
                 "AND i.version::text=e.payload->'payload'->>'expected_intake_version' "
                 "AND NOT EXISTS (SELECT 1 FROM workflow.jobs j WHERE j.tenant_id=e.tenant_id "

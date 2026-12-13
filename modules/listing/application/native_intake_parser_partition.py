@@ -109,7 +109,7 @@ class NativeParserPartition:
                 "t.source_snapshot_id FROM intake.intake_stage_transitions t "
                 "JOIN intake.intakes i ON i.tenant_id=t.tenant_id AND i.intake_id=t.intake_id "
                 "WHERE t.tenant_id=? AND i.source_id=? AND i.processing_state='PARSING' "
-                "AND i.intake_method='URL' AND i.deleted_at IS NULL AND i.completed_at IS NULL "
+                "AND i.intake_method IN ('URL','MANUAL') AND i.deleted_at IS NULL AND i.completed_at IS NULL "
                 "AND i.resolved_listing_id IS NULL AND t.resulting_version=i.version "
                 "AND t.from_state='AWAITING_ASSISTED_ENTRY' AND t.to_state='PARSING' "
                 "AND t.service_principal IS NULL AND t.actor_subject_id IS NOT NULL "
