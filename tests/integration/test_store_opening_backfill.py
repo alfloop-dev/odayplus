@@ -65,7 +65,8 @@ def test_db_conn():
             source_kind TEXT NOT NULL,
             partition_key TEXT NOT NULL,
             status TEXT NOT NULL,
-            started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            finished_at TIMESTAMP
         )
         """
     )
@@ -240,7 +241,14 @@ def test_backfill_is_idempotent(test_db_conn):
     ]
 
     res1 = engine.run_backfill(snapshot_id=snapshot_id, tenant_id=tenant_id, records=records)
+    assert cur.execute("SELECT finished_at >= started_at FROM ingestion_runs").fetchone() == (1,)
+    # Replays must preserve the completion time even much later.
+    cur.execute(
+        "UPDATE ingestion_runs SET started_at = '2025-12-31 23:59:59', finished_at = '2026-01-01 00:00:00'"
+    )
+    test_db_conn.commit()
     res2 = engine.run_backfill(snapshot_id=snapshot_id, tenant_id=tenant_id, records=records)
+    assert cur.execute("SELECT finished_at FROM ingestion_runs").fetchone() == ("2026-01-01 00:00:00",)
 
     assert res1.updated_count == 1
     assert res2.updated_count == 1
@@ -253,6 +261,125 @@ def test_backfill_is_idempotent(test_db_conn):
     assert cur.fetchone()[0] == 1
     cur.execute("SELECT COUNT(*) FROM store_opening_authority_lineage")
     assert cur.fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("damaged", [
+    "partial_replay", "other_snapshot", "other_tenant", "failed_run",
+    "canonical_fingerprint", "authority_fingerprint", "missing_authority",
+])
+def test_legacy_run_requires_complete_scoped_replay(test_db_conn, damaged):
+    tenant, snapshot = uuid.uuid4(), uuid.uuid4()
+    stores = [uuid.uuid4(), uuid.uuid4()]
+    test_db_conn.executemany(
+        "INSERT INTO stores (store_id, tenant_id, store_name) VALUES (?, ?, ?)",
+        [(str(store), str(tenant), "Beta") for store in stores],
+    )
+    records = [
+        {
+            "source_id": "SRC-AUTH-STORE-OPENING",
+            "snapshot_id": str(snapshot),
+            "tenant_id": str(tenant),
+            "store_id": str(store),
+            "opened_on": "2025-10-01",
+        }
+        for store in stores
+    ]
+    engine = StoreOpeningBackfillEngine(db_conn=test_db_conn)
+    engine.run_backfill(snapshot, tenant, records)
+    test_db_conn.execute("UPDATE ingestion_runs SET finished_at = NULL")
+    if damaged == "other_snapshot":
+        test_db_conn.execute("UPDATE canonical_lineage SET source_snapshot_id = ?", (str(uuid.uuid4()),))
+    elif damaged == "other_tenant":
+        test_db_conn.execute("UPDATE canonical_lineage SET tenant_id = ?", (str(uuid.uuid4()),))
+    elif damaged == "failed_run":
+        test_db_conn.execute("UPDATE ingestion_runs SET status = 'FAILED'")
+    elif damaged == "canonical_fingerprint":
+        test_db_conn.execute("UPDATE canonical_lineage SET content_sha256 = ?", ("0" * 64,))
+    elif damaged == "authority_fingerprint":
+        test_db_conn.execute("UPDATE store_opening_authority_lineage SET content_sha256 = ?", ("0" * 64,))
+    elif damaged == "missing_authority":
+        test_db_conn.execute("DELETE FROM store_opening_authority_lineage")
+    test_db_conn.commit()
+    replay = records[:1] if damaged == "partial_replay" else records
+    for dry_run in (True, False):
+        with pytest.raises(UnauthoritativeStoreOpeningError):
+            engine.run_backfill(snapshot, tenant, replay, dry_run=dry_run)
+    assert test_db_conn.execute("SELECT finished_at FROM ingestion_runs").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("autocommit", [False, True])
+def test_connector_completes_legacy_sqlite_run(test_db_conn, autocommit):
+    if autocommit:
+        test_db_conn.isolation_level = None
+    tenant, snapshot, store = (uuid.uuid4() for _ in range(3))
+    test_db_conn.execute(
+        "INSERT INTO stores (store_id, tenant_id, store_name) VALUES (?, ?, 'Legacy')",
+        (str(store), str(tenant)),
+    )
+    test_db_conn.commit()
+    records = [{"source_id": "SRC-AUTH-STORE-OPENING", "snapshot_id": str(snapshot),
+                "tenant_id": str(tenant), "store_id": str(store), "opened_on": "2025-10-01"}]
+    connector = StoreOpeningAuthorityConnector(db_conn=test_db_conn)
+    connector.backfill(snapshot, tenant, records)
+    test_db_conn.execute("UPDATE ingestion_runs SET finished_at = NULL")
+    test_db_conn.commit()
+    before = test_db_conn.execute("SELECT * FROM canonical_lineage").fetchall()
+    started = test_db_conn.execute("SELECT started_at FROM ingestion_runs").fetchone()[0]
+    connector.backfill(snapshot, tenant, records, dry_run=True)
+    assert test_db_conn.execute("SELECT finished_at FROM ingestion_runs").fetchone() == (None,)
+    connector.backfill(snapshot, tenant, records)
+    clocks = test_db_conn.execute("SELECT started_at, finished_at FROM ingestion_runs").fetchone()
+    assert clocks[0] == started and clocks[1] >= started
+    connector.backfill(snapshot, tenant, records)
+    assert test_db_conn.execute("SELECT started_at, finished_at FROM ingestion_runs").fetchone() == clocks
+    assert test_db_conn.execute("SELECT * FROM canonical_lineage").fetchall() == before
+
+
+def test_completed_snapshot_preserves_its_membership(test_db_conn):
+    tenant, snapshot = uuid.uuid4(), uuid.uuid4()
+    store_ids = [uuid.uuid4() for _ in range(3)]
+    records = [
+        {"source_id": "SRC-AUTH-STORE-OPENING", "snapshot_id": str(snapshot),
+         "tenant_id": str(tenant), "store_id": str(store), "opened_on": "2025-10-01"}
+        for store in store_ids
+    ]
+    test_db_conn.executemany(
+        "INSERT INTO stores (store_id, tenant_id, store_name) VALUES (?, ?, ?)",
+        [(str(store), str(tenant), "Beta") for store in store_ids],
+    )
+    engine = StoreOpeningBackfillEngine(db_conn=test_db_conn)
+    engine.run_backfill(snapshot, tenant, records[:2], eligible_store_ids=store_ids[:2])
+    engine.run_backfill(snapshot, tenant, records[:1], eligible_store_ids=store_ids[:1])
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="membership"):
+        engine.run_backfill(snapshot, tenant, records)
+    assert test_db_conn.execute("SELECT count(*) FROM stores WHERE opened_on IS NOT NULL").fetchone() == (2,)
+    assert test_db_conn.execute("SELECT count(*) FROM canonical_lineage").fetchone() == (2,)
+
+
+def test_fresh_run_cannot_take_another_runs_projection(test_db_conn):
+    tenant, snapshot, store, prior_run = (uuid.uuid4() for _ in range(4))
+    test_db_conn.execute(
+        "INSERT INTO stores (store_id, tenant_id, store_name) VALUES (?, ?, 'Beta')",
+        (str(store), str(tenant)),
+    )
+    test_db_conn.execute(
+        "INSERT INTO ingestion_runs (run_id, source_database, source_kind, partition_key, status) "
+        "VALUES (?, 'fongniao_prod', 'another_source', ?, 'SUCCEEDED')", (str(prior_run), str(tenant)),
+    )
+    test_db_conn.execute(
+        "INSERT INTO canonical_lineage (source_snapshot_id, source_kind, source_id, content_sha256, "
+        "run_id, tenant_id, canonical_table, canonical_id) "
+        "VALUES (?, 'another_source', 'another_id', 'original', ?, ?, 'core.stores', ?)",
+        (str(snapshot), str(prior_run), str(tenant), str(store)),
+    )
+    test_db_conn.commit()
+    record = {"source_id": "SRC-AUTH-STORE-OPENING", "snapshot_id": str(snapshot),
+              "tenant_id": str(tenant), "store_id": str(store), "opened_on": "2025-10-01"}
+    with pytest.raises(sqlite3.IntegrityError):
+        StoreOpeningBackfillEngine(db_conn=test_db_conn).run_backfill(snapshot, tenant, [record])
+    assert test_db_conn.execute("SELECT content_sha256 FROM canonical_lineage").fetchone() == ("original",)
+    assert test_db_conn.execute("SELECT run_id FROM ingestion_runs").fetchall() == [(str(prior_run),)]
+    assert test_db_conn.execute("SELECT opened_on FROM stores").fetchone() == (None,)
 
 
 def test_same_snapshot_conflict_fails_closed_and_rolls_back(test_db_conn):
@@ -632,9 +759,23 @@ def test_postgresql_store_opening_backfill_and_lineage(intake_blank_db):
         assert intake_row is not None
         assert intake_row[0] == date(2026, 4, 12)
 
+        # A legacy success has no finish timestamp. A validated replay records
+        # its actual completion now; future replays retain that timestamp.
+        run_id = lin_row[2]
+        clocks = "SELECT started_at, finished_at FROM data_plane.ingestion_runs WHERE run_id = %s"
+        started, finished = cur.execute(clocks, (run_id,)).fetchone()
+        assert started <= finished
+        cur.execute("UPDATE data_plane.ingestion_runs SET finished_at = NULL WHERE run_id = %s", (run_id,))
+        engine.run_backfill(snapshot_id_1, tenant_id, records, dry_run=True)
+        assert cur.execute(clocks, (run_id,)).fetchone() == (started, None)
+        engine.run_backfill(snapshot_id_1, tenant_id, records)
+        recovered = cur.execute(clocks, (run_id,)).fetchone()
+        assert recovered[0] == started and recovered[1] >= finished
+
         # 4. Prove replay idempotency (re-run same snapshot)
         res_replay = engine.run_backfill(snapshot_id=snapshot_id_1, tenant_id=tenant_id, records=records)
         assert res_replay.updated_count == 1
+        assert cur.execute(clocks, (run_id,)).fetchone() == recovered
 
         cur.execute(
             "SELECT COUNT(*) FROM intake.store_opening_authority_lineage WHERE source_snapshot_id = %s AND store_id = %s",
@@ -684,6 +825,8 @@ def test_postgresql_store_opening_backfill_and_lineage(intake_blank_db):
             (store_id,),
         )
         assert cur.fetchone()[0] == 1
+
+        assert cur.execute("SELECT count(*) FROM data_plane.ingestion_runs").fetchone() == (1,)
 
         # 6. Two real concurrent transactions cannot persist conflicting
         # canonical dates or split the canonical and authority lineage.
@@ -1039,6 +1182,17 @@ def test_cli_backfill_under_intake_rls_as_non_superuser(intake_blank_db, tmp_pat
         assert run_cli(approved_snapshot, approved_source, approved_store, "approved") == 0, (
             capsys.readouterr().err
         )
+        capsys.readouterr()
+        assert run_cli(approved_snapshot, approved_source, approved_store, "existing") == 0
+        # The original CLI role can create and replay completed runs with its
+        # original grants. Repairing an old clock requires only column UPDATE.
+        with intake_blank_db.connect() as conn:
+            conn.execute("UPDATE data_plane.ingestion_runs SET finished_at = NULL")
+        assert run_cli(approved_snapshot, approved_source, approved_store, "legacy-no-update") != 0
+        with intake_blank_db.connect() as conn:
+            assert conn.execute("SELECT finished_at FROM data_plane.ingestion_runs").fetchone() == (None,)
+            conn.execute(f'GRANT UPDATE (finished_at) ON data_plane.ingestion_runs TO "{role}"')
+        assert run_cli(approved_snapshot, approved_source, approved_store, "legacy") == 0
         capsys.readouterr()
         assert run_cli(unapproved_snapshot, unapproved_source, unapproved_store, "unapproved") == 1
         assert "not bound to an enabled, approved source registry identity" in (
