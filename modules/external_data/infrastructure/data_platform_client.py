@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
 # Foundation contracts client
@@ -22,11 +23,15 @@ from packages.oday_data_contracts_client import (
     ContractClientError as FoundationClientError,
 )
 from packages.oday_data_contracts_client import (
+    FoundationRelease,
     FoundationVersion,
     foundation_version,
 )
 from packages.oday_data_contracts_client import (
     diagnostics as foundation_diagnostics,
+)
+from packages.oday_data_contracts_client import (
+    load_release as load_foundation_release,
 )
 from packages.oday_data_contracts_client import (
     verify_release as verify_foundation_release,
@@ -181,6 +186,204 @@ _ProductDocumentT = TypeVar(
     PropertyObservationDocument,
 )
 
+_FoundationDocumentT = TypeVar(
+    "_FoundationDocumentT",
+    EMGIPlatformFoundationConfig,
+    StoreReference,
+    StoreDayCoverage,
+    StoreDailyPerformance,
+    OperationalStartObservation,
+)
+
+_SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
+
+_PRODUCT_DOMAIN_ATTRS: dict[type[Any], tuple[str, ...]] = {
+    SiteMarketContext: (
+        "catchment",
+        "demand",
+        "poi",
+        "competitor",
+        "rent",
+        "listing",
+        "mobility",
+        "traffic",
+        "event",
+        "coverage",
+    ),
+    MarketCellProfile: ("demographics", "competitors", "rent", "mobility", "coverage"),
+    CatchmentProfile: ("demographics", "competitors", "rent", "mobility", "traffic", "coverage"),
+}
+
+_TIME_CONTRACT_TIMESTAMP_FIELDS = (
+    "available_at",
+    "build_at",
+    "effective_from",
+    "effective_to",
+    "event_time",
+    "fetched_at",
+    "ingested_at",
+    "knowledge_as_of",
+    "label_maturity_time",
+    "observed_at",
+    "prediction_origin_time",
+    "retracted_at",
+    "source_published_at",
+)
+
+_ALLOWED_FOUNDATION_BACKENDS = frozenset({"local", "gcs", "s3"})
+_COMPLETE_COVERAGE_STATES = frozenset({"complete", "empty"})
+_UNUSABLE_DOMAIN_COVERAGE_STATES = frozenset({"quarantined", "withheld", "stale"})
+
+
+def _parse_iso_timestamp(value: Any, *, allow_date_only: bool = False) -> datetime | None:
+    """Parse an ISO-8601 timestamp string without raising or leaking untrusted values."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if not allow_date_only and "T" not in text and "t" not in text and " " not in text:
+        return None
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+
+def _compare_ts(earlier: datetime, later: datetime) -> bool:
+    """Return True when ``earlier <= later``, normalizing naive datetimes to UTC."""
+    if (earlier.tzinfo is None) != (later.tzinfo is None):
+        if earlier.tzinfo is None:
+            earlier = earlier.replace(tzinfo=UTC)
+        if later.tzinfo is None:
+            later = later.replace(tzinfo=UTC)
+    return earlier <= later
+
+
+def _validate_component_manifest_refs(refs: Sequence[Any], violations: list[str]) -> None:
+    """Verify component manifest reference identities and sha256 digests."""
+    for ref in refs:
+        component_id = getattr(ref, "component_id", None)
+        if not isinstance(component_id, str) or not (1 <= len(component_id.strip()) <= 200):
+            violations.append("component_manifest_refs.component_id:invalid")
+        contract_id = getattr(ref, "contract_id", None)
+        if not isinstance(contract_id, str) or not (1 <= len(contract_id.strip()) <= 200):
+            violations.append("component_manifest_refs.contract_id:invalid")
+        sha256 = getattr(ref, "sha256", None)
+        if not isinstance(sha256, str) or _SHA256_HEX_RE.match(sha256) is None:
+            violations.append("component_manifest_refs.sha256:pattern")
+
+
+def _validate_source_support(
+    support: Any,
+    *,
+    knowledge_cutoff: datetime | None,
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Verify observation timestamp syntax, window order, and point-in-time causality."""
+    if support is None:
+        return
+    first_raw = getattr(support, "first_observed_at", None)
+    last_raw = getattr(support, "last_observed_at", None)
+    first_dt = _parse_iso_timestamp(first_raw) if first_raw is not None else None
+    last_dt = _parse_iso_timestamp(last_raw) if last_raw is not None else None
+    if first_raw is not None and first_dt is None:
+        violations.append(f"{prefix}.first_observed_at:format")
+    if last_raw is not None and last_dt is None:
+        violations.append(f"{prefix}.last_observed_at:format")
+    if first_dt is not None and last_dt is not None and not _compare_ts(first_dt, last_dt):
+        violations.append(f"{prefix}.observed_window:inverted")
+    if last_dt is not None and knowledge_cutoff is not None and not _compare_ts(
+        last_dt, knowledge_cutoff
+    ):
+        violations.append(f"{prefix}.last_observed_at:after_knowledge_as_of")
+
+
+def _validate_product_coverage(coverage: Any, violations: list[str]) -> None:
+    """Reject contradictory 'ready' claims when blocking or unusable domain evidence exists."""
+    if coverage is None:
+        return
+    readiness = getattr(coverage, "overall_readiness", None)
+    readiness_val = getattr(readiness, "value", readiness)
+    if readiness_val != "ready":
+        return
+
+    blocked_domains = getattr(coverage, "blocked_domains", None) or ()
+    if blocked_domains:
+        violations.append("coverage.overall_readiness:blocked_domains_present")
+
+    for reason in getattr(coverage, "readiness_reasons", None) or ():
+        severity = getattr(reason, "severity", None)
+        if getattr(severity, "value", severity) == "blocking":
+            violations.append("coverage.overall_readiness:blocking_reason_present")
+            break
+
+    domain_coverage = getattr(coverage, "domain_coverage", None) or {}
+    if isinstance(domain_coverage, Mapping):
+        for state in domain_coverage.values():
+            if getattr(state, "value", state) in _UNUSABLE_DOMAIN_COVERAGE_STATES:
+                violations.append("coverage.overall_readiness:unusable_domain_coverage")
+                break
+
+
+def _validate_time_contract(tc: Any, violations: list[str]) -> None:
+    """Validate TimeContract timestamp syntax and causality."""
+    if tc is None:
+        return
+    parsed: dict[str, datetime] = {}
+    for field_name in _TIME_CONTRACT_TIMESTAMP_FIELDS:
+        raw_val = getattr(tc, field_name, None)
+        if raw_val is None:
+            continue
+        dt = _parse_iso_timestamp(raw_val, allow_date_only=True)
+        if dt is None:
+            violations.append(f"time_contract.{field_name}:format")
+        else:
+            parsed[field_name] = dt
+    if (
+        "effective_from" in parsed
+        and "effective_to" in parsed
+        and not _compare_ts(parsed["effective_from"], parsed["effective_to"])
+    ):
+        violations.append("time_contract.effective_window:inverted")
+    if (
+        "observed_at" in parsed
+        and "knowledge_as_of" in parsed
+        and not _compare_ts(parsed["observed_at"], parsed["knowledge_as_of"])
+    ):
+        violations.append("time_contract.observed_at:after_knowledge_as_of")
+
+
+def _schema_version_envelope_violations(
+    contract_id: str,
+    root: Mapping[str, Any],
+    raw: Mapping[str, Any],
+) -> list[str]:
+    """Check raw root version-envelope constraints against one pinned root schema."""
+    properties = root.get("properties")
+    if not isinstance(properties, Mapping):
+        raise DataPlatformIntegrityError(
+            f"Pinned contract {contract_id} declares no root model properties"
+        )
+    required = set(root.get("required") or ())
+
+    violations: list[str] = []
+    for name in PRODUCT_VERSION_ENVELOPE_FIELDS:
+        declared = properties.get(name)
+        if not isinstance(declared, Mapping):
+            continue
+        if name not in raw:
+            if name in required:
+                violations.append(f"{name}:required")
+            continue
+        violations.extend(
+            f"{name}:{keyword}"
+            for keyword in _envelope_field_violations(declared, raw[name])
+        )
+    return violations
+
 
 def _json_equal(value: Any, expected: Any) -> bool:
     """JSON equality: ``true`` is not ``1``."""
@@ -308,9 +511,12 @@ class InMemoryDataPlatformTransport:
         if not params:
             return True
 
-        # Check tenant_id at top level if specified
-        if "tenant_id" in params and "tenant_id" in doc:
-            if doc["tenant_id"] != params["tenant_id"]:
+        # Check tenant_id at top level or metadata if specified
+        if "tenant_id" in params:
+            doc_tenant = doc.get("tenant_id")
+            if doc_tenant is None and isinstance(doc.get("metadata"), Mapping):
+                doc_tenant = doc["metadata"].get("tenant_id") or doc["metadata"].get("tenantId")
+            if doc_tenant is not None and doc_tenant != params["tenant_id"]:
                 return False
 
         if contract_id == "emgi.site-market-context.v1":
@@ -498,6 +704,7 @@ class DataPlatformClient:
             )
         self._transport = transport
         self._product_release: ProductRelease | None = None
+        self._foundation_release: FoundationRelease | None = None
 
     def _verified_product_release(self) -> ProductRelease:
         """Load the checksum-verified pinned product release once per client."""
@@ -511,6 +718,19 @@ class DataPlatformClient:
                 ) from err
             self._product_release = release
         return self._product_release
+
+    def _verified_foundation_release(self) -> FoundationRelease:
+        """Load the checksum-verified pinned foundation release once per client."""
+        if self._foundation_release is None:
+            try:
+                release = load_foundation_release()
+                verify_foundation_release(release)
+            except FoundationClientError as err:
+                raise DataPlatformIntegrityError(
+                    f"Foundation contract release verification failed: {err}"
+                ) from err
+            self._foundation_release = release
+        return self._foundation_release
 
     def _version_envelope_violations(
         self, contract_id: str, raw: Mapping[str, Any]
@@ -534,27 +754,246 @@ class DataPlatformClient:
             ) from err
         defs = schema.get("$defs") or {}
         root = defs[pinned.root_model] if pinned.root_model in defs else schema
-        properties = root.get("properties")
-        if not isinstance(properties, Mapping):
-            raise DataPlatformIntegrityError(
-                f"Pinned product contract {contract_id} declares no root model properties"
-            )
-        required = set(root.get("required") or ())
+        return _schema_version_envelope_violations(contract_id, root, raw)
 
+    def _foundation_version_envelope_violations(
+        self, contract_id: str, raw: Mapping[str, Any]
+    ) -> list[str]:
+        """Check the raw foundation envelope against its pinned version constraints."""
+        release = self._verified_foundation_release()
+        try:
+            pinned = release.pin.contract(contract_id)
+            schema = release.schema_for(pinned)
+        except FoundationClientError as err:
+            raise DataPlatformIntegrityError(
+                f"Pinned foundation contract {contract_id} is unavailable: {err}"
+            ) from err
+        return _schema_version_envelope_violations(contract_id, schema, raw)
+
+    def _validate_product_document(self, contract_id: str, doc: _ProductDocumentT) -> None:
+        """Verify temporal causality, digest formats, and readiness consistency."""
         violations: list[str] = []
-        for name in PRODUCT_VERSION_ENVELOPE_FIELDS:
-            declared = properties.get(name)
-            if not isinstance(declared, Mapping):
-                continue
-            if name not in raw:
-                if name in required:
-                    violations.append(f"{name}:required")
-                continue
-            violations.extend(
-                f"{name}:{keyword}"
-                for keyword in _envelope_field_violations(declared, raw[name])
+
+        if isinstance(
+            doc,
+            (SiteMarketContextDocument, MarketCellProfileDocument, CatchmentProfileDocument),
+        ):
+            if _parse_iso_timestamp(doc.generated_at) is None:
+                violations.append("generated_at:format")
+            if doc.effective_as_of is not None and _parse_iso_timestamp(doc.effective_as_of) is None:
+                violations.append("effective_as_of:format")
+            doc_knowledge_dt: datetime | None = None
+            if doc.knowledge_as_of is not None:
+                doc_knowledge_dt = _parse_iso_timestamp(doc.knowledge_as_of)
+                if doc_knowledge_dt is None:
+                    violations.append("knowledge_as_of:format")
+
+            _validate_component_manifest_refs(doc.component_manifest_refs, violations)
+            _validate_source_support(
+                doc.source_support,
+                knowledge_cutoff=doc_knowledge_dt,
+                prefix="source_support",
+                violations=violations,
             )
-        return violations
+
+            items: Sequence[Any]
+            if isinstance(doc, SiteMarketContextDocument):
+                items = doc.contexts
+            elif isinstance(doc, MarketCellProfileDocument):
+                items = doc.cells
+            else:
+                items = doc.profiles
+
+            for item in items:
+                item_knowledge_dt = doc_knowledge_dt
+                if isinstance(item, SiteMarketContext):
+                    if item.effective_as_of is not None and _parse_iso_timestamp(item.effective_as_of) is None:
+                        violations.append("item.effective_as_of:format")
+                    if item.knowledge_as_of is not None:
+                        ctx_knowledge_dt = _parse_iso_timestamp(item.knowledge_as_of)
+                        if ctx_knowledge_dt is None:
+                            violations.append("item.knowledge_as_of:format")
+                        else:
+                            item_knowledge_dt = ctx_knowledge_dt
+
+                _validate_component_manifest_refs(item.component_manifest_refs, violations)
+                _validate_source_support(
+                    item.source_support,
+                    knowledge_cutoff=item_knowledge_dt,
+                    prefix="item.source_support",
+                    violations=violations,
+                )
+                _validate_product_coverage(item.coverage, violations)
+                for attr in _PRODUCT_DOMAIN_ATTRS.get(type(item), ()):
+                    domain_obj = getattr(item, attr, None)
+                    if domain_obj is not None:
+                        _validate_source_support(
+                            getattr(domain_obj, "source_support", None),
+                            knowledge_cutoff=item_knowledge_dt,
+                            prefix=f"{attr}.source_support",
+                            violations=violations,
+                        )
+
+        elif isinstance(doc, PropertyObservationDocument):
+            if _parse_iso_timestamp(doc.created_at) is None:
+                violations.append("created_at:format")
+            doc_knowledge_dt = None
+            if doc.knowledge_as_of is not None:
+                doc_knowledge_dt = _parse_iso_timestamp(doc.knowledge_as_of)
+                if doc_knowledge_dt is None:
+                    violations.append("knowledge_as_of:format")
+
+            for prop in doc.properties:
+                created_dt = _parse_iso_timestamp(prop.created_at)
+                updated_dt = _parse_iso_timestamp(prop.updated_at)
+                if created_dt is None:
+                    violations.append("properties.created_at:format")
+                if updated_dt is None:
+                    violations.append("properties.updated_at:format")
+                if created_dt is not None and updated_dt is not None and not _compare_ts(
+                    created_dt, updated_dt
+                ):
+                    violations.append("properties.lifecycle:inverted")
+
+            for obs in doc.listing_observations:
+                obs_dt = _parse_iso_timestamp(obs.observed_at)
+                first_dt = _parse_iso_timestamp(obs.first_seen_at)
+                last_dt = _parse_iso_timestamp(obs.last_seen_at)
+                if obs_dt is None:
+                    violations.append("listing_observations.observed_at:format")
+                if first_dt is None:
+                    violations.append("listing_observations.first_seen_at:format")
+                if last_dt is None:
+                    violations.append("listing_observations.last_seen_at:format")
+                if obs.available_at is not None and _parse_iso_timestamp(obs.available_at) is None:
+                    violations.append("listing_observations.available_at:format")
+                if first_dt is not None and last_dt is not None and not _compare_ts(
+                    first_dt, last_dt
+                ):
+                    violations.append("listing_observations.seen_window:inverted")
+                if doc_knowledge_dt is not None:
+                    if obs_dt is not None and not _compare_ts(obs_dt, doc_knowledge_dt):
+                        violations.append("listing_observations.observed_at:after_knowledge_as_of")
+                    if last_dt is not None and not _compare_ts(last_dt, doc_knowledge_dt):
+                        violations.append("listing_observations.last_seen_at:after_knowledge_as_of")
+
+            for hist in doc.status_histories:
+                first_dt = _parse_iso_timestamp(hist.first_seen_at)
+                last_dt = _parse_iso_timestamp(hist.last_seen_at)
+                if first_dt is None:
+                    violations.append("status_histories.first_seen_at:format")
+                if last_dt is None:
+                    violations.append("status_histories.last_seen_at:format")
+                if first_dt is not None and last_dt is not None and not _compare_ts(
+                    first_dt, last_dt
+                ):
+                    violations.append("status_histories.seen_window:inverted")
+                for tr in hist.transitions:
+                    if _parse_iso_timestamp(tr.transition_time) is None:
+                        violations.append("status_histories.transitions.transition_time:format")
+
+        if violations:
+            raise DataPlatformValidationError(
+                f"{type(doc).__name__} failed contract integrity validation",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": violations,
+                },
+            )
+
+    def _validate_foundation_document(
+        self, contract_id: str, doc: _FoundationDocumentT
+    ) -> None:
+        """Verify pinned consts, temporal windows, and completeness consistency."""
+        violations: list[str] = []
+
+        if isinstance(doc, EMGIPlatformFoundationConfig):
+            if doc.default_crs != 4326:
+                violations.append("default_crs:const")
+            if doc.taiwan_crs != 3826:
+                violations.append("taiwan_crs:const")
+            if doc.object_store_backend not in _ALLOWED_FOUNDATION_BACKENDS:
+                violations.append("object_store_backend:enum")
+
+        elif isinstance(doc, StoreReference):
+            if _parse_iso_timestamp(doc.registered_at) is None:
+                violations.append("registered_at:format")
+            eff_from = _parse_iso_timestamp(doc.effective_from, allow_date_only=True)
+            if eff_from is None:
+                violations.append("effective_from:format")
+            eff_to = None
+            if doc.effective_to is not None:
+                eff_to = _parse_iso_timestamp(doc.effective_to, allow_date_only=True)
+                if eff_to is None:
+                    violations.append("effective_to:format")
+            if eff_from is not None and eff_to is not None and not _compare_ts(eff_from, eff_to):
+                violations.append("effective_window:inverted")
+            _validate_time_contract(doc.time_contract, violations)
+
+        elif isinstance(doc, StoreDayCoverage):
+            win_start = _parse_iso_timestamp(doc.window_start, allow_date_only=True)
+            win_end = _parse_iso_timestamp(doc.window_end, allow_date_only=True)
+            if win_start is None:
+                violations.append("window_start:format")
+            if win_end is None:
+                violations.append("window_end:format")
+            if win_start is not None and win_end is not None and not _compare_ts(win_start, win_end):
+                violations.append("window:inverted")
+
+            cov = doc.coverage
+            for fname in ("knowledge_as_of", "available_at", "reconciled_at"):
+                fval = getattr(cov, fname, None)
+                if fval is not None and _parse_iso_timestamp(fval, allow_date_only=True) is None:
+                    violations.append(f"coverage.{fname}:format")
+            cov_state = getattr(cov.state, "value", cov.state)
+            if cov.is_complete:
+                if cov_state not in _COMPLETE_COVERAGE_STATES:
+                    violations.append("coverage.is_complete:state_contradiction")
+                if cov.quarantine_reason is not None:
+                    violations.append("coverage.is_complete:quarantined")
+
+        elif isinstance(doc, StoreDailyPerformance):
+            win_start = _parse_iso_timestamp(doc.window_start, allow_date_only=True)
+            win_end = _parse_iso_timestamp(doc.window_end, allow_date_only=True)
+            if win_start is None:
+                violations.append("window_start:format")
+            if win_end is None:
+                violations.append("window_end:format")
+            if win_start is not None and win_end is not None and not _compare_ts(win_start, win_end):
+                violations.append("window:inverted")
+            _validate_time_contract(doc.time_contract, violations)
+            cov_state = getattr(doc.coverage_state, "value", doc.coverage_state)
+            if doc.is_complete and cov_state not in _COMPLETE_COVERAGE_STATES:
+                violations.append("is_complete:state_contradiction")
+
+        elif isinstance(doc, OperationalStartObservation):
+            win_start = _parse_iso_timestamp(
+                doc.observation_window_start, allow_date_only=True
+            )
+            win_end = _parse_iso_timestamp(doc.observation_window_end, allow_date_only=True)
+            if win_start is None:
+                violations.append("observation_window_start:format")
+            if win_end is None:
+                violations.append("observation_window_end:format")
+            if win_start is not None and win_end is not None and not _compare_ts(win_start, win_end):
+                violations.append("observation_window:inverted")
+            if (
+                doc.observed_start_at is not None
+                and _parse_iso_timestamp(doc.observed_start_at, allow_date_only=True) is None
+            ):
+                violations.append("observed_start_at:format")
+            if doc.is_operator_truth is not False:
+                violations.append("is_operator_truth:const")
+            _validate_time_contract(doc.time_contract, violations)
+
+        if violations:
+            raise DataPlatformValidationError(
+                f"{type(doc).__name__} failed contract integrity validation",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": violations,
+                },
+            )
 
     def _decode_product_document(
         self,
@@ -581,12 +1020,45 @@ class DataPlatformClient:
             )
         payload = self._preserve_missing_product_tenant(raw) if preserve_missing_tenant else raw
         try:
-            return model.from_dict(payload)
+            doc = model.from_dict(payload)
         except Exception as err:
             raise DataPlatformValidationError(
                 f"Failed to parse {model.__name__}",
                 details={"contract_id": contract_id},
             ) from err
+        self._validate_product_document(contract_id, doc)
+        return doc
+
+    def _decode_foundation_document(
+        self,
+        contract_id: str,
+        model: type[_FoundationDocumentT],
+        raw: Mapping[str, Any],
+    ) -> _FoundationDocumentT:
+        """Decode a fetched foundation document after its version envelope holds."""
+        if not isinstance(raw, Mapping):
+            raise DataPlatformValidationError(
+                f"Failed to parse {model.__name__}",
+                details={"contract_id": contract_id},
+            )
+        violations = self._foundation_version_envelope_violations(contract_id, raw)
+        if violations:
+            raise DataPlatformValidationError(
+                f"{model.__name__} version envelope does not satisfy the pinned contract",
+                details={
+                    "contract_id": contract_id,
+                    "version_envelope_violations": violations,
+                },
+            )
+        try:
+            doc = model.from_dict(raw)
+        except Exception as err:
+            raise DataPlatformValidationError(
+                f"Failed to parse {model.__name__}",
+                details={"contract_id": contract_id},
+            ) from err
+        self._validate_foundation_document(contract_id, doc)
+        return doc
 
     @staticmethod
     def _preserve_missing_product_tenant(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -874,7 +1346,7 @@ class DataPlatformClient:
             "emgi.catchment-profile.v1",
             CatchmentProfileDocument,
             raw,
-            preserve_missing_tenant=False,
+            preserve_missing_tenant=True,
         )
 
     def get_catchment_profile(
@@ -998,12 +1470,9 @@ class DataPlatformClient:
             raise DataPlatformDocumentNotFoundError(
                 "EMGIPlatformFoundationConfig document not found"
             )
-        try:
-            return EMGIPlatformFoundationConfig.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError(
-                "Failed to parse EMGIPlatformFoundationConfig"
-            ) from err
+        return self._decode_foundation_document(
+            "emgi.platform-foundation.v1", EMGIPlatformFoundationConfig, raw
+        )
 
     def get_store_reference(self, store_id: str) -> StoreReference:
         """Retrieve StoreReference for a store_id."""
@@ -1015,10 +1484,9 @@ class DataPlatformClient:
                 f"StoreReference not found for store_id={store_id}",
                 details={"store_id": store_id},
             )
-        try:
-            return StoreReference.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError("Failed to parse StoreReference") from err
+        return self._decode_foundation_document(
+            "oday.store-reference.v1", StoreReference, raw
+        )
 
     def get_store_day_coverage(self, store_id: str, date_key: str) -> StoreDayCoverage:
         """Retrieve StoreDayCoverage for (store_id, date_key)."""
@@ -1033,10 +1501,9 @@ class DataPlatformClient:
                 f"StoreDayCoverage not found for store_id={store_id}, date={date_key}",
                 details={"store_id": store_id, "date_key": date_key},
             )
-        try:
-            return StoreDayCoverage.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError("Failed to parse StoreDayCoverage") from err
+        return self._decode_foundation_document(
+            "oday.store-coverage.v1", StoreDayCoverage, raw
+        )
 
     def get_store_daily_performance(self, store_id: str, date_key: str) -> StoreDailyPerformance:
         """Retrieve StoreDailyPerformance for (store_id, date_key)."""
@@ -1051,12 +1518,9 @@ class DataPlatformClient:
                 f"StoreDailyPerformance not found for store_id={store_id}, date={date_key}",
                 details={"store_id": store_id, "date_key": date_key},
             )
-        try:
-            return StoreDailyPerformance.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError(
-                "Failed to parse StoreDailyPerformance"
-            ) from err
+        return self._decode_foundation_document(
+            "oday.store-daily-performance.v1", StoreDailyPerformance, raw
+        )
 
     def get_operational_start_observation(self, store_id: str) -> OperationalStartObservation:
         """Retrieve OperationalStartObservation for store_id."""
@@ -1071,12 +1535,9 @@ class DataPlatformClient:
                 f"OperationalStartObservation not found for store_id={store_id}",
                 details={"store_id": store_id},
             )
-        try:
-            return OperationalStartObservation.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError(
-                "Failed to parse OperationalStartObservation"
-            ) from err
+        return self._decode_foundation_document(
+            "oday.operational-start-observation.v1", OperationalStartObservation, raw
+        )
 
 
 __all__ = [

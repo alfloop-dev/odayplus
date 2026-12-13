@@ -198,59 +198,46 @@ class MarketDataValidationError(MarketDataFacadeError, ValueError):
         super().__init__(message, code="market_data_validation_error", details=details)
 
 
-def _extract_envelope_tenant(envelope: Any) -> str | None:
+def _collect_item_tenants(item: Any, tenants: set[str]) -> None:
+    if isinstance(item, Mapping):
+        raw_tenant = item.get("tenant_id") or item.get("tenantId")
+        if raw_tenant is not None and str(raw_tenant).strip():
+            tenants.add(str(raw_tenant).strip())
+        meta = item.get("metadata")
+        if isinstance(meta, Mapping):
+            meta_tenant = meta.get("tenant_id") or meta.get("tenantId")
+            if meta_tenant is not None and str(meta_tenant).strip():
+                tenants.add(str(meta_tenant).strip())
+        return
+
+    raw_tenant = getattr(item, "tenant_id", None)
+    if raw_tenant is not None and str(raw_tenant).strip():
+        tenants.add(str(raw_tenant).strip())
+    meta = getattr(item, "metadata", None)
+    if isinstance(meta, Mapping):
+        meta_tenant = meta.get("tenant_id") or meta.get("tenantId")
+        if meta_tenant is not None and str(meta_tenant).strip():
+            tenants.add(str(meta_tenant).strip())
+
+
+def _extract_envelope_tenants(envelope: Any) -> set[str]:
+    """Collect every non-empty tenant identifier declared on an envelope or its items."""
     if envelope is None:
-        return None
-    if isinstance(envelope, Mapping):
-        tenant = (
-            envelope.get("tenant_id")
-            or envelope.get("tenantId")
-            or (
-                envelope.get("metadata", {}).get("tenant_id")
-                if isinstance(envelope.get("metadata"), Mapping)
-                else None
-            )
-        )
-        if tenant is not None:
-            return str(tenant).strip() if str(tenant).strip() else None
-        return None
+        return set()
+    tenants: set[str] = set()
+    _collect_item_tenants(envelope, tenants)
+    for attr in ("properties", "listing_observations", "contexts", "cells", "profiles"):
+        items = envelope.get(attr) if isinstance(envelope, Mapping) else getattr(envelope, attr, None)
+        if isinstance(items, (list, tuple)):
+            for item in items:
+                _collect_item_tenants(item, tenants)
+    return tenants
 
-    tenant = getattr(envelope, "tenant_id", None)
-    if tenant is not None:
-        return str(tenant).strip() if str(tenant).strip() else None
 
-    metadata = getattr(envelope, "metadata", None)
-    if isinstance(metadata, Mapping):
-        meta_tenant = metadata.get("tenant_id") or metadata.get("tenantId")
-        if meta_tenant is not None:
-            return str(meta_tenant).strip() if str(meta_tenant).strip() else None
-
-    # Check properties in property observation document
-    properties = getattr(envelope, "properties", None)
-    if isinstance(properties, (list, tuple)):
-        for prop in properties:
-            p_tenant = getattr(prop, "tenant_id", None)
-            if p_tenant is not None:
-                return str(p_tenant).strip() if str(p_tenant).strip() else None
-            p_meta = getattr(prop, "metadata", None)
-            if isinstance(p_meta, Mapping):
-                p_meta_t = p_meta.get("tenant_id") or p_meta.get("tenantId")
-                if p_meta_t is not None:
-                    return str(p_meta_t).strip() if str(p_meta_t).strip() else None
-
-    # Check listing observations
-    listings = getattr(envelope, "listing_observations", None)
-    if isinstance(listings, (list, tuple)):
-        for list_obs in listings:
-            l_tenant = getattr(list_obs, "tenant_id", None)
-            if l_tenant is not None:
-                return str(l_tenant).strip() if str(l_tenant).strip() else None
-            l_meta = getattr(list_obs, "metadata", None)
-            if isinstance(l_meta, Mapping):
-                l_meta_t = l_meta.get("tenant_id") or l_meta.get("tenantId")
-                if l_meta_t is not None:
-                    return str(l_meta_t).strip() if str(l_meta_t).strip() else None
-
+def _extract_envelope_tenant(envelope: Any) -> str | None:
+    tenants = _extract_envelope_tenants(envelope)
+    if len(tenants) == 1:
+        return next(iter(tenants))
     return None
 
 
@@ -513,6 +500,60 @@ class MarketDataFacade:
 
         return clean_tenant or None
 
+    def _record_audit(
+        self,
+        resource_type: str,
+        resource_id: str | None,
+        *,
+        tenant_id: str | None,
+        principal: Principal | None,
+        classification: DataClassification,
+        decision: Decision,
+    ) -> None:
+        if not hasattr(self._auth_engine, "audit_log"):
+            return
+        access = AccessRequest(
+            principal=principal if principal is not None else ANONYMOUS,
+            action=Action.VIEW,
+            resource=ResourceDescriptor(
+                type=resource_type,
+                resource_id=resource_id,
+                tenant_id=tenant_id,
+                data_classification=classification,
+            ),
+        )
+        self._auth_engine.audit_log.record(build_security_event(access, decision))
+
+    @staticmethod
+    def _reject_retracted_time_contract(contract_id: str, time_contract: Any) -> None:
+        if time_contract is None:
+            return
+        retracted_at = getattr(time_contract, "retracted_at", None)
+        if retracted_at is not None and str(retracted_at).strip():
+            raise MarketDataValidationError(
+                "Published foundation record has been retracted",
+                details={"contract_id": contract_id, "reason": "record_retracted"},
+            )
+
+    def _record_foundation_allow_audit(
+        self,
+        resource_type: str,
+        resource_id: str | None,
+        *,
+        principal: Principal | None,
+        classification: DataClassification = DataClassification.CONFIDENTIAL,
+    ) -> None:
+        if not self._enforce_auth and principal is None:
+            return
+        self._record_audit(
+            resource_type,
+            resource_id,
+            tenant_id=None,
+            principal=principal,
+            classification=classification,
+            decision=Decision.allow("authorized"),
+        )
+
     def _verify_envelope_and_audit(
         self,
         resource_type: str,
@@ -528,28 +569,77 @@ class MarketDataFacade:
         if not self._enforce_auth and principal is None:
             return
 
-        envelope_tenant = _extract_envelope_tenant(envelope)
-        clean_envelope_tenant = str(envelope_tenant).strip() if envelope_tenant else ""
+        envelope_tenants = _extract_envelope_tenants(envelope)
         is_foundation = resource_type in _GLOBAL_FOUNDATION_RESOURCE_TYPES
+
+        if len(envelope_tenants) > 1:
+            decision = Decision.deny(
+                "Resource envelope contains conflicting tenant identifiers",
+                policy_id="tenant_isolation",
+            )
+            self._record_audit(
+                resource_type,
+                resource_id,
+                tenant_id=None,
+                principal=principal,
+                classification=classification,
+                decision=decision,
+            )
+            raise MarketDataAuthorizationError(
+                decision.reason,
+                code="cross_tenant_access_denied",
+                details={
+                    "resource_type": resource_type,
+                    "resource_id": resource_id,
+                    "policy_id": decision.policy_id,
+                },
+            )
+
+        clean_envelope_tenant = next(iter(envelope_tenants)) if envelope_tenants else ""
+        clean_requested = str(requested_tenant_id).strip() if requested_tenant_id else ""
+
+        if (
+            not is_foundation
+            and clean_requested
+            and clean_envelope_tenant
+            and clean_envelope_tenant != clean_requested
+        ):
+            decision = Decision.deny(
+                "Resource envelope tenant does not match requested tenant scope",
+                policy_id="tenant_isolation",
+            )
+            self._record_audit(
+                resource_type,
+                resource_id,
+                tenant_id=clean_envelope_tenant,
+                principal=principal,
+                classification=classification,
+                decision=decision,
+            )
+            raise MarketDataAuthorizationError(
+                decision.reason,
+                code="cross_tenant_access_denied",
+                details={
+                    "resource_type": resource_type,
+                    "resource_id": resource_id,
+                    "policy_id": decision.policy_id,
+                },
+            )
 
         # Fail closed: non-foundation product resources must have a verified tenant in their envelope
         if not is_foundation and not clean_envelope_tenant:
-            access = AccessRequest(
-                principal=principal if principal is not None else ANONYMOUS,
-                action=Action.VIEW,
-                resource=ResourceDescriptor(
-                    type=resource_type,
-                    resource_id=resource_id,
-                    tenant_id=None,
-                    data_classification=classification,
-                ),
-            )
             decision = Decision.deny(
                 "Resource tenant missing or undefined in target envelope: tenant isolation requires verified resource tenant",
                 policy_id="tenant_isolation",
             )
-            if hasattr(self._auth_engine, "audit_log"):
-                self._auth_engine.audit_log.record(build_security_event(access, decision))
+            self._record_audit(
+                resource_type,
+                resource_id,
+                tenant_id=None,
+                principal=principal,
+                classification=classification,
+                decision=decision,
+            )
             raise MarketDataAuthorizationError(
                 decision.reason,
                 code="missing_tenant",
@@ -570,20 +660,14 @@ class MarketDataFacade:
                 waiver_registry=self._waiver_registry,
             )
             if not tenant_decision.allowed:
-                access = AccessRequest(
-                    principal=principal if principal is not None else ANONYMOUS,
-                    action=Action.VIEW,
-                    resource=ResourceDescriptor(
-                        type=resource_type,
-                        resource_id=resource_id,
-                        tenant_id=clean_envelope_tenant or None,
-                        data_classification=classification,
-                    ),
+                self._record_audit(
+                    resource_type,
+                    resource_id,
+                    tenant_id=clean_envelope_tenant or None,
+                    principal=principal,
+                    classification=classification,
+                    decision=tenant_decision,
                 )
-                if hasattr(self._auth_engine, "audit_log"):
-                    self._auth_engine.audit_log.record(
-                        build_security_event(access, tenant_decision)
-                    )
                 code = (
                     "missing_tenant"
                     if "missing" in tenant_decision.reason.lower()
@@ -599,23 +683,19 @@ class MarketDataFacade:
                         "policy_id": tenant_decision.policy_id,
                     },
                 )
-            access = AccessRequest(
-                principal=principal if principal is not None else ANONYMOUS,
-                action=Action.VIEW,
-                resource=ResourceDescriptor(
-                    type=resource_type,
-                    resource_id=resource_id,
-                    tenant_id=clean_envelope_tenant or None,
-                    data_classification=classification,
-                ),
-            )
             decision = (
                 tenant_decision
                 if "cross_tenant_waiver" in tenant_decision.obligations
                 else Decision.allow("authorized")
             )
-            if hasattr(self._auth_engine, "audit_log"):
-                self._auth_engine.audit_log.record(build_security_event(access, decision))
+            self._record_audit(
+                resource_type,
+                resource_id,
+                tenant_id=clean_envelope_tenant or None,
+                principal=principal,
+                classification=classification,
+                decision=decision,
+            )
 
     # -----------------------------------------------------------------------
     # Product Reads: Site Market Context (emgi.site-market-context.v1)
@@ -1148,9 +1228,18 @@ class MarketDataFacade:
         principal: Principal | None = None,
     ) -> EMGIPlatformFoundationConfig:
         """Authorized read of EMGI Platform Foundation Configuration."""
-        self._authorize_read("platform_foundation_config", "foundation", principal=principal)
+        self._authorize_read(
+            "platform_foundation_config",
+            "foundation",
+            principal=principal,
+            record_allow_audit=False,
+        )
         try:
-            return self._client.get_platform_foundation_config()
+            config = self._client.get_platform_foundation_config()
+            self._record_foundation_allow_audit(
+                "platform_foundation_config", "foundation", principal=principal
+            )
+            return config
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(f"Platform foundation config not found: {err}", details=err.details) from err
         except DataPlatformValidationError as err:
@@ -1165,9 +1254,19 @@ class MarketDataFacade:
         principal: Principal | None = None,
     ) -> StoreReference:
         """Authorized read of StoreReference."""
-        self._authorize_read("store_reference", store_id, principal=principal)
+        self._authorize_read(
+            "store_reference",
+            store_id,
+            principal=principal,
+            record_allow_audit=False,
+        )
         try:
-            return self._client.get_store_reference(store_id)
+            store_ref = self._client.get_store_reference(store_id)
+            self._reject_retracted_time_contract("oday.store-reference.v1", store_ref.time_contract)
+            self._record_foundation_allow_audit(
+                "store_reference", store_id, principal=principal
+            )
+            return store_ref
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(f"Store reference not found for store_id={store_id}: {err}", details=err.details) from err
         except DataPlatformValidationError as err:
@@ -1183,9 +1282,19 @@ class MarketDataFacade:
         principal: Principal | None = None,
     ) -> StoreDayCoverage:
         """Authorized read of StoreDayCoverage."""
-        self._authorize_read("store_coverage", f"{store_id}:{date_key}", principal=principal)
+        resource_id = f"{store_id}:{date_key}"
+        self._authorize_read(
+            "store_coverage",
+            resource_id,
+            principal=principal,
+            record_allow_audit=False,
+        )
         try:
-            return self._client.get_store_day_coverage(store_id, date_key)
+            cov = self._client.get_store_day_coverage(store_id, date_key)
+            self._record_foundation_allow_audit(
+                "store_coverage", resource_id, principal=principal
+            )
+            return cov
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(f"Store coverage not found for store_id={store_id}, date={date_key}: {err}", details=err.details) from err
         except DataPlatformValidationError as err:
@@ -1201,9 +1310,20 @@ class MarketDataFacade:
         principal: Principal | None = None,
     ) -> StoreDailyPerformance:
         """Authorized read of StoreDailyPerformance."""
-        self._authorize_read("store_performance", f"{store_id}:{date_key}", principal=principal)
+        resource_id = f"{store_id}:{date_key}"
+        self._authorize_read(
+            "store_performance",
+            resource_id,
+            principal=principal,
+            record_allow_audit=False,
+        )
         try:
-            return self._client.get_store_daily_performance(store_id, date_key)
+            perf = self._client.get_store_daily_performance(store_id, date_key)
+            self._reject_retracted_time_contract("oday.store-daily-performance.v1", perf.time_contract)
+            self._record_foundation_allow_audit(
+                "store_performance", resource_id, principal=principal
+            )
+            return perf
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(f"Store daily performance not found for store_id={store_id}, date={date_key}: {err}", details=err.details) from err
         except DataPlatformValidationError as err:
@@ -1218,9 +1338,21 @@ class MarketDataFacade:
         principal: Principal | None = None,
     ) -> OperationalStartObservation:
         """Authorized read of OperationalStartObservation."""
-        self._authorize_read("operational_start", store_id, principal=principal)
+        self._authorize_read(
+            "operational_start",
+            store_id,
+            principal=principal,
+            record_allow_audit=False,
+        )
         try:
-            return self._client.get_operational_start_observation(store_id)
+            op_start = self._client.get_operational_start_observation(store_id)
+            self._reject_retracted_time_contract(
+                "oday.operational-start-observation.v1", op_start.time_contract
+            )
+            self._record_foundation_allow_audit(
+                "operational_start", store_id, principal=principal
+            )
+            return op_start
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Operational start observation not found for store_id={store_id}: {err}",
