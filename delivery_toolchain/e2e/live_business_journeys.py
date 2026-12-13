@@ -68,6 +68,14 @@ execution belongs to ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001 once its admission
 actually exists. Offline regressions live in
 ``tests/e2e/test_live_business_journeys.py`` and are not live acceptance.
 
+``--evidence-class SIMULATED`` labels diagnostic collections explicitly. It
+confers no admission: the same manifest, role, data, browser and audit checks
+still apply, including refusal of dev-admin and surrogate data. This is not a
+SIMULATED runtime admission mechanism. A SIMULATED receipt is never eligible
+for full acceptance, even if all six producer statuses say PASSED. Missing
+same-version API/Web, scope or credentials remains a per-journey blocker; the
+first failure and runner source digest are retained without rewriting inputs.
+
 Secrets come from named environment variables and are never written: no
 password, bearer token, cookie or session value appears in the receipt.
 """
@@ -98,6 +106,9 @@ RUNNER_PATH = "delivery_toolchain/e2e/live_business_journeys.py"
 
 RECEIPT_KIND = "odp.live-business-journeys"
 RECEIPT_SCHEMA_VERSION = 2
+EVIDENCE_LIVE = "LIVE"
+EVIDENCE_SIMULATED = "SIMULATED"
+EVIDENCE_CLASSES = (EVIDENCE_LIVE, EVIDENCE_SIMULATED)
 SCOPE_KIND = "odp.live-business-journey-scope"
 SCOPE_SCHEMA_VERSION = 2
 
@@ -1398,13 +1409,18 @@ class JourneyScope:
 
 
 def parse_scope(
-    document: Mapping[str, Any] | None, *, binding: ReleaseBinding
+    document: Mapping[str, Any] | None, *, binding: ReleaseBinding,
+    evidence_class: str = EVIDENCE_LIVE,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
     """Validate the top-level authorization; per-journey checks run later."""
 
     if not isinstance(document, Mapping):
         return {}, {}, [f"no journey scope authorization ({SCOPE_ENV})"]
     errors: list[str] = []
+    # Old full scopes predate this label. A SIMULATED collection requires an
+    # explicit matching scope; a LIVE caller cannot relabel that authorization.
+    if document.get("evidence_class", EVIDENCE_LIVE) != evidence_class:
+        errors.append("scope evidence_class differs from the requested evidence class")
     if document.get("kind") != SCOPE_KIND:
         errors.append(f"scope kind must be {SCOPE_KIND!r}")
     if document.get("schema_version") != SCOPE_SCHEMA_VERSION:
@@ -1421,6 +1437,7 @@ def parse_scope(
         errors.append("scope authorization has no journeys")
         journeys = {}
     header = {
+        "evidence_class": document.get("evidence_class", EVIDENCE_LIVE),
         "authorized_by": str(document.get("authorized_by") or "") or None,
         "authorization_ref": str(document.get("authorization_ref") or "") or None,
     }
@@ -1672,6 +1689,10 @@ class JourneyResult:
             "journey": self.journey_id,
             "selector": self.selector,
             "status": self.status,
+            "first_failure": (
+                {**self.blockers[0], "detail": redact(self.blockers[0]["detail"])}
+                if self.blockers else None
+            ),
             "preflight_passed": self.preflight_passed,
             "actor": self.actor,
             "scope": self.scope,
@@ -3105,6 +3126,14 @@ def receipt_digest(receipt: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def runner_identity() -> dict[str, str]:
+    """Identify the actual runner bytes, not an asserted deployment version."""
+    return {
+        "path": RUNNER_PATH,
+        "source_digest": "sha256:" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    }
+
+
 def run_journeys(
     *,
     binding: ReleaseBinding,
@@ -3116,6 +3145,7 @@ def run_journeys(
     environ: Mapping[str, str],
     command: Sequence[str],
     now: str,
+    evidence_class: str = EVIDENCE_LIVE,
     run_id: str | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -3136,6 +3166,8 @@ def run_journeys(
     )
 
     shared: list[tuple[str, str, str]] = []
+    if evidence_class not in EVIDENCE_CLASSES:
+        shared.append(("evidence:class", "scope-authorization", "unknown evidence class"))
     if unknown:
         shared.append(("selection", "scope-authorization", f"unknown journeys={unknown}"))
     for error in binding.errors:
@@ -3144,7 +3176,9 @@ def run_journeys(
     scope_journeys: dict[str, Any] = {}
     scope_header: dict[str, Any] = {}
     if admitted:
-        scope_journeys, scope_header, scope_errors = parse_scope(scope_document, binding=binding)
+        scope_journeys, scope_header, scope_errors = parse_scope(
+            scope_document, binding=binding, evidence_class=evidence_class
+        )
         shared.extend(("scope:authorization", "scope-authorization", e) for e in scope_errors)
         if not shared:
             shared.extend(runtime_preflight(api, binding))
@@ -3236,6 +3270,8 @@ def run_journeys(
         "kind": RECEIPT_KIND,
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "generated_at": now,
+        "evidence_class": evidence_class if evidence_class in EVIDENCE_CLASSES else None,
+        "runner": runner_identity(),
         "run_id": run_id,
         "source_sha": binding.release_sha,
         "release": binding.as_dict(),
@@ -3250,7 +3286,10 @@ def run_journeys(
         "summary": {
             "status": overall,
             "statuses": statuses,
-            "full_acceptance_eligible": all_passed and complete and binding.full_admitted,
+            "full_acceptance_eligible": (
+                all_passed and complete and binding.full_admitted
+                and evidence_class == EVIDENCE_LIVE
+            ),
         },
         "offline_fixture": False,
         "secret_values_redacted": True,
@@ -3624,6 +3663,19 @@ def verify_receipt(
         f"offline_fixture={receipt.get('offline_fixture')}",
         "data-binding",
     )
+    add(
+        receipt.get("evidence_class") == EVIDENCE_LIVE
+        and _as_dict(receipt.get("scope_authorization")).get("evidence_class") == EVIDENCE_LIVE,
+        "business_journeys:evidence_class",
+        "full acceptance requires LIVE evidence and matching scope, never SIMULATED/unknown",
+        "data-binding",
+    )
+    add(
+        receipt.get("runner") == runner_identity(),
+        "business_journeys:runner",
+        "runner path and source digest must match this verifier's runner",
+        "release",
+    )
     sealed = receipt.get("receipt_digest") == receipt_digest(receipt)
     add(
         sealed,
@@ -3754,6 +3806,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--job-deadline-seconds", type=float, default=600.0)
     parser.add_argument("--poll-interval-seconds", type=float, default=10.0)
     parser.add_argument("--timeout", type=float, default=20.0)
+    parser.add_argument(
+        "--evidence-class", choices=EVIDENCE_CLASSES, default=EVIDENCE_LIVE,
+        help="Evidence label only; SIMULATED never grants admission or full acceptance.",
+    )
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument(
         "--allow-http",
@@ -3816,6 +3872,7 @@ def main(argv: list[str] | None = None) -> int:
         environ=os.environ,
         command=[RUNNER_PATH, *raw_argv],
         now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        evidence_class=args.evidence_class,
         run_id=run_id,
         job_deadline_seconds=args.job_deadline_seconds,
         poll_interval_seconds=args.poll_interval_seconds,
@@ -3824,7 +3881,10 @@ def main(argv: list[str] | None = None) -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary = receipt["summary"]
-    print(f"Business journeys: {summary['status']} statuses={summary['statuses']}")
+    print(
+        f"Business journeys [{receipt['evidence_class']}]: {summary['status']} "
+        f"statuses={summary['statuses']}"
+    )
     for journey_id, entry in receipt["journeys"].items():
         for blocker in entry["blockers"]:
             print(

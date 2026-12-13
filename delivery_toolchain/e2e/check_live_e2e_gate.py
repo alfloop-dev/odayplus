@@ -3390,7 +3390,8 @@ def evaluate_full_acceptance(
 
     PASSED only when the sealed profile is full, the runtime gate passed, and
     every receipt requirement (release SHA, manifest digest, sealed profile,
-    six PASSED journeys, no secrets) holds. A narrowed profile is
+    six PASSED journeys, LIVE evidence class, matching runner, no secrets)
+    holds. SIMULATED is diagnostic evidence only. A narrowed profile is
     NOT_ADMITTED; anything else is BLOCKED with the named dependency.
     """
 
@@ -3434,6 +3435,12 @@ def evaluate_full_acceptance(
         status = "PASSED"
     return {
         "status": status,
+        "evidence_class": (
+            receipt["evidence_class"]
+            if isinstance(receipt, Mapping)
+            and receipt.get("evidence_class") in business_journeys.EVIDENCE_CLASSES
+            else "UNKNOWN"
+        ),
         "release_profile": config.release_profile,
         "runtime_gate_ok": bool(runtime_ok),
         "receipt_provided": isinstance(receipt, Mapping),

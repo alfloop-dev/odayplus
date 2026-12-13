@@ -14,6 +14,76 @@ import pytest
 from tests.e2e import test_live_business_journeys as fixtures
 
 
+def test_simulated_producer_success_cannot_be_upgraded_to_full_acceptance() -> None:
+    scope = fixtures.scope_document()
+    scope["evidence_class"] = "SIMULATED"
+    receipt, _, _ = fixtures.run(scope=scope, evidence_class="SIMULATED")
+    # These are still offline doubles, not a new SIMULATED integration run.
+    assert set(receipt["summary"]["statuses"].values()) == {"PASSED"}
+    assert receipt["command"]["exit_code"] == 0
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    assert all(row["first_failure"] is None for row in receipt["journeys"].values())
+    # Even an optimistic re-sealed producer claim cannot change evidence class.
+    receipt["summary"]["full_acceptance_eligible"] = True
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journeys:evidence_class"}
+    report = fixtures.gate_report(receipt)
+    assert report["ok"] is True
+    assert report["full_acceptance"]["evidence_class"] == "SIMULATED"
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("missing", ["evidence_class", "scope_class"])
+def test_missing_evidence_class_fails_closed_after_resealing(missing: str) -> None:
+    receipt, _, _ = fixtures.run()
+    if missing == "scope_class":
+        receipt["scope_authorization"].pop("evidence_class")
+    else:
+        receipt.pop("evidence_class")
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journeys:evidence_class"}
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+def test_simulated_does_not_admit_dev_admin_or_bypass_any_request_guard() -> None:
+    manifest = fixtures.manifest("dev-admin")
+    scope = fixtures.scope_document()
+    scope["evidence_class"] = "SIMULATED"
+    receipt, web, api = fixtures.run(
+        manifest_doc=manifest, expected_digest=manifest["manifest_digest"],
+        scope=scope, evidence_class="SIMULATED", caller_profile="full",
+    )
+    assert receipt["evidence_class"] == "SIMULATED"
+    assert receipt["summary"]["status"] == "NOT_ADMITTED"
+    assert receipt["command"]["exit_code"] == 1
+    assert web.calls == api.calls == []
+    assert all(row["first_failure"]["check"] == "preflight:release_profile_admission"
+               for row in receipt["journeys"].values())
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+def test_historical_two_passed_shape_cannot_replace_six_journey_proof() -> None:
+    # Deliberately NOT the historical receipt: its original bytes stay untouched.
+    receipt, _, _ = fixtures.run()
+    receipt["evidence_class"] = "SIMULATED"
+    for journey_id, row in receipt["journeys"].items():
+        row.pop("status")
+        row.pop("audit_refs")
+        if journey_id in {"operations", "franchise"}:
+            row["passed"] = True
+    fixtures.reseal(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["journeys"] == {
+        journey_id: "BLOCKED" for journey_id in fixtures.bj.JOURNEY_IDS
+    }
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert {f"business_journey:{j}" for j in fixtures.bj.JOURNEY_IDS} <= {
+        b["check"] for b in report["full_acceptance"]["blockers"]
+    }
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
 @pytest.mark.parametrize("journey_id", fixtures.bj.JOURNEY_IDS)
 @pytest.mark.parametrize("missing", ["journey", "audit_refs"])
 def test_each_missing_evidence_reaches_the_full_acceptance_gate(

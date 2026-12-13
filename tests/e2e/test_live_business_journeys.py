@@ -942,6 +942,7 @@ def run(
     selection: list[str] | None = None,
     environ: dict[str, str] | None = None,
     caller_profile: str = "",
+    evidence_class: str = bj.EVIDENCE_LIVE,
     api: Any = _DEFAULT,
     ui: Any = _DEFAULT,
 ) -> tuple[dict[str, Any], BusinessWeb, Any]:
@@ -964,6 +965,7 @@ def run(
         environ=credential_env() if environ is None else environ,
         command=[bj.RUNNER_PATH, *(f"--journey={j}" for j in selection or [])],
         now=NOW,
+        evidence_class=evidence_class,
         run_id="journey-bbbbbbbbbbbb-1",
         monotonic=clock.monotonic,
         sleep=clock.sleep,
@@ -1051,6 +1053,58 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
     assert not web.writes_to("/network-listings/intake/submit")
     assert len(web.writes_to("/canonical-intakes")) == 1
     assert intake["requests"]["worker_or_provider_triggers"] == 1
+
+
+@pytest.mark.parametrize("evidence_class", bj.EVIDENCE_CLASSES)
+def test_evidence_class_must_match_scope_before_any_request(evidence_class: str) -> None:
+    scope = scope_document()
+    scope["evidence_class"] = (
+        bj.EVIDENCE_SIMULATED if evidence_class == bj.EVIDENCE_LIVE else bj.EVIDENCE_LIVE
+    )
+    receipt, web, api = run(scope=scope, evidence_class=evidence_class)
+    assert receipt["evidence_class"] == evidence_class
+    assert receipt["summary"]["status"] == "BLOCKED"
+    assert web.calls == api.calls == []
+    for entry in receipt["journeys"].values():
+        assert entry["first_failure"]["check"] == "scope:authorization"
+        assert "evidence_class" in entry["first_failure"]["detail"]
+        assert entry["requests"]["business_writes"] == 0
+
+
+def test_unknown_evidence_class_refuses_before_network() -> None:
+    receipt, web, api = run(evidence_class="typo")
+    assert receipt["summary"]["status"] == "BLOCKED"
+    assert receipt["evidence_class"] is None
+    assert web.calls == api.calls == []
+    assert all(e["first_failure"]["check"] == "evidence:class"
+               for e in receipt["journeys"].values())
+
+
+def test_runner_digest_identifies_actual_bytes_and_is_checked_after_resealing() -> None:
+    import hashlib
+
+    receipt, _, _ = run()
+    assert receipt["runner"] == {
+        "path": bj.RUNNER_PATH,
+        "source_digest": "sha256:" + hashlib.sha256(RUNNER.read_bytes()).hexdigest(),
+    }
+    receipt["runner"]["source_digest"] = "sha256:" + "0" * 64
+    assert failing_checks(reseal(receipt)) == {"business_journeys:runner"}
+    receipt.pop("runner")
+    assert failing_checks(reseal(receipt)) == {"business_journeys:runner"}
+
+
+def test_first_failure_preserves_order_and_redacts_secret() -> None:
+    result = bj.JourneyResult("operations", "/operator?ws=store")
+    assert result.as_dict(str)["first_failure"] is None
+    result.check(False, "first", "missing private-value", "business-credential")
+    result.check(False, "second", "also missing", "audit")
+    row = result.as_dict(bj._redactor("private-value"))
+    assert row["first_failure"] == {
+        "check": "first", "dependency": "business-credential", "detail": "missing <redacted>"
+    }
+    assert row["first_failure"]["detail"] == row["blockers"][0]["detail"]
+    assert [b["check"] for b in row["blockers"]] == ["first", "second"]
 
 
 def test_receipt_carries_no_password_cookie_or_token() -> None:
@@ -1831,6 +1885,27 @@ def test_cli_without_inputs_writes_a_blocked_receipt(clean_env: Any, tmp_path: P
     receipt = json.loads(output.read_text(encoding="utf-8"))
     assert set(receipt["summary"]["statuses"].values()) == {"BLOCKED"}
     assert receipt["command"]["exit_code"] == 1
+
+
+def test_cli_simulated_without_runtime_keeps_all_six_not_run(
+    clean_env: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "simulated.json"
+    code = bj.main(["--evidence-class", "SIMULATED", "--output", str(output)])
+    receipt = json.loads(output.read_text())
+    assert code == receipt["command"]["exit_code"] == 1
+    assert receipt["evidence_class"] == "SIMULATED"
+    assert receipt["runner"] == bj.runner_identity()
+    assert receipt["receipt_digest"] == bj.receipt_digest(receipt)
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    assert set(receipt["journeys"]) == set(bj.JOURNEY_IDS)
+    for row in receipt["journeys"].values():
+        assert row["status"] == "BLOCKED"
+        assert row["first_failure"]["check"] == "release:manifest_binding"
+        assert row["preflight_passed"] is False
+        assert row["requests"]["business_writes"] == 0
+        assert row["ui_checks"] == row["audit_refs"] == []
+    assert "Business journeys [SIMULATED]: BLOCKED" in capsys.readouterr().out
 
 
 def test_cli_dev_admin_manifest_with_caller_full_is_not_admitted(
