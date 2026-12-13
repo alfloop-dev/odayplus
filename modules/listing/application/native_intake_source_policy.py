@@ -27,6 +27,7 @@ from modules.listing.application.native_intake_producer_reads import (
     producer_read_view,
 )
 from modules.listing.application.native_intake_source_policy_rules import (
+    NATIVE_MANUAL_SOURCE_RULE_VERSION,
     POLICY_RULE_SOURCE_SHA256,
     POLICY_RULE_VERSION,
     NativeSourcePolicyRuleUnavailable,
@@ -254,22 +255,39 @@ class NativeIntakeSourcePolicyOwner:
         return NativeIntakeSourcePolicyRecheckOwner(view)._source_producer(tenant, event_id, before)
 
 
+    @staticmethod
+    def _resolution_spec(intake: dict) -> tuple[str, str]:
+        if intake["intake_method"] == "MANUAL":
+            return NATIVE_MANUAL_SOURCE_RULE_VERSION, POLICY_RULE_SOURCE_SHA256
+        return NATIVE_URL_RULE_VERSION, NATIVE_URL_RULE_SOURCE_SHA256
+
     def _input_binding(self, intake: dict, event: dict, expected_version: int, producer: dict, *,
                        pending: bool, before: Callable[[], None]) -> None:
         prior, admitted = producer["result"], producer["payload"]
         evidence = _object(prior["identity_evidence"])
-        identity = normalize_native_intake_url(intake["original_url"])
+        method = intake["intake_method"]
+        if method == "URL":
+            identity = normalize_native_intake_url(intake["original_url"])
+            method_ok = (intake["canonical_url"] == identity.canonical_url
+                         and intake["canonical_url_sha256"] == identity.canonical_url_sha256
+                         and evidence["canonical_url_sha256"] == identity.canonical_url_sha256
+                         and evidence["normalization_rule_version"] == identity.rule_version
+                         and evidence["normalization_rule_source_sha256"] == identity.rule_source_sha256)
+        elif method == "MANUAL":
+            method_ok = (intake["original_url"] is None and intake["canonical_url"] is None
+                         and intake["canonical_url_sha256"] is None
+                         and evidence.get("source_host") is None
+                         and evidence.get("canonical_url_sha256") is None
+                         and evidence.get("normalization_rule_version") == NATIVE_MANUAL_SOURCE_RULE_VERSION
+                         and evidence.get("normalization_rule_source_sha256") == POLICY_RULE_SOURCE_SHA256)
+        else:
+            method_ok = False
         if (type(expected_version) is not int or expected_version < 3
                 or intake["deleted_at"] is not None or event["aggregate_version"] != expected_version
                 or intake["tenant_id"] != event["tenant_id"] or intake["intake_id"] != event["aggregate_id"]
-                or intake["correlation_id"] != event["correlation_id"] or intake["intake_method"] != "URL"
+                or intake["correlation_id"] != event["correlation_id"] or not method_ok
                 or admitted["input_sha256"] != NativeIntakeIdentityOwner._input_digest(intake)
                 or intake["source_id"] != evidence["source_id"]
-                or intake["canonical_url"] != identity.canonical_url
-                or intake["canonical_url_sha256"] != identity.canonical_url_sha256
-                or evidence["canonical_url_sha256"] != identity.canonical_url_sha256
-                or evidence["normalization_rule_version"] != identity.rule_version
-                or evidence["normalization_rule_source_sha256"] != identity.rule_source_sha256
                 or (pending and (intake["version"] != expected_version
                     or intake["processing_state"] != "CHECKING_SOURCE_POLICY"
                     or intake["source_policy_state"] != self._pending_source_policy(producer)
@@ -371,13 +389,14 @@ class NativeIntakeSourcePolicyOwner:
             receipt = {"job_id": job_id, "intake_id": intake_id, "admitted_intake_version": version,
                        "job_status_at_admission": "QUEUED", "timeout_at": deadline.isoformat(),
                        "policy_started_event_id": event_id, "audit_event_id": audit_id}
+            resolution_mode, rule_source_sha256 = self._resolution_spec(intake)
             payload = {"event_id": event_id, "event_sha256": event_hash, "intake_version": version,
                        "policy": policy, "delivery_generation": 1,
                        "attempt_token_sha256": hashlib.sha256(token.encode()).hexdigest(),
                        "submitter_subject_id": intake["submitter_subject_id"],
                        "source_id": intake["source_id"], "canonical_url_sha256": intake["canonical_url_sha256"],
-                       "resolution_mode": NATIVE_URL_RULE_VERSION, "input_sha256": self._input_digest(intake),
-                       "rule_source_sha256": NATIVE_URL_RULE_SOURCE_SHA256,
+                       "resolution_mode": resolution_mode, "input_sha256": self._input_digest(intake),
+                       "rule_source_sha256": rule_source_sha256,
                        "policy_rule_version": POLICY_RULE_VERSION, "policy_rule_sha256": POLICY_RULE_SOURCE_SHA256,
                        "admission_receipt": receipt}
             if producer.get("recheck") is True:
@@ -505,7 +524,7 @@ class NativeIntakeSourcePolicyOwner:
                 or job["correlation_id"] != current.correlation_id
                 or type(payload.get("delivery_generation")) is not int
                 or payload.get("delivery_generation") != generation
-                or payload.get("resolution_mode") != NATIVE_URL_RULE_VERSION
+                or payload.get("resolution_mode") not in {NATIVE_URL_RULE_VERSION, NATIVE_MANUAL_SOURCE_RULE_VERSION}
                 or payload.get("attempt_token_sha256") != hashlib.sha256(delivery.payload["attempt_token"].encode()).hexdigest()):
             raise JobFenceRejectedError("NATIVE_SOURCE_POLICY_ADMISSION_NOT_OWNED")
         self._admission_receipt(job, payload)
@@ -673,6 +692,7 @@ class NativeIntakeSourcePolicyOwner:
                 "normalization_rule_source_sha256", "source_snapshot", "source_snapshot_sha256", "evaluated_at",
                 "valid_until", "effective_policy", "target_state", "reason_code", "accepted_delivery_fence",
                 "accepted_worker", "accepted_business_fence", "accepted_attempt"}
+        manual_mode = payload.get("resolution_mode") == NATIVE_MANUAL_SOURCE_RULE_VERSION
         return (set(proof) == keys
             and proof["policy_decision_id"] == NativeIntakeSourcePolicyOwner._decision_id(job_id)
             and proof["policy_rule_version"] == payload["policy_rule_version"]
@@ -687,27 +707,45 @@ class NativeIntakeSourcePolicyOwner:
             and (target != "RETRIEVING" or proof["effective_policy"] == "APPROVED_RETRIEVAL")
             and (target != "AWAITING_ASSISTED_ENTRY" or proof["effective_policy"] in {"ASSISTED_ENTRY_ONLY", "AUTH_REQUIRED"})
             and (target != "AWAITING_SOURCE_AUTHORIZATION" or proof["effective_policy"] == "AUTH_REQUIRED")
-            and (target != "QUARANTINED" or proof["effective_policy"] in {"SOURCE_BLOCKED", "POLICY_UNKNOWN"}))
+            and (target != "QUARANTINED" or proof["effective_policy"] in {"SOURCE_BLOCKED", "POLICY_UNKNOWN"})
+            and (not manual_mode or (
+                target in {"AWAITING_ASSISTED_ENTRY", "QUARANTINED"}
+                and proof["source_host"] is None and proof["host_match_count"] == 0
+                and proof["canonical_url_sha256"] is None
+                and (target != "AWAITING_ASSISTED_ENTRY" or proof["effective_policy"] == "ASSISTED_ENTRY_ONLY"))))
 
 
     def _resolve(self, intake: dict, job: dict, current) -> tuple[dict, Any, dict]:
-        identity = normalize_native_intake_url(intake["original_url"])
-        self._budget(job["timeout_at"], current.lease_expires_at)
-        matches = self.engine.query("SELECT source_id FROM intake.source_registry s WHERE EXISTS "
-            "(SELECT 1 FROM unnest(s.allowed_hosts) AS h(host) WHERE lower(h.host)=?) "
-            "ORDER BY source_id LIMIT 2 FOR SHARE", (identity.source_host,))
+        method = intake["intake_method"]
+        if method == "URL":
+            identity = normalize_native_intake_url(intake["original_url"])
+            self._budget(job["timeout_at"], current.lease_expires_at)
+            matches = self.engine.query("SELECT source_id FROM intake.source_registry s WHERE EXISTS "
+                "(SELECT 1 FROM unnest(s.allowed_hosts) AS h(host) WHERE lower(h.host)=?) "
+                "ORDER BY source_id LIMIT 2 FOR SHARE", (identity.source_host,))
+            source_host, match_count = identity.source_host, len(matches)
+            canonical_url_sha256 = identity.canonical_url_sha256
+            rule_version, rule_source_sha256 = identity.rule_version, identity.rule_source_sha256
+        elif method == "MANUAL":
+            if (intake["original_url"] is not None or intake["canonical_url"] is not None
+                    or intake["canonical_url_sha256"] is not None):
+                raise NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_INTAKE_BINDING_CONFLICT")
+            source_host, match_count, canonical_url_sha256 = None, 0, None
+            rule_version, rule_source_sha256 = NATIVE_MANUAL_SOURCE_RULE_VERSION, POLICY_RULE_SOURCE_SHA256
+        else:
+            raise NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_INTAKE_BINDING_CONFLICT")
         self._budget(job["timeout_at"], current.lease_expires_at)
         source = self.graph._one("SELECT * FROM intake.source_registry WHERE source_id=? FOR SHARE", (intake["source_id"],))
         at = self._clock()
-        classified = evaluate_native_source_policy(source, source_host=identity.source_host,
-            expected_source_id=intake["source_id"], host_match_count=len(matches), now=at)
+        classified = evaluate_native_source_policy(source, source_host=source_host,
+            expected_source_id=intake["source_id"], host_match_count=match_count, now=at, intake_method=method)
         proof = {"policy_decision_id": self._decision_id(job["job_id"]),
                  "policy_rule_version": POLICY_RULE_VERSION, "policy_rule_sha256": POLICY_RULE_SOURCE_SHA256,
                  "source_id": source["source_id"], "source_version": source["version"],
-                 "source_host": identity.source_host, "host_match_count": len(matches),
-                 "canonical_url_sha256": identity.canonical_url_sha256,
-                 "normalization_rule_version": identity.rule_version,
-                 "normalization_rule_source_sha256": identity.rule_source_sha256,
+                 "source_host": source_host, "host_match_count": match_count,
+                 "canonical_url_sha256": canonical_url_sha256,
+                 "normalization_rule_version": rule_version,
+                 "normalization_rule_source_sha256": rule_source_sha256,
                  "source_snapshot": json.loads(classified.source_snapshot_json),
                  "source_snapshot_sha256": classified.source_snapshot_sha256,
                  "evaluated_at": at.isoformat(), "target_state": classified.target_state,
@@ -774,7 +812,6 @@ class NativeIntakeSourcePolicyOwner:
             if (job["status"] not in {"QUEUED", "RETRYING"} or job["result"] is not None
                     or payload.get("policy") != policy or job["max_attempts"] != policy["max_attempts"]
                     or job["attempt"] >= job["max_attempts"] or job["cancellation_requested_at"] is not None
-                    or payload.get("rule_source_sha256") != NATIVE_URL_RULE_SOURCE_SHA256
                     or payload.get("policy_rule_version") != POLICY_RULE_VERSION
                     or payload.get("policy_rule_sha256") != POLICY_RULE_SOURCE_SHA256
                     or _time(job["timeout_at"]) <= now
@@ -783,6 +820,10 @@ class NativeIntakeSourcePolicyOwner:
             self._budget(job["timeout_at"], current.lease_expires_at)
             intake = self.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=? FOR UPDATE",
                                       (tenant, job["aggregate_id"]))
+            expected_mode, expected_rule_sha = self._resolution_spec(intake)
+            if (payload.get("resolution_mode") != expected_mode
+                    or payload.get("rule_source_sha256") != expected_rule_sha):
+                raise NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_ATTEMPT_NOT_ADMITTED")
             def before():
                 self._budget(job["timeout_at"], current.lease_expires_at)
             _, event, digest, producer = self._event(tenant, payload["event_id"], before=before)

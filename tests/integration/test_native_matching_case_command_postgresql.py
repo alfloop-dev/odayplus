@@ -1655,3 +1655,273 @@ def test_service_exact_cannot_treat_a_contradictory_proposed_source_key_as_uncha
         owner.confirm_exact_case(case[1]["tenant"], proposal["match_case_id"], expected_case_version=proposal["version"],
             policy_version_id=policy_id, replay_store=store)
     assert (_snapshot((owner.graph, case[1], None, case[2])), persisted(case)) == before
+
+
+def test_pure_manual_same_uuid_flows_through_parser_matcher_human_confirmation_and_readback(
+    source_policy_case, authority, parser_realm, case_api, monkeypatch, tmp_path,
+):
+    from modules.external_data.application import native_manual_json_parser as provider
+    from modules.external_data.application.native_parser_artifacts import (
+        NativeParserArtifactDeployment,
+        NativeParserArtifactRegistry,
+    )
+    from modules.listing.application.identity_delivery import (
+        IDENTITY_POLICY_ENV,
+        IDENTITY_SIGNING_KEY_ENV,
+    )
+    from modules.listing.application.native_intake_assisted_entry import (
+        NativeIntakeAssistedEntryOwner,
+    )
+    from modules.listing.application.native_intake_assisted_entry_policy import (
+        POLICY_ENV as MANUAL_POLICY,
+    )
+    from modules.listing.application.native_intake_assisted_entry_policy import (
+        SIGNING_KEY_ENV as MANUAL_KEY,
+    )
+    from modules.listing.application.native_intake_assisted_entry_policy import (
+        STORAGE_ENV as MANUAL_STORAGE,
+    )
+    from modules.listing.application.native_intake_parser import NativeIntakeParserOwner
+    from modules.listing.application.native_intake_parser_policy import (
+        POLICY_ENV as PARSER_POLICY,
+    )
+    from modules.listing.application.native_intake_parser_policy import (
+        REALM_ENV as PARSER_REALM,
+    )
+    from modules.listing.application.native_intake_parser_policy import (
+        SIGNING_KEY_ENV as PARSER_KEY,
+    )
+    from modules.listing.application.native_intake_parser_policy import (
+        STORAGE_ENV as PARSER_STORAGE,
+    )
+    from modules.listing.application.native_intake_source_policy_rules import (
+        NATIVE_MANUAL_SOURCE_RULE_VERSION,
+    )
+    from shared.auth import Principal, Role
+    from shared.jobs.queue import JobStatus
+    from tests.integration._native_parser_lifecycle_storage import (
+        install_synthetic_storage_lifecycle,
+    )
+    from tests.integration.test_canonical_identity_admission_postgresql import _claim
+    from tests.integration.test_native_intake_assisted_entry_execution_postgresql import Provider
+    from tests.integration.test_native_intake_identity_postgresql import defer_audit
+    from tests.integration.test_native_intake_source_policy_postgresql import (
+        drive_upstream,
+        native_row,
+    )
+    from tests.security.test_native_parser_artifacts import installed_bytes, write_archive
+
+    identity, source_owner = source_policy_case
+    start, identity_owner = identity
+    graph, ids, _, database = start[0]
+    assert graph is authority[0]
+    namespace = parser_realm["namespace"].replace("_", "-")
+    manual_source = "native-parser-" + namespace + ".pure-manual"
+    bucket = "native-parser-" + namespace
+    kms = "projects/synthetic/locations/asia-east1/keyRings/parser/cryptoKeys/manual/cryptoKeyVersions/3"
+    release_id, uri = str(uuid4()), "gs://" + bucket + "/approved-deployment/pure-manual-v1.zip"
+    archive = tmp_path / "approved-pure-manual-parser.zip"
+    digest = write_archive(archive, installed_bytes().items())
+    policy_id = "synthetic-pure-manual-matching-v1:" + ids["tenant"]
+    with database.connect() as connection:
+        connection.execute((ROOT / "infra/db/migrations/000035_native_intake_retrieval_quota.sql").read_text())
+        # Remove the pre-seeded legacy fixture listing so the corpus starts clean under the manual source.
+        connection.execute("DELETE FROM identity.source_identity_edges WHERE tenant_id=%s", (ids["tenant"],))
+        connection.execute("DELETE FROM expansion.listings WHERE tenant_id=%s", (ids["tenant"],))
+        connection.execute(
+            "INSERT INTO intake.source_registry (source_id,display_name,allowed_hosts,canonicalization_rule_version,"
+            "retrieval_mode,legal_approval_ref,license_approval_ref,review_expires_at,policy_owner_subject_id,"
+            "production_enabled,kill_switch,requests_per_minute,concurrent_requests,version) VALUES "
+            "(%s,'Isolated synthetic no-URL manual source',ARRAY[]::text[],%s,'ASSISTED_ENTRY_ONLY',"
+            "'synthetic-manual-legal','synthetic-manual-license',clock_timestamp()+interval '1 hour',%s,"
+            "true,false,0,0,2)",
+            (manual_source, NATIVE_MANUAL_SOURCE_RULE_VERSION, ids["actor"]),
+        )
+        connection.execute(
+            "INSERT INTO intake.parser_releases (parser_release_id,source_id,package_name,"
+            "semantic_version,input_schema_version,output_schema_version,artifact_uri,artifact_sha256,"
+            "test_corpus_version,validation_status,canary_percent,released_by,released_at) "
+            "VALUES (%s,%s,%s,'1.0.0',%s,%s,%s,%s,%s,'PRODUCTION',100,%s,clock_timestamp())",
+            (release_id, manual_source, provider.PACKAGE_NAME, provider.INPUT_SCHEMA_VERSION,
+             provider.OUTPUT_SCHEMA_VERSION, uri, digest, provider.CORPUS_VERSION, ids["reviewer"]),
+        )
+        params = {"schema_version": 1, "enabled": True, "service_subjects": ["service:synthetic-native-matcher"],
+                  "source_ids": [manual_source], "corpus_source_ids": [manual_source], "max_corpus_rows": 100}
+        connection.execute(
+            "INSERT INTO workflow.decision_policies (policy_version_id,policy_label,policy_id,policy_version,"
+            "policy_kind,tenant_id,effective_from,effective_to,owner_role,approved_by,approved_at,input_contract,"
+            "output_contract,change_reason,parameters,declared_inputs) VALUES (%s,'synthetic-pure-manual-matching-v1',"
+            "'synthetic-pure-manual-matching','1','native_matching_proposal_authority',%s,"
+            "clock_timestamp()-interval '1 second',NULL,'data_owner',%s,clock_timestamp(),"
+            "'SyntheticMatchingInputV1','SyntheticMatchCaseReceiptV1',"
+            "'SYNTHETIC_ENGINEERING_ONLY_NOT_FORMAL_APPROVAL',%s::jsonb,%s)",
+            (policy_id, ids["tenant"], ids["actor"], canonical_json(params),
+             ["scope", "service_principal", "source_id", "parser_result", "matching_corpus"]),
+        )
+    _add_sql_manager(database, ids["tenant"], ids["reviewer"])
+    policy = {"policy_id": "synthetic-pure-manual-capture", "version": 1,
+              "tenant_ids": [ids["tenant"]], "max_attempts": 3, "deadline_seconds": 120, "backoff_seconds": [1, 3]}
+    storage = {"version": 1, "global_max_concurrency": 5, "per_source_max_concurrency": 1,
+               "storage_bindings": [{"tenant_id": ids["tenant"], "bucket": bucket, "residency_mode": "TW_ONLY",
+                                     "retention_class": "STANDARD", "kms_key_name": kms}]}
+    monkeypatch.setenv(MANUAL_POLICY, json.dumps(policy))
+    monkeypatch.setenv(MANUAL_STORAGE, json.dumps(storage))
+    monkeypatch.setenv(MANUAL_KEY, "synthetic-pure-manual-capture-key-" * 2)
+    monkeypatch.setenv(PARSER_POLICY, json.dumps({**policy, "policy_id": "synthetic-pure-manual-parser"}))
+    monkeypatch.setenv(PARSER_STORAGE, json.dumps(storage))
+    monkeypatch.setenv(PARSER_REALM, json.dumps(parser_realm))
+    monkeypatch.setenv(PARSER_KEY, "synthetic-pure-manual-parser-key-" * 2)
+    monkeypatch.setenv("ODP_NATIVE_INTAKE_PARSER_SNAPSHOT_GCS_TOKEN", "synthetic-no-live-GCS-token")
+    monkeypatch.setenv("ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY", bucket)
+    monkeypatch.setenv(IDENTITY_SIGNING_KEY_ENV, "Explicit synthetic pure-manual identity signing material only")
+    monkeypatch.setenv(IDENTITY_POLICY_ENV, canonical_json({"policy_id": "synthetic-pure-manual-identity",
+        "version": 1, "max_attempts": 3, "deadline_seconds": 120, "backoff_seconds": [1, 2]}))
+
+    capture = Provider()
+    install_synthetic_storage_lifecycle(monkeypatch, capture)
+    manual_owner = NativeIntakeAssistedEntryOwner(graph, snapshot_transport_factory=capture.factory)
+    registry = NativeParserArtifactRegistry((NativeParserArtifactDeployment(release_id, manual_source, uri, archive),))
+    parser_owner = NativeIntakeParserOwner(graph, artifact_registry=registry, storage_factory=capture.factory)
+    svc_identity = ServiceIdentity("synthetic-native-matcher", b"Explicit synthetic matcher secret only",
+        scope=Scope(tenant_id=ids["tenant"], modules=frozenset({"listing"}), clearance=DataClassification.INTERNAL))
+    matching_boundary = AuthenticationBoundary(AuthBoundaryConfig(),
+        service_verifier=ServiceIdentityVerifier({svc_identity.service_id: svc_identity}))
+    matching_credentials = Credentials(service_id=svc_identity.service_id, service_secret=svc_identity.secret)
+    case_repo = CanonicalMatchCaseRepository(graph, replay_store=case_api[2])
+    intake_client, intake_caller, _ = start[1]
+    case_client, case_caller, _ = case_api
+
+    def run_manual_intake_to_matching(fields, suffix):
+        intake_caller["principal"] = Principal(ids["actor"], frozenset({Role.DATA_OWNER}),
+            Scope(tenant_id=ids["tenant"], modules=frozenset({"listing"}), clearance=DataClassification.CONFIDENTIAL))
+        sub_resp = intake_client.post("/api/v1/canonical-intakes",
+            json={"intake_method": "MANUAL", "source_id": manual_source, "scope": {},
+                  "reason": f"Pure manual intake {suffix}"},
+            headers={"Idempotency-Key": f"synthetic-pure-manual-submit-{suffix}"})
+        assert sub_resp.status_code == 201, sub_resp.text
+        sub = sub_resp.json()
+        intake_id = sub["intake_id"]
+        started = drive_upstream(source_policy_case, start[3].admit_event(ids["tenant"], sub["outbox_event_id"]), start[3])
+        identified = drive_upstream(source_policy_case,
+            identity_owner.admit_event(ids["tenant"], started["outbox_event_id"]), identity_owner)
+        waiting = drive_upstream(source_policy_case,
+            source_owner.admit_event(ids["tenant"], identified["outbox_event_id"]), source_owner)
+        assert waiting["intake_id"] == intake_id and waiting["processing_state"] == "AWAITING_ASSISTED_ENTRY"
+
+        entry_resp = intake_client.post(f"/api/v1/canonical-intakes/{intake_id}/assisted-entry-completions",
+            headers={"Idempotency-Key": f"synthetic-pure-manual-entry-{suffix}",
+                     "If-Match": f'W/"{waiting["version"]}"'},
+            json={**BODY, "fields": fields})
+        assert entry_resp.status_code == 202, entry_resp.text
+        admitted_entries = list(manual_owner.admit_partition(ids["tenant"], limit=10))
+        assert [row["intake_id"] for row in admitted_entries] == [intake_id]
+
+        def exec_capture():
+            delivery = graph.queue.claim_next(worker_id=f"synthetic-pure-manual-capture-{suffix}")
+            assert delivery is not None and delivery.job_id == admitted_entries[0]["job_id"]
+            return manual_owner.execute(delivery)
+
+        captured = drive_upstream(source_policy_case, admitted_entries[0], manual_owner, execute_attempt=exec_capture)
+        assert captured["intake_id"] == intake_id and captured["processing_state"] == "PARSING"
+        admitted_parsers = list(parser_owner.admit_partition(ids["tenant"], source_id=manual_source,
+            release_id=release_id, limit=10))
+        assert [row["intake_id"] for row in admitted_parsers] == [intake_id]
+        defer_audit(graph)
+        parser_delivery = graph.queue.claim_next(worker_id=f"synthetic-pure-manual-parser-{suffix}")
+        assert parser_delivery is not None and parser_delivery.job_id == admitted_parsers[0]["job_id"]
+        parsed = parser_owner.execute(parser_delivery)
+        assert parsed["intake_id"] == intake_id and parsed["processing_state"] == "MATCHING"
+        assert native_row(start, intake_id)["original_url"] is None
+        assert native_row(start, intake_id)["canonical_url"] is None
+        assert native_row(start, intake_id)["canonical_url_sha256"] is None
+        return intake_id, parsed
+
+    def confirm_and_execute(intake_id, parsed, decision_type, suffix, expected_listing_id=None):
+        case_caller["principal"] = Principal(ids["reviewer"], frozenset({Role.SITE_REVIEWER}),
+            Scope(tenant_id=ids["tenant"], modules=frozenset({"listing"}), clearance=DataClassification.CONFIDENTIAL))
+        proposed = case_repo.match_parser_result(ids["tenant"], intake_id,
+            expected_intake_version=parsed["version"], policy_version_id=policy_id,
+            boundary=matching_boundary, credentials=matching_credentials)
+        expected_outcome = "NEW" if decision_type == "CREATE" else "REVISION"
+        assert proposed["outcome"] == expected_outcome
+        observed = case_client.get(f"/api/v1/match-cases/{proposed['match_case_id']}/identity-context",
+            params={"include_listing_input": "false"})
+        assert observed.status_code == 200, observed.text
+        context = observed.json()
+        ref = context["listing_input"]
+        binding = {name: ref[name] for name in ("parser_job_id", "parser_run_id", "parser_run_version",
+            "source_snapshot_id", "original_input_sha256", "normalized_payload_sha256")}
+        binding["expected_correction_versions"] = {r["correction_id"]: r["version"] for r in ref["fields"]}
+        props, listings, edges = context["properties"], context["listings"], context["source_identity_edges"]
+        if decision_type == "REVISE":
+            assert expected_listing_id is not None
+            selected_props = {r["effective_property_id"] for r in context["anchors"] if r["listing_id"] == expected_listing_id}
+            props = [r for r in props if r["property_id"] in selected_props]
+            listings = [r for r in listings if r["listing_id"] == expected_listing_id]
+            edges = [r for r in edges if r["listing_id"] == expected_listing_id]
+        confirmed = case_client.post(f"/api/v1/match-cases/{proposed['match_case_id']}/identity-decisions",
+            json={"decision_type": decision_type, "risk_acknowledged": True,
+                  "reason": f"Independent manager confirms pure manual {decision_type} {suffix}",
+                  "plan": {"expected_intake_version": context["intake_version"], "input_binding": binding,
+                           "expected_property_versions": {r["property_id"]: r["version"] for r in props},
+                           "expected_listing_versions": {r["listing_id"]: r["version"] for r in listings},
+                           "expected_edge_versions": {r["edge_id"]: r["edge_version"] for r in edges},
+                           "candidate_reassignment_plan": []}},
+            headers={"Idempotency-Key": f"synthetic-pure-manual-confirm-{suffix}",
+                     "If-Match": f'W/"{proposed["version"]}"'})
+        assert confirmed.status_code == 201, confirmed.text
+        receipt = confirmed.json()
+        delivery, handler_registry, runtime = _claim((graph, ids, None, database), receipt["job_id"])
+        handler_registry.handle(delivery, runtime)
+        assert graph.queue.get(receipt["job_id"]).status == JobStatus.SUCCEEDED
+        with graph.transaction(ids["tenant"]):
+            executed_row = graph.engine.query_one(
+                "SELECT result FROM workflow.jobs WHERE tenant_id=? AND job_id=?",
+                (ids["tenant"], receipt["job_id"]),
+            )
+        executed = json.loads(executed_row["result"]) if isinstance(executed_row["result"], str) else executed_row["result"]
+        assert executed["intake_id"] == intake_id
+        return executed
+
+    # 1. First pure MANUAL intake creates a real Listing with NULL canonical_url_sha256 on the same UUID.
+    first_fields = {"address": "台北市大安區合成人工測試路10號", "rent": 55000.0, "areaPing": 35.0,
+                    "providerListingId": "manual-broker-001"}
+    first_id, first_parsed = run_manual_intake_to_matching(first_fields, "001")
+    first_exec = confirm_and_execute(first_id, first_parsed, "CREATE", "001")
+    intake_caller["principal"] = Principal(ids["reviewer"], frozenset({Role.SITE_REVIEWER}),
+        Scope(tenant_id=ids["tenant"], modules=frozenset({"listing"}), clearance=DataClassification.CONFIDENTIAL))
+    detail = intake_client.get(
+        f"/api/v1/canonical-intakes/{first_id}?include_source=true&include_history=true&include_evidence=true")
+    assert detail.status_code == 200, detail.text
+    first_body = detail.json()
+    assert first_body["intake_id"] == first_id and first_body["intake_method"] == "MANUAL"
+    assert first_body["processing_state"] == "READY"
+    assert first_body["resolution"]["listing_id"] == first_exec["listing_id"]
+    assert first_body["resolution"]["listing_version"] == 1
+    assert {f["field_path"]: f["effective"] for f in first_body["resolution"]["fields"]} == first_fields
+    assert first_body["source_info"]["source_id"] == manual_source
+    assert first_body["source_info"]["recorded_policy_state"] == "ASSISTED_ENTRY_ONLY"
+    assert all(f["effective"] is None for f in first_body["source_info"]["url_fields"])
+    assert len(first_body["processing_evidence"]["items"]) == 2
+
+    # 2. Second no-URL MANUAL intake (no providerListingId, different address) NEVER matches empty URL as exact.
+    second_fields = {"address": "台中市西屯區合成人工測試路88號", "rent": 42000.0, "areaPing": 28.0}
+    second_id, second_parsed = run_manual_intake_to_matching(second_fields, "002")
+    second_exec = confirm_and_execute(second_id, second_parsed, "CREATE", "002")
+    assert second_exec["listing_id"] != first_exec["listing_id"]
+
+    # 3. Third no-URL MANUAL intake with same providerListingId and changed rent classifies as REVISION and
+    # updates the first Listing to version 2 without fabricating any URL.
+    third_fields = {**first_fields, "rent": 58000.0}
+    third_id, third_parsed = run_manual_intake_to_matching(third_fields, "003")
+    third_exec = confirm_and_execute(third_id, third_parsed, "REVISE", "003", expected_listing_id=first_exec["listing_id"])
+    assert third_exec["listing_id"] == first_exec["listing_id"] and third_exec["listing_version"] == 2
+    revised_detail = intake_client.get(f"/api/v1/canonical-intakes/{third_id}?include_source=true")
+    assert revised_detail.status_code == 200, revised_detail.text
+    revised_body = revised_detail.json()
+    assert revised_body["processing_state"] == "READY"
+    assert revised_body["resolution"]["listing_id"] == first_exec["listing_id"]
+    assert revised_body["resolution"]["listing_version"] == 2
+    assert {f["field_path"]: f["effective"] for f in revised_body["resolution"]["fields"]} == third_fields
+    assert all(f["effective"] is None for f in revised_body["source_info"]["url_fields"])
+    assert graph.audit_sink.writer.verify_chain(ids["tenant"]).ok

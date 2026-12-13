@@ -132,8 +132,13 @@ class NativeAssistedEntrySourceProof:
         return proof
 
     def bind_waiting(self, intake, parent: NativeAssistedSourceParent):
+        method = intake["intake_method"]
         if (intake["processing_state"] != "AWAITING_ASSISTED_ENTRY"
-                or intake["intake_method"] != "URL" or intake["version"] != parent.intake_version
+                or method not in {"URL", "MANUAL"}
+                or (method == "MANUAL" and (
+                    intake["source_policy_state"] != "ASSISTED_ENTRY_ONLY"
+                    or any(intake[k] is not None for k in ("original_url", "canonical_url", "canonical_url_sha256"))))
+                or intake["version"] != parent.intake_version
                 or intake["tenant_id"] != parent.tenant_id or intake["intake_id"] != parent.intake_id
                 or intake["correlation_id"] != parent.correlation_id
                 or intake["source_id"] != parent.source_id or intake["source_policy_state"] != parent.effective_policy
@@ -144,25 +149,38 @@ class NativeAssistedEntrySourceProof:
     def current_manual_source(self, intake, *, before):
         # This method does not infer permission from the historical waiting
         # label, and must never be required for negative request withdrawal.
-        try:
-            identity = normalize_native_intake_url(intake["original_url"])
-        except (ValueError, TypeError):
-            raise NativeAssistedEntryConflict("NATIVE_ASSISTED_CURRENT_INPUT_REJECTED") from None
-        if (intake["intake_method"] != "URL" or intake["canonical_url"] != identity.canonical_url
-                or intake["canonical_url_sha256"] != identity.canonical_url_sha256):
+        method = intake["intake_method"]
+        if method == "URL":
+            try:
+                identity = normalize_native_intake_url(intake["original_url"])
+            except (ValueError, TypeError):
+                raise NativeAssistedEntryConflict("NATIVE_ASSISTED_CURRENT_INPUT_REJECTED") from None
+            if (intake["canonical_url"] != identity.canonical_url
+                    or intake["canonical_url_sha256"] != identity.canonical_url_sha256):
+                raise NativeAssistedEntryConflict("NATIVE_ASSISTED_CURRENT_INPUT_REJECTED")
+            before()
+            matches = self.engine.native_query(
+                'SELECT source_id FROM intake.source_registry s WHERE EXISTS (SELECT 1 FROM unnest(s.allowed_hosts) A'
+                'S h(host) WHERE lower(h.host)=?) ORDER BY source_id LIMIT 2 FOR SHARE',
+                (identity.source_host,), columns=('source_id',), order_by=(('source_id', False),))
+            source_host, match_count = identity.source_host, len(matches)
+            allowed_policies = {"AUTH_REQUIRED", "ASSISTED_ENTRY_ONLY"}
+        elif method == "MANUAL":
+            if (not isinstance(intake["source_id"], str) or not intake["source_id"]
+                    or any(intake[k] is not None for k in ("original_url", "canonical_url", "canonical_url_sha256"))):
+                raise NativeAssistedEntryConflict("NATIVE_ASSISTED_CURRENT_INPUT_REJECTED")
+            source_host, match_count = None, 0
+            allowed_policies = {"ASSISTED_ENTRY_ONLY"}
+        else:
             raise NativeAssistedEntryConflict("NATIVE_ASSISTED_CURRENT_INPUT_REJECTED")
-        before()
-        matches = self.engine.native_query(
-            'SELECT source_id FROM intake.source_registry s WHERE EXISTS (SELECT 1 FROM unnest(s.allowed_hosts) A'
-            'S h(host) WHERE lower(h.host)=?) ORDER BY source_id LIMIT 2 FOR SHARE',
-            (identity.source_host,), columns=('source_id',), order_by=(('source_id', False),))
         before()
         source = self.graph._one("SELECT * FROM intake.source_registry WHERE source_id=? FOR SHARE", (intake["source_id"],))
         before()
-        classified = evaluate_native_source_policy(source, source_host=identity.source_host,
-            expected_source_id=intake["source_id"], host_match_count=len(matches), now=self.source._clock())
+        classified = evaluate_native_source_policy(source, source_host=source_host,
+            expected_source_id=intake["source_id"], host_match_count=match_count, now=self.source._clock(),
+            intake_method=method)
         if (classified.target_state != "AWAITING_ASSISTED_ENTRY"
-                or classified.effective_policy not in {"AUTH_REQUIRED", "ASSISTED_ENTRY_ONLY"}
+                or classified.effective_policy not in allowed_policies
                 or classified.valid_until is None):
             raise NativeAssistedEntryConflict("NATIVE_ASSISTED_CURRENT_MANUAL_APPROVAL_REQUIRED")
         before()

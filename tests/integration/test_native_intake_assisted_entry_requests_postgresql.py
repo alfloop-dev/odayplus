@@ -461,3 +461,154 @@ def test_exact_receipt_read_uses_original_manual_envelope_without_fields_or_posi
     assert observed.headers["cache-control"] == "no-store"
     assert BODY["fields"]["address"] not in observed.text and BODY["reason"] not in observed.text
     assert snapshot(assisted) == before
+
+
+def test_pure_manual_same_uuid_assisted_entry_revocation_tenant_isolation_and_capture(
+    source_policy_case, authority, monkeypatch,
+):
+    from pathlib import Path
+
+    from modules.listing.application.native_intake_assisted_entry import (
+        NativeIntakeAssistedEntryOwner,
+    )
+    from modules.listing.application.native_intake_source_policy_rules import (
+        NATIVE_MANUAL_SOURCE_RULE_VERSION,
+    )
+    from tests.integration.test_native_intake_assisted_entry_execution_postgresql import Provider
+    from tests.integration.test_native_intake_source_policy_postgresql import drive_upstream
+
+    identity, source_owner = source_policy_case
+    start, identity_owner = identity
+    graph, ids, _, db = start[0]
+    assert graph is authority[0]
+    client, caller, _ = start[1]
+    caller["principal"] = replace(caller["principal"], roles=frozenset({Role.DATA_OWNER}))
+    manual_source = "synthetic-pure-manual-assisted"
+    blocked_source = "synthetic-pure-manual-blocked"
+    bucket = "native-synthetic-pure-manual"
+    kms = "projects/test/locations/asia-east1/keyRings/native/cryptoKeys/manual/cryptoKeyVersions/3"
+    with db.connect() as conn:
+        conn.execute((Path(__file__).resolve().parents[2] /
+            "infra/db/migrations/000035_native_intake_retrieval_quota.sql").read_text())
+        conn.execute(
+            "INSERT INTO intake.source_registry (source_id,display_name,allowed_hosts,canonicalization_rule_version,"
+            "retrieval_mode,legal_approval_ref,license_approval_ref,review_expires_at,policy_owner_subject_id,"
+            "production_enabled,kill_switch,requests_per_minute,concurrent_requests,version) VALUES "
+            "(%s,'Synthetic approved no-URL manual source',ARRAY[]::text[],%s,'ASSISTED_ENTRY_ONLY','manual-legal',"
+            "'manual-license',clock_timestamp()+interval '1 hour',%s,true,false,0,0,4),"
+            "(%s,'Synthetic blocked no-URL manual source',ARRAY[]::text[],%s,'SOURCE_BLOCKED','manual-legal',"
+            "'manual-license',clock_timestamp()+interval '1 hour',%s,true,false,0,0,1)",
+            (manual_source, NATIVE_MANUAL_SOURCE_RULE_VERSION, ids["actor"],
+             blocked_source, NATIVE_MANUAL_SOURCE_RULE_VERSION, ids["actor"]),
+        )
+    monkeypatch.setenv(POLICY_ENV, json.dumps({"policy_id": "synthetic-pure-manual-request", "version": 1,
+        "tenant_ids": [ids["tenant"]], "max_attempts": 3, "deadline_seconds": 120, "backoff_seconds": [1, 3]}))
+    monkeypatch.setenv(STORAGE_ENV, json.dumps({"version": 1, "global_max_concurrency": 5,
+        "per_source_max_concurrency": 1, "storage_bindings": [{"tenant_id": ids["tenant"],
+        "bucket": bucket, "residency_mode": "TW_ONLY", "retention_class": "STANDARD", "kms_key_name": kms}]}))
+    monkeypatch.setenv(SIGNING_KEY_ENV, "synthetic-pure-manual-request-capability-" * 2)
+    monkeypatch.setenv("ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY", bucket)
+
+    def advance_to_policy(src_id, key_suffix):
+        resp = client.post("/api/v1/canonical-intakes",
+            json={"intake_method": "MANUAL", "source_id": src_id, "scope": {},
+                  "reason": "Pure manual synthetic intake without URL"},
+            headers={"Idempotency-Key": "synthetic-pure-manual-" + key_suffix})
+        assert resp.status_code == 201, resp.text
+        sub = resp.json()
+        s_job = start[3].admit_event(ids["tenant"], sub["outbox_event_id"])
+        started = drive_upstream(source_policy_case, s_job, start[3])
+        i_job = identity_owner.admit_event(ids["tenant"], started["outbox_event_id"])
+        identified = drive_upstream(source_policy_case, i_job, identity_owner)
+        assert identified["processing_state"] == "CHECKING_SOURCE_POLICY"
+        p_job = source_owner.admit_event(ids["tenant"], identified["outbox_event_id"])
+        return sub, drive_upstream(source_policy_case, p_job, source_owner)
+
+    # Blocked no-URL manual source is quarantined fail-closed.
+    blocked_sub, blocked_res = advance_to_policy(blocked_source, "blocked-001")
+    assert blocked_res["processing_state"] == "QUARANTINED"
+    assert blocked_res["policy_decision"]["effective_policy"] == "SOURCE_BLOCKED"
+    blocked_attempt = client.post(
+        f'/api/v1/canonical-intakes/{blocked_sub["intake_id"]}/assisted-entry-completions',
+        headers={"Idempotency-Key": "synthetic-blocked-manual-entry-001", "If-Match": f'W/"{blocked_res["version"]}"'},
+        json=BODY,
+    )
+    assert blocked_attempt.status_code == 409
+
+    # Approved no-URL manual source reaches AWAITING_ASSISTED_ENTRY on the same UUID.
+    sub, waiting_res = advance_to_policy(manual_source, "approved-001")
+    intake_id = sub["intake_id"]
+    assert waiting_res["intake_id"] == intake_id and waiting_res["processing_state"] == "AWAITING_ASSISTED_ENTRY"
+    assert waiting_res["policy_decision"]["effective_policy"] == "ASSISTED_ENTRY_ONLY"
+    assert waiting_res["policy_decision"]["source_version"] == 4
+    assert waiting_res["policy_decision"]["source_host"] is None
+    assert waiting_res["policy_decision"]["canonical_url_sha256"] is None
+    row = native_row(start, intake_id)
+    assert row["intake_method"] == "MANUAL" and row["original_url"] is None and row["canonical_url"] is None
+
+    # Tenant isolation: a foreign tenant caller cannot submit assisted entry on this MANUAL UUID.
+    original_principal = caller["principal"]
+    caller["principal"] = replace(original_principal, scope=replace(original_principal.scope, tenant_id=str(uuid4())))
+    foreign_resp = client.post(f"/api/v1/canonical-intakes/{intake_id}/assisted-entry-completions",
+        headers={"Idempotency-Key": "synthetic-foreign-manual-entry-001", "If-Match": f'W/"{waiting_res["version"]}"'},
+        json=BODY)
+    assert foreign_resp.status_code in {403, 404}
+    caller["principal"] = original_principal
+
+    # Revoking source approval (kill_switch, expiry, or adding hosts) blocks assisted-entry request.
+    with db.connect() as conn:
+        conn.execute("UPDATE intake.source_registry SET kill_switch=true,version=version+1 WHERE source_id=%s", (manual_source,))
+    revoked_resp = client.post(f"/api/v1/canonical-intakes/{intake_id}/assisted-entry-completions",
+        headers={"Idempotency-Key": "synthetic-revoked-manual-entry-001", "If-Match": f'W/"{waiting_res["version"]}"'},
+        json=BODY)
+    assert revoked_resp.status_code == 409
+    with db.connect() as conn:
+        conn.execute("UPDATE intake.source_registry SET kill_switch=false,version=version+1 WHERE source_id=%s", (manual_source,))
+
+    # Atomic rollback on audit unavailability leaves no corrections or outbox events.
+    original_persist = graph.audit_sink.persist
+    def fail_audit(*args, **kwargs):
+        raise CanonicalAuditUnavailable("Synthetic manual audit failure")
+    monkeypatch.setattr(graph.audit_sink, "persist", fail_audit)
+    failed_audit = client.post(f"/api/v1/canonical-intakes/{intake_id}/assisted-entry-completions",
+        headers={"Idempotency-Key": "synthetic-audit-fail-manual-001", "If-Match": f'W/"{waiting_res["version"]}"'},
+        json=BODY)
+    assert failed_audit.status_code == 503
+    monkeypatch.setattr(graph.audit_sink, "persist", original_persist)
+    with graph.transaction(ids["tenant"]):
+        assert graph.engine.query("SELECT correction_id FROM intake.human_corrections WHERE tenant_id=? AND intake_id=?",
+            (ids["tenant"], intake_id)) == []
+
+    # Valid typed human proposals commit and replay idempotently on the same MANUAL UUID.
+    req_key = "synthetic-pure-manual-complete-001"
+    req_resp = client.post(f"/api/v1/canonical-intakes/{intake_id}/assisted-entry-completions",
+        headers={"Idempotency-Key": req_key, "If-Match": f'W/"{waiting_res["version"]}"'},
+        json=BODY)
+    assert req_resp.status_code == 202, req_resp.text
+    req_receipt = req_resp.json()
+    assert req_receipt["intake_id"] == intake_id and req_receipt["status"] == "REQUESTED"
+    req_replay = client.post(f"/api/v1/canonical-intakes/{intake_id}/assisted-entry-completions",
+        headers={"Idempotency-Key": req_key, "If-Match": f'W/"{waiting_res["version"]}"'},
+        json=BODY)
+    assert req_replay.status_code == 202 and req_replay.json() == req_receipt
+    assert req_replay.headers["Idempotency-Replayed"] == "true"
+
+    # Real partition scanner discovers and admits the MANUAL request, and worker captures MANUAL_ENTRY JSON
+    # snapshot with NULL URLs and transitions the same UUID to PARSING.
+    capture = Provider()
+    manual_owner = NativeIntakeAssistedEntryOwner(graph, snapshot_transport_factory=capture.factory)
+    admitted = list(manual_owner.admit_partition(ids["tenant"], limit=10))
+    assert len(admitted) == 1 and admitted[0]["intake_id"] == intake_id
+
+    def run_capture():
+        delivery = graph.queue.claim_next(worker_id="synthetic-pure-manual-capture")
+        assert delivery is not None and delivery.job_id == admitted[0]["job_id"]
+        return manual_owner.execute(delivery)
+
+    captured = drive_upstream(source_policy_case, admitted[0], manual_owner, execute_attempt=run_capture)
+    assert captured["intake_id"] == intake_id and captured["processing_state"] == "PARSING"
+    snap_fields = captured["native_snapshot_proof"]["snapshot_fields"]
+    assert snap_fields["original_url"] is None and snap_fields["canonical_url"] is None
+    assert snap_fields["capture_method"] == "MANUAL_ENTRY" and snap_fields["source_id"] == manual_source
+    assert native_row(start, intake_id)["processing_state"] == "PARSING"
+    assert graph.audit_sink.writer.verify_chain(ids["tenant"]).ok
