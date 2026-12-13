@@ -153,3 +153,40 @@ def test_ci_summary_warns_without_dropping_slow_tests(tmp_path, monkeypatch, cap
     assert "Regression" in summary.read_text()
     out = capsys.readouterr().out
     assert "unit partition 0" in out and "DB test file db0.py" in out
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_real_xdist_counts_parent_once_and_preserves_subtest_failures(tmp_path, failure):
+    (tmp_path / "test_example.py").write_text(
+        "import unittest\n"
+        "class Example(unittest.TestCase):\n"
+        "    def test_parent(self):\n"
+        "        for value in range(3):\n"
+        "            with self.subTest(value=value):\n"
+        f"                self.assertLess(value, {2 if failure else 3})\n"
+    )
+    receipt = tmp_path / "receipt.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-n2"],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            PYTHONPATH=str(ROOT),
+            PYTEST_PLUGINS="delivery_toolchain.governance.ci_shards",
+            PYTEST_ADDOPTS="",
+            GITHUB_SHA="sha",
+            GITHUB_RUN_ID="42",
+            ODP_TEST_LANE="unit",
+            ODP_TEST_PART="0",
+            ODP_TEST_RECEIPT=str(receipt),
+        ),
+        timeout=60,
+    )
+    if failure:
+        assert result.returncode == pytest.ExitCode.TESTS_FAILED
+        assert not receipt.exists()
+    else:
+        assert result.returncode == pytest.ExitCode.OK
+        data = json.loads(receipt.read_text())
+        assert len(data["executed"]) == 1
+        assert shards.digest(data["executed"]) == data["collection"]
