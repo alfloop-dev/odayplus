@@ -262,8 +262,12 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
     elif normalized_reason in {"review_ready_dispatch", "status:review"}:
         lifecycle_guardrails = (
             "這次是 reviewer dispatch。程序退出前必須做出可稽核的 review 決定："
-            "通過則 approve，發現問題則 reopen／退回 in_progress。只新增 review note、"
-            "但讓 task 留在 review，會被 Supervisor 判定為 no-progress failure。"
+            "發現問題立即 reopen／退回 in_progress。核對已送審的完整 SHA、PR 與 CI。"
+            "若已完成獨立審查且沒有問題，CI 仍在執行時請執行 "
+            f'AI_NAME={agent_display_name} "$PANTHEON_STATUS_ROOT/scripts/ai-status.sh" pre_review "{task_id}" '
+            '"<完整送審SHA>" "<檢查範圍與結論>" 並退出，勿輪詢。'
+            "只有同一 SHA 的 CI 全部通過後才可 approve。若已有 pre_review，讀取紀錄並核對該版差異與最新 CI 後再決定。"
+            "只新增一般 review note、讓 task 留在 review 會被判為 no-progress failure。"
         )
     elif normalized_reason in {
         "owned_ready_dispatch",
@@ -318,7 +322,7 @@ def render_wakeup_message(config: dict[str, Any], event: dict[str, Any], target_
             f"- 預期審查分支或 exact submitted head：`{branch_name}`（若為 merged PR 則為 exact submitted source 鎖定狀態）。\n"
             f"- 如果目前工作區狀態不對，優先使用 `./delivery_toolchain/git/task_start.sh \"{task_id}\"` 核對，不要手寫臨時 branch 規則。\n"
             "- 審查工作區為唯讀核對；如果 working tree 有未 commit diff，回報 blocker，不要 stash、不要繼續。\n"
-            "- 不得修改程式碼或推送新 commit；審查完成後依審查結果執行 `approve` 或 `reopen`。"
+            "- 不得修改程式碼或推送新 commit；依上述規則執行 pre_review、approve 或 reopen。"
         )
         finalize_guardrails = ""
     else:

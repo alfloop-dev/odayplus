@@ -1985,8 +1985,8 @@ def is_task_review_dispatch_eligible(
     A task is review-ready only when in genuine review status, has not been approved
     (no approved_head, not in finalize statuses), has not been queued/routed to merge
     (no merge_route), has independent owner/reviewer, the target agent matches the reviewer,
-    the review submission is valid with matching exact remote head, and all required CI
-    checks on that exact head have concluded with terminal success.
+    and the submission matches the exact remote head. Pending CI permits a single
+    preliminary review of a verified open PR. Approval still requires green CI.
 
     `readiness_force_refresh` controls only how the submitted head is read.
     Dispatch -- the caller that is about to start a worker on this answer --
@@ -2089,14 +2089,21 @@ def is_task_review_dispatch_eligible(
         if current_head and current_head != submitted_sha:
             return False
 
-    # Exact head required CI terminal success check
+    # Check the PR head as well as the branch before spending reviewer capacity.
     try:
-        pr_status, ci_status = runtime_ai_status.task_pr_ci_status(task_id, task=task)
+        pr_status, ci_status = runtime_ai_status.task_pr_ci_status(
+            task_id, task=task, expected_head=submitted_sha,
+        )
     except Exception:
         return False
+    pr_state_str = str(pr_status or "").strip().upper()
+    if ci_status == "pending":
+        return bool(
+            pr_state_str == "OPEN" and runtime_ai_status.pre_review_binding(task)
+            and not runtime_ai_status.current_pre_review(task)
+        )
     if ci_status != "success":
         return False
-    pr_state_str = str(pr_status or "").strip().upper()
     if not is_merged_submission:
         if pr_state_str == "MERGED":
             return False
@@ -2944,6 +2951,10 @@ def ready_dispatch_signature(task: dict[str, Any], reason: str, task_map: dict[s
         "reviewer": task.get("reviewer"),
         "branch_head": branch_head,
     }
+    if reason == REASON_REVIEW_READY:
+        note = runtime_ai_status.current_pre_review(task)
+        if note:
+            signature["pre_review_at"] = note["at"]
     if reason == REASON_HELPER_CLAIM:
         claim = task.get("helper_execution_lease") or {}
         signature["helper_claim"] = {
@@ -3088,6 +3099,11 @@ def build_dispatch_event(task: dict[str, Any], target_agent: str, reason: str, t
     ):
         if key in task:
             task_payload[key] = task.get(key)
+    if reason == REASON_REVIEW_READY:
+        binding = runtime_ai_status.pre_review_binding(task)
+        if binding:
+            task_payload["review_head"] = binding["remote_sha"]
+            task_payload["pre_review_at"] = (runtime_ai_status.current_pre_review(task) or {}).get("at")
     signature = ready_dispatch_signature(task, reason, task_map)
     return {
         "key": f"dispatcher:{target_agent}:{task.get('id')}:{reason}:{signature}",
@@ -3580,7 +3596,7 @@ def dispatch_ready_tasks(
                                 f"({submitted_sha[:8]}); re-submission via task_finalize.sh required before review dispatch."
                             )
                         elif ci_status == "pending":
-                            msg = f"PR for task {task_id} has CI checks pending; review dispatch deferred until required CI succeeds."
+                            msg = f"PR for task {task_id} has CI checks pending; formal approval deferred until required CI succeeds."
                         elif ci_status == "failure":
                             msg = f"PR for task {task_id} has CI failure ({ci_status}); review dispatch suppressed until CI is repaired."
                         elif ci_status not in {"success"}:

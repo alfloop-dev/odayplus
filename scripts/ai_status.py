@@ -2592,10 +2592,21 @@ def task_pr_ci_status(
     repository_root: Path | None = None,
     max_age_seconds: float = 10.0,
     task: dict[str, Any] | None = None,
+    *,
+    expected_head: str | None = None,
 ) -> tuple[str | None, str]:
     now = time.time()
-    cache_key = f"{task_id}:{repository_root}"
-    if cache_key in _CI_STATUS_CACHE:
+    if expected_head:
+        task = loaded_task_record(task_id, task)
+    submission = (task or {}).get("review_submission") or {}
+    number = submission.get("pr_number") if expected_head else None
+    if expected_head and (
+        not number or not str(number).isdigit()
+        or str((task or {}).get("pr_number") or number) != str(number)
+    ):
+        return None, "unknown"
+    cache_key = f"{task_id}:{repository_root}:{(task or {}).get('repository')}:{number}:{expected_head}"
+    if max_age_seconds > 0 and cache_key in _CI_STATUS_CACHE:
         ts, val = _CI_STATUS_CACHE[cache_key]
         if now - ts < max_age_seconds:
             return val
@@ -2606,15 +2617,22 @@ def task_pr_ci_status(
     # The recorded PR number is exact; the branch names are the fallback for
     # records that predate it.
     selectors: list[str] = []
-    if pr_number:
-        selectors.append(str(pr_number))
-    selectors.extend([f"task/{task_id}", f"task-{task_id}"])
+    if expected_head:
+        # Never fall back to a similarly named branch for a verified submission.
+        selectors = [str(number)]
+    else:
+        if pr_number:
+            selectors.append(str(pr_number))
+        selectors.extend([f"task/{task_id}", f"task-{task_id}"])
+    fields = "state,statusCheckRollup" + (",headRefOid" if expected_head else "")
     for selector in selectors:
         res = run_gh_json_command(
-            ["pr", "view", selector, "--json", "state,statusCheckRollup", *repo_args],
+            ["pr", "view", selector, "--json", fields, *repo_args],
             cwd=root,
         )
         if res and isinstance(res, dict):
+            if expected_head and res.get("headRefOid") != expected_head:
+                return None, "unknown"
             pr_state = res.get("state")
             raw_rollup = res.get("statusCheckRollup")
             if not isinstance(raw_rollup, list) or not raw_rollup:
@@ -2624,6 +2642,11 @@ def task_pr_ci_status(
 
             raw_checks, _superseded_checks = latest_status_check_runs(raw_rollup)
 
+            # Partial rollups can look green before required jobs are registered.
+            missing = set()
+            if expected_head and root in {ROOT, STATUS_ROOT}:
+                policy = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())
+                missing = set(policy["required_status_checks"]) - {"task-review-gate"}
             has_pending = False
             has_failure = False
             has_success = False
@@ -2644,6 +2667,7 @@ def task_pr_ci_status(
                     continue
 
                 valid_checks_count += 1
+                missing.discard(check_name or check_context)
 
                 check_type = str(check.get("__typename") or "").strip()
                 conclusion = str(check.get("conclusion") or "").upper()
@@ -2705,6 +2729,8 @@ def task_pr_ci_status(
                 ci_status = "failure"
             elif has_pending:
                 ci_status = "pending"
+            elif missing:
+                ci_status = "unknown"
             elif has_success:
                 ci_status = "success"
             else:
@@ -3860,6 +3886,7 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "last_approved_by",
         "merge_route",
         "review_notes_zh",
+        "pre_review",
         "review_submission",
         "last_reopened_by",
     }
@@ -6609,6 +6636,7 @@ _FORBIDDEN_OPTIONAL_PIN_CORRECTION_TASK_KEYS = (
     "pr_number",
     "pr_url",
     "pull_request",
+    "pre_review",
     "review_submission",
     "approved_head",
     "last_approved_head",
@@ -7851,6 +7879,7 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
     if task["status"] in {"todo", "review_approved"}:
         task["status"] = "in_progress"
         task.pop("approved_head", None)
+        task.pop("pre_review", None)
         task.pop("merge_route", None)
     task["last_update"] = timestamp
     task["next"] = message
@@ -8087,6 +8116,7 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     task.pop("waiting_for", None)
     task.pop("approved_head", None)
+    task.pop("pre_review", None)
     task.pop("merge_route", None)
     task["last_reopened_by"] = actor
     task["last_reopened_reason"] = reason
@@ -8613,6 +8643,7 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     task["pr_number"] = submission["pr_number"]
     task["pr_url"] = submission["pr_url"]
     task.pop("approved_head", None)
+    task.pop("pre_review", None)
     if not merge_group_recovery_publication:
         task.pop("merge_route", None)
     task.pop("handoff_seal", None)
@@ -8709,6 +8740,7 @@ def command_retarget_branch(state: dict[str, Any], args: list[str]) -> None:
     if task.get("approved_head") or str(task.get("status") or "").lower() == "review_approved":
         cleared_approval = True
         task.pop("approved_head", None)
+        task.pop("pre_review", None)
         task.pop("review_gate_sha", None)
         task["status"] = "review"
     append_log(
@@ -8752,6 +8784,7 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("approved_head", None)
+    task.pop("pre_review", None)
     task.pop("helper_execution_lease", None)
     mark_handoffs_done_for_actor(state, task_id, actor)
     mark_blockers_resolved(state, task_id)
@@ -8786,6 +8819,7 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("approved_head", None)
+    task.pop("pre_review", None)
     task.pop("merge_route", None)
     task.pop("waiting_for", None)
     mark_blockers_resolved(state, task_id)
@@ -9475,7 +9509,42 @@ def command_supersede(state: dict[str, Any], args: list[str]) -> None:
     )
 
 
+def pre_review_binding(task: dict[str, Any]) -> dict[str, Any] | None:
+    """Only a verified, open submission can receive a provisional review."""
+    sub = task.get("review_submission")
+    if (not isinstance(sub, dict) or sub.get("merged_at") or sub.get("merge_commit")
+            or task.get("approved_head") or task.get("merge_route") or task.get("status") != "review"):
+        return None
+    # A queue failure can revoke the earlier signature even when a legacy
+    # record has no merge_route. Recovery must wait for fresh, green CI.
+    if (task.get("review_gate_refresh_pending") or task.get("review_gate_revocations")
+            or task.get("last_approved_head") == sub.get("remote_sha")):
+        return None
+    binding = {key: sub.get(key) for key in ("remote_sha", "pr_number", "verified_at")}
+    binding.update(owner=task.get("owner"), reviewer=task.get("reviewer"))
+    return binding if all(binding.values()) else None
+
+
+def current_pre_review(task: dict[str, Any]) -> dict[str, Any] | None:
+    note = task.get("pre_review")
+    binding = pre_review_binding(task)
+    if (binding and isinstance(note, dict) and note.get("binding") == binding
+            and note.get("message") and note.get("at")):
+        return note
+    return None
+
+
+def command_pre_review(state: dict[str, Any], args: list[str]) -> None:
+    if len(args) != 3 or not args[1].strip() or not args[2].strip():
+        raise SystemExit("Usage: pre_review <task-id> <submitted-sha> <findings>")
+    _record_review(state, [args[0], args[2].strip()], preliminary_head=args[1])
+
+
 def command_approve(state: dict[str, Any], args: list[str]) -> None:
+    _record_review(state, args)
+
+
+def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: str | None = None) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: approve <task-id> <message>")
     task_id, message = args[0], args[1]
@@ -9587,13 +9656,27 @@ def command_approve(state: dict[str, Any], args: list[str]) -> None:
 
     # Required CI terminal success check on exact head
     try:
-        pr_status, ci_status = task_pr_ci_status(task_id)
+        pr_status, ci_status = task_pr_ci_status(
+            task_id, task=task, expected_head=approved_sha, max_age_seconds=0,
+        )
     except Exception as exc:
         raise SystemExit(
             f"Cannot approve task {task_id}: unable to check PR CI status ({exc}). "
             "Integrity gate failed closed; no approval was recorded."
         ) from exc
-    if ci_status != "success":
+    if preliminary_head is not None:
+        binding = pre_review_binding(task)
+        if (not binding or preliminary_head != approved_sha or pr_status != "OPEN"
+                or ci_status != "pending" or current_pre_review(task)):
+            raise SystemExit("Pre-review requires a fresh, verified open head with pending CI. "
+                             "If CI finished, re-check the result before approve or reopen.")
+        timestamp = iso_now()
+        task["pre_review"] = {"binding": binding, "message": message, "at": timestamp}
+        task["last_update"] = timestamp
+        append_log({"ts": timestamp, "agent": actor, "type": "pre_review", "task_id": task_id,
+                    "head": approved_sha, "message": message})
+        return
+    if ci_status != "success" or pr_status not in {"OPEN", "MERGED"}:
         raise SystemExit(
             f"Cannot approve task {task_id}: required CI status is '{ci_status}' "
             f"(exact head {approved_sha[:8]} must have all required CI terminal success before approval). "
@@ -11910,6 +11993,7 @@ MUTATING_COMMANDS = {
     "retarget_branch": command_retarget_branch,
     "supersede": command_supersede,
     "approve": command_approve,
+    "pre_review": command_pre_review,
     "approve_continuation": command_approve_continuation,
     "archive_migrate": command_archive_migrate,
     "archive_recovery_apply": command_archive_recovery_apply,

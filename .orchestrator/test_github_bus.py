@@ -6345,9 +6345,8 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         }
         green = {
             "state": "OPEN",
-            "statusCheckRollup": [
-                {"__typename": "CheckRun", "name": "product", "status": "COMPLETED", "conclusion": "SUCCESS"},
-            ],
+            "headRefOid": self.APPROVED_HEAD,
+            "statusCheckRollup": self._green_required_checks(),
         }
 
         def eligible(*, task_overrides=None, drop=(), snapshot_overrides=None):
@@ -6381,6 +6380,10 @@ class MergeGroupReconciliationTests(unittest.TestCase):
 
         # The committed recovery for PR 756 reads exactly PR 756's checks.
         self.assertEqual(eligible(), (True, ["756"]))
+        with mock.patch.dict(green, headRefOid="a" * 40):
+            self.assertEqual(eligible(), (False, ["756"]))
+        with mock.patch.dict(green, statusCheckRollup=green["statusCheckRollup"][:1]):
+            self.assertEqual(eligible(), (False, ["756"]))
 
         refused = {
             "canonical task PR drifted to a green PR": {"task_overrides": {"pr_number": 757}},
@@ -6959,6 +6962,13 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         git("update-ref", "refs/remotes/origin/dev", "dev")
         return git("rev-parse", "HEAD")
 
+    @staticmethod
+    def _green_required_checks() -> list[dict]:
+        return [
+            {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}
+            for name in ("product", "orchestrator", "product-e2e-gate")
+        ]
+
     def _merged_pr(self, merge_commit: str, **overrides) -> dict:
         pr = {
             "number": 756,
@@ -6970,9 +6980,7 @@ class MergeGroupReconciliationTests(unittest.TestCase):
             "isDraft": False,
             "mergedAt": self.MERGED_AT,
             "mergeCommit": {"oid": merge_commit},
-            "statusCheckRollup": [
-                {"__typename": "CheckRun", "name": "product", "status": "COMPLETED", "conclusion": "SUCCESS"},
-            ],
+            "statusCheckRollup": self._green_required_checks(),
         }
         pr.update(overrides)
         return pr
