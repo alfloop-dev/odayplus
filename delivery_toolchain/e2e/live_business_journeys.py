@@ -105,7 +105,8 @@ DEFAULT_OUTPUT = ROOT / ".odp_data" / "live-e2e-gate" / "business-journeys-recei
 RUNNER_PATH = "delivery_toolchain/e2e/live_business_journeys.py"
 
 RECEIPT_KIND = "odp.live-business-journeys"
-RECEIPT_SCHEMA_VERSION = 2
+# v3 makes evidence class and runner identity required at the full gate.
+RECEIPT_SCHEMA_VERSION = 3
 EVIDENCE_LIVE = "LIVE"
 EVIDENCE_SIMULATED = "SIMULATED"
 EVIDENCE_CLASSES = (EVIDENCE_LIVE, EVIDENCE_SIMULATED)

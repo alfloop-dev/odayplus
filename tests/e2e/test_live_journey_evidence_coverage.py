@@ -34,6 +34,14 @@ def test_simulated_producer_success_cannot_be_upgraded_to_full_acceptance() -> N
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
 
 
+def test_old_receipt_schema_cannot_claim_the_new_evidence_contract() -> None:
+    receipt, _, _ = fixtures.run()
+    assert receipt["schema_version"] == 3
+    receipt["schema_version"] = 2
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journeys:schema"}
+
+
 @pytest.mark.parametrize("missing", ["evidence_class", "scope_class"])
 def test_missing_evidence_class_fails_closed_after_resealing(missing: str) -> None:
     receipt, _, _ = fixtures.run()
