@@ -448,14 +448,15 @@ def process_queue(
             continue
         record = queue_event_record(state, event_id)
         if record.get("status") == "manual_pending":
-            # A delivered inbox is not a started worker. Recheck its original
-            # lease without allowing a new launch or adopting another run.
-            run_id = record.get("run_id")
-            if run_id and any(
-                worker.get("status") == "running" and worker.get("run_id") == run_id
+            # The native holder predicate owns the complete retry/fallback
+            # lineage. A child may carry the original lease across a restart.
+            target = normalize_agent_id(str(event.get("target_agent") or event.get("agent_id") or ""))
+            if ((record.get("run_id") or record.get("lease_owner")) and target and any(
+                worker.get("status") == "running" and worker.get("run_id")
                 and worker.get("task_id") == event.get("task_id")
+                and normalize_agent_id(str(worker.get("logical_agent_id") or worker.get("agent_id") or "")) == target
                 for worker in queue_event_holders(state, event_id)
-            ):
+            ) and not stale_dispatch_skip_message(config, event, task_map)):
                 record["status"] = "started"
                 sync_dispatched_task_status(config, event)
                 changed = True
@@ -491,7 +492,7 @@ def process_queue(
                 record["lease_acquired_at"] = record.get("lease_acquired_at") or active_worker.get("lease_acquired_at") or utc_now()
                 record["lease_expires_at"] = active_worker.get("lease_expires_at") or queue_lease_expiry(config)
                 record["processed_at"] = record.get("processed_at") or utc_now()
-                if desired_status == "started":
+                if desired_status == "started" and not stale_dispatch_skip_message(config, event, task_map):
                     sync_dispatched_task_status(config, event)
                 changed = True
             continue

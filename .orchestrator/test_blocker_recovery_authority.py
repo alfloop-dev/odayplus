@@ -483,10 +483,12 @@ def test_parallel_human_blocker_is_never_resolved_or_dispatched(board, insertion
 
 @pytest.mark.parametrize("name,expected", [
     ("Vega42", True), ("vega-east", True), ("Codex999", False),
+    ("Vega_East", True), ("Codex-999", False), ("Codex_999", False),
     ("Vega43", False), ("Vega42 dataset", False), ("Vega42 approval", False),
 ])
 def test_only_registered_routing_identity_can_recover(board, name, expected):
     config, status, path = board
+    config["agents"]["vega_east"] = {"id": "vega_east", "display_name": "Vega_East", "provider": "codex"}
     config["agents"]["vega-east"] = {"id": "vega-east", "display_name": "Vega42", "provider": "codex"}
     status["blockers"] = [hard_blocker(message=f"{name} provider quota failure")]
     ordinary_note(status, path, "provider handoff stale")
@@ -495,3 +497,15 @@ def test_only_registered_routing_identity_can_recover(board, name, expected):
     latest = json.loads(path.read_text())
     assert latest["tasks"][0]["status"] == ("todo" if expected else "blocked")
     assert len(events) == int(expected)
+
+@pytest.mark.parametrize("source", ["blocker", "task"])
+def test_unknown_wait_is_not_masked_before_recovery(board, source):
+    config, status, path = board
+    status["blockers"] = [hard_blocker(message="provider quota failure")]
+    record = status["blockers"][0] if source == "blocker" else status["tasks"][0]
+    record["waiting_for"] = "Vega43"
+    ordinary_note(status, path, "provider handoff stale")
+    with dispatch_boundary(config) as (events, audit, launch):
+        dispatch(config)
+    assert json.loads(path.read_text())["tasks"][0]["status"] == "blocked"
+    assert not events

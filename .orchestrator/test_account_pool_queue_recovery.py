@@ -52,10 +52,11 @@ def fixture():
     return config, state
 
 
-@pytest.mark.parametrize("scenario", ["zero_sibling", "admitted_canary", "independent_auth", "occupied_canary", "manual_delivery"])
+@pytest.mark.parametrize("scenario", ["zero_sibling", "admitted_canary", "independent_auth", "occupied_canary", "manual_delivery", "retry_delivery"])
 def test_shared_canary_actual_process_queue_launch(scenario):
     config, state = fixture()
-    manual = scenario == "manual_delivery"
+    retry = scenario == "retry_delivery"
+    manual = retry or scenario == "manual_delivery"
     if manual:
         scenario = "independent_auth"
     target = "codex" if scenario in {"admitted_canary", "occupied_canary"} else "codex2"
@@ -79,7 +80,7 @@ def test_shared_canary_actual_process_queue_launch(scenario):
         mock.patch.object(supervisor, "task_index_from_status", return_value={}),
         mock.patch.object(supervisor, "load_event_queue", return_value=[event]),
         mock.patch.object(supervisor, "queue_event_is_orphaned", return_value=False),
-        mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value=None),
+        mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value=None) as stale,
         mock.patch.object(supervisor, "build_request", return_value=request),
         mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
         mock.patch.object(supervisor, "sync_dispatched_task_status") as sync,
@@ -104,7 +105,24 @@ def test_shared_canary_actual_process_queue_launch(scenario):
             worker.update(run_id="fixture-launch", status="waiting_approval")
             supervisor.process_queue(config, state, {})
             sync.assert_not_called()
-            worker.update(status="running")
+            if retry:
+                from runtime_state import _rebuild_queue_records
+                worker.update(status="fallback", fallback_run_id="next")
+                state["workers"]["next"] = worker = dict(
+                    worker, status="running", run_id="next", parent_run_id="fixture-launch",
+                    fallback_run_id=None,
+                )
+                _rebuild_queue_records(state, [event])
+                record = state["queue"]["events"]["fixture-event"]
+                assert record["status"] == "manual_pending"
+            worker.update(status="running", logical_agent_id="other")
+            supervisor.process_queue(config, state, {})
+            sync.assert_not_called()
+            worker.update(logical_agent_id=target)
+            stale.return_value = "stale"
+            supervisor.process_queue(config, state, {})
+            sync.assert_not_called()
+            stale.return_value = None
             supervisor.process_queue(config, state, {})
             supervisor.process_queue(config, state, {})
             sync.assert_called_once_with(config, event)

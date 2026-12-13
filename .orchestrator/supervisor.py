@@ -4361,6 +4361,7 @@ def _strip_explicit_code_reference_clauses(context: str) -> str:
 
 def blocked_task_prose_context(
     task: dict[str, Any], *, canonical_gate_prose: bool = False,
+    routing_identities: set[str] | None = None,
 ) -> str:
     """Return prose without task/dependency identifiers and code references.
 
@@ -4446,6 +4447,14 @@ def blocked_task_prose_context(
             flags=re.IGNORECASE,
         )
         context = re.sub(r"\b[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]+\b", " ", context)
+
+    # Consume registered identities before splitting gate labels. Never
+    # accept fragments of an unknown id (e.g. a name plus a numbered suffix).
+    for name in sorted(routing_identities or (), key=len, reverse=True):
+        context = re.sub(
+            r"(?<![\w./~+\-])" + re.escape(name) + r"(?=$|[.,;:!?](?:\s|$)|[^\w./~+\-])",
+            " ", context,
+        )
 
     # 4. Strip snake_case identifiers containing underscore. In canonical
     # blocker prose a snake_case label (pending_human) may be the gate itself;
@@ -4742,7 +4751,11 @@ def _recovery_identities(config: dict[str, Any]) -> set[str]:
             if isinstance(value, str) and value.strip() and not is_human_gate_agent(value):
                 names.add(value.strip().casefold())
     names.update(str(name).casefold() for name in (config.get("providers") or {}) if name)
-    return names
+    return {
+        name for name in names
+        if not _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE.search(name.replace("_", " "))
+        and not any(marker in name.replace("_", " ") for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS)
+    }
 
 
 _BLOCKER_RECOVERY_ALLOWED_TOKENS = {
@@ -4805,14 +4818,11 @@ _BLOCKER_RECOVERY_DEPENDENCY_PROSE_RE = re.compile(
 )
 
 
-def _prose_tokens_all_allowed(text: str, identities: set[str]) -> bool:
+def _prose_tokens_all_allowed(text: str) -> bool:
     if not text or not text.strip():
         return True
     if _CANONICAL_ARTIFACT_RE.search(text):
         return False
-    # Match configured multi-part names as a unit, not as independent words.
-    for name in sorted(identities, key=len, reverse=True):
-        text = re.sub(r"(?<![\w./~+\-])" + re.escape(name) + r"(?![\w./~+\-])", " ", text)
     chunks = re.split(
         r"[ ,;.:\-_\/&|+*~^@#$%=\(\)\[\]{}<>\"\'\`!?\s；，。：（）【】！？、—·“”‘’→]+",
         text.casefold(),
@@ -4820,13 +4830,13 @@ def _prose_tokens_all_allowed(text: str, identities: set[str]) -> bool:
     for chunk in chunks:
         if not chunk:
             continue
-        if chunk in _BLOCKER_RECOVERY_ALLOWED_TOKENS or chunk in identities or chunk.isdigit():
+        if chunk in _BLOCKER_RECOVERY_ALLOWED_TOKENS or chunk.isdigit():
             continue
         return False
     return True
 
 
-def _is_recoverable_routing_prose(prose: str, identities: set[str]) -> bool:
+def _is_recoverable_routing_prose(prose: str) -> bool:
     if not prose or not prose.strip():
         return False
     if any(marker in prose for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS):
@@ -4837,7 +4847,7 @@ def _is_recoverable_routing_prose(prose: str, identities: set[str]) -> bool:
         return False
     if not any(marker in prose for marker in _BLOCKER_RECOVERY_ROUTING_MARKERS):
         return False
-    return _prose_tokens_all_allowed(prose, identities)
+    return _prose_tokens_all_allowed(prose)
 
 
 def blocked_task_auto_recovery_eligible(
@@ -4885,6 +4895,8 @@ def blocked_task_auto_recovery_eligible(
         return False
     declared_dependencies = [str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()]
     identities = _recovery_identities(config)
+    if task.get("waiting_for") and str(task["waiting_for"]).strip().casefold() not in identities:
+        return False
     done_statuses = {
         str(value).lower()
         for value in ready_dispatch_settings(config).get("dependency_done_statuses", ["done"])
@@ -4895,7 +4907,7 @@ def blocked_task_auto_recovery_eligible(
     context = blocked_task_prose_context({
         **task,
         "next": f"{task.get('next') or ''} {task.get('blocked_reason') or ''}",
-    }, canonical_gate_prose=True)
+    }, canonical_gate_prose=True, routing_identities=identities)
     if any(marker in context for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS) or _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE.search(context):
         return False
     for blocker in blockers:
@@ -4907,6 +4919,7 @@ def blocked_task_auto_recovery_eligible(
             return False
         if (
             is_human_gate_agent(blocker.get("waiting_for"))
+            or (blocker.get("waiting_for") and str(blocker["waiting_for"]).strip().casefold() not in identities)
             or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker)
             or str(blocker.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
         ):
@@ -4918,7 +4931,7 @@ def blocked_task_auto_recovery_eligible(
             "id": task.get("id"),
             "depends_on": declared_dependencies,
             "next": " ".join(str(blocker.get(key) or "") for key in ("kind", "message", "reason")),
-        }, canonical_gate_prose=True)
+        }, canonical_gate_prose=True, routing_identities=identities)
         # `kind` is structured classification, not a code identifier. Do not
         # strip e.g. external_data / human_gate as snake_case prose noise.
         blocker_kind = str(blocker.get("kind") or "").strip().casefold().replace("_", " ")
@@ -4942,20 +4955,20 @@ def blocked_task_auto_recovery_eligible(
             # A dependency-only blocker need not contain a routing marker.
             # Hard gates were rejected above; unknown residuals still fail
             # closed, including non-ASCII requirements and unmasked IDs.
-            if residual and not _prose_tokens_all_allowed(residual, identities):
+            if residual and not _prose_tokens_all_allowed(residual):
                 return False
         else:
-            if not _is_recoverable_routing_prose(blocker_context, identities):
+            if not _is_recoverable_routing_prose(blocker_context):
                 return False
     if dependency_gate_released:
         context_after_dep = _BLOCKER_RECOVERY_DEPENDENCY_PROSE_RE.sub(" ", context)
         if _CANONICAL_ARTIFACT_RE.search(context_after_dep):
             return False
         residual_context = re.sub(r"[ ,;.:\-_/&|]+", " ", context_after_dep).strip()
-        if residual_context and not _prose_tokens_all_allowed(residual_context, identities):
+        if residual_context and not _prose_tokens_all_allowed(residual_context):
             return False
         return True
-    return bool(context) and _is_recoverable_routing_prose(context, identities)
+    return bool(context) and _is_recoverable_routing_prose(context)
 
 
 def normalize_mainline_task_assignment(
