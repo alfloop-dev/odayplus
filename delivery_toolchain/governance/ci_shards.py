@@ -59,6 +59,10 @@ class Receipt:
         self.collections.add(tuple(node.workeroutput.get("partition", ())))
 
     def pytest_runtest_logreport(self, report):
+        # Subtests share the parent nodeid and their time is already part of its call.
+        # pytest still propagates their failures through the session exit status.
+        if isinstance(report, getattr(pytest, "SubtestReport", ())):
+            return
         self.seconds[report.nodeid.split("::", 1)[0]] += report.duration
         if report.when == "call" or (report.when == "setup" and report.skipped):
             self.executed.append(fingerprint(report.nodeid))
