@@ -2576,6 +2576,12 @@ def test_single_pre_review_then_green_final_review() -> None:
         eligible = supervisor.is_task_review_dispatch_eligible
         assert eligible(cfg, task, "Codex")
         assert not eligible(cfg, task, "Claude")
+        for guard in (
+            {"review_gate_refresh_pending": True},
+            {"review_gate_revocations": [{"sha": head}]},
+            {"last_approved_head": head},
+        ):
+            assert not eligible(cfg, {**task, **guard}, "Codex")
         first = supervisor.build_dispatch_event(task, "Codex", REASON_REVIEW_READY, tasks)
         task["pre_review"] = {"binding": api.pre_review_binding(task), "at": "now", "message": "checked"}
         assert not eligible(cfg, task, "Codex")

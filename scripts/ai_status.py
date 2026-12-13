@@ -9515,6 +9515,11 @@ def pre_review_binding(task: dict[str, Any]) -> dict[str, Any] | None:
     if (not isinstance(sub, dict) or sub.get("merged_at") or sub.get("merge_commit")
             or task.get("approved_head") or task.get("merge_route") or task.get("status") != "review"):
         return None
+    # A queue failure can revoke the earlier signature even when a legacy
+    # record has no merge_route. Recovery must wait for fresh, green CI.
+    if (task.get("review_gate_refresh_pending") or task.get("review_gate_revocations")
+            or task.get("last_approved_head") == sub.get("remote_sha")):
+        return None
     binding = {key: sub.get(key) for key in ("remote_sha", "pr_number", "verified_at")}
     binding.update(owner=task.get("owner"), reviewer=task.get("reviewer"))
     return binding if all(binding.values()) else None
