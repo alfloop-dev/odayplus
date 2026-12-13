@@ -198,26 +198,33 @@ class MarketDataValidationError(MarketDataFacadeError, ValueError):
         super().__init__(message, code="market_data_validation_error", details=details)
 
 
+def _add_tenant_value(value: Any, tenants: set[str]) -> None:
+    if value is not None:
+        cleaned = str(value).strip()
+        if cleaned:
+            tenants.add(cleaned)
+
+
+def _collect_mapping_tenants(mapping: Mapping[str, Any], tenants: set[str]) -> None:
+    _add_tenant_value(mapping.get("tenant_id"), tenants)
+    _add_tenant_value(mapping.get("tenantId"), tenants)
+
+
 def _collect_item_tenants(item: Any, tenants: set[str]) -> None:
+    if item is None:
+        return
     if isinstance(item, Mapping):
-        raw_tenant = item.get("tenant_id") or item.get("tenantId")
-        if raw_tenant is not None and str(raw_tenant).strip():
-            tenants.add(str(raw_tenant).strip())
+        _collect_mapping_tenants(item, tenants)
         meta = item.get("metadata")
         if isinstance(meta, Mapping):
-            meta_tenant = meta.get("tenant_id") or meta.get("tenantId")
-            if meta_tenant is not None and str(meta_tenant).strip():
-                tenants.add(str(meta_tenant).strip())
+            _collect_mapping_tenants(meta, tenants)
         return
 
-    raw_tenant = getattr(item, "tenant_id", None)
-    if raw_tenant is not None and str(raw_tenant).strip():
-        tenants.add(str(raw_tenant).strip())
+    _add_tenant_value(getattr(item, "tenant_id", None), tenants)
+    _add_tenant_value(getattr(item, "tenantId", None), tenants)
     meta = getattr(item, "metadata", None)
     if isinstance(meta, Mapping):
-        meta_tenant = meta.get("tenant_id") or meta.get("tenantId")
-        if meta_tenant is not None and str(meta_tenant).strip():
-            tenants.add(str(meta_tenant).strip())
+        _collect_mapping_tenants(meta, tenants)
 
 
 def _extract_envelope_tenants(envelope: Any) -> set[str]:
@@ -226,11 +233,45 @@ def _extract_envelope_tenants(envelope: Any) -> set[str]:
         return set()
     tenants: set[str] = set()
     _collect_item_tenants(envelope, tenants)
-    for attr in ("properties", "listing_observations", "contexts", "cells", "profiles"):
+
+    coverage = (
+        envelope.get("coverage")
+        if isinstance(envelope, Mapping)
+        else getattr(envelope, "coverage", None)
+    )
+    if coverage is not None:
+        _collect_item_tenants(coverage, tenants)
+
+    for attr in (
+        "properties",
+        "listing_observations",
+        "status_histories",
+        "contexts",
+        "cells",
+        "zones",
+        "profiles",
+    ):
         items = envelope.get(attr) if isinstance(envelope, Mapping) else getattr(envelope, attr, None)
         if isinstance(items, (list, tuple)):
             for item in items:
                 _collect_item_tenants(item, tenants)
+                if attr == "contexts":
+                    identity = (
+                        item.get("identity")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "identity", None)
+                    )
+                    if identity is not None:
+                        _collect_item_tenants(identity, tenants)
+                elif attr == "status_histories":
+                    transitions = (
+                        item.get("transitions")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "transitions", None)
+                    )
+                    if isinstance(transitions, (list, tuple)):
+                        for transition in transitions:
+                            _collect_item_tenants(transition, tenants)
     return tenants
 
 
@@ -599,8 +640,7 @@ class MarketDataFacade:
         clean_requested = str(requested_tenant_id).strip() if requested_tenant_id else ""
 
         if (
-            not is_foundation
-            and clean_requested
+            clean_requested
             and clean_envelope_tenant
             and clean_envelope_tenant != clean_requested
         ):
@@ -695,6 +735,15 @@ class MarketDataFacade:
                 principal=principal,
                 classification=classification,
                 decision=decision,
+            )
+        else:
+            self._record_audit(
+                resource_type,
+                resource_id,
+                tenant_id=None,
+                principal=principal,
+                classification=classification,
+                decision=Decision.allow("authorized"),
             )
 
     # -----------------------------------------------------------------------
@@ -1279,20 +1328,29 @@ class MarketDataFacade:
         store_id: str,
         date_key: str,
         *,
+        tenant_id: str | None = None,
         principal: Principal | None = None,
+        waiver: TenantAccessWaiver | str | None = None,
     ) -> StoreDayCoverage:
         """Authorized read of StoreDayCoverage."""
         resource_id = f"{store_id}:{date_key}"
         self._authorize_read(
             "store_coverage",
             resource_id,
+            tenant_id=tenant_id,
             principal=principal,
+            waiver=waiver,
             record_allow_audit=False,
         )
         try:
             cov = self._client.get_store_day_coverage(store_id, date_key)
-            self._record_foundation_allow_audit(
-                "store_coverage", resource_id, principal=principal
+            self._verify_envelope_and_audit(
+                "store_coverage",
+                resource_id,
+                cov,
+                requested_tenant_id=tenant_id,
+                principal=principal,
+                waiver=waiver,
             )
             return cov
         except DataPlatformDocumentNotFoundError as err:

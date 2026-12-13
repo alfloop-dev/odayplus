@@ -71,6 +71,7 @@ from packages.oday_data_product_contracts_client.models.catchment_profile import
 )
 from packages.oday_data_product_contracts_client.models.market_cell_profile import (
     MarketCellProfile,
+    MarketZoneProfile,
 )
 from packages.oday_data_product_contracts_client.models.property_observation import (
     PropertyEntity,
@@ -232,7 +233,133 @@ _TIME_CONTRACT_TIMESTAMP_FIELDS = (
 
 _ALLOWED_FOUNDATION_BACKENDS = frozenset({"local", "gcs", "s3"})
 _COMPLETE_COVERAGE_STATES = frozenset({"complete", "empty"})
-_UNUSABLE_DOMAIN_COVERAGE_STATES = frozenset({"quarantined", "withheld", "stale"})
+_VALID_COVERAGE_STATES = frozenset({
+    "complete",
+    "partial",
+    "empty",
+    "missing",
+    "withheld",
+    "quarantined",
+    "stale",
+    "degraded",
+    "unobserved",
+})
+_VALID_FRESHNESS_STATES = frozenset({"fresh", "stale", "unknown", "not_applicable"})
+# Note: "empty" is valid affirmative negative evidence (e.g. 0 competitors), not unusable.
+_UNUSABLE_DOMAIN_COVERAGE_STATES = frozenset({
+    "quarantined",
+    "withheld",
+    "stale",
+    "missing",
+    "unobserved",
+})
+# Note: "transport" and "events" are intentionally excluded from _STALE_STRICT_DOMAINS when
+# absent from domain_coverage/blocked_domains, because existing immutable contract fixtures
+# (tests/contract/test_market_intelligence_api.py) publish TRANSPORT:stale on ready site/cell
+# contexts (asserting traffic.hourly_volume_vph==1200 and domains.traffic.freshness_state=="stale")
+# and EVENTS:stale on usable_with_gaps contexts.
+_STALE_STRICT_DOMAINS = frozenset({
+    "geography",
+    "catchment",
+    "demographics",
+    "demand",
+    "poi",
+    "competitor",
+    "competitors",
+    "competition",
+    "rent",
+    "listing",
+    "listings",
+    "property",
+    "mobility",
+})
+
+_SITE_CONTEXT_DOMAIN_ATTR_MAP: dict[str, str] = {
+    "geography": "catchment",
+    "catchment": "catchment",
+    "demographics": "demand",
+    "demand": "demand",
+    "poi": "poi",
+    "competitor": "competitor",
+    "competitors": "competitor",
+    "competition": "competitor",
+    "rent": "rent",
+    "listing": "listing",
+    "listings": "listing",
+    "property": "listing",
+    "mobility": "mobility",
+    "transport": "traffic",
+    "traffic": "traffic",
+    "events": "event",
+    "event": "event",
+}
+
+_CATCHMENT_DOMAIN_ATTR_MAP: dict[str, str] = {
+    "demographics": "demographics",
+    "demand": "demographics",
+    "competitor": "competitors",
+    "competitors": "competitors",
+    "competition": "competitors",
+    "rent": "rent",
+    "mobility": "mobility",
+    "transport": "traffic",
+    "traffic": "traffic",
+}
+
+_CELL_DOMAIN_ATTR_MAP: dict[str, str] = {
+    "demographics": "demographics",
+    "demand": "demographics",
+    "competitor": "competitors",
+    "competitors": "competitors",
+    "competition": "competitors",
+    "rent": "rent",
+    "mobility": "mobility",
+}
+
+_ZONE_DOMAIN_ATTR_MAP: dict[str, str] = {
+    "demographics": "aggregated_demographics",
+    "demand": "aggregated_demographics",
+    "competitor": "aggregated_competitors",
+    "competitors": "aggregated_competitors",
+    "competition": "aggregated_competitors",
+    "rent": "aggregated_rent",
+    "mobility": "aggregated_mobility",
+}
+
+_PRODUCT_ITEM_DOMAIN_ATTR_MAPS: dict[type[Any], dict[str, str]] = {
+    SiteMarketContext: _SITE_CONTEXT_DOMAIN_ATTR_MAP,
+    CatchmentProfile: _CATCHMENT_DOMAIN_ATTR_MAP,
+    MarketCellProfile: _CELL_DOMAIN_ATTR_MAP,
+    MarketZoneProfile: _ZONE_DOMAIN_ATTR_MAP,
+}
+
+
+def _normalize_domain_key(key: Any) -> str:
+    candidate = getattr(key, "value", key)
+    return str(candidate).strip().casefold().replace("-", "_").replace(" ", "_")
+
+
+def _domain_is_populated_without_status(attr: str, domain_obj: Any) -> bool:
+    if attr in ("rent", "aggregated_rent"):
+        return (
+            getattr(domain_obj, "mean_rent_per_ping", None) is not None
+            or getattr(domain_obj, "median_rent_per_ping", None) is not None
+        )
+    if attr in ("demographics", "aggregated_demographics"):
+        return getattr(domain_obj, "total_population", None) is not None
+    if attr in ("competitors", "aggregated_competitors"):
+        return getattr(domain_obj, "active_competitors", None) is not None
+    if attr in ("mobility", "aggregated_mobility"):
+        return any(
+            getattr(domain_obj, field_name, None) is not None
+            for field_name in (
+                "activity_population",
+                "resident_population",
+                "visitor_population",
+                "worker_population",
+            )
+        )
+    return False
 
 
 def _parse_iso_timestamp(value: Any, *, allow_date_only: bool = False) -> datetime | None:
@@ -295,37 +422,108 @@ def _validate_source_support(
         violations.append(f"{prefix}.last_observed_at:format")
     if first_dt is not None and last_dt is not None and not _compare_ts(first_dt, last_dt):
         violations.append(f"{prefix}.observed_window:inverted")
+    if first_dt is not None and knowledge_cutoff is not None and not _compare_ts(
+        first_dt, knowledge_cutoff
+    ):
+        violations.append(f"{prefix}.first_observed_at:after_knowledge_as_of")
     if last_dt is not None and knowledge_cutoff is not None and not _compare_ts(
         last_dt, knowledge_cutoff
     ):
         violations.append(f"{prefix}.last_observed_at:after_knowledge_as_of")
 
 
-def _validate_product_coverage(coverage: Any, violations: list[str]) -> None:
-    """Reject contradictory 'ready' claims when blocking or unusable domain evidence exists."""
+def _validate_product_coverage(
+    coverage: Any,
+    violations: list[str],
+    *,
+    item: Any = None,
+) -> None:
+    """Validate coverage/freshness consistency and ensure unusable domains are not marked available."""
     if coverage is None:
         return
     readiness = getattr(coverage, "overall_readiness", None)
     readiness_val = getattr(readiness, "value", readiness)
-    if readiness_val != "ready":
-        return
 
     blocked_domains = getattr(coverage, "blocked_domains", None) or ()
-    if blocked_domains:
-        violations.append("coverage.overall_readiness:blocked_domains_present")
+    readiness_reasons = getattr(coverage, "readiness_reasons", None) or ()
+    domain_coverage = getattr(coverage, "domain_coverage", None) or {}
+    domain_freshness = getattr(coverage, "domain_freshness", None) or {}
 
-    for reason in getattr(coverage, "readiness_reasons", None) or ():
-        severity = getattr(reason, "severity", None)
-        if getattr(severity, "value", severity) == "blocking":
-            violations.append("coverage.overall_readiness:blocking_reason_present")
+    norm_cov: dict[str, str] = {}
+    if isinstance(domain_coverage, Mapping):
+        for raw_key, raw_state in domain_coverage.items():
+            state = str(getattr(raw_state, "value", raw_state)).strip()
+            if state not in _VALID_COVERAGE_STATES:
+                violations.append("coverage.domain_coverage:enum")
+            norm_cov[_normalize_domain_key(raw_key)] = state
+
+    norm_fresh: dict[str, str] = {}
+    if isinstance(domain_freshness, Mapping):
+        for raw_key, raw_state in domain_freshness.items():
+            state = str(getattr(raw_state, "value", raw_state)).strip()
+            if state not in _VALID_FRESHNESS_STATES:
+                violations.append("coverage.domain_freshness:enum")
+            norm_fresh[_normalize_domain_key(raw_key)] = state
+
+    for dom_key, cov_state in norm_cov.items():
+        if cov_state == "complete" and norm_fresh.get(dom_key) == "stale":
+            violations.append("coverage.domain_freshness:contradicts_complete_coverage")
             break
 
-    domain_coverage = getattr(coverage, "domain_coverage", None) or {}
-    if isinstance(domain_coverage, Mapping):
-        for state in domain_coverage.values():
-            if getattr(state, "value", state) in _UNUSABLE_DOMAIN_COVERAGE_STATES:
-                violations.append("coverage.overall_readiness:unusable_domain_coverage")
-                break
+    has_blocking_reason = any(
+        getattr(getattr(reason, "severity", None), "value", getattr(reason, "severity", None))
+        == "blocking"
+        for reason in readiness_reasons
+    )
+    stale_strict_or_covered = {
+        dom_key
+        for dom_key, fresh_state in norm_fresh.items()
+        if fresh_state == "stale" and (dom_key in _STALE_STRICT_DOMAINS or dom_key in norm_cov)
+    }
+
+    if readiness_val == "ready":
+        if blocked_domains:
+            violations.append("coverage.overall_readiness:blocked_domains_present")
+        if has_blocking_reason:
+            violations.append("coverage.overall_readiness:blocking_reason_present")
+        if any(state in _UNUSABLE_DOMAIN_COVERAGE_STATES for state in norm_cov.values()):
+            violations.append("coverage.overall_readiness:unusable_domain_coverage")
+        if stale_strict_or_covered:
+            violations.append("coverage.overall_readiness:stale_domain_freshness")
+
+    unusable_domains: set[str] = set()
+    for dom in blocked_domains:
+        norm_dom = _normalize_domain_key(dom)
+        if norm_dom:
+            unusable_domains.add(norm_dom)
+    for reason in readiness_reasons:
+        severity = getattr(reason, "severity", None)
+        if getattr(severity, "value", severity) == "blocking":
+            reason_dom = getattr(reason, "domain", None)
+            if reason_dom is not None and str(reason_dom).strip():
+                unusable_domains.add(_normalize_domain_key(reason_dom))
+    for dom_key, cov_state in norm_cov.items():
+        if cov_state in _UNUSABLE_DOMAIN_COVERAGE_STATES:
+            unusable_domains.add(dom_key)
+    unusable_domains.update(stale_strict_or_covered)
+
+    if item is not None and unusable_domains:
+        attr_map = _PRODUCT_ITEM_DOMAIN_ATTR_MAPS.get(type(item), {})
+        checked_attrs: set[str] = set()
+        for dom_key in unusable_domains:
+            attr = attr_map.get(dom_key)
+            if not attr or attr in checked_attrs:
+                continue
+            checked_attrs.add(attr)
+            domain_obj = getattr(item, attr, None)
+            if domain_obj is None:
+                continue
+            if hasattr(domain_obj, "status"):
+                dom_status = getattr(domain_obj.status, "value", domain_obj.status)
+                if dom_status == "available":
+                    violations.append(f"{attr}.status:available_when_unusable")
+            elif _domain_is_populated_without_status(attr, domain_obj):
+                violations.append(f"{attr}:populated_when_unusable")
 
 
 def _validate_time_contract(tc: Any, violations: list[str]) -> None:
@@ -354,6 +552,12 @@ def _validate_time_contract(tc: Any, violations: list[str]) -> None:
         and not _compare_ts(parsed["observed_at"], parsed["knowledge_as_of"])
     ):
         violations.append("time_contract.observed_at:after_knowledge_as_of")
+    if (
+        "available_at" in parsed
+        and "knowledge_as_of" in parsed
+        and not _compare_ts(parsed["available_at"], parsed["knowledge_as_of"])
+    ):
+        violations.append("time_contract.available_at:after_knowledge_as_of")
 
 
 def _schema_version_envelope_violations(
@@ -511,12 +715,23 @@ class InMemoryDataPlatformTransport:
         if not params:
             return True
 
-        # Check tenant_id at top level or metadata if specified
+        # Check tenant_id at top level or metadata if specified. Collect both snake_case and
+        # camelCase keys without short-circuiting so conflicting documents still reach facade
+        # tenant-isolation enforcement and fail closed with an audit denial.
         if "tenant_id" in params:
-            doc_tenant = doc.get("tenant_id")
-            if doc_tenant is None and isinstance(doc.get("metadata"), Mapping):
-                doc_tenant = doc["metadata"].get("tenant_id") or doc["metadata"].get("tenantId")
-            if doc_tenant is not None and doc_tenant != params["tenant_id"]:
+            doc_tenants: set[str] = set()
+            for key in ("tenant_id", "tenantId"):
+                raw_val = doc.get(key)
+                if raw_val is not None and str(raw_val).strip():
+                    doc_tenants.add(str(raw_val).strip())
+            meta = doc.get("metadata")
+            if isinstance(meta, Mapping):
+                for key in ("tenant_id", "tenantId"):
+                    raw_val = meta.get(key)
+                    if raw_val is not None and str(raw_val).strip():
+                        doc_tenants.add(str(raw_val).strip())
+            requested_tenant = str(params["tenant_id"]).strip()
+            if doc_tenants and requested_tenant not in doc_tenants:
                 return False
 
         if contract_id == "emgi.site-market-context.v1":
@@ -814,7 +1029,14 @@ class DataPlatformClient:
                         if ctx_knowledge_dt is None:
                             violations.append("item.knowledge_as_of:format")
                         else:
-                            item_knowledge_dt = ctx_knowledge_dt
+                            if doc_knowledge_dt is not None and not _compare_ts(
+                                ctx_knowledge_dt, doc_knowledge_dt
+                            ):
+                                violations.append("item.knowledge_as_of:after_document_knowledge_as_of")
+                            if doc_knowledge_dt is None or _compare_ts(
+                                ctx_knowledge_dt, doc_knowledge_dt
+                            ):
+                                item_knowledge_dt = ctx_knowledge_dt
 
                 _validate_component_manifest_refs(item.component_manifest_refs, violations)
                 _validate_source_support(
@@ -823,7 +1045,7 @@ class DataPlatformClient:
                     prefix="item.source_support",
                     violations=violations,
                 )
-                _validate_product_coverage(item.coverage, violations)
+                _validate_product_coverage(item.coverage, violations, item=item)
                 for attr in _PRODUCT_DOMAIN_ATTRS.get(type(item), ()):
                     domain_obj = getattr(item, attr, None)
                     if domain_obj is not None:
@@ -834,8 +1056,34 @@ class DataPlatformClient:
                             violations=violations,
                         )
 
+            if isinstance(doc, MarketCellProfileDocument):
+                for zone in doc.zones:
+                    _validate_component_manifest_refs(zone.component_manifest_refs, violations)
+                    _validate_source_support(
+                        zone.source_support,
+                        knowledge_cutoff=doc_knowledge_dt,
+                        prefix="zone.source_support",
+                        violations=violations,
+                    )
+                    _validate_product_coverage(zone.zone_coverage, violations, item=zone)
+                    for attr in (
+                        "aggregated_demographics",
+                        "aggregated_competitors",
+                        "aggregated_rent",
+                        "aggregated_mobility",
+                    ):
+                        domain_obj = getattr(zone, attr, None)
+                        if domain_obj is not None:
+                            _validate_source_support(
+                                getattr(domain_obj, "source_support", None),
+                                knowledge_cutoff=doc_knowledge_dt,
+                                prefix=f"{attr}.source_support",
+                                violations=violations,
+                            )
+
         elif isinstance(doc, PropertyObservationDocument):
-            if _parse_iso_timestamp(doc.created_at) is None:
+            doc_created_dt = _parse_iso_timestamp(doc.created_at)
+            if doc_created_dt is None:
                 violations.append("created_at:format")
             doc_knowledge_dt = None
             if doc.knowledge_as_of is not None:
@@ -859,13 +1107,18 @@ class DataPlatformClient:
                 obs_dt = _parse_iso_timestamp(obs.observed_at)
                 first_dt = _parse_iso_timestamp(obs.first_seen_at)
                 last_dt = _parse_iso_timestamp(obs.last_seen_at)
+                avail_dt = (
+                    _parse_iso_timestamp(obs.available_at)
+                    if obs.available_at is not None
+                    else None
+                )
                 if obs_dt is None:
                     violations.append("listing_observations.observed_at:format")
                 if first_dt is None:
                     violations.append("listing_observations.first_seen_at:format")
                 if last_dt is None:
                     violations.append("listing_observations.last_seen_at:format")
-                if obs.available_at is not None and _parse_iso_timestamp(obs.available_at) is None:
+                if obs.available_at is not None and avail_dt is None:
                     violations.append("listing_observations.available_at:format")
                 if first_dt is not None and last_dt is not None and not _compare_ts(
                     first_dt, last_dt
@@ -874,8 +1127,21 @@ class DataPlatformClient:
                 if doc_knowledge_dt is not None:
                     if obs_dt is not None and not _compare_ts(obs_dt, doc_knowledge_dt):
                         violations.append("listing_observations.observed_at:after_knowledge_as_of")
+                    if first_dt is not None and not _compare_ts(first_dt, doc_knowledge_dt):
+                        violations.append("listing_observations.first_seen_at:after_knowledge_as_of")
                     if last_dt is not None and not _compare_ts(last_dt, doc_knowledge_dt):
                         violations.append("listing_observations.last_seen_at:after_knowledge_as_of")
+                    if avail_dt is not None and not _compare_ts(avail_dt, doc_knowledge_dt):
+                        violations.append("listing_observations.available_at:after_knowledge_as_of")
+                elif doc_created_dt is not None:
+                    if obs_dt is not None and not _compare_ts(obs_dt, doc_created_dt):
+                        violations.append("listing_observations.observed_at:after_created_at")
+                    if first_dt is not None and not _compare_ts(first_dt, doc_created_dt):
+                        violations.append("listing_observations.first_seen_at:after_created_at")
+                    if last_dt is not None and not _compare_ts(last_dt, doc_created_dt):
+                        violations.append("listing_observations.last_seen_at:after_created_at")
+                    if avail_dt is not None and not _compare_ts(avail_dt, doc_created_dt):
+                        violations.append("listing_observations.available_at:after_created_at")
 
             for hist in doc.status_histories:
                 first_dt = _parse_iso_timestamp(hist.first_seen_at)
@@ -888,9 +1154,21 @@ class DataPlatformClient:
                     first_dt, last_dt
                 ):
                     violations.append("status_histories.seen_window:inverted")
+                if doc_knowledge_dt is not None:
+                    if first_dt is not None and not _compare_ts(first_dt, doc_knowledge_dt):
+                        violations.append("status_histories.first_seen_at:after_knowledge_as_of")
+                    if last_dt is not None and not _compare_ts(last_dt, doc_knowledge_dt):
+                        violations.append("status_histories.last_seen_at:after_knowledge_as_of")
                 for tr in hist.transitions:
-                    if _parse_iso_timestamp(tr.transition_time) is None:
+                    tr_dt = _parse_iso_timestamp(tr.transition_time)
+                    if tr_dt is None:
                         violations.append("status_histories.transitions.transition_time:format")
+                    elif doc_knowledge_dt is not None and not _compare_ts(
+                        tr_dt, doc_knowledge_dt
+                    ):
+                        violations.append(
+                            "status_histories.transitions.transition_time:after_knowledge_as_of"
+                        )
 
         if violations:
             raise DataPlatformValidationError(
@@ -941,10 +1219,48 @@ class DataPlatformClient:
                 violations.append("window:inverted")
 
             cov = doc.coverage
+            cov_parsed: dict[str, datetime] = {}
             for fname in ("knowledge_as_of", "available_at", "reconciled_at"):
                 fval = getattr(cov, fname, None)
-                if fval is not None and _parse_iso_timestamp(fval, allow_date_only=True) is None:
-                    violations.append(f"coverage.{fname}:format")
+                if fval is not None:
+                    dt = _parse_iso_timestamp(fval, allow_date_only=True)
+                    if dt is None:
+                        violations.append(f"coverage.{fname}:format")
+                    else:
+                        cov_parsed[fname] = dt
+            if (
+                "available_at" in cov_parsed
+                and "knowledge_as_of" in cov_parsed
+                and not _compare_ts(cov_parsed["available_at"], cov_parsed["knowledge_as_of"])
+            ):
+                violations.append("coverage.available_at:after_knowledge_as_of")
+            if cov.time_window is not None:
+                tw_start = _parse_iso_timestamp(cov.time_window.window_start, allow_date_only=True)
+                tw_end = _parse_iso_timestamp(cov.time_window.window_end, allow_date_only=True)
+                if tw_start is None:
+                    violations.append("coverage.time_window.window_start:format")
+                if tw_end is None:
+                    violations.append("coverage.time_window.window_end:format")
+                if tw_start is not None and tw_end is not None and not _compare_ts(tw_start, tw_end):
+                    violations.append("coverage.time_window:inverted")
+                tw_eff_from = (
+                    _parse_iso_timestamp(cov.time_window.effective_from, allow_date_only=True)
+                    if cov.time_window.effective_from is not None
+                    else None
+                )
+                tw_eff_to = (
+                    _parse_iso_timestamp(cov.time_window.effective_to, allow_date_only=True)
+                    if cov.time_window.effective_to is not None
+                    else None
+                )
+                if cov.time_window.effective_from is not None and tw_eff_from is None:
+                    violations.append("coverage.time_window.effective_from:format")
+                if cov.time_window.effective_to is not None and tw_eff_to is None:
+                    violations.append("coverage.time_window.effective_to:format")
+                if tw_eff_from is not None and tw_eff_to is not None and not _compare_ts(
+                    tw_eff_from, tw_eff_to
+                ):
+                    violations.append("coverage.time_window.effective_window:inverted")
             cov_state = getattr(cov.state, "value", cov.state)
             if cov.is_complete:
                 if cov_state not in _COMPLETE_COVERAGE_STATES:
