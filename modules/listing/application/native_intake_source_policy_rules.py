@@ -20,6 +20,7 @@ from modules.listing.application.native_intake_url_identity import (
 )
 
 POLICY_RULE_VERSION = "native-source-policy-v2"
+NATIVE_MANUAL_SOURCE_RULE_VERSION = "native-manual-no-url-v1"
 SOURCE_POLICY_FIELDS = (
     "source_id", "allowed_hosts", "canonicalization_rule_version", "retrieval_mode",
     "legal_approval_ref", "license_approval_ref", "policy_owner_subject_id",
@@ -91,6 +92,20 @@ def _associated(source: dict, source_host: str, expected_source_id: str, count: 
         return False
 
 
+def _associated_manual(source: dict, source_host: str | None, expected_source_id: str, count: int) -> bool:
+    """No-URL manual sources must declare empty allowed_hosts and the manual rule version."""
+    try:
+        if (source_host is not None or type(count) is not int or count != 0
+                or not isinstance(expected_source_id, str) or not expected_source_id
+                or source.get("source_id") != expected_source_id
+                or source.get("canonicalization_rule_version") != NATIVE_MANUAL_SOURCE_RULE_VERSION):
+            return False
+        hosts = _hosts(source.get("allowed_hosts"))
+        return isinstance(hosts, list) and len(hosts) == 0
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 def _approval_current(source: dict, now: datetime) -> datetime | None:
     try:
         owner = source["policy_owner_subject_id"]
@@ -106,12 +121,15 @@ def _approval_current(source: dict, now: datetime) -> datetime | None:
         return None
 
 
-def evaluate_native_source_policy(source: dict, *, source_host: str, expected_source_id: str,
-                                  host_match_count: int, now: datetime) -> NativeSourcePolicyClassification:
+def evaluate_native_source_policy(source: dict, *, source_host: str | None, expected_source_id: str,
+                                  host_match_count: int, now: datetime,
+                                  intake_method: str = "URL") -> NativeSourcePolicyClassification:
     """An AUTH source needs a separate current approval for assisted entry.
 
     Otherwise it waits for account authorization without granting retrieval.
     Existing source blocks, association and approval checks still take priority.
+    No-URL MANUAL intakes require empty allowed_hosts, the manual rule version,
+    and ASSISTED_ENTRY_ONLY; they never authorize retrieval or URL-account wait.
     """
     try:
         now = _aware_time(now)
@@ -136,12 +154,22 @@ def evaluate_native_source_policy(source: dict, *, source_host: str, expected_so
         return decision("QUARANTINED", "SOURCE_BLOCKED", "SOURCE_ACCESS_BLOCKED")
     if source.get("kill_switch") is not False or source.get("production_enabled") is not True:
         return decision("QUARANTINED", "POLICY_UNKNOWN", "SOURCE_ENABLEMENT_UNVERIFIED")
-    if not _associated(source, source_host, expected_source_id, host_match_count):
+    if intake_method == "URL":
+        associated = _associated(source, source_host, expected_source_id, host_match_count)
+    elif intake_method == "MANUAL":
+        associated = _associated_manual(source, source_host, expected_source_id, host_match_count)
+    else:
+        associated = False
+    if not associated:
         return decision("QUARANTINED", "POLICY_UNKNOWN", "SOURCE_ASSOCIATION_UNVERIFIED")
     expiry = _approval_current(source, now)
     if expiry is None:
         return decision("QUARANTINED", "POLICY_UNKNOWN", "SOURCE_APPROVAL_UNVERIFIED")
     mode = source.get("retrieval_mode")
+    if intake_method == "MANUAL":
+        if mode == "ASSISTED_ENTRY_ONLY":
+            return decision("AWAITING_ASSISTED_ENTRY", mode, "ASSISTED_ENTRY_APPROVED", expiry=expiry)
+        return decision("QUARANTINED", "POLICY_UNKNOWN", "SOURCE_POLICY_UNKNOWN")
     if mode == "AUTH_REQUIRED":
         manual_expiry = _assisted_entry_approval_current(source, now)
         if manual_expiry is not None:

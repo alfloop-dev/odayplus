@@ -21,6 +21,10 @@ from modules.listing.application.native_intake_job_runtime import (
 )
 from modules.listing.application.native_intake_producer_discovery import native_producer_discovery
 from modules.listing.application.native_intake_producer_reads import native_terminal_pair
+from modules.listing.application.native_intake_source_policy_rules import (
+    NATIVE_MANUAL_SOURCE_RULE_VERSION,
+    POLICY_RULE_SOURCE_SHA256,
+)
 from modules.listing.application.native_intake_start import NativeIntakeStartOwner
 from modules.listing.application.native_intake_terminal_evidence import native_terminal_evidence
 from modules.listing.application.native_intake_terminal_ticket import (
@@ -126,7 +130,8 @@ class NativeIntakeIdentityOwner:
             raise PermissionError("NATIVE_IDENTITY_TENANT_NOT_CONFIGURED")
 
     def _audit(self, intake: dict, action: str, before: Any, after: dict, at: datetime, *,
-               audit_id: str, causation: str) -> None:
+               audit_id: str, causation: str,
+               reason: str = "Check an existing native canonical URL identity.") -> None:
         self.graph.audit_sink.persist({
             "audit_event_id": audit_id, "tenant_id": intake["tenant_id"],
             "resource_type": "intake", "resource_id": intake["intake_id"],
@@ -134,7 +139,7 @@ class NativeIntakeIdentityOwner:
             "service_principal": NATIVE_INTAKE_IDENTITY_JOB_TYPE, "actor_role": "SVC_INTAKE",
             "correlation_id": intake["correlation_id"], "causation_id": causation,
             "occurred_at": at.isoformat(), "before_value": before, "after_value": after,
-            "reason": "Check an existing native canonical URL identity.",
+            "reason": reason,
         }, {key: intake[key] for key in ("tenant_id", "brand_id", "region_id", "assigned_area_id", "heat_zone_id")})
 
     def _event(self, tenant: str, event_id: str) -> tuple[dict, dict, str]:
@@ -184,19 +189,31 @@ class NativeIntakeIdentityOwner:
             discovery.finish()
         return row, event, hashlib.sha256(_json(event).encode()).hexdigest()
 
+    @staticmethod
+    def _resolution_spec(intake: dict) -> tuple[str, str]:
+        if intake["intake_method"] == "MANUAL":
+            return NATIVE_MANUAL_SOURCE_RULE_VERSION, POLICY_RULE_SOURCE_SHA256
+        return NATIVE_URL_RULE_VERSION, NATIVE_URL_RULE_SOURCE_SHA256
+
     def _input_binding(self, intake: dict, event: dict, expected_version: int, *, pending: bool) -> None:
+        pending_null_keys = ("source_policy_state", "canonical_url", "canonical_url_sha256", "resolved_listing_id")
+        if intake["intake_method"] != "MANUAL":
+            pending_null_keys = ("source_id", *pending_null_keys)
         if (type(expected_version) is not int or expected_version < 2
                 or intake["deleted_at"] is not None or event["aggregate_version"] != expected_version
                 or intake["tenant_id"] != event["tenant_id"] or intake["intake_id"] != event["aggregate_id"]
                 or intake["correlation_id"] != event["correlation_id"]
+                or (intake["intake_method"] == "MANUAL" and intake["original_url"] is not None)
                 or (pending and (intake["version"] != expected_version
                                   or intake["processing_state"] != "CHECKING_IDENTITY"
-                                  or any(intake[key] is not None for key in (
-                                      "source_id", "source_policy_state", "canonical_url",
-                                      "canonical_url_sha256", "resolved_listing_id"))))):
+                                  or any(intake[key] is not None for key in pending_null_keys)))):
             raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_INTAKE_BINDING_CONFLICT")
         producer = NativeIntakeStartOwner(self.graph)
         _, submitted, submitted_digest = producer._event(intake["tenant_id"], event["causation_id"])
+        submitted_source = submitted["payload"].get("source_id")
+        if ((intake["intake_method"] == "URL" and submitted_source is not None)
+                or (intake["intake_method"] == "MANUAL" and intake["source_id"] != submitted_source)):
+            raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_INTAKE_BINDING_CONFLICT")
         original_job = self.graph._one("SELECT j.payload FROM workflow.jobs j "
             "JOIN intake.intake_stage_transitions t ON t.tenant_id=j.tenant_id AND t.job_id=j.job_id "
             "WHERE t.tenant_id=? AND t.transition_id=? AND t.intake_id=? AND j.job_type='native-intake-start'",
@@ -261,12 +278,13 @@ class NativeIntakeIdentityOwner:
             receipt = {"job_id": job_id, "intake_id": intake_id, "admitted_intake_version": version,
                        "job_status_at_admission": "QUEUED", "timeout_at": deadline.isoformat(),
                        "identity_started_event_id": event_id, "audit_event_id": audit_id}
+            resolution_mode, rule_source_sha256 = self._resolution_spec(intake)
             payload = {"event_id": event_id, "event_sha256": event_hash, "intake_version": version,
                        "policy": policy, "delivery_generation": 1,
                        "attempt_token_sha256": hashlib.sha256(token.encode()).hexdigest(),
                        "submitter_subject_id": intake["submitter_subject_id"],
-                       "resolution_mode": NATIVE_URL_RULE_VERSION, "input_sha256": self._input_digest(intake),
-                       "rule_source_sha256": NATIVE_URL_RULE_SOURCE_SHA256, "admission_receipt": receipt}
+                       "resolution_mode": resolution_mode, "input_sha256": self._input_digest(intake),
+                       "rule_source_sha256": rule_source_sha256, "admission_receipt": receipt}
             self.engine.execute("INSERT INTO workflow.jobs (job_id,tenant_id,job_type,aggregate_type,aggregate_id,"
                 "status,checkpoint,attempt,max_attempts,fence_token,timeout_at,payload,correlation_id,idempotency_key) "
                 "VALUES (?,?,?,'intake',?,'QUEUED','CHECKING_IDENTITY',0,?,1,?,?::jsonb,?,?)",
@@ -375,7 +393,7 @@ class NativeIntakeIdentityOwner:
                 or job["correlation_id"] != current.correlation_id
                 or type(payload.get("delivery_generation")) is not int
                 or payload.get("delivery_generation") != generation
-                or payload.get("resolution_mode") != NATIVE_URL_RULE_VERSION
+                or payload.get("resolution_mode") not in {NATIVE_URL_RULE_VERSION, NATIVE_MANUAL_SOURCE_RULE_VERSION}
                 or payload.get("attempt_token_sha256") != hashlib.sha256(delivery.payload["attempt_token"].encode()).hexdigest()):
             raise JobFenceRejectedError("NATIVE_IDENTITY_ADMISSION_NOT_OWNED")
         self._admission_receipt(job, payload)
@@ -818,7 +836,36 @@ class NativeIntakeIdentityOwner:
         return proof
 
     def _resolve(self, intake: dict, job: dict, current) -> tuple[dict, Any, str, str | None, dict]:
-        if intake["intake_method"] != "URL":
+        method = intake["intake_method"]
+        if method == "MANUAL":
+            if intake["source_id"] is None:
+                raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_METHOD_UNSUPPORTED")
+            if intake["original_url"] is not None:
+                raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_MANUAL_URL_FORBIDDEN")
+
+            def query(sql, args=()):
+                self._budget(job["timeout_at"], current.lease_expires_at)
+                return self.engine.query(sql, args)
+
+            sources = query("SELECT * FROM intake.source_registry WHERE source_id=? FOR SHARE",
+                            (intake["source_id"],))
+            if len(sources) != 1 or sources[0]["canonicalization_rule_version"] != NATIVE_MANUAL_SOURCE_RULE_VERSION:
+                raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_SOURCE_UNSUPPORTED_OR_AMBIGUOUS")
+            source = sources[0]
+            hosts = source["allowed_hosts"]
+            if isinstance(hosts, str):
+                hosts = json.loads(hosts)
+            if not isinstance(hosts, list) or len(hosts) != 0:
+                raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_MANUAL_SOURCE_HOSTS_UNSUPPORTED")
+            at = self._clock()
+            proof = {"source_id": source["source_id"], "source_version": source["version"],
+                     "source_host": None, "canonical_url_sha256": None,
+                     "normalization_rule_version": NATIVE_MANUAL_SOURCE_RULE_VERSION,
+                     "normalization_rule_source_sha256": POLICY_RULE_SOURCE_SHA256,
+                     "checked_at": at.isoformat(), "outcome": "SOURCE_POLICY_REQUIRED",
+                     "reason": "MANUAL_SOURCE_POLICY_REQUIRED", "valid_until": None}
+            return source, None, "CHECKING_SOURCE_POLICY", None, proof
+        if method != "URL":
             raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_METHOD_UNSUPPORTED")
         identity = normalize_native_intake_url(intake["original_url"])
         tenant = intake["tenant_id"]
@@ -880,13 +927,16 @@ class NativeIntakeIdentityOwner:
             if (job["status"] not in {"QUEUED", "RETRYING"} or job["result"] is not None
                     or payload.get("policy") != policy or job["max_attempts"] != policy["max_attempts"]
                     or job["attempt"] >= job["max_attempts"] or job["cancellation_requested_at"] is not None
-                    or payload.get("rule_source_sha256") != NATIVE_URL_RULE_SOURCE_SHA256
                     or _time(job["timeout_at"]) <= now
                     or (job["next_attempt_at"] is not None and _time(job["next_attempt_at"]) > now)):
                 raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_ATTEMPT_NOT_ADMITTED")
             self._budget(job["timeout_at"], current.lease_expires_at)
             intake = self.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=? FOR UPDATE",
                                       (tenant, job["aggregate_id"]))
+            expected_mode, expected_rule_sha = self._resolution_spec(intake)
+            if (payload.get("resolution_mode") != expected_mode
+                    or payload.get("rule_source_sha256") != expected_rule_sha):
+                raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_ATTEMPT_NOT_ADMITTED")
             _, event, digest = self._event(tenant, payload["event_id"])
             if (digest != payload["event_sha256"] or payload["input_sha256"] != self._input_digest(intake)
                     or payload["submitter_subject_id"] != intake["submitter_subject_id"]):
@@ -909,11 +959,15 @@ class NativeIntakeIdentityOwner:
             permission = "identity.resolve" if target == "READY" else "source_policy.evaluate"
             action = "intake.resolved.v1" if target == "READY" else "intake.source_policy_started.v1"
             valid_until = proof["valid_until"]
+            canonical_url = None if identity is None else identity.canonical_url
+            canonical_url_sha256 = None if identity is None else identity.canonical_url_sha256
+            reason = ("Check an existing native canonical URL identity." if identity is not None
+                      else "Bind an explicit registered native manual source.")
             at, transition_id, audit_id = self._clock(), str(uuid4()), str(uuid4())
             aggregate = IntakeAggregate(id=intake["intake_id"], tenant_id=tenant,
                 stage=IntakeStage(intake["processing_state"]), version=intake["version"],
                 created_by=intake["submitter_subject_id"], source_id=source["source_id"],
-                canonical_url=identity.canonical_url, owner_id=intake["submitter_subject_id"])
+                canonical_url=canonical_url, owner_id=intake["submitter_subject_id"])
             IntakeStateMachine.transition(aggregate, IntakeStage(target), TransitionContext(
                 actor=Actor(NATIVE_INTAKE_IDENTITY_JOB_TYPE, PrincipalRole.SVC_INTAKE, tenant),
                 version_before=version, idempotency_key=payload["event_id"],
@@ -923,8 +977,8 @@ class NativeIntakeIdentityOwner:
                 "source_id=?,canonical_url=?,canonical_url_sha256=?,source_policy_state=NULL,resolved_listing_id=?,completed_at=? "
                 "WHERE tenant_id=? AND intake_id=? AND processing_state='CHECKING_IDENTITY' AND version=? AND deleted_at IS NULL "
                 "AND (?::timestamptz IS NULL OR ?::timestamptz>clock_timestamp())",
-                (target, aggregate.version, at.isoformat(), source["source_id"], identity.canonical_url,
-                 identity.canonical_url_sha256, listing_id, at.isoformat() if target == "READY" else None,
+                (target, aggregate.version, at.isoformat(), source["source_id"], canonical_url,
+                 canonical_url_sha256, listing_id, at.isoformat() if target == "READY" else None,
                  tenant, intake["intake_id"], version, valid_until, valid_until)).rowcount != 1:
                 raise NativeIntakeIdentityConflict("NATIVE_IDENTITY_VERSION_OR_PROOF_EXPIRED")
             sequence = self.engine.query_one("SELECT COALESCE(MAX(sequence_no),0)+1 AS next "
@@ -936,7 +990,7 @@ class NativeIntakeIdentityOwner:
                 "expected_version,resulting_version,job_id,source_policy_version,correlation_id,causation_id,occurred_at) "
                 "VALUES (?,?,?,?,'CHECKING_IDENTITY',?,NULL,?,?,?,?,?,?,?,?,?,?,?)",
                 (transition_id, tenant, intake["intake_id"], sequence, target, NATIVE_INTAKE_IDENTITY_JOB_TYPE,
-                 permission, "Check an existing native canonical URL identity.", payload["event_id"], version,
+                 permission, reason, payload["event_id"], version,
                  aggregate.version, delivery.job_id, source["version"], intake["correlation_id"],
                  payload["event_id"], at.isoformat()))
             if target == "READY":
@@ -963,7 +1017,7 @@ class NativeIntakeIdentityOwner:
             self._budget(job["timeout_at"], current.lease_expires_at)
             self._audit(intake, action, {"processing_state": "CHECKING_IDENTITY", "version": version},
                         {**result, "native_identity_provenance": self._provenance(payload)}, at,
-                        audit_id=audit_id, causation=payload["event_id"])
+                        audit_id=audit_id, causation=payload["event_id"], reason=reason)
             self._budget(job["timeout_at"], current.lease_expires_at)
             self.graph._outbox(state_event)
             self._budget(job["timeout_at"], current.lease_expires_at)
@@ -1048,6 +1102,7 @@ class NativeIntakeIdentityOwner:
                 "REDIRECT_CONTRADICTORY", "REDIRECT_BOUND_EXCEEDED", "CONTRADICTORY_OPEN_CONTRACT_GAP",
                 "REGION_DENIED", "REGISTRY_HOST_UNSUPPORTED", "REGISTRY_HOST_BOUND_UNSUPPORTED",
                 "URL_UNSUPPORTED", "HOST_UNSUPPORTED", "AUTHORITY_UNSUPPORTED", "PORT_UNSUPPORTED",
+                "MANUAL_URL_FORBIDDEN", "MANUAL_SOURCE_HOSTS_UNSUPPORTED",
                 "INPUT_CHANGED", "INTAKE_BINDING_CONFLICT", "ATTEMPT_NOT_ADMITTED",
                 "ORIGINAL_SUBMISSION_PROOF_CONFLICT",
             )}
