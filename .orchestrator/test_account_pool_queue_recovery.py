@@ -52,9 +52,12 @@ def fixture():
     return config, state
 
 
-@pytest.mark.parametrize("scenario", ["zero_sibling", "admitted_canary", "independent_auth", "occupied_canary"])
+@pytest.mark.parametrize("scenario", ["zero_sibling", "admitted_canary", "independent_auth", "occupied_canary", "manual_delivery"])
 def test_shared_canary_actual_process_queue_launch(scenario):
     config, state = fixture()
+    manual = scenario == "manual_delivery"
+    if manual:
+        scenario = "independent_auth"
     target = "codex" if scenario in {"admitted_canary", "occupied_canary"} else "codex2"
     expected_launches = 1 if scenario in {"admitted_canary", "independent_auth"} else 0
     identity = {"codex": "auth-a", "codex2": "auth-b" if scenario == "independent_auth" else "auth-a"}
@@ -79,13 +82,33 @@ def test_shared_canary_actual_process_queue_launch(scenario):
         mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value=None),
         mock.patch.object(supervisor, "build_request", return_value=request),
         mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
-        mock.patch.object(supervisor, "sync_dispatched_task_status"),
+        mock.patch.object(supervisor, "sync_dispatched_task_status") as sync,
         mock.patch.object(supervisor, "start_worker_for_request", return_value=(True, "fixture-launch", {})) as launch,
     ):
+        if manual:
+            launch.return_value = (True, "fixture-launch", {"manual_confirmation_required": True})
         assert supervisor.clear_provider_dispatch_pause(config, state, "codex")
         capacity = supervisor.account_pool_effective_concurrency(config, state, target)
         assert capacity == ({"zero_sibling": 0, "admitted_canary": 1, "occupied_canary": 1, "independent_auth": 2}[scenario])
         supervisor.process_queue(config, state, {})
+        if manual:
+            sync.assert_not_called()
+            record = state["queue"]["events"]["fixture-event"]
+            assert record["status"] == "manual_pending"
+            state["workers"]["fixture-launch"] = worker = {
+                "task_id": "fixture-task", "queue_event_id": "fixture-event",
+                "run_id": "different-run", "status": "running", "agent_id": target,
+            }
+            supervisor.process_queue(config, state, {})
+            sync.assert_not_called()
+            worker.update(run_id="fixture-launch", status="waiting_approval")
+            supervisor.process_queue(config, state, {})
+            sync.assert_not_called()
+            worker.update(status="running")
+            supervisor.process_queue(config, state, {})
+            supervisor.process_queue(config, state, {})
+            sync.assert_called_once_with(config, event)
+            assert record["status"] == "started"
         assert launch.call_count == expected_launches, f"{scenario}: capacity={capacity}, queue={state['queue']}"
 
 

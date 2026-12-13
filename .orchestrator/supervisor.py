@@ -4732,14 +4732,23 @@ _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
-_BLOCKER_RECOVERY_AGENT_NAMES = {
-    "claude", "codex", "pi", "gemini", "copilot", "antigravity", "openai", "anthropic",
-}
+def _recovery_identities(config: dict[str, Any]) -> set[str]:
+    """Use complete identities registered by this dispatcher, never arbitrary numbered variants."""
+    names = set()
+    for name, agent in (config.get("agents") or {}).items():
+        if not isinstance(agent, dict):
+            continue
+        for value in (name, agent.get("id"), agent.get("display_name"), agent.get("provider")):
+            if isinstance(value, str) and value.strip() and not is_human_gate_agent(value):
+                names.add(value.strip().casefold())
+    names.update(str(name).casefold() for name in (config.get("providers") or {}) if name)
+    return names
+
 
 _BLOCKER_RECOVERY_ALLOWED_TOKENS = {
     # Provider & Agent terms
     "provider", "providers", "agent", "agents", "worker", "workers", "model", "models",
-    "ai", "llm", "claude", "codex", "pi", "gemini", "copilot", "antigravity", "openai", "anthropic",
+    "ai", "llm",
     # Routing, Handoff & Dispatch terms
     "route", "routes", "routed", "routing", "reroute", "rerouted", "rerouting",
     "reassign", "reassigned", "reassigning", "reassignment", "reassignments",
@@ -4796,21 +4805,14 @@ _BLOCKER_RECOVERY_DEPENDENCY_PROSE_RE = re.compile(
 )
 
 
-def _token_is_allowed(part: str) -> bool:
-    if part in _BLOCKER_RECOVERY_ALLOWED_TOKENS:
-        return True
-    if part.isdigit():
-        return True
-    if any(part.startswith(a) and part[len(a):].isdigit() for a in _BLOCKER_RECOVERY_AGENT_NAMES):
-        return True
-    return False
-
-
-def _prose_tokens_all_allowed(text: str) -> bool:
+def _prose_tokens_all_allowed(text: str, identities: set[str]) -> bool:
     if not text or not text.strip():
         return True
     if _CANONICAL_ARTIFACT_RE.search(text):
         return False
+    # Match configured multi-part names as a unit, not as independent words.
+    for name in sorted(identities, key=len, reverse=True):
+        text = re.sub(r"(?<![\w./~+\-])" + re.escape(name) + r"(?![\w./~+\-])", " ", text)
     chunks = re.split(
         r"[ ,;.:\-_\/&|+*~^@#$%=\(\)\[\]{}<>\"\'\`!?\s；，。：（）【】！？、—·“”‘’→]+",
         text.casefold(),
@@ -4818,16 +4820,13 @@ def _prose_tokens_all_allowed(text: str) -> bool:
     for chunk in chunks:
         if not chunk:
             continue
-        if _token_is_allowed(chunk):
-            continue
-        parts = chunk.split("-")
-        if len(parts) > 1 and all(_token_is_allowed(p) for p in parts):
+        if chunk in _BLOCKER_RECOVERY_ALLOWED_TOKENS or chunk in identities or chunk.isdigit():
             continue
         return False
     return True
 
 
-def _is_recoverable_routing_prose(prose: str) -> bool:
+def _is_recoverable_routing_prose(prose: str, identities: set[str]) -> bool:
     if not prose or not prose.strip():
         return False
     if any(marker in prose for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS):
@@ -4838,7 +4837,7 @@ def _is_recoverable_routing_prose(prose: str) -> bool:
         return False
     if not any(marker in prose for marker in _BLOCKER_RECOVERY_ROUTING_MARKERS):
         return False
-    return _prose_tokens_all_allowed(prose)
+    return _prose_tokens_all_allowed(prose, identities)
 
 
 def blocked_task_auto_recovery_eligible(
@@ -4885,7 +4884,7 @@ def blocked_task_auto_recovery_eligible(
     ):
         return False
     declared_dependencies = [str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()]
-    dependency_gate_released = False
+    identities = _recovery_identities(config)
     done_statuses = {
         str(value).lower()
         for value in ready_dispatch_settings(config).get("dependency_done_statuses", ["done"])
@@ -4943,20 +4942,20 @@ def blocked_task_auto_recovery_eligible(
             # A dependency-only blocker need not contain a routing marker.
             # Hard gates were rejected above; unknown residuals still fail
             # closed, including non-ASCII requirements and unmasked IDs.
-            if residual and not _prose_tokens_all_allowed(residual):
+            if residual and not _prose_tokens_all_allowed(residual, identities):
                 return False
         else:
-            if not _is_recoverable_routing_prose(blocker_context):
+            if not _is_recoverable_routing_prose(blocker_context, identities):
                 return False
     if dependency_gate_released:
         context_after_dep = _BLOCKER_RECOVERY_DEPENDENCY_PROSE_RE.sub(" ", context)
         if _CANONICAL_ARTIFACT_RE.search(context_after_dep):
             return False
         residual_context = re.sub(r"[ ,;.:\-_/&|]+", " ", context_after_dep).strip()
-        if residual_context and not _prose_tokens_all_allowed(residual_context):
+        if residual_context and not _prose_tokens_all_allowed(residual_context, identities):
             return False
         return True
-    return bool(context) and _is_recoverable_routing_prose(context)
+    return bool(context) and _is_recoverable_routing_prose(context, identities)
 
 
 def normalize_mainline_task_assignment(

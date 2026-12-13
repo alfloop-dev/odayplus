@@ -479,3 +479,19 @@ def test_parallel_human_blocker_is_never_resolved_or_dispatched(board, insertion
     launch.assert_not_called()
     assert any(call.args[1]["type"] == "stale_status_write_rejected" for call in audit.call_args_list)
     assert not any("No unresolved dependency" in str(call) for call in audit.call_args_list)
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Vega42", True), ("vega-east", True), ("Codex999", False),
+    ("Vega43", False), ("Vega42 dataset", False), ("Vega42 approval", False),
+])
+def test_only_registered_routing_identity_can_recover(board, name, expected):
+    config, status, path = board
+    config["agents"]["vega-east"] = {"id": "vega-east", "display_name": "Vega42", "provider": "codex"}
+    status["blockers"] = [hard_blocker(message=f"{name} provider quota failure")]
+    ordinary_note(status, path, "provider handoff stale")
+    with dispatch_boundary(config) as (events, audit, launch):
+        dispatch(config)
+    latest = json.loads(path.read_text())
+    assert latest["tasks"][0]["status"] == ("todo" if expected else "blocked")
+    assert len(events) == int(expected)
