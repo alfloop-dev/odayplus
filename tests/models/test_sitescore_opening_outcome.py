@@ -3628,3 +3628,306 @@ def test_mixed_population_manifest_sum_recomputation_and_tamper_rejection(monkey
         assert tampered_verif_12.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
         assert any("summary.realized_revenue_sum" in err for err in tampered_verif_12.errors)
         assert any("drifts from expected sum" in err for err in tampered_verif_12.errors)
+
+
+def test_exact_90d_mae_zero_denominator_and_segment_mae_receipt_verification(monkeypatch):
+    from tests.models.test_sitescore_prediction_source import _generate_valid_prediction_records
+
+    observed_dt = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    observed_at = observed_dt.isoformat().replace("+00:00", "Z")
+    _freeze_verifier_clock(monkeypatch, observed_dt)
+    immature_open_date = (observed_dt.date() - timedelta(days=120)).isoformat()
+
+    snap = "sitescore-snapshot-2026-07-31-v1"
+    ver = "candidate-site-view-v2"
+    lin = "sitescore-artifact-sha256-v1"
+
+    def _rebind(receipt_obj: dict[str, Any], mc_obj: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        rec = copy.deepcopy(receipt_obj)
+        mc_copy = copy.deepcopy(mc_obj)
+        rec["benchmark_summary"]["handback_payload"] = copy.deepcopy(rec["handback"])
+        hb_hash = compute_handback_sha256(rec["handback"])
+        mc_hash = compute_model_card_sha256(mc_copy)
+        rec["artifact_hashes"]["handback_hash"] = hb_hash
+        rec["artifact_hashes"]["model_card_hash"] = mc_hash
+        rec["integrity"]["handback_hash"] = hb_hash
+        rec["integrity"]["model_card_hash"] = mc_hash
+        rec["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(rec)
+        return rec, mc_copy
+
+    def _set_measured_90d_mae(
+        receipt_obj: dict[str, Any], mc_obj: dict[str, Any], value: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        rec = copy.deepcopy(receipt_obj)
+        mc_copy = copy.deepcopy(mc_obj)
+        rec["benchmark_summary"]["calibration_summary"]["measured_90d_mae"] = value
+        mc_copy["calibration_summary"]["measured_90d_mae"] = value
+        return _rebind(rec, mc_copy)
+
+    def _set_segment_mae(
+        receipt_obj: dict[str, Any], mc_obj: dict[str, Any], value: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        rec = copy.deepcopy(receipt_obj)
+        mc_copy = copy.deepcopy(mc_obj)
+        rec["benchmark_summary"]["segment_metrics"][0]["metrics"]["mae"] = value
+        mc_copy["segment_metrics"][0]["metrics"]["mae"] = value
+        return _rebind(rec, mc_copy)
+
+    # 1. Reopen #8 Case 1: tiny non-zero matched_mean_y (0.005 rounds to 0.00) with non-zero MAE (0.01)
+    tiny_records = [
+        {
+            "store_id": "0",
+            "is_training_eligible": True,
+            "store_age_days": 120,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": 0,
+            "realized_180d_net_revenue": 20,
+            "realized_365d_net_revenue": 30,
+            "predicted_revenue": 0.01,
+        },
+        {
+            "store_id": "1",
+            "is_training_eligible": True,
+            "store_age_days": 365,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": 0.01,
+            "realized_180d_net_revenue": 20,
+            "realized_365d_net_revenue": 30,
+            "predicted_revenue": 0.02,
+        },
+    ]
+    tiny_res = run_benchmark_from_inventory(records=tiny_records)
+    assert (tiny_res.m6_mature_count, tiny_res.m12_mature_count) == (1, 1)
+    tiny_mc = build_sitescore_opening_outcome_model_card(tiny_res)
+    tiny_receipt = build_sitescore_gate2_receipt(tiny_res, model_card=tiny_mc)
+    tiny_receipt_rt = json.loads(json.dumps(tiny_receipt))
+    tiny_mc_rt = json.loads(json.dumps(tiny_mc.to_dict()))
+    assert tiny_receipt_rt["benchmark_summary"]["matched_mean_y"] == 0.0
+    assert tiny_receipt_rt["benchmark_summary"]["calibration_summary"]["measured_90d_mae"] == 0.01
+    assert tiny_receipt_rt["benchmark_summary"]["normalized_mae"] == 2.0
+
+    tiny_verif = verify_sitescore_gate2_receipt(
+        tiny_receipt_rt, model_card_artifact=tiny_mc_rt, dataset_manifest=tiny_records,
+    )
+    assert tiny_verif.is_valid is True, tiny_verif.errors
+    assert tiny_verif.reason_code == "RECEIPT_VALIDATED"
+
+    tiny_tampered_mae, tiny_tampered_mc = _set_measured_90d_mae(tiny_receipt_rt, tiny_mc_rt, 0.02)
+    tiny_tampered_verif = verify_sitescore_gate2_receipt(
+        tiny_tampered_mae, model_card_artifact=tiny_tampered_mc, dataset_manifest=tiny_records,
+    )
+    assert tiny_tampered_verif.is_valid is False
+    assert tiny_tampered_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in tiny_tampered_verif.errors)
+
+    tiny_tampered_manifest = copy.deepcopy(tiny_records)
+    tiny_tampered_manifest[0]["realized_90d_net_revenue"] = 0.01
+    tiny_manifest_verif = verify_sitescore_gate2_receipt(
+        tiny_receipt_rt, model_card_artifact=tiny_mc_rt, dataset_manifest=tiny_tampered_manifest,
+    )
+    assert tiny_manifest_verif.is_valid is False
+    assert tiny_manifest_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+
+    # 2. Reopen #8 Case 2: active governed path where 4-decimal normalized_mae * mean differs > 0.05 from exact main MAE
+    active_records = _generate_valid_prediction_records(
+        200,
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        include_outcomes=True,
+    )
+    for idx, rec in enumerate(active_records):
+        pred = 12000.06 if idx % 2 == 0 else 12000.05
+        rec["realized_90d_net_revenue"] = 10000
+        rec["predicted_revenue"] = pred
+        rec["p50"] = pred
+        rec["p10"] = 9000
+        rec["p90"] = 13000
+    active_records[0]["store_age_days"] = 120
+    active_records[0]["opened_on"] = immature_open_date
+    active_records[0]["prediction_as_of"] = immature_open_date
+
+    active_pred_receipt = build_sitescore_prediction_source_receipt(
+        active_records,
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        observed_at=observed_at,
+    )
+    active_res = evaluate_sitescore_opening_outcome_benchmark(
+        active_records,
+        prediction_receipt=active_pred_receipt,
+        provenance="authenticated_governed_records",
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        observed_at=observed_at,
+    )
+    assert active_res.prediction_source_verified is True
+    assert (active_res.m6_mature_count, active_res.m12_mature_count) == (199, 199)
+    assert active_res.is_gate2_passed is True
+
+    active_mc = build_sitescore_opening_outcome_model_card(active_res, version=ver)
+    active_receipt = build_sitescore_gate2_receipt(
+        active_res, inventory_version=ver, model_card=active_mc, prediction_receipt=active_pred_receipt,
+    )
+    active_receipt_rt = json.loads(json.dumps(active_receipt))
+    active_mc_rt = json.loads(json.dumps(active_mc.to_dict()))
+    assert active_receipt_rt["gate_status"] == "PASSED"
+    assert active_receipt_rt["benchmark_summary"]["normalized_mae"] == 0.2
+    assert active_receipt_rt["benchmark_summary"]["calibration_summary"]["measured_90d_mae"] == 2000.06
+    assert active_receipt_rt["benchmark_summary"]["segment_metrics"][0]["metrics"]["mae"] == 2000.06
+
+    active_verif = verify_sitescore_gate2_receipt(
+        active_receipt_rt, model_card_artifact=active_mc_rt, dataset_manifest=active_records,
+    )
+    assert active_verif.is_valid is True, active_verif.errors
+    assert active_verif.reason_code == "RECEIPT_VALIDATED"
+
+    for bad_seg_mae in (2000.00, 2000.07):
+        tampered_seg_rec, tampered_seg_mc = _set_segment_mae(active_receipt_rt, active_mc_rt, bad_seg_mae)
+        tampered_seg_verif = verify_sitescore_gate2_receipt(
+            tampered_seg_rec, model_card_artifact=tampered_seg_mc, dataset_manifest=active_records,
+        )
+        assert tampered_seg_verif.is_valid is False
+        assert tampered_seg_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+        assert any("weighted segment MAE" in err or "drifts from authoritative dataset manifest" in err for err in tampered_seg_verif.errors)
+
+    tampered_90d_rec, tampered_90d_mc = _set_measured_90d_mae(active_receipt_rt, active_mc_rt, 2000.00)
+    tampered_90d_verif = verify_sitescore_gate2_receipt(
+        tampered_90d_rec, model_card_artifact=tampered_90d_mc, dataset_manifest=active_records,
+    )
+    assert tampered_90d_verif.is_valid is False
+    assert tampered_90d_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in tampered_90d_verif.errors)
+
+    tampered_pred_rec = copy.deepcopy(active_receipt_rt)
+    tampered_pred_rec["prediction_receipt"]["records"][0]["predicted_revenue"] = 11000.0
+    tampered_pred_verif = verify_sitescore_gate2_receipt(
+        tampered_pred_rec, model_card_artifact=active_mc_rt, dataset_manifest=active_records,
+    )
+    assert tampered_pred_verif.is_valid is False
+
+    tampered_active_manifest = copy.deepcopy(active_records)
+    tampered_active_manifest[0]["realized_90d_net_revenue"] = 9999.0
+    tampered_manifest_verif = verify_sitescore_gate2_receipt(
+        active_receipt_rt, model_card_artifact=active_mc_rt, dataset_manifest=tampered_active_manifest,
+    )
+    assert tampered_manifest_verif.is_valid is False
+    assert tampered_manifest_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+
+    # 3a. True zero realized revenue + zero prediction must validate and reject non-zero MAE tampering
+    zero_zero_records = [
+        {
+            "store_id": "0",
+            "is_training_eligible": True,
+            "store_age_days": 365,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": 0.0,
+            "realized_180d_net_revenue": 0.0,
+            "realized_365d_net_revenue": 0.0,
+            "predicted_revenue": 0.0,
+        },
+    ]
+    zz_res = run_benchmark_from_inventory(records=zero_zero_records)
+    zz_mc = build_sitescore_opening_outcome_model_card(zz_res)
+    zz_receipt = build_sitescore_gate2_receipt(zz_res, model_card=zz_mc)
+    zz_receipt_rt = json.loads(json.dumps(zz_receipt))
+    zz_mc_rt = json.loads(json.dumps(zz_mc.to_dict()))
+    zz_verif = verify_sitescore_gate2_receipt(
+        zz_receipt_rt, model_card_artifact=zz_mc_rt, dataset_manifest=zero_zero_records,
+    )
+    assert zz_verif.is_valid is True, zz_verif.errors
+    assert zz_verif.reason_code == "RECEIPT_VALIDATED"
+
+    zz_tampered_rec, zz_tampered_mc = _set_measured_90d_mae(zz_receipt_rt, zz_mc_rt, 0.01)
+    zz_tampered_verif = verify_sitescore_gate2_receipt(
+        zz_tampered_rec, model_card_artifact=zz_tampered_mc, dataset_manifest=zero_zero_records,
+    )
+    assert zz_tampered_verif.is_valid is False
+    assert zz_tampered_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+
+    # 3b. True zero realized revenue + non-zero prediction fails closed (normalized_mae=999.0), validates original receipt, and rejects tampering/forged PASSED
+    zero_nonzero_records = _generate_valid_prediction_records(
+        200,
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        include_outcomes=True,
+    )
+    for rec in zero_nonzero_records:
+        rec["realized_90d_net_revenue"] = 0.0
+        rec["predicted_revenue"] = 1000.0
+        rec["p50"] = 1000.0
+        rec["p10"] = 0.0
+        rec["p90"] = 1500.0
+    zero_nonzero_records[0]["store_age_days"] = 120
+    zero_nonzero_records[0]["opened_on"] = immature_open_date
+    zero_nonzero_records[0]["prediction_as_of"] = immature_open_date
+
+    zn_pred_receipt = build_sitescore_prediction_source_receipt(
+        zero_nonzero_records,
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        observed_at=observed_at,
+    )
+    zn_res = evaluate_sitescore_opening_outcome_benchmark(
+        zero_nonzero_records,
+        prediction_receipt=zn_pred_receipt,
+        provenance="authenticated_governed_records",
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        observed_at=observed_at,
+    )
+    assert zn_res.reason_code == "NORMALIZED_MAE_EXCEEDED"
+    assert zn_res.normalized_mae == 999.0
+    assert zn_res.calibration_summary["measured_90d_mae"] == 1000.0
+
+    zn_mc = build_sitescore_opening_outcome_model_card(zn_res, version=ver)
+    zn_receipt = build_sitescore_gate2_receipt(
+        zn_res, inventory_version=ver, model_card=zn_mc, prediction_receipt=zn_pred_receipt,
+    )
+    zn_receipt_rt = json.loads(json.dumps(zn_receipt))
+    zn_mc_rt = json.loads(json.dumps(zn_mc.to_dict()))
+    assert zn_receipt_rt["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+
+    zn_verif = verify_sitescore_gate2_receipt(
+        zn_receipt_rt, model_card_artifact=zn_mc_rt, dataset_manifest=zero_nonzero_records,
+    )
+    assert zn_verif.is_valid is True, zn_verif.errors
+    assert zn_verif.reason_code == "RECEIPT_VALIDATED"
+
+    zn_tampered_mae_rec, zn_tampered_mae_mc = _set_measured_90d_mae(zn_receipt_rt, zn_mc_rt, 0.0)
+    zn_tampered_mae_verif = verify_sitescore_gate2_receipt(
+        zn_tampered_mae_rec, model_card_artifact=zn_tampered_mae_mc, dataset_manifest=zero_nonzero_records,
+    )
+    assert zn_tampered_mae_verif.is_valid is False
+    assert zn_tampered_mae_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+
+    zn_tampered_seg_rec, zn_tampered_seg_mc = _set_segment_mae(zn_receipt_rt, zn_mc_rt, 0.0)
+    zn_tampered_seg_verif = verify_sitescore_gate2_receipt(
+        zn_tampered_seg_rec, model_card_artifact=zn_tampered_seg_mc, dataset_manifest=zero_nonzero_records,
+    )
+    assert zn_tampered_seg_verif.is_valid is False
+    assert zn_tampered_seg_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+
+    forged_passed_rec = copy.deepcopy(zn_receipt_rt)
+    forged_passed_rec["gate_status"] = "PASSED"
+    forged_passed_rec["is_governed_disabled"] = False
+    forged_passed_rec["benchmark_summary"]["status"] = "ACTIVE"
+    forged_passed_rec["benchmark_summary"]["is_gate2_passed"] = True
+    forged_passed_rec["benchmark_summary"]["reason_code"] = "GATE2_CRITERIA_MET"
+    forged_passed_rec["handback"]["reason_code"] = "GATE2_CRITERIA_MET"
+    forged_passed_rec["handback"]["handback_required"] = False
+    forged_passed_rec["handback"]["governed_disabled"] = False
+    forged_passed_rec, forged_passed_mc = _rebind(forged_passed_rec, zn_mc_rt)
+    forged_passed_verif = verify_sitescore_gate2_receipt(
+        forged_passed_rec, model_card_artifact=forged_passed_mc, dataset_manifest=zero_nonzero_records,
+    )
+    assert forged_passed_verif.is_valid is False
+    assert forged_passed_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
