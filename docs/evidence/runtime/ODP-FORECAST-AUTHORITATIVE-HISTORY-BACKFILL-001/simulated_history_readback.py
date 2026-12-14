@@ -82,6 +82,7 @@ from apps.data_platform.mapping import (  # noqa: E402
 from apps.data_platform.pipeline import DataPlaneRunner  # noqa: E402
 from apps.data_platform.serialization import (  # noqa: E402
     aggregate_checksum,
+    json_safe,
     parse_datetime,
     sha256_json,
 )
@@ -172,6 +173,27 @@ def validate_supported_source_kinds(
             f"Unsupported simulated source kind(s) not produced by pinned generator {SEED_COMMIT[:12]}: "
             f"{', '.join(sorted(unsupported))}",
         )
+
+
+def _native_safe_doc(document: dict[str, Any]) -> dict[str, Any]:
+    """Apply native apps.data_platform.serialization.json_safe to a document."""
+    safe = json_safe(document)
+    if not isinstance(safe, dict):
+        raise SimulatedDataValidationError(
+            "INVALID_DOCUMENT", "Simulated source document must serialize to a JSON object"
+        )
+    return safe
+
+
+def _native_id_text(value: Any) -> str:
+    """Normalize an identifier via native json_safe before stringifying and stripping."""
+    safe = json_safe(value)
+    return str(safe or "").strip()
+
+
+def _native_source_id(kind: SourceKind, document: dict[str, Any]) -> str:
+    """Derive source_id from the native json_safe document, matching envelope_for_document."""
+    return source_id_for_document(kind, _native_safe_doc(document))
 
 
 class SimulatedDataValidationError(ValueError):
@@ -431,7 +453,7 @@ def build_store_inventory(
     tenant_id = str(tenant_id_for_merchant(merchant_source_id))
     normalized_ids: set[str] = set()
     for raw_place_id in place_source_ids:
-        place_id = str(raw_place_id or "").strip()
+        place_id = _native_id_text(raw_place_id)
         if not place_id:
             raise SimulatedDataValidationError(
                 "INVALID_STORE_ID", "place_source_id must be non-empty"
@@ -936,12 +958,15 @@ def _find_nested_scenario_contamination(
     if isinstance(value, dict):
         for raw_key, child in sorted(value.items(), key=lambda kv: str(kv[0])):
             key_str = str(raw_key)
-            normalized_key = key_str.strip()
+            key_candidates = {key_str.strip()}
+            if isinstance(raw_key, bytes):
+                key_candidates.add(raw_key.hex().strip())
             child_path = f"{path}.{key_str}" if path else key_str
-            if (
-                normalized_key in forbidden_keys
-                or normalized_key == "scenario_injection"
-                or normalized_key in forbidden_values
+            if any(
+                candidate in forbidden_keys
+                or candidate == "scenario_injection"
+                or candidate in forbidden_values
+                for candidate in key_candidates
             ):
                 hits.append(child_path)
             if path == "" and key_str in skip_top_level_value_keys:
@@ -954,8 +979,10 @@ def _find_nested_scenario_contamination(
                             path=child_path,
                         )
                     )
-                elif isinstance(child, str) and child.strip() == "scenario_injection":
-                    hits.append(f"{child_path}={child.strip()!r}")
+                elif (isinstance(child, str) and child.strip() == "scenario_injection") or (
+                    _native_id_text(child) == "scenario_injection"
+                ):
+                    hits.append(f"{child_path}={_native_id_text(child)!r}")
                 continue
             hits.extend(
                 _find_nested_scenario_contamination(
@@ -985,6 +1012,10 @@ def _find_nested_scenario_contamination(
                     path=f"{path}[]",
                 )
             )
+    elif isinstance(value, bytes):
+        for candidate in (value.hex().strip(), str(value).strip()):
+            if candidate == "scenario_injection" or candidate in forbidden_values:
+                hits.append(f"{path}={candidate!r}")
     elif isinstance(value, str):
         normalized = value.strip()
         if normalized == "scenario_injection" or normalized in forbidden_values:
@@ -1000,24 +1031,37 @@ def validate_operational_order_isolation(
     event_markers = _scenario_event_markers(events)
     order_ids: set[str] = set()
     for doc in orders:
-        hits = _find_nested_scenario_contamination(
-            doc,
-            forbidden_keys=SCENARIO_CONTAMINATION_KEYS,
-            forbidden_values=event_markers,
-            skip_top_level_value_keys=_ORDER_TOP_LEVEL_ID_KEYS,
+        safe_doc = _native_safe_doc(doc)
+        hits = list(
+            dict.fromkeys(
+                [
+                    *_find_nested_scenario_contamination(
+                        doc,
+                        forbidden_keys=SCENARIO_CONTAMINATION_KEYS,
+                        forbidden_values=event_markers,
+                        skip_top_level_value_keys=_ORDER_TOP_LEVEL_ID_KEYS,
+                    ),
+                    *_find_nested_scenario_contamination(
+                        safe_doc,
+                        forbidden_keys=SCENARIO_CONTAMINATION_KEYS,
+                        forbidden_values=event_markers,
+                        skip_top_level_value_keys=_ORDER_TOP_LEVEL_ID_KEYS,
+                    ),
+                ]
+            )
         )
         if hits:
             raise SimulatedDataValidationError(
                 "SCENARIO_CONTAMINATION_IN_ORDERS",
-                f"Operational order {doc.get('_id')!r} carries scenario contamination at {hits}",
+                f"Operational order {safe_doc.get('_id')!r} carries scenario contamination at {hits}",
             )
         for key in ("_id", "id", "orderId", "transactionId"):
-            value = str(doc.get(key) or "").strip()
+            value = str(safe_doc.get(key) or "").strip()
             if value:
                 order_ids.add(value)
-        order_sid = source_id_for_document(SourceKind.ORDERS, doc)
+        order_sid = source_id_for_document(SourceKind.ORDERS, safe_doc)
         order_ids.add(order_sid)
-        tx_key = _canonical_transaction_key(SourceKind.ORDERS, doc, order_sid)
+        tx_key = _canonical_transaction_key(SourceKind.ORDERS, safe_doc, order_sid)
         order_ids.add(tx_key)
         order_ids.add(str(transaction_id_for_source(tx_key)))
     return order_ids
@@ -1052,7 +1096,7 @@ def validate_and_separate_scenario_events(
 
     expected_tenant = str(spec.tenant_id)
     valid_store_ids = {
-        str(store_id_for_place(source_id_for_document(SourceKind.PLACE, doc)))
+        str(store_id_for_place(_native_source_id(SourceKind.PLACE, doc)))
         for doc in documents_by_kind.get(SourceKind.PLACE, [])
     }
 
@@ -1095,14 +1139,20 @@ def _operational_document_timestamps(
     kind: SourceKind,
     doc: dict[str, Any],
 ) -> list[tuple[str, datetime]]:
-    # AI_REVENUE_STATS carries forward forecast target ``date``; check issuance metadata only.
+    safe_doc = _native_safe_doc(doc)
+    # Native source.py resolves AI_REVENUE_STATS.source_updated_at from updatedAt,
+    # then falls back to date before createdAt. When updatedAt is absent, date must
+    # also obey as_of; when updatedAt is present, issuance metadata proves pre-cutoff.
     if kind is SourceKind.AI_REVENUE_STATS:
-        fields = ("createdAt", "updatedAt")
+        has_updated_at = bool(str(safe_doc.get("updatedAt") or "").strip())
+        fields: tuple[str, ...] = (
+            ("createdAt", "updatedAt") if has_updated_at else ("createdAt", "updatedAt", "date")
+        )
     else:
         fields = _QUERY_DATE_FIELDS.get(kind, ("createdAt", "updatedAt"))
     timestamps: list[tuple[str, datetime]] = []
     for field_name in fields:
-        raw = doc.get(field_name)
+        raw = safe_doc.get(field_name)
         if raw is not None and raw != "":
             timestamps.append((field_name, parse_datetime(raw, field_name=f"{kind.value}.{field_name}")))
     return timestamps
@@ -1132,7 +1182,7 @@ def filter_point_in_time_documents(
                 excluded.append(
                     {
                         "source_kind": kind.value,
-                        "source_id": source_id_for_document(kind, doc),
+                        "source_id": _native_source_id(kind, doc),
                         "reason": "FUTURE_INFORMATION_EXCLUDED",
                         "fields": dict(sorted(future_fields)),
                         "as_of": cutoff.isoformat(),
@@ -1168,11 +1218,12 @@ def _extract_ref(
     sid: str | None = None,
     field_name: str = "ref",
 ) -> str:
-    if isinstance(value, dict):
-        has_under = "_id" in value
-        has_id = "id" in value
-        under_val = str(value.get("_id") or "").strip() if has_under else ""
-        id_val = str(value.get("id") or "").strip() if has_id else ""
+    safe_value = json_safe(value)
+    if isinstance(safe_value, dict):
+        has_under = "_id" in safe_value
+        has_id = "id" in safe_value
+        under_val = str(safe_value.get("_id") or "").strip() if has_under else ""
+        id_val = str(safe_value.get("id") or "").strip() if has_id else ""
         context = (
             f"{kind.value} {sid!r} {field_name}"
             if kind is not None and sid is not None
@@ -1194,7 +1245,7 @@ def _extract_ref(
                 f"{context} has conflicting _id ({under_val!r}) and id ({id_val!r})",
             )
         return under_val or id_val
-    return str(value or "").strip()
+    return str(safe_value or "").strip()
 
 
 def _extract_consistent_field_ref(
@@ -1244,15 +1295,21 @@ def validate_source_identities(
     """Validate unique source IDs, canonical transaction IDs, and single-tenant ownership."""
     spec.require_pinned_generator_compatible()
     validate_supported_source_kinds(documents_by_kind)
+    normalized_foreign_mongo_ids = frozenset(
+        _native_id_text(value) for value in allow_foreign_order_mongo_ids if _native_id_text(value)
+    )
+    safe_docs_by_kind = {
+        kind: [_native_safe_doc(doc) for doc in docs]
+        for kind, docs in documents_by_kind.items()
+        if kind in SUPPORTED_PINNED_SOURCE_KINDS
+    }
     per_kind_counts: dict[str, int] = {}
     merchant_ids: set[str] = set()
     place_ids: set[str] = set()
     device_ids: set[str] = set()
     device_place_by_id: dict[str, str] = {}
 
-    for kind, docs in documents_by_kind.items():
-        if kind not in SUPPORTED_PINNED_SOURCE_KINDS:
-            continue
+    for kind, docs in safe_docs_by_kind.items():
         seen_mongo_ids: set[str] = set()
         seen_source_ids: set[str] = set()
         seen_store_uuids: set[str] = set()
@@ -1299,7 +1356,7 @@ def validate_source_identities(
                 if merchant_ref != spec.merchant_source_id:
                     if not (
                         kind is SourceKind.ORDERS
-                        and mongo_id in allow_foreign_order_mongo_ids
+                        and mongo_id in normalized_foreign_mongo_ids
                         and bool(merchant_ref)
                     ):
                         raise SimulatedDataValidationError(
@@ -1328,7 +1385,7 @@ def validate_source_identities(
 
     has_non_merchant_docs = any(
         kind is not SourceKind.MERCHANT and bool(docs)
-        for kind, docs in documents_by_kind.items()
+        for kind, docs in safe_docs_by_kind.items()
     )
     if has_non_merchant_docs and spec.merchant_source_id not in merchant_ids:
         raise SimulatedDataValidationError(
@@ -1336,7 +1393,7 @@ def validate_source_identities(
             f"Merchant {spec.merchant_source_id!r} is missing from admitted documents",
         )
 
-    for device in documents_by_kind.get(SourceKind.DEVICE, []):
+    for device in safe_docs_by_kind.get(SourceKind.DEVICE, []):
         device_sid = source_id_for_document(SourceKind.DEVICE, device)
         place_ref = _extract_consistent_field_ref(
             SourceKind.DEVICE, device_sid, device, "place", "placeId"
@@ -1349,7 +1406,7 @@ def validate_source_identities(
         device_place_by_id[device_sid] = place_ref
 
     seen_tx_ids: set[str] = set()
-    for order in documents_by_kind.get(SourceKind.ORDERS, []):
+    for order in safe_docs_by_kind.get(SourceKind.ORDERS, []):
         order_sid = source_id_for_document(SourceKind.ORDERS, order)
         order_key = _canonical_transaction_key(SourceKind.ORDERS, order, order_sid)
         tx_uuid = str(transaction_id_for_source(order_key))
@@ -1388,7 +1445,7 @@ def validate_source_identities(
         SourceKind.AI_REVENUE_STATS,
         SourceKind.DEVICE_LOG,
     ):
-        for doc in documents_by_kind.get(required_place_kind, []):
+        for doc in safe_docs_by_kind.get(required_place_kind, []):
             doc_sid = source_id_for_document(required_place_kind, doc)
             place_ref = _extract_consistent_field_ref(
                 required_place_kind, doc_sid, doc, "place", "placeId"
@@ -1415,7 +1472,7 @@ def validate_source_identities(
                     )
 
     for optional_place_kind in (SourceKind.CAMPAIGN, SourceKind.PROMOTIONS, SourceKind.MEMBER):
-        for doc in documents_by_kind.get(optional_place_kind, []):
+        for doc in safe_docs_by_kind.get(optional_place_kind, []):
             if "place" in doc or "placeId" in doc:
                 doc_sid = source_id_for_document(optional_place_kind, doc)
                 place_ref = _extract_consistent_field_ref(
@@ -1486,6 +1543,10 @@ def _coerce_query_dates(kind: SourceKind, document: dict[str, Any]) -> dict[str,
         value = out.get(field_name)
         if isinstance(value, datetime) or (isinstance(value, str) and value.strip()):
             out[field_name] = parse_datetime(value, field_name=f"{kind.value}.{field_name}")
+        elif isinstance(value, date):
+            out[field_name] = parse_datetime(
+                json_safe(value), field_name=f"{kind.value}.{field_name}"
+            )
     return out
 
 
@@ -1517,7 +1578,7 @@ class _Collection:
     def __init__(self, documents: list[dict[str, Any]]) -> None:
         seen_ids: set[str] = set()
         for doc in documents:
-            mongo_id = str(doc.get("_id") or "").strip()
+            mongo_id = _native_id_text(doc.get("_id"))
             if not mongo_id:
                 raise SimulatedDataValidationError(
                     "MISSING_MONGO_ID", "Mongo document is missing non-empty _id"
@@ -1527,7 +1588,7 @@ class _Collection:
                     "DUPLICATE_MONGO_ID", f"Duplicate Mongo _id {mongo_id!r} in collection"
                 )
             seen_ids.add(mongo_id)
-        self.documents = sorted(documents, key=lambda d: str(d["_id"]))
+        self.documents = sorted(documents, key=lambda d: _native_id_text(d["_id"]))
         self.queries = 0
 
     @classmethod
@@ -1543,8 +1604,10 @@ class _Collection:
                 value = document.get(key)
                 if value is None:
                     return False
+                if key == "_id":
+                    value = str(json_safe(value))
                 for operator, bound in condition.items():
-                    bound = str(bound) if key == "_id" else bound
+                    bound = str(json_safe(bound)) if key == "_id" else bound
                     ok = {"$gte": value >= bound, "$lt": value < bound, "$gt": value > bound}[operator]
                     if not ok:
                         return False
@@ -2060,15 +2123,15 @@ def _reconcile_simulated_dataset_with_snapshots(
     combined_docs = {**normalized_docs, SourceKind.ORDERS: combined_orders}
 
     base_mongo_ids = {
-        str(doc.get("_id") or "").strip()
+        _native_id_text(doc.get("_id"))
         for doc in base_orders
-        if str(doc.get("_id") or "").strip()
+        if _native_id_text(doc.get("_id"))
     }
     extra_only_mongo_ids = frozenset(
         {
-            str(doc.get("_id") or "").strip()
+            _native_id_text(doc.get("_id"))
             for doc in normalized_extra
-            if str(doc.get("_id") or "").strip()
+            if _native_id_text(doc.get("_id"))
         }
         - base_mongo_ids
     )
@@ -2409,7 +2472,7 @@ def _build_manifest_from_prepared_with_snapshots(
         )
 
     place_source_ids = [
-        source_id_for_document(SourceKind.PLACE, doc)
+        _native_source_id(SourceKind.PLACE, doc)
         for doc in normalized_docs.get(SourceKind.PLACE, [])
     ]
     store_inventory = build_store_inventory(spec.merchant_source_id, place_source_ids)
@@ -2760,7 +2823,7 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
         spec.as_of,
     )
     place_ids = [
-        source_id_for_document(SourceKind.PLACE, doc)
+        _native_source_id(SourceKind.PLACE, doc)
         for doc in admitted_places_map.get(SourceKind.PLACE, [])
     ]
     events = (

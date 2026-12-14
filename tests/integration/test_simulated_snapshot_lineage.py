@@ -1726,3 +1726,225 @@ def test_comparison_only_sitescore_and_extended_specs_cannot_materialize_or_clai
     assert receipt["config"]["comparison_only"] is False
     assert receipt["store_population_comparison"]["left"]["comparison_only"] is False
     assert receipt["store_population_comparison"]["right"]["comparison_only"] is True
+
+
+def test_native_json_safe_identity_and_scenario_isolation_match_backfill_envelopes() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+
+    # Finding 1(i): raw bytes place ID b"AB" serializes via native json_safe to "4142"
+    # and must match comparison/inventory/backfill envelopes identically.
+    bytes_docs = deepcopy(docs)
+    original_store0_id = bytes_docs[SourceKind.PLACE][0]["_id"]
+    bytes_docs[SourceKind.PLACE][0]["_id"] = b"AB"
+    bytes_docs[SourceKind.PLACE][0]["id"] = b"AB"
+    for device in bytes_docs[SourceKind.DEVICE]:
+        if device["place"]["_id"] == original_store0_id:
+            device["place"]["_id"] = b"AB"
+    for order in bytes_docs[SourceKind.ORDERS]:
+        if order["place"]["_id"] == original_store0_id:
+            order["place"]["_id"] = b"AB"
+
+    target_places = readback.expected_store_source_ids(readback.SITESCORE_MERCHANT_ID, 360)
+    target_places[0] = "4142"
+
+    conflict_receipt = readback.build_simulated_manifest_receipt(
+        spec,
+        bytes_docs,
+        comparison_target_place_ids=target_places,
+        filter_future=True,
+        replay=True,
+    )
+    expected_uuid_4142 = str(store_id_for_place("4142"))
+    assert expected_uuid_4142 == "6d2b0f8a-648d-5acb-b11b-f32cc1d0dc05"
+    inv_by_src = {row["source_store_id"]: row for row in conflict_receipt["store_inventory"]}
+    assert "4142" in inv_by_src
+    assert inv_by_src["4142"]["store_id"] == expected_uuid_4142
+
+    cmp_conflict = conflict_receipt["store_population_comparison"]
+    assert cmp_conflict["has_identity_conflict"] is True
+    assert cmp_conflict["disjointness_verified"] is False
+    assert "CROSS_TENANT_IDENTITY_CONFLICT" in cmp_conflict["non_mappable_reasons"]
+    assert "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS" not in cmp_conflict["non_mappable_reasons"]
+    conflict_types = {row["conflict_type"] for row in cmp_conflict["identity_conflicts"]}
+    assert conflict_types == {"CROSS_TENANT_SAME_SOURCE_ID", "STORE_ID_TENANT_CONFLICT"}
+    assert conflict_receipt["reconciliation"]["snapshot_set_verified"] is True
+    assert conflict_receipt["reconciliation"]["reconciled"] is True
+    assert conflict_receipt["reconciliation"]["replay_verified"] is True
+
+    # Duplicate normalized IDs (b"AB" vs "4142") and mismatched _id/id (b"AB" vs "b'AB'") fail closed.
+    dup_bytes_docs = deepcopy(bytes_docs)
+    dup_bytes_docs[SourceKind.PLACE][1]["_id"] = "4142"
+    dup_bytes_docs[SourceKind.PLACE][1]["id"] = "4142"
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_SOURCE_ID"):
+        readback.build_simulated_manifest_receipt(spec, dup_bytes_docs, filter_future=True)
+
+    mismatched_id_docs = deepcopy(bytes_docs)
+    mismatched_id_docs[SourceKind.PLACE][0]["id"] = "b'AB'"
+    with pytest.raises(readback.SimulatedDataValidationError, match="IDENTITY_FIELD_CONFLICT"):
+        readback.build_simulated_manifest_receipt(spec, mismatched_id_docs, filter_future=True)
+
+    # Positive case: b"AB" against disjoint SiteScore 360 targets succeeds cleanly.
+    disjoint_targets = readback.expected_store_source_ids(readback.SITESCORE_MERCHANT_ID, 360)
+    disjoint_receipt = readback.build_simulated_manifest_receipt(
+        spec,
+        bytes_docs,
+        comparison_target_place_ids=disjoint_targets,
+        filter_future=True,
+        replay=True,
+    )
+    assert disjoint_receipt["store_population_comparison"]["disjointness_verified"] is True
+    assert disjoint_receipt["store_population_comparison"]["has_identity_conflict"] is False
+
+    # Finding 1(ii): bytes orderId or nested payment marker colliding with future-excluded
+    # event_id="4142" must fail closed across all entrypoints.
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    base_events = readback.default_simulated_scenario_events(spec, place_ids)
+    future_4142 = replace(
+        base_events[0],
+        event_id="4142",
+        injected_at=spec.as_of + timedelta(days=1),
+        effective_from=spec.as_of + timedelta(days=1),
+        effective_until=spec.as_of + timedelta(days=2),
+    )
+
+    docs_bytes_order_id = deepcopy(docs)
+    docs_bytes_order_id[SourceKind.ORDERS][0]["orderId"] = b"AB"
+    for entry in (
+        readback.build_simulated_manifest_receipt,
+        readback.build_simulated_snapshot_manifest,
+        readback.reconcile_simulated_dataset,
+    ):
+        with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_ORDER_ID_COLLISION"):
+            entry(spec, docs_bytes_order_id, scenario_events=[future_4142], filter_future=True)
+
+    docs_bytes_payment = deepcopy(docs)
+    docs_bytes_payment[SourceKind.ORDERS][0]["payment"]["event_id"] = b"AB"
+    docs_bytes_payment_key = deepcopy(docs)
+    docs_bytes_payment_key[SourceKind.ORDERS][0]["payment"]["events"] = {b"AB": True}
+    docs_bytes_unprojected = deepcopy(docs)
+    docs_bytes_unprojected[SourceKind.ORDERS][0]["unprojected_meta"] = b"AB"
+    for contaminated_docs in (docs_bytes_payment, docs_bytes_payment_key, docs_bytes_unprojected):
+        for entry in (
+            readback.build_simulated_manifest_receipt,
+            readback.build_simulated_snapshot_manifest,
+            readback.reconcile_simulated_dataset,
+        ):
+            with pytest.raises(
+                readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"
+            ):
+                entry(spec, contaminated_docs, scenario_events=[future_4142], filter_future=True)
+
+
+def test_ai_revenue_stats_future_forecast_requires_pre_cutoff_issuance_metadata() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    first = docs[SourceKind.ORDERS][0]
+    baseline_receipt = readback.build_simulated_manifest_receipt(spec, docs, filter_future=True)
+
+    # Negative cases: future target date without updatedAt (native source.py falls back to date
+    # before createdAt) must be excluded under filter_future=True and rejected when filter_future=False.
+    future_forecast_cases = (
+        dict(
+            _id="FC-1",
+            merchant=first["merchant"],
+            place=first["place"],
+            date=spec.as_of + timedelta(days=1),
+            predict=100,
+        ),
+        dict(
+            _id="FC-1",
+            merchant=first["merchant"],
+            place=first["place"],
+            date=spec.as_of + timedelta(days=1),
+            createdAt=spec.as_of - timedelta(hours=1),
+            predict=100,
+        ),
+        dict(
+            _id="FC-1",
+            merchant=first["merchant"],
+            place=first["place"],
+            date=(spec.as_of + timedelta(days=1)).date(),
+            predict=100,
+        ),
+    )
+    for forecast_doc in future_forecast_cases:
+        docs_future_fc = deepcopy(docs)
+        docs_future_fc[SourceKind.AI_REVENUE_STATS] = [forecast_doc]
+
+        for filter_entry in (
+            readback.build_simulated_manifest_receipt,
+            readback.build_simulated_snapshot_manifest,
+        ):
+            filtered = filter_entry(spec, docs_future_fc, filter_future=True)
+            assert "ai_revenue_stats" not in filtered["per_kind_counts"]
+            assert filtered["operational_content_sha256"] == baseline_receipt["operational_content_sha256"]
+            assert len(filtered["excluded_future_documents"]) == 1
+            excl = filtered["excluded_future_documents"][0]
+            assert excl["source_kind"] == "ai_revenue_stats"
+            assert excl["source_id"] == "FC-1"
+            assert excl["reason"] == "FUTURE_INFORMATION_EXCLUDED"
+            assert "date" in excl["fields"]
+
+        rec_filtered = readback.reconcile_simulated_dataset(spec, docs_future_fc, filter_future=True)
+        assert rec_filtered["excluded_future_documents_count"] == 1
+        assert rec_filtered["reconciled"] is True
+
+        for strict_entry in (
+            lambda d=docs_future_fc: readback.build_simulated_manifest_receipt(spec, d, filter_future=False),
+            lambda d=docs_future_fc: readback.build_simulated_snapshot_manifest(spec, d, filter_future=False),
+            lambda d=docs_future_fc: readback.reconcile_simulated_dataset(spec, d, filter_future=False),
+            lambda d=docs_future_fc: readback.validate_no_future_leakage(d, spec.as_of),
+        ):
+            with pytest.raises(readback.SimulatedDataValidationError, match="FUTURE_INFORMATION_LEAKAGE"):
+                strict_entry()
+
+    # Future createdAt or updatedAt on AI_REVENUE_STATS also fails closed / excludes.
+    for future_ts_override in (
+        {"createdAt": spec.as_of + timedelta(hours=1), "updatedAt": spec.as_of - timedelta(hours=1)},
+        {"createdAt": spec.as_of - timedelta(hours=1), "updatedAt": spec.as_of + timedelta(hours=1)},
+    ):
+        docs_future_issued = deepcopy(docs)
+        docs_future_issued[SourceKind.AI_REVENUE_STATS] = [
+            dict(
+                _id="FC-1",
+                merchant=first["merchant"],
+                place=first["place"],
+                date=spec.as_of + timedelta(days=1),
+                predict=100,
+                **future_ts_override,
+            )
+        ]
+        filtered_bad_issue = readback.build_simulated_manifest_receipt(
+            spec, docs_future_issued, filter_future=True
+        )
+        assert "ai_revenue_stats" not in filtered_bad_issue["per_kind_counts"]
+        assert len(filtered_bad_issue["excluded_future_documents"]) == 1
+        with pytest.raises(readback.SimulatedDataValidationError, match="FUTURE_INFORMATION_LEAKAGE"):
+            readback.build_simulated_manifest_receipt(spec, docs_future_issued, filter_future=False)
+
+    # Positive case: forward target date with pre-cutoff createdAt and updatedAt is admitted.
+    docs_valid_fc = deepcopy(docs)
+    docs_valid_fc[SourceKind.AI_REVENUE_STATS] = [
+        dict(
+            _id="FC-1",
+            merchant=first["merchant"],
+            place=first["place"],
+            date=spec.as_of + timedelta(days=1),
+            createdAt=spec.as_of - timedelta(hours=1),
+            updatedAt=spec.as_of - timedelta(hours=1),
+            predict=100,
+        )
+    ]
+    for filter_flag in (False, True):
+        valid_receipt = readback.build_simulated_manifest_receipt(
+            spec, docs_valid_fc, filter_future=filter_flag, replay=True
+        )
+        assert valid_receipt["per_kind_counts"]["ai_revenue_stats"] == 1
+        assert valid_receipt["excluded_future_documents"] == []
+        assert valid_receipt["operational_content_sha256"] != baseline_receipt["operational_content_sha256"]
+        assert valid_receipt["reconciliation"]["reconciled"] is True
+        assert valid_receipt["reconciliation"]["replay_verified"] is True
+        assert valid_receipt["reconciliation"]["snapshot_set_verified"] is True
