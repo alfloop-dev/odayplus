@@ -214,6 +214,10 @@ class BusinessWeb:
                 "model_version": "sitescore-2026.09",
                 "problem_hash": "f" * 64,
                 "is_stale": False,
+                "result": {
+                    "modelled_constraint_classes": ["CAPITAL"],
+                    "unmodelled_constraint_classes": ["LEASE"],
+                },
             },
             "approval_disclosure_readiness": {
                 "ready": True, "scenario_id": "NP-SCN-31", "tenant_id": TENANT,
@@ -247,6 +251,8 @@ class BusinessWeb:
             "model_version": "adlift-1",
             "feature_version": "fs-14",
             "source_snapshot_ids": ["snap-201"],
+            "treatment_store_ids": ["ST-0412"],
+            "control_store_ids": ["ST-0413"],
             "generated_at": NOW,
         }
         self.intake = {
@@ -682,15 +688,28 @@ class BusinessWeb:
                               "solved_at": NOW, "model_version": self.scenario["model_version"],
                               "problem_hash": self.scenario["solve"]["problem_hash"],
                               "is_stale": False,
-                              "result": {"unmodelled_constraint_classes": ["LEASE"]}},
+                              "result": {"modelled_constraint_classes": ["CAPITAL"],
+                                         "unmodelled_constraint_classes": ["LEASE"]}},
                 })
                 self.scenario["status_history"].append("solved")
                 self.rebalance.update({
                     "status": "netplanreview", "selectedScenarioId": None,
-                    "netPlanJob": {"id": self.scenario["scenario_id"], "completedAt": NOW},
+                    "netPlanJob": {
+                        "id": self.scenario["scenario_id"],
+                        "status": "optimal",
+                        "completedAt": NOW,
+                        "modelVersion": self.scenario["model_version"],
+                        "featureVersion": self.scenario["feature_version"],
+                        "solverVersion": self.scenario["solver_version"],
+                    },
                     "netPlanScenarios": [{"id": self.scenario["scenario_id"],
                                           "modelledConstraintClasses": ["CAPITAL"],
-                                          "unmodelledConstraintClasses": ["LEASE"]}],
+                                          "unmodelledConstraintClasses": ["LEASE"],
+                                          "solverStatus": "optimal",
+                                          "solverVersion": self.scenario["solver_version"],
+                                          "isStale": False,
+                                          "isInfeasible": False,
+                                          "leaseDataProvenance": None}],
                 })
             event_id = self.event(
                 ctx,
@@ -1033,6 +1052,8 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
                         "campaign_configuration_revision": 1,
                         "declared_data_version": "data-2026-10-08",
                         "source_snapshot_ids": ["snap-201"],
+                        "treatment_store_ids": ["ST-0412"],
+                        "candidate_control_store_ids": ["ST-0413"],
                     }
                 ],
                 "reason": "Offline Q4 AdLift incrementality run",
@@ -1239,12 +1260,15 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
             "job_report_campaign_ids": ["CMP-3001"],
             "result_id": "ALR-77",
             "previous_result_id": "ALR-76",
+            "previous_report_version": 1,
             "report_version": 2,
             "report_sha256": expected_report_sha,
             "campaign_id": "CMP-3001",
             "model_version": "adlift-1",
             "feature_version": "fs-14",
             "source_snapshot_ids": ["snap-201"],
+            "treatment_store_ids": ["ST-0412"],
+            "control_store_ids": ["ST-0413"],
             "generated_at": NOW,
             "campaign_configuration_revision": 1,
             "declared_data_version": "data-2026-10-08",
@@ -1256,6 +1280,8 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
                 "model_version": "adlift-1",
                 "feature_version": "fs-14",
                 "source_snapshot_ids": ["snap-201"],
+                "treatment_store_ids": ["ST-0412"],
+                "control_store_ids": ["ST-0413"],
                 "generated_at": NOW,
             },
         }
@@ -3249,13 +3275,32 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
     class RealApprovalProducerWeb(BusinessWeb):
         def __init__(self) -> None:
             super().__init__()
-            self.scenario["solve"]["problem_hash"] = repo.get_solve(scenario.scenario_id).problem_hash
+            actual_solve = repo.get_solve(scenario.scenario_id)
+            assert actual_solve is not None
+            self.modelled_classes = list(actual_solve.result.modelled_constraint_classes)
+            self.unmodelled_classes = list(actual_solve.result.unmodelled_constraint_classes)
+            self.scenario["solve"]["problem_hash"] = actual_solve.problem_hash
+            self.scenario["solve"]["result"] = {
+                "modelled_constraint_classes": list(self.modelled_classes),
+                "unmodelled_constraint_classes": list(self.unmodelled_classes),
+            }
             self.scenario["approval_disclosure_readiness"] = service.inspect_approval_disclosure(scenario.scenario_id)
             assert self.scenario["approval_disclosure_readiness"]["ready"] is True
             self.observed_times: list[str] = []
 
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
             response = super().request(method, path, **kwargs)
+            if method == "POST" and path.endswith("/netplan/solve") and response.status == 200:
+                self.scenario["solve"]["result"] = {
+                    "modelled_constraint_classes": list(self.modelled_classes),
+                    "unmodelled_constraint_classes": list(self.unmodelled_classes),
+                }
+                for row in self.rebalance.get("netPlanScenarios", []):
+                    row["modelledConstraintClasses"] = list(self.modelled_classes)
+                    row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
+                for row in response.payload.get("store", {}).get("netPlanScenarios", []):
+                    row["modelledConstraintClasses"] = list(self.modelled_classes)
+                    row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
             if method == "GET" and path == f"/api/v1/netplan/scenarios/{scenario.scenario_id}" and response.status == 200:
                 # Consecutive actual GET producer calls must change checked_at,
                 # not business identity. BFF/auth/solve shell is still OFFLINE.

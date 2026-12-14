@@ -174,6 +174,7 @@ AUDIT_EVENTS_PATH = "/api/v1/audit/events"
 #: ``event_type`` of the API's RBAC allow/deny decisions (shared/audit/policy.py).
 SECURITY_EVENT_TYPE = "security.authorization"
 DURABLE_AUDIT_SOURCES = frozenset({"platform", "durable-readback"})
+NETPLAN_FEASIBLE_SOLVER_STATUSES = frozenset({"optimal", "feasible"})
 #: Actor slots a journey may use. ``denied`` is always required.
 ACTOR_SLOTS = ("primary", "approver", "marketer", "denied")
 
@@ -687,13 +688,17 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 actor="marketer",
                 required=(
                     "report_id",
+                    "report_version",
                     "campaign_id",
                     "model_version",
                     "feature_version",
                     "source_snapshot_ids",
                 ),
                 response_bindings={"campaign_id": "{record.campaign_id}"},
-                capture={"previous_report_id": "report_id"},
+                capture={
+                    "previous_report_id": "report_id",
+                    "previous_report_version": "report_version",
+                },
             ),
         ),
         body_nonempty={"adlift_job": ("campaigns",)},
@@ -741,6 +746,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 "reports[campaign_id={record.campaign_id}].model_version",
                 "reports[campaign_id={record.campaign_id}].feature_version",
                 "reports[campaign_id={record.campaign_id}].source_snapshot_ids",
+                "reports[campaign_id={record.campaign_id}].treatment_store_ids",
                 "reports[campaign_id={record.campaign_id}].generated_at",
             ),
             result_nonempty=("reports",),
@@ -758,6 +764,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 "model_version",
                 "feature_version",
                 "source_snapshot_ids",
+                "treatment_store_ids",
                 "generated_at",
             ),
             result_read_bindings={
@@ -797,7 +804,11 @@ JOURNEYS: tuple[JourneySpec, ...] = (
             "read_scenario",
             "GET",
             f"{V1}/netplan/scenarios/{{record.scenario_id}}",
-            capture={"scenario_model_version": "model_version"},
+            capture={
+                "scenario_model_version": "model_version",
+                "scenario_feature_version": "feature_version",
+                "scenario_solver_version": "solver_version",
+            },
         ),
         extra_reads=(Step(
             "read_rebalance_projection", "GET", f"{V1}/operator/network-rebalance",
@@ -909,12 +920,16 @@ JOURNEYS: tuple[JourneySpec, ...] = (
             "solve.problem_hash",
             "solve.is_stale",
             "solve.solved_at",
+            "solve.result.modelled_constraint_classes",
+            "solve.result.unmodelled_constraint_classes",
+            "solve.execution_metadata.lease_admissibility",
             "approval_disclosure_readiness",
             "approvals",
         ),
         provenance_paths=("scenario_id", "tenant_id", "status", "options_by_entity"),
         model_provenance_paths=("model_version", "feature_version", "solver_version"),
         disclosure_keys=(
+            "solve.result.modelled_constraint_classes",
             "solve.result.unmodelled_constraint_classes",
             "approvals[approval_id={captured.approval_id}].modelled_constraint_classes",
             "approvals[approval_id={captured.approval_id}].unmodelled_constraint_classes",
@@ -1225,6 +1240,153 @@ def _nonempty_string_list(value: Any) -> list[str] | None:
     return [item.strip() for item in value]
 
 
+def _string_list(value: Any) -> list[str] | None:
+    if not isinstance(value, list) or not all(_nonempty_str(item) for item in value):
+        return None
+    return [item.strip() for item in value]
+
+
+def _contains_simulated_lease_text(value: str) -> bool:
+    cleaned = re.sub(r"\bnon[-_\s]+simulated\b", "", value, flags=re.IGNORECASE)
+    return "simulated" in cleaned.strip().lower()
+
+
+def find_netplan_simulated_lease_markers(payload: Any, path: str = "$") -> list[str]:
+    """Detect native NetPlan simulated-lease provenance markers anywhere in payload."""
+
+    findings: list[str] = []
+    if isinstance(payload, Mapping):
+        for key, value in payload.items():
+            child_path = f"{path}.{key}"
+            if key in {
+                "lease_admissibility",
+                "leaseDataProvenance",
+                "lease_data_provenance",
+                "solve_lease_provenance",
+            }:
+                if value is None:
+                    continue
+                if not isinstance(value, Mapping):
+                    findings.append(f"{child_path}=invalid_type:{type(value).__name__}")
+                    continue
+                for flag in ("simulated_data_only", "simulatedDataOnly", "is_simulated", "isSimulated"):
+                    if flag in value and value[flag] is not False:
+                        findings.append(f"{child_path}.{flag}={value[flag]!r}")
+                for pkey in ("data_provenance", "dataProvenance"):
+                    if pkey in value and value[pkey] is not None:
+                        if not isinstance(value[pkey], str):
+                            findings.append(
+                                f"{child_path}.{pkey}=invalid_type:{type(value[pkey]).__name__}"
+                            )
+                        elif _contains_simulated_lease_text(value[pkey]):
+                            findings.append(f"{child_path}.{pkey}={value[pkey].strip()}")
+                for nkey in ("validation_notice", "validationNotice"):
+                    if (
+                        nkey in value
+                        and isinstance(value[nkey], str)
+                        and _contains_simulated_lease_text(value[nkey])
+                    ):
+                        findings.append(f"{child_path}.{nkey}=simulated_notice")
+                for skey in ("evidence_snapshot_ids", "evidenceSnapshotIds"):
+                    if skey in value and isinstance(value[skey], list):
+                        for idx, item in enumerate(value[skey]):
+                            if isinstance(item, str) and _contains_simulated_lease_text(item):
+                                findings.append(f"{child_path}.{skey}[{idx}]={item.strip()}")
+            else:
+                findings.extend(find_netplan_simulated_lease_markers(value, child_path))
+    elif isinstance(payload, list):
+        for idx, item in enumerate(payload):
+            findings.extend(find_netplan_simulated_lease_markers(item, f"{path}[{idx}]"))
+    return findings
+
+
+def _extract_adlift_report_provenance(
+    report: Any,
+    *,
+    expected_campaign_id: Any,
+    authorized_campaign: Mapping[str, Any],
+    previous_report_version: Any,
+    prefix: str,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    if not isinstance(report, dict):
+        return None, [f"{prefix}=<not-object>"]
+    errors: list[str] = []
+    markers = find_surrogate_values(report)
+    if markers:
+        errors.append(f"{prefix}.surrogatePaths={markers[:5]!r}")
+    report_id = report.get("report_id")
+    if not _nonempty_str(report_id):
+        errors.append(f"{prefix}.report_id={report_id!r} (expected non-empty string)")
+    report_version = report.get("report_version")
+    if type(report_version) is not int or report_version < 1:
+        errors.append(f"{prefix}.report_version={report_version!r} (expected positive int)")
+    elif (
+        type(previous_report_version) is int
+        and previous_report_version >= 1
+        and report_version <= previous_report_version
+    ):
+        errors.append(
+            f"{prefix}.report_version={report_version!r} (expected > previous {previous_report_version!r})"
+        )
+    campaign_id = report.get("campaign_id")
+    if not _nonempty_str(campaign_id) or campaign_id != expected_campaign_id:
+        errors.append(f"{prefix}.campaign_id={campaign_id!r} (expected {expected_campaign_id!r})")
+    model_version = report.get("model_version")
+    if not _nonempty_str(model_version):
+        errors.append(f"{prefix}.model_version={model_version!r} (expected non-empty string)")
+    feature_version = report.get("feature_version")
+    if not _nonempty_str(feature_version):
+        errors.append(f"{prefix}.feature_version={feature_version!r} (expected non-empty string)")
+    generated_at = report.get("generated_at")
+    if not _nonempty_str(generated_at):
+        errors.append(f"{prefix}.generated_at={generated_at!r} (expected non-empty string)")
+    expected_snapshots = _nonempty_string_list(authorized_campaign.get("source_snapshot_ids"))
+    report_snapshots = _nonempty_string_list(report.get("source_snapshot_ids"))
+    if report_snapshots is None:
+        errors.append(
+            f"{prefix}.source_snapshot_ids={report.get('source_snapshot_ids')!r} (expected non-empty string list)"
+        )
+    elif expected_snapshots is None or sorted(set(report_snapshots)) != sorted(
+        set(expected_snapshots)
+    ):
+        errors.append(
+            f"{prefix}.source_snapshot_ids={report_snapshots!r} (expected {expected_snapshots!r})"
+        )
+    expected_treatment = _nonempty_string_list(authorized_campaign.get("treatment_store_ids"))
+    report_treatment = _nonempty_string_list(report.get("treatment_store_ids"))
+    if report_treatment is None:
+        errors.append(
+            f"{prefix}.treatment_store_ids={report.get('treatment_store_ids')!r} (expected non-empty string list)"
+        )
+    elif expected_treatment is None or report_treatment != expected_treatment:
+        errors.append(
+            f"{prefix}.treatment_store_ids={report_treatment!r} (expected {expected_treatment!r})"
+        )
+    expected_controls = _string_list(authorized_campaign.get("candidate_control_store_ids"))
+    report_controls = _string_list(report.get("control_store_ids"))
+    if report_controls is None:
+        errors.append(
+            f"{prefix}.control_store_ids={report.get('control_store_ids')!r} (expected string list)"
+        )
+    elif expected_controls is None or not (set(report_controls) <= set(expected_controls)):
+        errors.append(
+            f"{prefix}.control_store_ids={report_controls!r} (expected subset of {expected_controls!r})"
+        )
+    provenance = {
+        "report_id": report_id,
+        "report_version": report_version,
+        "report_sha256": outcome_content_digest(report) if not markers else None,
+        "campaign_id": campaign_id,
+        "model_version": model_version,
+        "feature_version": feature_version,
+        "source_snapshot_ids": report_snapshots,
+        "treatment_store_ids": report_treatment,
+        "control_store_ids": report_controls,
+        "generated_at": generated_at,
+    }
+    return provenance, errors
+
+
 def _operations_transition_reason(body: Mapping[str, Any]) -> str | None:
     for key in ("reason", "note"):
         value = body.get(key)
@@ -1284,6 +1446,7 @@ def netplan_disclosure_ready(
         and proof.get("solver_problem_hash") == dig(payload, "solve.problem_hash")
         and _present(proof.get("policy_version_id")) and _present(proof.get("checked_at"))
         and type(proof.get("requires_acknowledgement")) is bool
+        and not find_netplan_simulated_lease_markers(payload)
         and (not proof["requires_acknowledgement"] or _present(proof.get("acknowledgement_id")))
     )
 
@@ -1732,6 +1895,10 @@ class JourneyScope:
                         else None
                     ),
                     "source_snapshot_ids": _nonempty_string_list(adlift_campaign.get("source_snapshot_ids")),
+                    "treatment_store_ids": _nonempty_string_list(adlift_campaign.get("treatment_store_ids")),
+                    "candidate_control_store_ids": _string_list(
+                        adlift_campaign.get("candidate_control_store_ids")
+                    ),
                 } if self.journey_id == "growth" else None,
                 "price_action_decision": (
                     str(_as_dict(_as_dict(self.writes.get("price_action")).get("body")).get("decision") or "").strip()
@@ -2030,6 +2197,20 @@ def journey_scope(
                             (
                                 "business-data",
                                 "authorized campaign needs non-empty declared_data_version provenance",
+                            )
+                        )
+                    if _nonempty_string_list(campaign.get("treatment_store_ids")) is None:
+                        blockers.append(
+                            (
+                                "scope-authorization",
+                                "authorized campaign needs non-empty treatment_store_ids scope",
+                            )
+                        )
+                    if _string_list(campaign.get("candidate_control_store_ids")) is None:
+                        blockers.append(
+                            (
+                                "scope-authorization",
+                                "authorized campaign needs explicit candidate_control_store_ids list",
                             )
                         )
     if spec.policy is not None:
@@ -2380,6 +2561,9 @@ class JourneyRunner:
         self.after_payload: dict[str, Any] = {}
         self.write_responses: dict[str, dict[str, Any]] = {}
         self.before_listings: dict[str, dict[str, Any]] = {}
+        self._adlift_post_report_provenance: dict[str, Any] | None = None
+        self._adlift_post_report_count: int | None = None
+        self._adlift_post_report_campaign_ids: list[Any] | None = None
 
     # -- plumbing ---------------------------------------------------------
 
@@ -2594,6 +2778,8 @@ class JourneyRunner:
         self.grant_reads.setdefault(self.spec.read.actor, correlation_id)
         payload = response.payload
         markers = find_surrogate_values(payload)
+        if self.spec.journey_id == "expansion":
+            markers.extend(find_netplan_simulated_lease_markers(payload))
         if not self.result.check(
             not markers,
             f"read:{self.spec.read.name}:live",
@@ -2610,6 +2796,16 @@ class JourneyRunner:
         ):
             return None
         if not self.bind_record(payload):
+            return None
+        model_missing = [
+            path for path in self.spec.model_provenance_paths if not _present(dig(payload, path))
+        ]
+        if not self.result.check(
+            not model_missing,
+            f"read:{self.spec.read.name}:model_provenance",
+            "complete" if not model_missing else f"missing={model_missing}",
+            "model",
+        ):
             return None
         for name, dotted in self.spec.read.capture.items():
             value = dig(payload, self.path_of(dotted))
@@ -2632,16 +2828,6 @@ class JourneyRunner:
                 dependency,
             ):
                 return None
-        model_missing = [
-            path for path in self.spec.model_provenance_paths if not _present(dig(payload, path))
-        ]
-        if not self.result.check(
-            not model_missing,
-            f"read:{self.spec.read.name}:model_provenance",
-            "complete" if not model_missing else f"missing={model_missing}",
-            "model",
-        ):
-            return None
         if self.spec.journey_id == "intake" and _as_dict(self.scope.writes.get("decide")).get(
             "action"
         ) in {"create", "revise", "duplicate"}:
@@ -2693,6 +2879,8 @@ class JourneyRunner:
             extra_markers = (
                 find_surrogate_values(extra_response.payload) if not extra_response.failed else []
             )
+            if self.spec.journey_id == "expansion" and not extra_response.failed:
+                extra_markers.extend(find_netplan_simulated_lease_markers(extra_response.payload))
             if not self.result.check(
                 not extra_response.failed
                 and extra_response.status in extra.expect
@@ -2709,6 +2897,16 @@ class JourneyRunner:
             for name, dotted in extra.capture.items():
                 # Optional pre-write state (e.g. the latest report before the job).
                 self.captured[name] = dig(extra_response.payload, self.path_of(dotted))
+        if self.spec.journey_id == "growth":
+            prev_version = self.captured.get("previous_report_version")
+            if not self.result.check(
+                type(prev_version) is int and prev_version >= 1,
+                "read:read_adlift_report:version",
+                f"report_version={prev_version!r} (expected positive int)",
+                "business-data",
+            ):
+                return None
+            self.result.captured["previous_report_version"] = prev_version
         if self.spec.journey_id == "governance":
             approval = dig(payload, self.path_of("approvals[id={record.approval_id}]"))
             self.captured["governance_entity_ref"] = _as_dict(approval).get("entityRef") or self.scope.records["approval_id"]
@@ -3008,22 +3206,192 @@ class JourneyRunner:
                 self.captured[name] = value
                 self.result.captured[name] = value
             self.write_responses[step.name] = copy.deepcopy(payload)
+            if self.spec.journey_id == "growth" and step.name == "adlift_job":
+                adlift_markers = find_surrogate_values(payload)
+                if not self.result.check(
+                    not adlift_markers,
+                    "write:adlift_job:live",
+                    "none" if not adlift_markers else f"surrogatePaths={adlift_markers[:5]}",
+                    "data-binding",
+                ):
+                    return False
+                post_status = str(payload.get("status") or "").strip().lower()
+                if post_status in {"failed", "cancelled"}:
+                    self.result.check(
+                        False,
+                        "write:adlift_job:sync_result",
+                        f"status={post_status}",
+                        "worker",
+                    )
+                    return False
+                if post_status == "succeeded" or (
+                    "reports" in payload and payload.get("reports") is not None
+                ):
+                    sync_errors: list[str] = []
+                    if "created" in payload and payload.get("created") is not True:
+                        sync_errors.append(f"created={payload.get('created')!r} (expected True)")
+                    expected_campaign_id = self.scope.records.get("campaign_id")
+                    raw_post_reports = payload.get("reports")
+                    post_campaign_ids = (
+                        [item.get("campaign_id") for item in raw_post_reports if isinstance(item, dict)]
+                        if isinstance(raw_post_reports, list)
+                        else []
+                    )
+                    post_prov: dict[str, Any] | None = None
+                    if (
+                        not isinstance(raw_post_reports, list)
+                        or len(raw_post_reports) != 1
+                        or not isinstance(raw_post_reports[0], dict)
+                        or post_campaign_ids != [expected_campaign_id]
+                    ):
+                        post_count = len(raw_post_reports) if isinstance(raw_post_reports, list) else None
+                        sync_errors.append(
+                            f"post.reports.count={post_count!r} campaigns={post_campaign_ids!r} "
+                            f"(expected exactly 1 report for {expected_campaign_id!r})"
+                        )
+                    else:
+                        authorized_campaign = _as_dict(
+                            _as_dict(self.scope.as_receipt().get("authorized_outcomes")).get(
+                                "adlift_campaign"
+                            )
+                        )
+                        post_prov, prov_errors = _extract_adlift_report_provenance(
+                            raw_post_reports[0],
+                            expected_campaign_id=expected_campaign_id,
+                            authorized_campaign=authorized_campaign,
+                            previous_report_version=self.captured.get("previous_report_version"),
+                            prefix="post.reports",
+                        )
+                        sync_errors.extend(prov_errors)
+                        if post_prov is not None and post_prov.get("report_id") == self.captured.get(
+                            "previous_report_id"
+                        ):
+                            sync_errors.append(
+                                f"post.reports.report_id={post_prov.get('report_id')!r} matches previous report"
+                            )
+                    if not self.result.check(
+                        not sync_errors and post_prov is not None,
+                        "write:adlift_job:sync_result",
+                        "complete" if not sync_errors else f"syncErrors={sync_errors}",
+                        "worker",
+                    ):
+                        return False
+                    self._adlift_post_report_provenance = post_prov
+                    self._adlift_post_report_count = len(raw_post_reports)
+                    self._adlift_post_report_campaign_ids = [expected_campaign_id]
             if self.spec.journey_id == "expansion" and step.name == "solve":
+                solve_markers = [
+                    *find_surrogate_values(payload),
+                    *find_netplan_simulated_lease_markers(payload),
+                ]
+                if not self.result.check(
+                    not solve_markers,
+                    "write:solve:live_lease_provenance",
+                    "none"
+                    if not solve_markers
+                    else f"simulatedLeaseOrSurrogatePaths={solve_markers[:5]}",
+                    "data-binding",
+                ):
+                    return False
+                job_obj = _as_dict(dig(payload, "store.netPlanJob"))
+                proj_row = _as_dict(
+                    dig(payload, self.path_of("store.netPlanScenarios[id={record.scenario_id}]"))
+                )
+                job_status = str(job_obj.get("status") or "").strip().lower()
+                row_solver_status = str(proj_row.get("solverStatus") or "").strip().lower()
+                proj_modelled = _nonempty_string_list(proj_row.get("modelledConstraintClasses"))
+                proj_unmodelled = _nonempty_string_list(proj_row.get("unmodelledConstraintClasses"))
+                proj_problems: list[str] = []
+                if dig(payload, "store.status") != "netplanreview":
+                    proj_problems.append(
+                        f"store.status={dig(payload, 'store.status')!r} (expected 'netplanreview')"
+                    )
+                if job_status not in NETPLAN_FEASIBLE_SOLVER_STATUSES:
+                    proj_problems.append(f"store.netPlanJob.status={job_obj.get('status')!r}")
+                if job_obj.get("modelVersion") != self.captured.get("scenario_model_version"):
+                    proj_problems.append(
+                        f"store.netPlanJob.modelVersion={job_obj.get('modelVersion')!r}"
+                    )
+                if job_obj.get("featureVersion") != self.captured.get("scenario_feature_version"):
+                    proj_problems.append(
+                        f"store.netPlanJob.featureVersion={job_obj.get('featureVersion')!r}"
+                    )
+                if job_obj.get("solverVersion") != self.captured.get("scenario_solver_version"):
+                    proj_problems.append(
+                        f"store.netPlanJob.solverVersion={job_obj.get('solverVersion')!r}"
+                    )
+                if proj_row.get("isStale") is not False:
+                    proj_problems.append(f"isStale={proj_row.get('isStale')!r}")
+                if proj_row.get("isInfeasible") is not False:
+                    proj_problems.append(f"isInfeasible={proj_row.get('isInfeasible')!r}")
+                if row_solver_status not in NETPLAN_FEASIBLE_SOLVER_STATUSES or row_solver_status != job_status:
+                    proj_problems.append(
+                        f"solverStatus={proj_row.get('solverStatus')!r} (job={job_status!r})"
+                    )
+                if proj_row.get("solverVersion") != self.captured.get("scenario_solver_version"):
+                    proj_problems.append(
+                        f"row.solverVersion={proj_row.get('solverVersion')!r}"
+                    )
+                if proj_modelled is None or self.scope.records.get("modelled_class") not in proj_modelled:
+                    proj_problems.append(
+                        f"modelledConstraintClasses={proj_row.get('modelledConstraintClasses')!r}"
+                    )
+                if proj_unmodelled is None or self.scope.records.get("unmodelled_class") not in proj_unmodelled:
+                    proj_problems.append(
+                        f"unmodelledConstraintClasses={proj_row.get('unmodelledConstraintClasses')!r}"
+                    )
+                if not self.result.check(
+                    not proj_problems,
+                    "write:solve:projection_validity",
+                    "valid" if not proj_problems else "; ".join(proj_problems),
+                    "disclosure",
+                ):
+                    return False
+                solve_capture = {
+                    "solve_solver_status": job_status,
+                    "solve_model_version": job_obj.get("modelVersion"),
+                    "solve_feature_version": job_obj.get("featureVersion"),
+                    "solve_solver_version": job_obj.get("solverVersion"),
+                    "solve_is_stale": False,
+                    "solve_is_infeasible": False,
+                    "solve_modelled_classes": proj_modelled,
+                    "solve_unmodelled_classes": proj_unmodelled,
+                    "solve_lease_provenance": copy.deepcopy(proj_row.get("leaseDataProvenance")),
+                }
+                self.captured.update(solve_capture)
+                self.result.captured.update(solve_capture)
                 canonical, _ = self.send(self.spec.read, label="fresh-solve")
                 if not canonical.failed and canonical.status == 200:
+                    canonical_lease_markers = find_netplan_simulated_lease_markers(canonical.payload)
+                    if not self.result.check(
+                        not canonical_lease_markers,
+                        "write:solve:live_lease_provenance",
+                        "none"
+                        if not canonical_lease_markers
+                        else f"simulatedLeasePaths={canonical_lease_markers[:5]}",
+                        "data-binding",
+                    ):
+                        return False
                     if not self.bind_record(canonical.payload, stage="readback", step_name="solve_readback"):
                         return False
                 completed_at = self.captured.get("solve_completed_at")
+                selected_candidate = canonical.payload.get("selected_candidate_id")
                 if not self.result.check(
                     not canonical.failed and canonical.status == 200
                     and not find_surrogate_values(canonical.payload)
                     and canonical.payload.get("status") == "solved"
                     and dig(canonical.payload, "solve.is_stale") is False
-                    and canonical.payload.get("selected_candidate_id") in {None, self.scope.records.get("scenario_id")}
+                    and (selected_candidate is None or selected_candidate == self.scope.records.get("scenario_id"))
                     and dig(canonical.payload, "solve.scenario_id") == self.scope.records.get("scenario_id")
                     and _nonempty_str(self.captured.get("scenario_model_version"))
                     and canonical.payload.get("model_version") == self.captured.get("scenario_model_version")
                     and dig(canonical.payload, "solve.model_version") == self.captured.get("scenario_model_version")
+                    and canonical.payload.get("feature_version") == self.captured.get("scenario_feature_version")
+                    and canonical.payload.get("solver_version") == self.captured.get("scenario_solver_version")
+                    and _nonempty_string_list(dig(canonical.payload, "solve.result.modelled_constraint_classes"))
+                    == self.captured.get("solve_modelled_classes")
+                    and _nonempty_string_list(dig(canonical.payload, "solve.result.unmodelled_constraint_classes"))
+                    == self.captured.get("solve_unmodelled_classes")
                     and _nonempty_str(completed_at)
                     and completed_at != self.captured.get("previous_solve_completed_at")
                     and dig(canonical.payload, "solve.solved_at") == completed_at,
@@ -3047,8 +3415,44 @@ class JourneyRunner:
                     return False
                 self.result.captured["solve_completed_at"] = completed_at
             if self.spec.journey_id == "expansion" and step.name == "submit":
+                submit_markers = [
+                    *find_surrogate_values(payload),
+                    *find_netplan_simulated_lease_markers(payload),
+                ]
+                if not self.result.check(
+                    not submit_markers,
+                    "write:submit:live_lease_provenance",
+                    "none"
+                    if not submit_markers
+                    else f"simulatedLeaseOrSurrogatePaths={submit_markers[:5]}",
+                    "data-binding",
+                ):
+                    return False
+                if isinstance(payload.get("solve"), dict) and (
+                    _nonempty_string_list(dig(payload, "solve.result.modelled_constraint_classes"))
+                    != self.captured.get("solve_modelled_classes")
+                    or _nonempty_string_list(dig(payload, "solve.result.unmodelled_constraint_classes"))
+                    != self.captured.get("solve_unmodelled_classes")
+                ):
+                    self.result.check(
+                        False,
+                        "write:submit:fresh_projection",
+                        "submit response solve disclosure classes do not match canonical solve",
+                        "disclosure",
+                    )
+                    return False
                 submitted, _ = self.send(self.spec.read, label="fresh-submit")
                 if not submitted.failed and submitted.status == 200:
+                    submitted_lease_markers = find_netplan_simulated_lease_markers(submitted.payload)
+                    if not self.result.check(
+                        not submitted_lease_markers,
+                        "write:submit:live_lease_provenance",
+                        "none"
+                        if not submitted_lease_markers
+                        else f"simulatedLeasePaths={submitted_lease_markers[:5]}",
+                        "data-binding",
+                    ):
+                        return False
                     if not self.bind_record(submitted.payload, stage="readback", step_name="submit_readback"):
                         return False
                 completed_at = self.captured.get("solve_completed_at")
@@ -3063,6 +3467,12 @@ class JourneyRunner:
                     and _nonempty_str(self.captured.get("scenario_model_version"))
                     and submitted.payload.get("model_version") == self.captured.get("scenario_model_version")
                     and dig(submitted.payload, "solve.model_version") == self.captured.get("scenario_model_version")
+                    and submitted.payload.get("feature_version") == self.captured.get("scenario_feature_version")
+                    and submitted.payload.get("solver_version") == self.captured.get("scenario_solver_version")
+                    and _nonempty_string_list(dig(submitted.payload, "solve.result.modelled_constraint_classes"))
+                    == self.captured.get("solve_modelled_classes")
+                    and _nonempty_string_list(dig(submitted.payload, "solve.result.unmodelled_constraint_classes"))
+                    == self.captured.get("solve_unmodelled_classes")
                     and _nonempty_str(completed_at)
                     and dig(submitted.payload, "solve.solved_at") == completed_at
                     and netplan_disclosure_ready(
@@ -3085,6 +3495,20 @@ class JourneyRunner:
                     "write:submit:fresh_projection",
                     "submitted scenario readback must bind pending_approval, selected candidate, solve metadata and disclosure before decide",
                     "durable-readback",
+                ):
+                    return False
+            if self.spec.journey_id == "expansion" and step.name == "decide":
+                decide_markers = [
+                    *find_surrogate_values(payload),
+                    *find_netplan_simulated_lease_markers(payload),
+                ]
+                if not self.result.check(
+                    not decide_markers,
+                    "write:decide:live_lease_provenance",
+                    "none"
+                    if not decide_markers
+                    else f"simulatedLeaseOrSurrogatePaths={decide_markers[:5]}",
+                    "data-binding",
                 ):
                     return False
             for check in self.spec.ui_checks:
@@ -3187,54 +3611,31 @@ class JourneyRunner:
                 )
             else:
                 report = raw_reports[0]
-        adlift_report_id = dig(report, "report_id") if report is not None else None
         authorized_campaign = (
             _as_dict(_as_dict(self.scope.as_receipt().get("authorized_outcomes")).get("adlift_campaign"))
             if self.spec.journey_id == "growth"
             else {}
         )
-        expected_snapshots = _nonempty_string_list(authorized_campaign.get("source_snapshot_ids"))
-        job_report_version = report.get("report_version") if report is not None else None
-        job_campaign_id = dig(report, "campaign_id") if report is not None else None
-        job_model_version = dig(report, "model_version") if report is not None else None
-        job_feature_version = dig(report, "feature_version") if report is not None else None
-        job_generated_at = dig(report, "generated_at") if report is not None else None
-        job_snapshots = (
-            _nonempty_string_list(dig(report, "source_snapshot_ids"))
-            if report is not None
-            else None
-        )
-        job_report_markers = find_surrogate_values(report) if report is not None else []
-        job_report_sha256 = (
-            outcome_content_digest(report)
-            if report is not None and not job_report_markers
-            else None
-        )
+        previous_report_version = self.captured.get("previous_report_version")
+        job_prov: dict[str, Any] | None = None
         if job.result_read is not None and report is not None and not missing and not empty:
-            if not _nonempty_str(adlift_report_id):
-                mismatched.append(f"reports.report_id={adlift_report_id!r} (expected non-empty string)")
-            if type(job_report_version) is not int or job_report_version < 1:
-                mismatched.append(f"reports.report_version={job_report_version!r} (expected positive int)")
-            if job_report_markers:
-                mismatched.append(f"reports.surrogatePaths={job_report_markers[:5]!r}")
-            if not _nonempty_str(job_campaign_id) or job_campaign_id != expected_campaign_id:
+            job_prov, job_prov_errors = _extract_adlift_report_provenance(
+                report,
+                expected_campaign_id=expected_campaign_id,
+                authorized_campaign=authorized_campaign,
+                previous_report_version=previous_report_version,
+                prefix="reports",
+            )
+            mismatched.extend(job_prov_errors)
+            if (
+                self._adlift_post_report_provenance is not None
+                and job_prov is not None
+                and job_prov != self._adlift_post_report_provenance
+            ):
                 mismatched.append(
-                    f"reports.campaign_id={job_campaign_id!r} (expected {expected_campaign_id!r})"
+                    "job report provenance differs from synchronous POST /adlift/incrementality-jobs report"
                 )
-            if not _nonempty_str(job_model_version):
-                mismatched.append(f"reports.model_version={job_model_version!r} (expected non-empty string)")
-            if not _nonempty_str(job_feature_version):
-                mismatched.append(f"reports.feature_version={job_feature_version!r} (expected non-empty string)")
-            if not _nonempty_str(job_generated_at):
-                mismatched.append(f"reports.generated_at={job_generated_at!r} (expected non-empty string)")
-            if job_snapshots is None:
-                mismatched.append(
-                    f"reports.source_snapshot_ids={dig(report, 'source_snapshot_ids')!r} (expected non-empty string list)"
-                )
-            elif expected_snapshots is None or sorted(set(job_snapshots)) != sorted(set(expected_snapshots)):
-                mismatched.append(
-                    f"reports.source_snapshot_ids={job_snapshots!r} (expected {expected_snapshots!r})"
-                )
+        adlift_report_id = dig(report, "report_id") if report is not None else None
         if not self.result.check(
             not missing and not empty and not mismatched,
             "job:business_result",
@@ -3250,16 +3651,12 @@ class JourneyRunner:
             return True
         ref["job_report_count"] = job_report_count
         ref["job_report_campaign_ids"] = job_report_campaign_ids
-        ref["job_report_provenance"] = {
-            "report_id": adlift_report_id,
-            "report_version": job_report_version,
-            "report_sha256": job_report_sha256,
-            "campaign_id": job_campaign_id,
-            "model_version": job_model_version,
-            "feature_version": job_feature_version,
-            "source_snapshot_ids": job_snapshots,
-            "generated_at": job_generated_at,
-        }
+        if job_prov is not None:
+            ref["job_report_provenance"] = job_prov
+        if self._adlift_post_report_provenance is not None:
+            ref["post_report_count"] = self._adlift_post_report_count
+            ref["post_report_campaign_ids"] = list(self._adlift_post_report_campaign_ids or [])
+            ref["post_report_provenance"] = dict(self._adlift_post_report_provenance)
         self.captured["adlift_report_id"] = adlift_report_id
         self.result.captured["adlift_report_id"] = adlift_report_id
         result, _ = self.send(job.result_read, label="job-result")
@@ -3268,46 +3665,23 @@ class JourneyRunner:
         missing = self._missing(result_payload, job.result_read_required)
         mismatched = self._mismatches(result_payload, job.result_read_bindings)
         result_id = dig(result_payload, job.result_id_path) if job.result_id_path else None
-        result_report_version = dig(result_payload, "report_version")
-        result_campaign_id = dig(result_payload, "campaign_id")
-        result_model_version = dig(result_payload, "model_version")
-        result_feature_version = dig(result_payload, "feature_version")
-        result_generated_at = dig(result_payload, "generated_at")
-        result_snapshots = _nonempty_string_list(dig(result_payload, "source_snapshot_ids"))
-        result_report_sha256 = (
-            outcome_content_digest(result_payload)
-            if isinstance(result_payload, dict) and result_payload and not markers
-            else None
-        )
+        durable_prov: dict[str, Any] | None = None
         if not result.failed and result.status == 200 and not missing:
+            durable_prov, durable_errors = _extract_adlift_report_provenance(
+                result_payload,
+                expected_campaign_id=expected_campaign_id,
+                authorized_campaign=authorized_campaign,
+                previous_report_version=previous_report_version,
+                prefix="durable",
+            )
+            mismatched.extend(durable_errors)
+            if job_prov is not None and durable_prov != job_prov:
+                mismatched.append("durable report provenance differs from job report provenance")
             if (
-                type(result_report_version) is not int
-                or result_report_version < 1
-                or result_report_version != job_report_version
+                self._adlift_post_report_provenance is not None
+                and durable_prov != self._adlift_post_report_provenance
             ):
-                mismatched.append(
-                    f"report_version={result_report_version!r} (expected {job_report_version!r})"
-                )
-            if result_report_sha256 is None or result_report_sha256 != job_report_sha256:
-                mismatched.append(
-                    f"report_sha256={result_report_sha256!r} (expected {job_report_sha256!r})"
-                )
-            if not _nonempty_str(result_campaign_id) or result_campaign_id != job_campaign_id:
-                mismatched.append(f"campaign_id={result_campaign_id!r} (expected {job_campaign_id!r})")
-            if not _nonempty_str(result_model_version) or result_model_version != job_model_version:
-                mismatched.append(f"model_version={result_model_version!r} (expected {job_model_version!r})")
-            if not _nonempty_str(result_feature_version) or result_feature_version != job_feature_version:
-                mismatched.append(f"feature_version={result_feature_version!r} (expected {job_feature_version!r})")
-            if not _nonempty_str(result_generated_at) or result_generated_at != job_generated_at:
-                mismatched.append(f"generated_at={result_generated_at!r} (expected {job_generated_at!r})")
-            if result_snapshots is None or result_snapshots != job_snapshots:
-                mismatched.append(
-                    f"source_snapshot_ids={dig(result_payload, 'source_snapshot_ids')!r} (expected {job_snapshots!r})"
-                )
-            elif expected_snapshots is None or sorted(set(result_snapshots)) != sorted(set(expected_snapshots)):
-                mismatched.append(
-                    f"source_snapshot_ids={result_snapshots!r} (expected authorized {expected_snapshots!r})"
-                )
+                mismatched.append("durable report provenance differs from synchronous POST report provenance")
         prev_id = (
             self.captured.get(job.previous_result_capture) if job.previous_result_capture else None
         )
@@ -3315,19 +3689,31 @@ class JourneyRunner:
             self.result.captured[job.previous_result_capture] = prev_id
         ref["result_id"] = result_id
         ref["previous_result_id"] = prev_id
-        ref["report_version"] = result_report_version
-        ref["report_sha256"] = result_report_sha256
-        ref["campaign_id"] = result_campaign_id
-        ref["model_version"] = result_model_version
-        ref["feature_version"] = result_feature_version
-        ref["source_snapshot_ids"] = result_snapshots
-        ref["generated_at"] = result_generated_at
+        ref["previous_report_version"] = previous_report_version
+        if durable_prov is not None:
+            ref["report_version"] = durable_prov["report_version"]
+            ref["report_sha256"] = durable_prov["report_sha256"]
+            ref["campaign_id"] = durable_prov["campaign_id"]
+            ref["model_version"] = durable_prov["model_version"]
+            ref["feature_version"] = durable_prov["feature_version"]
+            ref["source_snapshot_ids"] = durable_prov["source_snapshot_ids"]
+            ref["treatment_store_ids"] = durable_prov["treatment_store_ids"]
+            ref["control_store_ids"] = durable_prov["control_store_ids"]
+            ref["generated_at"] = durable_prov["generated_at"]
         ref["campaign_configuration_revision"] = authorized_campaign.get("campaign_configuration_revision")
         ref["declared_data_version"] = authorized_campaign.get("declared_data_version")
+        result_report_version = durable_prov["report_version"] if durable_prov is not None else None
+        version_advanced = (
+            type(previous_report_version) is int
+            and previous_report_version >= 1
+            and type(result_report_version) is int
+            and result_report_version > previous_report_version
+        )
         fresh = (
             _nonempty_str(result_id)
             and (_nonempty_str(prev_id) if job.previous_result_capture else True)
             and result_id != prev_id
+            and version_advanced
         )
         return self.result.check(
             not result.failed
@@ -3447,6 +3833,7 @@ class JourneyRunner:
             solved_at = self.captured.get("solve_completed_at")
             authentic = (
                 authentic
+                and not find_netplan_simulated_lease_markers(payload)
                 and payload.get("status") == "approved"
                 and _nonempty_str(solved_at)
                 and dig(payload, "solve.solved_at") == solved_at
@@ -3454,6 +3841,12 @@ class JourneyRunner:
                 and _nonempty_str(self.captured.get("scenario_model_version"))
                 and payload.get("model_version") == self.captured.get("scenario_model_version")
                 and dig(payload, "solve.model_version") == self.captured.get("scenario_model_version")
+                and payload.get("feature_version") == self.captured.get("scenario_feature_version")
+                and payload.get("solver_version") == self.captured.get("scenario_solver_version")
+                and _nonempty_string_list(dig(payload, "solve.result.modelled_constraint_classes"))
+                == self.captured.get("solve_modelled_classes")
+                and _nonempty_string_list(dig(payload, "solve.result.unmodelled_constraint_classes"))
+                == self.captured.get("solve_unmodelled_classes")
                 and netplan_disclosure_ready(
                     payload,
                     self.scope.records,
@@ -3484,6 +3877,8 @@ class JourneyRunner:
         same = after is not None and after["record_id"] == before["record_id"]
         changed = same and after is not None and after["state"] != before["state"]
         markers = find_surrogate_values(payload)
+        if self.spec.journey_id == "expansion":
+            markers.extend(find_netplan_simulated_lease_markers(payload))
         if not response.failed and response.status == 200:
             if not self.bind_record(payload, stage="readback", step_name=self.spec.readback.name):
                 return False
@@ -3574,7 +3969,13 @@ class JourneyRunner:
                     marker = f"EV-{self.scope.records.get('intake_id')}-{action.upper() if action == 'duplicate' else 'REVISION'}"
                     ok = ok and target_id == self.scope.records.get("target_listing_id")
                     ok = ok and isinstance(old, dict) and target != old
-                    ok = ok and marker in (target.get("sourceEvidence") or []) and marker not in (_as_dict(old).get("sourceEvidence") or [])
+                    ok = (
+                        ok
+                        and isinstance(target.get("sourceEvidence"), list)
+                        and marker in target["sourceEvidence"]
+                        and isinstance(_as_dict(old).get("sourceEvidence"), list)
+                        and marker not in _as_dict(old)["sourceEvidence"]
+                    )
             self.result.captured["intake_target_listing_id"] = target_id
         return self.result.check(bool(ok), "readback:intake_decision_outcome",
                                  "fresh decision must bind the durable target/stage", "durable-readback")
@@ -5004,6 +5405,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "model_version": pre_state.get("solve.model_version"),
                     "problem_hash": pre_state.get("solve.problem_hash"),
                     "is_stale": pre_state.get("solve.is_stale"),
+                    "execution_metadata": {
+                        "lease_admissibility": pre_state.get(
+                            "solve.execution_metadata.lease_admissibility"
+                        )
+                    },
                 },
             }
             post_payload = {
@@ -5015,24 +5421,56 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "model_version": post_state.get("solve.model_version"),
                     "problem_hash": post_state.get("solve.problem_hash"),
                     "is_stale": post_state.get("solve.is_stale"),
+                    "execution_metadata": {
+                        "lease_admissibility": post_state.get(
+                            "solve.execution_metadata.lease_admissibility"
+                        )
+                    },
                 },
             }
             solved_at = captures.get("solve_completed_at")
+            cap_modelled = _nonempty_string_list(captures.get("solve_modelled_classes"))
+            cap_unmodelled = _nonempty_string_list(captures.get("solve_unmodelled_classes"))
+            post_modelled = _nonempty_string_list(
+                post_state.get("solve.result.modelled_constraint_classes")
+            )
+            post_unmodelled = _nonempty_string_list(
+                post_state.get("solve.result.unmodelled_constraint_classes")
+            )
             prerequisite_bound = (
-                netplan_disclosure_ready(pre_payload, records, scope.get("tenant_id"))
+                not find_netplan_simulated_lease_markers(pre_state)
+                and not find_netplan_simulated_lease_markers(post_state)
+                and not find_netplan_simulated_lease_markers(captures)
+                and netplan_disclosure_ready(pre_payload, records, scope.get("tenant_id"))
                 and netplan_disclosure_ready(
                     post_payload,
                     records,
                     scope.get("tenant_id"),
                     require_selected_candidate=True,
                 )
+                and captures.get("solve_solver_status") in NETPLAN_FEASIBLE_SOLVER_STATUSES
+                and captures.get("solve_is_stale") is False
+                and captures.get("solve_is_infeasible") is False
                 and _nonempty_str(captures.get("scenario_model_version"))
+                and _nonempty_str(captures.get("scenario_feature_version"))
+                and _nonempty_str(captures.get("scenario_solver_version"))
+                and captures.get("solve_model_version") == captures.get("scenario_model_version")
+                and captures.get("solve_feature_version") == captures.get("scenario_feature_version")
+                and captures.get("solve_solver_version") == captures.get("scenario_solver_version")
                 and pre_state.get("model_version") == post_state.get("model_version") == captures.get("scenario_model_version")
                 and pre_state.get("solve.model_version") == post_state.get("solve.model_version") == captures.get("scenario_model_version")
                 and pre_state.get("solve.scenario_id") == post_state.get("solve.scenario_id") == records.get("scenario_id")
                 and _nonempty_str(solved_at)
                 and post_state.get("solve.solved_at") == solved_at
                 and post_state.get("solve.solved_at") != pre_state.get("solve.solved_at")
+                and cap_modelled is not None
+                and post_modelled is not None
+                and cap_unmodelled is not None
+                and post_unmodelled is not None
+                and cap_modelled == post_modelled == row.get("modelled_constraint_classes")
+                and cap_unmodelled == post_unmodelled == row.get("unmodelled_constraint_classes")
+                and records.get("modelled_class") in post_modelled
+                and records.get("unmodelled_class") in post_unmodelled
                 and all(pre_proof.get(key) == post_proof.get(key) for key in ("solver_problem_hash", "selected_candidate_id", "policy_version_id", "requires_acknowledgement", "acknowledgement_id"))
                 and row.get("solver_problem_hash") == post_proof.get("solver_problem_hash")
                 and row.get("selected_candidate_id") == post_proof.get("selected_candidate_id")
@@ -5117,24 +5555,55 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             if spec.journey_id == "growth"
             else None
         )
+        auth_treatment = (
+            _nonempty_string_list(authorized_campaign.get("treatment_store_ids"))
+            if spec.journey_id == "growth"
+            else None
+        )
+        auth_controls = (
+            _string_list(authorized_campaign.get("candidate_control_store_ids"))
+            if spec.journey_id == "growth"
+            else None
+        )
+        expected_prev_version = (
+            captures.get("previous_report_version") if spec.journey_id == "growth" else None
+        )
         growth_scope_ok = spec.journey_id != "growth" or (
             authorized_campaign.get("campaign_id") == records.get("campaign_id")
             and type(authorized_campaign.get("campaign_configuration_revision")) is int
             and authorized_campaign["campaign_configuration_revision"] >= 1
             and _nonempty_str(authorized_campaign.get("declared_data_version"))
             and auth_snapshots is not None
+            and auth_treatment is not None
+            and auth_controls is not None
+            and type(expected_prev_version) is int
+            and expected_prev_version >= 1
         )
         def _growth_job_ref_ok(ref: Mapping[str, Any]) -> bool:
             if spec.journey_id != "growth":
                 return True
             ref_snapshots = _nonempty_string_list(ref.get("source_snapshot_ids"))
+            ref_treatment = _nonempty_string_list(ref.get("treatment_store_ids"))
+            ref_controls = _string_list(ref.get("control_store_ids"))
             job_prov = _as_dict(ref.get("job_report_provenance"))
             job_prov_snapshots = _nonempty_string_list(job_prov.get("source_snapshot_ids"))
+            has_post_fields = any(
+                key in ref
+                for key in ("post_report_provenance", "post_report_count", "post_report_campaign_ids")
+            )
+            post_ok = not has_post_fields or (
+                ref.get("post_report_count") == 1
+                and ref.get("post_report_campaign_ids") == [records.get("campaign_id")]
+                and ref.get("post_report_provenance") == job_prov
+            )
             return (
                 ref.get("job_report_count") == 1
                 and ref.get("job_report_campaign_ids") == [records.get("campaign_id")]
+                and type(ref.get("previous_report_version")) is int
+                and ref["previous_report_version"] == expected_prev_version
                 and type(ref.get("report_version")) is int
                 and ref["report_version"] >= 1
+                and ref["report_version"] > ref["previous_report_version"]
                 and bool(DIGEST_PATTERN.fullmatch(str(ref.get("report_sha256") or "")))
                 and ref.get("campaign_id") == records.get("campaign_id")
                 and _nonempty_str(ref.get("model_version"))
@@ -5143,6 +5612,12 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and ref_snapshots is not None
                 and auth_snapshots is not None
                 and sorted(set(ref_snapshots)) == sorted(set(auth_snapshots))
+                and ref_treatment is not None
+                and auth_treatment is not None
+                and ref_treatment == auth_treatment
+                and ref_controls is not None
+                and auth_controls is not None
+                and set(ref_controls) <= set(auth_controls)
                 and ref.get("campaign_configuration_revision")
                 == authorized_campaign.get("campaign_configuration_revision")
                 and ref.get("declared_data_version")
@@ -5155,6 +5630,9 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and job_prov.get("feature_version") == ref.get("feature_version")
                 and job_prov.get("generated_at") == ref.get("generated_at")
                 and job_prov_snapshots == ref_snapshots
+                and job_prov.get("treatment_store_ids") == ref_treatment
+                and job_prov.get("control_store_ids") == ref_controls
+                and post_ok
             )
 
         if not (
