@@ -89,12 +89,13 @@ def _scenario(
     constraints: NetPlanConstraints,
     *,
     scenario_id: str = "scn-lease-test",
+    planning_horizon: str = HORIZON,
 ) -> NetPlanScenario:
     return NetPlanScenario(
         scenario_id=scenario_id,
         tenant_id="tenant-pilot",
         scenario_name="lease-admissibility-test",
-        planning_horizon=HORIZON,
+        planning_horizon=planning_horizon,
         options_by_entity=options,
         constraints=constraints,
         status=NetPlanScenarioStatus.DRAFT,
@@ -108,6 +109,7 @@ def _solve_both(
     constraints: NetPlanConstraints,
     *,
     alternative_limit: int = 3,
+    planning_horizon: str = HORIZON,
 ):
     mip_result = solve_network_plan(
         options_by_entity=options,
@@ -116,7 +118,7 @@ def _solve_both(
         isolate_process=False,
     )
     cpsat_exec = NetPlanProductionExecutor().execute(
-        _scenario(options, constraints),
+        _scenario(options, constraints, planning_horizon=planning_horizon),
         alternative_limit=alternative_limit,
     )
     return mip_result, cpsat_exec.result, cpsat_exec.metadata
@@ -2905,7 +2907,10 @@ class TestMultiPeriodLeaseAdmissibilityAndSimulatedGuard:
         assert not keep_q1.lease_admissibility.is_admissible
         assert keep_q1.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
         mip_ok, cpsat_ok, meta_ok = _solve_both(
-            expiring_opts, constraints, alternative_limit=1
+            expiring_opts,
+            constraints,
+            alternative_limit=1,
+            planning_horizon="2026-10-01..2027-03-31",
         )
         _assert_dual_solver_parity(mip_ok, cpsat_ok)
         assert cpsat_ok.solver_status == STATUS_OPTIMAL
@@ -2927,7 +2932,10 @@ class TestMultiPeriodLeaseAdmissibilityAndSimulatedGuard:
             early_termination_penalty=None,
         )
         mip_inf, cpsat_inf, _ = _solve_both(
-            _period_store_options(blocked_both), constraints, alternative_limit=1
+            _period_store_options(blocked_both),
+            constraints,
+            alternative_limit=1,
+            planning_horizon="2026-10-01..2027-03-31",
         )
         _assert_dual_solver_parity(mip_inf, cpsat_inf)
         assert cpsat_inf.solver_status == STATUS_INFEASIBLE
