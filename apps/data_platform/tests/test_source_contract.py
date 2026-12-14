@@ -98,3 +98,60 @@ def test_fact_window_uses_live_event_time_field() -> None:
     assert {
         "startDatetime": {"$gte": window.start, "$lt": window.end}
     } in query["$or"]
+
+
+def test_simulated_binary_ids_share_the_wire_identity_of_hex_strings() -> None:
+    observed = datetime(2026, 12, 2, tzinfo=UTC)
+    for kind, document in (
+        (SourceKind.PLACE, {"_id": b"AB", "id": b"AB"}),
+        (SourceKind.ORDERS, {"_id": "SIMULATED-1", "orderId": b"AB"}),
+    ):
+        envelope = envelope_for_document(
+            kind, document, run_id="SIMULATED", observed_at=observed
+        )
+        assert envelope.source_id == "4142"
+        identity_field = "id" if kind is SourceKind.PLACE else "orderId"
+        assert envelope.source_document[identity_field] == "4142"
+        replay = envelope_for_document(
+            kind, envelope.source_document, run_id="SIMULATED-replay", observed_at=observed
+        )
+        assert replay.source_id == envelope.source_id
+        assert replay.source_snapshot_id == envelope.source_snapshot_id
+        assert replay.content_sha256 == envelope.content_sha256
+
+    payment = envelope_for_document(
+        SourceKind.ORDERS,
+        {"_id": "SIMULATED-2", "payment": {"event_id": b"AB"}},
+        run_id="SIMULATED",
+        observed_at=observed,
+    )
+    assert payment.source_document["payment"]["event_id"] == "4142"
+
+
+def test_simulated_forecast_target_is_not_evidence_of_earlier_publication() -> None:
+    from apps.data_platform.contracts import BackfillWindow
+
+    issued = datetime(2026, 12, 1, 23, tzinfo=UTC)
+    cutoff = datetime(2026, 12, 2, tzinfo=UTC)
+    target = datetime(2026, 12, 3, tzinfo=UTC)
+    kind = SourceKind.AI_REVENUE_STATS
+    window = BackfillWindow(issued, cutoff, "2026-12-01")
+    query = MongoSource._window_query(kind, window, None)
+    # Selection may use createdAt even when the envelope's timestamp uses date.
+    assert query == {
+        "$or": [
+            {name: {"$gte": issued, "$lt": cutoff}}
+            for name in ("updatedAt", "date", "createdAt")
+        ]
+    }
+    forecast = {"_id": "SIMULATED-FC-1", "date": target, "predict": 100}
+    for metadata, expected in (
+        ({}, target),
+        ({"createdAt": issued}, target),
+        ({"createdAt": issued, "updatedAt": issued}, issued),
+    ):
+        envelope = envelope_for_document(
+            kind, {**forecast, **metadata}, run_id="SIMULATED", observed_at=cutoff
+        )
+        assert envelope.source_updated_at == expected
+        assert envelope.source_document["date"] == target.isoformat()

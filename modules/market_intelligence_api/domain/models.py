@@ -6,6 +6,7 @@ Task ID: `ODP-API-001`.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -18,6 +19,24 @@ from packages.oday_data_product_contracts_client.models.site_market_context impo
     DomainStatus,
     SiteMarketContext,
 )
+
+
+def _coerce_optional_number(value: Any) -> int | float | None:
+    """Coerce pinned schema numeric or decimal-string values into finite numbers."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a valid numeric measure")
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise ValueError("Non-finite numeric measure")
+        return value
+    if isinstance(value, str):
+        num = float(value.strip())
+        if not math.isfinite(num):
+            raise ValueError("Non-finite numeric measure")
+        return num
+    raise ValueError(f"Unsupported numeric measure type: {type(value).__name__}")
 
 
 class CompareScope(StrEnum):
@@ -494,16 +513,24 @@ class CandidateCellSummary:
             demand_status="available"
             if cell.demographics and cell.demographics.total_population is not None
             else "unavailable",
-            population=cell.demographics.total_population if cell.demographics else None,
-            household_count=cell.demographics.household_count if cell.demographics else None,
+            population=_coerce_optional_number(cell.demographics.total_population)
+            if cell.demographics
+            else None,
+            household_count=_coerce_optional_number(cell.demographics.household_count)
+            if cell.demographics
+            else None,
             competitor_status="available" if cell.competitors else "unavailable",
             active_competitors=cell.competitors.active_competitors if cell.competitors else None,
             total_competitors=cell.competitors.total_competitors if cell.competitors else None,
             rent_status="available"
             if cell.rent and cell.rent.mean_rent_per_ping is not None
             else "unavailable",
-            mean_rent_per_ping=cell.rent.mean_rent_per_ping if cell.rent else None,
-            median_rent_per_ping=cell.rent.median_rent_per_ping if cell.rent else None,
+            mean_rent_per_ping=_coerce_optional_number(cell.rent.mean_rent_per_ping)
+            if cell.rent
+            else None,
+            median_rent_per_ping=_coerce_optional_number(cell.rent.median_rent_per_ping)
+            if cell.rent
+            else None,
             listing_status="unavailable",
             active_listings_count=None,
             poi_status="unavailable",
@@ -522,11 +549,21 @@ class CandidateCellSummary:
                 )
                 else "unavailable"
             ),
-            activity_population=(cell.mobility.activity_population if cell.mobility else None),
-            resident_population=(cell.mobility.resident_population if cell.mobility else None),
-            visitor_population=(cell.mobility.visitor_population if cell.mobility else None),
-            worker_population=(cell.mobility.worker_population if cell.mobility else None),
-            dwell_time_minutes=(cell.mobility.dwell_time_minutes if cell.mobility else None),
+            activity_population=_coerce_optional_number(cell.mobility.activity_population)
+            if cell.mobility
+            else None,
+            resident_population=_coerce_optional_number(cell.mobility.resident_population)
+            if cell.mobility
+            else None,
+            visitor_population=_coerce_optional_number(cell.mobility.visitor_population)
+            if cell.mobility
+            else None,
+            worker_population=_coerce_optional_number(cell.mobility.worker_population)
+            if cell.mobility
+            else None,
+            dwell_time_minutes=_coerce_optional_number(cell.mobility.dwell_time_minutes)
+            if cell.mobility
+            else None,
             event_status="unavailable",
             active_events_count=None,
             overall_readiness=cell_readiness,
