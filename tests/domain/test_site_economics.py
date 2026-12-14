@@ -1219,7 +1219,9 @@ def test_simulated_six_combo_warmup_cash_and_snapshot(
     snapshot_id, snapshot = _simulated_case_snapshot(result)
     # Existing input deserializer must reproduce the exact financial outcome.
     replay = SiteEconomicsSimulator().simulate(SimulationInput.from_dict(snapshot["simulation_input"]))
-    assert _simulated_case_snapshot(replay) == (snapshot_id, snapshot)
+    # Deserialization may spell an integral measurement as 25.0 rather than
+    # 25; compare the full typed input and output, not JSON number spellings.
+    assert replay == result
     record_property(f"simulated_warmup_{lease_months}", json.dumps(snapshot))
     for changed_spec in (
         replace(spec, ramp_spec=replace(spec.ramp_spec, monthly_multipliers=(1.0,))),
