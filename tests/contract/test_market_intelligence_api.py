@@ -2491,6 +2491,55 @@ def test_round6_data_gap_scope_precedes_decode(test_setup, entry, owner):
     assert "private-marker" not in response.text
 
 
+@pytest.mark.parametrize("gaps_field", ["missing", "empty", "populated"])
+def test_data_gap_document_required_gaps_and_priority(sample_data_gap_payload, gaps_field):
+    payload = json.loads(json.dumps(sample_data_gap_payload))
+    gap = payload["gaps"][0]
+    gap.update(
+        gap_kind="partial", reason_code="partial_partition_coverage", remediation="manual_review",
+    )
+    if gaps_field == "missing":
+        payload.pop("gaps")
+    elif gaps_field == "empty":
+        payload["gaps"] = []
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.data-gap.v1", "gap-doc-001", payload)
+    # Neither an invalid document nor an explicitly empty one may fall back to records.
+    transport.store_record(
+        "emgi.data-gap.v1",
+        {**gap, "tenant_id": TENANT_ALPHA, "gap_id": "record-must-not-shadow-document"},
+    )
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(app) as client:
+        for path in ("/data-gaps", "/data-gaps/gap-rent-xinyi-01"):
+            response = client.get(
+                "/api/v1/market-intelligence" + path, headers=HEADERS_EXPANSION_ALPHA,
+            )
+            if gaps_field == "missing":
+                assert response.status_code == 422, response.text
+                detail = response.json()["detail"]
+                assert detail["code"] == "market_intelligence_validation_error"
+                assert "gaps:required" in detail["details"]["version_envelope_violations"]
+            elif gaps_field == "empty":
+                assert response.status_code == (200 if path == "/data-gaps" else 404)
+                if path == "/data-gaps":
+                    assert response.json()["count"] == 0
+            else:
+                assert response.status_code == 200, response.text
+                if path == "/data-gaps":
+                    assert response.json()["count"] == 1
+            foreign = client.get(
+                "/api/v1/market-intelligence" + path, headers=HEADERS_EXPANSION_BETA,
+            )
+            assert foreign.status_code == (200 if path == "/data-gaps" else 404)
+            if path == "/data-gaps":
+                assert foreign.json()["count"] == 0
+
+
 def test_compare_excludes_whitespace_padded_stale_domain_from_ranking_while_preserving_display(
     sample_site_context_payload: dict[str, Any],
 ) -> None:
