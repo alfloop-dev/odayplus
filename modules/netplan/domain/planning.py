@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 from uuid import uuid4
@@ -36,6 +37,7 @@ from solver.netplan.optimizer import (
     _is_candidate_defer_option,
     _normalized_period_key,
     _period_sort_key,
+    _validate_option_domain,
 )
 
 NETPLAN_MODEL_VERSION = "netplan-network-baseline-v1"
@@ -98,6 +100,21 @@ class StatusTransition:
         }
 
 
+def _decimal_add(left: float, right: float) -> float:
+    return float(Decimal(str(float(left))) + Decimal(str(float(right))))
+
+
+def _parse_optional_period_key(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"period_key must be a string, got {type(value).__name__}")
+    cleaned = value.strip()
+    if value != "" and not cleaned:
+        raise ValueError("period_key cannot be whitespace-only")
+    return cleaned
+
+
 @dataclass(frozen=True)
 class ExistingStoreInput:
     store_id: str
@@ -114,6 +131,10 @@ class ExistingStoreInput:
     current_capacity: int = 1
     source_snapshot_ids: tuple[str, ...] = ()
     move_destination_site_id: str | None = None
+    period_key: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "period_key", _parse_optional_period_key(self.period_key))
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> ExistingStoreInput:
@@ -141,6 +162,7 @@ class ExistingStoreInput:
             move_destination_site_id=(
                 str(raw_dest).strip() if raw_dest is not None and str(raw_dest).strip() else None
             ),
+            period_key=_parse_optional_period_key(data.get("period_key", "")),
         )
 
 
@@ -152,6 +174,10 @@ class CandidateSiteInput:
     risk_score: float
     capacity_delta: int = 1
     source_snapshot_ids: tuple[str, ...] = ()
+    period_key: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "period_key", _parse_optional_period_key(self.period_key))
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> CandidateSiteInput:
@@ -164,6 +190,7 @@ class CandidateSiteInput:
             risk_score=_bounded(data.get("risk_score", data.get("risk", 0.3))),
             capacity_delta=int(data.get("capacity_delta", 1)),
             source_snapshot_ids=tuple(str(v) for v in data.get("source_snapshot_ids", ())),
+            period_key=_parse_optional_period_key(data.get("period_key", "")),
         )
 
 
@@ -725,12 +752,25 @@ def _strip_lease_from_option(option: ActionOption) -> ActionOption:
     )
 
 
+def _strip_lease_from_options(raw_options: Sequence[ActionOption]) -> tuple[ActionOption, ...]:
+    stripped: list[ActionOption] = []
+    seen_from_leased: set[ActionOption] = set()
+    for option in raw_options:
+        base_option = _strip_lease_from_option(option)
+        if option.lease_admissibility is not None:
+            if base_option in seen_from_leased:
+                continue
+            seen_from_leased.add(base_option)
+        stripped.append(base_option)
+    return tuple(stripped)
+
+
 def strip_lease_admissibility_from_options(
     options_by_entity: Mapping[str, tuple[ActionOption, ...]],
 ) -> dict[str, tuple[ActionOption, ...]]:
     """Remove lease admissibility evaluations and surcharges from all scenario options."""
     return {
-        entity_id: tuple(_strip_lease_from_option(option) for option in options)
+        entity_id: _strip_lease_from_options(options)
         for entity_id, options in options_by_entity.items()
     }
 
@@ -772,8 +812,20 @@ def apply_lease_admissibility_to_options(
     resolved_checker = checker or LeaseAdmissibilityChecker(
         max_overlap_days=max_overlap_days
     )
-    lease_by_store = dict(store_leases or {})
-    lease_by_candidate = dict(candidate_leases or {})
+    lease_by_store: dict[str, StoreLeaseContract] = {}
+    for key, contract in (store_leases or {}).items():
+        if not isinstance(key, str) or key.strip() != contract.store_id.strip():
+            raise ValueError(
+                f"store_leases key {key!r} does not match contract store_id {contract.store_id!r}"
+            )
+        lease_by_store[contract.store_id.strip()] = contract
+    lease_by_candidate: dict[str, CandidateSiteLeaseTerms] = {}
+    for key, terms in (candidate_leases or {}).items():
+        if not isinstance(key, str) or key.strip() != terms.candidate_site_id.strip():
+            raise ValueError(
+                f"candidate_leases key {key!r} does not match terms candidate_site_id {terms.candidate_site_id!r}"
+            )
+        lease_by_candidate[terms.candidate_site_id.strip()] = terms
     evaluated: dict[str, tuple[ActionOption, ...]] = {}
 
     def option_window(option: ActionOption) -> tuple[date, date]:
@@ -789,28 +841,28 @@ def apply_lease_admissibility_to_options(
         return period_eval, period_end
 
     for entity_id, raw_options in options_by_entity.items():
-        base_options = tuple(_strip_lease_from_option(option) for option in raw_options)
+        base_options = _strip_lease_from_options(raw_options)
         is_candidate = _is_candidate_entity(base_options)
         by_period: dict[str, list[tuple[int, ActionOption]]] = {}
         for idx, opt in enumerate(base_options):
             by_period.setdefault(_normalized_period_key(opt.period_key), []).append((idx, opt))
         ordered_periods = sorted(by_period, key=_period_sort_key)
 
-        updated_by_index: list[ActionOption | None] = [None] * len(base_options)
+        expanded_by_index: list[list[ActionOption]] = [[] for _ in base_options]
         admissible_sites: set[str] = set() if is_candidate else {entity_id}
         structural_sites: set[str] = set() if is_candidate else {entity_id}
 
         for period_key in ordered_periods:
             active_candidates = admissible_sites if admissible_sites else structural_sites
-            if len(active_candidates) == 1:
-                active_site: str | None = next(iter(active_candidates))
+            if not active_candidates:
+                ordered_active_sites: list[str | None] = [None]
             elif entity_id in active_candidates:
-                active_site = entity_id
+                ordered_active_sites = [
+                    entity_id,
+                    *sorted(site for site in active_candidates if site != entity_id),
+                ]
             else:
-                active_site = None
-            active_store_lease = (
-                lease_by_store.get(active_site) if active_site is not None else None
-            )
+                ordered_active_sites = list(sorted(active_candidates))
             next_admissible: set[str] = set()
             next_structural: set[str] = set()
 
@@ -836,6 +888,22 @@ def apply_lease_admissibility_to_options(
                         next_structural.add(target_site_id)
                         if lease_eval.is_admissible:
                             next_admissible.add(target_site_id)
+                    expanded_by_index[orig_idx].append(
+                        replace(
+                            opt,
+                            budget_cost=(
+                                lease_eval.adjusted_budget_cost
+                                if lease_eval.adjusted_budget_cost is not None
+                                else opt.budget_cost
+                            ),
+                            source_snapshot_ids=snapshots,
+                            lease_admissibility=replace(
+                                lease_eval,
+                                base_budget_cost=opt.budget_cost,
+                                base_source_snapshot_ids=opt.source_snapshot_ids,
+                            ),
+                        )
+                    )
                 elif is_candidate and _is_candidate_defer_option(opt):
                     defer_site_id = (opt.destination_site_id or entity_id).strip()
                     defer_site_lease = lease_by_candidate.get(defer_site_id)
@@ -865,113 +933,147 @@ def apply_lease_admissibility_to_options(
                         if defer_site_lease is not None
                         else None,
                     )
-                elif opt.action is NetworkAction.KEEP:
-                    lease_eval = resolved_checker.evaluate_existing_store(
-                        active_store_lease,
-                        NetworkAction.KEEP,
-                        evaluation_date=opt_eval_date,
-                        horizon_end=opt_horizon_end,
-                        entity_id=active_site or entity_id,
-                        base_keep_cost=opt.budget_cost,
+                    next_structural.update(structural_sites)
+                    next_admissible.update(admissible_sites)
+                    expanded_by_index[orig_idx].append(
+                        replace(
+                            opt,
+                            budget_cost=(
+                                lease_eval.adjusted_budget_cost
+                                if lease_eval.adjusted_budget_cost is not None
+                                else opt.budget_cost
+                            ),
+                            source_snapshot_ids=snapshots,
+                            lease_admissibility=replace(
+                                lease_eval,
+                                base_budget_cost=opt.budget_cost,
+                                base_source_snapshot_ids=opt.source_snapshot_ids,
+                            ),
+                        )
                     )
-                    snapshots = _merge_snapshots(
-                        opt.source_snapshot_ids,
-                        active_store_lease.source_snapshot_id
-                        if active_store_lease is not None
-                        else None,
-                    )
-                    if active_site is not None:
-                        next_structural.add(active_site)
-                        if lease_eval.is_admissible:
-                            next_admissible.add(active_site)
-                elif opt.action is NetworkAction.IMPROVE:
-                    lease_eval = resolved_checker.evaluate_existing_store(
-                        active_store_lease,
-                        NetworkAction.IMPROVE,
-                        evaluation_date=opt_eval_date,
-                        horizon_end=opt_horizon_end,
-                        entity_id=active_site or entity_id,
-                        base_improve_cost=opt.budget_cost,
-                    )
-                    snapshots = _merge_snapshots(
-                        opt.source_snapshot_ids,
-                        active_store_lease.source_snapshot_id
-                        if active_store_lease is not None
-                        else None,
-                    )
-                    if active_site is not None:
-                        next_structural.add(active_site)
-                        if lease_eval.is_admissible:
-                            next_admissible.add(active_site)
-                elif opt.action is NetworkAction.MOVE:
-                    dest_site_id = opt.destination_site_id
-                    dest_lease = (
-                        lease_by_candidate.get(dest_site_id)
-                        if dest_site_id is not None
-                        else None
-                    )
-                    source_label = active_site or entity_id
-                    move_pair_id = (
-                        f"{source_label} -> {dest_site_id}"
-                        if dest_site_id
-                        else f"{source_label} -> unassigned-destination"
-                    )
-                    lease_eval = resolved_checker.evaluate_move(
-                        active_store_lease,
-                        dest_lease,
-                        evaluation_date=opt_eval_date,
-                        horizon_end=opt_horizon_end,
-                        entity_id=move_pair_id,
-                        base_move_cost=opt.budget_cost,
-                        max_overlap_days=max_overlap_days,
-                    )
-                    snapshots = _merge_snapshots(
-                        opt.source_snapshot_ids,
-                        active_store_lease.source_snapshot_id
-                        if active_store_lease is not None
-                        else None,
-                        dest_lease.source_snapshot_id if dest_lease is not None else None,
-                    )
-                    if dest_site_id:
-                        next_structural.add(dest_site_id)
-                        if lease_eval.is_admissible:
-                            next_admissible.add(dest_site_id)
-                elif opt.action is NetworkAction.EXIT:
-                    lease_eval = resolved_checker.evaluate_existing_store(
-                        active_store_lease,
-                        NetworkAction.EXIT,
-                        evaluation_date=opt_eval_date,
-                        horizon_end=opt_horizon_end,
-                        entity_id=active_site or entity_id,
-                    )
-                    snapshots = _merge_snapshots(
-                        opt.source_snapshot_ids,
-                        active_store_lease.source_snapshot_id
-                        if active_store_lease is not None
-                        else None,
-                    )
+                elif opt.action in {
+                    NetworkAction.KEEP,
+                    NetworkAction.IMPROVE,
+                    NetworkAction.MOVE,
+                    NetworkAction.EXIT,
+                }:
+                    for active_site in ordered_active_sites:
+                        active_store_lease = (
+                            lease_by_store.get(active_site)
+                            if active_site is not None
+                            else None
+                        )
+                        if opt.action is NetworkAction.KEEP:
+                            lease_eval = resolved_checker.evaluate_existing_store(
+                                active_store_lease,
+                                NetworkAction.KEEP,
+                                evaluation_date=opt_eval_date,
+                                horizon_end=opt_horizon_end,
+                                entity_id=active_site or entity_id,
+                                base_keep_cost=opt.budget_cost,
+                            )
+                            snapshots = _merge_snapshots(
+                                opt.source_snapshot_ids,
+                                active_store_lease.source_snapshot_id
+                                if active_store_lease is not None
+                                else None,
+                            )
+                            if active_site is not None:
+                                next_structural.add(active_site)
+                                if lease_eval.is_admissible:
+                                    next_admissible.add(active_site)
+                        elif opt.action is NetworkAction.IMPROVE:
+                            lease_eval = resolved_checker.evaluate_existing_store(
+                                active_store_lease,
+                                NetworkAction.IMPROVE,
+                                evaluation_date=opt_eval_date,
+                                horizon_end=opt_horizon_end,
+                                entity_id=active_site or entity_id,
+                                base_improve_cost=opt.budget_cost,
+                            )
+                            snapshots = _merge_snapshots(
+                                opt.source_snapshot_ids,
+                                active_store_lease.source_snapshot_id
+                                if active_store_lease is not None
+                                else None,
+                            )
+                            if active_site is not None:
+                                next_structural.add(active_site)
+                                if lease_eval.is_admissible:
+                                    next_admissible.add(active_site)
+                        elif opt.action is NetworkAction.MOVE:
+                            dest_site_id = opt.destination_site_id
+                            dest_lease = (
+                                lease_by_candidate.get(dest_site_id)
+                                if dest_site_id is not None
+                                else None
+                            )
+                            source_label = active_site or entity_id
+                            move_pair_id = (
+                                f"{source_label} -> {dest_site_id}"
+                                if dest_site_id
+                                else f"{source_label} -> unassigned-destination"
+                            )
+                            lease_eval = resolved_checker.evaluate_move(
+                                active_store_lease,
+                                dest_lease,
+                                evaluation_date=opt_eval_date,
+                                horizon_end=opt_horizon_end,
+                                entity_id=move_pair_id,
+                                base_move_cost=opt.budget_cost,
+                                max_overlap_days=max_overlap_days,
+                            )
+                            snapshots = _merge_snapshots(
+                                opt.source_snapshot_ids,
+                                active_store_lease.source_snapshot_id
+                                if active_store_lease is not None
+                                else None,
+                                dest_lease.source_snapshot_id
+                                if dest_lease is not None
+                                else None,
+                            )
+                            if dest_site_id:
+                                next_structural.add(dest_site_id)
+                                if lease_eval.is_admissible:
+                                    next_admissible.add(dest_site_id)
+                        else:  # NetworkAction.EXIT
+                            lease_eval = resolved_checker.evaluate_existing_store(
+                                active_store_lease,
+                                NetworkAction.EXIT,
+                                evaluation_date=opt_eval_date,
+                                horizon_end=opt_horizon_end,
+                                entity_id=active_site or entity_id,
+                            )
+                            snapshots = _merge_snapshots(
+                                opt.source_snapshot_ids,
+                                active_store_lease.source_snapshot_id
+                                if active_store_lease is not None
+                                else None,
+                            )
+                        expanded_by_index[orig_idx].append(
+                            replace(
+                                opt,
+                                budget_cost=(
+                                    lease_eval.adjusted_budget_cost
+                                    if lease_eval.adjusted_budget_cost is not None
+                                    else opt.budget_cost
+                                ),
+                                source_snapshot_ids=snapshots,
+                                lease_admissibility=replace(
+                                    lease_eval,
+                                    base_budget_cost=opt.budget_cost,
+                                    base_source_snapshot_ids=opt.source_snapshot_ids,
+                                ),
+                            )
+                        )
                 else:  # pragma: no cover -- NetworkAction enum is exhaustive
                     raise ValueError(
                         f"unexpected action {opt.action.value} for {entity_id}"
                     )
-                updated_by_index[orig_idx] = replace(
-                    opt,
-                    budget_cost=(
-                        lease_eval.adjusted_budget_cost
-                        if lease_eval.adjusted_budget_cost is not None
-                        else opt.budget_cost
-                    ),
-                    source_snapshot_ids=snapshots,
-                    lease_admissibility=replace(
-                        lease_eval,
-                        base_budget_cost=opt.budget_cost,
-                        base_source_snapshot_ids=opt.source_snapshot_ids,
-                    ),
-                )
             admissible_sites = next_admissible
             structural_sites = next_structural
         evaluated[entity_id] = tuple(
-            opt for opt in updated_by_index if opt is not None
+            opt for group in expanded_by_index for opt in group
         )
 
     return evaluated
@@ -989,7 +1091,7 @@ def build_scenario_options(
     max_overlap_days: int = DEFAULT_MAX_OVERLAP_DAYS,
     checker: LeaseAdmissibilityChecker | None = None,
 ) -> dict[str, tuple[ActionOption, ...]]:
-    options: dict[str, tuple[ActionOption, ...]] = {}
+    options_lists: dict[str, list[ActionOption]] = {}
     apply_lease = bool(
         enforce_lease_admissibility
         or store_leases is not None
@@ -998,70 +1100,89 @@ def build_scenario_options(
 
     for raw in existing_stores:
         store = raw if isinstance(raw, ExistingStoreInput) else ExistingStoreInput.from_mapping(raw)
-        options[store.store_id] = (
-            ActionOption(
-                entity_id=store.store_id,
-                action=NetworkAction.KEEP,
-                expected_gross_margin=store.baseline_gross_margin,
-                budget_cost=0.0,
-                risk_score=store.keep_risk,
-                capacity_delta=0,
-                source_snapshot_ids=store.source_snapshot_ids,
-            ),
-            ActionOption(
-                entity_id=store.store_id,
-                action=NetworkAction.IMPROVE,
-                expected_gross_margin=store.baseline_gross_margin
-                + store.improve_gross_margin_uplift,
-                budget_cost=store.improve_cost,
-                risk_score=store.improve_risk,
-                capacity_delta=0,
-                source_snapshot_ids=store.source_snapshot_ids,
-            ),
-            ActionOption(
-                entity_id=store.store_id,
-                action=NetworkAction.MOVE,
-                expected_gross_margin=store.baseline_gross_margin + store.move_gross_margin_uplift,
-                budget_cost=store.move_cost,
-                risk_score=store.move_risk,
-                capacity_delta=0,
-                source_snapshot_ids=store.source_snapshot_ids,
-                destination_site_id=store.move_destination_site_id,
-            ),
-            ActionOption(
-                entity_id=store.store_id,
-                action=NetworkAction.EXIT,
-                expected_gross_margin=0.0,
-                budget_cost=store.exit_cost,
-                risk_score=store.exit_risk,
-                capacity_delta=-store.current_capacity,
-                source_snapshot_ids=store.source_snapshot_ids,
-            ),
+        options_lists.setdefault(store.store_id, []).extend(
+            (
+                ActionOption(
+                    entity_id=store.store_id,
+                    action=NetworkAction.KEEP,
+                    expected_gross_margin=store.baseline_gross_margin,
+                    budget_cost=0.0,
+                    risk_score=store.keep_risk,
+                    capacity_delta=0,
+                    period_key=store.period_key,
+                    source_snapshot_ids=store.source_snapshot_ids,
+                ),
+                ActionOption(
+                    entity_id=store.store_id,
+                    action=NetworkAction.IMPROVE,
+                    expected_gross_margin=_decimal_add(
+                        store.baseline_gross_margin,
+                        store.improve_gross_margin_uplift,
+                    ),
+                    budget_cost=store.improve_cost,
+                    risk_score=store.improve_risk,
+                    capacity_delta=0,
+                    period_key=store.period_key,
+                    source_snapshot_ids=store.source_snapshot_ids,
+                ),
+                ActionOption(
+                    entity_id=store.store_id,
+                    action=NetworkAction.MOVE,
+                    expected_gross_margin=_decimal_add(
+                        store.baseline_gross_margin,
+                        store.move_gross_margin_uplift,
+                    ),
+                    budget_cost=store.move_cost,
+                    risk_score=store.move_risk,
+                    capacity_delta=0,
+                    period_key=store.period_key,
+                    source_snapshot_ids=store.source_snapshot_ids,
+                    destination_site_id=store.move_destination_site_id,
+                ),
+                ActionOption(
+                    entity_id=store.store_id,
+                    action=NetworkAction.EXIT,
+                    expected_gross_margin=0.0,
+                    budget_cost=store.exit_cost,
+                    risk_score=store.exit_risk,
+                    capacity_delta=-store.current_capacity,
+                    period_key=store.period_key,
+                    source_snapshot_ids=store.source_snapshot_ids,
+                ),
+            )
         )
 
     for raw in candidate_sites:
         site = raw if isinstance(raw, CandidateSiteInput) else CandidateSiteInput.from_mapping(raw)
-        options[site.candidate_site_id] = (
-            ActionOption(
-                entity_id=site.candidate_site_id,
-                action=NetworkAction.OPEN,
-                expected_gross_margin=site.expected_gross_margin,
-                budget_cost=site.open_cost,
-                risk_score=site.risk_score,
-                capacity_delta=site.capacity_delta,
-                source_snapshot_ids=site.source_snapshot_ids,
-            ),
-            ActionOption(
-                entity_id=site.candidate_site_id,
-                action=NetworkAction.KEEP,
-                expected_gross_margin=0.0,
-                budget_cost=0.0,
-                risk_score=0.0,
-                capacity_delta=0,
-                source_snapshot_ids=site.source_snapshot_ids,
-                notes=("defer_candidate_site",),
-            ),
+        options_lists.setdefault(site.candidate_site_id, []).extend(
+            (
+                ActionOption(
+                    entity_id=site.candidate_site_id,
+                    action=NetworkAction.OPEN,
+                    expected_gross_margin=site.expected_gross_margin,
+                    budget_cost=site.open_cost,
+                    risk_score=site.risk_score,
+                    capacity_delta=site.capacity_delta,
+                    period_key=site.period_key,
+                    source_snapshot_ids=site.source_snapshot_ids,
+                ),
+                ActionOption(
+                    entity_id=site.candidate_site_id,
+                    action=NetworkAction.KEEP,
+                    expected_gross_margin=0.0,
+                    budget_cost=0.0,
+                    risk_score=0.0,
+                    capacity_delta=0,
+                    period_key=site.period_key,
+                    source_snapshot_ids=site.source_snapshot_ids,
+                    notes=("defer_candidate_site",),
+                ),
+            )
         )
+
+    options = {entity_id: tuple(items) for entity_id, items in options_lists.items()}
+    if options:
+        _validate_option_domain(options)
 
     if not apply_lease:
         return options

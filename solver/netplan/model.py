@@ -438,10 +438,16 @@ class NetPlanConstraints:
                 data.get("enforce_multiperiod_sequencing", False),
                 field_name="enforce_multiperiod_sequencing",
             ),
-            max_budget_by_period=data.get("max_budget_by_period") or {},
-            max_construction_days_by_period=data.get("max_construction_days_by_period") or {},
-            max_equipment_units_by_period=data.get("max_equipment_units_by_period") or {},
-            max_labour_headcount_by_period=data.get("max_labour_headcount_by_period") or {},
+            max_budget_by_period=_optional_period_cap_input(data, "max_budget_by_period"),
+            max_construction_days_by_period=_optional_period_cap_input(
+                data, "max_construction_days_by_period"
+            ),
+            max_equipment_units_by_period=_optional_period_cap_input(
+                data, "max_equipment_units_by_period"
+            ),
+            max_labour_headcount_by_period=_optional_period_cap_input(
+                data, "max_labour_headcount_by_period"
+            ),
             policy_version=str(data.get("policy_version", NETPLAN_POLICY_VERSION)),
         )
 
@@ -876,6 +882,11 @@ def _action_count_mapping(data: Mapping[str, Any]) -> dict[NetworkAction, int]:
     return {NetworkAction(str(action).upper()): int(count) for action, count in data.items()}
 
 
+def _optional_period_cap_input(data: Mapping[str, Any], field_name: str) -> Any:
+    raw = data.get(field_name)
+    return {} if raw is None else raw
+
+
 def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
     from solver.netplan.lease import parse_planning_horizon
 
@@ -885,7 +896,11 @@ def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
     interval_keys: dict[tuple[Any, Any], str] = {}
     opaque_keys: set[str] = set()
     for raw_key, raw_value in sorted(data.items(), key=lambda item: str(item[0])):
-        period_key = str(raw_key or "").strip()
+        if not isinstance(raw_key, str):
+            raise ValueError(
+                f"{field_name} keys must be non-empty period_key strings, got {type(raw_key).__name__}"
+            )
+        period_key = raw_key.strip()
         if not period_key:
             raise ValueError(f"{field_name} keys must be non-empty period_key strings")
         if period_key in normalized:
@@ -902,9 +917,16 @@ def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
                 raise ValueError(
                     f"{field_name} contains period_key aliases {prior_key!r} and {period_key!r} for the same interval"
                 )
-        if isinstance(raw_value, bool):
-            raise ValueError(f"{field_name}[{period_key!r}] must be numeric, got bool")
-        numeric = float(raw_value)
+        if isinstance(raw_value, bool) or raw_value is None:
+            raise ValueError(
+                f"{field_name}[{period_key!r}] must be numeric, got {type(raw_value).__name__}"
+            )
+        try:
+            numeric = float(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{field_name}[{period_key!r}] must be a finite number >= 0.0, got {raw_value!r}"
+            ) from exc
         if not math.isfinite(numeric) or numeric < 0.0:
             raise ValueError(
                 f"{field_name}[{period_key!r}] must be a finite number >= 0.0, got {raw_value!r}"

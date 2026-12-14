@@ -238,6 +238,8 @@ def _option_is_lease_admissible(
     result = option.lease_admissibility
     if result is None or not result.is_admissible:
         return False
+    if result.action is not option.action:
+        return False
     if (
         constraints.max_lease_overlap_days is not None
         and result.overlap_window_days is not None
@@ -246,13 +248,17 @@ def _option_is_lease_admissible(
         return False
     if option.action is NetworkAction.OPEN:
         expected_dest = _occupied_destination_site_id(option)
-        if expected_dest and result.entity_id.strip() != expected_dest:
+        if not expected_dest or result.entity_id.strip() != expected_dest:
             return False
     elif option.action is NetworkAction.MOVE:
         expected_dest = _occupied_destination_site_id(option)
-        if not expected_dest:
+        if not expected_dest or " -> " not in result.entity_id:
             return False
-        if " -> " in result.entity_id and result.entity_id.split(" -> ", 1)[1].strip() != expected_dest:
+        src_part, dest_part = result.entity_id.split(" -> ", 1)
+        if not src_part.strip() or dest_part.strip() != expected_dest:
+            return False
+    elif not _is_candidate_defer_option(option):
+        if not result.entity_id.strip() or " -> " in result.entity_id:
             return False
     return True
 
@@ -1723,13 +1729,32 @@ def diagnose_infeasible(
     # Destination site mutual-exclusion conflict checks
     forced_site_entities: defaultdict[str, list[str]] = defaultdict(list)
     for entity_id, options in sorted(eval_options_by_entity.items()):
-        if not options:
+        if not options or not _entity_has_valid_trajectory(
+            options,
+            full_options=options_by_entity[entity_id],
+            constraints=constraints,
+            is_multiperiod=is_multiperiod,
+        ):
             continue
-        sites = {_occupied_destination_site_id(option) for option in options}
-        if len(sites) == 1:
-            sole_site = next(iter(sites))
-            if sole_site is not None:
-                forced_site_entities[sole_site].append(entity_id)
+        candidate_sites = sorted(
+            {
+                site
+                for opt in options
+                for site in (_occupied_destination_site_id(opt),)
+                if site is not None
+            }
+        )
+        for site_id in candidate_sites:
+            without_site = tuple(
+                opt for opt in options if _occupied_destination_site_id(opt) != site_id
+            )
+            if not _entity_has_valid_trajectory(
+                without_site,
+                full_options=options_by_entity[entity_id],
+                constraints=constraints,
+                is_multiperiod=is_multiperiod,
+            ):
+                forced_site_entities[site_id].append(entity_id)
     for site_id, entities in sorted(forced_site_entities.items()):
         if len(entities) > 1:
             diagnostics.append(
@@ -2349,7 +2374,7 @@ def _validate_option_domain(
     interval_keys: dict[tuple[Any, Any], str] = {}
     opaque_keys: set[str] = set()
     for entity_id, options in options_by_entity.items():
-        seen_identities: set[tuple[str, NetworkAction]] = set()
+        seen_by_action: defaultdict[tuple[str, NetworkAction], list[str | None]] = defaultdict(list)
         for option in options:
             if option.entity_id != entity_id:
                 raise ValueError(
@@ -2376,7 +2401,17 @@ def _validate_option_domain(
             else:
                 has_blank_period = True
             identity = (period, option.action)
-            if identity in seen_identities:
+            lease_source = (
+                _lease_source_site_id(option)
+                if option.lease_admissibility is not None
+                else None
+            )
+            prior_sources = seen_by_action[identity]
+            if prior_sources and (
+                lease_source is None
+                or any(src is None for src in prior_sources)
+                or lease_source in prior_sources
+            ):
                 if not period:
                     raise ValueError(
                         "duplicate (entity_id, action) option identity: "
@@ -2386,7 +2421,7 @@ def _validate_option_domain(
                     "duplicate (entity_id, period_key, action) option identity: "
                     f"({entity_id!r}, {period!r}, {option.action.value!r})"
                 )
-            seen_identities.add(identity)
+            prior_sources.append(lease_source)
     if has_blank_period and has_non_blank_period:
         raise ValueError(
             "mixed blank and non-blank period_key values in scenario options; declare period_key consistently"
@@ -2944,7 +2979,7 @@ def compare_solver_against_management_baseline(
         baseline_options = []
         missing_matches = []
         extra_keys: list[str] = []
-        seen_entities: set[str] = set()
+        requested_by_entity: defaultdict[str, dict[str, NetworkAction]] = defaultdict(dict)
         for raw_key, target_action in sorted(baseline.actions_by_entity.items()):
             if "@" in raw_key:
                 entity_id, period_key = raw_key.rsplit("@", 1)
@@ -2953,20 +2988,48 @@ def compare_solver_against_management_baseline(
             if entity_id not in options_by_entity:
                 extra_keys.append(raw_key)
                 continue
-            seen_entities.add(entity_id)
-            matched = next(
-                (
-                    opt
-                    for opt in options_by_entity[entity_id]
-                    if opt.action is target_action
-                    and _normalized_period_key(opt.period_key) == _normalized_period_key(period_key)
-                ),
-                None,
-            )
-            if matched is None:
+            norm_period = _normalized_period_key(period_key)
+            if norm_period in requested_by_entity[entity_id]:
                 missing_matches.append(raw_key)
-            else:
-                baseline_options.append(matched)
+                continue
+            requested_by_entity[entity_id][norm_period] = target_action
+        seen_entities = set(requested_by_entity)
+        for entity_id, period_actions in sorted(requested_by_entity.items()):
+            entity_opts = options_by_entity[entity_id]
+            is_candidate = _is_candidate_entity_options(entity_opts)
+            active_site: str | None = None if is_candidate else entity_id
+            for norm_period in sorted(period_actions, key=_period_sort_key):
+                target_action = period_actions[norm_period]
+                period_candidates = [
+                    opt
+                    for opt in entity_opts
+                    if opt.action is target_action
+                    and _normalized_period_key(opt.period_key) == norm_period
+                ]
+                matched: ActionOption | None = None
+                if len(period_candidates) == 1:
+                    matched = period_candidates[0]
+                elif period_candidates and constraints.lease_constraint_active:
+                    matched = next(
+                        (
+                            opt
+                            for opt in period_candidates
+                            if _lease_source_site_id(opt) == active_site
+                        ),
+                        None,
+                    )
+                elif period_candidates:
+                    matched = period_candidates[0]
+                if matched is None:
+                    missing_matches.append(f"{entity_id}@{norm_period}")
+                else:
+                    baseline_options.append(matched)
+                    if matched.action is NetworkAction.OPEN:
+                        active_site = _occupied_destination_site_id(matched)
+                    elif matched.action is NetworkAction.MOVE:
+                        dest_site = _occupied_destination_site_id(matched)
+                        if dest_site is not None:
+                            active_site = dest_site
         if seen_entities != set(options_by_entity) or extra_keys:
             violations_domain: list[str] = []
             if not seen_entities.issuperset(options_by_entity):

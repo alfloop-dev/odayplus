@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -245,12 +246,13 @@ class NetPlanProductionExecutor:
         is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
         slot_count = _decision_slot_count(scenario.options_by_entity)
         ordered_periods = _ordered_periods(scenario.options_by_entity)
+        duplicate_action_keys = _duplicate_action_option_keys(scenario.options_by_entity)
         admissible_frontier_options = tuple(
             EvolutionaryPortfolioOption(
-                option_id=(
-                    f"{option.entity_id}@{_normalized_period_key(option.period_key)}:{option.action.value}"
-                    if is_multiperiod
-                    else f"{option.entity_id}:{option.action.value}"
+                option_id=_production_option_id(
+                    option,
+                    is_multiperiod=is_multiperiod,
+                    duplicate_action_keys=duplicate_action_keys,
                 ),
                 expected_gross_margin=option.expected_gross_margin,
                 budget_cost=_effective_budget_cost(option, scenario.constraints),
@@ -372,20 +374,41 @@ class NetPlanProductionExecutor:
         return NetPlanProductionExecution(result=primary, metadata=metadata)
 
 
+def _duplicate_action_option_keys(
+    options_by_entity: Mapping[str, Sequence[ActionOption]],
+) -> set[tuple[str, str, NetworkAction]]:
+    counts = Counter(
+        (option.entity_id, _normalized_period_key(option.period_key), option.action)
+        for options in options_by_entity.values()
+        for option in options
+    )
+    return {key for key, count in counts.items() if count > 1}
+
+
+def _production_option_id(
+    option: ActionOption,
+    *,
+    is_multiperiod: bool,
+    duplicate_action_keys: set[tuple[str, str, NetworkAction]],
+) -> str:
+    period = _normalized_period_key(option.period_key)
+    slot_entity_id = f"{option.entity_id}@{period}" if is_multiperiod else option.entity_id
+    base_id = f"{slot_entity_id}:{option.action.value}"
+    if (option.entity_id, period, option.action) in duplicate_action_keys:
+        return f"{base_id}@{_lease_source_site_id(option) or 'unassigned'}"
+    return base_id
+
+
 def _selection_key_set(
     options_by_entity: Mapping[str, tuple[ActionOption, ...]],
     selected_actions: tuple[ActionOption, ...],
 ) -> frozenset[tuple[str, int]]:
-    selected_identities = {
-        (option.entity_id, _normalized_period_key(option.period_key), option.action)
-        for option in selected_actions
-    }
+    selected_set = set(selected_actions)
     return frozenset(
         (entity_id, index)
         for entity_id, options in options_by_entity.items()
         for index, option in enumerate(options)
-        if (entity_id, _normalized_period_key(option.period_key), option.action)
-        in selected_identities
+        if option in selected_set
     )
 
 
@@ -580,20 +603,24 @@ def _solve_ortools_cp_sat(
             >= 1
         )
     for signature in excluded_signatures or set():
-        selected_variables = [
-            variables[(entity_id, index)]
+        matched_groups = [
+            [
+                variables[(entity_id, index)]
+                for index, option in enumerate(scenario.options_by_entity[entity_id])
+                if option.action.value == action
+                and (
+                    "@" not in key
+                    or _normalized_period_key(option.period_key) == key.rsplit("@", 1)[1]
+                )
+            ]
             for key, action in signature
             for entity_id in (key.rsplit("@", 1)[0] if "@" in key else key,)
             if entity_id in scenario.options_by_entity
-            for index, option in enumerate(scenario.options_by_entity[entity_id])
-            if option.action.value == action
-            and (
-                "@" not in key
-                or _normalized_period_key(option.period_key) == key.rsplit("@", 1)[1]
-            )
         ]
-        if selected_variables:
-            model.add(sum(selected_variables) <= len(selected_variables) - 1)
+        if len(matched_groups) == len(signature) and all(matched_groups):
+            selected_variables = [var for group in matched_groups for var in group]
+            if selected_variables:
+                model.add(sum(selected_variables) <= len(signature) - 1)
 
     for period_key, ceiling in (
         (None, scenario.constraints.max_budget),
@@ -850,6 +877,7 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
         Scenario("upside", 0.25),
     )
     is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
+    duplicate_action_keys = _duplicate_action_option_keys(scenario.options_by_entity)
     options: dict[str, list[ScenarioActionOption]] = {}
     for entity_id in sorted(scenario.options_by_entity):
         for option in scenario.options_by_entity[entity_id]:
@@ -860,7 +888,11 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
             )
             options.setdefault(slot_entity_id, []).append(
                 ScenarioActionOption(
-                    option_id=f"{slot_entity_id}:{option.action.value}",
+                    option_id=_production_option_id(
+                        option,
+                        is_multiperiod=is_multiperiod,
+                        duplicate_action_keys=duplicate_action_keys,
+                    ),
                     entity_id=slot_entity_id,
                     action=option.action,
                     scenario_values={

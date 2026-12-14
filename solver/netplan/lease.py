@@ -599,13 +599,17 @@ class LeaseAdmissibilityChecker:
                 evidence_snapshot_id="missing-store-lease-contract",
                 is_simulated=False,
             )
+        if entity_id is not None and entity_id.strip() != store.store_id.strip():
+            raise ValueError(
+                f"store lease contract store_id {store.store_id!r} does not match expected entity_id {entity_id!r}"
+            )
 
         snap = store.source_snapshot_id
         sim = store.effective_is_simulated
 
         if store.lease_start_date > evaluation_date:
             return LeaseAdmissibilityResult(
-                entity_id=resolved_id,
+                entity_id=store.store_id,
                 action=action,
                 status=LeaseAdmissibilityStatus.INFEASIBLE_WINDOW,
                 fail_closed_triggered=True,
@@ -928,6 +932,10 @@ class LeaseAdmissibilityChecker:
                 evidence_snapshot_id="missing-candidate-lease-terms",
                 is_simulated=False,
             )
+        if entity_id is not None and entity_id.strip() != site.candidate_site_id.strip():
+            raise ValueError(
+                f"candidate site lease candidate_site_id {site.candidate_site_id!r} does not match expected entity_id {entity_id!r}"
+            )
 
         snap = site.source_snapshot_id
         sim = site.effective_is_simulated
@@ -1052,10 +1060,38 @@ class LeaseAdmissibilityChecker:
         overlap_cap = (
             self.max_overlap_days if max_overlap_days is None else max_overlap_days
         )
-        pair_id = entity_id or (
-            f"{source.store_id if source is not None else 'missing-source'}"
-            f" -> {dest.candidate_site_id if dest is not None else 'missing-dest'}"
-        )
+        if entity_id is not None:
+            if " -> " not in entity_id:
+                raise ValueError(
+                    f"MOVE entity_id must have '<source> -> <dest>' format, got {entity_id!r}"
+                )
+            expected_source, expected_dest = (
+                part.strip() for part in entity_id.split(" -> ", 1)
+            )
+            if source is not None and expected_source != source.store_id.strip():
+                raise ValueError(
+                    f"MOVE source store lease store_id {source.store_id!r} does not match expected source {expected_source!r}"
+                )
+            if dest is not None and expected_dest != dest.candidate_site_id.strip():
+                raise ValueError(
+                    f"MOVE destination candidate lease candidate_site_id {dest.candidate_site_id!r} does not match expected destination {expected_dest!r}"
+                )
+            source_label = (
+                source.store_id
+                if source is not None
+                else (expected_source or "missing-source")
+            )
+            dest_label = (
+                dest.candidate_site_id
+                if dest is not None
+                else (expected_dest or "missing-dest")
+            )
+            pair_id = f"{source_label} -> {dest_label}"
+        else:
+            pair_id = (
+                f"{source.store_id if source is not None else 'missing-source'}"
+                f" -> {dest.candidate_site_id if dest is not None else 'missing-dest'}"
+            )
         combined_sim = bool(
             (source is not None and source.effective_is_simulated)
             or (dest is not None and dest.effective_is_simulated)
@@ -1088,7 +1124,7 @@ class LeaseAdmissibilityChecker:
             NetworkAction.EXIT,
             evaluation_date=evaluation_date,
             horizon_end=horizon_end,
-            entity_id=pair_id,
+            entity_id=source.store_id,
         )
         if not source_eval.is_admissible:
             return LeaseAdmissibilityResult(
@@ -1108,7 +1144,7 @@ class LeaseAdmissibilityChecker:
             dest,
             evaluation_date=evaluation_date,
             horizon_end=horizon_end,
-            entity_id=pair_id,
+            entity_id=dest.candidate_site_id,
             base_open_cost=0.0,
         )
         if not dest_eval.is_admissible:
