@@ -26,6 +26,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -626,7 +627,7 @@ class LeaseAdmissibilityChecker:
                     action=NetworkAction.KEEP,
                     status=LeaseAdmissibilityStatus.FEASIBLE,
                     fail_closed_triggered=False,
-                    adjusted_budget_cost=round(float(base_keep_cost), 2),
+                    adjusted_budget_cost=float(base_keep_cost),
                     overlap_window_days=None,
                     reason=(
                         f"Lease valid from {store.lease_start_date.isoformat()} through "
@@ -709,7 +710,7 @@ class LeaseAdmissibilityChecker:
                 action=NetworkAction.KEEP,
                 status=LeaseAdmissibilityStatus.FEASIBLE,
                 fail_closed_triggered=False,
-                adjusted_budget_cost=round(float(base_keep_cost), 2),
+                adjusted_budget_cost=float(base_keep_cost),
                 overlap_window_days=None,
                 reason=(
                     f"Renewal option available with landlord consent {store.landlord_consent_status.value} "
@@ -798,7 +799,7 @@ class LeaseAdmissibilityChecker:
                 action=NetworkAction.IMPROVE,
                 status=LeaseAdmissibilityStatus.FEASIBLE,
                 fail_closed_triggered=False,
-                adjusted_budget_cost=round(float(base_improve_cost), 2),
+                adjusted_budget_cost=float(base_improve_cost),
                 overlap_window_days=None,
                 reason="Alteration permitted and landlord consent APPROVED.",
                 evidence_snapshot_id=snap,
@@ -870,8 +871,9 @@ class LeaseAdmissibilityChecker:
                 is_simulated=sim,
             )
 
-        total_exit_cost = round(
-            store.early_termination_penalty + store.restoration_cost_estimate, 2
+        total_exit_cost = float(
+            Decimal(str(float(store.early_termination_penalty)))
+            + Decimal(str(float(store.restoration_cost_estimate)))
         )
         status = (
             LeaseAdmissibilityStatus.PENALTY_REQUIRED
@@ -1016,8 +1018,9 @@ class LeaseAdmissibilityChecker:
                 is_simulated=sim,
             )
 
-        deposit_surcharge = round(float(site.security_deposit), 2)
-        adjusted = round(float(base_open_cost) + deposit_surcharge, 2)
+        deposit_dec = Decimal(str(float(site.security_deposit)))
+        deposit_surcharge = float(deposit_dec)
+        adjusted = float(Decimal(str(float(base_open_cost))) + deposit_dec)
         return LeaseAdmissibilityResult(
             entity_id=site.candidate_site_id,
             action=NetworkAction.OPEN,
@@ -1177,14 +1180,14 @@ class LeaseAdmissibilityChecker:
         overlap_double_rent = round(
             uncovered_overlap_days * (source.monthly_rent / 30.0), 2
         )
-        lease_surcharge = round(
-            source.early_termination_penalty
-            + source.restoration_cost_estimate
-            + dest.security_deposit
-            + overlap_double_rent,
-            2,
+        lease_surcharge_dec = (
+            Decimal(str(float(source.early_termination_penalty)))
+            + Decimal(str(float(source.restoration_cost_estimate)))
+            + Decimal(str(float(dest.security_deposit)))
+            + Decimal(str(overlap_double_rent))
         )
-        adjusted_budget_cost = round(float(base_move_cost) + lease_surcharge, 2)
+        lease_surcharge = float(lease_surcharge_dec)
+        adjusted_budget_cost = float(Decimal(str(float(base_move_cost))) + lease_surcharge_dec)
         requires_penalty = (
             source.early_termination_penalty > 0.0
             or source.restoration_cost_estimate > 0.0

@@ -24,13 +24,17 @@ from solver.netplan import (
 from solver.netplan.optimizer import (
     _action_signature_for_actions,
     _candidate_from_selected,
+    _decimal_value,
     _decision_slot_count,
     _destination_site_option_groups,
     _effective_budget_cost,
     _entity_period_groups,
+    _is_candidate_defer_option,
     _is_candidate_entity_options,
     _is_multiperiod_domain,
+    _lease_source_site_id,
     _normalized_period_key,
+    _occupied_destination_site_id,
     _option_is_lease_admissible,
     _ordered_periods,
     _period_sort_key,
@@ -38,7 +42,9 @@ from solver.netplan.optimizer import (
     _require_lease_admissibility,
     _require_open_options_declare_zone,
     _require_sequencing_inputs,
+    _requires_prior_open_for_candidate,
     _scaled_integer_values,
+    _scaled_integer_values_decimal,
     _validate_option_domain,
     compute_solver_problem_hash,
     diagnose_infeasible,
@@ -452,8 +458,6 @@ def _solve_ortools_cp_sat(
     if scenario.constraints.lease_constraint_active:
         _require_lease_admissibility(scenario.options_by_entity)
 
-    money_scale = 100
-    risk_scale = 1_000_000
     model = cp_model.CpModel()
     variables = {
         (entity_id, index): model.new_bool_var(f"action_{entity_id}_{index}")
@@ -462,6 +466,7 @@ def _solve_ortools_cp_sat(
     }
     entity_groups = _entity_period_groups(scenario.options_by_entity)
     slot_count = _decision_slot_count(scenario.options_by_entity)
+    is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
 
     # Per-period selection with terminal EXIT state continuity and candidate lifecycle.
     for entity_id, period_groups in entity_groups.items():
@@ -489,7 +494,7 @@ def _solve_ortools_cp_sat(
                 post_open_vars = [
                     variables[(entity_id, idx)]
                     for idx, opt in members
-                    if opt.action in {NetworkAction.IMPROVE, NetworkAction.MOVE, NetworkAction.EXIT}
+                    if _requires_prior_open_for_candidate(opt, is_multiperiod=is_multiperiod)
                 ]
                 if post_open_vars:
                     prior_open_vars = [
@@ -499,6 +504,63 @@ def _solve_ortools_cp_sat(
                         if opt.action is NetworkAction.OPEN
                     ]
                     model.add(sum(post_open_vars) <= sum(prior_open_vars))
+        if scenario.constraints.lease_constraint_active:
+            entity_is_candidate = _is_candidate_entity_options(scenario.options_by_entity[entity_id])
+            site_ids = sorted(
+                (set() if entity_is_candidate else {entity_id})
+                | {
+                    site
+                    for _pk, members in period_groups
+                    for _i, opt in members
+                    if opt.action in {NetworkAction.OPEN, NetworkAction.MOVE}
+                    for site in (_occupied_destination_site_id(opt),)
+                    if site
+                }
+            )
+            at_site = {
+                (p_idx, s): model.new_bool_var(f"at_site_{entity_id}_{p_idx}_{s}")
+                for p_idx in range(len(period_groups))
+                for s in site_ids
+            }
+            for s in site_ids:
+                model.add(
+                    at_site[(0, s)] == (1 if (not entity_is_candidate and s == entity_id) else 0)
+                )
+            for p_idx, (_pk, members) in enumerate(period_groups):
+                for idx, opt in members:
+                    if (
+                        opt.action
+                        in {
+                            NetworkAction.KEEP,
+                            NetworkAction.IMPROVE,
+                            NetworkAction.MOVE,
+                            NetworkAction.EXIT,
+                        }
+                        and not _is_candidate_defer_option(opt)
+                    ):
+                        src = _lease_source_site_id(opt)
+                        if src in site_ids:
+                            model.add(variables[(entity_id, idx)] <= at_site[(p_idx, src)])
+                        else:
+                            model.add(variables[(entity_id, idx)] == 0)
+                if p_idx + 1 < len(period_groups):
+                    for s in site_ids:
+                        leaving = [
+                            variables[(entity_id, idx)]
+                            for idx, opt in members
+                            if opt.action in {NetworkAction.EXIT, NetworkAction.MOVE}
+                            and _lease_source_site_id(opt) == s
+                        ]
+                        entering = [
+                            variables[(entity_id, idx)]
+                            for idx, opt in members
+                            if opt.action in {NetworkAction.OPEN, NetworkAction.MOVE}
+                            and _occupied_destination_site_id(opt) == s
+                        ]
+                        model.add(
+                            at_site[(p_idx + 1, s)]
+                            == at_site[(p_idx, s)] - sum(leaving) + sum(entering)
+                        )
 
     if scenario.constraints.lease_constraint_active:
         for entity_id, options in scenario.options_by_entity.items():
@@ -581,14 +643,24 @@ def _solve_ortools_cp_sat(
             )
             >= scenario.constraints.min_capacity_delta
         )
-    if scenario.constraints.max_average_risk is not None:
+    if scenario.constraints.max_average_risk is not None and slot_count:
+        risk_members = [
+            ((entity_id, index), _decimal_value(option.risk_score))
+            for entity_id, options in scenario.options_by_entity.items()
+            for index, option in enumerate(options)
+        ]
+        *risk_costs, risk_ceiling = _scaled_integer_values_decimal(
+            [
+                *(value for _key, value in risk_members),
+                _decimal_value(scenario.constraints.max_average_risk) * slot_count,
+            ]
+        )
         model.add(
             sum(
-                variables[(entity_id, index)] * round(option.risk_score * risk_scale)
-                for entity_id, options in scenario.options_by_entity.items()
-                for index, option in enumerate(options)
+                variables[key] * cost
+                for (key, _value), cost in zip(risk_members, risk_costs, strict=True)
             )
-            <= round(scenario.constraints.max_average_risk * slot_count * risk_scale)
+            <= risk_ceiling
         )
     for action, minimum in scenario.constraints.min_action_counts.items():
         model.add(
@@ -690,15 +762,20 @@ def _solve_ortools_cp_sat(
                 )
                 <= scenario.constraints.max_open_per_dilution_zone
             )
+    obj_members = [
+        (
+            (entity_id, index),
+            _decimal_value(option.expected_gross_margin) * slot_count
+            - _decimal_value(100_000.0) * _decimal_value(option.risk_score),
+        )
+        for entity_id, options in scenario.options_by_entity.items()
+        for index, option in enumerate(options)
+    ]
+    obj_coeffs = _scaled_integer_values_decimal([value for _key, value in obj_members])
     model.maximize(
         sum(
-            variables[(entity_id, index)]
-            * (
-                round(option.expected_gross_margin * money_scale) * slot_count
-                - round(option.risk_score * 100_000 * money_scale)
-            )
-            for entity_id, options in scenario.options_by_entity.items()
-            for index, option in enumerate(options)
+            variables[key] * coeff
+            for (key, _value), coeff in zip(obj_members, obj_coeffs, strict=True)
         )
     )
     solver = cp_model.CpSolver()

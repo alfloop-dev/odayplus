@@ -1170,3 +1170,712 @@ def test_large_independent_search_is_bounded_and_cannot_enable_approval(
         "diagnostic_search_limit",
         "max_budget",
     }
+
+
+def _pilot_lease_dataset():
+    return load_lease_dataset(
+        Path(__file__).resolve().parents[3]
+        / "docs/evidence/human-decisions/"
+        / "ODP-NET002-LEASE-IMPLEMENTATION-001/pilot_simulated_leases.json"
+    )
+
+
+def test_post_move_exit_uses_destination_lease_and_never_recharges_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    dataset = _pilot_lease_dataset()
+    source_lease = replace(
+        dataset.stores_by_id["STR-KHH-002"],
+        restoration_cost_estimate=10.0,
+    )
+    dest_candidate = dataset.candidates_by_id["CND-TXG-CENTRAL-02"]
+    constraints = NetPlanConstraints(
+        max_budget=20.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+    )
+
+    # 1. Negative: Q4 MOVE -> CND-TXG-CENTRAL-02, Q1 EXIT, NO post-move store lease.
+    #    Must fail closed instead of reusing STR-KHH-002's lease and double-charging restoration.
+    move_only_options = {
+        "STR-KHH-002": (
+            ActionOption(
+                "STR-KHH-002",
+                NetworkAction.MOVE,
+                100.0,
+                0.0,
+                0.0,
+                period_key="2026Q4",
+                destination_site_id="CND-TXG-CENTRAL-02",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                "STR-KHH-002",
+                NetworkAction.EXIT,
+                0.0,
+                0.0,
+                0.0,
+                period_key="2027Q1",
+                capacity_delta=-1,
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    repo_1 = InMemoryNetPlanRepository()
+    svc_1 = NetPlanService(repository=repo_1)
+    repo_1.save_scenario(_multiperiod_scenario(move_only_options, constraints))
+    updated_1 = svc_1.update_scenario(
+        "multiperiod-review",
+        store_leases={"STR-KHH-002": source_lease},
+        candidate_leases={"CND-TXG-CENTRAL-02": dest_candidate},
+    )
+    solve_1 = svc_1.solve("multiperiod-review", alternative_limit=2)
+    assert solve_1.result.infeasible
+    assert any(
+        d.violated_constraint == "DIAG_LEASE_INADMISSIBLE"
+        for d in solve_1.result.diagnostics
+    )
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=updated_1.options_by_entity,
+            constraints=constraints,
+            solve_result=solve_1.result,
+            alternative_limit=None,
+            expected_solver_version=solve_1.result.solver_version,
+        )
+        == ()
+    )
+
+    # 2. Mixed branch: Q4 offers KEEP (gm=10) + MOVE -> CND-TXG-CENTRAL-02 (gm=500),
+    #    Q1 offers EXIT, still NO post-move store lease.
+    #    Must choose KEEP -> EXIT (restoration charged once = 10), never MOVE -> EXIT.
+    mixed_options = {
+        "STR-KHH-002": (
+            ActionOption(
+                "STR-KHH-002",
+                NetworkAction.KEEP,
+                10.0,
+                0.0,
+                0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            *move_only_options["STR-KHH-002"],
+        )
+    }
+    repo_2 = InMemoryNetPlanRepository()
+    svc_2 = NetPlanService(repository=repo_2)
+    repo_2.save_scenario(_multiperiod_scenario(mixed_options, constraints))
+    updated_2 = svc_2.update_scenario(
+        "multiperiod-review",
+        store_leases={"STR-KHH-002": source_lease},
+        candidate_leases={"CND-TXG-CENTRAL-02": dest_candidate},
+    )
+    solve_2 = svc_2.solve("multiperiod-review", alternative_limit=2)
+    assert solve_2.result.solver_status == "optimal"
+    assert [(a.period_key, a.action) for a in solve_2.result.selected_actions] == [
+        ("2026Q4", NetworkAction.KEEP),
+        ("2027Q1", NetworkAction.EXIT),
+    ]
+    assert solve_2.result.budget_usage == 10.0
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=updated_2.options_by_entity,
+            constraints=constraints,
+            solve_result=solve_2.result,
+            alternative_limit=None,
+            expected_solver_version=solve_2.result.solver_version,
+        )
+        == ()
+    )
+
+    # 3. Positive counterfactual: explicit post-move store lease for CND-TXG-CENTRAL-02
+    #    allows MOVE -> EXIT and charges source (10) + destination (5) = 15, not 20.
+    post_move_lease = replace(
+        source_lease,
+        store_id="CND-TXG-CENTRAL-02",
+        lease_contract_id="SIM-CNT-POST-MOVE-02",
+        lease_expiry_date=date(2028, 12, 31),
+        early_termination_penalty=0.0,
+        restoration_cost_estimate=5.0,
+        break_clause_allowed=True,
+        break_notice_months=0,
+    )
+    repo_3 = InMemoryNetPlanRepository()
+    svc_3 = NetPlanService(repository=repo_3)
+    repo_3.save_scenario(_multiperiod_scenario(move_only_options, constraints))
+    updated_3 = svc_3.update_scenario(
+        "multiperiod-review",
+        store_leases={
+            "STR-KHH-002": source_lease,
+            "CND-TXG-CENTRAL-02": post_move_lease,
+        },
+        candidate_leases={"CND-TXG-CENTRAL-02": dest_candidate},
+    )
+    solve_3 = svc_3.solve("multiperiod-review", alternative_limit=2)
+    assert solve_3.result.solver_status == "optimal"
+    assert [(a.period_key, a.action) for a in solve_3.result.selected_actions] == [
+        ("2026Q4", NetworkAction.MOVE),
+        ("2027Q1", NetworkAction.EXIT),
+    ]
+    assert solve_3.result.budget_usage == 15.0
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=updated_3.options_by_entity,
+            constraints=constraints,
+            solve_result=solve_3.result,
+            alternative_limit=None,
+            expected_solver_version=solve_3.result.solver_version,
+        )
+        == ()
+    )
+
+
+def test_open_with_destination_site_id_checks_destination_lease_and_rejects_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    dataset = _pilot_lease_dataset()
+    entity_id = "CND-TXG-CENTRAL-02"
+    expired_dest = "CND-KHH-EXPIRED-03"
+    post_open_store_lease = replace(
+        dataset.stores_by_id["STR-KHH-002"],
+        store_id=entity_id,
+        lease_expiry_date=date(2028, 12, 31),
+    )
+    options = {
+        entity_id: (
+            ActionOption(
+                entity_id,
+                NetworkAction.OPEN,
+                100.0,
+                10.0,
+                0.0,
+                period_key="2026Q4",
+                destination_site_id=expired_dest,
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                entity_id,
+                NetworkAction.KEEP,
+                100.0,
+                0.0,
+                0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    constraints = NetPlanConstraints(
+        max_budget=20.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+    )
+    repo = InMemoryNetPlanRepository()
+    svc = NetPlanService(repository=repo)
+    repo.save_scenario(_multiperiod_scenario(options, constraints))
+    updated = svc.update_scenario(
+        "multiperiod-review",
+        store_leases={entity_id: post_open_store_lease},
+        candidate_leases={
+            entity_id: dataset.candidates_by_id[entity_id],
+            expired_dest: dataset.candidates_by_id[expired_dest],
+        },
+    )
+    open_opt = updated.options_by_entity[entity_id][0]
+    assert open_opt.lease_admissibility is not None
+    assert open_opt.lease_admissibility.entity_id == expired_dest
+    assert open_opt.lease_admissibility.status is LeaseAdmissibilityStatus.INFEASIBLE_WINDOW
+    assert "signing_deadline" in open_opt.lease_admissibility.reason
+    solved = svc.solve("multiperiod-review", alternative_limit=2)
+    assert solved.result.infeasible
+    assert any(
+        d.violated_constraint == "DIAG_LEASE_INADMISSIBLE"
+        for d in solved.result.diagnostics
+    )
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=updated.options_by_entity,
+            constraints=constraints,
+            solve_result=solved.result,
+            alternative_limit=None,
+            expected_solver_version=solved.result.solver_version,
+        )
+        == ()
+    )
+
+    # Guard: even if a caller injects a feasible LeaseAdmissibilityResult stamped for
+    # CND-TXG-CENTRAL-02 onto an OPEN targeting CND-KHH-EXPIRED-03, both CP-SAT and
+    # the independent checker reject the destination mismatch.
+    txg_eval = updated.options_by_entity[entity_id][0].lease_admissibility
+    assert txg_eval is not None
+    forged_eval = replace(
+        txg_eval,
+        entity_id=entity_id,
+        status=LeaseAdmissibilityStatus.FEASIBLE,
+        fail_closed_triggered=False,
+        adjusted_budget_cost=10.0,
+    )
+    tampered_open = replace(open_opt, lease_admissibility=forged_eval)
+    assert not optimizer._option_is_lease_admissible(tampered_open, constraints)
+
+
+def test_lease_admissibility_preserves_sub_cent_cost_precision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    dataset = _pilot_lease_dataset()
+    store_lease = replace(
+        dataset.stores_by_id["STR-KHH-002"],
+        lease_expiry_date=date(2028, 12, 31),
+    )
+    options = {
+        "STR-KHH-002": (
+            ActionOption(
+                "STR-KHH-002",
+                NetworkAction.KEEP,
+                100.0,
+                1.004,
+                0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                "STR-KHH-002",
+                NetworkAction.KEEP,
+                100.0,
+                0.0,
+                0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    constraints = NetPlanConstraints(
+        max_budget=10.0,
+        max_budget_by_period={"2026Q4": 1.0},
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+    )
+    repo = InMemoryNetPlanRepository()
+    svc = NetPlanService(repository=repo)
+    repo.save_scenario(_multiperiod_scenario(options, constraints))
+    updated = svc.update_scenario(
+        "multiperiod-review",
+        store_leases={"STR-KHH-002": store_lease},
+    )
+    q4_keep = updated.options_by_entity["STR-KHH-002"][0]
+    assert q4_keep.budget_cost == 1.004
+    assert q4_keep.lease_admissibility is not None
+    assert q4_keep.lease_admissibility.adjusted_budget_cost == 1.004
+    solved = svc.solve("multiperiod-review", alternative_limit=2)
+    assert solved.result.infeasible
+    assert any(
+        d.violated_constraint == "max_budget_by_period.2026Q4"
+        for d in solved.result.diagnostics
+    )
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=updated.options_by_entity,
+            constraints=constraints,
+            solve_result=solved.result,
+            alternative_limit=None,
+            expected_solver_version=solved.result.solver_version,
+        )
+        == ()
+    )
+
+
+def test_candidate_operating_keep_before_open_is_rejected_while_defer_is_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    site_id = "CND-TXG-CENTRAL-02"
+    constraints = NetPlanConstraints(
+        max_budget=10.0,
+        enforce_multiperiod_sequencing=True,
+    )
+
+    # 1. Negative: Q4 normal KEEP (no defer_candidate_site, cost 1) before Q1 OPEN (cost 9)
+    #    cannot operate before opening.
+    operating_before_open = {
+        site_id: (
+            ActionOption(
+                site_id,
+                NetworkAction.KEEP,
+                100.0,
+                1.0,
+                0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                site_id,
+                NetworkAction.OPEN,
+                100.0,
+                9.0,
+                0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    infeasible_res = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(operating_before_open, constraints), alternative_limit=2
+    ).result
+    assert infeasible_res.infeasible
+    assert any(
+        d.violated_constraint == "multiperiod_state_continuity"
+        for d in infeasible_res.diagnostics
+    )
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=operating_before_open,
+            constraints=constraints,
+            solve_result=infeasible_res,
+            alternative_limit=None,
+            expected_solver_version=infeasible_res.solver_version,
+        )
+        == ()
+    )
+
+    # 2. Positive counterfactual: genuine defer KEEP (notes=("defer_candidate_site",), gm=0, cost=0)
+    #    followed by Q1 OPEN is optimal and passes independent validation.
+    defer_then_open = {
+        site_id: (
+            ActionOption(
+                site_id,
+                NetworkAction.KEEP,
+                0.0,
+                0.0,
+                0.0,
+                period_key="2026Q4",
+                notes=("defer_candidate_site",),
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                site_id,
+                NetworkAction.OPEN,
+                100.0,
+                9.0,
+                0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    optimal_res = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(defer_then_open, constraints), alternative_limit=2
+    ).result
+    assert optimal_res.solver_status == "optimal"
+    assert [(a.period_key, a.action) for a in optimal_res.selected_actions] == [
+        ("2026Q4", NetworkAction.KEEP),
+        ("2027Q1", NetworkAction.OPEN),
+    ]
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=defer_then_open,
+            constraints=constraints,
+            solve_result=optimal_res,
+            alternative_limit=None,
+            expected_solver_version=optimal_res.solver_version,
+        )
+        == ()
+    )
+
+
+def test_cpsat_objective_exact_precision_prevents_sub_cent_inversion() -> None:
+    options = {
+        "STR-A": (
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100.004,
+                0.0,
+                0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-obj",),
+            ),
+            ActionOption(
+                "STR-A",
+                NetworkAction.IMPROVE,
+                100.006,
+                1.0,
+                0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-obj",),
+            ),
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                99.996,
+                0.0,
+                0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-obj",),
+            ),
+            ActionOption(
+                "STR-A",
+                NetworkAction.IMPROVE,
+                100.004,
+                1.0,
+                0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-obj",),
+            ),
+        )
+    }
+    constraints = NetPlanConstraints(
+        max_budget=1.0,
+        enforce_multiperiod_sequencing=True,
+    )
+    res = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(options, constraints), alternative_limit=2
+    ).result
+    assert res.solver_status == "optimal"
+    assert [(a.period_key, a.action) for a in res.selected_actions] == [
+        ("2026Q4", NetworkAction.KEEP),
+        ("2027Q1", NetworkAction.IMPROVE),
+    ]
+    assert res.objective_value == 200.008
+    assert res.alternatives
+    assert [(a.period_key, a.action) for a in res.alternatives[0].actions] == [
+        ("2026Q4", NetworkAction.IMPROVE),
+        ("2027Q1", NetworkAction.KEEP),
+    ]
+    assert res.alternatives[0].objective_value == 200.002
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=constraints,
+            solve_result=res,
+            alternative_limit=None,
+            expected_solver_version=res.solver_version,
+        )
+        == ()
+    )
+
+
+def test_exact_average_risk_boundary_and_overage_in_cpsat_and_validation() -> None:
+    # 1. Exact boundary: (0.1 + 0.2) / 2 == 0.15 <= 0.15 -> optimal with exact 0.15.
+    boundary_options = {
+        "STR-A": (
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100_000.0,
+                0.0,
+                0.1,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-risk",),
+            ),
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100_000.0,
+                0.0,
+                0.2,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-risk",),
+            ),
+        )
+    }
+    boundary_constraints = NetPlanConstraints(
+        max_budget=10.0,
+        max_average_risk=0.15,
+        enforce_multiperiod_sequencing=True,
+    )
+    boundary_res = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(boundary_options, boundary_constraints), alternative_limit=2
+    ).result
+    assert boundary_res.solver_status == "optimal"
+    assert boundary_res.average_risk == 0.15
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=boundary_options,
+            constraints=boundary_constraints,
+            solve_result=boundary_res,
+            alternative_limit=None,
+            expected_solver_version=boundary_res.solver_version,
+        )
+        == ()
+    )
+
+    # 2. Sub-1e-6 overage: (0.1000004 + 0.1000004) / 2 > 0.1 -> infeasible.
+    overage_options = {
+        "STR-A": (
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100_000.0,
+                0.0,
+                0.1000004,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-risk",),
+            ),
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100_000.0,
+                0.0,
+                0.1000004,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-risk",),
+            ),
+        )
+    }
+    overage_constraints = NetPlanConstraints(
+        max_budget=10.0,
+        max_average_risk=0.1,
+        enforce_multiperiod_sequencing=True,
+    )
+    overage_res = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(overage_options, overage_constraints), alternative_limit=2
+    ).result
+    assert overage_res.infeasible
+    assert any(
+        d.violated_constraint == "max_average_risk"
+        for d in overage_res.diagnostics
+    )
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=overage_options,
+            constraints=overage_constraints,
+            solve_result=overage_res,
+            alternative_limit=None,
+            expected_solver_version=overage_res.solver_version,
+        )
+        == ()
+    )
+
+
+def test_overlapping_and_mixed_period_keys_are_rejected() -> None:
+    overlapping_options = {
+        "STR-A": (
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100.0,
+                60.0,
+                0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-overlap",),
+            ),
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100.0,
+                60.0,
+                0.0,
+                period_key="2026-11",
+                source_snapshot_ids=("snap-overlap",),
+            ),
+        )
+    }
+    constraints = NetPlanConstraints(
+        max_budget=120.0,
+        max_budget_by_period={"2026Q4": 60.0},
+        enforce_multiperiod_sequencing=True,
+    )
+    with pytest.raises(production.NetPlanProductionInputError, match="overlapping period_key"):
+        production.NetPlanProductionExecutor().execute(
+            _multiperiod_scenario(overlapping_options, constraints), alternative_limit=2
+        )
+
+    mixed_options = {
+        "STR-A": (
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100.0,
+                60.0,
+                0.0,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-mixed",),
+            ),
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                100.0,
+                60.0,
+                0.0,
+                period_key="P2",
+                source_snapshot_ids=("snap-mixed",),
+            ),
+        )
+    }
+    with pytest.raises(production.NetPlanProductionInputError, match="mixed calendar and opaque"):
+        production.NetPlanProductionExecutor().execute(
+            _multiperiod_scenario(mixed_options, NetPlanConstraints(max_budget=120.0)),
+            alternative_limit=2,
+        )
+
+    with pytest.raises(ValueError, match="overlapping period_key"):
+        NetPlanConstraints(
+            max_budget=120.0,
+            max_budget_by_period={"2026Q4": 60.0, "2026-11": 60.0},
+        )
+
+
+def test_dead_end_final_period_does_not_hang_independent_trajectory_search() -> None:
+    options_list: list[ActionOption] = []
+    for idx in range(24):
+        period = f"P{idx:02d}"
+        options_list.extend(
+            (
+                ActionOption(
+                    "STR-A",
+                    NetworkAction.KEEP,
+                    10.0,
+                    1.0,
+                    0.0,
+                    period_key=period,
+                    source_snapshot_ids=("snap-prefix",),
+                ),
+                ActionOption(
+                    "STR-A",
+                    NetworkAction.IMPROVE,
+                    20.0,
+                    1.0,
+                    0.0,
+                    period_key=period,
+                    source_snapshot_ids=("snap-prefix",),
+                ),
+            )
+        )
+    options_list.append(
+        ActionOption(
+            "STR-A",
+            NetworkAction.KEEP,
+            10.0,
+            100.0,
+            0.0,
+            period_key="P24",
+            source_snapshot_ids=("snap-prefix",),
+        )
+    )
+    options = {"STR-A": tuple(options_list)}
+    constraints = NetPlanConstraints(
+        max_budget=30.0,
+        enforce_multiperiod_sequencing=True,
+    )
+    assert optimizer.build_feasible_candidates(
+        options_by_entity=options,
+        constraints=constraints,
+        risk_penalty=100_000.0,
+    ) == []
+    res = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(options, constraints), alternative_limit=2
+    ).result
+    assert res.infeasible
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=constraints,
+            solve_result=res,
+            alternative_limit=None,
+            expected_solver_version=res.solver_version,
+        )
+        == ()
+    )

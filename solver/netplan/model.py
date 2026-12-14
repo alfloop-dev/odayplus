@@ -877,9 +877,13 @@ def _action_count_mapping(data: Mapping[str, Any]) -> dict[NetworkAction, int]:
 
 
 def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
+    from solver.netplan.lease import parse_planning_horizon
+
     if not isinstance(data, Mapping):
         raise ValueError(f"{field_name} must be a mapping of period_key to non-negative float")
     normalized: dict[str, float] = {}
+    interval_keys: dict[tuple[Any, Any], str] = {}
+    opaque_keys: set[str] = set()
     for raw_key, raw_value in sorted(data.items(), key=lambda item: str(item[0])):
         period_key = str(raw_key or "").strip()
         if not period_key:
@@ -888,6 +892,16 @@ def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
             raise ValueError(
                 f"{field_name} contains conflicting period_key after normalization: {period_key!r}"
             )
+        try:
+            interval = parse_planning_horizon(period_key)
+        except ValueError:
+            opaque_keys.add(period_key)
+        else:
+            prior_key = interval_keys.setdefault(interval, period_key)
+            if prior_key != period_key:
+                raise ValueError(
+                    f"{field_name} contains period_key aliases {prior_key!r} and {period_key!r} for the same interval"
+                )
         if isinstance(raw_value, bool):
             raise ValueError(f"{field_name}[{period_key!r}] must be numeric, got bool")
         numeric = float(raw_value)
@@ -896,6 +910,20 @@ def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
                 f"{field_name}[{period_key!r}] must be a finite number >= 0.0, got {raw_value!r}"
             )
         normalized[period_key] = numeric
+    if interval_keys and opaque_keys:
+        raise ValueError(
+            f"{field_name} mixes calendar and opaque period_key values; declare period_key consistently"
+        )
+    ordered_intervals = sorted(interval_keys.items(), key=lambda item: item[0])
+    for ((prev_start, prev_end), prev_key), ((curr_start, curr_end), curr_key) in zip(
+        ordered_intervals, ordered_intervals[1:], strict=False
+    ):
+        if curr_start <= prev_end:
+            raise ValueError(
+                f"{field_name} contains overlapping period_key intervals {prev_key!r} "
+                f"({prev_start.isoformat()}..{prev_end.isoformat()}) and {curr_key!r} "
+                f"({curr_start.isoformat()}..{curr_end.isoformat()})"
+            )
     return normalized
 
 
