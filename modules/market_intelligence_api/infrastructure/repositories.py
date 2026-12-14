@@ -551,6 +551,10 @@ class DataPlatformMarketIntelligenceRepository:
                 "Failed to parse CoverageSurface",
                 details={"contract_id": "emgi.coverage-surface.v1"},
             ) from err
+        try:
+            self._facade.client.validate_coverage_surface(surface, requested_surface_id=surface_id)
+        except DataPlatformValidationError as err:
+            raise MarketIntelligenceValidationError(str(err), details=err.details) from err
         return _project_coverage_surface(
             surface,
             predicates=predicates,
@@ -572,6 +576,12 @@ class DataPlatformMarketIntelligenceRepository:
         raw = self._transport.fetch_document("emgi.data-gap.v1", params=params if params else None)
         gaps: list[DataGap] = []
         if _payload_is_in_tenant_scope(raw, effective_tenant):
+            if len(extract_envelope_tenants(raw)) > 1:
+                raise MarketIntelligenceAuthorizationError(
+                    "DataGapDocument envelope contains conflicting tenant identifiers",
+                    code="cross_tenant_access_denied",
+                    details={"contract_id": "emgi.data-gap.v1"},
+                )
             try:
                 doc = DataGapDocument.from_dict(raw)
                 gaps = list(doc.gaps)

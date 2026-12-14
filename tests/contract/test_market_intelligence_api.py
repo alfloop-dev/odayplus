@@ -2151,3 +2151,221 @@ def test_candidate_compare_accepts_pinned_decimal_strings_on_market_cell(
     assert data["best_in_class"]["demand"] == "8928308280fffff"
     assert data["domain_comparisons"]["rent"]["values_by_candidate"]["8928308280fffff"] == 2500.0
     assert data["domain_comparisons"]["demand"]["values_by_candidate"]["8928308280fffff"] == 5000.0
+
+
+def test_coverage_surface_blocker_tenant_version_target_and_cell_cutoff_enforced(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+) -> None:
+    """Reject cross-tenant/wrong-version blockers, mismatched target surface_id, and future cell cutoffs."""
+    from packages.oday_data_product_contracts_client import load_release
+
+    release = load_release()
+    cov_pinned = release.pin.contract("emgi.coverage-surface.v1")
+    cov_schema = dict(release.schema_for(cov_pinned))
+    cov_defs = cov_schema.get("$defs", {})
+    cov_validator = Draft202012Validator(
+        {**cov_defs[cov_pinned.root_model], "$defs": cov_defs}
+    )
+
+    def _blocked_surface(*, blocker_tenant: str, blocker_version: str) -> dict[str, Any]:
+        surf = json.loads(json.dumps(sample_coverage_surface_payload))
+        surf.pop("coverage_percentage", None)
+        surf.pop("overall_state", None)
+        surf["store_timezone"] = "Asia/Taipei"
+        surf["spatial_grain"] = "h3_cell"
+        surf["temporal_grain"] = "month"
+        surf["readiness"] = "blocked"
+        surf["readiness_reasons"] = [
+            {"code": "stale_beyond_sla", "severity": "blocking", "detail": "stale"}
+        ]
+        gap = json.loads(json.dumps(sample_data_gap_payload["gaps"][0]))
+        gap["domain"] = surf["domain"]
+        gap["dataset_id"] = surf["dataset_ids"][0]
+        gap["cell_id"] = surf["cells"][0]["cell_id"]
+        gap["contract_version"] = blocker_version
+        gap["gap_kind"] = "stale"
+        gap["reason_code"] = "stale_beyond_sla"
+        gap["remediation"] = "await_scheduled_refresh"
+        gap["blocking"] = True
+        gap["metadata"] = {"tenant_id": blocker_tenant}
+        surf["blockers"] = [gap]
+        return surf
+
+    # 1. Cross-tenant blocker must fail closed with 403 and leak no foreign tenant id.
+    cross_tenant_surf = _blocked_surface(
+        blocker_tenant=TENANT_BETA, blocker_version="emgi.data-gap.v1"
+    )
+    assert list(cov_validator.iter_errors(cross_tenant_surf)) == []
+    cross_transport = InMemoryDataPlatformTransport()
+    cross_transport.store_document("emgi.coverage-surface.v1", "cov-surface-001", cross_tenant_surf)
+    cross_app = FastAPI()
+    cross_app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=cross_transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(cross_app) as client:
+        resp = client.get(
+            "/api/v1/market-intelligence/coverage",
+            params={"surface_id": "cov-surface-001"},
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["code"] == "cross_tenant_access_denied"
+    assert TENANT_BETA not in resp.text
+
+    # 2. Wrong contract_version on nested blocker must fail closed with 422.
+    bad_ver_surf = _blocked_surface(
+        blocker_tenant=TENANT_ALPHA, blocker_version="emgi.data-gap.v2"
+    )
+    bad_ver_transport = InMemoryDataPlatformTransport()
+    bad_ver_transport.store_document("emgi.coverage-surface.v1", "cov-surface-001", bad_ver_surf)
+    bad_ver_app = FastAPI()
+    bad_ver_app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=bad_ver_transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(bad_ver_app) as client:
+        resp = client.get(
+            "/api/v1/market-intelligence/coverage",
+            params={"surface_id": "cov-surface-001"},
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert detail["code"] == "market_intelligence_validation_error"
+    assert "blockers.contract_version:enum" in detail["details"]["version_envelope_violations"]
+    assert "emgi.data-gap.v2" not in resp.text
+
+    # Positive: same-tenant v1 blocker returns 200.
+    ok_blocked_surf = _blocked_surface(
+        blocker_tenant=TENANT_ALPHA, blocker_version="emgi.data-gap.v1"
+    )
+    ok_blocked_transport = InMemoryDataPlatformTransport()
+    ok_blocked_transport.store_document(
+        "emgi.coverage-surface.v1", "cov-surface-001", ok_blocked_surf
+    )
+    ok_blocked_app = FastAPI()
+    ok_blocked_app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=ok_blocked_transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(ok_blocked_app) as client:
+        resp = client.get(
+            "/api/v1/market-intelligence/coverage",
+            params={"surface_id": "cov-surface-001"},
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["blockers"][0]["contract_version"] == "emgi.data-gap.v1"
+
+    # 3. Mismatched surface_id and future cell.knowledge_as_of beyond surface cutoff rejected.
+    def _ready_surface(*, surface_id: str, cell_knowledge_as_of: str) -> dict[str, Any]:
+        surf = json.loads(json.dumps(sample_coverage_surface_payload))
+        surf.pop("coverage_percentage", None)
+        surf.pop("overall_state", None)
+        surf["store_timezone"] = "Asia/Taipei"
+        surf["spatial_grain"] = "h3_cell"
+        surf["temporal_grain"] = "month"
+        surf["surface_id"] = surface_id
+        surf["readiness"] = "ready"
+        surf["readiness_reasons"] = [
+            {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
+        ]
+        surf["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+        surf["cells"][0]["knowledge_as_of"] = cell_knowledge_as_of
+        surf["blockers"] = []
+        return surf
+
+    mismatched_id_surf = _ready_surface(
+        surface_id="cov-surface-002", cell_knowledge_as_of="2026-08-14T00:00:00Z"
+    )
+    future_cell_surf = _ready_surface(
+        surface_id="cov-surface-001", cell_knowledge_as_of="2026-08-15T00:00:00Z"
+    )
+    assert list(cov_validator.iter_errors(mismatched_id_surf)) == []
+    assert list(cov_validator.iter_errors(future_cell_surf)) == []
+
+    for key_id, bad_payload, expected_violation in (
+        ("cov-surface-001", mismatched_id_surf, "surface_id:query_mismatch"),
+        ("cov-surface-001", future_cell_surf, "cells.knowledge_as_of:after_surface_knowledge_as_of"),
+    ):
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.coverage-surface.v1", key_id, bad_payload)
+        app = FastAPI()
+        app.include_router(
+            create_market_intelligence_router(facade=MarketDataFacade(transport=t)),
+            prefix="/api/v1",
+        )
+        with TestClient(app) as client:
+            resp = client.get(
+                "/api/v1/market-intelligence/coverage",
+                params={"surface_id": "cov-surface-001"},
+                headers=HEADERS_EXPANSION_ALPHA,
+            )
+        assert resp.status_code == 422, resp.text
+        assert expected_violation in resp.json()["detail"]["details"]["integrity_violations"]
+
+    # Positive ready surface with matching surface_id and 8/14 cell cutoff returns 200.
+    ok_ready_surf = _ready_surface(
+        surface_id="cov-surface-001", cell_knowledge_as_of="2026-08-14T00:00:00Z"
+    )
+    ok_ready_transport = InMemoryDataPlatformTransport()
+    ok_ready_transport.store_document("emgi.coverage-surface.v1", "cov-surface-001", ok_ready_surf)
+    ok_ready_app = FastAPI()
+    ok_ready_app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=ok_ready_transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(ok_ready_app) as client:
+        resp = client.get(
+            "/api/v1/market-intelligence/coverage",
+            params={"surface_id": "cov-surface-001"},
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["surface_id"] == "cov-surface-001"
+
+
+def test_compare_excludes_whitespace_padded_stale_domain_from_ranking_while_preserving_display(
+    sample_site_context_payload: dict[str, Any],
+) -> None:
+    """Whitespace-padded domain_freshness keys must disqualify stale domains from ranking."""
+    site1 = json.loads(json.dumps(sample_site_context_payload))
+    site1["contexts"][0]["mobility"]["activity_population"] = 15000
+    site1["contexts"][0]["coverage"]["domain_freshness"] = {" TRANSPORT ": "stale"}
+
+    site2 = json.loads(json.dumps(sample_site_context_payload))
+    site2["document_id"] = "smc-doc-002"
+    site2["contexts"][0]["context_id"] = "smc-ctx-002"
+    site2["contexts"][0]["identity"]["site_id"] = "site-taipei-002"
+    site2["contexts"][0]["mobility"]["activity_population"] = 10000
+    site2["contexts"][0]["coverage"]["domain_freshness"] = {"TRANSPORT": "fresh"}
+
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.site-market-context.v1", "smc-doc-001", site1)
+    transport.store_document("emgi.site-market-context.v1", "smc-doc-002", site2)
+
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/market-intelligence/compare",
+            json={
+                "site_ids": ["site-taipei-001", "site-taipei-002"],
+                "cell_ids": [],
+                "period_grain": "MONTHLY",
+                "period_key": "2026-08",
+            },
+            headers={**HEADERS_EXPANSION_ALPHA, "Idempotency-Key": f"idem-cmp-stale-{uuid4()}"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["best_in_class"]["mobility"] == "site-taipei-002"
+    assert "site-taipei-001" in data["domain_comparisons"]["mobility"]["missing_candidate_ids"]
+    by_site = {cand["site_id"]: cand for cand in data["candidates"]}
+    assert by_site["site-taipei-001"]["mobility"]["activity_population"] == 15000

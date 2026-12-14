@@ -29,6 +29,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformValidationError,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
+    select_matching_listing_observation,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -559,7 +560,7 @@ class MarketDataFacade:
             ) from err
         raise MarketDataValidationError(str(err), details=err.details) from err
 
-    def _verify_envelope_and_audit(
+    def _check_envelope_tenant(
         self,
         resource_type: str,
         resource_id: str | None,
@@ -569,10 +570,10 @@ class MarketDataFacade:
         principal: Principal | None = None,
         classification: DataClassification = DataClassification.CONFIDENTIAL,
         waiver: TenantAccessWaiver | str | None = None,
-    ) -> None:
-        """Derive tenant from the target resource envelope and enforce fail-closed tenant isolation."""
+    ) -> tuple[str | None, Decision] | None:
+        """Validate envelope tenant ownership and return the pending allow audit tuple."""
         if not self._enforce_auth and principal is None:
-            return
+            return None
 
         all_tenants = _extract_envelope_tenants(envelope)
         auth_tenants = _extract_authoritative_envelope_tenants(envelope)
@@ -700,22 +701,39 @@ class MarketDataFacade:
                 if "cross_tenant_waiver" in tenant_decision.obligations
                 else Decision.allow("authorized")
             )
+            return (clean_envelope_tenant or None, decision)
+        return (None, Decision.allow("authorized"))
+
+    def _verify_envelope_and_audit(
+        self,
+        resource_type: str,
+        resource_id: str | None,
+        envelope: Any,
+        *,
+        requested_tenant_id: str | None = None,
+        principal: Principal | None = None,
+        classification: DataClassification = DataClassification.CONFIDENTIAL,
+        waiver: TenantAccessWaiver | str | None = None,
+    ) -> None:
+        """Derive tenant from the target resource envelope and enforce fail-closed tenant isolation."""
+        pending = self._check_envelope_tenant(
+            resource_type,
+            resource_id,
+            envelope,
+            requested_tenant_id=requested_tenant_id,
+            principal=principal,
+            classification=classification,
+            waiver=waiver,
+        )
+        if pending is not None:
+            resolved_tenant, decision = pending
             self._record_audit(
                 resource_type,
                 resource_id,
-                tenant_id=clean_envelope_tenant or None,
+                tenant_id=resolved_tenant,
                 principal=principal,
                 classification=classification,
                 decision=decision,
-            )
-        else:
-            self._record_audit(
-                resource_type,
-                resource_id,
-                tenant_id=None,
-                principal=principal,
-                classification=classification,
-                decision=Decision.allow("authorized"),
             )
 
     # -----------------------------------------------------------------------
@@ -1197,7 +1215,7 @@ class MarketDataFacade:
                 listing_id=listing_id,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "listing_observation",
                 listing_id,
                 doc,
@@ -1205,9 +1223,21 @@ class MarketDataFacade:
                 principal=principal,
                 waiver=waiver,
             )
-            for obs in doc.listing_observations:
-                if obs.listing_obs_id == listing_id or obs.source_listing_id == listing_id:
-                    return obs
+            obs = select_matching_listing_observation(
+                doc.listing_observations, listing_id=listing_id
+            )
+            if obs is not None:
+                if pending_audit is not None:
+                    resolved_tenant, decision = pending_audit
+                    self._record_audit(
+                        "listing_observation",
+                        listing_id,
+                        tenant_id=resolved_tenant,
+                        principal=principal,
+                        classification=DataClassification.CONFIDENTIAL,
+                        decision=decision,
+                    )
+                return obs
 
             raise DataPlatformDocumentNotFoundError(
                 f"PropertyListingObservation not found for listing_id={listing_id}",

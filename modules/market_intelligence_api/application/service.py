@@ -14,6 +14,9 @@ from uuid import uuid4
 from modules.external_data.application.market_data_facade import (
     MarketDataFacade,
 )
+from modules.external_data.infrastructure.data_platform_client import (
+    normalize_domain_key,
+)
 from modules.market_intelligence_api.application.auth import (
     MarketIntelligenceError,
     MarketIntelligenceNotFoundError,
@@ -61,12 +64,12 @@ from shared.auth.engine import AuthorizationEngine
 
 _CANONICAL_DOMAIN_ALIASES: dict[str, tuple[str, ...]] = {
     "demand": ("demographics", "demand"),
-    "competitor": ("competitor", "competition"),
+    "competitor": ("competitor", "competitors", "competition"),
     "rent": ("rent",),
     "poi": ("poi",),
     "mobility": ("mobility", "transport"),
     "traffic": ("transport", "traffic"),
-    "listing": ("property", "listing"),
+    "listing": ("property", "listing", "listings"),
     "event": ("events", "event"),
 }
 
@@ -80,22 +83,18 @@ _UNUSABLE_RANKING_COVERAGE_STATES = frozenset({
 })
 
 
-def _normalize_domain_name(value: Any) -> str:
-    candidate = getattr(value, "value", value)
-    return str(candidate).casefold().replace("-", "_").replace(" ", "_")
-
-
 def _canonical_domain_freshness(coverage: Any, domain: str) -> str:
     """Read the canonical per-domain freshness map without inventing a value."""
     values = getattr(coverage, "domain_freshness", None) if coverage is not None else None
     if isinstance(values, Mapping):
-        norm_domain = _normalize_domain_name(domain)
+        norm_domain = normalize_domain_key(domain)
         wanted = set(_CANONICAL_DOMAIN_ALIASES.get(norm_domain, (norm_domain,)))
         matched: list[tuple[str, str]] = []
         for key, value in values.items():
-            normalized = _normalize_domain_name(key)
+            normalized = normalize_domain_key(key)
             if normalized in wanted:
-                matched.append((normalized, getattr(value, "value", str(value))))
+                state = str(getattr(value, "value", value)).strip().casefold()
+                matched.append((normalized, state))
         if any(state == "stale" for _, state in matched):
             return "stale"
         for normalized, state in matched:
@@ -124,11 +123,11 @@ def _domain_is_rankable(
     if _canonical_domain_freshness(coverage, domain) == "stale":
         return False
 
-    norm_domain = _normalize_domain_name(domain)
+    norm_domain = normalize_domain_key(domain)
     wanted = set(_CANONICAL_DOMAIN_ALIASES.get(norm_domain, (norm_domain,)))
 
     for blocked in getattr(coverage, "blocked_domains", None) or ():
-        if _normalize_domain_name(blocked) in wanted:
+        if normalize_domain_key(blocked) in wanted:
             return False
 
     for reason in getattr(coverage, "readiness_reasons", None) or ():
@@ -137,13 +136,13 @@ def _domain_is_rankable(
             reason_dom = getattr(reason, "domain", None)
             if reason_dom is None or not str(reason_dom).strip():
                 return False
-            if _normalize_domain_name(reason_dom) in wanted:
+            if normalize_domain_key(reason_dom) in wanted:
                 return False
 
     domain_cov = getattr(coverage, "domain_coverage", None)
     if isinstance(domain_cov, Mapping):
         for key, state in domain_cov.items():
-            if _normalize_domain_name(key) in wanted:
+            if normalize_domain_key(key) in wanted:
                 state_val = str(getattr(state, "value", state)).strip().casefold()
                 if state_val in _UNUSABLE_RANKING_COVERAGE_STATES:
                     return False
