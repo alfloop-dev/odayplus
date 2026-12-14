@@ -1966,18 +1966,39 @@ def verify_sitescore_gate2_receipt(
                 errors.append(f"benchmark_summary.mean_realized_revenue must be 0.0 when mature_label_count is 0 (got {sum_mean_rev})")
         elif mat is not None and mat > 0:
             if sum_rev_sum is not None and sum_mean_rev is not None:
-                rev_sum_exact = _to_exact_decimal_fraction(sum_rev_sum)
+                if exp_bench is not None and exp_bench._realized_revenue_sum_exact is not None:
+                    rev_sum_exact: Fraction | None = exp_bench._realized_revenue_sum_exact
+                else:
+                    rev_sum_exact = _to_exact_decimal_fraction(sum_rev_sum)
                 exp_mean_rev = _round_exact_decimal(rev_sum_exact / mat, 2) if rev_sum_exact is not None else round(sum_rev_sum / mat, 2)
                 if sum_mean_rev != exp_mean_rev:
                     errors.append(f"benchmark_summary.mean_realized_revenue ({sum_mean_rev}) drifts from expected mean ({exp_mean_rev}) derived from realized_revenue_sum ({sum_rev_sum}) and mature_label_count ({mat})")
             if sum_matched_mean_y is not None and sum_unmatched_mean_y is not None and match_cnt is not None and sum_rev_sum is not None:
-                m_exact = _to_exact_decimal_fraction(sum_matched_mean_y)
-                u_exact = _to_exact_decimal_fraction(sum_unmatched_mean_y)
                 r_exact = _to_exact_decimal_fraction(sum_rev_sum)
-                if m_exact is not None and u_exact is not None and r_exact is not None:
-                    exp_rev_sum_exact = round(m_exact * match_cnt + u_exact * (mat - match_cnt), 2)
-                    if abs(r_exact - exp_rev_sum_exact) > Fraction(5, 100):
-                        errors.append(f"benchmark_summary.realized_revenue_sum ({sum_rev_sum}) drifts from expected sum ({float(exp_rev_sum_exact)}) derived from matched and unmatched population means")
+                if (
+                    exp_bench is not None
+                    and exp_bench._matched_mean_y_exact is not None
+                    and exp_bench._unmatched_mean_y_exact is not None
+                ):
+                    if r_exact is not None:
+                        exp_rev_sum_exact = round(
+                            exp_bench._matched_mean_y_exact * match_cnt
+                            + exp_bench._unmatched_mean_y_exact * (mat - match_cnt),
+                            2,
+                        )
+                        if r_exact != exp_rev_sum_exact:
+                            errors.append(
+                                f"benchmark_summary.realized_revenue_sum ({sum_rev_sum}) drifts from expected sum ({float(exp_rev_sum_exact)}) derived from matched and unmatched population means"
+                            )
+                else:
+                    m_exact = _to_exact_decimal_fraction(sum_matched_mean_y)
+                    u_exact = _to_exact_decimal_fraction(sum_unmatched_mean_y)
+                    if m_exact is not None and u_exact is not None and r_exact is not None:
+                        exp_rev_sum_exact = round(m_exact * match_cnt + u_exact * (mat - match_cnt), 2)
+                        if abs(r_exact - exp_rev_sum_exact) > Fraction(5, 100):
+                            errors.append(
+                                f"benchmark_summary.realized_revenue_sum ({sum_rev_sum}) drifts from expected sum ({float(exp_rev_sum_exact)}) derived from matched and unmatched population means"
+                            )
             if match_cnt == mat and sum_matched_mean_y is not None and sum_mean_rev is not None:
                 exp_matched_mean = _round_exact_decimal(sum_matched_mean_y, 2)
                 if sum_mean_rev != exp_matched_mean:

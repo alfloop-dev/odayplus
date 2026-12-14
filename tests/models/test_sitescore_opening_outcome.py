@@ -3489,3 +3489,142 @@ def test_monetary_aggregate_precision_and_receipt_roundtrip(monkeypatch):
     )
     assert boundary_verif.is_valid is True, boundary_verif.errors
     assert boundary_verif.reason_code == "RECEIPT_VALIDATED"
+
+
+def test_mixed_population_manifest_sum_recomputation_and_tamper_rejection(monkeypatch):
+    from models.sitescore.opening_outcome import compute_population_aggregate_digest
+
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, 0, tzinfo=UTC))
+
+    def _tamper_realized_revenue_sum(
+        receipt_obj: dict[str, Any],
+        mc_obj: dict[str, Any],
+        new_sum: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        tampered_rec = copy.deepcopy(receipt_obj)
+        tampered_mc = copy.deepcopy(mc_obj)
+        summary = tampered_rec["benchmark_summary"]
+        handback = tampered_rec["handback"]
+
+        summary["realized_revenue_sum"] = new_sum
+        handback["realized_revenue_sum"] = new_sum
+
+        new_agg_dig = compute_population_aggregate_digest(
+            summary["mature_population_digest"],
+            summary["mature_label_count"],
+            summary["matched_prediction_count"],
+            new_sum,
+            summary["matched_mean_y"],
+            summary["unmatched_mean_y"],
+        )
+        summary["population_aggregate_digest"] = new_agg_dig
+        handback["population_aggregate_digest"] = new_agg_dig
+        handback["outcome_backfill_contract"]["population_aggregate_digest"] = new_agg_dig
+        summary["handback_payload"] = copy.deepcopy(handback)
+
+        hb_hash = compute_handback_sha256(handback)
+        mc_hash = compute_model_card_sha256(tampered_mc)
+        tampered_rec["artifact_hashes"]["handback_hash"] = hb_hash
+        tampered_rec["artifact_hashes"]["model_card_hash"] = mc_hash
+        tampered_rec["integrity"]["handback_hash"] = hb_hash
+        tampered_rec["integrity"]["model_card_hash"] = mc_hash
+        tampered_rec["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(tampered_rec)
+        return tampered_rec, tampered_mc
+
+    # 1. 200-record mixed population reproducer (matched 10.025 -> 10.02, unmatched 20.025 -> 20.02, sum 3005.00 vs 3004.00)
+    records_200 = [
+        {
+            "store_id": str(i),
+            "is_training_eligible": True,
+            "store_age_days": 120 if i == 0 else 365,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": (12.50 if i == 99 else 10.00) if i < 100 else (22.50 if i == 199 else 20.00),
+            "realized_180d_net_revenue": 200,
+            "realized_365d_net_revenue": 300,
+            "predicted_revenue": 0 if i < 100 else None,
+        }
+        for i in range(200)
+    ]
+    res_200 = run_benchmark_from_inventory(records=records_200)
+    assert (
+        res_200.mature_label_count,
+        res_200.matched_prediction_count,
+        res_200.m6_mature_count,
+        res_200.m12_mature_count,
+    ) == (200, 100, 199, 199)
+
+    mc_200 = build_sitescore_opening_outcome_model_card(res_200)
+    rec_200 = build_sitescore_gate2_receipt(res_200, model_card=mc_200)
+    rec_200_rt = json.loads(json.dumps(rec_200))
+    mc_200_rt = json.loads(json.dumps(mc_200.to_dict()))
+    assert rec_200_rt["benchmark_summary"]["matched_mean_y"] == 10.02
+    assert rec_200_rt["benchmark_summary"]["unmatched_mean_y"] == 20.02
+    assert rec_200_rt["benchmark_summary"]["realized_revenue_sum"] == 3005.0
+    assert rec_200_rt["benchmark_summary"]["mean_realized_revenue"] == 15.02
+
+    verif_200 = verify_sitescore_gate2_receipt(
+        rec_200_rt, model_card_artifact=mc_200_rt, dataset_manifest=records_200,
+    )
+    assert verif_200.is_valid is True, verif_200.errors
+    assert verif_200.reason_code == "RECEIPT_VALIDATED"
+
+    # 2. 6+6 mixed population reproducer (matched 100.025 -> 100.02, unmatched 200.025 -> 200.02, sum 1800.30 vs 1800.24)
+    records_12 = [
+        {
+            "store_id": str(i),
+            "is_training_eligible": True,
+            "store_age_days": 120 if i == 0 else 365,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": (100.15 if i == 5 else 100.00) if i < 6 else (200.15 if i == 11 else 200.00),
+            "realized_180d_net_revenue": 200,
+            "realized_365d_net_revenue": 300,
+            "predicted_revenue": 0 if i < 6 else None,
+        }
+        for i in range(12)
+    ]
+    res_12 = run_benchmark_from_inventory(records=records_12)
+    assert (
+        res_12.mature_label_count,
+        res_12.matched_prediction_count,
+        res_12.m6_mature_count,
+        res_12.m12_mature_count,
+    ) == (12, 6, 11, 11)
+
+    mc_12 = build_sitescore_opening_outcome_model_card(res_12)
+    rec_12 = build_sitescore_gate2_receipt(res_12, model_card=mc_12)
+    rec_12_rt = json.loads(json.dumps(rec_12))
+    mc_12_rt = json.loads(json.dumps(mc_12.to_dict()))
+    assert rec_12_rt["benchmark_summary"]["matched_mean_y"] == 100.02
+    assert rec_12_rt["benchmark_summary"]["unmatched_mean_y"] == 200.02
+    assert rec_12_rt["benchmark_summary"]["realized_revenue_sum"] == 1800.3
+    assert rec_12_rt["benchmark_summary"]["mean_realized_revenue"] == 150.02
+
+    verif_12 = verify_sitescore_gate2_receipt(
+        rec_12_rt, model_card_artifact=mc_12_rt, dataset_manifest=records_12,
+    )
+    assert verif_12.is_valid is True, verif_12.errors
+    assert verif_12.reason_code == "RECEIPT_VALIDATED"
+
+    # 3. Tampered realized_revenue_sum must be rejected strictly on both 200-record and 12-record manifests
+    for bad_sum_200 in (3005.01, 3004.00):
+        tampered_200, tampered_mc_200 = _tamper_realized_revenue_sum(rec_200_rt, mc_200_rt, bad_sum_200)
+        tampered_verif_200 = verify_sitescore_gate2_receipt(
+            tampered_200, model_card_artifact=tampered_mc_200, dataset_manifest=records_200,
+        )
+        assert tampered_verif_200.is_valid is False
+        assert tampered_verif_200.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+        assert any("summary.realized_revenue_sum" in err for err in tampered_verif_200.errors)
+        assert any("population_aggregate_digest mismatch" in err for err in tampered_verif_200.errors)
+        assert any("drifts from expected sum" in err for err in tampered_verif_200.errors)
+
+    for bad_sum_12 in (1800.24, 1800.31):
+        tampered_12, tampered_mc_12 = _tamper_realized_revenue_sum(rec_12_rt, mc_12_rt, bad_sum_12)
+        tampered_verif_12 = verify_sitescore_gate2_receipt(
+            tampered_12, model_card_artifact=tampered_mc_12, dataset_manifest=records_12,
+        )
+        assert tampered_verif_12.is_valid is False
+        assert tampered_verif_12.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+        assert any("summary.realized_revenue_sum" in err for err in tampered_verif_12.errors)
+        assert any("drifts from expected sum" in err for err in tampered_verif_12.errors)
