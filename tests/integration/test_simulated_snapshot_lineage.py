@@ -13,6 +13,7 @@ import json
 import subprocess
 import sys
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -1305,3 +1306,160 @@ def test_zero_admitted_orders_distinguishes_reference_replay_from_order_replay()
     assert receipt["reconciliation"]["order_replay_verified"] is False
     assert receipt["reconciliation"]["order_replay_status"] == "NOT_RUN_NO_ORDERS"
     assert receipt["reconciliation"]["replay_verified"] is False
+
+
+def test_future_excluded_scenario_event_still_guards_order_contamination_and_id_collision() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    future_outage = replace(
+        events[0],
+        injected_at=spec.as_of + timedelta(days=1),
+        effective_from=spec.as_of + timedelta(days=1),
+        effective_until=spec.as_of + timedelta(days=2),
+    )
+    events_with_future = [future_outage, *events[1:]]
+
+    # Negative case 1: nested payment field carrying a future-excluded event ID fails closed.
+    docs_contaminated = deepcopy(docs)
+    docs_contaminated[SourceKind.ORDERS][0]["payment"]["event_id"] = future_outage.event_id
+    for entry in (
+        readback.build_simulated_manifest_receipt,
+        readback.build_simulated_snapshot_manifest,
+        readback.reconcile_simulated_dataset,
+    ):
+        with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+            entry(spec, docs_contaminated, scenario_events=events_with_future, filter_future=True)
+
+    # Negative case 2: orderId colliding with a future-excluded event ID fails closed,
+    # even when the future event is the only scenario event supplied.
+    docs_colliding = deepcopy(docs)
+    docs_colliding[SourceKind.ORDERS][0]["orderId"] = future_outage.event_id
+    for scenario_subset in (events_with_future, [future_outage]):
+        for entry in (
+            readback.build_simulated_manifest_receipt,
+            readback.build_simulated_snapshot_manifest,
+            readback.reconcile_simulated_dataset,
+        ):
+            with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_ORDER_ID_COLLISION"):
+                entry(spec, docs_colliding, scenario_events=scenario_subset, filter_future=True)
+
+    # Positive case: uncontaminated orders still exclude future events cleanly and reconcile.
+    receipt = readback.build_simulated_manifest_receipt(
+        spec,
+        docs,
+        scenario_events=events_with_future,
+        filter_future=True,
+        replay=True,
+    )
+    assert receipt["excluded_future_events"] == [
+        {
+            "scenario_id": future_outage.scenario_id,
+            "event_id": future_outage.event_id,
+            "reason": "FUTURE_INFORMATION_EXCLUDED",
+            "injected_at": future_outage.injected_at.isoformat(),
+            "effective_from": future_outage.effective_from.isoformat(),
+            "as_of": spec.as_of.isoformat(),
+        }
+    ]
+    assert receipt["scenario_isolation"]["event_count"] == len(events) - 1
+    assert receipt["scenario_isolation"]["excluded_from_operational_transactions"] is True
+    assert all(
+        row["event_id"] != future_outage.event_id
+        for row in receipt["scenario_isolation"]["events"]
+    )
+    assert receipt["reconciliation"]["snapshot_set_verified"] is True
+    assert receipt["reconciliation"]["reconciled"] is True
+    assert receipt["reconciliation"]["replay_verified"] is True
+
+    reconciled = readback.reconcile_simulated_dataset(
+        spec,
+        docs,
+        scenario_events=events_with_future,
+        filter_future=True,
+        replay=True,
+    )
+    assert reconciled["reconciled"] is True
+    assert reconciled["replay_verified"] is True
+
+
+def test_comparison_target_population_completeness_enforced_in_receipts_and_flagged_in_partial_comparisons() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    sitescore_places = readback.expected_store_source_ids(readback.SITESCORE_MERCHANT_ID, 360)
+
+    # Negative cases: full manifest/receipt entrypoints reject empty, truncated, or oversized target lists.
+    for bad_places in ([], sitescore_places[:-1], [*sitescore_places, "EXTRA-STORE-361"]):
+        for entry in (
+            readback.build_simulated_manifest_receipt,
+            readback.build_simulated_snapshot_manifest,
+        ):
+            with pytest.raises(readback.SimulatedDataValidationError, match="COMPARISON_STORE_COUNT_MISMATCH"):
+                entry(spec, docs, comparison_target_place_ids=bad_places)
+
+    # Duplicate target ID still fails closed with DUPLICATE_STORE_ID before count checks.
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_STORE_ID"):
+        readback.build_simulated_manifest_receipt(
+            spec,
+            docs,
+            comparison_target_place_ids=[*sitescore_places, sitescore_places[0]],
+        )
+
+    # Positive case: matching explicit target spec store_count succeeds and verifies disjointness.
+    sitescore_2_spec = readback.sitescore_1899_simulated_spec(store_count=2)
+    receipt_2 = readback.build_simulated_manifest_receipt(
+        spec,
+        docs,
+        comparison_target_spec=sitescore_2_spec,
+        comparison_target_place_ids=sitescore_places[:2],
+        replay=True,
+    )
+    cmp_2 = receipt_2["store_population_comparison"]
+    assert cmp_2["populations_complete"] is True
+    assert cmp_2["disjointness_verified"] is True
+    assert cmp_2["right"]["store_count"] == 2
+    assert cmp_2["right"]["expected_store_count"] == 2
+    assert cmp_2["right"]["population_complete"] is True
+    assert "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS" in cmp_2["non_mappable_reasons"]
+
+    # Partial/empty direct comparisons stay allowed, mark incomplete, and never assert full disjointness.
+    forecast_places = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    sitescore_360_spec = readback.sitescore_1899_simulated_spec(store_count=360)
+
+    empty_cmp = readback.compare_store_populations(spec, forecast_places, sitescore_360_spec, [])
+    assert empty_cmp["populations_complete"] is False
+    assert empty_cmp["disjointness_verified"] is False
+    assert empty_cmp["right"]["store_count"] == 0
+    assert empty_cmp["right"]["expected_store_count"] == 360
+    assert empty_cmp["right"]["population_complete"] is False
+    assert "EMPTY_STORE_POPULATION" in empty_cmp["non_mappable_reasons"]
+    assert "INCOMPLETE_STORE_POPULATION" in empty_cmp["non_mappable_reasons"]
+    assert "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS" not in empty_cmp["non_mappable_reasons"]
+
+    partial_cmp = readback.compare_store_populations(
+        spec, forecast_places, sitescore_360_spec, sitescore_places[:-1]
+    )
+    assert partial_cmp["populations_complete"] is False
+    assert partial_cmp["disjointness_verified"] is False
+    assert partial_cmp["right"]["store_count"] == 359
+    assert partial_cmp["right"]["expected_store_count"] == 360
+    assert partial_cmp["right"]["population_complete"] is False
+    assert "EMPTY_STORE_POPULATION" not in partial_cmp["non_mappable_reasons"]
+    assert "INCOMPLETE_STORE_POPULATION" in partial_cmp["non_mappable_reasons"]
+    assert "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS" not in partial_cmp["non_mappable_reasons"]
+
+    # Partial cross-tenant conflict comparison still surfaces conflicts while flagging incompleteness.
+    shared_id = "SHARED-PARTIAL-CONFLICT-001"
+    partial_conflict = readback.compare_store_populations(
+        spec, [shared_id], sitescore_2_spec, [shared_id]
+    )
+    assert partial_conflict["has_identity_conflict"] is True
+    assert partial_conflict["populations_complete"] is False
+    assert partial_conflict["disjointness_verified"] is False
+    assert "CROSS_TENANT_IDENTITY_CONFLICT" in partial_conflict["non_mappable_reasons"]
+    assert "INCOMPLETE_STORE_POPULATION" in partial_conflict["non_mappable_reasons"]
+    assert "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS" not in partial_conflict["non_mappable_reasons"]

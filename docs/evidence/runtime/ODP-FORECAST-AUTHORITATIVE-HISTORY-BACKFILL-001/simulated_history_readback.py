@@ -479,6 +479,7 @@ def compare_store_populations(
     right_place_ids: Sequence[str],
     *,
     allow_forced_pairing: bool = False,
+    require_complete_populations: bool = False,
 ) -> dict[str, Any]:
     """Compare two SIMULATED store populations and explain exact mappable vs non-mappable basis."""
     if allow_forced_pairing:
@@ -488,6 +489,22 @@ def compare_store_populations(
         )
     left_inv = build_store_inventory(left_spec.merchant_source_id, left_place_ids)
     right_inv = build_store_inventory(right_spec.merchant_source_id, right_place_ids)
+    left_complete = len(left_inv) > 0 and len(left_inv) == left_spec.store_count
+    right_complete = len(right_inv) > 0 and len(right_inv) == right_spec.store_count
+    populations_complete = left_complete and right_complete
+    if require_complete_populations:
+        if not left_complete:
+            raise SimulatedDataValidationError(
+                "COMPARISON_STORE_COUNT_MISMATCH",
+                f"Left comparison population {left_spec.merchant_source_id!r} requires "
+                f"{left_spec.store_count} stores, got {len(left_inv)}",
+            )
+        if not right_complete:
+            raise SimulatedDataValidationError(
+                "COMPARISON_STORE_COUNT_MISMATCH",
+                f"Right comparison population {right_spec.merchant_source_id!r} requires "
+                f"{right_spec.store_count} stores, got {len(right_inv)}",
+            )
 
     left_exact = {(row["tenant_id"], row["source_store_id"], row["store_id"]): row for row in left_inv}
     right_exact = {(row["tenant_id"], row["source_store_id"], row["store_id"]): row for row in right_inv}
@@ -530,7 +547,16 @@ def compare_store_populations(
         non_mappable_reasons.append("DIFFERENT_TENANT_IDENTITY")
     if conflicts:
         non_mappable_reasons.append("CROSS_TENANT_IDENTITY_CONFLICT")
-    if not overlapping_source_ids and not overlapping_canonical_ids:
+    if not left_inv or not right_inv:
+        non_mappable_reasons.append("EMPTY_STORE_POPULATION")
+    if not populations_complete:
+        non_mappable_reasons.append("INCOMPLETE_STORE_POPULATION")
+    disjointness_verified = (
+        populations_complete
+        and not overlapping_source_ids
+        and not overlapping_canonical_ids
+    )
+    if disjointness_verified:
         non_mappable_reasons.append("DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS")
     if (
         left_spec.as_of != right_spec.as_of
@@ -548,6 +574,8 @@ def compare_store_populations(
     result: dict[str, Any] = {
         "label": SIMULATED_LABEL,
         "forced_pairing_forbidden": True,
+        "populations_complete": populations_complete,
+        "disjointness_verified": disjointness_verified,
         "left": {
             "profile_id": left_spec.profile_id,
             "dataset_version": left_spec.dataset_version,
@@ -556,6 +584,8 @@ def compare_store_populations(
             "merchant_source_id": left_spec.merchant_source_id,
             "tenant_id": str(left_spec.tenant_id),
             "store_count": len(left_inv),
+            "expected_store_count": left_spec.store_count,
+            "population_complete": left_complete,
             "as_of": left_spec.as_of.isoformat(),
             "store_inventory_sha256": sha256_json(left_inv),
             "store_inventory": left_inv,
@@ -568,6 +598,8 @@ def compare_store_populations(
             "merchant_source_id": right_spec.merchant_source_id,
             "tenant_id": str(right_spec.tenant_id),
             "store_count": len(right_inv),
+            "expected_store_count": right_spec.store_count,
+            "population_complete": right_complete,
             "as_of": right_spec.as_of.isoformat(),
             "requires_extended_generator_ref": right_spec.requires_extended_generator_ref,
             "store_inventory_sha256": sha256_json(right_inv),
@@ -883,10 +915,21 @@ def validate_and_separate_scenario_events(
     events: Sequence[SimulatedScenarioEvent],
     *,
     allow_future_events: bool = False,
+    guard_events: Sequence[SimulatedScenarioEvent] | None = None,
 ) -> dict[str, Any]:
     """Ensure scenario events remain isolated from operational transactions and replay deterministically."""
     orders = documents_by_kind.get(SourceKind.ORDERS, [])
-    order_ids = validate_operational_order_isolation(orders, events)
+    isolation_events: list[SimulatedScenarioEvent] = (
+        list(events) if guard_events is None else [*events, *guard_events]
+    )
+    order_ids = validate_operational_order_isolation(orders, isolation_events)
+
+    for event in sorted(isolation_events, key=lambda evt: (evt.scenario_id, evt.event_id)):
+        if event.event_id in order_ids or event.scenario_id in order_ids:
+            raise SimulatedDataValidationError(
+                "SCENARIO_ORDER_ID_COLLISION",
+                f"Scenario event {event.scenario_id}:{event.event_id!r} collides with operational order ID",
+            )
 
     expected_tenant = str(spec.tenant_id)
     valid_store_ids = {
@@ -904,11 +947,6 @@ def validate_and_separate_scenario_events(
                 "DUPLICATE_SCENARIO_EVENT", f"Duplicate scenario event key: {key}"
             )
         seen_keys.add(key)
-        if event.event_id in order_ids or event.scenario_id in order_ids:
-            raise SimulatedDataValidationError(
-                "SCENARIO_ORDER_ID_COLLISION",
-                f"Scenario event {event.scenario_id}:{event.event_id!r} collides with operational order ID",
-            )
         if event.tenant_id != expected_tenant or event.store_id not in valid_store_ids:
             raise SimulatedDataValidationError(
                 "SCENARIO_TENANT_OR_STORE_MISMATCH",
@@ -1883,7 +1921,9 @@ def _reconcile_simulated_dataset_with_snapshots(
     extra_order_documents: Sequence[dict[str, Any]] = (),
     scenario_events: Sequence[SimulatedScenarioEvent] = (),
     filter_future: bool = False,
+    guard_scenario_events: Sequence[SimulatedScenarioEvent] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    all_scenario_events = tuple(scenario_events)
     normalized_docs = _normalize_simulated_documents(documents_by_kind)
     base_orders = list(normalized_docs.get(SourceKind.ORDERS, []))
     normalized_extra = [_coerce_query_dates(SourceKind.ORDERS, doc) for doc in extra_order_documents]
@@ -1906,42 +1946,54 @@ def _reconcile_simulated_dataset_with_snapshots(
 
     if filter_future:
         effective_docs, excluded_docs = filter_point_in_time_documents(combined_docs, spec.as_of)
-        effective_events, _ = filter_point_in_time_events(scenario_events, spec.as_of)
+        effective_events, _ = filter_point_in_time_events(all_scenario_events, spec.as_of)
     else:
         validate_no_future_leakage(combined_docs, spec.as_of)
         effective_docs = combined_docs
         excluded_docs = []
-        effective_events = list(scenario_events)
+        effective_events = list(all_scenario_events)
+
+    isolation_guard_events = (
+        all_scenario_events
+        if guard_scenario_events is None
+        else (*effective_events, *guard_scenario_events)
+    )
 
     # Validate pre-projection isolation and identities (including extra_order_documents),
     # then re-validate after native Mongo field projection.
-    validate_operational_order_isolation(effective_docs.get(SourceKind.ORDERS, []), effective_events)
+    validate_operational_order_isolation(
+        effective_docs.get(SourceKind.ORDERS, []), isolation_guard_events
+    )
     validate_source_identities(
         spec,
         effective_docs,
         allow_foreign_order_mongo_ids=extra_only_mongo_ids,
     )
-    if effective_events:
+    if effective_events or isolation_guard_events:
         validate_and_separate_scenario_events(
             spec,
             effective_docs,
             effective_events,
             allow_future_events=False,
+            guard_events=isolation_guard_events,
         )
 
     effective_docs = _project_simulated_documents(effective_docs)
-    validate_operational_order_isolation(effective_docs.get(SourceKind.ORDERS, []), effective_events)
+    validate_operational_order_isolation(
+        effective_docs.get(SourceKind.ORDERS, []), isolation_guard_events
+    )
     validate_source_identities(
         spec,
         effective_docs,
         allow_foreign_order_mongo_ids=extra_only_mongo_ids,
     )
-    if effective_events:
+    if effective_events or isolation_guard_events:
         validate_and_separate_scenario_events(
             spec,
             effective_docs,
             effective_events,
             allow_future_events=False,
+            guard_events=isolation_guard_events,
         )
     orders = list(effective_docs.get(SourceKind.ORDERS, []))
 
@@ -2164,6 +2216,7 @@ def _build_manifest_from_prepared_with_snapshots(
     generator_digests: dict[str, str] | None = None,
     comparison_target_spec: SimulatedDatasetSpec | None = None,
     comparison_target_place_ids: Sequence[str] | None = None,
+    guard_scenario_events: Sequence[SimulatedScenarioEvent] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     normalized_docs = _normalize_simulated_documents(effective_docs)
     resolved_digests = dict(EXPECTED_GENERATOR_SHA256 if generator_digests is None else generator_digests)
@@ -2185,7 +2238,12 @@ def _build_manifest_from_prepared_with_snapshots(
     )
     validate_source_identities(spec, normalized_docs)
     # Do not let projection erase conflicting source identities or scenario tags.
-    validate_and_separate_scenario_events(spec, normalized_docs, effective_events)
+    validate_and_separate_scenario_events(
+        spec,
+        normalized_docs,
+        effective_events,
+        guard_events=guard_scenario_events,
+    )
     normalized_docs = _project_simulated_documents(normalized_docs)
     identity_summary = validate_source_identities(spec, normalized_docs)
     scenario_summary = validate_and_separate_scenario_events(
@@ -2193,6 +2251,7 @@ def _build_manifest_from_prepared_with_snapshots(
         normalized_docs,
         effective_events,
         allow_future_events=False,
+        guard_events=guard_scenario_events,
     )
 
     run_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"odp-sim-manifest/{spec.config_sha256()}"))
@@ -2246,6 +2305,7 @@ def _build_manifest_from_prepared_with_snapshots(
             place_source_ids,
             target_spec,
             resolved_target_places,
+            require_complete_populations=True,
         )
 
     population_comparison_sha256 = (
@@ -2321,6 +2381,7 @@ def _build_manifest_from_prepared(
     generator_digests: dict[str, str] | None = None,
     comparison_target_spec: SimulatedDatasetSpec | None = None,
     comparison_target_place_ids: Sequence[str] | None = None,
+    guard_scenario_events: Sequence[SimulatedScenarioEvent] | None = None,
 ) -> dict[str, Any]:
     manifest, _ = _build_manifest_from_prepared_with_snapshots(
         spec,
@@ -2331,6 +2392,7 @@ def _build_manifest_from_prepared(
         generator_digests=generator_digests,
         comparison_target_spec=comparison_target_spec,
         comparison_target_place_ids=comparison_target_place_ids,
+        guard_scenario_events=guard_scenario_events,
     )
     return manifest
 
@@ -2346,11 +2408,12 @@ def build_simulated_snapshot_manifest(
     filter_future: bool = False,
 ) -> dict[str, Any]:
     """Build deterministic SIMULATED manifest with content hashes, store inventory, and scenarios."""
+    all_scenario_events = tuple(scenario_events)
     effective_docs, effective_events, excluded_docs, excluded_events = (
         prepare_point_in_time_simulated_inputs(
             spec,
             documents_by_kind,
-            scenario_events,
+            all_scenario_events,
             filter_future=filter_future,
         )
     )
@@ -2363,6 +2426,7 @@ def build_simulated_snapshot_manifest(
         generator_digests=generator_digests,
         comparison_target_spec=comparison_target_spec,
         comparison_target_place_ids=comparison_target_place_ids,
+        guard_scenario_events=all_scenario_events,
     )
 
 
@@ -2378,11 +2442,12 @@ def build_simulated_manifest_receipt(
     replay: bool = True,
 ) -> dict[str, Any]:
     """Build manifest + reconciliation + replay from one shared point-in-time dataset."""
+    all_scenario_events = tuple(scenario_events)
     effective_docs, effective_events, excluded_docs, excluded_events = (
         prepare_point_in_time_simulated_inputs(
             spec,
             documents_by_kind,
-            scenario_events,
+            all_scenario_events,
             filter_future=filter_future,
         )
     )
@@ -2395,6 +2460,7 @@ def build_simulated_manifest_receipt(
         generator_digests=generator_digests,
         comparison_target_spec=comparison_target_spec,
         comparison_target_place_ids=comparison_target_place_ids,
+        guard_scenario_events=all_scenario_events,
     )
     reconciliation, reconciled_snapshot_digests = _reconcile_simulated_dataset_with_snapshots(
         spec,
@@ -2402,6 +2468,7 @@ def build_simulated_manifest_receipt(
         replay=replay,
         scenario_events=effective_events,
         filter_future=False,
+        guard_scenario_events=all_scenario_events,
     )
     if (
         not reconciliation["all_references_reconciled"]
