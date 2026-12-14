@@ -31,6 +31,9 @@ from modules.external_data.connectors.store_opening import (
     StoreOpeningAuthorityConnector,
 )
 from product_ops.modeling.store_opening_backfill import main as cli_main
+from tests.integration.test_model_registry_artifacts import (
+    assert_opening_only_cohort_registry_gaps,
+)
 from tests.integration.test_seed_snapshot_compatibility import (
     build_sitescore_360_opening_bundle,
     reconcile_persisted_store_inventory,
@@ -1373,6 +1376,7 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
 
     from apps.data_platform.identifiers import (
         brand_id_for_merchant,
+        store_id_for_place,
         tenant_id_for_merchant,
     )
     from apps.data_platform.store_opening import STORE_OPENING_RUN_NAMESPACE
@@ -1885,23 +1889,30 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
             )
             assert actual_sitescore_sha == bundle.expected_sitescore_inventory_sha256
             assert actual_forecast_sha == bundle.expected_forecast_inventory_sha256
-            with conn.transaction(force_rollback=True):
-                extra_place = f"{sitescore_merchant}-STORE-361"
-                extra_store = store_id_for_place(extra_place)
-                conn.execute(
-                    "INSERT INTO core.stores "
-                    "(store_id, tenant_id, brand_id, source_store_id, store_name, opened_on) "
-                    "VALUES (%s, %s, %s, %s, 'unexpected extra store', '2024-01-01')",
-                    (extra_store, sitescore_tenant, sitescore_brand, extra_place),
+            extra_place = f"{sitescore_merchant}-STORE-361"
+            extra_store = store_id_for_place(extra_place)
+            conn.execute(
+                "INSERT INTO core.stores "
+                "(store_id, tenant_id, brand_id, source_store_id, store_name, opened_on) "
+                "VALUES (%s, %s, %s, %s, 'unexpected extra store', '2024-01-01')",
+                (extra_store, sitescore_tenant, sitescore_brand, extra_place),
+            )
+            # CLI success alone cannot prove the source/canonical population:
+            # the default engine scope only requires stores lacking opened_on.
+            assert run_cli(
+                tenant_uuid=sitescore_tenant, snapshot_uuid=snapshot_v2,
+                records=v2_records, eligible=None, name="v2-extra-open-store",
+            ) == 0, capsys.readouterr().err
+            capsys.readouterr()
+            extra_readback = conn.execute(persisted_query, persisted_params).fetchall()
+            assert len(extra_readback) == 361
+            assert next(row for row in extra_readback if row[1] == extra_store)[3] is None
+            with pytest.raises(ValueError, match="persisted store inventory mismatch"):
+                reconcile_persisted_store_inventory(
+                    readback, bundle.sitescore_spec,
+                    [(pid, str(sid)) for pid, sid, *_ in extra_readback],
                 )
-                extra_readback = conn.execute(persisted_query, persisted_params).fetchall()
-                assert len(extra_readback) == 361
-                assert next(row for row in extra_readback if row[1] == extra_store)[3] is None
-                with pytest.raises(ValueError, match="persisted store inventory mismatch"):
-                    reconcile_persisted_store_inventory(
-                        readback, bundle.sitescore_spec,
-                        [(pid, str(sid)) for pid, sid, *_ in extra_readback],
-                    )
+            conn.execute("DELETE FROM core.stores WHERE store_id = %s", (extra_store,))
             pg_comparison = readback.compare_store_populations(
                 bundle.forecast_spec,
                 actual_forecast_ids,
@@ -1993,6 +2004,11 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
                 "SELECT source_snapshot_id, source_id, content_sha256, run_id, tenant_id, canonical_id "
                 "FROM data_plane.canonical_lineage ORDER BY source_snapshot_id, canonical_id"
             ).fetchall() == all_canonical_before
+            gaps = assert_opening_only_cohort_registry_gaps(
+                conn, bundle, str(tmp_path / "opening-only-registry.sqlite3"),
+            )
+            assert gaps["opening_store_count"] == 360
+            assert all(model["eligible_rows"] == 0 for model in gaps["models"].values())
     finally:
         with intake_blank_db.connect() as conn:
             conn.execute(

@@ -56,7 +56,10 @@ from modules.learninghub.infrastructure.mlflow_adapter import (
     release_governance_values,
 )
 from product_ops.modeling.contracts import MODEL_SPECS, DataBounds
-from product_ops.modeling.install_views import ModelReadyViewInstaller
+from product_ops.modeling.install_views import (
+    ELIGIBILITY_PREREQUISITE_SQL,
+    ModelReadyViewInstaller,
+)
 from product_ops.modeling.release import prepare_model_rows
 from product_ops.modeling.storage import ModelReadyDataError, PostgresModelReadySource
 from shared.governance import default_model_performance_drift_policy
@@ -527,6 +530,61 @@ def test_registry_evidence_manifest_is_audit_complete(db_path) -> None:
     assert entry["artifacts"][0]["content_digest"] == compute_content_digest(
         _artifact_bytes("1.0.0")
     )
+
+
+def assert_opening_only_cohort_registry_gaps(connection, bundle, db_path: str) -> dict:
+    """Read the actual 360-store backfill DB; never substitute the 3-row cohort.
+
+    Called after the official CLI replay/640-lineage assertions in the PG test.
+    Opening authority is present, but that does not create geography, settled
+    order windows, eligible training rows, or a registered model.
+    """
+    client = _PsycopgInstallationClient(connection)
+    ModelReadyViewInstaller(client).install()
+    counts = client.query_one(
+        ELIGIBILITY_PREREQUISITE_SQL + " WHERE store.tenant_id = ?",
+        (bundle.sitescore_spec.tenant_id,),
+    )
+    assert counts["total_store_rows"] == counts["stores_with_opened_on"] == 360
+    assert counts["stores_missing_address"] == counts["stores_missing_format"] == 360
+    assert counts["successful_twd_transaction_rows"] == 0
+    assert counts["sitescore_anchor_prerequisite_rows"] == counts["heatzone_cell_prerequisite_rows"] == 0
+    source = PostgresModelReadySource(client)
+    start = min(opened for _, _, opened in bundle.schedule)
+    end = max(opened for _, _, opened in bundle.schedule) + timedelta(days=1)
+    bounds = DataBounds(
+        start=datetime.combine(start, datetime.min.time(), tzinfo=UTC),
+        end=datetime.combine(end, datetime.min.time(), tzinfo=UTC), max_rows=1000,
+    )
+    gaps = {"label": "SIMULATED", "opening_store_count": 360, "prerequisites": counts, "models": {}}
+    engine, service, _ = _build_durable(db_path)
+    try:
+        for model_key in ("sitescore", "heatzone"):
+            spec = MODEL_SPECS[model_key]
+            inventory = source.inventory(spec)
+            assert inventory.eligible_row_count == inventory.labeled_row_count == 0
+            assert not inventory.ready
+            with pytest.raises(ModelReadyDataError, match="not trainable; missing eligible labeled rows") as failure:
+                source.load(spec, bounds)
+            durable = service.repository.list_model_versions(spec.model_name)
+            remote = service.registry._require_client().search_model_versions(
+                f"name = '{spec.model_name}'"
+            )
+            assert not durable and not remote
+            gaps["models"][model_key] = {
+                "relation": spec.relation, "inventory": inventory.to_dict(),
+                "load_failure": str(failure.value),
+                "eligible_rows": inventory.eligible_row_count, "minimum_training_rows": spec.minimum_rows,
+                "durable_versions": len(durable), "mlflow_versions": len(remote),
+                "missing": ["POINT_IN_TIME_GEOGRAPHY", "STORE_FORMAT", "AUTHORITATIVE_ORDER_WINDOWS",
+                            "TRAINING_DATASET", "TRAINED_ARTIFACT", "REGISTRY_VERSION"],
+            }
+    finally:
+        engine.close()
+    Path(db_path).with_suffix(".gaps.json").write_text(
+        json.dumps(gaps, sort_keys=True, indent=2), encoding="utf-8",
+    )
+    return gaps
 
 
 @pytest.fixture

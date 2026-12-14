@@ -1719,6 +1719,10 @@ def test_sitescore_280_to_360_reconciliation_640_lineage_and_gap_diagnostics(
         "VALUES (?, ?, ?, 'unexpected extra store', '2024-01-01')",
         (extra_store, str(tenant_id), extra_place),
     )
+    opening_sqlite_conn.commit()
+    StoreOpeningBackfillEngine(db_conn=opening_sqlite_conn).run_backfill(
+        snapshot_id=snapshot_v2, tenant_id=tenant_id, records=v2_records,
+    )
     extra_readback = opening_sqlite_conn.execute(persisted_query, persisted_params).fetchall()
     assert len(extra_readback) == 361
     assert next(row for row in extra_readback if row[1] == extra_store)[3] is None
