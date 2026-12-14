@@ -3279,6 +3279,101 @@ def persist_task_reassignment(
     return committed
 
 
+_CONTINUATION_CONSUMED_RE = re.compile(
+    r"\bhuman/ops\s+continuation\s+approval\s+consumed\b",
+    re.IGNORECASE,
+)
+
+_ENGINEERING_CODE_OR_TEST_CITATION_RE = re.compile(
+    r"\btest_[a-z0-9_]+\.py\b"
+    r"|\b[a-z0-9_./-]+\.py:\d+"
+    r"|\b[a-z_][a-z0-9_]*:\d{2,}\b"
+    r"|\b(?:unit\s+test|test\s+case|regression\s+test|reproduction\s+test)\b"
+    r"|測例|測試案例|單元測試|回歸測試",
+    re.IGNORECASE,
+)
+
+_HUMAN_WAIT_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|without|do\s+not|don't|must\s+not|cannot|can't)\s+"
+    r"(?:be\s+)?(?:awaiting|waiting|pending|blocked|require|requires|required|need|needs|needed|escalat\w+|hang\w*|rout\w*)\b"
+    r"|\bno\s+longer\s+(?:awaiting|waiting|pending|blocked|requir\w+|need\w*)\b"
+    r"|\b(?:consumed|resolved|cleared|completed|satisfied)\b"
+    r"|不得.*(?:轉人工|掛\s*human/ops|誤轉人工)"
+    r"|避免.*(?:轉人工|human/ops)"
+    r"|誤轉人工",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_HUMAN_OBLIGATION_RE = re.compile(
+    r"\b(?:awaiting|waiting\s+(?:for|on)|pending|blocked\s+on|requires?|needs?)\s+"
+    r"(?:explicit\s+)?(?:human(?:/ops)?|operator|manual|external|business|credentials?)\s+"
+    r"(?:(?:production|deployment|live|release)\s+)?"
+    r"(?:approval|sign-?off|action|intervention|gate|authorization|review|acceptance)\b"
+    r"|\b(?:awaiting|waiting\s+(?:for|on)|pending|blocked\s+on)\s+"
+    r"(?:human/ops|human\s+gate|manual\s+approval|operator\s+intervention|credentials?\s+gate|"
+    r"approval\s+gate|business\s+gate|external\s+acceptance|production\s+sign-?off|"
+    r"human\s+sign-?off|operator\s+sign-?off|manual\s+sign-?off|approval|sign-?off)\b"
+    r"|\b(?:human(?:/ops)?|operator|manual|external|production)\s+"
+    r"(?:(?:production|deployment|live|release)\s+)?"
+    r"(?:approval|sign-?off|intervention|authorization|gate|acceptance)\s+"
+    r"(?:is\s+)?(?:still\s+)?(?:required|needed|pending|missing|unresolved)\b"
+    r"|\b(?:approval|sign-?off|operator\s+intervention|human\s+action)\s+"
+    r"(?:is\s+)?(?:still\s+)?(?:required|pending)\b"
+    r"|\b(?:pending_human|human_gate|credentials?\s+gate|approval\s+gate|business\s+gate)\b"
+    r"|\b(?:escalated|handed\s+off|transferred)\s+to\s+human/ops\b"
+    r"|(?:等待|仍待|需要|須經|交由|轉交)\s*(?:human/ops|人工|維運|操作員)\s*"
+    r"(?:核准|簽核|介入|處置|授權|審批|確認|作業)",
+    re.IGNORECASE,
+)
+
+
+def _explicit_human_obligation_prose(task: dict[str, Any], raw_text: str) -> str:
+    """Return raw_text iff it states a current explicit human/external obligation.
+
+    Engineering citations (e.g., ``test_supervisor.py:12008``, reproduction test
+    requests, quoted strings, backticked symbols, or bare nouns such as
+    ``production``/``dataset``) must not be misclassified as Human/Ops gates.
+    """
+    text = str(raw_text or "").strip()
+    if not text or _CONTINUATION_CONSUMED_RE.search(text):
+        return ""
+
+    identifiers = [str(task.get("id") or "")]
+    identifiers.extend(str(dep) for dep in (task.get("depends_on") or []))
+    for agent_key in ("owner", "reviewer", "waiting_for"):
+        agent_val = str(task.get(agent_key) or "").strip()
+        if agent_val and agent_val.casefold() not in {"human", "human/ops", "ops"}:
+            identifiers.append(agent_val)
+    masked = text
+    for identifier in identifiers:
+        token = identifier.strip()
+        if token:
+            masked = re.sub(
+                r"(?<![\w./~+\-])" + re.escape(token) + r"(?![\w./~+\-])",
+                " ",
+                masked,
+                flags=re.IGNORECASE,
+            )
+
+    masked = re.sub(r"```[\s\S]*?```", " ", masked)
+    masked = re.sub(r"`[^`]*`", " ", masked)
+    masked = re.sub(r'"[^"\n]*"', " ", masked)
+    masked = re.sub(r"「[^」\n]*」|『[^』\n]*』", " ", masked)
+    masked = re.sub(r"(?<![A-Za-z0-9])'[^'\n]+'(?![A-Za-z0-9])", " ", masked)
+
+    for sentence in re.split(r"(?:(?<=[.!?。；;])\s+|\n+|(?<=[。；]))", masked):
+        clause = sentence.strip()
+        if not clause:
+            continue
+        if _ENGINEERING_CODE_OR_TEST_CITATION_RE.search(clause):
+            continue
+        if _HUMAN_WAIT_NEGATION_RE.search(clause):
+            continue
+        if _EXPLICIT_HUMAN_OBLIGATION_RE.search(clause):
+            return text
+    return ""
+
+
 @_entrypoint
 def reassign_tasks_after_review_churn(
     config: dict[str, Any],
@@ -3287,6 +3382,7 @@ def reassign_tasks_after_review_churn(
     *,
     provider_report: dict[str, Any] | None = None,
     skip_task_ids: set[str] | None = None,
+    deferred_task_ids: set[str] | None = None,
 ) -> bool:
     """Move repeatedly rejected work to another healthy provider/account pool.
 
@@ -3329,10 +3425,44 @@ def reassign_tasks_after_review_churn(
 
     changed = False
 
-    def _retry_after_mid_loop_concurrent_write(attempt: int) -> bool:
-        if attempt != 0 or not changed or not status.get(STATUS_WRITE_REVISION_FIELD):
-            return False
+    def _mark_deferred(target_task_id: str) -> None:
+        if deferred_task_ids is not None and target_task_id:
+            deferred_task_ids.add(target_task_id)
+
+    def _task_and_blockers(
+        board: dict[str, Any] | None,
+        target_task_id: str,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        if not isinstance(board, dict):
+            return None, []
+        matched_task = next(
+            (
+                deepcopy(item)
+                for item in (board.get(tasks_path, []) or [])
+                if isinstance(item, dict) and str(item.get(task_id_field) or "").strip() == target_task_id
+            ),
+            None,
+        )
+        matched_blockers = [
+            deepcopy(blocker)
+            for blocker in (board.get("blockers") or [])
+            if isinstance(blocker, dict) and str(blocker.get("task_id") or "").strip() == target_task_id
+        ]
+        return matched_task, matched_blockers
+
+    def _handle_cas_conflict(
+        attempt: int,
+        target_task_id: str,
+        pre_cas_task: dict[str, Any],
+        pre_cas_blockers: list[dict[str, Any]],
+        *,
+        defer_if_unresolved: bool,
+    ) -> bool:
         previous_revision = status.get(STATUS_WRITE_REVISION_FIELD)
+        if not previous_revision:
+            if defer_if_unresolved:
+                _mark_deferred(target_task_id)
+            return False
         latest = load_status(config)
         if (
             isinstance(latest, dict)
@@ -3340,7 +3470,18 @@ def reassign_tasks_after_review_churn(
             and latest.get(STATUS_WRITE_REVISION_FIELD) != previous_revision
         ):
             status_transition.sync_status_snapshot_dict(config, status, latest)
-            return True
+            latest_task, latest_blockers = _task_and_blockers(latest, target_task_id)
+            if attempt == 0 and latest_task == pre_cas_task and latest_blockers == pre_cas_blockers:
+                return True
+            if (
+                defer_if_unresolved
+                and isinstance(latest_task, dict)
+                and str(latest_task.get("status") or "").strip().lower() in eligible_statuses
+            ):
+                _mark_deferred(target_task_id)
+            return False
+        if defer_if_unresolved:
+            _mark_deferred(target_task_id)
         return False
 
     for task_id in candidate_task_ids:
@@ -3393,6 +3534,7 @@ def reassign_tasks_after_review_churn(
                 or bool(snapshot.get("review_churn_epoch_failed_owners"))
             ):
                 if reopen_count < threshold:
+                    pre_cas_task, pre_cas_blockers = _task_and_blockers(status, task_id)
                     if persist_task_reassignment(
                         config,
                         task_id=task_id,
@@ -3410,7 +3552,16 @@ def reassign_tasks_after_review_churn(
                         clear_task_failure_streaks_for_task(state, task_id)
                         changed = True
                         break
-                    if _retry_after_mid_loop_concurrent_write(attempt):
+                    if (
+                        pre_cas_task is not None
+                        and _handle_cas_conflict(
+                            attempt,
+                            task_id,
+                            pre_cas_task,
+                            pre_cas_blockers,
+                            defer_if_unresolved=False,
+                        )
+                    ):
                         continue
                     break
 
@@ -3425,28 +3576,23 @@ def reassign_tasks_after_review_churn(
             next_message = str(snapshot.get("next") or "").strip()
             evidence = finding_message or next_message
             churn_due = reopen_count >= threshold and reopen_count - last_reassigned_count >= threshold
+            has_unhandled_reopen = reopen_count > last_reassigned_count
 
-            # Reuse the native conservative gate guard, never infer human duties
-            # from a reopen count, task title, or historical owner failures.
+            # Only treat current explicit human/external obligations as Human/Ops
+            # gates; never infer human duties from engineering/test citations,
+            # prior-epoch history after continuation consumption, or bare nouns.
             human_evidence = ""
-            if finding_message:
-                finding_context = blocked_task_prose_context(
-                    {**snapshot, "next": finding_message}, canonical_gate_prose=True,
-                )
-                if any(marker in finding_context for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS):
-                    human_evidence = finding_message
-            elif churn_due and next_message:
-                next_context = blocked_task_prose_context(
-                    {**snapshot, "next": next_message}, canonical_gate_prose=True,
-                )
-                if any(marker in next_context for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS):
-                    human_evidence = next_message
+            if has_unhandled_reopen and finding_message:
+                human_evidence = _explicit_human_obligation_prose(snapshot, finding_message)
+            if not human_evidence and next_message:
+                human_evidence = _explicit_human_obligation_prose(snapshot, next_message)
 
             if human_evidence:
                 human_wait_message = (
                     f"Explicit human gate wait retained from review evidence: {human_evidence}. "
                     "Awaiting Human/Ops action; no automatic worker dispatch is authorized."
                 )
+                pre_cas_task, pre_cas_blockers = _task_and_blockers(status, task_id)
                 if persist_task_reassignment(
                     config,
                     task_id=task_id,
@@ -3473,7 +3619,16 @@ def reassign_tasks_after_review_churn(
                     clear_task_failure_streaks_for_task(state, task_id)
                     changed = True
                     break
-                if _retry_after_mid_loop_concurrent_write(attempt):
+                if (
+                    pre_cas_task is not None
+                    and _handle_cas_conflict(
+                        attempt,
+                        task_id,
+                        pre_cas_task,
+                        pre_cas_blockers,
+                        defer_if_unresolved=True,
+                    )
+                ):
                     continue
                 break
 
@@ -3520,6 +3675,7 @@ def reassign_tasks_after_review_churn(
                     exclude_pools=excluded_pools,
                     role=ROLE_OWNER,
                 ):
+                    _mark_deferred(task_id)
                     break
                 recovery_reason = "no independent alternative owner remains in this review epoch"
                 new_owner = owner
@@ -3531,6 +3687,7 @@ def reassign_tasks_after_review_churn(
             # established the rotation waits: no reviewer can be shown independent.
             source = task_review_source_identity(config, snapshot)
             if source.error and not recovery_reason:
+                _mark_deferred(task_id)
                 break
             author_pool_exclusions = set(source.pools)
             # Retaining actors on a blocked card grants no new review authority.
@@ -3581,6 +3738,7 @@ def reassign_tasks_after_review_churn(
                     exclude_pools=reviewer_pool_exclusions,
                     role=ROLE_REVIEWER,
                 ):
+                    _mark_deferred(task_id)
                     break
                 recovery_reason = recovery_reason or f"no independent reviewer is configured for proposed owner {new_owner}"
 
@@ -3601,6 +3759,7 @@ def reassign_tasks_after_review_churn(
                     f"Latest finding: {evidence or 'consult the retained reviewer handoff and submitted PR'}. "
                     "Awaiting Orchestrator decision on the original task; no retry or independent review is authorized by this handoff."
                 )
+            pre_cas_task, pre_cas_blockers = _task_and_blockers(status, task_id)
             if not persist_task_reassignment(
                 config,
                 task_id=task_id,
@@ -3619,7 +3778,16 @@ def reassign_tasks_after_review_churn(
                 },
                 status_snapshot=status,
             ):
-                if _retry_after_mid_loop_concurrent_write(attempt):
+                if (
+                    pre_cas_task is not None
+                    and _handle_cas_conflict(
+                        attempt,
+                        task_id,
+                        pre_cas_task,
+                        pre_cas_blockers,
+                        defer_if_unresolved=True,
+                    )
+                ):
                     continue
                 break
             write_activity_log(
