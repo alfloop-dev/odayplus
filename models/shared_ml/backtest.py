@@ -189,7 +189,107 @@ class BacktestReceipt:
             data["report_artifact_uri"] = self.report_artifact_uri
         if self.report_sha256 is not None:
             data["report_sha256"] = self.report_sha256
-        return data
+        # Evaluation uses the original inputs; only the audit/API representation
+        # replaces non-finite floats with JSON null. failed_rules retains the reason,
+        # and finite values (including zero) are never changed.
+        return _backtest_json_value(data)
+
+
+def _backtest_json_value(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Mapping):
+        return {key: _backtest_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_backtest_json_value(item) for item in value]
+    return value
+
+
+def _coerce_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _evaluate_backtest_threshold(
+    threshold: MetricThreshold,
+    *,
+    metrics: Mapping[str, float],
+    baseline: Mapping[str, float],
+) -> tuple[ValidationStatus, str | None]:
+    name = threshold.metric_name
+    if name not in metrics or metrics[name] is None:
+        return (
+            ValidationStatus.FAILED,
+            f"backtest metric {name} missing from evaluation inputs",
+        )
+    metric_val = _coerce_finite_float(metrics[name])
+    if metric_val is None:
+        return (
+            ValidationStatus.FAILED,
+            f"backtest metric {name} is not a finite numeric value",
+        )
+
+    baseline_present = name in baseline and baseline[name] is not None
+    baseline_val = _coerce_finite_float(baseline[name]) if baseline_present else None
+
+    status, message = threshold.evaluate(
+        metric_val,
+        baseline_value=baseline_val,
+    )
+    if status is ValidationStatus.FAILED:
+        return status, message
+
+    needs_hard_baseline = (
+        threshold.max_degradation is not None
+        or threshold.max_relative_degradation is not None
+    )
+    if needs_hard_baseline:
+        if not baseline_present:
+            return (
+                ValidationStatus.FAILED,
+                f"backtest metric {name} missing required baseline metric for degradation comparison",
+            )
+        if baseline_val is None:
+            return (
+                ValidationStatus.FAILED,
+                f"backtest metric {name} baseline metric is not a finite numeric value for degradation comparison",
+            )
+    if threshold.max_relative_degradation is not None and baseline_val == 0.0:
+        return (
+            ValidationStatus.FAILED,
+            f"backtest metric {name} baseline metric is zero; cannot evaluate relative degradation",
+        )
+
+    if status is ValidationStatus.WARNING:
+        return status, message
+
+    needs_warning_baseline = (
+        threshold.warning_max_degradation is not None
+        or threshold.warning_max_relative_degradation is not None
+    )
+    if needs_warning_baseline:
+        if not baseline_present:
+            return (
+                ValidationStatus.WARNING,
+                f"backtest metric {name} missing baseline metric for warning degradation comparison",
+            )
+        if baseline_val is None:
+            return (
+                ValidationStatus.WARNING,
+                f"backtest metric {name} baseline metric is not a finite numeric value for warning degradation comparison",
+            )
+    if threshold.warning_max_relative_degradation is not None and baseline_val == 0.0:
+        return (
+            ValidationStatus.WARNING,
+            f"backtest metric {name} baseline metric is zero; cannot evaluate warning relative degradation",
+        )
+
+    return ValidationStatus.PASSED, None
 
 
 def evaluate_backtest_run(
@@ -219,20 +319,10 @@ def evaluate_backtest_run(
     worst_status = ValidationStatus.PASSED
 
     for threshold in effective:
-        if threshold.metric_name not in metrics:
-            failures.append(
-                ValidationRuleFailure(
-                    rule_name=f"backtest:{threshold.metric_name}",
-                    severity=ValidationStatus.FAILED,
-                    message=f"backtest metric {threshold.metric_name} missing from evaluation inputs",
-                )
-            )
-            worst_status = ValidationStatus.FAILED
-            continue
-        baseline_val = float(baseline[threshold.metric_name]) if threshold.metric_name in baseline else None
-        status, message = threshold.evaluate(
-            float(metrics[threshold.metric_name]),
-            baseline_value=baseline_val,
+        status, message = _evaluate_backtest_threshold(
+            threshold,
+            metrics=metrics,
+            baseline=baseline,
         )
         if status is ValidationStatus.PASSED:
             continue
