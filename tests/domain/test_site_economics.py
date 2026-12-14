@@ -1131,6 +1131,302 @@ def test_zero_month_payback_decision_evaluation() -> None:
     )
 
 
+def test_simulated_six_combo_early_exit_cash_basis() -> None:
+    """SIMULATED engineering inputs only. Exit in month 36 of a 60-month loan."""
+    from modules.avm.domain.valuation import (
+        AVM_DEPRECIATION_VERSION,
+        ValuationCase,
+        build_valuation_view,
+        normalize_margin,
+        value_store,
+    )
+
+    base = synthetic_g2_format()
+    items = tuple(
+        replace(item, machine_model=replace(
+            item.machine_model, model_id=f"SIMULATED-{kg}KG", capacity_kg=kg,
+        ))
+        for item, kg in zip(base.machine_mix.items, (27, 17), strict=True)
+    )
+    spec = replace(base, format_version="2.0.0-simulated-27-17",
+                   machine_mix=replace(base.machine_mix, items=items, version="simulated-27-17"))
+    assert [(i.machine_model.capacity_kg, i.quantity) for i in items] == [(27, 3), (17, 3)]
+    params = SiteOperatingParameters(area_ping=25, monthly_base_rent=50_000, lease_term_months=36)
+    inputs = SimulationInput(format_spec=spec, operating_params=params, horizon_months=36)
+    result = SiteEconomicsSimulator().simulate(inputs)
+    fee = spec.machine_mix.installation_and_delivery_fee
+    fitout = spec.fitout_spec.compute_total_fitout(params.area_ping)
+    outlay = (sum(i.total_capex for i in items) + fee + fitout
+              + params.lease_deposit_amount + params.pre_opening_working_capital)
+    loan = outlay * spec.financing_spec.debt_ratio
+    assert result.unlevered_cash_flows[0] == pytest.approx(-outlay)
+    assert result.levered_cash_flows[0] == pytest.approx(loan - outlay)
+    depreciation = sum(
+        (i.total_capex - i.total_residual_value) / i.machine_model.useful_life_months
+        for i in items
+    ) + fee / max(i.machine_model.useful_life_months for i in items)
+    assert result.monthly_schedule[0].equipment_depreciation == pytest.approx(depreciation, rel=0, abs=0.01)
+
+    # Value the remaining payments directly at exit, independently of the loan ledger.
+    rate = spec.financing_spec.annual_interest_rate / 12
+    term = spec.financing_spec.loan_term_months
+    assert term == 60
+    payment = loan / sum((1 + rate) ** -m for m in range(1, term + 1))
+    payoff = payment * sum((1 + rate) ** -m for m in range(1, term - inputs.horizon_months + 1))
+    exit_row = result.monthly_schedule[-1]
+    assert all(row.terminal_loan_payoff == 0 for row in result.monthly_schedule[:-1])
+    assert exit_row.terminal_loan_payoff == pytest.approx(payoff, rel=0, abs=0.01)
+    residual = spec.residual_spec
+    salvage = sum(i.total_residual_value for i in items) + fitout * residual.fitout_salvage_ratio
+    deposit = params.lease_deposit_amount if residual.recover_lease_deposit else 0
+    proceeds = salvage + deposit - residual.decommissioning_and_reinstatement_cost - payoff
+    assert result.levered_cash_flows[-1] == pytest.approx(
+        exit_row.levered_operating_cash_flow + proceeds, rel=0, abs=0.01
+    )
+    assert len(result.levered_cash_flows) == 37
+    discounted = sum(
+        cf / (1 + inputs.annual_discount_rate) ** (month / 12)
+        for month, cf in enumerate(result.levered_cash_flows)
+    )
+    assert result.metrics.levered_npv == pytest.approx(discounted, rel=0, abs=0.01)
+
+    # Compare the equipment alone. Installation has zero residual and shares
+    # the machines' life here. Exit cash uses salvage, not remaining book value.
+    assert {i.machine_model.useful_life_months for i in items} == {84}
+    cost = sum(i.total_capex for i in items) + fee
+    equipment_salvage = sum(i.total_residual_value for i in items)
+    snapshot = f"SIMULATED-{spec.format_version}-{spec.machine_mix.version}"
+    view = build_valuation_view({
+        "store_id": "SIMULATED-six-combo",
+        "source_snapshot_ids": [snapshot],
+        "prediction_origin_time": "2026-01-01T00:00:00+00:00",
+        "gm_ttm": 0, "forecast_gm_next_12m": 0, "quality_score": 1.0,
+        "asset_book_value": 0, "equipment_fair_value": 0,
+        "working_capital": 0, "lease_liability": 0,
+        "comparable_multiples": [2.4], "liquidity_discount": 0,
+        "equipment_depreciation_basis": "original_cost",
+        "asset_book_value_includes_equipment": False,
+        "equipment_original_cost": cost,
+        "useful_life_months": 84,
+        "residual_value_ratio": equipment_salvage / cost,
+        "depreciation_method": "straight_line",
+        "asset_in_service_date": "2023-01-01",
+        "depreciation_effective_date": "2026-01-01",
+    })
+    case = ValuationCase.create(view, created_by="SIMULATED", correlation_id=snapshot)
+    report = value_store(case, normalize_margin(case))
+    asset = next(lens for lens in report.lenses if lens.lens == "asset")
+    evidence = asset.evidence["depreciation"]
+    assert asset.evidence["source_snapshot_ids"] == [snapshot]
+    assert evidence["version"] == report.depreciation_version == AVM_DEPRECIATION_VERSION
+    assert evidence["elapsed_months"] == len(result.monthly_schedule) == 36
+    assert evidence["residual"] == equipment_salvage
+    accumulated = depreciation * inputs.horizon_months
+    assert evidence["accumulated_depreciation"] == pytest.approx(accumulated, rel=0, abs=0.01)
+    assert asset.p50 == pytest.approx(cost - accumulated, rel=0, abs=0.01)
+    assert asset.p50 - equipment_salvage == pytest.approx(depreciation * 48, rel=0, abs=0.01)
+
+
+def test_simulated_six_combo_irr_payback_unsolvable_and_avm_service_missing_fields() -> None:
+    """Reconcile DCF/NPV, IRR, payback, unsolvable/censored runs, missing fields, and AVMService provenance."""
+    from modules.avm.application.valuation import AVMReviewRequiredFailure, AVMService
+    from modules.avm.domain.valuation import (
+        AVM_DEPRECIATION_VERSION,
+        AVM_FEATURE_VERSION,
+        AVM_MODEL_VERSION,
+        ValuationCaseStatus,
+        calculate_depreciation,
+    )
+    from modules.avm.infrastructure import InMemoryAVMRepository
+
+    base = synthetic_g2_format()
+    items = tuple(
+        replace(
+            item,
+            machine_model=replace(
+                item.machine_model, model_id=f"SIMULATED-{kg}KG", capacity_kg=kg
+            ),
+        )
+        for item, kg in zip(base.machine_mix.items, (27, 17), strict=True)
+    )
+    spec = replace(
+        base,
+        format_version="2.0.0-simulated-27-17",
+        machine_mix=replace(base.machine_mix, items=items, version="simulated-27-17"),
+    )
+    simulator = SiteEconomicsSimulator()
+
+    def _independent_payback(cfs: tuple[float, ...], rate: float, horizon: int) -> tuple[bool, CensoringType, float | None]:
+        if cfs[0] >= 0:
+            return False, CensoringType.NOT_CENSORED, 0.0
+        if all(cf <= 0.0 for cf in cfs[1:]):
+            return True, CensoringType.NEGATIVE_CASH_FLOW, None
+        cum = cfs[0]
+        prev_cum = cum
+        for t in range(1, min(len(cfs) - 1, horizon) + 1):
+            disc_cf = cfs[t] / ((1.0 + rate) ** (t / 12.0)) if rate > 0.0 else cfs[t]
+            cum += disc_cf
+            if cum >= 0.0:
+                months = (t - 1) + ((-prev_cum) / disc_cf) if disc_cf > 0 else float(t)
+                return False, CensoringType.NOT_CENSORED, round(months, 2)
+            prev_cum = cum
+        return True, CensoringType.RIGHT_CENSORED, None
+
+    # 1. Independent DCF/NPV, IRR, and simple/discounted payback on 60m full-term & 36m early-exit.
+    for term_months, demand_mult in ((60, 1.0), (60, 1.5), (36, 1.0)):
+        params = SiteOperatingParameters(
+            area_ping=25, monthly_base_rent=50_000, lease_term_months=term_months
+        )
+        sim_input = SimulationInput(
+            format_spec=spec,
+            operating_params=params,
+            horizon_months=term_months,
+            demand_multiplier=demand_mult,
+        )
+        res = simulator.simulate(sim_input)
+        rate = sim_input.annual_discount_rate
+
+        for cfs, metric_npv, metric_irr in (
+            (res.unlevered_cash_flows, res.metrics.unlevered_npv, res.metrics.unlevered_irr),
+            (res.levered_cash_flows, res.metrics.levered_npv, res.metrics.levered_irr),
+        ):
+            dcf = sum(cf / ((1.0 + rate) ** (m / 12.0)) for m, cf in enumerate(cfs))
+            assert metric_npv == pytest.approx(dcf, rel=0, abs=0.01)
+            raw_irr = compute_irr(cfs)
+            if raw_irr is None:
+                assert metric_irr is None
+            else:
+                assert metric_irr == pytest.approx(round(raw_irr, 4), rel=0, abs=1e-4)
+                irr_npv = sum(cf / ((1.0 + raw_irr) ** (m / 12.0)) for m, cf in enumerate(cfs))
+                assert irr_npv == pytest.approx(0.0, abs=1.0)
+
+        if (term_months, demand_mult) == (60, 1.5):
+            assert res.metrics.levered_irr is not None and res.metrics.levered_irr > 0.0
+            assert res.metrics.simple_payback.is_censored is False
+            assert res.metrics.discounted_payback.is_censored is False
+
+        for payback_rate, actual_payback in (
+            (0.0, res.metrics.simple_payback),
+            (rate, res.metrics.discounted_payback),
+        ):
+            exp_censored, exp_type, exp_months = _independent_payback(
+                res.levered_cash_flows, payback_rate, term_months
+            )
+            assert actual_payback.is_censored is exp_censored
+            assert actual_payback.censoring_type == exp_type
+            if exp_months is None:
+                assert actual_payback.payback_months is None
+            else:
+                assert actual_payback.payback_months == pytest.approx(exp_months, abs=0.01)
+
+    # 2. Unsolvable IRR & censored payback (negative cash flow and right-censored short horizon).
+    adverse_params = SiteOperatingParameters(
+        area_ping=25, monthly_base_rent=500_000, lease_deposit_months=0, lease_term_months=36
+    )
+    adverse_res = simulator.simulate(
+        SimulationInput(
+            format_spec=spec,
+            operating_params=adverse_params,
+            horizon_months=36,
+            demand_multiplier=0.0,
+        )
+    )
+    assert all(cf <= 0.0 for cf in adverse_res.levered_cash_flows[1:])
+    assert adverse_res.metrics.levered_irr is None
+    for pb in (adverse_res.metrics.simple_payback, adverse_res.metrics.discounted_payback):
+        assert pb.is_censored is True
+        assert pb.censoring_type == CensoringType.NEGATIVE_CASH_FLOW
+        assert pb.payback_months is None
+
+    short_res = simulator.simulate(
+        SimulationInput(
+            format_spec=spec,
+            operating_params=SiteOperatingParameters(
+                area_ping=25, monthly_base_rent=50_000, lease_term_months=60
+            ),
+            horizon_months=12,
+            custom_debt_ratio=0.0,
+        )
+    )
+    assert short_res.metrics.simple_payback.is_censored is True
+    assert short_res.metrics.simple_payback.censoring_type == CensoringType.RIGHT_CENSORED
+    assert short_res.metrics.simple_payback.payback_months is None
+
+    # 3. AVMService + calculate_depreciation + missing fields + version provenance separation.
+    fee = spec.machine_mix.installation_and_delivery_fee
+    cost = sum(i.total_capex for i in items) + fee
+    equipment_salvage = sum(i.total_residual_value for i in items)
+    depreciation = sum(
+        (i.total_capex - i.total_residual_value) / i.machine_model.useful_life_months
+        for i in items
+    ) + fee / max(i.machine_model.useful_life_months for i in items)
+    snapshot = f"SIMULATED-{spec.format_version}-{spec.machine_mix.version}"
+    avm_payload = {
+        "store_id": "SIMULATED-six-combo-service",
+        "source_snapshot_ids": [snapshot],
+        "prediction_origin_time": "2026-01-01T00:00:00+00:00",
+        "gm_ttm": 0,
+        "forecast_gm_next_12m": 0,
+        "quality_score": 1.0,
+        "asset_book_value": 0,
+        "equipment_fair_value": 0,
+        "working_capital": 0,
+        "lease_liability": 0,
+        "comparable_multiples": [2.4],
+        "liquidity_discount": 0,
+        "equipment_depreciation_basis": "original_cost",
+        "asset_book_value_includes_equipment": False,
+        "equipment_original_cost": cost,
+        "useful_life_months": 84,
+        "residual_value_ratio": equipment_salvage / cost,
+        "depreciation_method": "straight_line",
+        "asset_in_service_date": "2023-01-01",
+        "depreciation_effective_date": "2026-01-01",
+    }
+
+    service = AVMService(repository=InMemoryAVMRepository())
+    case = service.create_case(avm_payload, created_by="SIMULATED", correlation_id=snapshot)
+    report = service.value(case.case_id, actor="SIMULATED-valuer", correlation_id=snapshot)
+    dep = calculate_depreciation(case.valuation_input)
+    asset = next(lens for lens in report.lenses if lens.lens == "asset")
+
+    assert report.depreciation_applied is True
+    assert report.depreciation_version == dep.depreciation_version == AVM_DEPRECIATION_VERSION
+    assert report.feature_version == AVM_FEATURE_VERSION
+    assert report.model_version == AVM_MODEL_VERSION
+    assert asset.p50 == pytest.approx(dep.asset_p50, rel=0, abs=0.01)
+    assert asset.evidence["source_snapshot_ids"] == [snapshot]
+    assert asset.evidence["depreciation"]["accumulated_depreciation"] == pytest.approx(
+        depreciation * 36, rel=0, abs=0.01
+    )
+
+    for omitted in ("equipment_original_cost", "asset_in_service_date", "useful_life_months"):
+        bad_payload = dict(avm_payload)
+        bad_payload.pop(omitted)
+        bad_case = service.create_case(
+            bad_payload, created_by="SIMULATED", correlation_id=f"{snapshot}-missing-{omitted}"
+        )
+        with pytest.raises(AVMReviewRequiredFailure, match=omitted):
+            service.value(
+                bad_case.case_id,
+                actor="SIMULATED-valuer",
+                correlation_id=f"{snapshot}-missing-{omitted}",
+            )
+        reloaded = service.get_case(bad_case.case_id)
+        assert reloaded is not None and reloaded.status is ValuationCaseStatus.REVIEW_REQUIRED
+        assert service.latest_report(bad_case.case_id) is None
+
+    with pytest.raises(ValueError, match="ODAY_G2_CONFIGURATION_REQUIRED"):
+        simulator.simulate(
+            SimulationInput(
+                format_spec=replace(spec, residual_spec=None),
+                operating_params=SiteOperatingParameters(
+                    area_ping=25, monthly_base_rent=50_000, lease_term_months=36
+                ),
+            )
+        )
+
+
 def test_untruncated_loan_term_when_horizon_less_than_loan_term() -> None:
     simulator = SiteEconomicsSimulator()
     g2 = legacy_arithmetic_format()
