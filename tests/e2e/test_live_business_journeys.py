@@ -14,6 +14,7 @@ admission, no business write and no worker/provider trigger left the runner.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -180,6 +181,10 @@ class BusinessWeb:
             "status": "new",
             "ownerRoleId": "opsLead", "ownerName": "Offline owner",
             "slaDueAt": NOW, "relatedGrowthId": None,
+            "updatedAt": NOW,
+            "evidenceIds": [],
+            "workflowRecords": [],
+            "outcomeReviews": [],
             "history": [{"status": "new", "at": "2026-10-07T09:00:00Z"}],
         }
         self.plan = {
@@ -196,7 +201,14 @@ class BusinessWeb:
                     "correlation_id": "offline-prior-optimize",
                 }
             ],
-            "items": [{"sku": "SKU-88", "price": 129}],
+            "items": [
+                {
+                    "item_id": "ITEM-1",
+                    "store_id": "ST-0412",
+                    "machine_type": "washer_12kg",
+                    "source_snapshot_ids": ["snap-201"],
+                }
+            ],
         }
         self.scenario: dict[str, Any] = {
             "scenario_id": "NP-SCN-31",
@@ -251,24 +263,51 @@ class BusinessWeb:
         self.listings = [{"id": "L-2024", "tenantId": TENANT,
                           "sourceId": "broker-desk", "sourceEvidence": []}]
         self.governance = {
-            "approvals": [{"id": "GOV-APR-4001", "status": "pending", "kind": "price_exception"}],
+            "approvals": [
+                {
+                    "id": "GOV-APR-4001",
+                    "status": "pending",
+                    "kind": "price_exception",
+                    "entityRef": "ISS-1",
+                }
+            ],
             "decisions": [],
             "auditRows": [],
         }
         self.store = {
             "store": {"id": "ST-0412"},
-            "meta": {"scope": {"storeId": "ST-0412"}},
+            "meta": {
+                "scope": {
+                    "storeId": "ST-0412",
+                    "subjectId": account_id(ACTORS["franchise"]["primary"]),
+                }
+            },
             "reports": [],
         }
         self.report = {
             "report_id": "ALR-76",
             "report_version": 1,
             "campaign_id": "CMP-3001",
+            "campaign_name": "Q4 Offline Incrementality Campaign",
             "model_version": "adlift-1",
             "feature_version": "fs-14",
             "source_snapshot_ids": ["snap-201"],
             "treatment_store_ids": ["ST-0412"],
             "control_store_ids": ["ST-0413"],
+            "matched_controls": [
+                {
+                    "treatment_store_id": "ST-0412",
+                    "control_store_id": "ST-0413",
+                    "match_distance": 0.05,
+                    "treatment_pre_avg": 1000.0,
+                    "control_pre_avg": 995.0,
+                }
+            ],
+            "report_card": {
+                "campaign": "Q4 Offline Incrementality Campaign",
+                "treatmentStores": ["ST-0412"],
+                "controlStores": ["ST-0413"],
+            },
             "generated_at": NOW,
         }
         self.intake = {
@@ -473,24 +512,88 @@ class BusinessWeb:
             if ctx.match.group(1) != self.issue["id"]:
                 return Resp(404, {})
             action = ctx.match.group(2)
+            workflow_audit_id = f"AUD-OPS-{self._event + 1}"
+            issue_view = deepcopy(self.issue)
+            if action == "transfer":
+                issue_view["ownerRoleId"] = ctx.body.get("targetRoleId") or issue_view["ownerRoleId"]
+                if ctx.body.get("targetOwnerName"):
+                    issue_view["ownerName"] = ctx.body["targetOwnerName"].strip()
+            else:
+                issue_view["status"] = f"{action}d" if action.endswith("e") else f"{action}ed"
+                issue_view.setdefault("history", []).append({"status": issue_view["status"], "by": ctx.actor})
+            issue_view["updatedAt"] = NOW
+            envelope_keys = {"issueId", "issueTitle", "storeId", "storeName", "actorRoleId", "actorName", "payload"}
+            submission = {
+                key: (value.strip() if isinstance(value, str) else value)
+                for key, value in ctx.body.items()
+                if key not in envelope_keys
+            }
+            history_key = "outcomeReviews" if action == "outcome" else "workflowRecords"
+            self._event += 1
+            event_id = f"evt-{self._event:04d}"
+            record: dict[str, Any] = {
+                "id": workflow_audit_id,
+                "issueId": issue_view["id"],
+                "storeId": issue_view["storeId"],
+                "actorSubjectId": account_id(ctx.actor),
+                "actorName": ctx.body.get("actorName") or "營運主管",
+                "actorRoleId": ctx.body.get("actorRoleId") or "opsLead",
+                "actorEvidence": "authenticated_principal",
+                "recordedAt": NOW,
+                "correlationId": ctx.headers.get("x-correlation-id"),
+                "workflowAuditId": workflow_audit_id,
+                "auditEventId": event_id,
+                "sourceIssueUpdatedAt": self.issue.get("updatedAt", NOW),
+                "evidenceIds": list(issue_view.get("evidenceIds", [])),
+                "submission": submission,
+            }
+            if action != "outcome":
+                record["action"] = action
+            if action == "triage":
+                record["clockAdvanced"] = False
+            issue_view.setdefault(history_key, []).append(record)
+            review_record_hash = hashlib.sha256(
+                json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            ).hexdigest()
+            audit_meta = {
+                "tenant_id": TENANT,
+                "actor_subject_id": account_id(ctx.actor),
+                "issueId": issue_view["id"],
+                "actionType": action,
+                "workflowAuditId": workflow_audit_id,
+                "reviewRecordHash": review_record_hash,
+            }
             if "operations" not in self.non_durable:
-                if action == "transfer":
-                    self.issue["ownerRoleId"] = ctx.body.get("targetRoleId") or self.issue["ownerRoleId"]
-                    if ctx.body.get("targetOwnerName"):
-                        self.issue["ownerName"] = ctx.body["targetOwnerName"].strip()
-                else:
-                    self.issue["status"] = f"{action}d" if action.endswith("e") else f"{action}ed"
-                    self.issue["history"].append({"status": self.issue["status"], "by": ctx.actor})
-            event_id = self.event(
-                ctx,
-                "operator.store_ops.issue_transition",
-                "operations",
-                action=action,
-                resource=f"operator/store-ops/issues/{self.issue['id']}",
-                reason=str(ctx.body.get("reason") or ctx.body.get("note") or f"StoreOps {action} transition").strip(),
-                metadata={"issueId": self.issue["id"], "actionType": action},
+                self.issue = issue_view
+            if "operations" not in self.drop_audit and "operations" not in self.write_response_audit_only:
+                self.audit.append(
+                    {
+                        "event_id": event_id,
+                        "event_type": "operator.store_ops.issue_transition",
+                        "actor": account_id(ctx.actor),
+                        "action": action,
+                        "resource": f"operator/store-ops/issues/{issue_view['id']}",
+                        "outcome": "accepted",
+                        "correlation_id": ctx.headers.get("x-correlation-id"),
+                        "job_id": None,
+                        "metadata": audit_meta,
+                    }
+                )
+            return Resp(
+                200,
+                {
+                    "issue": issue_view,
+                    "auditEvent": {
+                        "id": workflow_audit_id,
+                        "metadata": {
+                            "issueId": issue_view["id"],
+                            "actionType": action,
+                            "workflowAuditId": workflow_audit_id,
+                            "reviewRecordHash": review_record_hash,
+                        },
+                    },
+                },
             )
-            return Resp(200, {"issue": self.issue, "auditEvent": {"eventId": event_id}})
 
         self.route("GET", rf"{v1}/operator/store-ops/issues/([^/]+)", read_issue)
         self.route("POST", rf"{v1}/operator/store-ops/issues/([^/]+)/([^/]+)", transition)
@@ -758,7 +861,11 @@ class BusinessWeb:
                 reason=ctx.body["reason"].strip()
                 if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
                 else "",
-                metadata={"scenarioId": self.scenario["scenario_id"]},
+                metadata={
+                    "scenarioId": self.scenario["scenario_id"],
+                    "solverStatus": "optimal",
+                    "solverVersion": "netplan-ortools-cp-sat-v2",
+                },
             )
             return Resp(200, {"store": self.rebalance,
                               "auditEvent": {"id": None if "expansion" in self.drop_audit else event_id},
@@ -1077,7 +1184,7 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
         "intake": base("intake", {"intake_id": "LI-6001"}, {"intake_id": "LI-9906"}),
     }
     scopes["operations"]["writes"] = {
-        "transition": {"action": "triage", "body": {"note": "Field lead to inspect the chiller"}}
+        "transition": {"action": "triage", "body": {"notes": "Field lead to inspect the chiller"}}
     }
     scopes["growth"]["writes"] = {
         "price_action": {"action": "submit", "body": {"reason": "Q4 basket price move"}},
@@ -1087,11 +1194,52 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
                 "campaigns": [
                     {
                         "campaign_id": "CMP-3001",
+                        "name": "Q4 Offline Incrementality Campaign",
+                        "channel": "paid_search",
                         "campaign_configuration_revision": 1,
                         "declared_data_version": "data-2026-10-08",
                         "source_snapshot_ids": ["snap-201"],
                         "treatment_store_ids": ["ST-0412"],
                         "candidate_control_store_ids": ["ST-0413"],
+                        "pre_period_start": "2026-09-01",
+                        "pre_period_end": "2026-09-14",
+                        "campaign_period_start": "2026-09-15",
+                        "campaign_period_end": "2026-09-28",
+                        "ad_spend": 1200.0,
+                        "observations": [
+                            {
+                                "store_id": "ST-0412",
+                                "business_date": "2026-09-01",
+                                "revenue": 1000.0,
+                                "gross_margin": 420.0,
+                                "ad_spend": 0.0,
+                                "source_snapshot_ids": ["snap-201"],
+                            },
+                            {
+                                "store_id": "ST-0413",
+                                "business_date": "2026-09-01",
+                                "revenue": 995.0,
+                                "gross_margin": 415.0,
+                                "ad_spend": 0.0,
+                                "source_snapshot_ids": ["snap-201"],
+                            },
+                            {
+                                "store_id": "ST-0412",
+                                "business_date": "2026-09-15",
+                                "revenue": 1150.0,
+                                "gross_margin": 480.0,
+                                "ad_spend": 120.0,
+                                "source_snapshot_ids": ["snap-201"],
+                            },
+                            {
+                                "store_id": "ST-0413",
+                                "business_date": "2026-09-15",
+                                "revenue": 998.0,
+                                "gross_margin": 417.0,
+                                "ad_spend": 0.0,
+                                "source_snapshot_ids": ["snap-201"],
+                            },
+                        ],
                     }
                 ],
                 "reason": "Offline Q4 AdLift incrementality run",
@@ -1307,6 +1455,11 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
             "source_snapshot_ids": ["snap-201"],
             "treatment_store_ids": ["ST-0412"],
             "control_store_ids": ["ST-0413"],
+            "matched_controls": [
+                {"treatment_store_id": "ST-0412", "control_store_id": "ST-0413"}
+            ],
+            "report_card_treatment_stores": ["ST-0412"],
+            "report_card_control_stores": ["ST-0413"],
             "generated_at": NOW,
             "campaign_configuration_revision": 1,
             "declared_data_version": "data-2026-10-08",
@@ -1320,6 +1473,11 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
                 "source_snapshot_ids": ["snap-201"],
                 "treatment_store_ids": ["ST-0412"],
                 "control_store_ids": ["ST-0413"],
+                "matched_controls": [
+                    {"treatment_store_id": "ST-0412", "control_store_id": "ST-0413"}
+                ],
+                "report_card_treatment_stores": ["ST-0412"],
+                "report_card_control_stores": ["ST-0413"],
                 "generated_at": NOW,
             },
         }
@@ -3291,6 +3449,7 @@ def test_denied_role_probe_still_refuses_changed_disclosure_business_binding() -
 # R18-R19/R22: actual producers including successive GET observation times.
 def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from starlette.requests import Request
 
@@ -3301,97 +3460,133 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
     approver = account_id(ACTORS["expansion"]["approver"])
     monkeypatch.setattr(helpers, "APPROVAL_PRINCIPAL", approver)
     monkeypatch.setattr(helpers, "TENANT_ID", TENANT)
-    scenario, repo, service, rebalance = helpers._submitted_canonical_surface("NP-SCN-31")
-    rebalance.submit_review(
-        store_id="STORE-101", reason="Offline producer-shape preparation",
-        actor_role_id="expansionManager", actor_name="Offline planner",
-        idempotency_key="offline-root-submit", correlation_id="offline-root-submit",
-        **{**helpers._ACK_SUBMISSION, "acknowledgement_actor_id": approver},
+    scenario, repo, service, rebalance, engine = helpers._canonical_surface(
+        "NP-SCN-31",
+        helpers._fully_modelled_constraints(),
+        database_path=tmp_path / "netplan.db",
     )
-    audit = InMemoryAuditLog()
+    try:
+        rebalance.solve_netplan(
+            store_id="STORE-101",
+            actor_role_id="expansionManager",
+            actor_name="王若寧",
+            idempotency_key="idem-NP-SCN-31-solve",
+            correlation_id="corr-NP-SCN-31-solve",
+        )
+        rebalance.select_scenario(
+            store_id="STORE-101",
+            scenario_id=scenario.scenario_id,
+            actor_role_id="expansionManager",
+            actor_name="王若寧",
+            idempotency_key="idem-NP-SCN-31-select",
+            correlation_id="corr-NP-SCN-31-select",
+        )
+        actual_solve_init = repo.get_solve(scenario.scenario_id)
+        assert actual_solve_init is not None
+        rebalance.netplan_approval_verifier = helpers._attach_verifier(
+            service, scenario, actual_solve_init, receipt_id=helpers.RECEIPT_ID
+        )
+        rebalance.submit_review(
+            store_id="STORE-101", reason="Offline producer-shape preparation",
+            actor_role_id="expansionManager", actor_name="Offline planner",
+            idempotency_key="offline-root-submit", correlation_id="offline-root-submit",
+            **{**helpers._ACK_SUBMISSION, "acknowledgement_actor_id": approver},
+        )
+        audit = InMemoryAuditLog()
 
-    class RealApprovalProducerWeb(BusinessWeb):
-        def __init__(self) -> None:
-            super().__init__()
-            actual_solve = repo.get_solve(scenario.scenario_id)
-            assert actual_solve is not None
-            self.actual_result = actual_solve.result.to_dict()
-            self.actual_exec_meta = deepcopy(actual_solve.execution_metadata)
-            self.modelled_classes = list(actual_solve.result.modelled_constraint_classes)
-            self.unmodelled_classes = list(actual_solve.result.unmodelled_constraint_classes)
-            self.scenario["solve"]["problem_hash"] = actual_solve.problem_hash
-            self.scenario["solve"]["result"] = deepcopy(self.actual_result)
-            self.scenario["solve"]["execution_metadata"] = deepcopy(self.actual_exec_meta)
-            self.scenario["approval_disclosure_readiness"] = service.inspect_approval_disclosure(scenario.scenario_id)
-            assert self.scenario["approval_disclosure_readiness"]["ready"] is True
-            self.observed_times: list[str] = []
-
-        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
-            response = super().request(method, path, **kwargs)
-            if method == "POST" and path.endswith("/netplan/solve") and response.status == 200:
+        class RealApprovalProducerWeb(BusinessWeb):
+            def __init__(self) -> None:
+                super().__init__()
+                actual_solve = repo.get_solve(scenario.scenario_id)
+                assert actual_solve is not None
+                self.actual_result = actual_solve.result.to_dict()
+                self.actual_exec_meta = deepcopy(actual_solve.execution_metadata)
+                self.actual_solve_model_version = actual_solve.model_version
+                self.modelled_classes = list(actual_solve.result.modelled_constraint_classes)
+                self.unmodelled_classes = list(actual_solve.result.unmodelled_constraint_classes)
+                self.scenario["model_version"] = scenario.model_version
+                self.scenario["feature_version"] = scenario.feature_version
+                self.scenario["solver_version"] = scenario.solver_version
+                self.scenario["solve"]["model_version"] = actual_solve.model_version
+                self.scenario["solve"]["problem_hash"] = actual_solve.problem_hash
                 self.scenario["solve"]["result"] = deepcopy(self.actual_result)
                 self.scenario["solve"]["execution_metadata"] = deepcopy(self.actual_exec_meta)
-                for target_store in (self.rebalance, response.payload.get("store", {})):
-                    if isinstance(target_store.get("netPlanJob"), dict):
-                        target_store["netPlanJob"]["status"] = self.actual_result["solver_status"]
-                        target_store["netPlanJob"]["solverVersion"] = self.actual_result[
-                            "solver_version"
-                        ]
-                    for row in target_store.get("netPlanScenarios", []):
-                        row["solverStatus"] = self.actual_result["solver_status"]
-                        row["solverVersion"] = self.actual_result["solver_version"]
-                        row["isInfeasible"] = self.actual_result["infeasible"]
-                        row["modelledConstraintClasses"] = list(self.modelled_classes)
-                        row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
-            if method == "GET" and path == f"/api/v1/netplan/scenarios/{scenario.scenario_id}" and response.status == 200:
-                # Consecutive actual GET producer calls must change checked_at,
-                # not business identity. BFF/auth/solve shell is still OFFLINE.
-                detail = _scenario_detail(service, scenario.scenario_id, repo.get_scenario(scenario.scenario_id).to_dict())
-                proof = detail["approval_disclosure_readiness"]
-                self.observed_times.append(proof["checked_at"])
-                self.scenario["approval_disclosure_readiness"] = proof
-                response.payload["approval_disclosure_readiness"] = proof
-            if method == "POST" and path.endswith("/decide") and response.status == 200:
-                body = NetPlanDecisionPayload.model_validate(kwargs["body"])
-                request = Request({"type": "http", "method": "POST", "path": path, "headers": []})
-                request.state.correlation_id = kwargs["headers"]["x-correlation-id"]
-                # Execute the actual route's producer, actual NetPlanService and
-                # ApprovalRecord.to_dict, never a fabricated scenario response.
-                payload = _run(
-                    lambda: service.decide(scenario.scenario_id, actor_id=body.actor_id,
-                                           reason=body.reason, decision=body.decision,
-                                           approval_receipt_id=body.approval_receipt_id,
-                                           decided_at=helpers.MOMENT),
-                    audit, request, "netplan.approved.v1", body.actor_id, body.decision,
-                    f"netplan/scenarios/{scenario.scenario_id}/decide", scenario.scenario_id,
-                )
-                assert "approval_id" in payload and "approvals" not in payload
-                for event in reversed(self.audit):
-                    if (
-                        event.get("event_type") == "netplan.approved"
-                        and event.get("correlation_id") == kwargs["headers"]["x-correlation-id"]
-                    ):
-                        event["event_id"] = payload["audit_event_id"]
-                        break
-                self.scenario["approvals"] = [item.to_dict() for item in repo.list_approvals(scenario.scenario_id)]
-                return Resp(200, payload)
-            return response
+                self.scenario["approval_disclosure_readiness"] = service.inspect_approval_disclosure(scenario.scenario_id)
+                assert self.scenario["approval_disclosure_readiness"]["ready"] is True
+                self.observed_times: list[str] = []
 
-    scope = scope_document()
-    scope["journeys"]["expansion"]["approval_ref"] = helpers.RECEIPT_ID
-    receipt, web, _ = run(web=RealApprovalProducerWeb(), scope=scope, selection=["expansion"])
-    result = receipt["journeys"]["expansion"]
-    assert result["status"] == "PASSED"
-    actual = repo.list_approvals(scenario.scenario_id)
-    assert len(actual) == 1
-    assert result["captured"]["approval_id"] == actual[0].approval_id
-    assert result["after"]["state"]["approvals"][0] == actual[0].to_dict()
-    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["expansion"], result) == []
-    assert len(web.observed_times) >= 3 and len(set(web.observed_times)) == len(web.observed_times)
-    assert result["negative_probes"]["wrong_role_denied"] is True
-    for stage in ("before", "after"):
-        assert "checked_at" not in result[stage]["state"]["approval_disclosure_readiness"]
-        assert result["captured"][f"disclosure_checked_at_{stage}"] in web.observed_times
+            def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                response = super().request(method, path, **kwargs)
+                if method == "POST" and path.endswith("/netplan/solve") and response.status == 200:
+                    self.scenario["solve"]["model_version"] = self.actual_solve_model_version
+                    self.scenario["solve"]["result"] = deepcopy(self.actual_result)
+                    self.scenario["solve"]["execution_metadata"] = deepcopy(self.actual_exec_meta)
+                    for target_store in (self.rebalance, response.payload.get("store", {})):
+                        if isinstance(target_store.get("netPlanJob"), dict):
+                            target_store["netPlanJob"]["status"] = self.actual_result["solver_status"]
+                            target_store["netPlanJob"]["modelVersion"] = scenario.model_version
+                            target_store["netPlanJob"]["featureVersion"] = scenario.feature_version
+                            target_store["netPlanJob"]["solverVersion"] = self.actual_result[
+                                "solver_version"
+                            ]
+                        for row in target_store.get("netPlanScenarios", []):
+                            row["solverStatus"] = self.actual_result["solver_status"]
+                            row["solverVersion"] = self.actual_result["solver_version"]
+                            row["isInfeasible"] = self.actual_result["infeasible"]
+                            row["modelledConstraintClasses"] = list(self.modelled_classes)
+                            row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
+                if method == "GET" and path == f"/api/v1/netplan/scenarios/{scenario.scenario_id}" and response.status == 200:
+                    # Consecutive actual GET producer calls must change checked_at,
+                    # not business identity. BFF/auth/solve shell is still OFFLINE.
+                    detail = _scenario_detail(service, scenario.scenario_id, repo.get_scenario(scenario.scenario_id).to_dict())
+                    proof = detail["approval_disclosure_readiness"]
+                    self.observed_times.append(proof["checked_at"])
+                    self.scenario["approval_disclosure_readiness"] = proof
+                    response.payload["approval_disclosure_readiness"] = proof
+                if method == "POST" and path.endswith("/decide") and response.status == 200:
+                    body = NetPlanDecisionPayload.model_validate(kwargs["body"])
+                    request = Request({"type": "http", "method": "POST", "path": path, "headers": []})
+                    request.state.correlation_id = kwargs["headers"]["x-correlation-id"]
+                    # Execute the actual route's producer, actual NetPlanService and
+                    # ApprovalRecord.to_dict, never a fabricated scenario response.
+                    payload = _run(
+                        lambda: service.decide(scenario.scenario_id, actor_id=body.actor_id,
+                                               reason=body.reason, decision=body.decision,
+                                               approval_receipt_id=body.approval_receipt_id,
+                                               decided_at=helpers.MOMENT),
+                        audit, request, "netplan.approved.v1", body.actor_id, body.decision,
+                        f"netplan/scenarios/{scenario.scenario_id}/decide", scenario.scenario_id,
+                    )
+                    assert "approval_id" in payload and "approvals" not in payload
+                    for event in reversed(self.audit):
+                        if (
+                            event.get("event_type") == "netplan.approved"
+                            and event.get("correlation_id") == kwargs["headers"]["x-correlation-id"]
+                        ):
+                            event["event_id"] = payload["audit_event_id"]
+                            break
+                    self.scenario["approvals"] = [item.to_dict() for item in repo.list_approvals(scenario.scenario_id)]
+                    return Resp(200, payload)
+                return response
+
+        scope = scope_document()
+        scope["journeys"]["expansion"]["approval_ref"] = helpers.RECEIPT_ID
+        receipt, web, _ = run(web=RealApprovalProducerWeb(), scope=scope, selection=["expansion"])
+        result = receipt["journeys"]["expansion"]
+        assert result["status"] == "PASSED"
+        actual = repo.list_approvals(scenario.scenario_id)
+        assert len(actual) == 1
+        assert result["captured"]["approval_id"] == actual[0].approval_id
+        assert result["after"]["state"]["approvals"][0] == actual[0].to_dict()
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["expansion"], result) == []
+        assert len(web.observed_times) >= 3 and len(set(web.observed_times)) == len(web.observed_times)
+        assert result["negative_probes"]["wrong_role_denied"] is True
+        for stage in ("before", "after"):
+            assert "checked_at" not in result[stage]["state"]["approval_disclosure_readiness"]
+            assert result["captured"][f"disclosure_checked_at_{stage}"] in web.observed_times
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 @pytest.mark.parametrize("action,reason", [("approve", "Offline scoped approval"), ("return", "Offline scoped return justification"), ("reject", "Offline scoped reject justification")])
@@ -3610,8 +3805,14 @@ def test_resealed_receipt_requires_scoped_durable_outcome(journey_id: str, field
 )
 def test_real_storeops_transfer_is_the_durable_authorized_outcome(body: dict[str, str]) -> None:
     from modules.opsboard.application.store_ops import StoreOpsService
+    from shared.audit import InMemoryAuditLog
 
-    service = StoreOpsService()  # OFFLINE real in-memory domain implementation
+    audit_log = InMemoryAuditLog()
+    primary_actor_id = account_id(ACTORS["operations"]["primary"])
+    service = StoreOpsService(
+        audit_log=audit_log,
+        actor_subject_id=primary_actor_id,
+    )  # OFFLINE real in-memory domain implementation
     original = service.snapshot()["issues"][0]
 
     class RealTransferWeb(BusinessWeb):
@@ -3622,12 +3823,41 @@ def test_real_storeops_transfer_is_the_durable_authorized_outcome(body: dict[str
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
             response = super().request(method, path, **kwargs)
             if method == "POST" and path.endswith("/transfer") and response.status == 200:
+                corr = kwargs["headers"]["x-correlation-id"]
+                self.audit = [
+                    row
+                    for row in self.audit
+                    if not (
+                        row.get("correlation_id") == corr
+                        and row.get("event_type") == "operator.store_ops.issue_transition"
+                    )
+                ]
                 written = service.transition_issue(
                     issue_id=original["id"], action_type="transfer", payload=kwargs["body"],
-                    correlation_id=kwargs["headers"]["x-correlation-id"],
+                    correlation_id=corr,
+                )
+                latest_event = audit_log.list_events()[-1]
+                self.audit.append(
+                    {
+                        "event_id": latest_event.event_id,
+                        "event_type": latest_event.event_type,
+                        "actor": primary_actor_id,
+                        "action": latest_event.action,
+                        "resource": latest_event.resource,
+                        "outcome": latest_event.outcome,
+                        "correlation_id": latest_event.correlation_id,
+                        "metadata": {
+                            **latest_event.metadata,
+                            "tenant_id": TENANT,
+                            "actor_subject_id": primary_actor_id,
+                        },
+                    }
                 )
                 self.issue = {**written["issue"], "tenantId": TENANT}
-                response.payload["issue"] = deepcopy(self.issue)
+                response.payload = {
+                    "issue": deepcopy(self.issue),
+                    "auditEvent": deepcopy(written["auditEvent"]),
+                }
             return response
 
     scope = scope_document()
