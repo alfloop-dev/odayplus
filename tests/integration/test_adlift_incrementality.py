@@ -929,4 +929,3 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
         ).evaluated_ids
         == ()
     )
-

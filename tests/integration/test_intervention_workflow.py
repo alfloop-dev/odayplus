@@ -3888,4 +3888,3 @@ def test_action_outcome_guards_idempotency_tenant_version_drift_and_no_bandit() 
             tenant_id="tenant-alpha",
             idempotency_key="collect-idem-2",
         )
-

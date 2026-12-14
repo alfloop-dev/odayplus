@@ -444,4 +444,3 @@ def test_native_action_outcome_linkage_survives_audit_and_repository_readback(ow
         params={"lifecycle_correlation_id": mature_hdr["x-correlation-id"]},
     )
     assert denied.status_code == 403
-
