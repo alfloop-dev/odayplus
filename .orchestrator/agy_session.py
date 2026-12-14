@@ -24,7 +24,14 @@ from worker_runner import write_json
 
 TERMINAL = {"DONE", "ERROR", "CANCELLED", "CANCELED"}
 INTERRUPTED = re.compile(r"^terminating [1-9]\d* background task\(s\) on exit$", re.I)
-COMMAND_EXIT = re.compile(r"^\s*(?:The command|Command) exited with code (-?\d+)\.")
+DURATION_LINE = (
+    r"Duration:[ \t]+"
+    r"(?:\d+h(?:\d+m)?(?:\d+(?:\.\d+)?s)?|\d+m(?:\d+(?:\.\d+)?s)?|\d+(?:\.\d+)?(?:ms|s))"
+    r"[ \t]*\r?\n"
+)
+COMMAND_EXIT = re.compile(
+    rf"^\s*(?:{DURATION_LINE}[ \t]*)?(?:The command|Command) exited with code (-?\d+)\."
+)
 CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
