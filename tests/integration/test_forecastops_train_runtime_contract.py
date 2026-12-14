@@ -324,21 +324,36 @@ def test_forecast_horizon_handles_last_day_shortfalls_and_internal_date_gaps() -
         }
         assert day0_horizons == expected_horizons
 
-    gapped_168 = _forecast_daily_rows(days=168)
-    del gapped_168[90]
-    expanded_gapped_168 = expand_forecast_horizon_rows(gapped_168)
-    day0_gapped = {
-        int(row["horizon_weeks"])
-        for row in expanded_gapped_168
-        if row["date"] == date(2026, 1, 1)
-    }
-    assert day0_gapped == {4, 8, 12}
-    assert all(int(row["horizon_weeks"]) != 24 for row in expanded_gapped_168)
-
-    gapped_28 = _forecast_daily_rows(days=28)
-    del gapped_28[14]
+    gapped_28 = _forecast_daily_rows(days=29)
+    del gapped_28[26]
+    assert len(gapped_28) == 28
     with pytest.raises(ForecastHorizonContractError, match="complete canonical horizon window"):
         expand_forecast_horizon_rows(gapped_28)
+
+    for target_horizon_weeks, horizon_days, expected_day0_horizons in (
+        (8, 56, {4}),
+        (12, 84, {4, 8}),
+        (24, 168, {4, 8, 12}),
+    ):
+        gapped = _forecast_daily_rows(days=horizon_days + 1)
+        missing_date = gapped[horizon_days - 2]["date"]
+        assert isinstance(missing_date, date)
+        del gapped[horizon_days - 2]
+        assert len(gapped) == horizon_days
+
+        expanded_gapped = expand_forecast_horizon_rows(gapped)
+        day0_gapped = {
+            int(row["horizon_weeks"])
+            for row in expanded_gapped
+            if row["date"] == date(2026, 1, 1)
+        }
+        assert day0_gapped == expected_day0_horizons
+        assert target_horizon_weeks not in day0_gapped
+        assert all(int(row["horizon_weeks"]) != target_horizon_weeks for row in expanded_gapped)
+        assert all(
+            row["date"] + timedelta(days=int(row["horizon_weeks"]) * 7 - 1) < missing_date
+            for row in expanded_gapped
+        )
 
 
 def test_forecast_horizon_rejects_future_features_and_immature_horizon_labels() -> None:
