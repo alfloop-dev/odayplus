@@ -858,15 +858,15 @@ def _validate_numeric_bounds(
             if not isinstance(raw_val, int):
                 violations.append(f"{prefix}.{field_name}:type")
                 continue
-            num = float(raw_val)
+            num = raw_val
         elif kind == "number":
             if not isinstance(raw_val, (int, float)):
                 violations.append(f"{prefix}.{field_name}:type")
                 continue
-            num = float(raw_val)
+            num = raw_val
         elif kind == "decimal_number":
             if isinstance(raw_val, (int, float)):
-                num = float(raw_val)
+                num = raw_val
             elif isinstance(raw_val, str) and _DECIMAL_STR_RE.match(raw_val) is not None:
                 try:
                     num = float(raw_val)
@@ -880,7 +880,9 @@ def _validate_numeric_bounds(
             violations.append(f"{prefix}.{field_name}:type")
             continue
 
-        if not math.isfinite(num):
+        # JSON integers are finite without conversion; float(huge_int) can
+        # overflow before a pinned minimum/maximum is checked.
+        if isinstance(num, float) and not math.isfinite(num):
             violations.append(f"{prefix}.{field_name}:finite")
             continue
         if min_val is not None and num < min_val:
@@ -1314,7 +1316,14 @@ class InMemoryDataPlatformTransport:
                 if self._document_matches_params(contract_id, doc, query_params):
                     return doc
 
-        # 3. Fallback to records
+        # DataGap records and DataGapDocument have distinct pinned schemas.
+        # Leave records to query_records so the repository validates the whole
+        # batch, rather than decoding its first record as a document. Stored
+        # documents (including malformed or explicitly empty ones) still win.
+        if contract_id == "emgi.data-gap.v1":
+            return None
+
+        # 3. Fallback to records for contracts whose records are document-shaped.
         if contract_id in self._records:
             for rec in self._records[contract_id]:
                 if self._record_matches_params(contract_id, rec, query_params):
@@ -1619,7 +1628,11 @@ class DataPlatformClient:
         if isinstance(properties, Mapping) and isinstance(defs, Mapping):
             for field_name in ("blockers", "gaps"):
                 prop_schema = properties.get(field_name)
-                if not isinstance(prop_schema, Mapping) or field_name not in raw:
+                if not isinstance(prop_schema, Mapping):
+                    continue
+                if field_name not in raw:
+                    if field_name in root.get("required", ()):
+                        violations.append(f"{field_name}:required")
                     continue
                 items_schema = prop_schema.get("items")
                 if not isinstance(items_schema, Mapping):

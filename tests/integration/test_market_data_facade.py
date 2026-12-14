@@ -4484,10 +4484,15 @@ def test_round6_listing_history_types_fail_before_evidence(
                 v.startswith(f"status_histories.{field}:")
                 for v in exc.value.details["integrity_violations"]
             )
-        with pytest.raises(MarketDataValidationError):
+        with pytest.raises(MarketDataValidationError) as facade_exc:
             read_facade()
-        with pytest.raises(MarketDataValidationError):
+        with pytest.raises(MarketDataValidationError) as bridge_exc:
             read_bridge()
+        if field == "days_on_market" and isinstance(value, int) and value < 0:
+            for error in (exc.value, facade_exc.value, bridge_exc.value):
+                assert "status_histories.days_on_market:minimum" in error.details[
+                    "integrity_violations"
+                ]
         assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
 
 

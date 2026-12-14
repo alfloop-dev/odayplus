@@ -26,7 +26,7 @@ Owner: Pi / Reviewer: Codex2
 
 初次 `-k round6` 基準執行 exit 1，共 16 個失敗參數案例；其中 reason 控制組另有空 fixture 陣列的 IndexError，已修正該測試，不能把這個 fixture 錯誤算作產品缺陷。其餘案例已重現上述三組問題。修後補了合法 ready/blocked、v1 文件／records、零天數、缺欄、非有限數值，以及租戶缺失／外租戶／衝突控制組。
 
-## 驗證收據
+## 首次送審驗證收據（歷史版本）
 
 程式與測試內容：`d1d7ceea29b7`。
 
@@ -46,6 +46,37 @@ exit 0; JUnit: tests=231, failures=0, errors=0, skipped=0
 
 四個第六輪 Python 檔案的 `uv run --frozen ruff check` exit 0。
 唯一測試警告為既有 Starlette TestClient/httpx deprecation。
+
+## PR #1947 退修增量
+
+審查基準：`0e7c47ef66fb458d62a2c06338fccd87b9431458`。
+反例 anchor：`8832edcb9e0c`；本次獨審增量從該基準起核對，不重匯原候選。
+
+- 移除兩組 DataGap records 測試的 `fetch_document` monkeypatch，改用空的原
+  `InMemoryDataPlatformTransport`，只透過 `store_record` 建立 records-only 路徑。
+  合法 gap 在加 transport 租戶欄位前通過 pinned `DataGap` schema；文件也先排除
+  transport 租戶 envelope 後核對 pinned `DataGapDocument`，未更動 pin。
+- Transport 保留真文件優先；DataGap 找不到文件時返回 None，讓 repository 走
+  原有 `query_records` 逐筆版本與解碼驗證，不再把首筆 record 冒充文件。
+  合法清單／明細 200，後筆錯版、缺版本或缺欄整批 422；外租戶不可讀。
+- 現有 raw envelope validator 依 pinned required 拒絕缺 `gaps`，在 generated
+  decoder 預設空陣列之前失敗。明示 `[]` 合法；另存不同 gap_id 的 records 證明
+  壞文件不 fallback、空文件不 fallback、有效文件優先。租戶檢查仍先於解碼。
+- 現有數值 validator 不再把 int 轉 float；整數直接比較 pinned 界限，浮點仍查
+  finite。原參數 `days_on_market=-(10**400)` 在 client、facade、bridge 都回
+  `status_histories.days_on_market:minimum` 結構化錯誤，不能形成 allow audit；0 保留可用。
+
+重現收據：指定三檔加 `-k 'round6_data_gap or data_gap_document_required or negative-huge-int'`
+及 JUnit 輸出，原 terminal exit 1；20 cases、5 failures（其餘控制組通過）。
+五例為巨大負天數、records 後筆錯版／缺版本、合法 records-only、文件缺 gaps。
+第一次重現中的 schema assertion 曾誤把 transport tenant_id 視作 pinned 文件欄位；
+已修正 assertion 並重新重現，未把該測試錯誤算作產品缺陷。
+修補後 focused `-k 'round6 or data_gap_document_required'` exit 0，42 cases 通過。
+
+最終同版三檔回歸與 `git diff --check origin/dev...HEAD` 在提交後執行；
+**最新候選 SHA、完整命令、exit code、JUnit 統計與 log 雜湊以 PR #1947 的 owner
+verification comment 為準**，不可沿用上節歷史版本的 231-case 收據。
+本文件不聲稱新候選的 CI 已通過；CI 與 Codex2 獨審仍須核對新 head。
 
 ## 邊界
 

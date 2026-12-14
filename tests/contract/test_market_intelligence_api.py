@@ -2516,7 +2516,10 @@ def test_data_gap_document_required_gaps_and_priority(sample_data_gap_payload, g
     transport = InMemoryDataPlatformTransport()
     transport.store_document("emgi.data-gap.v1", "gap-doc-001", payload)
     # Neither an invalid document nor an explicitly empty one may fall back to records.
-    transport.store_record("emgi.data-gap.v1", {**gap, "tenant_id": TENANT_ALPHA})
+    transport.store_record(
+        "emgi.data-gap.v1",
+        {**gap, "tenant_id": TENANT_ALPHA, "gap_id": "record-must-not-shadow-document"},
+    )
     app = FastAPI()
     app.include_router(
         create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
