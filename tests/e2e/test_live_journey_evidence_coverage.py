@@ -10,6 +10,7 @@ verdict must still reject missing evidence even when those claims say PASSED.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -370,3 +371,216 @@ def test_omitted_scope_evidence_class_keeps_live_default_and_blocks_simulated() 
             "preflight:business_invitation",
             "preflight:business_store_scope",
         } <= {b["check"] for b in row["blockers"]}
+
+
+def test_simulated_runs_per_journey_local_diagnostics_with_zero_network_calls() -> None:
+    from copy import deepcopy
+
+    common_checks = {
+        "preflight:simulated_isolation",
+        "preflight:simulated_tenant",
+        "preflight:business_invitation",
+        "preflight:business_store_scope",
+    }
+
+    control_scope = fixtures.scope_document()
+    control_scope["evidence_class"] = "SIMULATED"
+    control_ui = fixtures.OfflineUi()
+    control_receipt, control_web, control_api = fixtures.run(
+        scope=control_scope,
+        evidence_class="SIMULATED",
+        ui=control_ui,
+    )
+
+    broken_scope = deepcopy(control_scope)
+    broken_scope["journeys"].pop("growth")
+    broken_scope["journeys"]["governance"].pop("approval_ref")
+    broken_scope["journeys"]["intake"]["writes"].pop("policy_probe")
+    broken_scope["journeys"]["expansion"]["actors"].pop("approver")
+    broken_scope["journeys"]["franchise"]["foreign_records"]["store_id"] = (
+        broken_scope["journeys"]["franchise"]["records"]["store_id"]
+    )
+    broken_env = fixtures.credential_env()
+    exp_approver_prefix = fixtures.bj.JOURNEYS_BY_ID["expansion"].env_prefix("approver")
+    broken_env.pop(f"{exp_approver_prefix}_USERNAME")
+
+    broken_ui = fixtures.OfflineUi()
+    broken_receipt, broken_web, broken_api = fixtures.run(
+        scope=broken_scope,
+        environ=broken_env,
+        evidence_class="SIMULATED",
+        ui=broken_ui,
+    )
+
+    assert control_receipt["command"]["exit_code"] == 1
+    assert broken_receipt["command"]["exit_code"] == 1
+    assert control_web.calls == control_api.calls == control_ui.calls == []
+    assert broken_web.calls == broken_api.calls == broken_ui.calls == []
+    assert broken_receipt["receipt_digest"] != control_receipt["receipt_digest"]
+    assert broken_receipt["summary"]["full_acceptance_eligible"] is False
+
+    for row in broken_receipt["journeys"].values():
+        assert row["status"] == "BLOCKED"
+        assert row["first_failure"]["check"] == "preflight:simulated_isolation"
+        assert row["requests"]["business_writes"] == 0
+        assert row["requests"]["worker_or_provider_triggers"] == 0
+        assert common_checks <= {b["check"] for b in row["blockers"]}
+
+    assert {b["check"] for b in broken_receipt["journeys"]["operations"]["blockers"]} == common_checks
+    assert "preflight:scope-authorization" in {
+        b["check"] for b in broken_receipt["journeys"]["growth"]["blockers"]
+    }
+    assert "preflight:named-approval" in {
+        b["check"] for b in broken_receipt["journeys"]["governance"]["blockers"]
+    }
+    assert "preflight:source" in {
+        b["check"] for b in broken_receipt["journeys"]["intake"]["blockers"]
+    }
+    exp_blockers = {b["check"] for b in broken_receipt["journeys"]["expansion"]["blockers"]}
+    assert {"preflight:named-approval", "preflight:approver_credential"} <= exp_blockers
+    assert "preflight:scope-authorization" in {
+        b["check"] for b in broken_receipt["journeys"]["franchise"]["blockers"]
+    }
+    assert fixtures.gate_report(broken_receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+def test_simulated_cli_output_is_isolated_and_preserves_existing_live_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    live_args = fixtures.bj.parse_args([])
+    explicit_live_args = fixtures.bj.parse_args(["--evidence-class", "LIVE"])
+    sim_args = fixtures.bj.parse_args(["--evidence-class", "SIMULATED"])
+    assert live_args.output == fixtures.bj.DEFAULT_OUTPUT
+    assert explicit_live_args.output == fixtures.bj.DEFAULT_OUTPUT
+    assert sim_args.output == fixtures.bj.DEFAULT_SIMULATED_OUTPUT
+    assert sim_args.output != live_args.output
+
+    live_receipt, _, _ = fixtures.run()
+    live_path = tmp_path / "business-journeys-receipt.json"
+    live_bytes = (json.dumps(live_receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    live_path.write_bytes(live_bytes)
+
+    monkeypatch.setattr(fixtures.bj, "DEFAULT_OUTPUT", live_path)
+    monkeypatch.setattr(fixtures.bj, "DEFAULT_SIMULATED_OUTPUT", tmp_path / "business-journeys-simulated-receipt.json")
+
+    assert fixtures.bj.main(["--evidence-class", "SIMULATED"]) == 1
+    assert live_path.read_bytes() == live_bytes
+    isolated_sim_path = tmp_path / "business-journeys-simulated-receipt.json"
+    assert isolated_sim_path.is_file()
+    isolated_sim = json.loads(isolated_sim_path.read_text(encoding="utf-8"))
+    assert isolated_sim["evidence_class"] == "SIMULATED"
+    assert isolated_sim["summary"]["status"] == "BLOCKED"
+
+    # Targeting the LIVE default path explicitly must be refused without overwriting it.
+    assert fixtures.bj.main(["--evidence-class", "SIMULATED", "--output", str(live_path)]) == 1
+    assert live_path.read_bytes() == live_bytes
+
+    # Targeting any existing LIVE receipt file at a custom path must also refuse overwrite.
+    custom_live = tmp_path / "custom-live-receipt.json"
+    custom_live.write_bytes(live_bytes)
+    assert fixtures.bj.main(["--evidence-class", "SIMULATED", "--output", str(custom_live)]) == 1
+    assert custom_live.read_bytes() == live_bytes
+
+    # Writing to a dedicated SIMULATED output path succeeds and can overwrite an existing SIMULATED receipt.
+    custom_sim = tmp_path / "sim-only.json"
+    assert fixtures.bj.main(["--evidence-class", "SIMULATED", "--output", str(custom_sim)]) == 1
+    assert fixtures.bj.main(["--evidence-class", "SIMULATED", "--output", str(custom_sim)]) == 1
+    assert json.loads(custom_sim.read_text(encoding="utf-8"))["evidence_class"] == "SIMULATED"
+    assert live_path.read_bytes() == live_bytes
+
+
+@pytest.mark.parametrize(
+    "journey_id,expected_check",
+    [("franchise", "audit:report"), ("expansion", "audit:solve")],
+)
+def test_write_response_only_audit_cannot_pass_runner_or_full_gate(
+    journey_id: str, expected_check: str
+) -> None:
+    web = fixtures.BusinessWeb()
+    web.write_response_audit_only.add(journey_id)
+    receipt, _, _ = fixtures.run(web)
+
+    row = receipt["journeys"][journey_id]
+    assert row["status"] == "FAILED"
+    journey_blockers = fixtures.blockers(receipt, journey_id)
+    assert row["first_failure"]["check"] == expected_check
+    assert expected_check in journey_blockers
+    assert set(journey_blockers.values()) == {"audit"}
+    if journey_id == "franchise":
+        assert journey_blockers == {expected_check: "audit"}
+        # security.authorization allow event is present, but business audit events == 0
+        report_corr = row["correlation_ids"]["report"]
+        events_for_report = [e for e in web.audit if e.get("correlation_id") == report_corr]
+        assert any(e.get("event_type") == "security.authorization" for e in events_for_report)
+        assert not any(e.get("event_type") != "security.authorization" for e in events_for_report)
+        assert row["audit_refs"] == []
+
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "tamper_kind",
+    ["actor", "action", "resource", "reason", "correlation_id"],
+)
+def test_platform_audit_field_mismatch_fails_runner_and_gate(tamper_kind: str) -> None:
+    class TamperedAuditWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path.endswith("/franchisee/reports") and resp.status < 400:
+                for event in reversed(self.audit):
+                    if event.get("event_type") == "operator.shell.franchisee.report":
+                        if tamper_kind == "reason":
+                            event["metadata"]["reason"] = "tampered reason"
+                        else:
+                            event[tamper_kind] = "tampered"
+                        break
+            return resp
+
+    receipt, _, _ = fixtures.run(TamperedAuditWeb(), selection=["franchise"])
+    assert receipt["journeys"]["franchise"]["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "franchise") == {"audit:report": "audit"}
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("tamper_kind", ["actorName", "reason"])
+def test_intake_domain_audit_field_mismatch_fails_runner_and_gate(tamper_kind: str) -> None:
+    class TamperedIntakeAuditWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path.endswith("/decide") and "/intake/" in path and resp.status < 400:
+                audit_row = self.intake["auditEvents"][-1]
+                if tamper_kind == "actorName":
+                    audit_row["actorName"] = "wrong-actor"
+                else:
+                    audit_row["metadata"]["reason"] = "tampered reason"
+            return resp
+
+    receipt, _, _ = fixtures.run(TamperedIntakeAuditWeb(), selection=["intake"])
+    assert receipt["journeys"]["intake"]["status"] == "FAILED"
+    assert set(fixtures.blockers(receipt, "intake").values()) == {"audit"}
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("journey_id", fixtures.bj.JOURNEY_IDS)
+@pytest.mark.parametrize(
+    "tamper_field",
+    ["source", "actor", "action", "entity", "reason", "correlation_id"],
+)
+def test_resealed_audit_ref_source_and_fields_are_enforced_at_gate(
+    journey_id: str, tamper_field: str
+) -> None:
+    receipt, _, _ = fixtures.run()
+    ref = receipt["journeys"][journey_id]["audit_refs"][0]
+    if tamper_field == "source":
+        ref["source"] = "write-response"
+    elif tamper_field == "reason":
+        ref["reason"] = ""
+    else:
+        ref[tamper_field] = "tampered-value"
+    fixtures.reseal(receipt)
+    assert f"business_journey:{journey_id}" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False

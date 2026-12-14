@@ -167,6 +167,7 @@ class BusinessWeb:
         self.cross_tenant_leak: set[str] = set()
         self.non_durable: set[str] = set()
         self.drop_audit: set[str] = set()
+        self.write_response_audit_only: set[str] = set()
         self.policy_open = False
         self.policy_pending_reads = 0
         self.policy_bodies: list[dict[str, Any]] = []
@@ -299,16 +300,37 @@ class BusinessWeb:
     def writes_to(self, fragment: str) -> list[tuple[str, str, str]]:
         return [call for call in self.business_writes if fragment in call[1]]
 
-    def event(self, ctx: Ctx, event_type: str, journey: str, job_id: str | None = None) -> str:
+    def event(
+        self,
+        ctx: Ctx,
+        event_type: str,
+        journey: str,
+        job_id: str | None = None,
+        *,
+        action: str = "",
+        resource: str = "",
+        reason: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
         self._event += 1
         event_id = f"evt-{self._event:04d}"
-        if journey not in self.drop_audit:
+        if journey not in self.drop_audit and journey not in self.write_response_audit_only:
+            event_metadata: dict[str, Any] = {"tenant_id": TENANT}
+            if reason:
+                event_metadata["reason"] = reason
+            if metadata:
+                event_metadata.update(metadata)
             self.audit.append(
                 {
                     "event_id": event_id,
                     "event_type": event_type,
+                    "actor": account_id(ctx.actor),
+                    "action": action,
+                    "resource": resource,
+                    "outcome": "accepted",
                     "correlation_id": ctx.headers.get("x-correlation-id"),
                     "job_id": job_id,
+                    "metadata": event_metadata,
                 }
             )
         return event_id
@@ -422,7 +444,15 @@ class BusinessWeb:
                 else:
                     self.issue["status"] = f"{action}d" if action.endswith("e") else f"{action}ed"
                     self.issue["history"].append({"status": self.issue["status"], "by": ctx.actor})
-            event_id = self.event(ctx, "operator.store_ops.issue_transition", "operations")
+            event_id = self.event(
+                ctx,
+                "operator.store_ops.issue_transition",
+                "operations",
+                action=action,
+                resource=f"operator/store-ops/issues/{self.issue['id']}",
+                reason=str(ctx.body.get("reason") or ctx.body.get("note") or f"StoreOps {action} transition").strip(),
+                metadata={"issueId": self.issue["id"], "actionType": action},
+            )
             return Resp(200, {"issue": self.issue, "auditEvent": {"eventId": event_id}})
 
         self.route("GET", rf"{v1}/operator/store-ops/issues/([^/]+)", read_issue)
@@ -447,14 +477,38 @@ class BusinessWeb:
             if "growth" not in self.non_durable:
                 self.plan["status"] = "submitted"
                 self.plan["status_history"].append("submitted")
-            self.event(ctx, bj.PRICEOPS_AUDIT_EVENTS[ctx.match.group(2)], "growth")
+            price_act = ctx.match.group(2)
+            audit_action = {
+                "submit": "submit",
+                "approve": str(ctx.body.get("decision") or "approve"),
+                "activate": "execute",
+                "simulate": "simulate",
+                "optimize": "run_model",
+            }.get(price_act, price_act)
+            self.event(
+                ctx,
+                bj.PRICEOPS_AUDIT_EVENTS[price_act],
+                "growth",
+                action=audit_action,
+                resource=f"priceops/plans/{self.plan['plan_id']}",
+                reason=str(ctx.body.get("reason") or ctx.body.get("comment") or f"PriceOps {price_act}").strip(),
+                metadata={"plan_id": self.plan["plan_id"]},
+            )
             return Resp(200, self.plan)
 
         def adlift_job(ctx: Ctx) -> Resp:
             refused = self.denied(ctx, "growth", {"marketing_manager"})
             if refused:
                 return refused
-            event_id = self.event(ctx, "adlift.incrementality_evaluated", "growth", "ALJ-77")
+            event_id = self.event(
+                ctx,
+                "adlift.incrementality_evaluated.v1",
+                "growth",
+                "ALJ-77",
+                action="run_model",
+                resource="adlift/incrementality-job",
+                reason="AdLift incrementality evaluation job",
+            )
             self.report = {**self.report, "report_id": "ALR-77"}
             return Resp(202, {"job_id": "ALJ-77", "status": "queued", "audit_event_id": event_id})
 
@@ -526,7 +580,20 @@ class BusinessWeb:
             event_type = {"solve": "netplan.solved", "submit": "netplan.submitted"}.get(
                 step, f"netplan.{ctx.body.get('decision')}"
             )
-            event_id = self.event(ctx, event_type, "expansion")
+            audit_action = {
+                "solve": "run_solver",
+                "submit": "submit",
+                "decide": str(ctx.body.get("decision") or ""),
+            }[step]
+            event_id = self.event(
+                ctx,
+                event_type,
+                "expansion",
+                action=audit_action,
+                resource=f"netplan/scenarios/{self.scenario['scenario_id']}/{step}",
+                reason=str(ctx.body.get("reason") or "submitted for network planning approval").strip(),
+                metadata={"scenario_id": self.scenario["scenario_id"]},
+            )
             # Canonical decide returns ApprovalRecord.to_dict at the root;
             # only GET scenario includes the approvals array.
             if step == "decide":
@@ -556,7 +623,15 @@ class BusinessWeb:
                                           "modelledConstraintClasses": ["CAPITAL"],
                                           "unmodelledConstraintClasses": ["LEASE"]}],
                 })
-            event_id = self.event(ctx, "rebalance.netplan.solved", "expansion")
+            event_id = self.event(
+                ctx,
+                "rebalance.netplan.solved",
+                "expansion",
+                action="rebalance.netplan.solved",
+                resource=f"operator/network-rebalance/stores/{self.rebalance['id']}",
+                reason="Operator network rebalance canonical solve",
+                metadata={"scenarioId": self.scenario["scenario_id"]},
+            )
             return Resp(200, {"store": self.rebalance,
                               "auditEvent": {"id": None if "expansion" in self.drop_audit else event_id},
                               "correlationId": ctx.headers.get("x-correlation-id")})
@@ -645,9 +720,22 @@ class BusinessWeb:
                       "correlationId": ctx.headers.get("x-correlation-id")}
             if "franchise" not in self.non_durable:
                 self.store["reports"].append(report)
+            event_id = self.event(
+                ctx,
+                "operator.shell.franchisee.report",
+                "franchise",
+                action="report",
+                resource=f"operator/shell/franchisee/reports/{report['reportId']}",
+                reason=str(report["message"]).strip(),
+                metadata={
+                    "reportId": report["reportId"],
+                    "storeId": report["storeId"],
+                    "category": report["category"],
+                },
+            )
             audit = (
                 {
-                    "id": "AUD-SHELL-1",
+                    "id": "AUD-SHELL-1" if "franchise" in self.write_response_audit_only else event_id,
                     "metadata": {"correlationId": ctx.headers.get("x-correlation-id")},
                 }
                 if "franchise" not in self.drop_audit
@@ -699,10 +787,12 @@ class BusinessWeb:
                 self.intake["auditEvents"].append(
                     {
                         "id": "AUD-INTAKE-1",
+                        "actorName": account_id(ctx.actor),
                         "targetId": self.intake["id"],
                         "action": f"intake.decide.{ctx.body['action']}",
                         "correlationId": ctx.headers.get("x-correlation-id"),
                         "metadata": {"decision": action, "stage": self.intake["stage"],
+                                     "reason": str(ctx.body.get("reason") or "").strip(),
                                      "targetListingId": self.intake["matchResult"]["targetListingId"]},
                     }
                 )
@@ -3350,12 +3440,22 @@ def test_noop_transfer_blocks_before_writes_and_wrong_owner_is_not_success() -> 
 
 
 def test_runner_reads_this_real_shell_report_after_repository_restart() -> None:
-    from modules.opsboard.application.shell import InMemoryShellRepository, ShellService
+    from modules.opsboard.application.shell import (
+        AUDIT_EVENTS,
+        InMemoryShellRepository,
+        ShellService,
+    )
 
     repo = InMemoryShellRepository()
     service = ShellService(repository=repo)  # OFFLINE domain producer/consumer
 
     class RealReportWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            # Real ShellService only returns auditEvent in POST and writes to
+            # operator.shell_audit_events; it does not emit to /api/v1/audit/events.
+            self.write_response_audit_only.add("franchise")
+
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
             response = super().request(method, path, **kwargs)
             if method == "POST" and path.endswith("/franchisee/reports") and response.status < 400:
@@ -3374,8 +3474,19 @@ def test_runner_reads_this_real_shell_report_after_repository_restart() -> None:
 
     receipt, _, _ = run(web=RealReportWeb(), selection=["franchise"])
     result = receipt["journeys"]["franchise"]
-    assert result["status"] == "PASSED"
     assert result["captured"]["report_id"] == result["after"]["state"]["reports"][0]["reportId"]
+    checks = {c["name"]: c["ok"] for c in result["checks"]}
+    assert checks["readback:written_record_identity"] is True
+    assert checks["readback:durable_state_change"] is True
+    # Real ShellService persisted AUD-SHELL-* only in shell_audit_events;
+    # without a durable readback endpoint (/api/v1/audit/events or view),
+    # audit:report must stay FAILED and full gate must stay BLOCKED.
+    assert len(repo.list_records(AUDIT_EVENTS)) == 1
+    assert repo.list_records(AUDIT_EVENTS)[0]["id"].startswith("AUD-SHELL-")
+    assert result["status"] == "FAILED"
+    assert blockers(receipt, "franchise") == {"audit:report": "audit"}
+    assert result["audit_refs"] == []
+    assert failing_checks(receipt) >= {"business_journey:franchise", "business_journeys:command_exit"}
 
 
 def test_franchise_contract_matches_real_shell_service() -> None:
@@ -3383,6 +3494,7 @@ def test_franchise_contract_matches_real_shell_service() -> None:
 
     service = ShellService()  # explicit OFFLINE in-memory implementation
     response = service.get_franchisee_view(subject_id="offline-owner", store_id="ST-0412")
+    assert "auditEvents" not in response
     spec = bj.JOURNEYS_BY_ID["franchise"]
     assert bj.dig(response, spec.record_id_path) == "ST-0412"
     assert bj.dig(response, "meta.scope.storeId") == "ST-0412"
