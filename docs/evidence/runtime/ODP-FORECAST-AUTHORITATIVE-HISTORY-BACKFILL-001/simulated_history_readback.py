@@ -48,6 +48,7 @@ if str(REPO) not in sys.path:
 from apps.data_platform.config import DataPlaneConfig  # noqa: E402
 from apps.data_platform.contracts import (  # noqa: E402
     ORDERS_BUSINESS_TIMEZONE,
+    REFERENCE_SNAPSHOT_SOURCE_KINDS,
     BackfillWindow,
     ProjectionBatchResult,
     QuarantineReason,
@@ -71,6 +72,7 @@ from apps.data_platform.mapping import (  # noqa: E402
     MissingMappingError,
     SourceContractError,
     StoreIdentity,
+    _canonical_transaction_key,
     project_device,
     project_merchant,
     project_place,
@@ -83,6 +85,7 @@ from apps.data_platform.serialization import (  # noqa: E402
     sha256_json,
 )
 from apps.data_platform.source import (  # noqa: E402
+    SOURCE_PROJECTIONS,
     MongoSource,
     envelope_for_document,
     source_id_for_document,
@@ -342,14 +345,18 @@ def build_store_inventory(
 ) -> list[dict[str, str]]:
     """Derive deterministic tenant and canonical store UUID inventory without forced pairing."""
     tenant_id = str(tenant_id_for_merchant(merchant_source_id))
-    normalized_ids: list[str] = []
+    normalized_ids: set[str] = set()
     for raw_place_id in place_source_ids:
         place_id = str(raw_place_id or "").strip()
         if not place_id:
             raise SimulatedDataValidationError(
                 "INVALID_STORE_ID", "place_source_id must be non-empty"
             )
-        normalized_ids.append(place_id)
+        if place_id in normalized_ids:
+            raise SimulatedDataValidationError(
+                "DUPLICATE_STORE_ID", f"Duplicate place_source_id: {place_id!r}"
+            )
+        normalized_ids.add(place_id)
     entries = [
         {
             "label": SIMULATED_LABEL,
@@ -358,22 +365,23 @@ def build_store_inventory(
             "source_store_id": place_id,
             "store_id": str(store_id_for_place(place_id)),
         }
-        for place_id in sorted(set(normalized_ids))
+        for place_id in sorted(normalized_ids)
     ]
     return entries
 
 
 def content_addressed_opening_snapshot_id(
     merchant_source_id: str,
-    records: Sequence[dict[str, str]],
+    records: Sequence[dict[str, Any]],
 ) -> uuid.UUID:
-    """Derive #1899's order-independent content-addressed opening snapshot UUID."""
+    """Derive #1899's opening UUID from source rows, excluding the derived ID."""
     for row in records:
         if not str(row.get("store_id") or "").strip():
             raise SimulatedDataValidationError(
                 "INVALID_OPENING_RECORD", "opening record requires non-empty store_id"
             )
-    ordered = sorted(records, key=lambda row: str(row["store_id"]))
+    source_rows = [{k: v for k, v in row.items() if k != "snapshot_id"} for row in records]
+    ordered = sorted(source_rows, key=lambda row: str(row["store_id"]))
     payload = json.dumps(ordered, sort_keys=True).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
     return uuid.uuid5(
@@ -433,10 +441,18 @@ def validate_simulated_opening_records(
                 "Conflicting snapshot_id values within simulated opening batch"
             )
         snapshot_id = next(iter(snapshot_ids))
+        expected_snapshot = content_addressed_opening_snapshot_id(merchant_source_id, records)
+        if snapshot_id != expected_snapshot:
+            raise UnauthoritativeStoreOpeningError(
+                "Simulated opening snapshot_id does not match content"
+            )
     else:
         snapshot_id = content_addressed_opening_snapshot_id(merchant_source_id, records)
 
-    ordered = sorted(records, key=lambda row: str(row["store_id"]))
+    # Legacy v1 replay remains with StoreOpeningBackfillEngine and its captured
+    # membership/bytes checks; this helper validates content-addressed batches only.
+    source_rows = [{k: v for k, v in row.items() if k != "snapshot_id"} for row in records]
+    ordered = sorted(source_rows, key=lambda row: str(row["store_id"]))
     payload = json.dumps(ordered, sort_keys=True).encode("utf-8")
     return {
         "label": SIMULATED_LABEL,
@@ -754,15 +770,6 @@ def filter_point_in_time_events(
     return admitted, excluded
 
 
-def _canonical_order_transaction_key(order: dict[str, Any], fallback_source_id: str) -> str:
-    """Mirror apps/data_platform/mapping.py::_canonical_transaction_key for ORDERS."""
-    for value in (order.get("orderId"), order.get("transactionId")):
-        normalized = str(value or "").strip()
-        if normalized:
-            return normalized
-    return fallback_source_id
-
-
 def validate_and_separate_scenario_events(
     spec: SimulatedDatasetSpec,
     documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
@@ -786,7 +793,7 @@ def validate_and_separate_scenario_events(
                 order_ids.add(value)
         order_sid = source_id_for_document(SourceKind.ORDERS, doc)
         order_ids.add(order_sid)
-        tx_key = _canonical_order_transaction_key(doc, order_sid)
+        tx_key = _canonical_transaction_key(SourceKind.ORDERS, doc, order_sid)
         order_ids.add(tx_key)
         order_ids.add(str(transaction_id_for_source(tx_key)))
 
@@ -1047,7 +1054,7 @@ def validate_source_identities(
     seen_tx_ids: set[str] = set()
     for order in documents_by_kind.get(SourceKind.ORDERS, []):
         order_sid = source_id_for_document(SourceKind.ORDERS, order)
-        order_key = _canonical_order_transaction_key(order, order_sid)
+        order_key = _canonical_transaction_key(SourceKind.ORDERS, order, order_sid)
         tx_uuid = str(transaction_id_for_source(order_key))
         if tx_uuid in seen_tx_ids:
             raise SimulatedDataValidationError(
@@ -1123,6 +1130,12 @@ def validate_source_identities(
                         f"{optional_place_kind.value} {doc_sid!r} references unknown or unadmitted place {place_ref!r}",
                     )
 
+    if len(place_ids) != spec.store_count:
+        raise SimulatedDataValidationError(
+            "MISSING_REQUIRED_STORE_POPULATION",
+            f"Expected {spec.store_count} admitted stores, found {len(place_ids)}",
+        )
+
     return {
         "label": SIMULATED_LABEL,
         "tenant_id": str(spec.tenant_id),
@@ -1189,6 +1202,16 @@ def _normalize_simulated_documents(
     }
 
 
+def _project_simulated_documents(
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+) -> dict[SourceKind, list[dict[str, Any]]]:
+    """Apply the native Mongo field contract to manifest and reconciliation inputs."""
+    return {
+        kind: list(_Collection(docs).find({}, SOURCE_PROJECTIONS[kind]))
+        for kind, docs in documents_by_kind.items()
+    }
+
+
 class _Collection:
     """Evaluates MongoSource's own query; no predicate is re-derived here."""
 
@@ -1229,9 +1252,15 @@ class _Collection:
         return True
 
     def find(self, query: dict[str, Any], projection: Any = None, **_: Any) -> _Cursor:
-        del projection
         self.queries += 1
-        return _Cursor([d for d in self.documents if self._match(d, query)])
+        matched = [d for d in self.documents if self._match(d, query)]
+        if projection:
+            # MongoSource uses inclusion projections. _id is included by default.
+            fields = {key for key, enabled in projection.items() if enabled}
+            if projection.get("_id", 1):
+                fields.add("_id")
+            matched = [{key: value for key, value in doc.items() if key in fields} for doc in matched]
+        return _Cursor(matched)
 
 
 class _Cursor:
@@ -1501,7 +1530,7 @@ class _StrictLineageCanonicalStore(MappingLookup):
             reason_counts[reason] = reason_counts.get(reason, 0) + 1
         reference_ids = (
             tuple(sorted({uuid.UUID(snap_id) for snap_id in matched_snapshot_ids}))
-            if source_kind in REFERENCE_KINDS
+            if source_kind in REFERENCE_SNAPSHOT_SOURCE_KINDS
             else None
         )
         return ReconciliationResult(
@@ -1623,8 +1652,8 @@ def _run_backfill_pass(
                 "canonical_count": 0,
                 "quarantined_count": 0,
                 "quarantine_reason_counts": {},
-                "partition_complete": True,
-                "reference_snapshot_sealed": True,
+                "partition_complete": False,
+                "reference_snapshot_sealed": False,
             }
 
     orders = coerced[SourceKind.ORDERS]
@@ -1740,6 +1769,17 @@ def _reconcile_simulated_dataset_with_snapshots(
         effective_docs = combined_docs
         excluded_docs = []
 
+    # Validate the original IDs above, then the actual native IDs after Mongo
+    # projection (e.g. ORDERS does not retain transactionId).
+    effective_docs = _project_simulated_documents(effective_docs)
+    if normalized_extra:
+        base_docs = {**effective_docs, SourceKind.ORDERS: [
+            doc for doc in effective_docs.get(SourceKind.ORDERS, [])
+            if doc["_id"] in {order["_id"] for order in base_orders}
+        ]}
+        validate_source_identities(spec, base_docs)
+    else:
+        validate_source_identities(spec, effective_docs)
     orders = list(effective_docs.get(SourceKind.ORDERS, []))
 
     store = _StrictLineageCanonicalStore()
@@ -1760,16 +1800,13 @@ def _reconcile_simulated_dataset_with_snapshots(
         ]
         lineage_distinct_sources = len({row["source_id"] for row in lineage_rows})
         if source_count == 0:
-            kind_reconciled = (
-                canonical_entities == 0
-                and len(lineage_rows) == 0
-                and run_info["quarantined_count"] == 0
-            )
+            kind_reconciled = False
         else:
             kind_reconciled = (
                 run_info["status"] == "SUCCEEDED"
                 and run_info["partition_complete"] is True
-                and run_info["reference_snapshot_sealed"] is True
+                and (kind not in REFERENCE_SNAPSHOT_SOURCE_KINDS
+                     or run_info["reference_snapshot_sealed"] is True)
                 and run_info["quarantined_count"] == 0
                 and run_info["processed_count"]
                 == run_info["valid_loaded"]
@@ -1818,11 +1855,12 @@ def _reconcile_simulated_dataset_with_snapshots(
             and first["order_checksums"] == second["order_checksums"]
         )
         second_refs_sealed = all(
-            info["reference_snapshot_sealed"]
+            (kind not in REFERENCE_SNAPSHOT_SOURCE_KINDS or info["reference_snapshot_sealed"])
             and info["quarantined_count"] == 0
             and info["partition_complete"]
-            for info in second["reference_runs"].values()
-            if info["source_count"] > 0
+            and info["source_count"] > 0
+            for kind in REFERENCE_KINDS
+            for info in (second["reference_runs"][kind.value],)
         )
         replay_verified = (
             replay_checksums_equal
@@ -1935,6 +1973,11 @@ def _build_manifest_from_prepared_with_snapshots(
     comparison_target_place_ids: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     normalized_docs = _normalize_simulated_documents(effective_docs)
+    resolved_digests = dict(EXPECTED_GENERATOR_SHA256 if generator_digests is None else generator_digests)
+    if spec.seed_commit != SEED_COMMIT or resolved_digests != EXPECTED_GENERATOR_SHA256:
+        raise SimulatedDataValidationError(
+            "PINNED_GENERATOR_MISMATCH", "Generator claim must match both complete pinned source hashes"
+        )
     sorted_excluded_docs = sorted(
         excluded_docs,
         key=lambda row: (row["source_kind"], row["source_id"], sha256_json(row)),
@@ -1943,6 +1986,10 @@ def _build_manifest_from_prepared_with_snapshots(
         excluded_events,
         key=lambda row: (row["scenario_id"], row["event_id"], sha256_json(row)),
     )
+    validate_source_identities(spec, normalized_docs)
+    # Do not let projection erase conflicting source identities or scenario tags.
+    validate_and_separate_scenario_events(spec, normalized_docs, effective_events)
+    normalized_docs = _project_simulated_documents(normalized_docs)
     identity_summary = validate_source_identities(spec, normalized_docs)
     scenario_summary = validate_and_separate_scenario_events(
         spec,
@@ -2013,6 +2060,7 @@ def _build_manifest_from_prepared_with_snapshots(
     manifest_core = {
         "schema_version": SIMULATION_SCHEMA_VERSION,
         "config_sha256": spec.config_sha256(),
+        "generator": {"seed_commit": spec.seed_commit, "sha256": resolved_digests},
         "operational_content_sha256": operational_content_sha256,
         "scenario_content_sha256": scenario_summary["scenario_content_sha256"],
         "store_inventory_sha256": sha256_json(store_inventory),
@@ -2033,7 +2081,7 @@ def _build_manifest_from_prepared_with_snapshots(
             "config_sha256": spec.config_sha256(),
             "generator": {
                 "seed_commit": spec.seed_commit,
-                "sha256": dict(generator_digests or EXPECTED_GENERATOR_SHA256),
+                "sha256": resolved_digests,
             },
             "operational_content_sha256": operational_content_sha256,
             "scenario_content_sha256": scenario_summary["scenario_content_sha256"],

@@ -1014,3 +1014,91 @@ def test_shared_timestamp_normalization_snapshot_set_check_and_stable_future_exc
     assert manifest_fwd["excluded_future_documents"] == manifest_rev["excluded_future_documents"]
     assert manifest_fwd["excluded_future_events"] == manifest_rev["excluded_future_events"]
     assert manifest_fwd["manifest_version_sha256"] == manifest_rev["manifest_version_sha256"]
+
+
+def test_native_projection_identity_collision_is_rejected_before_receipt() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2)
+    first, second = docs[SourceKind.ORDERS][:2]
+    del first["orderId"]
+    first["transactionId"] = "TX-ONLY"
+    second["orderId"] = first["_id"]
+    # Pre-projection IDs are distinct. MongoSource drops transactionId for ORDERS,
+    # making both native source IDs and canonical UUIDs collide.
+    readback.validate_source_identities(spec, docs)
+    for entry in (readback.build_simulated_snapshot_manifest,
+                  readback.build_simulated_manifest_receipt,
+                  readback.reconcile_simulated_dataset):
+        with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_SOURCE_ID"):
+            entry(spec, docs)
+
+
+def test_native_projection_snapshots_match_without_losing_source_scenario_guard() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2)
+    baseline = readback.build_simulated_manifest_receipt(spec, docs)
+    docs[SourceKind.ORDERS][0]["transactionId"] = "TX-IGNORED-BY-NATIVE-PROJECTION"
+    receipt = readback.build_simulated_manifest_receipt(spec, docs)
+    assert receipt["per_kind_sha256"] == baseline["per_kind_sha256"]
+    assert receipt["reconciliation"]["snapshot_set_verified"] is True
+    assert receipt["reconciliation"]["replay_verified"] is True
+    docs[SourceKind.ORDERS][0]["scenario_id"] = "SCN-HIDDEN-BY-PROJECTION"
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.build_simulated_manifest_receipt(spec, docs)
+
+
+@pytest.mark.parametrize("missing", ["all", "one_store"])
+def test_filtered_missing_store_population_cannot_report_success(missing: str) -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2)
+    if missing == "all":
+        for rows in docs.values():
+            for row in rows:
+                row["updatedAt"] = spec.as_of + timedelta(days=1)
+    else:
+        # Remove one entire store subtree by the as_of filter, not just its place.
+        place = docs[SourceKind.PLACE][1]["_id"]
+        for kind, rows in docs.items():
+            for row in rows:
+                if (kind is SourceKind.PLACE and row["_id"] == place) or row.get("place") == {"_id": place}:
+                    row["updatedAt"] = spec.as_of + timedelta(days=1)
+    for entry in (readback.build_simulated_snapshot_manifest,
+                  readback.build_simulated_manifest_receipt,
+                  readback.reconcile_simulated_dataset):
+        with pytest.raises(readback.SimulatedDataValidationError, match="MISSING_REQUIRED_STORE_POPULATION"):
+            entry(spec, docs, filter_future=True)
+
+
+def test_only_executed_native_reference_kinds_can_be_sealed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2)
+    receipt = readback.build_simulated_manifest_receipt(spec, docs)
+    refs = receipt["reconciliation"]["reference_reconciliation"]
+    assert refs["merchant"]["reconciled"] is True
+    assert refs["merchant"]["reference_snapshot_sealed"] is False
+    assert refs["place"]["reference_snapshot_sealed"] is True
+    assert refs["device"]["reference_snapshot_sealed"] is True
+    empty = readback._run_backfill_pass(spec, {}, readback._StrictLineageCanonicalStore(), resume=True)
+    for info in empty["reference_runs"].values():
+        assert info["status"] == "EMPTY"
+        assert info["partition_complete"] is False
+        assert info["reference_snapshot_sealed"] is False
+
+
+def test_duplicate_comparison_stores_and_unpinned_generator_claims_fail_closed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2)
+    places = readback.expected_store_source_ids(readback.SITESCORE_MERCHANT_ID, 360)
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_STORE_ID"):
+        readback.build_simulated_manifest_receipt(
+            spec, docs, comparison_target_place_ids=[*places, places[0]]
+        )
+    for digests in ({}, {readback.GENERATOR_FILES[0]: "0" * 64},
+                    {**readback.EXPECTED_GENERATOR_SHA256, readback.GENERATOR_FILES[0]: "0" * 64}):
+        with pytest.raises(readback.SimulatedDataValidationError, match="PINNED_GENERATOR_MISMATCH"):
+            readback.build_simulated_manifest_receipt(spec, docs, generator_digests=digests)

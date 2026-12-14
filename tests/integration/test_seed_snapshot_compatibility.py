@@ -1244,3 +1244,22 @@ def test_simulated_opening_validation_delegates_to_canonical_store_opening_rules
     ]
     with pytest.raises(UnauthoritativeStoreOpeningError, match="Conflicting snapshot_id"):
         readback.validate_simulated_opening_records(MERCHANT_SITESCORE, conflicting_snapshots)
+
+
+def test_simulated_opening_snapshot_is_bound_to_content_without_derived_id() -> None:
+    readback = _load_readback_module()
+    records = [
+        _opening_record(
+            tenant_id=tenant_id_for_merchant(MERCHANT_SITESCORE),
+            store_id=store_id_for_place(pid),
+            opened_on="2026-03-10",
+        )
+        for pid in readback.expected_store_source_ids(MERCHANT_SITESCORE, 2)
+    ]
+    original = readback.validate_simulated_opening_records(MERCHANT_SITESCORE, records)
+    bound = [dict(row, snapshot_id=original["snapshot_id"]) for row in records]
+    assert readback.content_addressed_opening_snapshot_id(MERCHANT_SITESCORE, bound) == uuid.UUID(original["snapshot_id"])
+    assert readback.validate_simulated_opening_records(MERCHANT_SITESCORE, bound) == original
+    bound[0]["opened_on"] = "2026-03-11"
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="does not match content"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, bound)
