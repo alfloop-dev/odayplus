@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import pytest
@@ -26,6 +27,7 @@ from modules.learninghub import (
     MlflowRegistryAdapter,
     ReleaseType,
 )
+from modules.learninghub.infrastructure import ReleaseSagaState
 from shared.audit import InMemoryAuditLog
 from shared.governance import (
     default_model_performance_drift_policy,
@@ -2204,8 +2206,9 @@ def test_rolling_backtest_finite_and_zero_numpy_and_decimal_numeric_types_preser
     (ReleaseType.FULL, ModelAlias.PRODUCTION),
     (ReleaseType.CANARY, ModelAlias.CANARY),
 ])
-def test_failed_receipt_between_reservation_and_execution(
-    tmp_path, monkeypatch, durable, entry, release_type, alias
+@pytest.mark.parametrize("replacement_passed", [False, True], ids=["failed", "passed"])
+def test_replaced_receipt_between_reservation_and_execution(
+    tmp_path, monkeypatch, durable, entry, release_type, alias, replacement_passed
 ):
     engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
     try:
@@ -2216,6 +2219,18 @@ def test_failed_receipt_between_reservation_and_execution(
         original = repo.get_backtest_receipt(name, version)
         assert original.passed
         execute = service._execute_release_saga
+        mutations = []
+        for method in (
+            "sync_release_metadata", "transition_stage", "set_alias", "clear_alias",
+            "_restore_alias_versions_unsafe", "restore_release_metadata",
+        ):
+            original_method = getattr(service.registry, method)
+
+            def track(*args, _method=method, _original=original_method, **kwargs):
+                mutations.append(_method)
+                return _original(*args, **kwargs)
+
+            monkeypatch.setattr(service.registry, method, track)
 
         def interleave(saga):
             assert saga.command["decision"].backtest_receipt_id == original.receipt_id
@@ -2229,12 +2244,13 @@ def test_failed_receipt_between_reservation_and_execution(
                     dataset_snapshot_id=candidate.dataset_snapshot_id,
                     code_version=candidate.git_sha,
                     decision_policy=policy,
-                    horizon_metrics={4: {"mae": math.nan}},
-                    receipt_id="failed-between-reservation-and-execution",
+                    horizon_metrics={4: {"mae": 0.1 if replacement_passed else math.nan}},
+                    receipt_id="replacement-between-reservation-and-execution",
                 ).result(timeout=10)
-            assert failed.status is ValidationStatus.FAILED
+            assert failed.passed is replacement_passed
             assert repo.get_backtest_receipt(name, version).receipt_id == failed.receipt_id
-            assert audit_log.list_events(correlation_id=failed.receipt_id)[0].outcome == "failed"
+            expected_outcome = "passed" if replacement_passed else "failed"
+            assert audit_log.list_events(correlation_id=failed.receipt_id)[0].outcome == expected_outcome
             return execute(saga)
 
         monkeypatch.setattr(service, "_execute_release_saga", interleave)
@@ -2254,7 +2270,118 @@ def test_failed_receipt_between_reservation_and_execution(
             )
         assert "backtest" in str(rejected.value.__cause__ or rejected.value).lower()
         assert repo.get_alias(name, alias) is None
-        assert repo.get_backtest_receipt(name, version).status is ValidationStatus.FAILED
+        assert repo.get_backtest_receipt(name, version).passed is replacement_passed
+        assert mutations == []  # Not even compensation may touch remote aliases/stages.
+        assert repo.get_release_revision(name) == 1  # Execution must not reserve twice.
+        saga = repo.get_release_saga_by_idempotency(name, "approval-superseded")
+        assert saga.state is ReleaseSagaState.COMPENSATED
+        assert saga.lease_owner is None
+        assert "backtest" in saga.last_error.lower()
+        assert repo.get_release_decision(saga.release_id) is None
+        monkeypatch.setattr(service, "_execute_release_saga", execute)
+        with pytest.raises(LearningHubError, match="COMPENSATED"):
+            _request_release(
+                service, model_name=name, version=version, release_type=release_type,
+                reason="reject superseded backtest", approval_id="approval-superseded",
+                rollback_target=version, monitoring_window="48h",
+                success_criteria=("low error",), fail_criteria=("drift",),
+                affected_modules=("ForecastOps",), expected_release_revision=0,
+            )
+        assert mutations == []
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize("release_type,alias", [
+    (ReleaseType.FULL, ModelAlias.PRODUCTION),
+    (ReleaseType.CANARY, ModelAlias.CANARY),
+])
+def test_receipt_registration_waits_until_release_effects_complete(
+    tmp_path, monkeypatch, durable, entry, release_type, alias
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        original = repo.get_backtest_receipt(name, version)
+        revision = repo.get_release_revision(name)
+        governance = service._release_governance_metadata
+        set_alias = service.registry.set_alias
+        writer_started = Event()
+        writer_finished = Event()
+        receipt_id = "failed-during-release-effects"
+        jobs = []
+
+        def register():
+            writer_started.set()
+            try:
+                return _submit_backtest_via_entry(
+                    service, entry=entry, model_name=name, model_version=version,
+                    dataset_snapshot_id=candidate.dataset_snapshot_id,
+                    code_version=candidate.git_sha, decision_policy=policy,
+                    horizon_metrics={4: {"mae": math.nan}}, receipt_id=receipt_id,
+                )
+            finally:
+                writer_finished.set()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def checked_governance(**kwargs):
+                metadata = governance(**kwargs)
+                jobs.append(pool.submit(register))
+                assert writer_started.wait(timeout=5)
+                # Bounded wait gives the other thread a chance to complete if
+                # registration is not protected (the in-memory backend too).
+                assert not writer_finished.wait(timeout=0.1)
+                return metadata
+
+            def checked_alias(**kwargs):
+                assert not writer_finished.is_set()
+                assert repo.get_backtest_receipt(name, version).receipt_id == original.receipt_id
+                assert audit_log.list_events(correlation_id=receipt_id) == []
+                return set_alias(**kwargs)
+
+            monkeypatch.setattr(service, "_release_governance_metadata", checked_governance)
+            monkeypatch.setattr(service.registry, "set_alias", checked_alias)
+            decision = _request_release(
+                service, model_name=name, version=version, release_type=release_type,
+                reason="serialize backtest registration", approval_id="approval-locked",
+                rollback_target=version, monitoring_window="48h",
+                success_criteria=("low error",), fail_criteria=("drift",),
+            )
+            failed = jobs[0].result(timeout=10)  # Release and writer must both finish.
+
+        assert failed.status is ValidationStatus.FAILED
+        assert decision.backtest_receipt_id == original.receipt_id
+        assert repo.get_alias(name, alias).version == version
+        config = repo.get_model_version(name, version).monitoring_config
+        assert config["backtest_receipt_id"] == original.receipt_id
+        assert config["backtest_status"] == "PASSED"
+        assert repo.get_backtest_receipt(name, version).receipt_id == failed.receipt_id
+        assert audit_log.list_events(correlation_id=receipt_id)[0].outcome == "failed"
+        assert repo.get_release_revision(name) == revision + 1
+        saga = repo.get_release_saga(decision.release_id)
+        assert saga.state is ReleaseSagaState.COMPLETED
+        assert repo.get_release_decision(decision.release_id) == decision
+        replay = _request_release(
+            service, model_name=name, version=version, release_type=release_type,
+            reason="serialize backtest registration", approval_id="approval-locked",
+            rollback_target=version, monitoring_window="48h",
+            success_criteria=("low error",), fail_criteria=("drift",),
+            expected_release_revision=revision,
+        )
+        assert replay == decision  # Existing committed replay is not a new release.
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            _request_release(
+                service, model_name=name, version=version, release_type=release_type,
+                reason="new release must see failure", approval_id="approval-after-locked",
+                rollback_target=version, monitoring_window="48h",
+                success_criteria=("low error",), fail_criteria=("drift",),
+            )
     finally:
         if engine is not None:
             engine.close()

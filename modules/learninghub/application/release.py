@@ -469,20 +469,23 @@ class LearningHubService:
             raise LearningHubError("backtest receipt requires decision_policy_version_id")
 
         receipt = enforce_backtest_receipt_horizon_rules(receipt)
-        audit_event = self.audit_log.record(
-            AuditEvent(
-                event_type="learninghub.backtest_receipt.v1",
-                actor=receipt.requested_by,
-                action="register_backtest_receipt",
-                resource=f"model/{receipt.model_name}:{receipt.model_version}",
-                outcome=receipt.status.value.lower(),
-                correlation_id=receipt.receipt_id,
-                metadata=receipt.to_dict(),
+        # Share the model writer key with release execution, including audit:
+        # a completed registration must never slip between the gate and aliases.
+        with self.repository.release_recovery_guard(receipt.model_name):
+            audit_event = self.audit_log.record(
+                AuditEvent(
+                    event_type="learninghub.backtest_receipt.v1",
+                    actor=receipt.requested_by,
+                    action="register_backtest_receipt",
+                    resource=f"model/{receipt.model_name}:{receipt.model_version}",
+                    outcome=receipt.status.value.lower(),
+                    correlation_id=receipt.receipt_id,
+                    metadata=receipt.to_dict(),
+                )
             )
-        )
-        persisted = replace(receipt, audit_event_id=audit_event.event_id)
-        saved = self.repository.save_backtest_receipt(persisted)
-        return replace(saved)
+            persisted = replace(receipt, audit_event_id=audit_event.event_id)
+            saved = self.repository.save_backtest_receipt(persisted)
+            return replace(saved)
 
     def evaluate_backtest(
         self,
@@ -847,6 +850,23 @@ class LearningHubService:
         self,
         saga: ModelReleaseSaga,
     ) -> ModelReleaseDecision:
+        failure = None
+        # Use the existing writer key, not release_guard: the intent already
+        # reserved its revision. Keep the final evidence check and all effects
+        # under this key so registration and recovery cannot interleave.
+        with self.repository.release_recovery_guard(saga.model_name):
+            try:
+                return self._execute_guarded_release_saga(saga)
+            except LearningHubError as exc:
+                # Commit the durable compensation before surfacing rejection.
+                # Raising inside the durable guard would roll it back.
+                failure = exc
+        raise failure
+
+    def _execute_guarded_release_saga(
+        self,
+        saga: ModelReleaseSaga,
+    ) -> ModelReleaseDecision:
         command = saga.command
         release_type = ReleaseType(command["release_type"])
         model_name = saga.model_name
@@ -861,6 +881,7 @@ class LearningHubService:
             if release_type is ReleaseType.ROLLBACK and rollback_target
             else None
         )
+        effects_started = False
         try:
             # Claiming the attempt is itself a fenced write: a worker that was
             # taken over between reserving the revision and starting execution
@@ -874,6 +895,7 @@ class LearningHubService:
                 saga=saga,
                 command=command,
             )
+            effects_started = True
             if release_type is ReleaseType.FULL:
                 alias_mutations: list[tuple[ModelAlias, str | None]] = []
                 current_production = self.repository.get_alias(
@@ -1048,7 +1070,9 @@ class LearningHubService:
             ) from exc
         except Exception as exc:
             try:
-                compensated = self._compensate_release_saga(saga, failure=exc)
+                compensated = self._compensate_release_saga(
+                    saga, failure=exc, restore_state=effects_started
+                )
             except LearningHubReleaseFenced as fenced:
                 raise LearningHubConflictError(
                     f"release {saga.release_id} was fenced by a recovery owner "
@@ -1126,7 +1150,27 @@ class LearningHubService:
             "validation_run_id": model_card.validation_run_id,
             "validation_status": validation_run.status.value,
         }
-        backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
+        if ReleaseType(command["release_type"]) in {ReleaseType.FULL, ReleaseType.CANARY}:
+            model_version = self._require_model_version(model_name, version)
+            backtest_receipt = self._assert_backtest_gate(
+                model_version=model_version,
+                model_card=model_card,
+                validation_run=validation_run,
+                release_type=ReleaseType(command["release_type"]),
+            )
+            decision = command["decision"]
+            if (
+                decision.model_name != model_name
+                or decision.to_version != version
+                or decision.dataset_snapshot_id != model_version.dataset_snapshot_id
+                or decision.backtest_receipt_id != backtest_receipt.receipt_id
+            ):
+                raise LearningHubError(
+                    "backtest receipt bound to release decision was superseded or does not match target"
+                )
+        else:
+            # SHADOW and ROLLBACK retain their existing admission semantics.
+            backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
         if backtest_receipt is not None:
             metadata["backtest_receipt_id"] = backtest_receipt.receipt_id
             metadata["backtest_status"] = backtest_receipt.status.value
@@ -1272,6 +1316,7 @@ class LearningHubService:
         saga: ModelReleaseSaga,
         *,
         failure: BaseException,
+        restore_state: bool = True,
     ) -> ModelReleaseSaga:
         compensation_errors: list[str] = []
         saga = self._save_saga(
@@ -1297,7 +1342,7 @@ class LearningHubService:
                 compensation_errors.append(
                     f"alias-reconciliation={type(exc).__name__}: {exc}"
                 )
-        else:
+        elif restore_state:
             compensation_errors.extend(
                 self._restore_release_state(
                     model_name=saga.model_name,
@@ -2256,7 +2301,7 @@ class LearningHubService:
         model_card: ModelCard,
         validation_run: ValidationRun,
         release_type: ReleaseType,
-    ) -> None:
+    ) -> BacktestReceipt:
         """Enforce versioned backtest release gate for production release admission.
 
         FULL and CANARY releases fail closed if a backtest receipt is missing,
@@ -2316,6 +2361,7 @@ class LearningHubService:
                 f"stale backtest receipt: decision policy {receipt.decision_policy_version_id!r} "
                 f"does not match validation run decision policy {validation_run.decision_policy_version_id!r}"
             )
+        return receipt
 
     @staticmethod
     def _assert_release_authority(
