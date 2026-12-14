@@ -29,13 +29,16 @@ def compute_population_aggregate_digest(
     mature_population_digest: str | None,
     mature_label_count: int,
     matched_prediction_count: int,
-    realized_revenue_sum: float,
-    matched_mean_y: float,
-    unmatched_mean_y: float,
+    realized_revenue_sum: float | Fraction,
+    matched_mean_y: float | Fraction,
+    unmatched_mean_y: float | Fraction,
 ) -> str:
     """Compute cryptographic hash binding mature/unmatched population aggregates to source records digest."""
     pop_dig = mature_population_digest or "UNAVAILABLE"
-    payload = f"{pop_dig}:{mature_label_count}:{matched_prediction_count}:{realized_revenue_sum:.2f}:{matched_mean_y:.2f}:{unmatched_mean_y:.2f}"
+    rev_sum_2d = _round_exact_decimal(realized_revenue_sum, 2)
+    matched_2d = _round_exact_decimal(matched_mean_y, 2)
+    unmatched_2d = _round_exact_decimal(unmatched_mean_y, 2)
+    payload = f"{pop_dig}:{mature_label_count}:{matched_prediction_count}:{rev_sum_2d:.2f}:{matched_2d:.2f}:{unmatched_2d:.2f}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -83,10 +86,47 @@ def _to_exact_decimal_fraction(val: Any) -> Fraction | None:
     return Fraction(Decimal(str(float(val))))
 
 
-def _compute_exact_mae_metrics(
-    pairs: Sequence[tuple[Any, Any]],
-) -> tuple[float | None, float, float, Fraction]:
-    """Compute (mae, mean_y, normalized_mae, exact_normalized_mae) preserving decimal precision."""
+def _round_exact_decimal(val: float | Fraction, ndigits: int) -> float:
+    """Round a float or exact Fraction using decimal representation rather than binary float noise."""
+    exact = _to_exact_decimal_fraction(val)
+    if exact is None:
+        return round(float(val), ndigits)
+    return float(round(exact, ndigits))
+
+
+def _sum_exact_decimal_values(values: Sequence[Any]) -> Fraction:
+    """Sum numeric values as exact decimal Fractions."""
+    total = Fraction(0)
+    for value in values:
+        exact = _to_exact_decimal_fraction(value)
+        if exact is not None:
+            total += exact
+    return total
+
+
+@dataclass(frozen=True)
+class _ExactMaeMetrics:
+    """Exact rational MAE metrics paired with float accessors for serialized summary fields."""
+
+    mae_exact: Fraction | None
+    mean_y_exact: Fraction
+    normalized_mae_exact: Fraction
+
+    @property
+    def mae(self) -> float | None:
+        return float(self.mae_exact) if self.mae_exact is not None else None
+
+    @property
+    def mean_y(self) -> float:
+        return float(self.mean_y_exact)
+
+    @property
+    def normalized_mae(self) -> float:
+        return float(self.normalized_mae_exact)
+
+
+def _compute_exact_mae_metrics(pairs: Sequence[tuple[Any, Any]]) -> _ExactMaeMetrics:
+    """Compute exact rational MAE, mean_y, and normalized_mae preserving decimal precision."""
     abs_error_sum = Fraction(0)
     y_true_sum = Fraction(0)
     count = 0
@@ -104,16 +144,20 @@ def _compute_exact_mae_metrics(
         y_true_sum += y_true_exact
         count += 1
     if count == 0:
-        return (None, 0.0, 0.0, Fraction(0))
-    mae_float = float(abs_error_sum / count)
-    mean_y_float = float(y_true_sum / count)
+        return _ExactMaeMetrics(mae_exact=None, mean_y_exact=Fraction(0), normalized_mae_exact=Fraction(0))
+    mae_exact = abs_error_sum / count
+    mean_y_exact = y_true_sum / count
     if y_true_sum > 0:
         norm_exact = abs_error_sum / y_true_sum
     elif abs_error_sum == 0:
         norm_exact = Fraction(0)
     else:
         norm_exact = Fraction(999)
-    return (mae_float, mean_y_float, float(norm_exact), norm_exact)
+    return _ExactMaeMetrics(
+        mae_exact=mae_exact,
+        mean_y_exact=mean_y_exact,
+        normalized_mae_exact=norm_exact,
+    )
 
 
 def _is_strictly_eligible(r: dict[str, Any]) -> bool:
@@ -498,6 +542,10 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
     _m12_normalized_mae_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _m6_prediction_coverage_ratio_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _m12_prediction_coverage_ratio_exact: Fraction | None = field(default=None, repr=False, compare=False)
+    _matched_mean_y_exact: Fraction | None = field(default=None, repr=False, compare=False)
+    _unmatched_mean_y_exact: Fraction | None = field(default=None, repr=False, compare=False)
+    _realized_revenue_sum_exact: Fraction | None = field(default=None, repr=False, compare=False)
+    _mean_realized_revenue_exact: Fraction | None = field(default=None, repr=False, compare=False)
 
     @property
     def _effective_m6_prediction_coverage_ratio(self) -> float | Fraction | None:
@@ -625,19 +673,34 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
 
     def _serialized_metrics(self) -> dict[str, float]:
         """Return 4-decimal serialized coverage and MAE metrics shared across artifacts."""
+        eff_mae = self._effective_normalized_mae
         return {
             "m6_coverage_ratio": round(float(self.m6_coverage_ratio), 4),
             "m12_coverage_ratio": round(float(self.m12_coverage_ratio), 4),
             "prediction_coverage_ratio": round(float(self.prediction_coverage_ratio), 4),
             "interval_bounds_coverage_ratio": round(float(self.interval_bounds_coverage_ratio), 4),
-            "normalized_mae": round(float(self.normalized_mae), 4) if math.isfinite(self.normalized_mae) else 999.0,
+            "normalized_mae": _round_exact_decimal(eff_mae, 4) if _is_finite_float(eff_mae) else 999.0,
             "p80_coverage": round(float(self.p80_coverage), 4),
+        }
+
+    def _serialized_monetary_aggregates(self) -> dict[str, float]:
+        """Return 2-decimal exact monetary aggregates shared across summary, handback, and verifier."""
+        matched_mean = self._matched_mean_y_exact if self._matched_mean_y_exact is not None else self.matched_mean_y
+        unmatched_mean = self._unmatched_mean_y_exact if self._unmatched_mean_y_exact is not None else self.unmatched_mean_y
+        rev_sum = self._realized_revenue_sum_exact if self._realized_revenue_sum_exact is not None else self.realized_revenue_sum
+        mean_rev = self._mean_realized_revenue_exact if self._mean_realized_revenue_exact is not None else self.mean_realized_revenue
+        return {
+            "matched_mean_y": _round_exact_decimal(matched_mean, 2),
+            "unmatched_mean_y": _round_exact_decimal(unmatched_mean, 2),
+            "realized_revenue_sum": _round_exact_decimal(rev_sum, 2),
+            "mean_realized_revenue": _round_exact_decimal(mean_rev, 2),
         }
 
     @property
     def handback_payload(self) -> dict[str, Any]:
         missing_labels = max(0, self.activation_threshold - self.mature_label_count)
         metrics = self._serialized_metrics()
+        monetary = self._serialized_monetary_aggregates()
         reasons = []
 
         if self.is_gate2_passed:
@@ -694,10 +757,10 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             "m12_mature_count": self.m12_mature_count,
             "interval_bounds_count": self.interval_bounds_count,
             "in_p80_count": self.in_p80_count,
-            "matched_mean_y": round(self.matched_mean_y, 2),
-            "unmatched_mean_y": round(self.unmatched_mean_y, 2),
-            "realized_revenue_sum": round(self.realized_revenue_sum, 2),
-            "mean_realized_revenue": round(self.mean_realized_revenue, 2),
+            "matched_mean_y": monetary["matched_mean_y"],
+            "unmatched_mean_y": monetary["unmatched_mean_y"],
+            "realized_revenue_sum": monetary["realized_revenue_sum"],
+            "mean_realized_revenue": monetary["mean_realized_revenue"],
             "mature_population_digest": self.mature_population_digest,
             "population_aggregate_digest": self.population_aggregate_digest,
             "activation_threshold": self.activation_threshold,
@@ -787,6 +850,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
 
     def to_dict(self) -> dict[str, Any]:
         metrics = self._serialized_metrics()
+        monetary = self._serialized_monetary_aggregates()
         is_governed_active = self.is_gate2_passed and self.is_lineage_governed
         res = {
             "provenance": self.provenance,
@@ -801,10 +865,10 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             "matched_prediction_count": self.matched_prediction_count,
             "interval_bounds_count": self.interval_bounds_count,
             "in_p80_count": self.in_p80_count,
-            "matched_mean_y": round(self.matched_mean_y, 2),
-            "unmatched_mean_y": round(self.unmatched_mean_y, 2),
-            "realized_revenue_sum": round(self.realized_revenue_sum, 2),
-            "mean_realized_revenue": round(self.mean_realized_revenue, 2),
+            "matched_mean_y": monetary["matched_mean_y"],
+            "unmatched_mean_y": monetary["unmatched_mean_y"],
+            "realized_revenue_sum": monetary["realized_revenue_sum"],
+            "mean_realized_revenue": monetary["mean_realized_revenue"],
             "mature_population_digest": self.mature_population_digest,
             "population_aggregate_digest": self.population_aggregate_digest,
             "prediction_coverage_ratio": metrics["prediction_coverage_ratio"],
@@ -1022,7 +1086,9 @@ def evaluate_sitescore_opening_outcome_benchmark(
         Fraction(m6_matched_count, m6_mature) if m6_mature > 0 else Fraction(0)
     )
     m6_prediction_coverage_ratio = float(m6_prediction_coverage_ratio_exact)
-    m6_mae, _, m6_normalized_mae, m6_normalized_mae_exact = _compute_exact_mae_metrics(m6_pairs)
+    m6_metrics = _compute_exact_mae_metrics(m6_pairs)
+    m6_normalized_mae = m6_metrics.normalized_mae
+    m6_normalized_mae_exact = m6_metrics.normalized_mae_exact
 
     m12_mature_records = [r for r in mature_records if has_explicit_m12_outcome(r)]
     m12_mature = len(m12_mature_records)
@@ -1040,7 +1106,9 @@ def evaluate_sitescore_opening_outcome_benchmark(
         Fraction(m12_matched_count, m12_mature) if m12_mature > 0 else Fraction(0)
     )
     m12_prediction_coverage_ratio = float(m12_prediction_coverage_ratio_exact)
-    m12_mae, _, m12_normalized_mae, m12_normalized_mae_exact = _compute_exact_mae_metrics(m12_pairs)
+    m12_metrics = _compute_exact_mae_metrics(m12_pairs)
+    m12_normalized_mae = m12_metrics.normalized_mae
+    m12_normalized_mae_exact = m12_metrics.normalized_mae_exact
 
     m6_coverage_ratio = (m6_mature / mature_label_count) if mature_label_count > 0 else 0.0
     m12_coverage_ratio = (m12_mature / mature_label_count) if mature_label_count > 0 else 0.0
@@ -1077,39 +1145,53 @@ def evaluate_sitescore_opening_outcome_benchmark(
                     in_p80_count += 1
 
     # B2 fix: Compute mean_y and MAE over the exact same matched population!
-    mae_opt, matched_mean_y, normalized_mae, normalized_mae_exact = _compute_exact_mae_metrics(matched_90d_pairs)
+    matched_90d_metrics = _compute_exact_mae_metrics(matched_90d_pairs)
+    matched_mean_y_exact = matched_90d_metrics.mean_y_exact
+    matched_mean_y = matched_90d_metrics.mean_y
+    normalized_mae = matched_90d_metrics.normalized_mae
+    normalized_mae_exact = matched_90d_metrics.normalized_mae_exact
 
     # B1 fix: Compute mean_y for unmatched mature population and reconcile overall realized_revenue_sum
     unmatched_records = [r for r in mature_records if not _is_finite_float(r.get("predicted_revenue"))]
     unmatched_count = len(unmatched_records)
     if unmatched_count > 0:
-        unmatched_mean_y = sum(float(r.get("realized_90d_net_revenue", 0)) for r in unmatched_records) / unmatched_count
+        unmatched_sum_exact = _sum_exact_decimal_values(
+            [r.get("realized_90d_net_revenue", 0) for r in unmatched_records]
+        )
+        unmatched_mean_y_exact = unmatched_sum_exact / unmatched_count
     else:
-        unmatched_mean_y = 0.0
+        unmatched_mean_y_exact = Fraction(0)
+    unmatched_mean_y = float(unmatched_mean_y_exact)
 
-    realized_revenue_sum = sum(float(r.get("realized_90d_net_revenue", 0)) for r in mature_records)
-    overall_mean_y = (realized_revenue_sum / mature_label_count) if mature_label_count > 0 else 0.0
+    realized_revenue_sum_exact = _sum_exact_decimal_values(
+        [r.get("realized_90d_net_revenue", 0) for r in mature_records]
+    )
+    realized_revenue_sum = float(realized_revenue_sum_exact)
+    overall_mean_y_exact = (
+        (realized_revenue_sum_exact / mature_label_count) if mature_label_count > 0 else Fraction(0)
+    )
+    overall_mean_y = float(overall_mean_y_exact)
 
     p80_coverage = (in_p80_count / mature_label_count) if mature_label_count > 0 else 0.0
     interval_bounds_coverage_ratio = (interval_bounds_count / mature_label_count) if mature_label_count > 0 else 0.0
 
     calibration_summary = {
-        "measured_90d_mae": round(mae_opt, 2) if mae_opt is not None else None,
-        "measured_m6_mae": round(m6_mae, 2) if m6_mae is not None else None,
-        "measured_m12_mae": round(m12_mae, 2) if m12_mae is not None else None,
+        "measured_90d_mae": _round_exact_decimal(matched_90d_metrics.mae_exact, 2) if matched_90d_metrics.mae_exact is not None else None,
+        "measured_m6_mae": _round_exact_decimal(m6_metrics.mae_exact, 2) if m6_metrics.mae_exact is not None else None,
+        "measured_m12_mae": _round_exact_decimal(m12_metrics.mae_exact, 2) if m12_metrics.mae_exact is not None else None,
         "matched_prediction_count": matched_prediction_count,
         "m6_matched_prediction_count": m6_matched_count,
         "m12_matched_prediction_count": m12_matched_count,
         "m6_prediction_coverage_ratio": round(m6_prediction_coverage_ratio, 4),
         "m12_prediction_coverage_ratio": round(m12_prediction_coverage_ratio, 4),
-        "m6_normalized_mae": round(m6_normalized_mae, 4) if _is_finite_float(m6_normalized_mae) else 999.0,
-        "m12_normalized_mae": round(m12_normalized_mae, 4) if _is_finite_float(m12_normalized_mae) else 999.0,
-        "matched_mean_realized_revenue": round(matched_mean_y, 2),
-        "unmatched_mean_realized_revenue": round(unmatched_mean_y, 2),
+        "m6_normalized_mae": _round_exact_decimal(m6_normalized_mae_exact, 4) if _is_finite_float(m6_normalized_mae_exact) else 999.0,
+        "m12_normalized_mae": _round_exact_decimal(m12_normalized_mae_exact, 4) if _is_finite_float(m12_normalized_mae_exact) else 999.0,
+        "matched_mean_realized_revenue": _round_exact_decimal(matched_mean_y_exact, 2),
+        "unmatched_mean_realized_revenue": _round_exact_decimal(unmatched_mean_y_exact, 2),
         "prediction_coverage_ratio": round(prediction_coverage_ratio, 4),
         "interval_bounds_coverage_ratio": round(interval_bounds_coverage_ratio, 4),
         "p80_coverage_ratio": round(p80_coverage, 4),
-        "mean_realized_revenue": round(overall_mean_y, 2),
+        "mean_realized_revenue": _round_exact_decimal(overall_mean_y_exact, 2),
     }
 
     segments: dict[str, list[dict[str, Any]]] = {}
@@ -1121,16 +1203,16 @@ def evaluate_sitescore_opening_outcome_benchmark(
     for fmt, seg_records in sorted(segments.items()):
         seg_count = len(seg_records)
         seg_pred_records = [r for r in seg_records if _is_finite_float(r.get("predicted_revenue"))]
-        if seg_pred_records:
-            seg_mae = sum(abs(float(r.get("realized_90d_net_revenue", 0)) - float(r["predicted_revenue"])) for r in seg_pred_records) / len(seg_pred_records)
-        else:
-            seg_mae = 0.0
+        seg_mae_metrics = _compute_exact_mae_metrics(
+            [(r.get("realized_90d_net_revenue", 0), r["predicted_revenue"]) for r in seg_pred_records]
+        )
+        seg_mae = _round_exact_decimal(seg_mae_metrics.mae_exact, 2) if seg_mae_metrics.mae_exact is not None else 0.0
         segment_metrics.append({
             "segment_name": "target_format_code",
             "segment_value": fmt,
             "record_count": seg_count,
             "metrics": {
-                "mae": round(seg_mae, 2),
+                "mae": seg_mae,
                 "m6_coverage": round(sum(1 for r in seg_records if has_explicit_m6_outcome(r)) / seg_count, 4),
                 "m12_coverage": round(sum(1 for r in seg_records if has_explicit_m12_outcome(r)) / seg_count, 4),
                 "prediction_coverage": round(len(seg_pred_records) / seg_count, 4),
@@ -1149,9 +1231,9 @@ def evaluate_sitescore_opening_outcome_benchmark(
             mature_population_digest,
             mature_label_count,
             matched_prediction_count,
-            realized_revenue_sum,
-            matched_mean_y,
-            unmatched_mean_y,
+            realized_revenue_sum_exact,
+            matched_mean_y_exact,
+            unmatched_mean_y_exact,
         )
     else:
         mature_population_digest = "UNAVAILABLE"
@@ -1200,6 +1282,10 @@ def evaluate_sitescore_opening_outcome_benchmark(
         _m12_normalized_mae_exact=m12_normalized_mae_exact,
         _m6_prediction_coverage_ratio_exact=m6_prediction_coverage_ratio_exact,
         _m12_prediction_coverage_ratio_exact=m12_prediction_coverage_ratio_exact,
+        _matched_mean_y_exact=matched_mean_y_exact,
+        _unmatched_mean_y_exact=unmatched_mean_y_exact,
+        _realized_revenue_sum_exact=realized_revenue_sum_exact,
+        _mean_realized_revenue_exact=overall_mean_y_exact,
     )
 
 
@@ -1777,10 +1863,11 @@ def verify_sitescore_gate2_receipt(
             if p80_cnt != exp_bench.in_p80_count:
                 errors.append(f"summary.in_p80_count ({p80_cnt}) drifts from authoritative dataset manifest ({exp_bench.in_p80_count})")
 
-            exp_matched_mean_y = round(exp_bench.matched_mean_y, 2)
-            exp_unmatched_mean_y = round(exp_bench.unmatched_mean_y, 2)
-            exp_rev_sum = round(exp_bench.realized_revenue_sum, 2)
-            exp_mean_rev = round(exp_bench.mean_realized_revenue, 2)
+            exp_monetary = exp_bench._serialized_monetary_aggregates()
+            exp_matched_mean_y = exp_monetary["matched_mean_y"]
+            exp_unmatched_mean_y = exp_monetary["unmatched_mean_y"]
+            exp_rev_sum = exp_monetary["realized_revenue_sum"]
+            exp_mean_rev = exp_monetary["mean_realized_revenue"]
 
             if sum_matched_mean_y is not None and sum_matched_mean_y != exp_matched_mean_y:
                 errors.append(f"summary.matched_mean_y ({sum_matched_mean_y}) drifts from authoritative dataset manifest ({exp_matched_mean_y})")
@@ -1791,12 +1878,13 @@ def verify_sitescore_gate2_receipt(
             if sum_mean_rev is not None and sum_mean_rev != exp_mean_rev:
                 errors.append(f"summary.mean_realized_revenue ({sum_mean_rev}) drifts from authoritative dataset manifest ({exp_mean_rev})")
 
-            exp_m6_cov = round(exp_bench.m6_coverage_ratio, 4)
-            exp_m12_cov = round(exp_bench.m12_coverage_ratio, 4)
-            exp_pred_cov = round(exp_bench.prediction_coverage_ratio, 4)
-            exp_bounds_cov = round(exp_bench.interval_bounds_coverage_ratio, 4)
-            exp_norm_mae = round(exp_bench.normalized_mae, 4) if math.isfinite(exp_bench.normalized_mae) else 999.0
-            exp_p80_cov = round(exp_bench.p80_coverage, 4)
+            exp_metrics = exp_bench._serialized_metrics()
+            exp_m6_cov = exp_metrics["m6_coverage_ratio"]
+            exp_m12_cov = exp_metrics["m12_coverage_ratio"]
+            exp_pred_cov = exp_metrics["prediction_coverage_ratio"]
+            exp_bounds_cov = exp_metrics["interval_bounds_coverage_ratio"]
+            exp_norm_mae = exp_metrics["normalized_mae"]
+            exp_p80_cov = exp_metrics["p80_coverage"]
 
             if m6_cov is not None and m6_cov != exp_m6_cov:
                 errors.append(f"summary.m6_coverage_ratio ({m6_cov}) drifts from authoritative dataset manifest ({exp_m6_cov})")
@@ -1843,8 +1931,9 @@ def verify_sitescore_gate2_receipt(
         sum_matched_mean_y = _check_strict_float(summary.get("matched_mean_y"), "benchmark_summary.matched_mean_y")
         hb_matched_mean_y = _check_strict_float(handback.get("matched_mean_y"), "handback.matched_mean_y")
         if hb_matched_mean_y is not None and sum_matched_mean_y is not None:
-            if hb_matched_mean_y != round(sum_matched_mean_y, 2):
-                errors.append(f"handback.matched_mean_y ({hb_matched_mean_y}) drifts from summary.matched_mean_y ({round(sum_matched_mean_y, 2)})")
+            exp_hb_matched = _round_exact_decimal(sum_matched_mean_y, 2)
+            if hb_matched_mean_y != exp_hb_matched:
+                errors.append(f"handback.matched_mean_y ({hb_matched_mean_y}) drifts from summary.matched_mean_y ({exp_hb_matched})")
         if match_cnt == 0 and sum_matched_mean_y is not None and sum_matched_mean_y != 0.0:
             errors.append(f"matched_mean_y must be 0.0 when matched_prediction_count is 0 (got {sum_matched_mean_y})")
 
@@ -1853,8 +1942,9 @@ def verify_sitescore_gate2_receipt(
         hb_unmatched_raw = handback.get("unmatched_mean_y")
         hb_unmatched_mean_y = _check_strict_float(hb_unmatched_raw, "handback.unmatched_mean_y") if hb_unmatched_raw is not None else None
         if hb_unmatched_mean_y is not None and sum_unmatched_mean_y is not None:
-            if hb_unmatched_mean_y != round(sum_unmatched_mean_y, 2):
-                errors.append(f"handback.unmatched_mean_y ({hb_unmatched_mean_y}) drifts from summary.unmatched_mean_y ({round(sum_unmatched_mean_y, 2)})")
+            exp_hb_unmatched = _round_exact_decimal(sum_unmatched_mean_y, 2)
+            if hb_unmatched_mean_y != exp_hb_unmatched:
+                errors.append(f"handback.unmatched_mean_y ({hb_unmatched_mean_y}) drifts from summary.unmatched_mean_y ({exp_hb_unmatched})")
         unmatched_cnt = (mat - match_cnt) if (mat is not None and match_cnt is not None) else 0
         if unmatched_cnt == 0 and sum_unmatched_mean_y is not None and sum_unmatched_mean_y != 0.0:
             errors.append(f"unmatched_mean_y must be 0.0 when unmatched record count is 0 (got {sum_unmatched_mean_y})")
@@ -1876,16 +1966,22 @@ def verify_sitescore_gate2_receipt(
                 errors.append(f"benchmark_summary.mean_realized_revenue must be 0.0 when mature_label_count is 0 (got {sum_mean_rev})")
         elif mat is not None and mat > 0:
             if sum_rev_sum is not None and sum_mean_rev is not None:
-                exp_mean_rev = round(sum_rev_sum / mat, 2)
+                rev_sum_exact = _to_exact_decimal_fraction(sum_rev_sum)
+                exp_mean_rev = _round_exact_decimal(rev_sum_exact / mat, 2) if rev_sum_exact is not None else round(sum_rev_sum / mat, 2)
                 if sum_mean_rev != exp_mean_rev:
                     errors.append(f"benchmark_summary.mean_realized_revenue ({sum_mean_rev}) drifts from expected mean ({exp_mean_rev}) derived from realized_revenue_sum ({sum_rev_sum}) and mature_label_count ({mat})")
             if sum_matched_mean_y is not None and sum_unmatched_mean_y is not None and match_cnt is not None and sum_rev_sum is not None:
-                exp_rev_sum = round(sum_matched_mean_y * match_cnt + sum_unmatched_mean_y * (mat - match_cnt), 2)
-                if abs(sum_rev_sum - exp_rev_sum) > 0.05:
-                    errors.append(f"benchmark_summary.realized_revenue_sum ({sum_rev_sum}) drifts from expected sum ({exp_rev_sum}) derived from matched and unmatched population means")
+                m_exact = _to_exact_decimal_fraction(sum_matched_mean_y)
+                u_exact = _to_exact_decimal_fraction(sum_unmatched_mean_y)
+                r_exact = _to_exact_decimal_fraction(sum_rev_sum)
+                if m_exact is not None and u_exact is not None and r_exact is not None:
+                    exp_rev_sum_exact = round(m_exact * match_cnt + u_exact * (mat - match_cnt), 2)
+                    if abs(r_exact - exp_rev_sum_exact) > Fraction(5, 100):
+                        errors.append(f"benchmark_summary.realized_revenue_sum ({sum_rev_sum}) drifts from expected sum ({float(exp_rev_sum_exact)}) derived from matched and unmatched population means")
             if match_cnt == mat and sum_matched_mean_y is not None and sum_mean_rev is not None:
-                if sum_mean_rev != round(sum_matched_mean_y, 2):
-                    errors.append(f"benchmark_summary.mean_realized_revenue ({sum_mean_rev}) drifts from matched_mean_realized_revenue ({round(sum_matched_mean_y, 2)}) when all mature records are matched")
+                exp_matched_mean = _round_exact_decimal(sum_matched_mean_y, 2)
+                if sum_mean_rev != exp_matched_mean:
+                    errors.append(f"benchmark_summary.mean_realized_revenue ({sum_mean_rev}) drifts from matched_mean_realized_revenue ({exp_matched_mean}) when all mature records are matched")
 
         # B1: Check model card digest and governed-disabled semantics if model_card_artifact is present
         art_hashes = receipt.get("artifact_hashes")
@@ -2311,8 +2407,10 @@ def verify_sitescore_gate2_receipt(
                     errors.append(f"Forbidden or unsupported synthetic horizon calibration field in {location_name}: {k!r}")
                 elif k == "unmatched_mean_realized_revenue":
                     flt = _check_strict_float(v, f"{location_name}.{k}")
-                    if flt is not None and sum_unmatched_mean_y is not None and flt != round(sum_unmatched_mean_y, 2):
-                        errors.append(f"{location_name}.unmatched_mean_realized_revenue ({flt}) drifts from summary.unmatched_mean_y ({round(sum_unmatched_mean_y, 2)})")
+                    if flt is not None and sum_unmatched_mean_y is not None:
+                        exp_cal_unmatched = _round_exact_decimal(sum_unmatched_mean_y, 2)
+                        if flt != exp_cal_unmatched:
+                            errors.append(f"{location_name}.unmatched_mean_realized_revenue ({flt}) drifts from summary.unmatched_mean_y ({exp_cal_unmatched})")
                 elif k in ("measured_m6_mae", "measured_m12_mae"):
                     if v is not None:
                         flt = _check_strict_float(v, f"{location_name}.{k}")
@@ -2384,8 +2482,10 @@ def verify_sitescore_gate2_receipt(
                         errors.append(f"{location_name}.p80_coverage_ratio ({flt}) drifts from summary.p80_coverage ({p80_cov})")
                 elif k == "matched_mean_realized_revenue":
                     flt = _check_strict_float(v, f"{location_name}.{k}")
-                    if flt is not None and sum_matched_mean_y is not None and flt != round(sum_matched_mean_y, 2):
-                        errors.append(f"{location_name}.matched_mean_realized_revenue ({flt}) drifts from summary.matched_mean_y ({round(sum_matched_mean_y, 2)})")
+                    if flt is not None and sum_matched_mean_y is not None:
+                        exp_cal_matched = _round_exact_decimal(sum_matched_mean_y, 2)
+                        if flt != exp_cal_matched:
+                            errors.append(f"{location_name}.matched_mean_realized_revenue ({flt}) drifts from summary.matched_mean_y ({exp_cal_matched})")
                 elif k == "mean_realized_revenue":
                     flt = _check_strict_float(v, f"{location_name}.{k}")
                     if flt is not None:
@@ -2394,8 +2494,9 @@ def verify_sitescore_gate2_receipt(
                         if mat == 0 and flt != 0.0:
                             errors.append(f"{location_name}.mean_realized_revenue must be 0.0 when mature_label_count is 0 (got {flt})")
                         elif mat is not None and mat > 0 and match_cnt == mat and sum_matched_mean_y is not None:
-                            if flt != round(sum_matched_mean_y, 2):
-                                errors.append(f"{location_name}.mean_realized_revenue ({flt}) drifts from matched_mean_realized_revenue ({round(sum_matched_mean_y, 2)}) when all mature records are matched")
+                            exp_cal_mean = _round_exact_decimal(sum_matched_mean_y, 2)
+                            if flt != exp_cal_mean:
+                                errors.append(f"{location_name}.mean_realized_revenue ({flt}) drifts from matched_mean_realized_revenue ({exp_cal_mean}) when all mature records are matched")
 
         _check_calibration_summary(summary.get("calibration_summary"), "summary.calibration_summary")
         if handback.get("calibration_summary") is not None:

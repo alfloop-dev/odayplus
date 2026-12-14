@@ -3348,3 +3348,144 @@ def test_horizon_prediction_coverage_and_mae_align_across_evaluator_handback_and
     assert forged_d90_verif.is_valid is False
     assert forged_d90_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
     assert any("is_gate2_passed mismatch" in err for err in forged_d90_verif.errors)
+
+
+def test_monetary_aggregate_precision_and_receipt_roundtrip(monkeypatch):
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, 0, tzinfo=UTC))
+
+    # 1. Exact 6-record Reopen #6 reproducer via run_benchmark_from_inventory (mean 600.15 / 6 = 100.025 -> 100.02)
+    records = [
+        {
+            "store_id": str(i),
+            "is_training_eligible": True,
+            "store_age_days": 120 if i == 0 else 365,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": 100.15 if i == 5 else 100.00,
+            "realized_180d_net_revenue": 200.0,
+            "realized_365d_net_revenue": 300.0,
+            "predicted_revenue": 0.0,
+        }
+        for i in range(6)
+    ]
+    res = run_benchmark_from_inventory(records=records)
+    assert (res.mature_label_count, res.matched_prediction_count, res.m6_mature_count, res.m12_mature_count) == (6, 6, 5, 5)
+    assert res.matched_mean_y == 100.025
+    assert res.mean_realized_revenue == 100.025
+    assert res.realized_revenue_sum == 600.15
+
+    mc = build_sitescore_opening_outcome_model_card(res)
+    receipt = build_sitescore_gate2_receipt(res, model_card=mc)
+    receipt_rt = json.loads(json.dumps(receipt))
+    mc_rt = json.loads(json.dumps(mc.to_dict()))
+
+    summary_rt = receipt_rt["benchmark_summary"]
+    hb_rt = receipt_rt["handback"]
+    assert summary_rt["realized_revenue_sum"] == 600.15
+    assert hb_rt["realized_revenue_sum"] == 600.15
+    assert summary_rt["matched_mean_y"] == 100.02
+    assert summary_rt["mean_realized_revenue"] == 100.02
+    assert hb_rt["matched_mean_y"] == 100.02
+    assert hb_rt["mean_realized_revenue"] == 100.02
+    assert summary_rt["calibration_summary"]["matched_mean_realized_revenue"] == 100.02
+    assert summary_rt["calibration_summary"]["mean_realized_revenue"] == 100.02
+    assert summary_rt["calibration_summary"]["measured_90d_mae"] == 100.02
+    assert summary_rt["segment_metrics"][0]["metrics"]["mae"] == 100.02
+
+    verif = verify_sitescore_gate2_receipt(receipt_rt, model_card_artifact=mc_rt, dataset_manifest=records)
+    assert verif.is_valid is True, verif.errors
+    assert verif.reason_code == "RECEIPT_VALIDATED"
+
+    # Tampering mean_realized_revenue to 100.03 with recomputed hashes must still fail strictly
+    tampered_receipt = copy.deepcopy(receipt_rt)
+    tampered_mc = copy.deepcopy(mc_rt)
+    tampered_receipt["benchmark_summary"]["mean_realized_revenue"] = 100.03
+    tampered_receipt["handback"]["mean_realized_revenue"] = 100.03
+    tampered_receipt["benchmark_summary"]["handback_payload"]["mean_realized_revenue"] = 100.03
+    tampered_receipt["benchmark_summary"]["calibration_summary"]["mean_realized_revenue"] = 100.03
+    tampered_receipt["handback"]["handback_required"] = True
+    tampered_hb_hash = compute_handback_sha256(tampered_receipt["handback"])
+    tampered_mc["calibration_summary"]["mean_realized_revenue"] = 100.03
+    tampered_mc_hash = compute_model_card_sha256(tampered_mc)
+    tampered_receipt["artifact_hashes"]["handback_hash"] = tampered_hb_hash
+    tampered_receipt["artifact_hashes"]["model_card_hash"] = tampered_mc_hash
+    tampered_receipt["integrity"]["handback_hash"] = tampered_hb_hash
+    tampered_receipt["integrity"]["model_card_hash"] = tampered_mc_hash
+    tampered_receipt["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(tampered_receipt)
+    tampered_verif = verify_sitescore_gate2_receipt(
+        tampered_receipt, model_card_artifact=tampered_mc, dataset_manifest=records,
+    )
+    assert tampered_verif.is_valid is False
+    assert tampered_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+
+    # 2a. Mixed matched/unmatched half-cent rounding: 4 matched (mean 100.025 -> 100.02) + 4 unmatched (mean 200.025 -> 200.02)
+    mixed_records = [
+        {
+            "store_id": f"m-{i}",
+            "is_training_eligible": True,
+            "store_age_days": 365,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": 100.10 if i == 3 else 100.00,
+            "realized_180d_net_revenue": 200.0,
+            "realized_365d_net_revenue": 300.0,
+            "predicted_revenue": 0.0,
+        }
+        for i in range(4)
+    ] + [
+        {
+            "store_id": f"u-{i}",
+            "is_training_eligible": True,
+            "store_age_days": 365,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": 200.10 if i == 3 else 200.00,
+            "realized_180d_net_revenue": 200.0,
+            "realized_365d_net_revenue": 300.0,
+            "predicted_revenue": None,
+        }
+        for i in range(4)
+    ]
+    mixed_res = run_benchmark_from_inventory(records=mixed_records)
+    mixed_mc = build_sitescore_opening_outcome_model_card(mixed_res)
+    mixed_receipt = build_sitescore_gate2_receipt(mixed_res, model_card=mixed_mc)
+    mixed_receipt_rt = json.loads(json.dumps(mixed_receipt))
+    mixed_mc_rt = json.loads(json.dumps(mixed_mc.to_dict()))
+    assert mixed_receipt_rt["benchmark_summary"]["matched_mean_y"] == 100.02
+    assert mixed_receipt_rt["benchmark_summary"]["unmatched_mean_y"] == 200.02
+    assert mixed_receipt_rt["benchmark_summary"]["realized_revenue_sum"] == 1200.20
+    assert mixed_receipt_rt["benchmark_summary"]["mean_realized_revenue"] == 150.02
+    mixed_verif = verify_sitescore_gate2_receipt(
+        mixed_receipt_rt, model_card_artifact=mixed_mc_rt, dataset_manifest=mixed_records,
+    )
+    assert mixed_verif.is_valid is True, mixed_verif.errors
+    assert mixed_verif.reason_code == "RECEIPT_VALIDATED"
+
+    # 2b. Exact 0.05 sum-recomputation boundary: 10 matched ([20.00]*9 + [20.25], sum=200.25, mean=20.025 -> 20.02, 20.02*10=200.20)
+    boundary_records = [
+        {
+            "store_id": f"b-{i}",
+            "is_training_eligible": True,
+            "store_age_days": 365,
+            "m6_days": 180,
+            "m12_days": 365,
+            "realized_90d_net_revenue": 20.25 if i == 9 else 20.00,
+            "realized_180d_net_revenue": 200.0,
+            "realized_365d_net_revenue": 300.0,
+            "predicted_revenue": 0.0,
+        }
+        for i in range(10)
+    ]
+    boundary_res = run_benchmark_from_inventory(records=boundary_records)
+    boundary_mc = build_sitescore_opening_outcome_model_card(boundary_res)
+    boundary_receipt = build_sitescore_gate2_receipt(boundary_res, model_card=boundary_mc)
+    boundary_receipt_rt = json.loads(json.dumps(boundary_receipt))
+    boundary_mc_rt = json.loads(json.dumps(boundary_mc.to_dict()))
+    assert boundary_receipt_rt["benchmark_summary"]["realized_revenue_sum"] == 200.25
+    assert boundary_receipt_rt["benchmark_summary"]["matched_mean_y"] == 20.02
+    assert boundary_receipt_rt["benchmark_summary"]["mean_realized_revenue"] == 20.02
+    boundary_verif = verify_sitescore_gate2_receipt(
+        boundary_receipt_rt, model_card_artifact=boundary_mc_rt, dataset_manifest=boundary_records,
+    )
+    assert boundary_verif.is_valid is True, boundary_verif.errors
+    assert boundary_verif.reason_code == "RECEIPT_VALIDATED"
