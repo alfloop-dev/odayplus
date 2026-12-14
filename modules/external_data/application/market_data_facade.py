@@ -16,7 +16,8 @@ Architectural Invariants:
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, NoReturn
 
 from modules.external_data.infrastructure.data_platform_client import (
@@ -30,6 +31,8 @@ from modules.external_data.infrastructure.data_platform_client import (
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
     select_matching_listing_observation,
+    select_matching_property_entity,
+    validate_property_entity_cutoffs,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -1144,6 +1147,7 @@ class MarketDataFacade:
         tenant_id: str | None = None,
         principal: Principal | None = None,
         waiver: TenantAccessWaiver | str | None = None,
+        max_as_of_cutoffs: Sequence[tuple[str, datetime]] | None = None,
     ) -> PropertyEntity:
         """Authorized read of a canonical real estate property entity."""
         effective_tenant_id = self._authorize_read(
@@ -1159,7 +1163,7 @@ class MarketDataFacade:
                 property_id=property_id,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "property_entity",
                 property_id,
                 doc,
@@ -1167,14 +1171,39 @@ class MarketDataFacade:
                 principal=principal,
                 waiver=waiver,
             )
-            for prop in doc.properties:
-                if prop.property_id == property_id:
-                    return prop
-
-            raise DataPlatformDocumentNotFoundError(
-                f"PropertyEntity not found for property_id={property_id}",
-                details={"property_id": property_id, "tenant_id": effective_tenant_id},
-            )
+            prop = select_matching_property_entity(doc.properties, property_id=property_id)
+            if prop is None:
+                raise DataPlatformDocumentNotFoundError(
+                    f"PropertyEntity not found for property_id={property_id}",
+                    details={"property_id": property_id, "tenant_id": effective_tenant_id},
+                )
+            if max_as_of_cutoffs:
+                violations: list[str] = []
+                validate_property_entity_cutoffs(
+                    prop,
+                    cutoffs=max_as_of_cutoffs,
+                    violations=violations,
+                    source_doc=doc,
+                )
+                if violations:
+                    raise DataPlatformValidationError(
+                        "PropertyEntity exceeds observation time cutoff",
+                        details={
+                            "contract_id": "emgi.property-observation.v1",
+                            "integrity_violations": violations,
+                        },
+                    )
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    "property_entity",
+                    property_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
+            return prop
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Property entity not found for property_id={property_id}: {err}",

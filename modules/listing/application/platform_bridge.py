@@ -37,7 +37,9 @@ from modules.external_data.application.market_data_facade import (
 )
 from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformValidationError,
+    extract_property_observation_cutoffs,
     select_matching_listing_observation,
+    select_matching_property_entity,
 )
 from modules.listing.domain.identity_graph import (
     IdentityGraph,
@@ -149,18 +151,14 @@ def _select_matching_property(
     target_prop_id: str | None,
     allow_singleton_fallback: bool = True,
 ) -> PropertyEntity | None:
-    if target_prop_id is not None:
-        matched = [prop for prop in properties if prop.property_id == target_prop_id]
-        if len(matched) > 1:
-            raise MarketDataValidationError(
-                "PropertyEntity target match is ambiguous",
-                details={
-                    "contract_id": "emgi.property-observation.v1",
-                    "integrity_violations": ["properties:ambiguous_target"],
-                },
-            )
-        return matched[0] if len(matched) == 1 else None
-    return properties[0] if allow_singleton_fallback and len(properties) == 1 else None
+    try:
+        return select_matching_property_entity(
+            properties,
+            property_id=target_prop_id,
+            allow_singleton_fallback=allow_singleton_fallback,
+        )
+    except DataPlatformValidationError as err:
+        raise MarketDataValidationError(str(err), details=err.details) from err
 
 
 def _select_matching_status_history(
@@ -308,11 +306,13 @@ class AssistedListingPlatformBridge:
             else (listing_obs.property_id if listing_obs else None)
         )
         if prop_entity is None and target_prop_id:
+            obs_cutoffs = extract_property_observation_cutoffs(obs_doc, listing_obs=listing_obs)
             try:
                 prop_entity = self._facade.get_property_entity(
                     target_prop_id,
                     tenant_id=tenant_id,
                     principal=principal,
+                    max_as_of_cutoffs=obs_cutoffs or None,
                 )
             except MarketDataNotFoundError:
                 pass

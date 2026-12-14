@@ -82,7 +82,14 @@ def _payload_is_in_tenant_scope(
     if payload is None:
         return False
     payload_tenant = payload.get("tenant_id")
-    return payload_tenant is not None and str(payload_tenant).strip() == tenant_id
+    if payload_tenant is not None and str(payload_tenant).strip() == tenant_id:
+        return True
+    meta = payload.get("metadata")
+    if isinstance(meta, Mapping):
+        meta_tenant = meta.get("tenant_id")
+        if meta_tenant is not None and str(meta_tenant).strip() == tenant_id:
+            return True
+    return False
 
 
 def _product_read_params(
@@ -587,6 +594,7 @@ class DataPlatformMarketIntelligenceRepository:
                     "emgi.data-gap.v1", raw, model_name="DataGapDocument"
                 )
                 doc = DataGapDocument.from_dict(raw)
+                self._facade.client.validate_data_gap_document(doc)
                 gaps = list(doc.gaps)
             except DataPlatformValidationError as err:
                 raise MarketIntelligenceValidationError(str(err), details=err.details) from err
@@ -615,7 +623,9 @@ class DataPlatformMarketIntelligenceRepository:
                     self._facade.client.validate_product_version_envelope(
                         "emgi.data-gap.v1", rec, model_name="DataGap", schema_model="DataGap"
                     )
-                    gaps.append(DataGap.from_dict(rec))
+                    gap = DataGap.from_dict(rec)
+                    self._facade.client.validate_data_gap(gap)
+                    gaps.append(gap)
                 except DataPlatformValidationError as err:
                     raise MarketIntelligenceValidationError(str(err), details=err.details) from err
                 except DataPlatformIntegrityError as err:
