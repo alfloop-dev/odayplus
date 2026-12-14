@@ -1170,6 +1170,12 @@ def test_sitescore_1899_and_forecast_specs_share_opening_and_identity_rules_with
     assert comparison["forced_pairing_forbidden"] is True
     assert comparison["mappable_count"] == 0
     assert comparison["mappable_stores"] == []
+    assert len(comparison["left"]["store_inventory"]) == 10
+    assert len(comparison["right"]["store_inventory"]) == 360
+    assert all(
+        row.get("source_store_id") and row.get("store_id")
+        for row in comparison["right"]["store_inventory"]
+    )
     assert "DIFFERENT_TENANT_IDENTITY" in comparison["non_mappable_reasons"]
     assert "NO_SHARED_OPENING_SNAPSHOT" in comparison["non_mappable_reasons"]
 
@@ -1181,3 +1187,60 @@ def test_sitescore_1899_and_forecast_specs_share_opening_and_identity_rules_with
             readback.expected_store_source_ids(sitescore_spec.merchant_source_id, 2),
             allow_forced_pairing=True,
         )
+
+
+def test_simulated_opening_validation_delegates_to_canonical_store_opening_rules() -> None:
+    readback = _load_readback_module()
+    sitescore_spec = readback.sitescore_1899_simulated_spec()
+    sitescore_tenant = sitescore_spec.tenant_id
+    place_ids = readback.expected_store_source_ids(MERCHANT_SITESCORE, 2)
+    base_records = [
+        _opening_record(
+            tenant_id=sitescore_tenant,
+            store_id=store_id_for_place(pid),
+            opened_on="2026-03-10",
+        )
+        for pid in place_ids
+    ]
+
+    # Empty batch and duplicate store_id fail closed.
+    with pytest.raises(readback.SimulatedDataValidationError, match="INVALID_OPENING_RECORD"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [])
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_OPENING_STORE"):
+        readback.validate_simulated_opening_records(
+            MERCHANT_SITESCORE, [base_records[0], dict(base_records[0])]
+        )
+
+    # Missing opened_on, invalid date, inferred_from_created_at=True, timestamp copy, and unapproved source
+    # must all fail via apps.data_platform.store_opening.validate_store_opening_record.
+    missing_opened = {k: v for k, v in base_records[0].items() if k != "opened_on"}
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Missing authoritative opened_on date"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [missing_opened])
+
+    invalid_opened = {**base_records[0], "opened_on": "not-a-date"}
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Invalid ISO opening date"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [invalid_opened])
+
+    inferred = {**base_records[0], "inferred_from_created_at": True}
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="never be inferred"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [inferred])
+
+    timestamp_copy = {
+        **base_records[0],
+        "opened_on": "2026-03-10T00:00:00Z",
+        "created_at": "2026-03-10T00:00:00Z",
+    }
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="matches raw created_at"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [timestamp_copy])
+
+    unapproved_source = {**base_records[0], "source_id": "simulated_dev_seed"}
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Unapproved source identity"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [unapproved_source])
+
+    conflicting_snapshots = [
+        {**base_records[0], "snapshot_id": str(uuid.uuid4())},
+        {**base_records[1], "snapshot_id": str(uuid.uuid4())},
+    ]
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Conflicting snapshot_id"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, conflicting_snapshots)

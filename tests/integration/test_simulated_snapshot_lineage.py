@@ -271,6 +271,62 @@ def test_forecast_10_vs_sitescore_360_store_population_comparison_forbids_forced
         "DIFFERENT_AS_OF_AND_GENERATION_LAYOUT",
         "NO_SHARED_OPENING_SNAPSHOT",
     }
+    assert len(comparison["left"]["store_inventory"]) == 10
+    assert len(comparison["right"]["store_inventory"]) == 360
+    assert all(
+        row.get("source_store_id") and row.get("store_id")
+        for row in comparison["left"]["store_inventory"]
+    )
+    assert all(
+        row.get("source_store_id") and row.get("store_id")
+        for row in comparison["right"]["store_inventory"]
+    )
+    assert comparison["left"]["store_inventory_sha256"]
+    assert comparison["right"]["store_inventory_sha256"]
+    assert comparison["comparison_sha256"]
+
+    # Swapping all 360 right-side disjoint IDs or changing mappable count must change manifest_version_sha256.
+    docs_2 = _build_fixture_documents(store_count=2, as_of=forecast_spec.as_of, seed=forecast_spec.seed)
+    forecast_2_spec = readback.forecast_simulated_spec(store_count=2)
+    alt_right_places = [f"ALT-SITESCORE-STORE-{idx + 1:03d}" for idx in range(360)]
+    manifest_orig_right = readback.build_simulated_snapshot_manifest(
+        forecast_2_spec,
+        docs_2,
+        comparison_target_spec=sitescore_spec,
+        comparison_target_place_ids=sitescore_places,
+    )
+    manifest_alt_right = readback.build_simulated_snapshot_manifest(
+        forecast_2_spec,
+        docs_2,
+        comparison_target_spec=sitescore_spec,
+        comparison_target_place_ids=alt_right_places,
+    )
+    assert (
+        manifest_orig_right["store_population_comparison"]["right"]["store_inventory"]
+        != manifest_alt_right["store_population_comparison"]["right"]["store_inventory"]
+    )
+    assert (
+        manifest_orig_right["store_population_comparison"]["right"]["store_inventory_sha256"]
+        != manifest_alt_right["store_population_comparison"]["right"]["store_inventory_sha256"]
+    )
+    assert (
+        manifest_orig_right["store_population_comparison"]["comparison_sha256"]
+        != manifest_alt_right["store_population_comparison"]["comparison_sha256"]
+    )
+    assert manifest_orig_right["manifest_version_sha256"] != manifest_alt_right["manifest_version_sha256"]
+
+    same_tenant_2_spec = readback.forecast_simulated_spec(
+        store_count=2, as_of="2026-12-03T00:00:00+00:00"
+    )
+    manifest_mappable_2 = readback.build_simulated_snapshot_manifest(
+        forecast_2_spec,
+        docs_2,
+        comparison_target_spec=same_tenant_2_spec,
+        comparison_target_place_ids=[doc["_id"] for doc in docs_2[SourceKind.PLACE]],
+    )
+    assert manifest_orig_right["store_population_comparison"]["mappable_count"] == 0
+    assert manifest_mappable_2["store_population_comparison"]["mappable_count"] == 2
+    assert manifest_orig_right["manifest_version_sha256"] != manifest_mappable_2["manifest_version_sha256"]
 
     # Same-tenant stores with identical source and canonical IDs DO map with explicit basis.
     same_tenant_b = readback.forecast_simulated_spec(
@@ -311,6 +367,8 @@ def test_cross_tenant_same_id_and_identity_conflict_fail_closed() -> None:
     assert conflict_cmp["has_identity_conflict"] is True
     assert conflict_cmp["mappable_count"] == 0
     assert conflict_cmp["identity_conflicts"][0]["conflict_type"] == "CROSS_TENANT_SAME_SOURCE_ID"
+    assert "CROSS_TENANT_IDENTITY_CONFLICT" in conflict_cmp["non_mappable_reasons"]
+    assert "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS" not in conflict_cmp["non_mappable_reasons"]
 
     # Cross-tenant order referencing a foreign merchant for an owned place must fail reconciliation.
     docs = _build_fixture_documents(store_count=2, as_of=forecast_spec.as_of, seed=forecast_spec.seed)
@@ -531,6 +589,161 @@ def test_point_in_time_future_information_exclusion_for_orders_and_scenarios() -
         }
     ]
     assert manifest["scenario_isolation"]["event_count"] == len(valid_events)
+
+    # Reconciliation and combined receipt must use the same as_of-filtered inputs.
+    with pytest.raises(readback.SimulatedDataValidationError, match="FUTURE_INFORMATION_LEAKAGE"):
+        readback.reconcile_simulated_dataset(spec, docs_with_future)
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="FUTURE_INFORMATION_LEAKAGE"):
+        readback.build_simulated_manifest_receipt(
+            spec,
+            docs_with_future,
+            scenario_events=[*valid_events, future_event],
+            filter_future=False,
+        )
+
+    receipt = readback.build_simulated_manifest_receipt(
+        spec,
+        docs_with_future,
+        scenario_events=[*valid_events, future_event],
+        filter_future=True,
+        replay=True,
+    )
+    assert receipt["per_kind_counts"]["orders"] == 3
+    assert receipt["reconciliation"]["source_orders"] == 3
+    assert receipt["reconciliation"]["canonical_transactions"] == 3
+    assert receipt["reconciliation"]["order_lineage_rows"] == 3
+    assert receipt["reconciliation"]["reconciled"] is True
+    assert receipt["reconciliation"]["replay_verified"] is True
+    assert receipt["reconciliation"]["proves_native_postgres_persistence"] is False
+    assert receipt["reconciliation"]["persistence_backend"] == "in_memory_strict_lineage_double"
+    assert receipt["reconciliation"]["excluded_future_documents_count"] == 0
+    assert len(receipt["excluded_future_documents"]) == 1
+    assert receipt["excluded_future_documents"][0]["source_id"] == "FUTURE-ORDER-001"
+
+    filtered_rec = readback.reconcile_simulated_dataset(
+        spec, docs_with_future, filter_future=True, replay=True
+    )
+    assert filtered_rec["source_orders"] == 3
+    assert filtered_rec["excluded_future_documents_count"] == 1
+
+
+def test_manifest_cli_entrypoint_aligns_as_of_filtering_with_reconciliation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    future_order = deepcopy(docs[SourceKind.ORDERS][0])
+    future_order["_id"] = "FUTURE-ORDER-001"
+    future_order["id"] = "FUTURE-ORDER-001"
+    future_order["orderId"] = "FUTURE-ORDER-001"
+    future_order["createdAt"] = spec.as_of + timedelta(hours=1)
+    future_order["updatedAt"] = spec.as_of + timedelta(hours=1, minutes=2)
+    docs_with_future = {
+        **docs,
+        SourceKind.ORDERS: [*docs[SourceKind.ORDERS], future_order],
+    }
+
+    class _StubSyntheticConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class _StubSyntheticDataset:
+        def __init__(self, config: _StubSyntheticConfig) -> None:
+            self.config = config
+
+    stub_synthetic = type(
+        "StubSynthetic",
+        (),
+        {"SyntheticConfig": _StubSyntheticConfig, "SyntheticDataset": _StubSyntheticDataset},
+    )
+    stub_seeder = type(
+        "StubSeeder",
+        (),
+        {"bson_documents": staticmethod(lambda _dataset: deepcopy(docs_with_future))},
+    )
+    monkeypatch.setattr(
+        readback,
+        "_load_generator",
+        lambda _scratch: (stub_synthetic, stub_seeder, dict(readback.EXPECTED_GENERATOR_SHA256)),
+    )
+
+    out_path = tmp_path / "manifest.json"
+    exit_code = readback.main(
+        [
+            "--mode",
+            "manifest",
+            "--as-of",
+            "2026-12-02",
+            "--stores",
+            "2",
+            "--include-default-scenarios",
+            "--scratch",
+            str(tmp_path / "scratch"),
+            "--out",
+            str(out_path),
+        ]
+    )
+    assert exit_code == 0
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["per_kind_counts"]["orders"] == 3
+    assert payload["reconciliation"]["source_orders"] == 3
+    assert payload["reconciliation"]["canonical_transactions"] == 3
+    assert payload["reconciliation"]["order_lineage_rows"] == 3
+    assert payload["reconciliation"]["proves_native_postgres_persistence"] is False
+    assert payload["excluded_future_documents"][0]["source_id"] == "FUTURE-ORDER-001"
+
+
+def test_orphan_store_and_merchant_field_conflict_fail_closed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    valid_events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    # All places future-dated => 0 admitted stores => orphan devices, orders, and events must fail.
+    docs_future_places = deepcopy(docs)
+    for place in docs_future_places[SourceKind.PLACE]:
+        place["updatedAt"] = spec.as_of + timedelta(days=1)
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="ORPHAN_STORE_REFERENCE"):
+        readback.build_simulated_snapshot_manifest(
+            spec,
+            docs_future_places,
+            scenario_events=valid_events,
+            filter_future=True,
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="ORPHAN_STORE_REFERENCE"):
+        readback.build_simulated_manifest_receipt(
+            spec,
+            docs_future_places,
+            scenario_events=valid_events,
+            filter_future=True,
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="ORPHAN_STORE_REFERENCE"):
+        readback.reconcile_simulated_dataset(spec, docs_future_places, filter_future=True)
+
+    with pytest.raises(
+        readback.SimulatedDataValidationError, match="SCENARIO_TENANT_OR_STORE_MISMATCH"
+    ):
+        readback.validate_and_separate_scenario_events(
+            spec,
+            {**docs, SourceKind.PLACE: []},
+            valid_events,
+        )
+
+    # Place with conflicting merchant._id vs merchantId must fail closed at every entry point.
+    docs_conflict = deepcopy(docs)
+    docs_conflict[SourceKind.PLACE][0]["merchantId"] = readback.SITESCORE_MERCHANT_ID
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="IDENTITY_FIELD_CONFLICT"):
+        readback.validate_source_identities(spec, docs_conflict)
+    with pytest.raises(readback.SimulatedDataValidationError, match="IDENTITY_FIELD_CONFLICT"):
+        readback.build_simulated_manifest_receipt(spec, docs_conflict)
+    with pytest.raises(readback.SimulatedDataValidationError, match="IDENTITY_FIELD_CONFLICT"):
+        readback.reconcile_simulated_dataset(spec, docs_conflict)
 
 
 def test_pinned_generator_loader_verifies_digests_and_protects_historical_readback(
