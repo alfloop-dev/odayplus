@@ -2570,6 +2570,46 @@ def test_inventory_horizon_maturity_respects_all_known_age_bounds():
         assert result.segment_metrics[0]["metrics"][f"{horizon}_coverage"] == 0.25
 
 
+def test_inventory_receipt_binds_age_evidence_even_when_maturity_is_unchanged():
+    row = dict(
+        is_training_eligible=True, m6_days=180, m12_days=365,
+        realized_90d_net_revenue=10, realized_180d_net_revenue=20, realized_365d_net_revenue=30,
+    )
+    cases = [
+        (365, {"m12_days": 366}, (1, 1)),
+        (120, {"m6_days": 120, "m12_days": 120}, (0, 0)),
+        (120, {"m6_days": 181}, (0, 0)),
+        (120, {"m12_days": 366}, (0, 0)),
+        (365, {"store_age_days": 366}, (1, 1)),
+    ]
+    for age, mutation, expected in cases:
+        records = [dict(row, store_age_days=age)]
+        result = run_benchmark_from_inventory(records=records)
+        model_card = build_sitescore_opening_outcome_model_card(result)
+        receipt = build_sitescore_gate2_receipt(result, model_card=model_card)
+        original = verify_sitescore_gate2_receipt(
+            receipt, model_card_artifact=model_card, dataset_manifest=records,
+        )
+        assert original.is_valid, original.errors
+        assert receipt["is_governed_disabled"]
+        assert (result.m6_mature_count, result.m12_mature_count) == expected
+
+        changed_records = [dict(records[0], **mutation)]
+        changed = run_benchmark_from_inventory(records=changed_records)
+        assert (changed.m6_mature_count, changed.m12_mature_count) == expected
+        assert changed.mature_population_digest != result.mature_population_digest, mutation
+        assert changed.population_aggregate_digest != result.population_aggregate_digest, mutation
+        verification = verify_sitescore_gate2_receipt(
+            receipt, model_card_artifact=model_card, dataset_manifest=changed_records,
+        )
+        assert not verification.is_valid, mutation
+        assert any(
+            "mature_population_digest" in error
+            and "does not match digest derived from authoritative dataset manifest" in error
+            for error in verification.errors
+        ), verification.errors
+
+
 def test_opening_date_caps_reported_age_at_observation():
     observed = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
     row = _generate_candidate_records(1, include_m6_m12_realized=True)[0]

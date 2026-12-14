@@ -143,7 +143,10 @@ def _build_canonical_manifest_record(
     p90 = float(r["p90"]) if _is_finite_float(r.get("p90")) else None
     fmt = str(r.get("target_format_code", "UNKNOWN"))
 
-    return [identity, eligible, opened_on, m6_days, m12_days, m6_cov, m12_cov, r90, rm6, rm12, pred, p10, p90, fmt]
+    # Keep source bounds as well as effective days: min() must not erase evidence
+    # when a different bound caps maturity (or when all bounds are invalid).
+    age_evidence = {key: r[key] for key in ("m6_days", "m12_days", "store_age_days") if key in r}
+    return [identity, eligible, opened_on, m6_days, m12_days, m6_cov, m12_cov, r90, rm6, rm12, pred, p10, p90, fmt, age_evidence]
 
 
 
