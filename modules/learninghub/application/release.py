@@ -857,9 +857,10 @@ class LearningHubService:
         with self.repository.release_recovery_guard(saga.model_name):
             try:
                 return self._execute_guarded_release_saga(saga)
-            except LearningHubError as exc:
-                # Commit the durable compensation before surfacing rejection.
-                # Raising inside the durable guard would roll it back.
+            except BaseException as exc:
+                # Preserve compensation and interruption checkpoints before
+                # surfacing failure. Raising inside the durable guard would
+                # roll back the saga's existing recovery/replay evidence.
                 failure = exc
         raise failure
 
