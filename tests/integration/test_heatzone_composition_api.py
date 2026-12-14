@@ -12,6 +12,7 @@ the identity that gets written into the governance record.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from dataclasses import replace
@@ -692,7 +693,9 @@ def _client_with_populated_sources(
                     "store_name": f"Test Store {s_id}",
                     "effective_from": "2025-01-01",
                     "registered_at": "2025-01-01T00:00:00Z",
-                    "source_row_digest": f"digest-{s_id}",
+                    "source_row_digest": hashlib.sha256(
+                        f"store-ref:{s_id}".encode()
+                    ).hexdigest(),
                     "geolocation": {
                         "latitude": coords[0],
                         "longitude": coords[1],
@@ -716,7 +719,7 @@ def _client_with_populated_sources(
             "period_grain": "MONTHLY",
             "period_key": period_key,
             "h3_resolution": 9,
-            "generated_at": "2026-01-01T00:00:00Z",
+            "generated_at": "2026-02-01T00:00:00Z",
             "tenant_id": TENANT_ID,
             "cells": [
                 {
