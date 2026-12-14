@@ -128,7 +128,11 @@ def run_observation_sweep(
         window = intervention.observation_window
         if window is None:
             continue
-        if not window.is_mature(now=now):
+        maturity_time = (
+            intervention.outcome.observation_period(window)[2]
+            if intervention.outcome is not None else window.maturity_time
+        )
+        if now < maturity_time:
             pending.append(intervention.intervention_id)
             continue
 
@@ -196,6 +200,11 @@ def run_observation_sweep(
                         continue
 
         if current.outcome is not None:
+            # Auto-collection may reveal a later source settlement deadline.
+            if now < current.outcome.observation_period(window)[2]:
+                matured.remove(current.intervention_id)
+                pending.append(current.intervention_id)
+                continue
             try:
                 eval_outcome = workflow.evaluate_effect(
                     current.intervention_id,

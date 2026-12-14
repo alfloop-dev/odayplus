@@ -473,6 +473,14 @@ class InterventionOutcome:
     evidence_assessable: bool = True
     insufficiency_reason: str | None = None
     idempotency_key: str | None = None
+    source_outcome_window: tuple[datetime, datetime] | None = None
+    source_label_maturity_time: datetime | None = None
+
+    def observation_period(self, window: ObservationWindow) -> tuple[datetime, datetime, datetime]:
+        """Preserve the measured period without shortening either maturity gate."""
+        start, end = self.source_outcome_window or (window.opened_at, window.outcome_window_end)
+        maturity = max(window.maturity_time, end, self.source_label_maturity_time or end)
+        return start, end, maturity
 
     @property
     def iromi(self) -> float | None:
@@ -512,6 +520,14 @@ class InterventionOutcome:
             "evidence_assessable": self.evidence_assessable,
             "insufficiency_reason": self.insufficiency_reason,
             "idempotency_key": self.idempotency_key,
+            "source_outcome_window": (
+                [time.isoformat() for time in self.source_outcome_window]
+                if self.source_outcome_window else None
+            ),
+            "source_label_maturity_time": (
+                self.source_label_maturity_time.isoformat()
+                if self.source_label_maturity_time else None
+            ),
         }
 
 

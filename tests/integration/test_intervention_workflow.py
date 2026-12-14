@@ -3193,7 +3193,10 @@ def test_adjust_date_overflow_year_9999_returns_422_without_writes():
     assert [event for event in app.state.audit_log.list_events() if event.event_type == "intervention.lifecycle.v1"] == audit_before
 
 
-def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp_path) -> None:
+@pytest.mark.parametrize("source_days,settlement_days", [(21, 21), (35, 35), (21, 42)])
+def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(
+    tmp_path, source_days, settlement_days
+) -> None:
     """PriceOps action -> Intervention approval/execution -> maturity sweep -> durable readback."""
     from modules.intervention.domain.lifecycle import (
         CALCULATION_VERSION,
@@ -3280,6 +3283,15 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
             generated_at=MATURE_TIME,
         )
 
+        from dataclasses import replace
+
+        evaluation = replace(
+            eval_res.evaluation,
+            outcome_window=(EXEC_TIME, EXEC_TIME + timedelta(days=source_days)),
+            label_maturity_time=EXEC_TIME + timedelta(days=settlement_days),
+        )
+        mature_time = max(MATURE_TIME, evaluation.label_maturity_time)
+
         # Consuming PriceOps handoff starts at CANDIDATE; approval cannot be bypassed.
         case = workflow.open_case_from_priceops(
             handoff=activation.handoff,
@@ -3320,7 +3332,7 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
         # Collect PriceOps outcome with qualified matched controls.
         collected = workflow.collect_priceops_outcome(
             case.intervention_id,
-            evaluation=eval_res.evaluation,
+            evaluation=evaluation,
             actor="analyst-a",
             incremental_revenue=25_000.0,
             has_control_group=True,
@@ -3346,6 +3358,11 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
         assert collected.outcome.exposure is not None
         assert collected.outcome.exposure.external_delivery_executed is False
         assert collected.outcome.exposure.exploration_enabled is False
+        assert collected.outcome.exposure.exposure_start == evaluation.outcome_window[0]
+        assert collected.outcome.exposure.exposure_end == evaluation.outcome_window[1]
+        persisted = intervention_repo.get(case.intervention_id).outcome
+        assert persisted.source_outcome_window == evaluation.outcome_window
+        assert persisted.source_label_maturity_time == evaluation.label_maturity_time
 
         # Immature sweep does not evaluate or write a qualified label.
         early_sweep = run_observation_sweep(
@@ -3374,12 +3391,38 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
         assert immature_eval.effect.can_claim_causal is False
         assert "observation_window_not_mature" in immature_eval.effect.disqualification_reasons
 
+        if mature_time > MATURE_TIME:
+            # The native 21+7-day window cannot override the source deadline.
+            before_source_maturity = workflow.evaluate_effect(
+                case.intervention_id, actor="analyst-a", now=MATURE_TIME, tenant_id=tenant_id,
+            )
+            assert before_source_maturity.intervention.status is InterventionStatus.EVALUATING
+            assert not before_source_maturity.effect.observation_mature
+            assert not before_source_maturity.effect.can_claim_effect
+            assert not before_source_maturity.effect.can_claim_causal
+            assert not before_source_maturity.effect.outcome_qualified
+            assert not before_source_maturity.label.is_mature
+            assert before_source_maturity.label.outcome_window_end == evaluation.outcome_window[1]
+            assert before_source_maturity.label.label_maturity_time == mature_time
+            event = audit_log.get_event(before_source_maturity.audit_event_id, tenant_id=tenant_id)
+            assert event.metadata["observation_mature"] is False
+            assert event.metadata["label_maturity_time"] == mature_time.isoformat()
+            assert not workflow.query_action_outcomes(
+                tenant_id=tenant_id, action_ref=plan.plan_id, observation_end=MATURE_TIME,
+            )
+            waiting = run_observation_sweep(
+                workflow, job_id="source-pending", now=MATURE_TIME, auto_evaluate=True,
+                tenant_id=tenant_id,
+            )
+            assert waiting.pending_ids == (case.intervention_id,)
+            assert not waiting.evaluated_ids
+
         # Mature sweep finishes evaluation once and writes durable label & audit.
         events_before_mature = len(audit_log.list_events(tenant_id=tenant_id))
         mature_sweep = run_observation_sweep(
             workflow,
             job_id="sweep-mature",
-            now=MATURE_TIME,
+            now=mature_time,
             tenant_id=tenant_id,
             auto_evaluate=True,
             expected_policy_version=POLICY_VERSION,
@@ -3397,7 +3440,7 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
         repeat_sweep = run_observation_sweep(
             workflow,
             job_id="sweep-repeat",
-            now=MATURE_TIME,
+            now=mature_time,
             tenant_id=tenant_id,
             auto_evaluate=True,
         )
@@ -3412,7 +3455,7 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
             action_version="price-plan-v1",
             snapshot_id="snap-pos-001",
             observation_start=EXEC_TIME,
-            observation_end=MATURE_TIME,
+            observation_end=mature_time,
             calculation_version=expected_calc,
             qualified_only=True,
             mature_only=True,
@@ -3425,6 +3468,11 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
         assert readback.label is not None
         assert readback.label.audit_event_id == readback.effect.audit_event_id
         assert readback.label.external_delivery_executed is False
+        assert readback.label.outcome_window_start == evaluation.outcome_window[0]
+        assert readback.label.outcome_window_end == evaluation.outcome_window[1]
+        assert readback.label.label_maturity_time == max(
+            observing.observation_window.maturity_time, evaluation.label_maturity_time,
+        )
         assert readback.label.source_snapshot_ids == (
             "snap-pos-001",
             "snap-pos-002",
@@ -3448,6 +3496,102 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
         )
     finally:
         engine.close()
+
+
+def test_priceops_auto_collection_does_not_invent_revenue() -> None:
+    from modules.priceops.domain.pricing import evaluate_effect as evaluate_price_effect
+    from modules.priceops.infrastructure.repositories import InMemoryPriceOpsRepository
+
+    workflow, registry = _new_workflow()
+    case = _open_case(workflow, action_spec={
+        "action_outcome_binding": {"action_ref": "price-source", "source_module": "priceops"},
+    })
+    _drive_to_approved(workflow, case.intervention_id)
+    workflow.execute(case.intervention_id, executor="ops", executed_at=EXEC_TIME)
+    repo = InMemoryPriceOpsRepository()
+    evaluation = evaluate_price_effect(
+        plan_id="price-source", baseline_gross_margin=100.0,
+        expected_incremental_gross_margin=40.0, actual_gross_margin=140.0,
+        outcome_window=(EXEC_TIME, EXEC_TIME + timedelta(days=35)),
+        label_maturity_time=EXEC_TIME + timedelta(days=42), generated_at=MATURE_TIME,
+        measurement_method="did",
+    )
+    repo.save_evaluation(evaluation)
+    before = workflow.get(case.intervention_id)
+    events_before = len(workflow.audit_log.list_events())
+    result = run_observation_sweep(
+        workflow, job_id="missing-revenue", now=EXEC_TIME + timedelta(days=43),
+        auto_evaluate=True, priceops_repository=repo,
+    )
+    assert result.collected_ids == ()
+    assert result.evaluated_ids == ()
+    assert result.skipped_ids == (case.intervention_id,)
+    assert "requires observed incremental revenue" in result.skip_reasons[case.intervention_id]
+    assert workflow.get(case.intervention_id) == before
+    assert len(workflow.audit_log.list_events()) == events_before
+    assert registry.get(case.intervention_id) is None
+
+    # Zero is an observed value, not missing data; never replace it with GM.
+    kwargs = dict(
+        evaluation=evaluation, actor="analyst", incremental_revenue=0.0,
+        has_control_group=True, control_store_ids=("control-1",),
+        pretrend_status=PretrendStatus.PASS, idempotency_key="price-revenue",
+    )
+    collected = workflow.collect_priceops_outcome(case.intervention_id, **kwargs)
+    assert collected.outcome.incremental_revenue == 0.0
+    assert collected.outcome.incremental_gross_margin == 40.0
+    assert workflow.collect_priceops_outcome(case.intervention_id, **kwargs) == collected
+
+    from dataclasses import replace
+
+    for changed in (
+        replace(evaluation, label_maturity_time=EXEC_TIME + timedelta(days=43)),
+        replace(evaluation, outcome_window=(EXEC_TIME, EXEC_TIME + timedelta(days=36))),
+    ):
+        with pytest.raises(InterventionError, match="idempotency conflict"):
+            workflow.collect_priceops_outcome(case.intervention_id, **{**kwargs, "evaluation": changed})
+    waiting = run_observation_sweep(
+        workflow, job_id="waiting-settlement", now=MATURE_TIME, auto_evaluate=True,
+        priceops_repository=repo,
+    )
+    assert waiting.pending_ids == (case.intervention_id,)
+    assert waiting.evaluated_ids == ()
+    completed = run_observation_sweep(
+        workflow, job_id="settled", now=EXEC_TIME + timedelta(days=42), auto_evaluate=True,
+        priceops_repository=repo,
+    )
+    assert completed.qualified_ids == (case.intervention_id,)
+    assert registry.get(case.intervention_id).incremental_revenue == 0.0
+    assert registry.get(case.intervention_id).incremental_gross_margin == 40.0
+
+
+@pytest.mark.parametrize("invalid_period,invalid_maturity", [
+    ((EXEC_TIME - timedelta(days=1), END), END),
+    ((END, EXEC_TIME), END),
+    ((EXEC_TIME, END), EXEC_TIME),
+    ((EXEC_TIME.replace(tzinfo=None), END), END),
+    ((EXEC_TIME, END), END.replace(tzinfo=None)),
+])
+def test_priceops_rejects_invalid_source_period_without_writes(invalid_period, invalid_maturity) -> None:
+    from modules.priceops.domain.pricing import evaluate_effect as evaluate_price_effect
+
+    workflow, registry = _new_workflow()
+    case = _open_case(workflow)
+    _drive_to_approved(workflow, case.intervention_id)
+    before = workflow.execute(case.intervention_id, executor="ops", executed_at=EXEC_TIME)
+    events_before = len(workflow.audit_log.list_events())
+    evaluation = evaluate_price_effect(
+        plan_id="price-source", baseline_gross_margin=100.0,
+        expected_incremental_gross_margin=40.0, actual_gross_margin=140.0,
+        outcome_window=invalid_period, label_maturity_time=invalid_maturity,
+    )
+    with pytest.raises(InterventionError, match="invalid source"):
+        workflow.collect_priceops_outcome(
+            case.intervention_id, evaluation=evaluation, actor="analyst", incremental_revenue=100.0,
+        )
+    assert workflow.get(case.intervention_id) == before
+    assert len(workflow.audit_log.list_events()) == events_before
+    assert registry.get(case.intervention_id) is None
 
 
 @pytest.mark.parametrize(

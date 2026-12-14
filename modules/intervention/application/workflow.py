@@ -906,6 +906,8 @@ class InterventionWorkflow:
         report_version: int | None = None,
         evidence_assessable: bool = True,
         insufficiency_reason: str | None = None,
+        source_outcome_window: tuple[datetime, datetime] | None = None,
+        source_label_maturity_time: datetime | None = None,
         expected_policy_version: str | None = None,
         expected_action_version: str | None = None,
         expected_dataset_version: str | None = None,
@@ -913,6 +915,15 @@ class InterventionWorkflow:
         idempotency_key: str | None = None,
     ) -> Intervention:
         intervention = self._require(intervention_id)
+        if source_outcome_window is not None:
+            start, end = source_outcome_window
+            if (start.tzinfo is None or end.tzinfo is None or start >= end
+                    or (intervention.execution is not None and start < intervention.execution.executed_at)):
+                raise InterventionError("invalid source outcome window")
+        if source_label_maturity_time is not None:
+            if (source_label_maturity_time.tzinfo is None or source_outcome_window is None
+                    or source_label_maturity_time < source_outcome_window[1]):
+                raise InterventionError("invalid source label maturity time")
         if exposure is not None and exposure.exploration_enabled:
             raise InterventionError("bandit exploration activation is prohibited")
 
@@ -1049,6 +1060,8 @@ class InterventionWorkflow:
             evidence_assessable=evidence_assessable,
             insufficiency_reason=insufficiency_reason,
             idempotency_key=idempotency_key,
+            source_outcome_window=source_outcome_window,
+            source_label_maturity_time=source_label_maturity_time,
         )
 
         if (
@@ -1086,6 +1099,8 @@ class InterventionWorkflow:
             "report_id": candidate_outcome.report_id,
             "report_version": candidate_outcome.report_version,
             "idempotency_key": candidate_outcome.idempotency_key,
+            "source_outcome_window": candidate_outcome.to_dict()["source_outcome_window"],
+            "source_label_maturity_time": candidate_outcome.to_dict()["source_label_maturity_time"],
         }
         if resolved_tenant is not None:
             audit_extra["tenant_id"] = resolved_tenant
@@ -1321,9 +1336,9 @@ class InterventionWorkflow:
                 pretrend_status=resolved_pretrend,
             )
 
-        window = intervention.observation_window
-        exp_start = window.opened_at if window else intervention.planned_start
-        exp_end = window.outcome_window_end if window else intervention.planned_end
+        if incremental_revenue is None:
+            raise InterventionError("priceops outcome requires observed incremental revenue; gross margin is not revenue")
+        exp_start, exp_end = evaluation.outcome_window
         resolved_action_version = (
             action_version
             or str(action_binding.get("action_version") or "")
@@ -1354,7 +1369,7 @@ class InterventionWorkflow:
             exploration_enabled=False,
         )
         actual_gm = float(evaluation.actual_incremental_gross_margin)
-        resolved_rev = float(incremental_revenue) if incremental_revenue is not None else actual_gm
+        resolved_rev = float(incremental_revenue)
         method_raw = str(getattr(evaluation, "measurement_method", "before_after"))
         eval_method = (
             EvaluationMethod.DID
@@ -1391,6 +1406,8 @@ class InterventionWorkflow:
             dataset_version=resolved_dataset_version,
             calculation_version=calc_version,
             report_id=str(getattr(evaluation, "evaluation_id", "") or "") or None,
+            source_outcome_window=evaluation.outcome_window,
+            source_label_maturity_time=evaluation.label_maturity_time,
             evidence_assessable=True,
             expected_policy_version=expected_policy_version,
             expected_action_version=expected_action_version,
@@ -1472,7 +1489,8 @@ class InterventionWorkflow:
             )
 
         evaluated_at = now or datetime.now(UTC)
-        mature = window.is_mature(now=evaluated_at)
+        outcome_start, outcome_end, maturity_time = outcome.observation_period(window)
+        mature = evaluated_at >= maturity_time
 
         relevant_treatment_stores = outcome.treatment_store_ids or (intervention.store_id,)
         control_ids = _dedupe_str_tuple(
@@ -1487,11 +1505,12 @@ class InterventionWorkflow:
             for conf in _merge_confounders(outcome.confounders, extra_confounders)
             if conf.is_blocking
             and conf.store_id in relevant_stores
-            and conf.overlaps(window.opened_at, window.maturity_time)
+            and conf.overlaps(min(window.opened_at, outcome_start), maturity_time)
         ]
         overlap_confounders = self._detect_overlapping_confounders(
             intervention,
-            window=window,
+            started_at=min(window.opened_at, outcome_start),
+            ended_at=max(window.outcome_window_end, outcome_end),
             relevant_stores=relevant_stores,
         )
         active_confounders = _merge_confounders(explicit_confounders, overlap_confounders)
@@ -1624,9 +1643,9 @@ class InterventionWorkflow:
             intervention_id=saved.intervention_id,
             store_id=saved.store_id,
             treatment_type=saved.kind.value,
-            outcome_window_start=window.opened_at,
-            outcome_window_end=window.outcome_window_end,
-            label_maturity_time=window.maturity_time,
+            outcome_window_start=outcome_start,
+            outcome_window_end=outcome_end,
+            label_maturity_time=maturity_time,
             is_mature=mature,
             evidence_level=evidence,
             incremental_revenue=effect.incremental_revenue,
@@ -1669,9 +1688,9 @@ class InterventionWorkflow:
             "source_snapshot_ids": list(resolved_snapshots),
             "dataset_version": resolved_dataset_version,
             "calculation_version": outcome.calculation_version,
-            "outcome_window_start": window.opened_at.isoformat(),
-            "outcome_window_end": window.outcome_window_end.isoformat(),
-            "label_maturity_time": window.maturity_time.isoformat(),
+            "outcome_window_start": outcome_start.isoformat(),
+            "outcome_window_end": outcome_end.isoformat(),
+            "label_maturity_time": maturity_time.isoformat(),
             "control_store_ids": list(control_ids),
             "confounder_ids": [c.event_id for c in active_confounders],
             "confounder_kinds": [c.kind for c in active_confounders],
@@ -2193,11 +2212,16 @@ class InterventionWorkflow:
             if snapshot_id is not None and snapshot_id not in item_snapshots:
                 continue
             window = item.observation_window
+            period = (
+                outcome.observation_period(window) if outcome is not None and window is not None
+                else (window.opened_at, window.outcome_window_end, window.maturity_time)
+                if window is not None else None
+            )
             if observation_start is not None:
-                if window is None or window.opened_at < observation_start:
+                if period is None or period[0] < observation_start:
                     continue
             if observation_end is not None:
-                if window is None or window.maturity_time > observation_end:
+                if period is None or period[2] > observation_end:
                     continue
             item_calc_version = (
                 (effect.calculation_version if effect else "")
@@ -2318,13 +2342,16 @@ class InterventionWorkflow:
             outcome.confounders,
             outcome.evidence_assessable,
             outcome.insufficiency_reason,
+            outcome.source_outcome_window,
+            outcome.source_label_maturity_time,
         )
 
     def _detect_overlapping_confounders(
         self,
         intervention: Intervention,
         *,
-        window: ObservationWindow,
+        started_at: datetime,
+        ended_at: datetime,
         relevant_stores: set[str],
     ) -> list[ConfounderEvent]:
         findings: list[ConfounderEvent] = []
@@ -2347,8 +2374,8 @@ class InterventionWorkflow:
                     continue
                 other_window = other.observation_window
                 if not windows_overlap(
-                    window.opened_at,
-                    window.outcome_window_end,
+                    started_at,
+                    ended_at,
                     other_window.opened_at,
                     other_window.outcome_window_end,
                 ):
