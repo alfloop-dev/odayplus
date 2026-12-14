@@ -4133,6 +4133,79 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
     assert any("measured_90d_mae" in err for err in verif_2040.errors)
     assert any("weighted segment MAE" in err for err in verif_2040.errors)
 
+    # 6. Displayed-zero matched_mean_y=0.0 with positive total revenue (0.01) and normalized_mae=999.0 must reject MAE=100.0,
+    #    while true zero denominator (realized_revenue_sum=0.0) remains valid.
+    forged_zero_disp_rec, forged_zero_disp_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=0.0,
+        realized_revenue_sum=0.01,
+        mean_realized_revenue=0.0,
+        normalized_mae=999.0,
+        measured_90d_mae=100.0,
+        segment_mae=100.0,
+        mature_count=2,
+        matched_count=2,
+        m6_mature_count=1,
+        m12_mature_count=1,
+        m6_matched_count=0,
+        m12_matched_count=0,
+    )
+    verif_forged_zero_disp = verify_sitescore_gate2_receipt(
+        forged_zero_disp_rec, model_card_artifact=forged_zero_disp_mc,
+    )
+    assert verif_forged_zero_disp.is_valid is False
+    assert verif_forged_zero_disp.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in verif_forged_zero_disp.errors)
+    assert any("weighted segment MAE" in err for err in verif_forged_zero_disp.errors)
+
+    true_zero_disp_rec, true_zero_disp_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=0.0,
+        realized_revenue_sum=0.0,
+        mean_realized_revenue=0.0,
+        normalized_mae=999.0,
+        measured_90d_mae=100.0,
+        segment_mae=100.0,
+        mature_count=2,
+        matched_count=2,
+        m6_mature_count=1,
+        m12_mature_count=1,
+        m6_matched_count=0,
+        m12_matched_count=0,
+    )
+    verif_true_zero_disp = verify_sitescore_gate2_receipt(
+        true_zero_disp_rec, model_card_artifact=true_zero_disp_mc,
+    )
+    assert verif_true_zero_disp.is_valid is True, verif_true_zero_disp.errors
+    assert verif_true_zero_disp.reason_code == "RECEIPT_VALIDATED"
+
+    # 7. Sum-constrained 2003-record PASSED boundary: (2984470.005/2003)*0.20005 < 298.075 -> 298.08 rejected, 298.07 accepted
+    bad_29808_rec, bad_29808_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=1490.0,
+        realized_revenue_sum=2_984_470.0,
+        mean_realized_revenue=1490.0,
+        normalized_mae=0.20,
+        measured_90d_mae=298.08,
+        segment_mae=298.08,
+    )
+    assert bad_29808_rec["gate_status"] == "PASSED"
+    verif_29808 = verify_sitescore_gate2_receipt(bad_29808_rec, model_card_artifact=bad_29808_mc)
+    assert verif_29808.is_valid is False
+    assert verif_29808.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in verif_29808.errors)
+    assert any("weighted segment MAE" in err for err in verif_29808.errors)
+
+    ok_29807_rec, ok_29807_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=1490.0,
+        realized_revenue_sum=2_984_470.0,
+        mean_realized_revenue=1490.0,
+        normalized_mae=0.20,
+        measured_90d_mae=298.07,
+        segment_mae=298.07,
+    )
+    assert ok_29807_rec["gate_status"] == "PASSED"
+    verif_29807 = verify_sitescore_gate2_receipt(ok_29807_rec, model_card_artifact=ok_29807_mc)
+    assert verif_29807.is_valid is True, verif_29807.errors
+    assert verif_29807.reason_code == "RECEIPT_VALIDATED"
+
 
 def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrunk_population(monkeypatch):
     from tests.models.test_sitescore_prediction_source import _generate_valid_prediction_records
@@ -4306,3 +4379,127 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     assert res_e_m12.calibration_summary["m6_matched_prediction_count"] == 0
     assert res_e_m12.is_gate2_passed is False
     assert verif_e_m12.is_valid is True, verif_e_m12.errors
+
+    # Case F: Authoritative source opened_on consistent with prediction_as_of prevents period-override bypass
+    # when caller omits opened_on, while truly missing opened_on is never inferred from arbitrary prediction_as_of.
+    def _make_source_opened_on_200_records(*, omit_idx139_opened: bool = False) -> list[dict[str, Any]]:
+        recs = _make_200_records()
+        for idx, rec in enumerate(recs):
+            rec.pop("store_age_days", None)
+            if idx <= 138:
+                rec["opened_on"] = "2025-01-01"
+                rec["prediction_as_of"] = "2025-01-01"
+            else:
+                rec["opened_on"] = immature_date
+                rec["prediction_as_of"] = immature_date
+                rec.pop("predicted_m6_revenue", None)
+                rec.pop("predicted_m12_revenue", None)
+        if omit_idx139_opened:
+            recs[139].pop("opened_on", None)
+        return recs
+
+    source_opened_full = _make_source_opened_on_200_records()
+    caller_opened_full = _make_source_opened_on_200_records()
+    res_f_base, receipt_f_base, verif_f_base = _run_and_verify(caller_opened_full, source_opened_full)
+    assert (res_f_base.m6_mature_count, res_f_base.m12_mature_count) == (139, 139)
+    assert res_f_base.is_gate2_passed is False
+    assert res_f_base.status == "GOVERNED_DISABLED"
+    assert receipt_f_base["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert verif_f_base.is_valid is True, verif_f_base.errors
+    assert verif_f_base.reason_code == "RECEIPT_VALIDATED"
+
+    caller_opened_omitted = _make_source_opened_on_200_records(omit_idx139_opened=True)
+    res_f_omitted, receipt_f_omitted, verif_f_omitted = _run_and_verify(caller_opened_omitted, source_opened_full)
+    assert res_f_omitted.prediction_source_verified is True
+    assert (res_f_omitted.m6_mature_count, res_f_omitted.m12_mature_count) == (139, 139)
+    assert res_f_omitted.calibration_summary["m6_matched_prediction_count"] == 139
+    assert res_f_omitted.calibration_summary["m12_matched_prediction_count"] == 139
+    assert res_f_omitted.is_gate2_passed is False
+    assert res_f_omitted.status == "GOVERNED_DISABLED"
+    assert receipt_f_omitted["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert verif_f_omitted.is_valid is True, verif_f_omitted.errors
+    assert verif_f_omitted.reason_code == "RECEIPT_VALIDATED"
+
+    source_truly_missing = _make_source_opened_on_200_records(omit_idx139_opened=True)
+    caller_truly_missing = _make_source_opened_on_200_records(omit_idx139_opened=True)
+    res_f_missing, receipt_f_missing, verif_f_missing = _run_and_verify(caller_truly_missing, source_truly_missing)
+    assert (res_f_missing.m6_mature_count, res_f_missing.m12_mature_count) == (140, 140)
+    assert res_f_missing.is_gate2_passed is True
+    assert res_f_missing.status == "ACTIVE"
+    assert receipt_f_missing["gate_status"] == "PASSED"
+    assert verif_f_missing.is_valid is True, verif_f_missing.errors
+    assert verif_f_missing.reason_code == "RECEIPT_VALIDATED"
+
+    unverified_missing_opened = evaluate_sitescore_opening_outcome_benchmark(
+        [
+            {
+                "store_id": "missing-opened-0",
+                "is_training_eligible": True,
+                "prediction_as_of": immature_date,
+                "m6_days": 200,
+                "m12_days": 380,
+                "realized_90d_net_revenue": 10.0,
+                "realized_180d_net_revenue": 20.0,
+                "realized_365d_net_revenue": 30.0,
+            }
+        ],
+        observed_at=observed_at,
+    )
+    assert (unverified_missing_opened.m6_mature_count, unverified_missing_opened.m12_mature_count) == (1, 1)
+
+    # Case G: Negative M6/M12 predictions are excluded per non-negative contract while zero values remain valid
+    def _make_case_d_records() -> list[dict[str, Any]]:
+        recs = _make_200_records()
+        for idx, rec in enumerate(recs):
+            if not (2 <= idx <= 140):
+                rec.pop("predicted_m6_revenue", None)
+                rec.pop("predicted_m12_revenue", None)
+        return recs
+
+    neg_m6_source = _make_case_d_records()
+    neg_m6_caller = _make_case_d_records()
+    neg_m6_source[140]["predicted_m6_revenue"] = -1.0
+    neg_m6_caller[140]["predicted_m6_revenue"] = -1.0
+    res_g_m6, receipt_g_m6, verif_g_m6 = _run_and_verify(neg_m6_caller, neg_m6_source)
+    assert (res_g_m6.m6_mature_count, res_g_m6.m12_mature_count) == (198, 198)
+    assert res_g_m6.calibration_summary["m6_matched_prediction_count"] == 138
+    assert res_g_m6.calibration_summary["m12_matched_prediction_count"] == 139
+    assert res_g_m6.is_prediction_coverage_passed is False
+    assert res_g_m6.is_gate2_passed is False
+    assert res_g_m6.status == "GOVERNED_DISABLED"
+    assert res_g_m6.reason_code == "PREDICTION_EVIDENCE_MISSING"
+    assert receipt_g_m6["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert verif_g_m6.is_valid is True, verif_g_m6.errors
+    assert verif_g_m6.reason_code == "RECEIPT_VALIDATED"
+
+    neg_m12_source = _make_case_d_records()
+    neg_m12_caller = _make_case_d_records()
+    neg_m12_source[140]["predicted_m12_revenue"] = -1.0
+    neg_m12_caller[140]["predicted_m12_revenue"] = -1.0
+    res_g_m12, receipt_g_m12, verif_g_m12 = _run_and_verify(neg_m12_caller, neg_m12_source)
+    assert (res_g_m12.m6_mature_count, res_g_m12.m12_mature_count) == (198, 198)
+    assert res_g_m12.calibration_summary["m6_matched_prediction_count"] == 139
+    assert res_g_m12.calibration_summary["m12_matched_prediction_count"] == 138
+    assert res_g_m12.is_prediction_coverage_passed is False
+    assert res_g_m12.is_gate2_passed is False
+    assert res_g_m12.status == "GOVERNED_DISABLED"
+    assert res_g_m12.reason_code == "PREDICTION_EVIDENCE_MISSING"
+    assert receipt_g_m12["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert verif_g_m12.is_valid is True, verif_g_m12.errors
+    assert verif_g_m12.reason_code == "RECEIPT_VALIDATED"
+
+    zero_horizon_source = _make_case_d_records()
+    zero_horizon_caller = _make_case_d_records()
+    zero_horizon_source[140]["predicted_m6_revenue"] = 0.0
+    zero_horizon_source[140]["predicted_m12_revenue"] = 0.0
+    zero_horizon_caller[140]["predicted_m6_revenue"] = 0.0
+    zero_horizon_caller[140]["predicted_m12_revenue"] = 0.0
+    res_g_zero, receipt_g_zero, verif_g_zero = _run_and_verify(zero_horizon_caller, zero_horizon_source)
+    assert res_g_zero.calibration_summary["m6_matched_prediction_count"] == 139
+    assert res_g_zero.calibration_summary["m12_matched_prediction_count"] == 139
+    assert res_g_zero.is_prediction_coverage_passed is True
+    assert res_g_zero.is_gate2_passed is True
+    assert res_g_zero.status == "ACTIVE"
+    assert receipt_g_zero["gate_status"] == "PASSED"
+    assert verif_g_zero.is_valid is True, verif_g_zero.errors
+    assert verif_g_zero.reason_code == "RECEIPT_VALIDATED"

@@ -15,6 +15,7 @@ from typing import Any
 _DATETIME_TYPE = datetime
 
 from models.shared_ml.model_card import ModelCard, ModelCardApproval, ModelRiskLevel
+from models.sitescore.prediction_source import _is_valid_prediction_value
 
 ACTIVATION_THRESHOLD = 200
 MIN_COVERAGE_THRESHOLD = 0.70
@@ -164,6 +165,10 @@ def _no_manifest_90d_mae_bounds(
     norm_mae_val: float | None,
     matched_mean_y_val: float | None,
     *,
+    realized_revenue_sum_val: float | None = None,
+    unmatched_mean_y_val: float | None = None,
+    mature_label_count: int | None = None,
+    matched_prediction_count: int | None = None,
     max_mae_threshold: float | None = None,
 ) -> tuple[Fraction, Fraction] | None:
     """Compute exact decimal interval bounds for measured_90d_mae without a dataset manifest."""
@@ -173,13 +178,43 @@ def _no_manifest_90d_mae_bounds(
     mean_exact = _to_exact_decimal_fraction(matched_mean_y_val)
     if norm_exact is None or mean_exact is None or norm_exact < 0 or mean_exact < 0:
         return None
-    if mean_exact == 0 and norm_exact == Fraction(999):
-        return None
     if mean_exact == 0 and norm_exact == 0:
         return (Fraction(0), Fraction(0))
 
     mean_lo = max(Fraction(0), mean_exact - Fraction(1, 200))
     mean_hi = mean_exact + Fraction(1, 200)
+    if (
+        realized_revenue_sum_val is not None
+        and matched_prediction_count is not None
+        and matched_prediction_count > 0
+    ):
+        rev_sum_exact = _to_exact_decimal_fraction(realized_revenue_sum_val)
+        if rev_sum_exact is not None and rev_sum_exact >= 0:
+            rev_sum_lo = max(Fraction(0), rev_sum_exact - Fraction(1, 200))
+            rev_sum_hi = rev_sum_exact + Fraction(1, 200)
+            unmatched_count = (
+                (mature_label_count - matched_prediction_count)
+                if (mature_label_count is not None and mature_label_count >= matched_prediction_count)
+                else None
+            )
+            if unmatched_count == 0:
+                mean_lo = max(mean_lo, rev_sum_lo / matched_prediction_count)
+                mean_hi = min(mean_hi, rev_sum_hi / matched_prediction_count)
+            elif unmatched_count is not None and unmatched_count > 0:
+                sum_mean_hi = rev_sum_hi / matched_prediction_count
+                unmatched_exact = _to_exact_decimal_fraction(unmatched_mean_y_val)
+                if unmatched_exact is not None and unmatched_exact >= 0:
+                    unmatched_sum_lo = unmatched_count * max(Fraction(0), unmatched_exact - Fraction(1, 200))
+                    unmatched_sum_hi = unmatched_count * (unmatched_exact + Fraction(1, 200))
+                    sum_mean_lo = max(Fraction(0), rev_sum_lo - unmatched_sum_hi) / matched_prediction_count
+                    sum_mean_hi = max(Fraction(0), rev_sum_hi - unmatched_sum_lo) / matched_prediction_count
+                    mean_lo = max(mean_lo, sum_mean_lo)
+                mean_hi = min(mean_hi, sum_mean_hi)
+    if mean_lo > mean_hi:
+        return (Fraction(1), Fraction(0))
+    if mean_lo == 0 and norm_exact == Fraction(999):
+        return None
+
     norm_lo = max(Fraction(0), norm_exact - Fraction(1, 20000))
     norm_hi = norm_exact + Fraction(1, 20000)
     if max_mae_threshold is not None:
@@ -1013,6 +1048,16 @@ def evaluate_sitescore_opening_outcome_benchmark(
                     hor = str(r_copy.get("horizon_code") or "90d")
                     matched_rec = rec_lookup.get((eid, as_of, ver, hor)) or rec_lookup.get((sid, as_of, ver, hor))
                     if matched_rec is not None:
+                        matched_opened = matched_rec.get("opened_on")
+                        matched_opened_str = str(matched_opened).strip() if matched_opened is not None else ""
+                        if matched_opened_str and r_copy.get("opened_on") is None:
+                            matched_as_of_str = str(matched_rec.get("prediction_as_of") or "").strip()
+                            caller_as_of_str = str(r_copy.get("prediction_as_of") or "").strip()
+                            if (
+                                (not matched_as_of_str or matched_as_of_str == matched_opened_str)
+                                and (not caller_as_of_str or caller_as_of_str == matched_opened_str)
+                            ):
+                                r_copy["opened_on"] = matched_opened
                         r_copy["predicted_revenue"] = matched_rec.get("predicted_revenue")
                         r_copy["predicted_m6_revenue"] = matched_rec.get("predicted_m6_revenue")
                         r_copy["predicted_m12_revenue"] = matched_rec.get("predicted_m12_revenue")
@@ -1120,9 +1165,9 @@ def evaluate_sitescore_opening_outcome_benchmark(
     m6_pairs: list[tuple[Any, Any]] = []
     for r in m6_mature_records:
         m6_pred = r.get("predicted_m6_revenue")
-        if not _is_finite_float(m6_pred) and r.get("horizon_code") in ("M6", "180d"):
+        if m6_pred is None and r.get("horizon_code") in ("M6", "180d"):
             m6_pred = r.get("predicted_revenue")
-        if _is_finite_float(m6_pred):
+        if _is_valid_prediction_value(m6_pred):
             m6_true_raw = _extract_horizon_outcome(r, _M6_OUTCOME_KEYS)
             m6_pairs.append((m6_true_raw if m6_true_raw is not None else 0, m6_pred))
 
@@ -1140,9 +1185,9 @@ def evaluate_sitescore_opening_outcome_benchmark(
     m12_pairs: list[tuple[Any, Any]] = []
     for r in m12_mature_records:
         m12_pred = r.get("predicted_m12_revenue")
-        if not _is_finite_float(m12_pred) and r.get("horizon_code") in ("M12", "365d"):
+        if m12_pred is None and r.get("horizon_code") in ("M12", "365d"):
             m12_pred = r.get("predicted_revenue")
-        if _is_finite_float(m12_pred):
+        if _is_valid_prediction_value(m12_pred):
             m12_true_raw = _extract_horizon_outcome(r, _M12_OUTCOME_KEYS)
             m12_pairs.append((m12_true_raw if m12_true_raw is not None else 0, m12_pred))
 
@@ -2551,6 +2596,10 @@ def verify_sitescore_gate2_receipt(
                                     mae_bounds = _no_manifest_90d_mae_bounds(
                                         norm_mae,
                                         sum_matched_mean_y,
+                                        realized_revenue_sum_val=sum_rev_sum,
+                                        unmatched_mean_y_val=sum_unmatched_mean_y,
+                                        mature_label_count=mat,
+                                        matched_prediction_count=match_cnt,
                                         max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
                                     )
                                     if mae_bounds is not None:
@@ -2741,6 +2790,10 @@ def verify_sitescore_gate2_receipt(
                             mae_bounds = _no_manifest_90d_mae_bounds(
                                 norm_mae,
                                 sum_matched_mean_y,
+                                realized_revenue_sum_val=sum_rev_sum,
+                                unmatched_mean_y_val=sum_unmatched_mean_y,
+                                mature_label_count=mat,
+                                matched_prediction_count=match_cnt,
                                 max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
                             )
                             if mae_bounds is not None:
