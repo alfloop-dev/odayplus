@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -2192,6 +2193,68 @@ def test_rolling_backtest_finite_and_zero_numpy_and_decimal_numeric_types_preser
                     affected_modules=("ForecastOps",),
                 )
             assert repo.get_alias(v2.model_name, alias).version == v1.version
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize("release_type,alias", [
+    (ReleaseType.FULL, ModelAlias.PRODUCTION),
+    (ReleaseType.CANARY, ModelAlias.CANARY),
+])
+def test_failed_receipt_between_reservation_and_execution(
+    tmp_path, monkeypatch, durable, entry, release_type, alias
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        original = repo.get_backtest_receipt(name, version)
+        assert original.passed
+        execute = service._execute_release_saga
+
+        def interleave(saga):
+            assert saga.command["decision"].backtest_receipt_id == original.receipt_id
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                failed = pool.submit(
+                    _submit_backtest_via_entry,
+                    service,
+                    entry=entry,
+                    model_name=name,
+                    model_version=version,
+                    dataset_snapshot_id=candidate.dataset_snapshot_id,
+                    code_version=candidate.git_sha,
+                    decision_policy=policy,
+                    horizon_metrics={4: {"mae": math.nan}},
+                    receipt_id="failed-between-reservation-and-execution",
+                ).result(timeout=10)
+            assert failed.status is ValidationStatus.FAILED
+            assert repo.get_backtest_receipt(name, version).receipt_id == failed.receipt_id
+            assert audit_log.list_events(correlation_id=failed.receipt_id)[0].outcome == "failed"
+            return execute(saga)
+
+        monkeypatch.setattr(service, "_execute_release_saga", interleave)
+        with pytest.raises(LearningHubError) as rejected:
+            _request_release(
+                service,
+                model_name=name,
+                version=version,
+                release_type=release_type,
+                reason="reject superseded backtest",
+                approval_id="approval-superseded",
+                rollback_target=version,
+                monitoring_window="48h",
+                success_criteria=("low error",),
+                fail_criteria=("drift",),
+                affected_modules=("ForecastOps",),
+            )
+        assert "backtest" in str(rejected.value.__cause__ or rejected.value).lower()
+        assert repo.get_alias(name, alias) is None
+        assert repo.get_backtest_receipt(name, version).status is ValidationStatus.FAILED
     finally:
         if engine is not None:
             engine.close()
