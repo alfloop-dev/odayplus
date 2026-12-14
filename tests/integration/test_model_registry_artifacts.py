@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -47,12 +48,17 @@ from modules.learninghub import (
     ReleaseType,
     run_learninghub_release,
 )
-from modules.learninghub.domain.dataset_snapshot import build_dataset_snapshot
+from modules.learninghub.domain.dataset_snapshot import (
+    PointInTimeViolation,
+    build_dataset_snapshot,
+)
 from modules.learninghub.infrastructure.mlflow_adapter import (
     MlflowAliasSynchronizationError,
     release_governance_values,
 )
-from product_ops.modeling.contracts import MODEL_SPECS
+from product_ops.modeling.contracts import MODEL_SPECS, DataBounds
+from product_ops.modeling.release import prepare_model_rows
+from product_ops.modeling.storage import ModelReadyDataError, PostgresModelReadySource
 from shared.governance import default_model_performance_drift_policy
 from shared.infrastructure.persistence import (
     DurableArtifactStore,
@@ -62,6 +68,14 @@ from shared.infrastructure.persistence import (
     SqliteEngine,
 )
 from tests.integration._model_publish_flag_fixture import enable_model_publish
+from tests.integration.test_model_ready_geo_views import (
+    H3_INDEX,
+    MODEL_READY_SQL,
+    ORIGIN,
+    _install_minimal_authoritative_schema,
+    _PsycopgInstallationClient,
+    _seed_point_in_time_history,
+)
 from tests.integration.test_seed_snapshot_compatibility import (
     build_sitescore_360_opening_bundle,
 )
@@ -516,6 +530,79 @@ def test_registry_evidence_manifest_is_audit_complete(db_path) -> None:
     assert entry["artifacts"][0]["content_digest"] == compute_content_digest(
         _artifact_bytes("1.0.0")
     )
+
+
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_real_geo_rows_diagnose_dataset_snapshot_maturity_blocker(
+    intake_blank_db, db_path: str, monkeypatch: pytest.MonkeyPatch, model_key: str,
+) -> None:
+    """A diagnostic, NOT evidence that geographic model registration succeeds.
+
+    Unlike the legacy registry-only fixtures below, these rows come from the
+    installed production SQL and pass the actual prepare_model_rows entrypoint.
+    The shared DatasetSnapshot gate currently rejects their 90/28-day labels:
+    only Forecast's horizon_weeks is admitted there. Do not move maturity back
+    to feature time or add a fabricated horizon to make this test register.
+    Fixing that gate requires scope outside this task's five owned files.
+    """
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://external-shared-mlflow.invalid")
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://external-shared-registry.invalid")
+    spec = MODEL_SPECS[model_key]
+    start = datetime.combine(ORIGIN, datetime.min.time(), tzinfo=UTC)
+    bounds = DataBounds(start=start, end=start + timedelta(days=1), max_rows=100)
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        tenant_a, target_a, _tenant_c, _target_c, _runs = _seed_point_in_time_history(connection)
+        connection.execute(MODEL_READY_SQL)
+        source = PostgresModelReadySource(_PsycopgInstallationClient(connection))
+        loaded = replace(source.load(spec, bounds), as_of_time=datetime(2026, 1, 1, tzinfo=UTC))
+        prepared = prepare_model_rows(spec, loaded)
+
+        # This small causal fixture has three tenants, not 360 training rows.
+        assert len(loaded.rows) == len(prepared) == 3
+        if model_key == "sitescore":
+            identities = connection.execute(
+                "SELECT tenant_id, store_id FROM core.stores WHERE opened_on = %s",
+                (ORIGIN,),
+            ).fetchall()
+            expected_keys = {f"{tenant}:{store}:{start.isoformat()}" for tenant, store in identities}
+            assert f"{tenant_a}:{target_a}:{start.isoformat()}" in expected_keys
+        else:
+            identities = connection.execute(
+                "SELECT DISTINCT s.tenant_id, g.h3_res_9 FROM core.stores s "
+                "JOIN data_plane.place_geography g ON (g.tenant_id, g.store_id) = (s.tenant_id, s.store_id) "
+                "WHERE s.opened_on < %s AND g.valid_from < %s",
+                (ORIGIN, start),
+            ).fetchall()
+            expected_keys = {
+                f"{tenant}:{cell}:{ORIGIN.isoformat()}:{start.isoformat()}"
+                for tenant, cell in identities
+            }
+            assert f"{tenant_a}:{H3_INDEX}:{ORIGIN.isoformat()}:{start.isoformat()}" in expected_keys
+        assert {row.mapping["entity_id"] for row in prepared} == expected_keys
+        query_lineage = f"postgres:{spec.relation}:sha256:{loaded.query_sha256}"
+        for row in prepared:
+            mapping = row.mapping
+            assert mapping["features"]["tenant_id"]
+            assert query_lineage in mapping["source_snapshot_ids"]
+            assert len(mapping["source_snapshot_ids"]) > 1
+            assert mapping["feature_snapshot_time"] < mapping["prediction_origin_time"]
+            assert mapping["prediction_origin_time"] < mapping["label_maturity_time"] <= loaded.as_of_time
+            assert "horizon_weeks" not in mapping["features"]
+
+        # The formal preparation path already rejects the old future-origin fixture.
+        future = dict(loaded.rows[0], prediction_origin_time=loaded.as_of_time + timedelta(hours=1))
+        with pytest.raises(ModelReadyDataError, match="must not exceed training as_of_time"):
+            prepare_model_rows(spec, replace(loaded, rows=(future,)))
+
+    engine, service, _artifacts = _build_durable(db_path)
+    try:
+        with pytest.raises(PointInTimeViolation, match="label_maturity_time must not be after feature_snapshot_time"):
+            service.register_dataset_snapshot([row.mapping for row in prepared])
+        assert service.repository.list_model_versions(spec.model_name) == ()
+        assert not service.registry._require_client().search_registered_models()
+    finally:
+        engine.close()
 
 
 def _sitescore_model_ready_rows(

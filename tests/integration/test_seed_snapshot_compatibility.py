@@ -375,6 +375,35 @@ def test_legacy_v1_settle_then_content_addressed_expansion_preserves_prior_snaps
     ).fetchall()
     assert len(v1_canonical) == len(v1_authority) == 2
 
+    # Missing coverage from the preserved supervisor-workspace regression:
+    # reject a bad daily batch AFTER scoped legacy settlement, without losing
+    # its completion clock, even when the new store is processed first.
+    settled_runs = opening_sqlite_conn.execute("SELECT * FROM ingestion_runs").fetchall()
+    existing = v2_records[0]
+    added = v2_records[-1]
+    for invalid, message in (
+        (dict(existing, source_id="UNKNOWN"), "Unapproved source identity"),
+        (v1_records[0], "does not match target snapshot"),
+        (dict(existing, opened_on="2026-09-09"), "Conflicting authoritative opened_on"),
+    ):
+        with pytest.raises(UnauthoritativeStoreOpeningError, match=message):
+            connector.backfill(
+                snapshot_id=snapshot_v2,
+                tenant_id=tenant_id,
+                records=[added, v2_records[1], invalid],
+                eligible_store_ids=store_ids,
+            )
+        assert opening_sqlite_conn.execute(
+            "SELECT opened_on FROM stores WHERE store_id = ?", (str(store_ids[2]),)
+        ).fetchone() == (None,)
+        assert opening_sqlite_conn.execute("SELECT * FROM ingestion_runs").fetchall() == settled_runs
+        assert opening_sqlite_conn.execute(
+            "SELECT * FROM canonical_lineage ORDER BY canonical_id"
+        ).fetchall() == v1_canonical
+        assert opening_sqlite_conn.execute(
+            "SELECT * FROM store_opening_authority_lineage ORDER BY store_id"
+        ).fetchall() == v1_authority
+
     # Apply expanded content-addressed snapshot.
     applied = connector.backfill(
         snapshot_id=snapshot_v2,
