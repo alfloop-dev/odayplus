@@ -9,12 +9,19 @@ Registry without manual intervention.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from modules.intervention.application.workflow import InterventionWorkflow
-from modules.intervention.domain.lifecycle import InterventionStatus
+from modules.intervention.domain.lifecycle import (
+    ConfounderEvent,
+    Intervention,
+    InterventionError,
+    InterventionKind,
+    InterventionStatus,
+)
 
 
 @dataclass
@@ -25,6 +32,11 @@ class ObservationSweepResult:
     pending_ids: tuple[str, ...]
     evaluated_ids: tuple[str, ...]
     status: str = "SUCCEEDED"
+    collected_ids: tuple[str, ...] = ()
+    qualified_ids: tuple[str, ...] = ()
+    disqualified_ids: tuple[str, ...] = ()
+    skipped_ids: tuple[str, ...] = ()
+    skip_reasons: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -34,7 +46,37 @@ class ObservationSweepResult:
             "matured_ids": list(self.matured_ids),
             "pending_ids": list(self.pending_ids),
             "evaluated_ids": list(self.evaluated_ids),
+            "collected_ids": list(self.collected_ids),
+            "qualified_ids": list(self.qualified_ids),
+            "disqualified_ids": list(self.disqualified_ids),
+            "skipped_ids": list(self.skipped_ids),
+            "skip_reasons": dict(self.skip_reasons),
         }
+
+
+def _resolve_adlift_campaign_id(intervention: Intervention) -> str | None:
+    budget_binding = intervention.action_spec.get("campaign_budget_binding")
+    if isinstance(budget_binding, dict) and budget_binding.get("campaign_id"):
+        return str(budget_binding["campaign_id"])
+    action_binding = intervention.action_spec.get("action_outcome_binding")
+    if isinstance(action_binding, dict) and action_binding.get("action_ref"):
+        return str(action_binding["action_ref"])
+    if intervention.action_spec.get("campaign_id"):
+        return str(intervention.action_spec["campaign_id"])
+    if intervention.trigger_ref.startswith("adlift:"):
+        return intervention.trigger_ref.removeprefix("adlift:") or None
+    return None
+
+
+def _resolve_priceops_plan_id(intervention: Intervention) -> str | None:
+    action_binding = intervention.action_spec.get("action_outcome_binding")
+    if isinstance(action_binding, dict) and action_binding.get("action_ref"):
+        return str(action_binding["action_ref"])
+    if intervention.action_spec.get("priceops_plan_id"):
+        return str(intervention.action_spec["priceops_plan_id"])
+    if intervention.trigger_ref.startswith("priceops:"):
+        return intervention.trigger_ref.removeprefix("priceops:") or None
+    return None
 
 
 def run_observation_sweep(
@@ -44,17 +86,32 @@ def run_observation_sweep(
     now: datetime,
     actor: str = "observation-worker",
     auto_evaluate: bool = False,
+    tenant_id: str | None = None,
+    adlift_repository: Any = None,
+    priceops_repository: Any = None,
+    confounders: Iterable[ConfounderEvent] = (),
+    expected_policy_version: str | None = None,
+    expected_dataset_version: str | None = None,
+    correlation_id: str = "",
 ) -> ObservationSweepResult:
     """Sweep observing and evaluating interventions for matured observation windows.
 
     ``matured_ids`` are eligible interventions whose window has matured;
     ``pending_ids`` are still inside their window. When ``auto_evaluate`` is set,
-    matured interventions that already have a collected outcome are evaluated and
+    matured interventions that already have a collected outcome (or can pull one
+    from ``adlift_repository`` / ``priceops_repository``) are evaluated and
     appear in ``evaluated_ids``.
     """
     matured: list[str] = []
     pending: list[str] = []
     evaluated: list[str] = []
+    collected: list[str] = []
+    qualified: list[str] = []
+    disqualified: list[str] = []
+    skipped: list[str] = []
+    skip_reasons: dict[str, str] = {}
+    confounder_list = tuple(confounders)
+    effective_cid = correlation_id or f"sweep:{job_id}"
 
     for intervention in workflow.list_all():
         if intervention.status not in (
@@ -62,18 +119,103 @@ def run_observation_sweep(
             InterventionStatus.EVALUATING,
         ):
             continue
+        if tenant_id is not None:
+            case_tenant = workflow._resolve_case_tenant_for_readback(intervention)
+            if case_tenant != tenant_id:
+                skipped.append(intervention.intervention_id)
+                skip_reasons[intervention.intervention_id] = "cross_tenant"
+                continue
         window = intervention.observation_window
         if window is None:
             continue
-        if window.is_mature(now=now):
-            matured.append(intervention.intervention_id)
-            if auto_evaluate and intervention.outcome is not None:
-                workflow.evaluate_effect(
-                    intervention.intervention_id, actor=actor, now=now
-                )
-                evaluated.append(intervention.intervention_id)
-        else:
+        if not window.is_mature(now=now):
             pending.append(intervention.intervention_id)
+            continue
+
+        matured.append(intervention.intervention_id)
+        if not auto_evaluate:
+            continue
+
+        current = intervention
+        if current.outcome is None:
+            if current.kind is InterventionKind.AD_CAMPAIGN and adlift_repository is not None:
+                campaign_id = _resolve_adlift_campaign_id(current)
+                report = (
+                    adlift_repository.latest_for_campaign(campaign_id)
+                    if campaign_id
+                    else None
+                )
+                if report is not None:
+                    try:
+                        current = workflow.collect_adlift_outcome(
+                            current.intervention_id,
+                            report=report,
+                            actor=actor,
+                            extra_confounders=confounder_list,
+                            expected_policy_version=expected_policy_version,
+                            expected_dataset_version=expected_dataset_version,
+                            tenant_id=tenant_id,
+                            idempotency_key=(
+                                f"sweep:{job_id}:{current.intervention_id}"
+                                f":{report.report_id}:v{report.report_version}"
+                            ),
+                            correlation_id=effective_cid,
+                        )
+                        collected.append(current.intervention_id)
+                    except InterventionError as exc:
+                        skipped.append(current.intervention_id)
+                        skip_reasons[current.intervention_id] = str(exc)
+                        continue
+            elif current.kind is InterventionKind.PRICE_CHANGE and priceops_repository is not None:
+                plan_id = _resolve_priceops_plan_id(current)
+                evaluation = (
+                    priceops_repository.get_evaluation(plan_id)
+                    if plan_id
+                    else None
+                )
+                if evaluation is not None:
+                    try:
+                        current = workflow.collect_priceops_outcome(
+                            current.intervention_id,
+                            evaluation=evaluation,
+                            actor=actor,
+                            confounders=confounder_list,
+                            expected_policy_version=expected_policy_version,
+                            expected_dataset_version=expected_dataset_version,
+                            tenant_id=tenant_id,
+                            idempotency_key=(
+                                f"sweep:{job_id}:{current.intervention_id}"
+                                f":{evaluation.evaluation_id}"
+                            ),
+                            correlation_id=effective_cid,
+                        )
+                        collected.append(current.intervention_id)
+                    except InterventionError as exc:
+                        skipped.append(current.intervention_id)
+                        skip_reasons[current.intervention_id] = str(exc)
+                        continue
+
+        if current.outcome is not None:
+            try:
+                eval_outcome = workflow.evaluate_effect(
+                    current.intervention_id,
+                    actor=actor,
+                    now=now,
+                    tenant_id=tenant_id,
+                    extra_confounders=confounder_list,
+                    expected_policy_version=expected_policy_version,
+                    expected_dataset_version=expected_dataset_version,
+                    correlation_id=effective_cid,
+                )
+            except InterventionError as exc:
+                skipped.append(current.intervention_id)
+                skip_reasons[current.intervention_id] = str(exc)
+                continue
+            evaluated.append(current.intervention_id)
+            if eval_outcome.effect.outcome_qualified:
+                qualified.append(current.intervention_id)
+            else:
+                disqualified.append(current.intervention_id)
 
     return ObservationSweepResult(
         job_id=job_id,
@@ -81,6 +223,11 @@ def run_observation_sweep(
         matured_ids=tuple(matured),
         pending_ids=tuple(pending),
         evaluated_ids=tuple(evaluated),
+        collected_ids=tuple(collected),
+        qualified_ids=tuple(qualified),
+        disqualified_ids=tuple(disqualified),
+        skipped_ids=tuple(skipped),
+        skip_reasons=skip_reasons,
     )
 
 

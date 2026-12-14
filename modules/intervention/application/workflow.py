@@ -27,12 +27,16 @@ from modules.intervention.application.approval_contract import require_positive_
 from modules.intervention.application.lifecycle_command_contract import _VerifiedLifecycleTransition
 from modules.intervention.domain.lifecycle import (
     ACTIVE_INTERVENTION_STATUSES,
+    CALCULATION_VERSION,
     POLICY_VERSION,
+    ActionExposure,
     AdjustmentRecord,
     ApprovalRecord,
     CloseDisposition,
     CloseRecord,
     ConflictResult,
+    ConfounderEvent,
+    ControlGroupSpec,
     EffectEvaluation,
     EligibilityResult,
     EvaluationMethod,
@@ -52,6 +56,7 @@ from modules.intervention.domain.lifecycle import (
     detect_conflicts,
     new_intervention,
     resolve_evidence_level,
+    windows_overlap,
 )
 from modules.intervention.infrastructure.repositories import (
     InMemoryInterventionRepository,
@@ -105,14 +110,63 @@ class EffectEvaluationOutcome:
         }
 
 
+@dataclass(frozen=True)
+class ActionOutcomeReadback:
+    """Repository-backed readback joining action, outcome, label, and audit."""
+
+    intervention: Intervention
+    outcome: InterventionOutcome | None
+    effect: EffectEvaluation | None
+    label: LabelRecord | None
+    audit_events: tuple[AuditEvent, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "intervention_id": self.intervention.intervention_id,
+            "store_id": self.intervention.store_id,
+            "kind": self.intervention.kind.value,
+            "status": self.intervention.status.value,
+            "policy_version": self.intervention.policy_version,
+            "observation_window": (
+                self.intervention.observation_window.to_dict()
+                if self.intervention.observation_window
+                else None
+            ),
+            "outcome": self.outcome.to_dict() if self.outcome else None,
+            "effect": self.effect.to_dict() if self.effect else None,
+            "label": self.label.to_dict() if self.label else None,
+            "audit_events": [event.to_dict() for event in self.audit_events],
+        }
+
+
+def _dedupe_str_tuple(items: Iterable[str]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for item in items:
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.append(text)
+    return tuple(seen)
+
+
+def _merge_confounders(
+    *groups: Iterable[ConfounderEvent],
+) -> tuple[ConfounderEvent, ...]:
+    merged: dict[str, ConfounderEvent] = {}
+    for group in groups:
+        for item in group:
+            merged[item.event_id] = item
+    return tuple(merged.values())
+
+
 def _recommend(
     *,
     kind: InterventionKind,
     claim_effect: bool,
     incremental_gross_margin: float,
     iromi: float | None,
+    outcome_qualified: bool = True,
 ) -> Recommendation:
-    if not claim_effect:
+    if not claim_effect or not outcome_qualified:
         return Recommendation.INCONCLUSIVE
     if incremental_gross_margin <= 0:
         return Recommendation.STOP
@@ -211,6 +265,7 @@ class InterventionWorkflow:
         intervention_id: str | None = None,
     ) -> Intervention:
         resolved_kind = InterventionKind(kind)
+        self._guard_no_bandit_activation(action_spec)
         if self.campaign_budget_authority is not None:
             action_spec = self.campaign_budget_authority.prepare_action(kind=resolved_kind,
                 store_id=store_id, action_spec=action_spec)
@@ -242,6 +297,144 @@ class InterventionWorkflow:
         if self.campaign_budget_authority is not None:
             self.campaign_budget_authority.register_case(intervention)
         return intervention
+
+    def open_case_from_priceops(
+        self,
+        *,
+        handoff: Any,
+        store_id: str,
+        created_by: str,
+        planned_start: datetime,
+        planned_end: datetime,
+        expected_outcome: str,
+        tenant_id: str | None = None,
+        policy_version: str | None = None,
+        dataset_version: str = "",
+        source_snapshot_ids: Iterable[str] = (),
+        action_version: str = "",
+        rollback_plan_id: str | None = None,
+        exploration_enabled: bool = False,
+        window_spec: ObservationWindowSpec | None = None,
+        correlation_id: str = "",
+        idempotency_key: str | None = None,
+    ) -> Intervention:
+        """Consume a PriceOps treatment handoff into the standard approval lifecycle.
+
+        The case always starts at CANDIDATE and must still pass eligibility,
+        conflict checks, and separate human approval before execution.
+        """
+        if exploration_enabled:
+            raise InterventionError("bandit exploration activation is prohibited")
+        verified = self._verified_command_context.get()
+        if verified is not None and tenant_id is not None and tenant_id != verified[0]:
+            raise InterventionError("cross-tenant action handoff rejected: tenant mismatch")
+        if policy_version is not None and policy_version != self.policy_version:
+            raise InterventionError(
+                f"version drift detected: policy_version {policy_version!r} != {self.policy_version!r}"
+            )
+
+        if isinstance(handoff, dict):
+            plan_id = str(handoff.get("plan_id") or "").strip()
+            handoff_id = str(handoff.get("handoff_id") or "").strip()
+            execution_id = str(handoff.get("execution_id") or "").strip()
+            treatments = tuple(handoff.get("treatments") or ())
+            label_entry_id = str(handoff.get("label_registry_entry_id") or "").strip()
+            handoff_corr = str(handoff.get("correlation_id") or "")
+        else:
+            plan_id = str(getattr(handoff, "plan_id", "") or "").strip()
+            handoff_id = str(getattr(handoff, "handoff_id", "") or "").strip()
+            execution_id = str(getattr(handoff, "execution_id", "") or "").strip()
+            treatments = tuple(getattr(handoff, "treatments", ()) or ())
+            label_entry_id = str(getattr(handoff, "label_registry_entry_id", "") or "").strip()
+            handoff_corr = str(getattr(handoff, "correlation_id", "") or "")
+
+        if not plan_id or not execution_id:
+            raise InterventionError("priceops handoff requires plan_id and execution_id")
+
+        treatment_stores: set[str] = set()
+        for item in treatments:
+            item_store = item.get("store_id") if isinstance(item, dict) else getattr(item, "store_id", None)
+            if item_store:
+                treatment_stores.add(str(item_store))
+        if treatment_stores and store_id not in treatment_stores:
+            raise InterventionError(
+                f"priceops handoff does not target store {store_id}"
+            )
+
+        deduped_snapshots = _dedupe_str_tuple(source_snapshot_ids)
+        effective_action_version = action_version.strip() or execution_id
+        effective_tenant = tenant_id if tenant_id is not None else (verified[0] if verified else None)
+        effective_policy = policy_version or self.policy_version
+        binding = {
+            "source_module": "priceops",
+            "action_ref": plan_id,
+            "action_version": effective_action_version,
+            "execution_id": execution_id,
+            "handoff_id": handoff_id,
+            "label_registry_entry_id": label_entry_id,
+            "tenant_id": effective_tenant,
+            "policy_version": effective_policy,
+            "dataset_version": dataset_version,
+            "source_snapshot_ids": list(deduped_snapshots),
+            "idempotency_key": idempotency_key,
+            "external_delivery_executed": False,
+            "exploration_enabled": False,
+        }
+
+        for existing in self.repository.list_by_store(store_id):
+            existing_binding = existing.action_spec.get("action_outcome_binding")
+            if not isinstance(existing_binding, dict):
+                continue
+            same_key = (
+                idempotency_key is not None
+                and existing_binding.get("idempotency_key") == idempotency_key
+            )
+            same_handoff = (
+                existing_binding.get("source_module") == "priceops"
+                and existing_binding.get("action_ref") == plan_id
+                and existing_binding.get("execution_id") == execution_id
+            )
+            if not (same_key or same_handoff):
+                continue
+            comparable_keys = (
+                "source_module",
+                "action_ref",
+                "action_version",
+                "execution_id",
+                "handoff_id",
+                "tenant_id",
+                "policy_version",
+                "dataset_version",
+                "source_snapshot_ids",
+            )
+            if any(existing_binding.get(k) != binding.get(k) for k in comparable_keys):
+                raise InterventionError(
+                    "idempotency conflict: priceops handoff differs from existing intervention"
+                )
+            return existing
+
+        action_spec: dict[str, Any] = {
+            "priceops_plan_id": plan_id,
+            "priceops_handoff_id": handoff_id,
+            "priceops_execution_id": execution_id,
+            "label_registry_entry_id": label_entry_id,
+            "action_outcome_binding": binding,
+        }
+        if rollback_plan_id:
+            action_spec["rollback_plan_id"] = rollback_plan_id
+
+        return self.open_case(
+            store_id=store_id,
+            kind=InterventionKind.PRICE_CHANGE,
+            trigger_ref=f"priceops:{plan_id}",
+            expected_outcome=expected_outcome,
+            planned_start=planned_start,
+            planned_end=planned_end,
+            created_by=created_by,
+            window_spec=window_spec,
+            action_spec=action_spec,
+            correlation_id=correlation_id or handoff_corr,
+        )
 
     # -- assignment -------------------------------------------------------
 
@@ -383,7 +576,10 @@ class InterventionWorkflow:
     ) -> Intervention:
         intervention = self._require(intervention_id)
         self._require_status(intervention, {InterventionStatus.ELIGIBLE}, "propose action")
+        resolved_kind = InterventionKind(intervention.kind)
+        self._guard_no_bandit_activation(action_spec)
         merged = {**intervention.action_spec, **action_spec}
+        self._guard_no_bandit_activation(merged)
         if self.campaign_budget_authority is not None:
             merged = self.campaign_budget_authority.prepare_action(kind=intervention.kind,
                 store_id=intervention.store_id, action_spec=merged, existing=intervention)
@@ -695,10 +891,137 @@ class InterventionWorkflow:
         ad_spend: float = 0.0,
         measurement_method: str | None = None,
         correlation_id: str = "",
+        action_ref: str = "",
+        action_version: str = "",
+        source_module: str | None = None,
+        tenant_id: str | None = None,
+        exposure: ActionExposure | None = None,
+        treatment_store_ids: Iterable[str] = (),
+        control_store_ids: Iterable[str] = (),
+        control_group: ControlGroupSpec | None = None,
+        confounders: Iterable[ConfounderEvent] = (),
+        source_snapshot_ids: Iterable[str] = (),
+        dataset_version: str = "",
+        calculation_version: str = CALCULATION_VERSION,
+        report_id: str | None = None,
+        report_version: int | None = None,
+        evidence_assessable: bool = True,
+        insufficiency_reason: str | None = None,
+        expected_policy_version: str | None = None,
+        expected_action_version: str | None = None,
+        expected_dataset_version: str | None = None,
+        expected_snapshot_ids: Iterable[str] | None = None,
+        idempotency_key: str | None = None,
     ) -> Intervention:
         intervention = self._require(intervention_id)
-        self._require_status(intervention, {InterventionStatus.OBSERVING}, "collect outcome")
-        outcome = InterventionOutcome(
+        if exposure is not None and exposure.exploration_enabled:
+            raise InterventionError("bandit exploration activation is prohibited")
+
+        binding = self._action_binding(intervention)
+        bound_tenant = self._resolve_bound_tenant(intervention)
+        if tenant_id is not None and bound_tenant is not None and tenant_id != bound_tenant:
+            raise InterventionError(
+                f"cross-tenant outcome rejected: expected tenant {bound_tenant!r}, got {tenant_id!r}"
+            )
+        resolved_tenant = tenant_id if tenant_id is not None else bound_tenant
+        if exposure is not None and exposure.tenant_id is not None:
+            if resolved_tenant is not None and exposure.tenant_id != resolved_tenant:
+                raise InterventionError(
+                    f"cross-tenant exposure rejected: expected {resolved_tenant!r}, got {exposure.tenant_id!r}"
+                )
+            if resolved_tenant is None:
+                resolved_tenant = exposure.tenant_id
+
+        bound_policy = str(binding.get("policy_version") or intervention.policy_version)
+        if expected_policy_version is not None and expected_policy_version != bound_policy:
+            raise InterventionError(
+                f"version drift detected: policy_version {expected_policy_version!r} != {bound_policy!r}"
+            )
+
+        bound_action_ref = str(
+            binding.get("action_ref")
+            or intervention.action_spec.get("campaign_budget_binding", {}).get("campaign_id")
+            or ""
+        )
+        resolved_action_ref = action_ref or (exposure.action_ref if exposure else "") or bound_action_ref
+        if bound_action_ref and action_ref and action_ref != bound_action_ref:
+            raise InterventionError(
+                f"version drift detected: action_ref {action_ref!r} != bound {bound_action_ref!r}"
+            )
+
+        bound_action_version = str(binding.get("action_version") or "")
+        resolved_action_version = action_version or (exposure.action_version if exposure else "") or bound_action_version
+        if bound_action_version and action_version and action_version != bound_action_version:
+            raise InterventionError(
+                f"version drift detected: action_version {action_version!r} != bound {bound_action_version!r}"
+            )
+        if expected_action_version is not None and resolved_action_version != expected_action_version:
+            raise InterventionError(
+                f"version drift detected: action_version {resolved_action_version!r} != expected {expected_action_version!r}"
+            )
+
+        bound_dataset_version = str(
+            binding.get("dataset_version")
+            or intervention.action_spec.get("campaign_budget_binding", {}).get("declared_data_version")
+            or ""
+        )
+        resolved_dataset_version = (
+            dataset_version
+            or (exposure.dataset_version if exposure else "")
+            or bound_dataset_version
+        )
+        if bound_dataset_version and dataset_version and dataset_version != bound_dataset_version:
+            raise InterventionError(
+                f"version drift detected: dataset_version {dataset_version!r} != bound {bound_dataset_version!r}"
+            )
+        if expected_dataset_version is not None and resolved_dataset_version != expected_dataset_version:
+            raise InterventionError(
+                f"version drift detected: dataset_version {resolved_dataset_version!r} != expected {expected_dataset_version!r}"
+            )
+
+        resolved_snapshots = _dedupe_str_tuple(
+            (
+                *(binding.get("source_snapshot_ids") or ()),
+                *(exposure.source_snapshot_ids if exposure else ()),
+                *source_snapshot_ids,
+            )
+        )
+        if expected_snapshot_ids is not None:
+            expected_snap_set = set(_dedupe_str_tuple(expected_snapshot_ids))
+            if set(resolved_snapshots) != expected_snap_set:
+                raise InterventionError(
+                    "version drift detected: source_snapshot_ids mismatch"
+                )
+
+        resolved_source_module = (
+            source_module
+            or (exposure.source_module if exposure else "")
+            or str(binding.get("source_module") or "")
+            or (
+                "adlift"
+                if intervention.kind is InterventionKind.AD_CAMPAIGN
+                else "priceops"
+                if intervention.kind is InterventionKind.PRICE_CHANGE
+                else "intervention"
+            )
+        )
+        resolved_treatment_stores = _dedupe_str_tuple(
+            (
+                *(exposure.treatment_store_ids if exposure else ()),
+                *treatment_store_ids,
+            )
+        )
+        if not resolved_treatment_stores:
+            resolved_treatment_stores = (intervention.store_id,)
+        resolved_control_stores = _dedupe_str_tuple(
+            (
+                *(control_group.control_store_ids if control_group else ()),
+                *control_store_ids,
+            )
+        )
+        resolved_confounders = _merge_confounders(confounders)
+
+        candidate_outcome = InterventionOutcome(
             collected_at=datetime.now(UTC),
             incremental_revenue=incremental_revenue,
             incremental_gross_margin=incremental_gross_margin,
@@ -710,16 +1033,63 @@ class InterventionWorkflow:
             randomized=randomized,
             ad_spend=ad_spend,
             measurement_method=measurement_method or "panel_did",
+            action_ref=resolved_action_ref,
+            action_version=resolved_action_version,
+            source_module=resolved_source_module,
+            tenant_id=resolved_tenant,
+            exposure=exposure,
+            treatment_store_ids=resolved_treatment_stores,
+            control_store_ids=resolved_control_stores,
+            control_group=control_group,
+            confounders=resolved_confounders,
+            source_snapshot_ids=resolved_snapshots,
+            dataset_version=resolved_dataset_version,
+            calculation_version=calculation_version,
+            report_id=report_id,
+            report_version=report_version,
+            evidence_assessable=evidence_assessable,
+            insufficiency_reason=insufficiency_reason,
+            idempotency_key=idempotency_key,
         )
+
+        if (
+            self._lifecycle_transition.get() is None
+            and idempotency_key is not None
+            and intervention.outcome is not None
+            and intervention.outcome.idempotency_key == idempotency_key
+        ):
+            if self._outcome_fingerprint(intervention.outcome) == self._outcome_fingerprint(candidate_outcome):
+                return intervention
+            raise InterventionError(
+                f"idempotency conflict: outcome payload differs for key {idempotency_key!r}"
+            )
+
+        self._require_status(intervention, {InterventionStatus.OBSERVING}, "collect outcome")
         updated = intervention.with_transition(
             to_status=InterventionStatus.OBSERVING,
             actor=actor,
             action="collect_outcome",
             reason="outcome collected",
             correlation_id=correlation_id,
-            outcome=outcome,
+            outcome=candidate_outcome,
         )
         self._save_lifecycle(updated)
+        audit_extra: dict[str, Any] = {
+            "action_ref": candidate_outcome.action_ref,
+            "action_version": candidate_outcome.action_version,
+            "source_module": candidate_outcome.source_module,
+            "source_snapshot_ids": list(candidate_outcome.source_snapshot_ids),
+            "dataset_version": candidate_outcome.dataset_version,
+            "calculation_version": candidate_outcome.calculation_version,
+            "control_store_ids": list(candidate_outcome.control_store_ids),
+            "confounder_ids": [c.event_id for c in candidate_outcome.confounders],
+            "confounder_kinds": [c.kind for c in candidate_outcome.confounders],
+            "report_id": candidate_outcome.report_id,
+            "report_version": candidate_outcome.report_version,
+            "idempotency_key": candidate_outcome.idempotency_key,
+        }
+        if resolved_tenant is not None:
+            audit_extra["tenant_id"] = resolved_tenant
         self._audit(
             updated,
             action="collect_outcome",
@@ -727,8 +1097,308 @@ class InterventionWorkflow:
             actor=actor,
             correlation_id=correlation_id,
             reason="outcome collected",
+            extra=audit_extra,
         )
         return updated
+
+    def collect_adlift_outcome(
+        self,
+        intervention_id: str,
+        *,
+        report: Any,
+        actor: str,
+        dataset_version: str = "",
+        action_version: str | None = None,
+        extra_confounders: Iterable[ConfounderEvent] = (),
+        expected_policy_version: str | None = None,
+        expected_action_version: str | None = None,
+        expected_dataset_version: str | None = None,
+        expected_snapshot_ids: Iterable[str] | None = None,
+        tenant_id: str | None = None,
+        idempotency_key: str | None = None,
+        correlation_id: str = "",
+    ) -> Intervention:
+        """Consume an AdLift IncrementalityReport into InterventionOutcome."""
+        intervention = self._require(intervention_id)
+        if intervention.kind is not InterventionKind.AD_CAMPAIGN:
+            raise InterventionError(
+                f"adlift outcome requires AD_CAMPAIGN intervention, got {intervention.kind.value}"
+            )
+        if intervention.store_id not in tuple(report.treatment_store_ids):
+            raise InterventionError(
+                f"adlift report {report.campaign_id} does not include store {intervention.store_id}"
+            )
+        budget_binding = intervention.action_spec.get("campaign_budget_binding")
+        action_binding = self._action_binding(intervention)
+        bound_campaign_id = (
+            (budget_binding.get("campaign_id") if isinstance(budget_binding, dict) else None)
+            or action_binding.get("action_ref")
+        )
+        if bound_campaign_id and report.campaign_id != bound_campaign_id:
+            raise InterventionError(
+                f"version drift detected: campaign_id {report.campaign_id!r} != bound {bound_campaign_id!r}"
+            )
+
+        pretrend_raw = (
+            report.pre_trend_status.value
+            if hasattr(report.pre_trend_status, "value")
+            else str(report.pre_trend_status)
+        )
+        mapped_pretrend = (
+            PretrendStatus.PASS
+            if pretrend_raw == "PASS"
+            else PretrendStatus.FAIL
+            if pretrend_raw == "FAIL"
+            else PretrendStatus.INCONCLUSIVE
+        )
+        control_ids = _dedupe_str_tuple(report.control_store_ids)
+        has_control_group = bool(control_ids)
+        matched_pairs = tuple(
+            (str(m.treatment_store_id), str(m.control_store_id))
+            for m in getattr(report, "matched_controls", ())
+        )
+        control_group = (
+            ControlGroupSpec(
+                control_store_ids=control_ids,
+                matched_pairs=matched_pairs,
+                matching_method="nearest_pre_average" if matched_pairs else "",
+                pretrend_status=mapped_pretrend,
+            )
+            if has_control_group
+            else None
+        )
+
+        window = intervention.observation_window
+        conf_start = window.opened_at if window else intervention.planned_start
+        conf_end = window.outcome_window_end if window else intervention.planned_end
+        contamination_confounders = tuple(
+            ConfounderEvent(
+                event_id=f"adlift-contamination:{report.report_id}:{finding.store_id}:{index}",
+                kind="contamination",
+                store_id=str(finding.store_id),
+                started_at=conf_start,
+                ended_at=conf_end,
+                severity="blocking",
+                source_ref=",".join(str(x) for x in finding.intervention_ids),
+                description=f"AdLift {finding.role} store contamination",
+            )
+            for index, finding in enumerate(getattr(report, "contamination", ()))
+        )
+
+        resolved_snapshots = _dedupe_str_tuple(getattr(report, "source_snapshot_ids", ()))
+        resolved_action_version = action_version or f"report-v{report.report_version}"
+        bound_tenant = self._resolve_bound_tenant(intervention)
+        effective_tenant = tenant_id if tenant_id is not None else bound_tenant
+        exposure = ActionExposure(
+            source_module="adlift",
+            action_ref=str(report.campaign_id),
+            action_version=resolved_action_version,
+            execution_id=(
+                intervention.execution.execution_id if intervention.execution else ""
+            ),
+            tenant_id=effective_tenant,
+            treatment_store_ids=tuple(str(s) for s in report.treatment_store_ids),
+            exposure_start=conf_start,
+            exposure_end=conf_end,
+            exposed_units=len(report.treatment_store_ids),
+            ad_spend=float(report.ad_spend),
+            dataset_version=dataset_version,
+            source_snapshot_ids=resolved_snapshots,
+            external_delivery_executed=False,
+            exploration_enabled=False,
+        )
+        calc_version = (
+            f"{CALCULATION_VERSION}|adlift:"
+            f"{report.model_version}:{report.feature_version}:{report.policy_version}"
+        )
+        insufficiency = getattr(report, "insufficiency_reason", None)
+        insufficiency_code = (
+            insufficiency.value
+            if hasattr(insufficiency, "value")
+            else str(insufficiency)
+            if insufficiency is not None
+            else None
+        )
+        eval_method = (
+            EvaluationMethod.DID
+            if has_control_group
+            else EvaluationMethod.BEFORE_AFTER
+        )
+        return self.collect_outcome(
+            intervention_id,
+            actor=actor,
+            incremental_revenue=float(report.incremental_revenue),
+            incremental_gross_margin=float(report.incremental_gross_margin),
+            has_control_group=has_control_group,
+            pretrend_status=mapped_pretrend,
+            treatment_store_count=len(report.treatment_store_ids),
+            control_store_count=len(control_ids),
+            evaluation_method=eval_method,
+            randomized=False,
+            ad_spend=float(report.ad_spend),
+            measurement_method=str(report.measurement_method),
+            correlation_id=correlation_id,
+            action_ref=str(report.campaign_id),
+            action_version=resolved_action_version,
+            source_module="adlift",
+            tenant_id=effective_tenant,
+            exposure=exposure,
+            treatment_store_ids=tuple(str(s) for s in report.treatment_store_ids),
+            control_store_ids=control_ids,
+            control_group=control_group,
+            confounders=_merge_confounders(contamination_confounders, extra_confounders),
+            source_snapshot_ids=resolved_snapshots,
+            dataset_version=dataset_version,
+            calculation_version=calc_version,
+            report_id=str(report.report_id),
+            report_version=int(report.report_version),
+            evidence_assessable=bool(getattr(report, "evidence_assessable", True)),
+            insufficiency_reason=insufficiency_code,
+            expected_policy_version=expected_policy_version,
+            expected_action_version=expected_action_version,
+            expected_dataset_version=expected_dataset_version,
+            expected_snapshot_ids=expected_snapshot_ids,
+            idempotency_key=idempotency_key,
+        )
+
+    def collect_priceops_outcome(
+        self,
+        intervention_id: str,
+        *,
+        evaluation: Any,
+        actor: str,
+        incremental_revenue: float | None = None,
+        has_control_group: bool = False,
+        pretrend_status: PretrendStatus | str = PretrendStatus.INCONCLUSIVE,
+        treatment_store_ids: Iterable[str] = (),
+        control_store_ids: Iterable[str] = (),
+        control_group: ControlGroupSpec | None = None,
+        confounders: Iterable[ConfounderEvent] = (),
+        source_snapshot_ids: Iterable[str] = (),
+        dataset_version: str = "",
+        action_version: str | None = None,
+        tenant_id: str | None = None,
+        randomized: bool = False,
+        expected_policy_version: str | None = None,
+        expected_action_version: str | None = None,
+        expected_dataset_version: str | None = None,
+        expected_snapshot_ids: Iterable[str] | None = None,
+        idempotency_key: str | None = None,
+        correlation_id: str = "",
+    ) -> Intervention:
+        """Consume a PriceOps PricingEffectEvaluation into InterventionOutcome."""
+        intervention = self._require(intervention_id)
+        if intervention.kind is not InterventionKind.PRICE_CHANGE:
+            raise InterventionError(
+                f"priceops outcome requires PRICE_CHANGE intervention, got {intervention.kind.value}"
+            )
+        plan_id = str(getattr(evaluation, "plan_id", "") or "").strip()
+        if not plan_id:
+            raise InterventionError("priceops evaluation requires plan_id")
+        action_binding = self._action_binding(intervention)
+        bound_plan_id = str(
+            action_binding.get("action_ref")
+            or intervention.action_spec.get("priceops_plan_id")
+            or ""
+        )
+        if bound_plan_id and plan_id != bound_plan_id:
+            raise InterventionError(
+                f"version drift detected: plan_id {plan_id!r} != bound {bound_plan_id!r}"
+            )
+
+        resolved_treatment = _dedupe_str_tuple(treatment_store_ids) or (intervention.store_id,)
+        resolved_control = _dedupe_str_tuple(
+            (
+                *(control_group.control_store_ids if control_group else ()),
+                *control_store_ids,
+            )
+        )
+        resolved_pretrend = PretrendStatus(pretrend_status)
+        effective_control_group = control_group
+        if effective_control_group is None and has_control_group and resolved_control:
+            effective_control_group = ControlGroupSpec(
+                control_store_ids=resolved_control,
+                matching_method="matched_cohort",
+                pretrend_status=resolved_pretrend,
+            )
+
+        window = intervention.observation_window
+        exp_start = window.opened_at if window else intervention.planned_start
+        exp_end = window.outcome_window_end if window else intervention.planned_end
+        resolved_action_version = (
+            action_version
+            or str(action_binding.get("action_version") or "")
+            or str(getattr(evaluation, "evaluation_id", "") or plan_id)
+        )
+        resolved_dataset_version = dataset_version or str(action_binding.get("dataset_version") or "")
+        resolved_snapshots = _dedupe_str_tuple(
+            (*(action_binding.get("source_snapshot_ids") or ()), *source_snapshot_ids)
+        )
+        bound_tenant = self._resolve_bound_tenant(intervention)
+        effective_tenant = tenant_id if tenant_id is not None else bound_tenant
+        exposure = ActionExposure(
+            source_module="priceops",
+            action_ref=plan_id,
+            action_version=resolved_action_version,
+            execution_id=(
+                intervention.execution.execution_id if intervention.execution else ""
+            ),
+            tenant_id=effective_tenant,
+            treatment_store_ids=resolved_treatment,
+            exposure_start=exp_start,
+            exposure_end=exp_end,
+            exposed_units=len(resolved_treatment),
+            ad_spend=0.0,
+            dataset_version=resolved_dataset_version,
+            source_snapshot_ids=resolved_snapshots,
+            external_delivery_executed=False,
+            exploration_enabled=False,
+        )
+        actual_gm = float(evaluation.actual_incremental_gross_margin)
+        resolved_rev = float(incremental_revenue) if incremental_revenue is not None else actual_gm
+        method_raw = str(getattr(evaluation, "measurement_method", "before_after"))
+        eval_method = (
+            EvaluationMethod.DID
+            if has_control_group and "did" in method_raw.lower()
+            else EvaluationMethod.MATCHED_BEFORE_AFTER
+            if has_control_group
+            else EvaluationMethod.BEFORE_AFTER
+        )
+        calc_version = f"{CALCULATION_VERSION}|priceops:{method_raw}"
+        return self.collect_outcome(
+            intervention_id,
+            actor=actor,
+            incremental_revenue=resolved_rev,
+            incremental_gross_margin=actual_gm,
+            has_control_group=has_control_group,
+            pretrend_status=resolved_pretrend,
+            treatment_store_count=len(resolved_treatment),
+            control_store_count=len(resolved_control),
+            evaluation_method=eval_method,
+            randomized=randomized,
+            ad_spend=0.0,
+            measurement_method=method_raw,
+            correlation_id=correlation_id,
+            action_ref=plan_id,
+            action_version=resolved_action_version,
+            source_module="priceops",
+            tenant_id=effective_tenant,
+            exposure=exposure,
+            treatment_store_ids=resolved_treatment,
+            control_store_ids=resolved_control,
+            control_group=effective_control_group,
+            confounders=confounders,
+            source_snapshot_ids=resolved_snapshots,
+            dataset_version=resolved_dataset_version,
+            calculation_version=calc_version,
+            report_id=str(getattr(evaluation, "evaluation_id", "") or "") or None,
+            evidence_assessable=True,
+            expected_policy_version=expected_policy_version,
+            expected_action_version=expected_action_version,
+            expected_dataset_version=expected_dataset_version,
+            expected_snapshot_ids=expected_snapshot_ids,
+            idempotency_key=idempotency_key,
+        )
 
     # -- effect evaluation + label writeback ------------------------------
 
@@ -740,6 +1410,12 @@ class InterventionWorkflow:
         now: datetime | None = None,
         replicated: bool = False,
         correlation_id: str = "",
+        tenant_id: str | None = None,
+        extra_confounders: Iterable[ConfounderEvent] = (),
+        expected_policy_version: str | None = None,
+        expected_action_version: str | None = None,
+        expected_dataset_version: str | None = None,
+        expected_calculation_version: str | None = None,
     ) -> EffectEvaluationOutcome:
         intervention = self._require(intervention_id)
         # Also allow EVALUATING so that an immature-evaluate can be retried once
@@ -757,34 +1433,134 @@ class InterventionWorkflow:
         if intervention.observation_window is None:
             raise InterventionError("cannot evaluate effect without an observation window")
 
-        evaluated_at = now or datetime.now(UTC)
         outcome = intervention.outcome
         window = intervention.observation_window
+        binding = self._action_binding(intervention)
+        bound_tenant = self._resolve_bound_tenant(intervention)
+        if tenant_id is not None and bound_tenant is not None and tenant_id != bound_tenant:
+            raise InterventionError(
+                f"cross-tenant evaluation rejected: expected {bound_tenant!r}, got {tenant_id!r}"
+            )
+        if outcome.tenant_id is not None and bound_tenant is not None and outcome.tenant_id != bound_tenant:
+            raise InterventionError(
+                f"cross-tenant evaluation rejected: outcome tenant {outcome.tenant_id!r} != {bound_tenant!r}"
+            )
+        if tenant_id is not None and outcome.tenant_id is not None and outcome.tenant_id != tenant_id:
+            raise InterventionError(
+                f"cross-tenant evaluation rejected: expected {tenant_id!r}, got {outcome.tenant_id!r}"
+            )
+        resolved_tenant = tenant_id if tenant_id is not None else (outcome.tenant_id if outcome.tenant_id is not None else bound_tenant)
+
+        bound_policy = str(binding.get("policy_version") or intervention.policy_version)
+        if expected_policy_version is not None and expected_policy_version != bound_policy:
+            raise InterventionError(
+                f"version drift detected: policy_version {expected_policy_version!r} != {bound_policy!r}"
+            )
+        if expected_action_version is not None and outcome.action_version != expected_action_version:
+            raise InterventionError(
+                f"version drift detected: action_version {outcome.action_version!r} != {expected_action_version!r}"
+            )
+        if expected_dataset_version is not None and outcome.dataset_version != expected_dataset_version:
+            raise InterventionError(
+                f"version drift detected: dataset_version {outcome.dataset_version!r} != {expected_dataset_version!r}"
+            )
+        if (
+            expected_calculation_version is not None
+            and outcome.calculation_version != expected_calculation_version
+        ):
+            raise InterventionError(
+                f"version drift detected: calculation_version {outcome.calculation_version!r} != {expected_calculation_version!r}"
+            )
+
+        evaluated_at = now or datetime.now(UTC)
         mature = window.is_mature(now=evaluated_at)
+
+        relevant_treatment_stores = outcome.treatment_store_ids or (intervention.store_id,)
+        control_ids = _dedupe_str_tuple(
+            outcome.control_group.control_store_ids
+            if (outcome.control_group and outcome.control_group.control_store_ids)
+            else outcome.control_store_ids
+        )
+        relevant_stores = set(relevant_treatment_stores) | set(control_ids) | {intervention.store_id}
+
+        explicit_confounders = [
+            conf
+            for conf in _merge_confounders(outcome.confounders, extra_confounders)
+            if conf.is_blocking
+            and conf.store_id in relevant_stores
+            and conf.overlaps(window.opened_at, window.maturity_time)
+        ]
+        overlap_confounders = self._detect_overlapping_confounders(
+            intervention,
+            window=window,
+            relevant_stores=relevant_stores,
+        )
+        active_confounders = _merge_confounders(explicit_confounders, overlap_confounders)
+
+        control_overlaps_treatment = bool(set(control_ids) & set(relevant_treatment_stores))
+        empty_control_group = (
+            outcome.has_control_group
+            and outcome.control_store_count <= 0
+            and not control_ids
+        )
+        effective_has_control = (
+            outcome.has_control_group
+            and not control_overlaps_treatment
+            and not (outcome.control_group is not None and not outcome.control_group.control_store_ids)
+        )
+
+        disqualification_reasons: list[str] = []
+        if not mature:
+            disqualification_reasons.append("observation_window_not_mature")
+        if not outcome.evidence_assessable:
+            disqualification_reasons.append(
+                f"unassessable:{outcome.insufficiency_reason or 'INSUFFICIENT_EVIDENCE'}"
+            )
+        if not outcome.has_control_group:
+            disqualification_reasons.append("no_control_group")
+        if control_overlaps_treatment:
+            disqualification_reasons.append("control_overlaps_treatment")
+        if empty_control_group:
+            disqualification_reasons.append("empty_control_group")
+        if outcome.pretrend_status is not PretrendStatus.PASS:
+            disqualification_reasons.append(
+                f"pretrend_{outcome.pretrend_status.value.lower()}"
+            )
+        for conf in active_confounders:
+            tag = f"confounder:{conf.kind.lower()}"
+            if tag not in disqualification_reasons:
+                disqualification_reasons.append(tag)
+
+        outcome_qualified = len(disqualification_reasons) == 0
 
         evidence = resolve_evidence_level(
             mature=mature,
-            has_control_group=outcome.has_control_group,
+            has_control_group=effective_has_control,
             pretrend_status=outcome.pretrend_status,
             randomized=outcome.randomized,
             replicated=replicated,
+            has_confounders=bool(active_confounders),
+            evidence_assessable=outcome.evidence_assessable,
         )
         claim_effect = can_claim_effect(evidence)
         claim_causal = can_claim_causal(evidence)
 
-        limitations: list[str] = []
-        if not mature:
-            limitations.append("observation_window_not_mature")
-        if not outcome.has_control_group:
-            limitations.append("no_control_group")
-        if outcome.pretrend_status is not PretrendStatus.PASS:
-            limitations.append(f"pretrend_{outcome.pretrend_status.value.lower()}")
+        limitations = list(disqualification_reasons)
 
         recommendation = _recommend(
             kind=intervention.kind,
             claim_effect=claim_effect,
             incremental_gross_margin=outcome.incremental_gross_margin,
             iromi=outcome.iromi,
+            outcome_qualified=outcome_qualified,
+        )
+
+        audit_event_id = str(uuid4())
+        resolved_action_ref = outcome.action_ref or str(binding.get("action_ref") or "")
+        resolved_action_version = outcome.action_version or str(binding.get("action_version") or "")
+        resolved_dataset_version = outcome.dataset_version or str(binding.get("dataset_version") or "")
+        resolved_snapshots = _dedupe_str_tuple(
+            (*(binding.get("source_snapshot_ids") or ()), *outcome.source_snapshot_ids)
         )
 
         # Effect figures are only surfaced once an effect may be claimed; an
@@ -802,6 +1578,20 @@ class InterventionWorkflow:
             recommendation=recommendation,
             observation_mature=mature,
             limitations=tuple(limitations),
+            outcome_qualified=outcome_qualified,
+            disqualification_reasons=tuple(disqualification_reasons),
+            action_ref=resolved_action_ref,
+            action_version=resolved_action_version,
+            source_module=outcome.source_module,
+            tenant_id=resolved_tenant,
+            control_store_ids=control_ids,
+            confounders=active_confounders,
+            source_snapshot_ids=resolved_snapshots,
+            dataset_version=resolved_dataset_version,
+            calculation_version=outcome.calculation_version,
+            report_id=outcome.report_id,
+            report_version=outcome.report_version,
+            audit_event_id=audit_event_id,
         )
 
         evaluating = intervention.with_transition(
@@ -843,10 +1633,54 @@ class InterventionWorkflow:
             measurement_method=outcome.measurement_method,
             can_claim_effect=claim_effect,
             can_claim_causal=claim_causal,
+            action_ref=resolved_action_ref,
+            action_version=resolved_action_version,
+            source_module=outcome.source_module,
+            tenant_id=resolved_tenant,
+            control_store_ids=control_ids,
+            confounders=active_confounders,
+            source_snapshot_ids=resolved_snapshots,
+            dataset_version=resolved_dataset_version,
+            policy_version=bound_policy,
+            calculation_version=outcome.calculation_version,
+            outcome_qualified=outcome_qualified,
+            disqualification_reasons=tuple(disqualification_reasons),
+            report_id=outcome.report_id,
+            report_version=outcome.report_version,
+            audit_event_id=audit_event_id,
+            correlation_id=correlation_id,
+            external_delivery_executed=False,
         )
         for hook in self.label_hooks:
             hook(label)
 
+        audit_extra: dict[str, Any] = {
+            "evidence_level": evidence.value,
+            "can_claim_effect": claim_effect,
+            "can_claim_causal": claim_causal,
+            "observation_mature": mature,
+            "recommendation": recommendation.value,
+            "label_written": len(self.label_hooks) > 0,
+            "action_ref": resolved_action_ref,
+            "action_version": resolved_action_version,
+            "source_module": outcome.source_module,
+            "source_snapshot_ids": list(resolved_snapshots),
+            "dataset_version": resolved_dataset_version,
+            "calculation_version": outcome.calculation_version,
+            "outcome_window_start": window.opened_at.isoformat(),
+            "outcome_window_end": window.outcome_window_end.isoformat(),
+            "label_maturity_time": window.maturity_time.isoformat(),
+            "control_store_ids": list(control_ids),
+            "confounder_ids": [c.event_id for c in active_confounders],
+            "confounder_kinds": [c.kind for c in active_confounders],
+            "outcome_qualified": outcome_qualified,
+            "disqualification_reasons": list(disqualification_reasons),
+            "report_id": outcome.report_id,
+            "report_version": outcome.report_version,
+            "external_delivery_executed": False,
+        }
+        if resolved_tenant is not None:
+            audit_extra["tenant_id"] = resolved_tenant
         audit_event = self._audit(
             saved,
             action="evaluate_effect",
@@ -854,14 +1688,8 @@ class InterventionWorkflow:
             actor=actor,
             correlation_id=correlation_id,
             reason=f"evidence {evidence.value}",
-            extra={
-                "evidence_level": evidence.value,
-                "can_claim_effect": claim_effect,
-                "can_claim_causal": claim_causal,
-                "observation_mature": mature,
-                "recommendation": recommendation.value,
-                "label_written": len(self.label_hooks) > 0,
-            },
+            extra=audit_extra,
+            event_id=audit_event_id,
         )
         return EffectEvaluationOutcome(
             intervention=saved,
@@ -1280,7 +2108,270 @@ class InterventionWorkflow:
             items = [i for i in items if i.kind == target_kind]
         return items
 
+    def get_action_outcome_readback(
+        self,
+        intervention_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> ActionOutcomeReadback | None:
+        """Read back an action-outcome linkage from existing repository, labels, and audit."""
+        intervention = self.repository.get(intervention_id)
+        if intervention is None:
+            return None
+        if tenant_id is not None:
+            case_tenant = self._resolve_case_tenant_for_readback(intervention)
+            if case_tenant != tenant_id:
+                return None
+        label = self._read_label(intervention.intervention_id)
+        if tenant_id is not None and label is not None and label.tenant_id is not None:
+            if label.tenant_id != tenant_id:
+                return None
+        events = self._events_for_intervention(intervention.intervention_id, tenant_id=tenant_id)
+        return ActionOutcomeReadback(
+            intervention=intervention,
+            outcome=intervention.outcome,
+            effect=intervention.effect,
+            label=label,
+            audit_events=events,
+        )
+
+    def query_action_outcomes(
+        self,
+        *,
+        tenant_id: str | None = None,
+        store_id: str | None = None,
+        action_ref: str | None = None,
+        action_version: str | None = None,
+        snapshot_id: str | None = None,
+        observation_start: datetime | None = None,
+        observation_end: datetime | None = None,
+        calculation_version: str | None = None,
+        audit_event_id: str | None = None,
+        correlation_id: str | None = None,
+        qualified_only: bool = False,
+        mature_only: bool = False,
+    ) -> list[ActionOutcomeReadback]:
+        """Query action-outcome readbacks across existing repositories without a second registry."""
+        items = self.repository.list_by_store(store_id) if store_id else self.repository.list_all()
+        results: list[ActionOutcomeReadback] = []
+        for item in items:
+            readback = self.get_action_outcome_readback(
+                item.intervention_id, tenant_id=tenant_id
+            )
+            if readback is None:
+                continue
+            outcome = readback.outcome
+            effect = readback.effect
+            label = readback.label
+            binding = self._action_binding(item)
+            item_action_ref = (
+                (effect.action_ref if effect else "")
+                or (outcome.action_ref if outcome else "")
+                or (label.action_ref if label else "")
+                or str(binding.get("action_ref") or "")
+            )
+            if action_ref is not None and item_action_ref != action_ref:
+                continue
+            item_action_version = (
+                (effect.action_version if effect else "")
+                or (outcome.action_version if outcome else "")
+                or (label.action_version if label else "")
+                or str(binding.get("action_version") or "")
+            )
+            if action_version is not None and item_action_version != action_version:
+                continue
+            item_snapshots = _dedupe_str_tuple(
+                (
+                    *(effect.source_snapshot_ids if effect else ()),
+                    *(outcome.source_snapshot_ids if outcome else ()),
+                    *(label.source_snapshot_ids if label else ()),
+                    *(binding.get("source_snapshot_ids") or ()),
+                )
+            )
+            if snapshot_id is not None and snapshot_id not in item_snapshots:
+                continue
+            window = item.observation_window
+            if observation_start is not None:
+                if window is None or window.opened_at < observation_start:
+                    continue
+            if observation_end is not None:
+                if window is None or window.maturity_time > observation_end:
+                    continue
+            item_calc_version = (
+                (effect.calculation_version if effect else "")
+                or (outcome.calculation_version if outcome else "")
+                or (label.calculation_version if label else "")
+            )
+            if calculation_version is not None and item_calc_version != calculation_version:
+                continue
+            if audit_event_id is not None:
+                event_ids = {event.event_id for event in readback.audit_events}
+                if effect and effect.audit_event_id:
+                    event_ids.add(effect.audit_event_id)
+                if label and label.audit_event_id:
+                    event_ids.add(label.audit_event_id)
+                if audit_event_id not in event_ids:
+                    continue
+            if correlation_id is not None:
+                if not any(event.correlation_id == correlation_id for event in readback.audit_events):
+                    continue
+            if qualified_only and (effect is None or not effect.outcome_qualified):
+                continue
+            if mature_only and (effect is None or not effect.observation_mature):
+                continue
+            results.append(readback)
+        return results
+
     # -- internals --------------------------------------------------------
+
+    @staticmethod
+    def _guard_no_bandit_activation(action_spec: dict[str, Any] | None) -> None:
+        if not isinstance(action_spec, dict):
+            return
+        if action_spec.get("exploration_enabled") is True:
+            raise InterventionError("bandit exploration activation is prohibited")
+        nested = action_spec.get("action_outcome_binding")
+        if isinstance(nested, dict) and nested.get("exploration_enabled") is True:
+            raise InterventionError("bandit exploration activation is prohibited")
+
+    @staticmethod
+    def _action_binding(intervention: Intervention) -> dict[str, Any]:
+        binding = intervention.action_spec.get("action_outcome_binding")
+        return dict(binding) if isinstance(binding, dict) else {}
+
+    def _resolve_bound_tenant(self, intervention: Intervention) -> str | None:
+        candidates: list[str] = []
+        verified = self._verified_command_context.get()
+        if verified is not None:
+            candidates.append(verified[0])
+        action_binding = self._action_binding(intervention)
+        if action_binding.get("tenant_id"):
+            candidates.append(str(action_binding["tenant_id"]))
+        budget_binding = intervention.action_spec.get("campaign_budget_binding")
+        if isinstance(budget_binding, dict) and budget_binding.get("tenant_id"):
+            candidates.append(str(budget_binding["tenant_id"]))
+        unique = list(dict.fromkeys(candidates))
+        if len(unique) > 1:
+            raise InterventionError("cross-tenant binding mismatch on intervention")
+        return unique[0] if unique else None
+
+    def _resolve_case_tenant_for_readback(self, intervention: Intervention) -> str | None:
+        if intervention.effect and intervention.effect.tenant_id:
+            return intervention.effect.tenant_id
+        if intervention.outcome and intervention.outcome.tenant_id:
+            return intervention.outcome.tenant_id
+        bound = self._resolve_bound_tenant(intervention)
+        if bound is not None:
+            return bound
+        for event in self._events_for_intervention(intervention.intervention_id):
+            tenant = event.metadata.get("tenant_id")
+            if isinstance(tenant, str) and tenant:
+                return tenant
+        return None
+
+    def _read_label(self, intervention_id: str) -> LabelRecord | None:
+        for hook in self.label_hooks:
+            getter = getattr(hook, "get", None)
+            if callable(getter):
+                label = getter(intervention_id)
+                if label is not None:
+                    return label
+        return None
+
+    def _events_for_intervention(
+        self, intervention_id: str, *, tenant_id: str | None = None
+    ) -> tuple[AuditEvent, ...]:
+        resource = f"intervention/{intervention_id}"
+        events = self.audit_log.list_events(tenant_id=tenant_id)
+        return tuple(
+            event
+            for event in events
+            if event.event_type == "intervention.lifecycle.v1" and event.resource == resource
+        )
+
+    @staticmethod
+    def _outcome_fingerprint(outcome: InterventionOutcome) -> tuple[Any, ...]:
+        return (
+            outcome.action_ref,
+            outcome.action_version,
+            outcome.source_module,
+            outcome.tenant_id,
+            outcome.dataset_version,
+            outcome.calculation_version,
+            outcome.incremental_revenue,
+            outcome.incremental_gross_margin,
+            outcome.has_control_group,
+            outcome.pretrend_status,
+            outcome.treatment_store_count,
+            outcome.control_store_count,
+            outcome.evaluation_method,
+            outcome.randomized,
+            outcome.ad_spend,
+            outcome.measurement_method,
+            outcome.report_id,
+            outcome.report_version,
+            outcome.source_snapshot_ids,
+            outcome.treatment_store_ids,
+            outcome.control_store_ids,
+            outcome.confounders,
+            outcome.evidence_assessable,
+            outcome.insufficiency_reason,
+        )
+
+    def _detect_overlapping_confounders(
+        self,
+        intervention: Intervention,
+        *,
+        window: ObservationWindow,
+        relevant_stores: set[str],
+    ) -> list[ConfounderEvent]:
+        findings: list[ConfounderEvent] = []
+        excluded = {
+            InterventionStatus.STOPPED,
+            InterventionStatus.ROLLED_BACK,
+            InterventionStatus.REJECTED,
+            InterventionStatus.INELIGIBLE,
+        }
+        seen_ids: set[str] = set()
+        for store_id in sorted(relevant_stores):
+            for other in self.repository.list_by_store(store_id):
+                if (
+                    other.intervention_id == intervention.intervention_id
+                    or other.intervention_id in seen_ids
+                    or other.execution is None
+                    or other.observation_window is None
+                    or other.status in excluded
+                ):
+                    continue
+                other_window = other.observation_window
+                if not windows_overlap(
+                    window.opened_at,
+                    window.outcome_window_end,
+                    other_window.opened_at,
+                    other_window.outcome_window_end,
+                ):
+                    continue
+                seen_ids.add(other.intervention_id)
+                kind = (
+                    "concurrent_promotion"
+                    if other.kind is InterventionKind.PROMOTION
+                    else "equipment_outage"
+                    if other.kind in {InterventionKind.MAINTENANCE, InterventionKind.EXTERNAL_SHOCK}
+                    else "overlapping_intervention"
+                )
+                findings.append(
+                    ConfounderEvent(
+                        event_id=f"overlap:{other.intervention_id}",
+                        kind=kind,
+                        store_id=other.store_id,
+                        started_at=other_window.opened_at,
+                        ended_at=other_window.outcome_window_end,
+                        severity="blocking",
+                        source_ref=other.intervention_id,
+                        description=f"overlapping {other.kind.value} intervention",
+                    )
+                )
+        return findings
 
     @staticmethod
     def _check_version(intervention: Intervention, expected_version: int | None) -> None:
@@ -1330,6 +2421,7 @@ class InterventionWorkflow:
         correlation_id: str,
         reason: str,
         extra: dict[str, Any] | None = None,
+        event_id: str | None = None,
     ) -> AuditEvent:
         metadata: dict[str, Any] = {
             "store_id": intervention.store_id,
@@ -1347,6 +2439,9 @@ class InterventionWorkflow:
                 raise InterventionError("command actor differs from authenticated Principal")
             metadata.update(tenant_id=verified[0], actor_subject_id=verified[1],
                 actor_evidence="authenticated_principal.v1")
+        event_kwargs: dict[str, Any] = {}
+        if event_id is not None:
+            event_kwargs["event_id"] = event_id
         return self.audit_log.record(
             AuditEvent(
                 event_type="intervention.lifecycle.v1",
@@ -1356,12 +2451,14 @@ class InterventionWorkflow:
                 outcome=outcome,
                 correlation_id=correlation_id,
                 metadata=metadata,
+                **event_kwargs,
             )
         )
 
 
 __all__ = [
     "IROMI_BREAKEVEN",
+    "ActionOutcomeReadback",
     "AdjustmentOutcome",
     "EffectEvaluationOutcome",
     "InterventionWorkflow",
