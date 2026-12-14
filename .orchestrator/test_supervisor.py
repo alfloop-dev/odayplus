@@ -12066,6 +12066,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertNotIn("Revised repair plan", task["next"])
                 self.assertEqual(task["review_churn_epoch_failed_owners"], ["Codex", "Antigravity"])
                 self.assertEqual(len(status["handoffs"]), 1)
+                self.assertEqual(status["blockers"], [{
+                    "task_id": task_id, "owner": original["owner"],
+                    "waiting_for": "Orchestrator", "message": task["next"],
+                    "status": "open", "created_at": task["last_update"],
+                }])
+                self.assertNotIn("human_continuation_approval", task)
+                self.assertNotIn("review_churn_continuation_consumed_at", task)
+                self.assertEqual(ai_status.continuation_approval_gate_error(task), "task is not waiting for Human/Ops")
                 self.assertEqual(activity.call_args.args[1]["type"], "review_churn_supervisor_recovery")
                 self.assertTrue(supervisor.agent_can_take_task(config, task["owner"], task, role="owner"))
                 self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, {}, status))
@@ -12077,8 +12085,12 @@ class WorkerReassignmentTests(unittest.TestCase):
     def test_review_churn_waits_for_authorized_resume_after_orchestrator_plan(self) -> None:
         import dispatch_engine
 
-        for exhausted in ("owners", "reviewers"):
-            with self.subTest(exhausted=exhausted), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+        for exhausted, task_id, count in (
+            (lane, task_id, count)
+            for lane in ("owners", "reviewers")
+            for task_id, count in (("RECOVERY-A", 4), ("RECOVERY-B", 12), ("RECOVERY-C", 98))
+        ):
+            with self.subTest(exhausted=exhausted, task_id=task_id, count=count), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
                 root = Path(directory)
                 config = self._escalation_config()
                 config["paths"] = {key: str(root / key) for key in ("status_file", "activity_log", "event_queue")}
@@ -12088,12 +12100,13 @@ class WorkerReassignmentTests(unittest.TestCase):
                 }
                 config["providers"] = {name: {} for name in ("antigravity", "codex", "claude")}
                 config["ready_dispatcher"] = {"helper_execution_lease": {"enabled": False}}
-                status = self._churn_status(12)
+                status = self._churn_status(count)
                 status.update(blockers=[], handoffs=[], _status_write_revision="initial")
                 task = status["tasks"][0]
                 task.update(
-                    branch="task/P3-ESCALATE", task_class="implementation", priority="P1",
+                    id=task_id, branch=f"task/{task_id}", task_class="implementation", priority="P1",
                     artifacts=["existing.py"], verification=["pytest existing.py"],
+                    review_churn_reassigned_at_count=count - 2,
                     review_churn_epoch_failed_owners=["Codex"] if exhausted == "owners" else [],
                     next="Missing regression for stale revision race",
                 )
@@ -12117,7 +12130,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
                 stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
                 events = []
-                stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=lambda _cfg, event: events.append(event) or True))
+                stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=lambda _cfg, event, queued=events: queued.append(event) or True))
                 state = {"workers": {}, "queue": {"events": {}}}
                 for _ in range(3):
                     # Includes the real mainline blocked-task recovery guard.
@@ -12130,6 +12143,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                     self.assertEqual(saved["tasks"][0]["reviewer"], "Claude")
                     self.assertEqual(len(saved["handoffs"]), 1)
                     self.assertEqual(saved["handoffs"][0]["to"], "Orchestrator")
+                    self.assertNotEqual(saved["handoffs"][0]["from"], "Orchestrator")
+                    self.assertEqual(len(saved["blockers"]), 1)
+                    self.assertEqual(saved["blockers"][0]["task_id"], task_id)
+                    self.assertEqual(saved["blockers"][0]["status"], "open")
+                    self.assertEqual(saved["blockers"][0]["waiting_for"], "Orchestrator")
+                    self.assertEqual(saved["blockers"][0]["message"], saved["tasks"][0]["next"])
+                    self.assertNotIn("human_continuation_approval", saved["tasks"][0])
+                    self.assertNotIn("review_churn_continuation_consumed_at", saved["tasks"][0])
                     self.assertEqual(events, [])
                 activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
                 self.assertEqual(sum(event["type"] == "review_churn_supervisor_recovery" for event in activities), 1)
@@ -12179,10 +12200,57 @@ class WorkerReassignmentTests(unittest.TestCase):
                 before = path.read_text()
                 with self.assertRaisesRegex(SystemExit, "Only the owner.*or reviewer.*can reopen"):
                     ai_status.main(["ai_status.py", "reopen", task["id"], plan, "--reason=control_plane_recovery"])
+                with self.assertRaisesRegex(SystemExit, "Only the owner.*can start"):
+                    ai_status.main(["ai_status.py", "start", task["id"], plan])
                 self.assertEqual(path.read_text(), before)
+                for _ in range(3):
+                    supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity"])
+                self.assertEqual(path.read_text(), before)
+                self.assertEqual(json.loads(path.read_text())["blockers"][0]["status"], "open")
                 # Do not replace the missing deployed resume transaction with
                 # owner impersonation. Decision-layer release remains unverified.
                 self.assertEqual(events, [])
+
+    def test_review_churn_blocker_transaction_rejects_stale_or_concurrent_boards(self) -> None:
+        for concurrent in ("external_blocker", "updated_plan", "same_epoch_recovery"):
+            with self.subTest(concurrent=concurrent), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                config = self._escalation_config()
+                path = root / "ai-status.json"
+                config["paths"] = {"status_file": str(path), "activity_log": str(root / "activity.jsonl")}
+                snapshot = self._churn_status(4)
+                snapshot.update(blockers=[], handoffs=[], _status_write_revision="initial")
+                snapshot["tasks"][0]["review_churn_epoch_failed_owners"] = ["Codex"]
+                path.write_text(json.dumps(snapshot))
+                with (
+                    mock.patch.object(supervisor, "sync_status_pipeline", return_value=True) as sync,
+                    mock.patch.object(supervisor, "write_activity_log") as activity,
+                ):
+                    if concurrent == "same_epoch_recovery":
+                        self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, {}, deepcopy(snapshot)))
+                        committed = json.loads(path.read_text())
+                        self.assertEqual(len(committed["blockers"]), 1)
+                        self.assertEqual(len(committed["handoffs"]), 1)
+                        sync.reset_mock()
+                        activity.reset_mock()
+                    else:
+                        # An independent writer won after the scheduler read
+                        # the board. The scheduler cannot overwrite its gate
+                        # or plan with a handoff based on stale evidence.
+                        current = deepcopy(snapshot)
+                        current["_status_write_revision"] = "concurrent-writer"
+                        current["tasks"][0]["verification"] = ["pytest competing_writer.py"]
+                        if concurrent == "external_blocker":
+                            current["blockers"].append({
+                                "task_id": "P3-ESCALATE", "status": "open",
+                                "waiting_for": "Human/Ops", "message": "External acceptance pending",
+                            })
+                        path.write_text(json.dumps(current))
+                    before = path.read_text()
+                    self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, {}, snapshot))
+                    self.assertEqual(path.read_text(), before)
+                    sync.assert_not_called()
+                    self.assertEqual([call.args[1]["type"] for call in activity.call_args_list], ["stale_status_write_rejected"])
 
     def test_review_churn_no_independent_reviewer_waits_for_a_decision(self) -> None:
         config = self._escalation_config()

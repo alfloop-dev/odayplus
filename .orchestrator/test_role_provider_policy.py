@@ -209,7 +209,13 @@ _SOURCE_GIT: dict[str, Path] = {}
 
 
 @pytest.fixture(autouse=True)
-def _source_git_root(tmp_path: Path) -> Any:
+def _source_git_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    import ai_status
+
+    # Other suites may have imported ai_status under a module-scoped root
+    # which is already cleaned up. Own the real audit sink for this test and
+    # restore it afterwards; do not mock append_log and hide missing receipts.
+    monkeypatch.setattr(ai_status, "LOG_FILE", tmp_path / "ai-activity-log.jsonl")
     _SOURCE_GIT["root"] = tmp_path / "source-git"
     _OWNED_PATHS["status_file"] = tmp_path / "ai-status.json"
     _OWNED_PATHS["event_queue"] = tmp_path / "event-queue.jsonl"
@@ -1375,7 +1381,7 @@ def test_assign_refuses_codex_as_owner_of_implementation_class_work() -> None:
     assert state["tasks"] == []
 
 
-def test_assign_accepts_the_shape_the_policy_is_written_for() -> None:
+def test_assign_accepts_the_shape_the_policy_is_written_for(tmp_path: Path) -> None:
     import ai_status
 
     config = build_config()
@@ -1390,6 +1396,9 @@ def test_assign_accepts_the_shape_the_policy_is_written_for() -> None:
     assert [task["id"] for task in state["tasks"]] == ["ODP-X-003"]
     assert state["tasks"][0]["owner"] == "Claude"
     assert state["tasks"][0]["reviewer"] == "Codex"
+    assert ai_status.LOG_FILE == tmp_path / "ai-activity-log.jsonl"
+    audit = [json.loads(line) for line in ai_status.LOG_FILE.read_text().splitlines()]
+    assert any(entry["type"] == "assign" and entry["task_id"] == "ODP-X-003" for entry in audit)
 
 
 def test_assign_refuses_codex_as_owner_of_integration_class_work_too() -> None:
