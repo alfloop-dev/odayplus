@@ -293,7 +293,13 @@ def sync_dispatched_task_status(config: dict[str, Any], event: dict[str, Any]) -
         return False
 
     command_name, eligible_statuses = action
-    task = _task_index_from_status(config, sv.load_status(config)).get(task_id)
+    # A recovered run may have outlived its assignment or prerequisites.
+    # Recheck only actions which can advance the board, using the same
+    # canonical snapshot for eligibility, ownership and status below.
+    task_map = _task_index_from_status(config, sv.load_status(config))
+    if sv.stale_dispatch_skip_message(config, event, task_map):
+        return False
+    task = task_map.get(task_id)
     if not task:
         return False
     claim = task.get("helper_execution_lease") or {}

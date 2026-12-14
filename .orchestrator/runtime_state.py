@@ -486,6 +486,11 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
             continue
         latest = sorted(related, key=lambda item: item.get("last_event_at") or "", reverse=True)[0]
         if any(worker.get("status") in ACTIVE_WORKER_STATUSES for worker in related):
+            # Preserve an unacknowledged lease until process_queue rechecks the
+            # current task and synchronizes the dispatch. Rebuilding has no
+            # authority to silently advance the board.
+            if record.get("status") == "manual_pending" and (record.get("run_id") or record.get("lease_owner")):
+                continue
             record["status"] = "manual_pending" if any(worker.get("status") in {"manual_pending", "waiting_approval"} for worker in related) else "started"
             continue
         if any(worker.get("status") == "failed" for worker in related):
