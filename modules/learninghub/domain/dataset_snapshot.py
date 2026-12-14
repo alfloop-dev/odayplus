@@ -6,6 +6,11 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
 
+_GEOGRAPHIC_LABEL_WINDOWS = {
+    "candidate_site_view": ("candidate-site-view-v2", "realized_90d_net_revenue", 90),
+    "heatzone_training_view": ("heatzone-training-view-v2", "realized_28d_cell_net_revenue", 28),
+}
+
 
 @dataclass(frozen=True)
 class DqTriageRecord:
@@ -232,10 +237,12 @@ def validate_point_in_time(
                     "feature_snapshot_time",
                 )
             )
-        geographic_label = (
+        geographic_contract = _GEOGRAPHIC_LABEL_WINDOWS.get(
             record.view_name.removeprefix("model_ready.")
-            in {"candidate_site_view", "heatzone_training_view"}
-            and bool(record.labels or record.label_maturity_time)
+        )
+        geographic_label = geographic_contract is not None and bool(
+            record.labels or record.label_maturity_time
+            or (record.view_version == geographic_contract[0] and record.is_training_eligible)
         )
         if geographic_label or (
             record.label_maturity_time and record.label_maturity_time > record.feature_snapshot_time
@@ -285,16 +292,14 @@ def _future_label_maturity_issues(
     proves no leakage: a declared ``horizon_weeks`` observation window that
     bounds the maturity time, and a ``training_as_of_time`` cutoff showing the
     label had matured before it entered training. Rows without both pieces of
-    evidence keep the strict point-in-time rejection.
+    evidence keep the strict point-in-time rejection. Geographic v2 contracts
+    instead require the full 90/28-day window and permit actual late settlement
+    up to the training cutoff; view, version and label must match exactly.
     """
     # Geographic v2 labels observe a complete post-origin window, unlike
     # Forecast's bounded horizon maturity. Late settlement is valid evidence:
     # never clamp it back to the window end or to the feature snapshot.
-    geographic_contracts = {
-        "candidate_site_view": ("candidate-site-view-v2", "realized_90d_net_revenue", 90),
-        "heatzone_training_view": ("heatzone-training-view-v2", "realized_28d_cell_net_revenue", 28),
-    }
-    contract = geographic_contracts.get(record.view_name.removeprefix("model_ready."))
+    contract = _GEOGRAPHIC_LABEL_WINDOWS.get(record.view_name.removeprefix("model_ready."))
     if contract is not None:
         version, label, days = contract
         issues: list[PointInTimeIssue] = []
@@ -342,7 +347,10 @@ def _future_label_maturity_issues(
         horizon_weeks = float(horizon_raw) if horizon_raw not in (None, "") else None
     except (TypeError, ValueError):
         horizon_weeks = None
-    if horizon_weeks is None or horizon_weeks <= 0:
+    if (
+        record.view_name.removeprefix("model_ready.") != "forecast_training_view"
+        or horizon_weeks is None or horizon_weeks <= 0
+    ):
         return (
             PointInTimeIssue(
                 "label_not_mature",

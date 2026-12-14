@@ -22,11 +22,11 @@ import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID, uuid5
 
 import pytest
 from mlflow.tracking import MlflowClient
 
-from apps.data_platform.identifiers import store_id_for_place
 from models.shared_ml import (
     ArtifactKind,
     InMemoryArtifactStore,
@@ -50,7 +50,6 @@ from modules.learninghub import (
 )
 from modules.learninghub.domain.dataset_snapshot import (
     PointInTimeViolation,
-    build_dataset_snapshot,
 )
 from modules.learninghub.infrastructure.mlflow_adapter import (
     MlflowAliasSynchronizationError,
@@ -75,9 +74,6 @@ from tests.integration.test_model_ready_geo_views import (
     _install_minimal_authoritative_schema,
     _PsycopgInstallationClient,
     _seed_point_in_time_history,
-)
-from tests.integration.test_seed_snapshot_compatibility import (
-    build_sitescore_360_opening_bundle,
 )
 
 MODEL_NAME = "forecast_revenue_interval"
@@ -532,118 +528,87 @@ def test_registry_evidence_manifest_is_audit_complete(db_path) -> None:
     )
 
 
-@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
-def test_real_geo_rows_diagnose_dataset_snapshot_maturity_blocker(
-    intake_blank_db, db_path: str, monkeypatch: pytest.MonkeyPatch, model_key: str,
-) -> None:
-    """A diagnostic, NOT evidence that geographic model registration succeeds.
+@pytest.fixture
+def geographic_source(intake_blank_db, model_key: str):
+    """Real installed SQL -> load -> prepare; only THREE eligible rows per model.
 
-    Unlike the legacy registry-only fixtures below, these rows come from the
-    installed production SQL and pass the actual prepare_model_rows entrypoint.
-    The shared DatasetSnapshot gate currently rejects their 90/28-day labels:
-    only Forecast's horizon_weeks is admitted there. Do not move maturity back
-    to feature time or add a fabricated horizon to make this test register.
-    Fixing that gate requires scope outside this task's five owned files.
+    This causal source cohort is separate from the 360 opening-only cohort.
+    The expected ledger comes from the named source records, not from rebuilding
+    the prepared rows (or echoing a query of the view being checked).
     """
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://external-shared-mlflow.invalid")
-    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://external-shared-registry.invalid")
     spec = MODEL_SPECS[model_key]
-    start = datetime.combine(ORIGIN, datetime.min.time(), tzinfo=UTC)
+    namespace = UUID("f58c8d6c-baa1-4e58-9984-383fb725cd8a")
+    start = datetime(2025, 4, 1, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 1, tzinfo=UTC)
     bounds = DataBounds(start=start, end=start + timedelta(days=1), max_rows=100)
+    source_inventory = [
+        {
+            "tenant": str(uuid5(namespace, f"tenant:{name}")),
+            "store": str(uuid5(namespace, f"store:{name}:{role}")),
+            "source_store_id": f"SIMULATED-{name}-{role}",
+            "opened_on": ORIGIN if role == "target" else datetime(2024, 1, 1).date(),
+        }
+        for name in ("a", "b", "c") for role in ("prior", "target")
+    ]
     with intake_blank_db.connect() as connection:
         _install_minimal_authoritative_schema(connection)
-        tenant_a, target_a, _tenant_c, _target_c, _runs = _seed_point_in_time_history(connection)
+        _seed_point_in_time_history(connection)
+        for item in source_inventory:
+            connection.execute(
+                "UPDATE core.stores SET source_store_id = %s WHERE store_id = %s",
+                (item["source_store_id"], item["store"]),
+            )
+        actual_inventory = {
+            (str(tenant), str(store), source_store, opened)
+            for tenant, store, source_store, opened in connection.execute(
+                "SELECT tenant_id, store_id, source_store_id, opened_on FROM core.stores"
+            )
+        }
+        assert actual_inventory == {
+            (item["tenant"], item["store"], item["source_store_id"], item["opened_on"])
+            for item in source_inventory
+        }
         client = _PsycopgInstallationClient(connection)
         ModelReadyViewInstaller(client).install()
         source = PostgresModelReadySource(client)
-        loaded = replace(source.load(spec, bounds), as_of_time=datetime(2026, 1, 1, tzinfo=UTC))
+        loaded = replace(source.load(spec, bounds), as_of_time=cutoff)
         prepared = prepare_model_rows(spec, loaded)
-
-        # This small causal fixture has three tenants, not 360 training rows.
-        assert len(loaded.rows) == len(prepared) == 3
-        if model_key == "sitescore":
-            identities = connection.execute(
-                "SELECT tenant_id, store_id FROM core.stores WHERE opened_on = %s",
-                (ORIGIN,),
-            ).fetchall()
-            expected_keys = {f"{tenant}:{store}:{start.isoformat()}" for tenant, store in identities}
-            assert f"{tenant_a}:{target_a}:{start.isoformat()}" in expected_keys
-        else:
-            identities = connection.execute(
-                "SELECT DISTINCT s.tenant_id, g.h3_res_9 FROM core.stores s "
-                "JOIN data_plane.place_geography g ON (g.tenant_id, g.store_id) = (s.tenant_id, s.store_id) "
-                "WHERE s.opened_on < %s AND g.valid_from < %s",
-                (ORIGIN, start),
-            ).fetchall()
-            expected_keys = {
-                f"{tenant}:{cell}:{ORIGIN.isoformat()}:{start.isoformat()}"
-                for tenant, cell in identities
-            }
-            assert f"{tenant_a}:{H3_INDEX}:{ORIGIN.isoformat()}:{start.isoformat()}" in expected_keys
-        assert {row.mapping["entity_id"] for row in prepared} == expected_keys
-        query_lineage = f"postgres:{spec.relation}:sha256:{loaded.query_sha256}"
-        for row in prepared:
-            mapping = row.mapping
-            assert mapping["features"]["tenant_id"]
-            assert query_lineage in mapping["source_snapshot_ids"]
-            assert len(mapping["source_snapshot_ids"]) > 1
-            assert mapping["feature_snapshot_time"] < mapping["prediction_origin_time"]
-            assert mapping["prediction_origin_time"] < mapping["label_maturity_time"] <= loaded.as_of_time
-            assert "horizon_weeks" not in mapping["features"]
-
-        # The formal preparation path already rejects the old future-origin fixture.
-        future = dict(loaded.rows[0], prediction_origin_time=loaded.as_of_time + timedelta(hours=1))
+        replay = prepare_model_rows(spec, replace(source.load(spec, bounds), as_of_time=cutoff))
+        assert prepared == replay
+        # The formal preparation path rejects future origins before admission.
+        future = dict(loaded.rows[0], prediction_origin_time=cutoff + timedelta(hours=1))
         with pytest.raises(ModelReadyDataError, match="must not exceed training as_of_time"):
             prepare_model_rows(spec, replace(loaded, rows=(future,)))
 
-    engine, service, _artifacts = _build_durable(db_path)
-    try:
-        with pytest.raises(PointInTimeViolation, match="label_maturity_time must not be after feature_snapshot_time"):
-            service.register_dataset_snapshot([row.mapping for row in prepared])
-        assert not service.repository.list_model_versions(spec.model_name)
-        assert not service.registry._require_client().search_registered_models()
-    finally:
-        engine.close()
-
-
-def _sitescore_model_ready_rows(
-    model_key: str,
-    *,
-    schedule,
-    opening_snapshot_id,
-    dataset_version: str,
-    config_sha256: str,
-    as_of: datetime,
-) -> list[dict[str, object]]:
-    spec = MODEL_SPECS[model_key]
-    snapshot_iso = as_of.isoformat()
-    origin_iso = (as_of + timedelta(hours=1)).isoformat()
-    source_ids = [
-        str(opening_snapshot_id),
-        f"dataset_version:{dataset_version}",
-        f"config_sha256:{config_sha256}",
-    ]
-    return [
-        {
-            "view_name": spec.relation,
-            "view_version": spec.expected_view_version,
-            "entity_id": str(store_uuid),
-            "feature_snapshot_time": snapshot_iso,
-            "prediction_origin_time": origin_iso,
-            "source_snapshot_ids": source_ids,
-            "data_quality_score": 0.99,
-            "confidence": 0.96,
-            "labels": {spec.label_column: 250_000 + idx * 1_000},
-            "label_maturity_time": snapshot_iso,
-            "features": {
-                "event_time": snapshot_iso,
-                "opened_on": opened.isoformat(),
-                "source_store_id": place_id,
-                "prior_90d_cell_store_count": 3,
-            },
+    expected = {}
+    for name, amount in (("a", 900.0), ("b", 200_000.0), ("c", 0.0)):
+        tenant = str(uuid5(namespace, f"tenant:{name}"))
+        target = str(uuid5(namespace, f"store:{name}:target"))
+        key = (
+            f"{tenant}:{target}:{start.isoformat()}" if model_key == "sitescore"
+            else f"{tenant}:{H3_INDEX}:2025-04-01:{start.isoformat()}"
+        )
+        # Identity and order snapshots in the source ledger. No future move
+        # or other tenant may contaminate this set, including zero outcomes.
+        names = [f"snapshot:{name}:prior:core.stores", f"geography:{name}:prior:initial", f"snapshot:{name}-prior"]
+        if model_key == "sitescore" or name != "c":
+            names += [f"snapshot:{name}:target:core.stores", f"geography:{name}:target:initial"]
+        if name != "c":
+            names += [f"snapshot:{name}-label"]
+        expected[key] = {
+            "tenant": tenant,
+            "sources": {str(uuid5(namespace, source_name)) for source_name in names}
+            | {f"postgres:{spec.relation}:sha256:{loaded.query_sha256}"},
+            "label": amount,
+            "maturity": start + timedelta(days=90 if model_key == "sitescore" else 28),
         }
-        for idx, (place_id, store_uuid, opened) in enumerate(schedule, start=1)
-    ]
+    assert len(loaded.rows) == len(prepared) == len(expected) == 3
+    return {
+        "rows": [row.mapping for row in prepared],
+        "expected": expected,
+        "cutoff": cutoff,
+        "origin": start,
+    }
 
 
 def _prepare_spec_candidate(
@@ -657,7 +622,10 @@ def _prepare_spec_candidate(
     spec = MODEL_SPECS[model_key]
     snapshot = service.register_dataset_snapshot(rows, dataset_snapshot_id=None)
     policy = default_model_performance_drift_policy()
+    # Deterministic lifecycle inputs, not fitted-model quality measurements.
+    # The source cohort is below minimum_rows=200; do not inflate its count.
     metrics = {"normalized_mae": 0.14, "p80_coverage": 0.80}
+    segment = str(rows[0]["features"][spec.segment_column])
     baseline_metrics = {"normalized_mae": 0.22, "p80_coverage": 0.72}
     thresholds = (
         MetricThreshold("normalized_mae", max_value=spec.max_normalized_mae),
@@ -673,9 +641,9 @@ def _prepare_spec_candidate(
         segment_metrics=(
             SegmentMetric(
                 segment_name=spec.segment_column,
-                segment_value="standard",
+                segment_value=segment,
                 metrics={"normalized_mae": 0.14},
-                record_count=spec.minimum_segment_rows,
+                record_count=len(rows),
             ),
         ),
         calibration_summary={"p80_coverage": 0.80},
@@ -713,17 +681,17 @@ def _prepare_spec_candidate(
         validation_run_id=validation.validation_run_id,
         feature_set_id=spec.feature_set_id,
         label_set_id=spec.label_set_id,
-        training_period="2025-12-20/2026-07-15",
-        validation_period="2026-07-16/2026-10-14",
+        training_period="2025-04-01/2025-06-30",
+        validation_period="SIMULATED lifecycle metrics; no training/holdout executed",
         algorithm=spec.algorithm,
         baseline="temporal_training_mean",
         metrics_summary=metrics,
         segment_metrics=(
-            {"segment_name": spec.segment_column, "segment_value": "standard", "normalized_mae": 0.14},
+            {"segment_name": spec.segment_column, "segment_value": segment, "normalized_mae": 0.14},
         ),
         calibration_summary={"p80_coverage": 0.80},
         explainability_method="model-native-feature-attribution",
-        limitations=("SIMULATED 360-store local verification only",),
+        limitations=("SIMULATED 3-row SQL cohort; registry lifecycle only, not model quality",),
         known_biases=("small sample simulated cohort",),
         rollback_conditions=("normalized_mae exceeds threshold",),
         approvals=(ModelCardApproval(approver="reviewer-a", role="model-review-board"),),
@@ -755,21 +723,12 @@ def _verify_registry_readback_against_source(
     *,
     model_key: str,
     version: str,
-    bundle,
+    source,
+    expected_snapshot_id: str,
     expected_artifact_digest: str,
 ):
     spec = MODEL_SPECS[model_key]
-    expected_rows = _sitescore_model_ready_rows(
-        model_key,
-        schedule=bundle.schedule,
-        opening_snapshot_id=bundle.snapshot_v2,
-        dataset_version=bundle.sitescore_spec.dataset_version,
-        config_sha256=bundle.sitescore_spec.config_sha256(),
-        as_of=bundle.sitescore_spec.as_of,
-    )
-    expected_snapshot = build_dataset_snapshot(expected_rows)
-    expected_store_ids = {row["store_id"] for row in bundle.expected_sitescore_inventory}
-    expected_source_ids = set(expected_snapshot.source_snapshot_ids)
+    expected = source["expected"]
 
     durable = repo.get_model_version(spec.model_name, version)
     remote = registry._to_domain(raw)
@@ -786,21 +745,26 @@ def _verify_registry_readback_against_source(
             f"missing dataset snapshot {durable.dataset_snapshot_id} for {spec.model_name}:{version}"
         )
 
-    actual_store_ids = {record.entity_id for record in persisted_dataset.records}
-    if actual_store_ids != expected_store_ids:
-        missing = sorted(expected_store_ids - actual_store_ids)
-        unexpected = sorted(actual_store_ids - expected_store_ids)
-        raise ValueError(
-            f"store inventory mismatch for {spec.model_name}:{version}: "
-            f"missing={missing[:3]} unexpected={unexpected[:3]}"
-        )
-
-    actual_source_ids = set(persisted_dataset.source_snapshot_ids)
-    if actual_source_ids != expected_source_ids:
-        raise ValueError(
-            f"source snapshot/version mismatch for {spec.model_name}:{version}: "
-            f"{sorted(actual_source_ids)} != {sorted(expected_source_ids)}"
-        )
+    actual_keys = {record.entity_id for record in persisted_dataset.records}
+    if actual_keys != set(expected) or len(persisted_dataset.records) != len(expected):
+        raise ValueError(f"source entity/time inventory mismatch for {spec.model_name}:{version}")
+    expected_sources = set().union(*(item["sources"] for item in expected.values()))
+    if set(persisted_dataset.source_snapshot_ids) != expected_sources:
+        raise ValueError(f"source snapshot/version mismatch for {spec.model_name}:{version}")
+    for record in persisted_dataset.records:
+        item = expected[record.entity_id]
+        if set(record.source_snapshot_ids) != item["sources"]:
+            raise ValueError("per-entity source snapshot/version mismatch")
+        if str(record.features["tenant_id"]) != item["tenant"]:
+            raise ValueError("tenant inventory mismatch")
+        if record.labels != {spec.label_name: item["label"]}:
+            raise ValueError("source label mismatch")
+        if (record.prediction_origin_time != source["origin"]
+                or record.label_maturity_time != item["maturity"]
+                or record.training_as_of_time != source["cutoff"]):
+            raise ValueError("source observation window mismatch")
+        if "horizon_weeks" in record.features:
+            raise ValueError("fabricated geographic horizon")
 
     observed_dataset_ids = {
         "durable": durable.dataset_snapshot_id,
@@ -809,21 +773,23 @@ def _verify_registry_readback_against_source(
         "model_card": card.dataset_snapshot_id,
         "validation": validation.dataset_snapshot_id,
     }
-    if any(value != expected_snapshot.dataset_snapshot_id for value in observed_dataset_ids.values()):
+    if any(value != expected_snapshot_id for value in observed_dataset_ids.values()):
         raise ValueError(
             f"dataset_snapshot_id mismatch for {spec.model_name}:{version}: "
-            f"{observed_dataset_ids} != {expected_snapshot.dataset_snapshot_id}"
+            f"{observed_dataset_ids} != {expected_snapshot_id}"
         )
 
-    if persisted_dataset.view_versions != {spec.relation: spec.expected_view_version}:
+    if persisted_dataset.view_versions != {spec.relation.removeprefix('model_ready.'): spec.expected_view_version}:
         raise ValueError(f"unexpected view versions: {persisted_dataset.view_versions}")
     if raw.tags.get(registry._tag("artifact_sha256")) != expected_artifact_digest:
         raise ValueError("artifact_sha256 tag mismatch")
     return durable, remote, card, validation, persisted_dataset
 
 
+@pytest.mark.requires_live_env
 @pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
 def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
+    geographic_source,
     db_path: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -835,15 +801,7 @@ def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
 
     spec = MODEL_SPECS[model_key]
     version = "sim-202612-v1"
-    bundle = build_sitescore_360_opening_bundle()
-    rows = _sitescore_model_ready_rows(
-        model_key,
-        schedule=bundle.schedule,
-        opening_snapshot_id=bundle.snapshot_v2,
-        dataset_version=bundle.sitescore_spec.dataset_version,
-        config_sha256=bundle.sitescore_spec.config_sha256(),
-        as_of=bundle.sitescore_spec.as_of,
-    )
+    rows = geographic_source["rows"]
 
     engine1, service1, artifacts1 = _build_durable(db_path)
     try:
@@ -862,7 +820,11 @@ def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
         )
         assert registered.stage is ModelStage.DEV
         assert not registered.aliases
-        assert dataset_snapshot.entity_count == 360
+        assert dataset_snapshot.entity_count == 3
+        # Exact replay binds the same keys, query lineage, and mature windows.
+        replay = service1.register_dataset_snapshot(rows)
+        assert replay.dataset_snapshot_id == dataset_snapshot.dataset_snapshot_id
+        assert replay.records == dataset_snapshot.records
         assert _mlflow_db_path(db_path).is_file()
         assert _mlflow_db_path(db_path).parent == tmp_path
     finally:
@@ -892,11 +854,12 @@ def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
                 raw,
                 model_key=model_key,
                 version=version,
-                bundle=bundle,
+                source=geographic_source,
+                expected_snapshot_id=dataset_snapshot.dataset_snapshot_id,
                 expected_artifact_digest=record.content_digest,
             )
         )
-        assert persisted_dataset.entity_count == 360
+        assert persisted_dataset.entity_count == 3
         assert durable.stage == remote.stage == ModelStage.DEV
         assert raw.status == "READY"
         assert raw.current_stage == "None"
@@ -920,119 +883,87 @@ def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
         engine2.close()
 
 
+@pytest.mark.requires_live_env
 @pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
-def test_sitescore_and_heatzone_readback_catches_wrong_store_same_count_and_wrong_source_version(
-    db_path: str,
-    monkeypatch: pytest.MonkeyPatch,
-    model_key: str,
+def test_geographic_readback_rejects_same_count_identity_and_source_corruption(
+    geographic_source, db_path: str, model_key: str,
 ) -> None:
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://external-shared-mlflow.invalid")
-    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://external-shared-registry.invalid")
-    mlflow_uri = _mlflow_sqlite_uri(db_path)
-
     spec = MODEL_SPECS[model_key]
-    bundle = build_sitescore_360_opening_bundle()
-    expected_store_ids = {row["store_id"] for row in bundle.expected_sitescore_inventory}
-
-    wrong_store_place = f"{bundle.sitescore_spec.merchant_source_id}-STORE-999"
-    wrong_store_schedule = [
-        *bundle.schedule[:-1],
-        (wrong_store_place, store_id_for_place(wrong_store_place), bundle.schedule[-1][2]),
-    ]
-    assert len(wrong_store_schedule) == 360
-
-    engine1, service1, artifacts1 = _build_durable(db_path)
+    engine, service, artifacts = _build_durable(db_path)
     try:
-        wrong_store_rows = _sitescore_model_ready_rows(
-            model_key,
-            schedule=wrong_store_schedule,
-            opening_snapshot_id=bundle.snapshot_v2,
-            dataset_version=bundle.sitescore_spec.dataset_version,
-            config_sha256=bundle.sitescore_spec.config_sha256(),
-            as_of=bundle.sitescore_spec.as_of,
+        version, artifact, snapshot = _prepare_spec_candidate(
+            service, artifacts, model_key=model_key, version="sim-source-check",
+            rows=geographic_source["rows"],
         )
-        _, rec_wrong_store, _ = _prepare_spec_candidate(
-            service1,
-            artifacts1,
-            model_key=model_key,
-            version="sim-202612-wrong-store",
-            rows=wrong_store_rows,
-        )
-
-        wrong_version_rows = _sitescore_model_ready_rows(
-            model_key,
-            schedule=bundle.schedule,
-            opening_snapshot_id=bundle.snapshot_v1,
-            dataset_version="sim-wrong-v999",
-            config_sha256=bundle.sitescore_spec.config_sha256(),
-            as_of=bundle.sitescore_spec.as_of,
-        )
-        _, rec_wrong_version, _ = _prepare_spec_candidate(
-            service1,
-            artifacts1,
-            model_key=model_key,
-            version="sim-202612-wrong-version",
-            rows=wrong_version_rows,
-        )
+        registry = service.registry
+        raw = registry._find_model_version(spec.model_name, version.version)
+        original = snapshot.records[0]
+        for damaged, message in (
+            (replace(original, entity_id="wrong-tenant:wrong-store-or-cell:wrong-date"), "entity/time inventory"),
+            (replace(original, source_snapshot_ids=("wrong-source-v1",)), "source snapshot/version"),
+            (replace(original, features={**original.features, "tenant_id": "other-tenant"}), "tenant inventory"),
+            (replace(original, labels={spec.label_name: -1.0}), "source label"),
+        ):
+            # Simulate durable corruption with identical row count and matching
+            # model/card/MLflow dataset IDs: comparing the two registries alone
+            # must not be mistaken for source reconciliation.
+            service.repository.save_dataset_snapshot(replace(
+                snapshot, records=(damaged, *snapshot.records[1:]),
+            ))
+            with pytest.raises(ValueError, match=message):
+                _verify_registry_readback_against_source(
+                    service.repository, registry, raw, model_key=model_key,
+                    version=version.version, source=geographic_source,
+                    expected_snapshot_id=snapshot.dataset_snapshot_id,
+                    expected_artifact_digest=artifact.content_digest,
+                )
+        service.repository.save_dataset_snapshot(snapshot)
     finally:
-        engine1.close()
+        engine.close()
 
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_real_geographic_rows_reject_ten_admission_counterexamples_without_traces(
+    geographic_source, db_path: str, model_key: str,
+) -> None:
+    row = geographic_source["rows"][0]
+    origin, maturity = row["prediction_origin_time"], row["label_maturity_time"]
+    corruptions = [
+        {"label_maturity_time": maturity - timedelta(microseconds=1)},
+        {"label_maturity_time": row["feature_snapshot_time"]},
+        {"label_maturity_time": None},
+        {"training_as_of_time": maturity - timedelta(microseconds=1)},
+        {"training_as_of_time": None},
+        {"prediction_origin_time": row["training_as_of_time"] + timedelta(days=1)},
+        {"view_version": "v1", "features": {**row["features"], "horizon_weeks": 52}},
+        {"labels": {"wrong_label": 100}},
+        {"feature_snapshot_time": origin + timedelta(seconds=1)},
+        {"features": {**row["features"], "available_from": origin}},
+    ]
+    engine, service, _artifacts = _build_durable(db_path)
+    try:
+        for index, corruption in enumerate(corruptions):
+            snapshot_id = f"rejected-{model_key}-{index}"
+            with pytest.raises(PointInTimeViolation):
+                service.register_dataset_snapshot([{**row, **corruption}], dataset_snapshot_id=snapshot_id)
+            assert service.repository.get_dataset_snapshot(snapshot_id) is None
+        assert not service.repository.list_model_versions(MODEL_SPECS[model_key].model_name)
+        assert not service.registry._require_client().search_registered_models()
+    finally:
+        engine.close()
     engine2, service2, _ = _build_durable(db_path)
     try:
-        repo = service2.repository
-        registry = service2.registry
-        assert isinstance(registry, MlflowRegistryAdapter)
-        fresh_client = MlflowClient(tracking_uri=mlflow_uri, registry_uri=mlflow_uri)
-
-        # Negative A: Same 360 count, wrong store -> durable & remote match each other yet fail source check.
-        raw_wrong_store = fresh_client.get_model_version(
-            spec.model_name,
-            str(registry._find_model_version(spec.model_name, "sim-202612-wrong-store").version),
-        )
-        durable_ws = repo.get_model_version(spec.model_name, "sim-202612-wrong-store")
-        remote_ws = registry._to_domain(raw_wrong_store)
-        assert durable_ws is not None
-        assert durable_ws.dataset_snapshot_id == remote_ws.dataset_snapshot_id
-        assert repo.get_dataset_snapshot(durable_ws.dataset_snapshot_id).entity_count == 360
-        with pytest.raises(ValueError, match="store inventory mismatch"):
-            _verify_registry_readback_against_source(
-                repo,
-                registry,
-                raw_wrong_store,
-                model_key=model_key,
-                version="sim-202612-wrong-store",
-                bundle=bundle,
-                expected_artifact_digest=rec_wrong_store.content_digest,
-            )
-
-        # Negative B: Both ends point to wrong source/data version despite matching 360 stores.
-        raw_wrong_version = fresh_client.get_model_version(
-            spec.model_name,
-            str(registry._find_model_version(spec.model_name, "sim-202612-wrong-version").version),
-        )
-        durable_wv = repo.get_model_version(spec.model_name, "sim-202612-wrong-version")
-        remote_wv = registry._to_domain(raw_wrong_version)
-        assert durable_wv is not None
-        assert durable_wv.dataset_snapshot_id == remote_wv.dataset_snapshot_id
-        persisted_wv = repo.get_dataset_snapshot(durable_wv.dataset_snapshot_id)
-        assert persisted_wv is not None
-        assert {r.entity_id for r in persisted_wv.records} == expected_store_ids
-        with pytest.raises(ValueError, match="source snapshot/version mismatch"):
-            _verify_registry_readback_against_source(
-                repo,
-                registry,
-                raw_wrong_version,
-                model_key=model_key,
-                version="sim-202612-wrong-version",
-                bundle=bundle,
-                expected_artifact_digest=rec_wrong_version.content_digest,
-            )
+        assert all(service2.repository.get_dataset_snapshot(f"rejected-{model_key}-{index}") is None
+                   for index in range(10))
     finally:
         engine2.close()
 
 
+@pytest.mark.requires_live_env
 @pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
 def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
+    geographic_source,
     db_path: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1043,23 +974,9 @@ def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
     mlflow_uri = _mlflow_sqlite_uri(db_path)
 
     spec = MODEL_SPECS[model_key]
-    bundle = build_sitescore_360_opening_bundle()
-    v1_rows = _sitescore_model_ready_rows(
-        model_key,
-        schedule=bundle.schedule,
-        opening_snapshot_id=bundle.snapshot_v2,
-        dataset_version=bundle.sitescore_spec.dataset_version,
-        config_sha256=bundle.sitescore_spec.config_sha256(),
-        as_of=bundle.sitescore_spec.as_of,
-    )
-    v2_rows = _sitescore_model_ready_rows(
-        model_key,
-        schedule=bundle.schedule,
-        opening_snapshot_id=bundle.snapshot_v2,
-        dataset_version=bundle.sitescore_spec.dataset_version,
-        config_sha256=bundle.sitescore_spec.config_sha256(),
-        as_of=bundle.sitescore_spec.as_of + timedelta(days=1),
-    )
+    # Two artifact/model versions over the same real SQL dataset, NOT two
+    # fabricated data generations. Opening v1/v2 reconciliation is separate.
+    rows = geographic_source["rows"]
 
     engine, service, artifacts = _build_durable(db_path)
     enable_model_publish(service, tenant_id="tenant-modeling")
@@ -1070,19 +987,19 @@ def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
         assert service.registry._require_client()._registry_uri == mlflow_uri
         assert _mlflow_db_path(db_path).parent == tmp_path
 
-        v1, record1, _snap1 = _prepare_spec_candidate(
+        v1, record1, snap1 = _prepare_spec_candidate(
             service,
             artifacts,
             model_key=model_key,
             version="sim-202612-v1",
-            rows=v1_rows,
+            rows=rows,
         )
         v2, _record2, _snap2 = _prepare_spec_candidate(
             service,
             artifacts,
             model_key=model_key,
             version="sim-202612-v2",
-            rows=v2_rows,
+            rows=rows,
         )
         _release(
             service,
@@ -1114,7 +1031,8 @@ def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
             raw_v1,
             model_key=model_key,
             version=v1.version,
-            bundle=bundle,
+            source=geographic_source,
+            expected_snapshot_id=snap1.dataset_snapshot_id,
             expected_artifact_digest=record1.content_digest,
         )
 

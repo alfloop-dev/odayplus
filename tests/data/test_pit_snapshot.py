@@ -275,9 +275,17 @@ def test_geographic_snapshot_rejects_ten_leakage_and_contract_counterexamples(
         build_dataset_snapshot([row])
 
 
-def test_unknown_future_maturity_contract_stays_rejected(geographic_row) -> None:
+@pytest.mark.parametrize("features", [{}, {"horizon_weeks": 52}])
+def test_unknown_future_maturity_contract_stays_rejected(geographic_row, features) -> None:
     with pytest.raises(PointInTimeViolation, match="label_maturity_time"):
-        build_dataset_snapshot([{**geographic_row, "view_name": "unknown_training_view"}])
+        build_dataset_snapshot([{
+            **geographic_row, "view_name": "unknown_training_view", "features": features,
+        }])
+
+
+def test_geographic_training_without_any_label_evidence_stays_rejected(geographic_row) -> None:
+    with pytest.raises(PointInTimeViolation):
+        build_dataset_snapshot([{**geographic_row, "labels": {}, "label_maturity_time": None}])
 
 
 def test_point_in_time_validation_rejects_late_available_feature() -> None:
