@@ -10,15 +10,12 @@ Proves:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sqlite3
-import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
-from functools import lru_cache
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -34,6 +31,12 @@ from modules.external_data.connectors.store_opening import (
     StoreOpeningAuthorityConnector,
 )
 from product_ops.modeling.store_opening_backfill import main as cli_main
+from tests.integration.test_seed_snapshot_compatibility import (
+    build_sitescore_360_opening_bundle,
+    reconcile_persisted_store_inventory,
+    verify_v1_opening_binding,
+    verify_v2_opening_binding,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTROL_SCHEMA_SQL = (
@@ -1360,50 +1363,6 @@ def test_cli_dry_run_fails_closed_on_unreachable_db_or_invalid_args(
     assert "Database connection failed" in capsys.readouterr().err
 
 
-@lru_cache(maxsize=1)
-def _load_simulated_readback_module():
-    path = (
-        REPO_ROOT
-        / "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py"
-    )
-    spec = importlib.util.spec_from_file_location("odp_simulated_history_readback_opening", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _sitescore_opening_schedule(
-    merchant: str,
-    store_count: int = 360,
-    baseline_count: int = 280,
-) -> list[tuple[str, uuid.UUID, date]]:
-    """Deterministic 280->360 opening schedule matching #1899@6d0e0d9f1."""
-    from apps.data_platform.identifiers import store_id_for_place
-
-    readback = _load_simulated_readback_module()
-    opening_start = date(2025, 12, 20)
-    opening_end = date(2026, 7, 15)
-    span = (opening_end - opening_start).days
-    new_start = min(opening_end, opening_start + timedelta(days=80))
-    span2 = (opening_end - new_start).days
-    extra_count = store_count - baseline_count
-
-    schedule: list[tuple[str, uuid.UUID, date]] = []
-    for index, place_id in enumerate(readback.expected_store_source_ids(merchant, store_count)):
-        if index < baseline_count:
-            opened = opening_start + timedelta(
-                days=int(index / max(baseline_count - 1, 1) * span)
-            )
-        else:
-            opened = new_start + timedelta(
-                days=int((index - baseline_count) / max(extra_count - 1, 1) * span2)
-            )
-        schedule.append((place_id, store_id_for_place(place_id), opened))
-    return schedule
-
-
 @pytest.mark.requires_live_env
 def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotency(
     intake_blank_db, tmp_path, capsys
@@ -1414,34 +1373,29 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
 
     from apps.data_platform.identifiers import (
         brand_id_for_merchant,
-        store_id_for_place,
         tenant_id_for_merchant,
     )
     from apps.data_platform.store_opening import STORE_OPENING_RUN_NAMESPACE
 
     _stamped_intake_database(intake_blank_db)
-    readback = _load_simulated_readback_module()
+    bundle = build_sitescore_360_opening_bundle()
+    readback = bundle.readback
 
-    sitescore_merchant = "ODP-DEMO-SITESCORE-001"
-    forecast_merchant = "ODP-DEMO-FONGNIAO-001"
+    sitescore_merchant = bundle.sitescore_spec.merchant_source_id
+    forecast_merchant = bundle.forecast_spec.merchant_source_id
     sitescore_tenant = tenant_id_for_merchant(sitescore_merchant)
     forecast_tenant = tenant_id_for_merchant(forecast_merchant)
     sitescore_brand = brand_id_for_merchant(sitescore_merchant)
     forecast_brand = brand_id_for_merchant(forecast_merchant)
 
-    schedule = _sitescore_opening_schedule(sitescore_merchant, 360, 280)
-    forecast_stores = [
-        (place_id, store_id_for_place(place_id))
-        for place_id in readback.expected_store_source_ids(forecast_merchant, 10)
-    ]
+    schedule = list(bundle.schedule)
+    forecast_stores = list(bundle.forecast_stores)
     source_id = "store_opening_authority"
     owner = uuid.uuid5(uuid.NAMESPACE_URL, "odayplus/simulated-data-owner/2026-12-01")
     intake_id = uuid.uuid5(
         uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening-intake/{sitescore_merchant}/v1"
     )
-    snapshot_v1 = uuid.uuid5(
-        uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening/{sitescore_merchant}/v1"
-    )
+    snapshot_v1 = bundle.snapshot_v1
     run_v1 = uuid.uuid5(STORE_OPENING_RUN_NAMESPACE, f"{sitescore_tenant}:{snapshot_v1}")
 
     def make_records(items, snapshot_uuid=None):
@@ -1453,22 +1407,24 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
                 "store_id": str(sid),
                 "opened_on": opened.isoformat(),
                 "authority_type": "SIMULATED_ASSUMPTION",
-                "provenance_note": "SIMULATED per owner decision 2026-12-01; PG16 360-store verification.",
+                "provenance_note": bundle.base_360[0]["provenance_note"],
             }
             if snapshot_uuid is not None:
                 row["snapshot_id"] = str(snapshot_uuid)
             rows.append(row)
         return rows
 
-    base_360 = make_records(schedule)
+    base_360 = list(bundle.base_360)
     validated_360 = readback.validate_simulated_opening_records(sitescore_merchant, base_360)
     assert validated_360["record_count"] == 360
     snapshot_v2 = uuid.UUID(validated_360["snapshot_id"])
+    assert snapshot_v2 == bundle.snapshot_v2
+    assert validated_360["content_sha256"] == bundle.v2_sha256
     assert snapshot_v2 != snapshot_v1
     run_v2 = uuid.uuid5(STORE_OPENING_RUN_NAMESPACE, f"{sitescore_tenant}:{snapshot_v2}")
 
-    v1_records = make_records(schedule[:280], snapshot_v1)
-    v2_records = make_records(schedule, snapshot_v2)
+    v1_records = list(bundle.v1_records)
+    v2_records = list(bundle.v2_records)
 
     role = f"sitescore_cli_{uuid.uuid4().hex[:10]}"
     password = uuid.uuid4().hex
@@ -1530,7 +1486,7 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
                 source_snapshot_id, tenant_id, intake_id, source_id, raw_object_uri,
                 content_sha256, media_type, byte_length, captured_at, observed_at,
                 capture_method, retention_class, encryption_key_ref
-            ) VALUES (%s, %s, %s, %s, %s, %s, 'application/json', 1, now(), now(),
+            ) VALUES (%s, %s, %s, %s, %s, %s, 'application/json', %s, now(), now(),
                       'APPROVED_FEED', 'BUSINESS_5Y', 'none:simulated-dev-seed')
             """,
             (
@@ -1538,8 +1494,9 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
                 sitescore_tenant,
                 intake_id,
                 source_id,
-                f"simulated://seed-dev-data/store-opening/{sitescore_merchant}/v1",
-                "1" * 64,
+                bundle.v1_uri,
+                bundle.v1_sha256,
+                bundle.v1_byte_length,
             ),
         )
         conn.execute(
@@ -1550,7 +1507,7 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
         conn.execute(f'GRANT USAGE ON SCHEMA core, intake, data_plane TO "{role}"')
         conn.execute(f'GRANT SELECT, UPDATE ON core.stores TO "{role}"')
         conn.execute(
-            f'GRANT SELECT ON intake.source_snapshots, intake.source_registry TO "{role}"'
+            f'GRANT SELECT ON intake.source_snapshots, intake.intakes, intake.source_registry TO "{role}"'
         )
         conn.execute(
             f'GRANT SELECT, INSERT ON {LEDGER}, data_plane.ingestion_runs TO "{role}"'
@@ -1560,7 +1517,54 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
         )
 
     role_url = _role_url(intake_blank_db, role, password)
+
+    def fetch_snapshot_binding(snapshot_uuid: uuid.UUID, bound_tenant_uuid: uuid.UUID):
+        with psycopg.connect(role_url, autocommit=True) as rls_conn:
+            rls_conn.execute(
+                "SELECT set_config('app.tenant_id', %s, false)",
+                (str(bound_tenant_uuid),),
+            )
+            return rls_conn.execute(
+                """
+                SELECT s.raw_object_uri, s.content_sha256, s.byte_length
+                FROM intake.source_snapshots s
+                JOIN intake.intakes i
+                  ON (i.intake_id, i.tenant_id, i.source_id)
+                   = (s.intake_id, s.tenant_id, s.source_id)
+                WHERE s.source_snapshot_id = %s
+                  AND s.tenant_id = %s
+                  AND s.source_id = %s
+                  AND s.intake_id = %s
+                  AND s.capture_method = 'APPROVED_FEED'
+                  AND i.intake_method = 'APPROVED_FEED'
+                  AND i.source_policy_state = 'APPROVED_RETRIEVAL'
+                  AND i.processing_state = 'READY'
+                  AND i.deleted_at IS NULL
+                """,
+                (snapshot_uuid, bound_tenant_uuid, source_id, intake_id),
+            ).fetchone()
+
     try:
+        # Verify v1 snapshot registration matches #1899's exact cursor-order bytes, SHA256, and URI.
+        bound_v1 = fetch_snapshot_binding(snapshot_v1, sitescore_tenant)
+        assert bound_v1 == (bundle.v1_uri, bundle.v1_sha256, bundle.v1_byte_length)
+        verify_v1_opening_binding(bound_v1, sitescore_merchant, v1_records)
+        for bad_v1_rows in (
+            list(reversed(v1_records)),
+            base_360[:280],
+            [{**v1_records[0], "opened_on": "2026-09-09"}, *v1_records[1:]],
+            [{**v1_records[0], "provenance_note": "wrong note"}, *v1_records[1:]],
+        ):
+            with pytest.raises(ValueError, match="registered snapshot bytes"):
+                verify_v1_opening_binding(bound_v1, sitescore_merchant, bad_v1_rows)
+        assert fetch_snapshot_binding(snapshot_v1, forecast_tenant) is None
+        with pytest.raises(ValueError, match="registered snapshot bytes"):
+            verify_v1_opening_binding(
+                fetch_snapshot_binding(snapshot_v1, forecast_tenant),
+                sitescore_merchant,
+                v1_records,
+            )
+
         def run_cli(
             *,
             tenant_uuid: uuid.UUID,
@@ -1766,7 +1770,7 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
                     source_snapshot_id, tenant_id, intake_id, source_id, raw_object_uri,
                     content_sha256, media_type, byte_length, captured_at, observed_at,
                     capture_method, retention_class, encryption_key_ref
-                ) VALUES (%s, %s, %s, %s, %s, %s, 'application/json', 1, now(), now(),
+                ) VALUES (%s, %s, %s, %s, %s, %s, 'application/json', %s, now(), now(),
                           'APPROVED_FEED', 'BUSINESS_5Y', 'none:simulated-dev-seed')
                 """,
                 (
@@ -1774,9 +1778,36 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
                     sitescore_tenant,
                     intake_id,
                     source_id,
-                    f"simulated://seed-dev-data/store-opening/{sitescore_merchant}/{validated_360['content_sha256']}",
-                    validated_360["content_sha256"],
+                    bundle.v2_uri,
+                    bundle.v2_sha256,
+                    bundle.v2_byte_length,
                 ),
+            )
+
+        # Verify v2 snapshot registration matches sorted source-row bytes (excluding derived snapshot_id).
+        bound_v2 = fetch_snapshot_binding(snapshot_v2, sitescore_tenant)
+        assert bound_v2 == (bundle.v2_uri, bundle.v2_sha256, bundle.v2_byte_length)
+        verify_v2_opening_binding(bound_v2, sitescore_merchant, base_360)
+        verify_v2_opening_binding(bound_v2, sitescore_merchant, list(reversed(base_360)))
+        for bad_v2_rows in (
+            v2_records,
+            [{**base_360[0], "opened_on": "2026-09-09"}, *base_360[1:]],
+            [{**base_360[0], "provenance_note": "wrong note"}, *base_360[1:]],
+        ):
+            with pytest.raises(ValueError, match="differs from the source records"):
+                verify_v2_opening_binding(bound_v2, sitescore_merchant, bad_v2_rows)
+        with pytest.raises(ValueError, match="differs from the source records"):
+            verify_v2_opening_binding(
+                (bundle.v2_uri, bundle.v2_sha256, 1),
+                sitescore_merchant,
+                base_360,
+            )
+        assert fetch_snapshot_binding(snapshot_v2, forecast_tenant) is None
+        with pytest.raises(ValueError, match="differs from the source records"):
+            verify_v2_opening_binding(
+                fetch_snapshot_binding(snapshot_v2, forecast_tenant),
+                sitescore_merchant,
+                base_360,
             )
 
         # Read-only PostgreSQL transaction dry-run succeeds without FOR UPDATE errors.
@@ -1817,7 +1848,7 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
         with intake_blank_db.connect() as conn:
             persisted_360 = conn.execute(
                 f"""
-                SELECT s.store_id, s.opened_on, l.opened_on, l.source_id, l.authority_type
+                SELECT s.source_store_id, s.store_id, s.opened_on, l.opened_on, l.source_id, l.authority_type
                 FROM core.stores s
                 JOIN {LEDGER} l
                   ON l.store_id = s.store_id
@@ -1834,7 +1865,42 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
                 opened == authority == expected_by_store[sid]
                 and rec_source == source_id
                 and auth_type == "SIMULATED_ASSUMPTION"
-                for sid, opened, authority, rec_source, auth_type in persisted_360
+                for _pid, sid, opened, authority, rec_source, auth_type in persisted_360
+            )
+            persisted_forecast = conn.execute(
+                "SELECT source_store_id, store_id FROM core.stores "
+                "WHERE tenant_id = %s AND opened_on IS NULL ORDER BY source_store_id",
+                (forecast_tenant,),
+            ).fetchall()
+            assert len(persisted_forecast) == 10
+            actual_sitescore_ids, actual_sitescore_sha = reconcile_persisted_store_inventory(
+                readback,
+                bundle.sitescore_spec,
+                [(pid, str(sid)) for pid, sid, *_rest in persisted_360],
+            )
+            actual_forecast_ids, actual_forecast_sha = reconcile_persisted_store_inventory(
+                readback,
+                bundle.forecast_spec,
+                [(pid, str(sid)) for pid, sid in persisted_forecast],
+            )
+            assert actual_sitescore_sha == bundle.expected_sitescore_inventory_sha256
+            assert actual_forecast_sha == bundle.expected_forecast_inventory_sha256
+            pg_comparison = readback.compare_store_populations(
+                bundle.forecast_spec,
+                actual_forecast_ids,
+                bundle.sitescore_spec,
+                actual_sitescore_ids,
+                require_complete_populations=True,
+            )
+            assert pg_comparison["populations_complete"] is True
+            assert pg_comparison["disjointness_verified"] is True
+            assert (
+                pg_comparison["right"]["store_inventory_sha256"]
+                == bundle.expected_sitescore_inventory_sha256
+            )
+            assert (
+                pg_comparison["left"]["store_inventory_sha256"]
+                == bundle.expected_forecast_inventory_sha256
             )
             assert conn.execute(
                 "SELECT count(*) FROM core.stores WHERE tenant_id = %s AND opened_on IS NOT NULL",
