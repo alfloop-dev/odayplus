@@ -229,6 +229,8 @@ def test_source_to_canonical_and_lineage_reconciliation_with_idempotent_replay_a
     assert rec["order_lineage_distinct_sources"] == 4
     assert rec["cross_taipei_midnight_orders"] == 1
     assert rec["every_order_landed_once"] is True
+    assert rec["all_references_reconciled"] is True
+    assert rec["reference_reconciliation"]["device"]["reference_snapshot_sealed"] is True
     assert rec["reconciled"] is True
     assert rec["replay_verified"] is True
     assert rec["replay_checksums_equal"] is True
@@ -788,3 +790,227 @@ def test_pinned_generator_loader_verifies_digests_and_protects_historical_readba
     assert schema["properties"]["schema_version"]["const"] == readback.SIMULATION_SCHEMA_VERSION
     assert schema["properties"]["label"]["const"] == "SIMULATED"
     assert hashlib.sha256(b"x").hexdigest()  # sanity check sha256 formatting availability
+
+
+def test_reference_quarantine_and_incomplete_closure_fail_closed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+
+    # Finding 1: delete `product` from first DEVICE -> native project_device quarantines it.
+    docs_bad_device = deepcopy(docs)
+    del docs_bad_device[SourceKind.DEVICE][0]["product"]
+
+    rec = readback.reconcile_simulated_dataset(spec, docs_bad_device, replay=True)
+    assert rec["quarantined_count"] == 1
+    assert rec["reference_quarantined_count"] == 1
+    assert rec["quarantine_reason_counts"] == {"MISSING_REQUIRED_FIELD": 1}
+    assert rec["reference_reconciliation"]["device"]["source_count"] == 2
+    assert rec["reference_reconciliation"]["device"]["valid_loaded"] == 1
+    assert rec["reference_reconciliation"]["device"]["canonical_count"] == 1
+    assert rec["reference_reconciliation"]["device"]["quarantined_count"] == 1
+    assert rec["reference_reconciliation"]["device"]["reference_snapshot_sealed"] is False
+    assert rec["reference_reconciliation"]["device"]["reconciled"] is False
+    assert rec["all_references_reconciled"] is False
+    assert rec["reconciled"] is False
+    assert rec["replay_verified"] is False
+    assert rec["every_order_landed_once"] is False
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="RECONCILIATION_FAILED"):
+        readback.build_simulated_manifest_receipt(spec, docs_bad_device, replay=True)
+
+    # Deleting `title` from first PLACE must also fail closed at manifest receipt.
+    docs_bad_place = deepcopy(docs)
+    del docs_bad_place[SourceKind.PLACE][0]["title"]
+    with pytest.raises(readback.SimulatedDataValidationError, match="RECONCILIATION_FAILED"):
+        readback.build_simulated_manifest_receipt(spec, docs_bad_place, replay=True)
+
+
+def test_explicit_comparison_target_place_ids_preserved_and_bilateral_config_bound() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    sitescore_places = readback.expected_store_source_ids(readback.SITESCORE_MERCHANT_ID, 360)
+
+    # Finding 2a: passing only comparison_target_place_ids must keep the explicit list.
+    colliding_360 = [docs[SourceKind.PLACE][0]["_id"], *sitescore_places[1:]]
+    receipt_collision = readback.build_simulated_manifest_receipt(
+        spec,
+        docs,
+        comparison_target_place_ids=colliding_360,
+        replay=False,
+    )
+    cmp_collision = receipt_collision["store_population_comparison"]
+    assert cmp_collision["has_identity_conflict"] is True
+    conflict_types = {row["conflict_type"] for row in cmp_collision["identity_conflicts"]}
+    assert conflict_types == {"CROSS_TENANT_SAME_SOURCE_ID", "STORE_ID_TENANT_CONFLICT"}
+    assert "CROSS_TENANT_IDENTITY_CONFLICT" in cmp_collision["non_mappable_reasons"]
+    assert "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS" not in cmp_collision["non_mappable_reasons"]
+
+    # Finding 2b: changing right-side SiteScore seed must change comparison & manifest versions.
+    receipt_default = readback.build_simulated_manifest_receipt(spec, docs, replay=False)
+    sitescore_alt_seed = readback.sitescore_1899_simulated_spec(seed=20261112)
+    receipt_alt_seed = readback.build_simulated_manifest_receipt(
+        spec,
+        docs,
+        comparison_target_spec=sitescore_alt_seed,
+        replay=False,
+    )
+    assert receipt_default["store_population_comparison"]["left"]["config_sha256"] == spec.config_sha256()
+    assert (
+        receipt_default["store_population_comparison"]["right"]["config_sha256"]
+        != receipt_alt_seed["store_population_comparison"]["right"]["config_sha256"]
+    )
+    assert (
+        receipt_default["store_population_comparison_sha256"]
+        != receipt_alt_seed["store_population_comparison_sha256"]
+    )
+    assert (
+        receipt_default["manifest_version_sha256"]
+        != receipt_alt_seed["manifest_version_sha256"]
+    )
+
+
+def test_mongo_key_source_id_canonical_tx_and_transaction_id_scenario_collision_fail_closed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    # Finding 3a: duplicate Mongo _id & id with distinct orderId fails closed.
+    docs_dup_mongo = deepcopy(docs)
+    docs_dup_mongo[SourceKind.ORDERS][1]["_id"] = docs_dup_mongo[SourceKind.ORDERS][0]["_id"]
+    docs_dup_mongo[SourceKind.ORDERS][1]["id"] = docs_dup_mongo[SourceKind.ORDERS][0]["id"]
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_MONGO_ID"):
+        readback.validate_source_identities(spec, docs_dup_mongo)
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_MONGO_ID"):
+        readback.reconcile_simulated_dataset(spec, docs_dup_mongo, replay=False)
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_MONGO_ID"):
+        readback.build_simulated_manifest_receipt(spec, docs_dup_mongo, replay=False)
+
+    # Finding 3b: duplicate source_id via shared transactionId (distinct _id/id/orderId) fails closed.
+    docs_dup_source = deepcopy(docs)
+    docs_dup_source[SourceKind.ORDERS][0]["transactionId"] = "SHARED-SRC-TX-001"
+    docs_dup_source[SourceKind.ORDERS][1]["transactionId"] = "SHARED-SRC-TX-001"
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_SOURCE_ID"):
+        readback.validate_source_identities(spec, docs_dup_source)
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_SOURCE_ID"):
+        readback.build_simulated_manifest_receipt(spec, docs_dup_source, replay=False)
+
+    # Finding 3c: duplicate canonical transaction UUID via shared orderId (distinct _id/id/transactionId).
+    docs_dup_tx = deepcopy(docs)
+    docs_dup_tx[SourceKind.ORDERS][0]["transactionId"] = "TX-SRC-001"
+    docs_dup_tx[SourceKind.ORDERS][1]["transactionId"] = "TX-SRC-002"
+    docs_dup_tx[SourceKind.ORDERS][1]["orderId"] = docs_dup_tx[SourceKind.ORDERS][0]["orderId"]
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_TRANSACTION_ID"):
+        readback.validate_source_identities(spec, docs_dup_tx)
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_TRANSACTION_ID"):
+        readback.build_simulated_manifest_receipt(spec, docs_dup_tx, replay=False)
+
+    # Finding 3d: order transactionId colliding with default scenario event_id EVT-OUTAGE-001 fails closed.
+    docs_evt_collision = deepcopy(docs)
+    docs_evt_collision[SourceKind.ORDERS][0]["transactionId"] = "EVT-OUTAGE-001"
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_ORDER_ID_COLLISION"):
+        readback.validate_and_separate_scenario_events(spec, docs_evt_collision, events)
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_ORDER_ID_COLLISION"):
+        readback.build_simulated_manifest_receipt(
+            spec, docs_evt_collision, scenario_events=events, replay=False
+        )
+
+
+def test_shared_timestamp_normalization_snapshot_set_check_and_stable_future_exclusions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs_dt = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs_dt[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    # Finding 4a: ISO Z string for identical instant must match datetime snapshot & version hashes.
+    docs_iso_z = deepcopy(docs_dt)
+    created_dt = docs_iso_z[SourceKind.ORDERS][0]["createdAt"]
+    docs_iso_z[SourceKind.ORDERS][0]["createdAt"] = created_dt.astimezone(UTC).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+    receipt_dt = readback.build_simulated_manifest_receipt(
+        spec, docs_dt, scenario_events=events, replay=True
+    )
+    receipt_iso_z = readback.build_simulated_manifest_receipt(
+        spec, docs_iso_z, scenario_events=events, replay=True
+    )
+    assert receipt_dt["operational_content_sha256"] == receipt_iso_z["operational_content_sha256"]
+    assert receipt_dt["per_kind_sha256"] == receipt_iso_z["per_kind_sha256"]
+    assert receipt_dt["manifest_version_sha256"] == receipt_iso_z["manifest_version_sha256"]
+    assert (
+        receipt_dt["reconciliation"]["snapshot_set_checksum_by_kind"]
+        == receipt_iso_z["reconciliation"]["snapshot_set_checksum_by_kind"]
+    )
+    assert receipt_iso_z["reconciliation"]["snapshot_set_verified"] is True
+    assert receipt_iso_z["reconciliation"]["reconciled"] is True
+    assert receipt_iso_z["reconciliation"]["replay_verified"] is True
+
+    # Finding 4b: snapshot digest mismatch with equal counts must fail closed.
+    orig_reconcile = readback._reconcile_simulated_dataset_with_snapshots
+
+    def _tampered_reconcile(*args: Any, **kwargs: Any):
+        rec_payload, digests = orig_reconcile(*args, **kwargs)
+        tampered = {k: list(v) for k, v in digests.items()}
+        tampered["orders"][0] = f"{tampered['orders'][0]}-tampered"
+        return rec_payload, tampered
+
+    monkeypatch.setattr(readback, "_reconcile_simulated_dataset_with_snapshots", _tampered_reconcile)
+    with pytest.raises(readback.SimulatedDataValidationError, match="MANIFEST_RECONCILIATION_MISMATCH"):
+        readback.build_simulated_manifest_receipt(spec, docs_dt, scenario_events=events, replay=False)
+    monkeypatch.undo()
+
+    # Finding 4c: reversed input orders & events with multiple future exclusions keep identical manifest_version_sha256.
+    docs_future = deepcopy(docs_dt)
+    docs_future[SourceKind.ORDERS][0]["updatedAt"] = spec.as_of + timedelta(days=1)
+    docs_future[SourceKind.ORDERS][1]["updatedAt"] = spec.as_of + timedelta(days=1)
+    future_events = [
+        readback.SimulatedScenarioEvent(
+            scenario_id="SCN-FUTURE-A",
+            event_id="EVT-FUTURE-A",
+            event_type="outage",
+            tenant_id=str(spec.tenant_id),
+            store_id=str(store_id_for_place(place_ids[0])),
+            effective_from=spec.as_of + timedelta(days=1),
+            effective_until=spec.as_of + timedelta(days=2),
+            injected_at=spec.as_of + timedelta(days=1),
+            expected_observations={"zero_revenue_reason": "FUTURE_A"},
+        ),
+        readback.SimulatedScenarioEvent(
+            scenario_id="SCN-FUTURE-B",
+            event_id="EVT-FUTURE-B",
+            event_type="lease",
+            tenant_id=str(spec.tenant_id),
+            store_id=str(store_id_for_place(place_ids[1])),
+            effective_from=spec.as_of + timedelta(days=2),
+            effective_until=spec.as_of + timedelta(days=3),
+            injected_at=spec.as_of + timedelta(days=2),
+            expected_observations={"lease_action": "FUTURE_B"},
+        ),
+    ]
+    docs_future_rev = {kind: list(reversed(items)) for kind, items in docs_future.items()}
+
+    manifest_fwd = readback.build_simulated_manifest_receipt(
+        spec,
+        docs_future,
+        scenario_events=[*events, *future_events],
+        filter_future=True,
+        replay=True,
+    )
+    manifest_rev = readback.build_simulated_manifest_receipt(
+        spec,
+        docs_future_rev,
+        scenario_events=list(reversed([*events, *future_events])),
+        filter_future=True,
+        replay=True,
+    )
+    assert manifest_fwd["operational_content_sha256"] == manifest_rev["operational_content_sha256"]
+    assert manifest_fwd["excluded_future_documents"] == manifest_rev["excluded_future_documents"]
+    assert manifest_fwd["excluded_future_events"] == manifest_rev["excluded_future_events"]
+    assert manifest_fwd["manifest_version_sha256"] == manifest_rev["manifest_version_sha256"]

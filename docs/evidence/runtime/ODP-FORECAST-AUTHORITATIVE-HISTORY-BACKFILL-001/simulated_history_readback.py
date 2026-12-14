@@ -58,6 +58,7 @@ from apps.data_platform.contracts import (  # noqa: E402
 from apps.data_platform.dlt_runtime import RawLoadResult  # noqa: E402
 from apps.data_platform.identifiers import (  # noqa: E402
     brand_id_for_merchant,
+    machine_id_for_device,
     snapshot_id_for_content,
     store_id_for_place,
     tenant_id_for_merchant,
@@ -525,6 +526,9 @@ def compare_store_populations(
         "forced_pairing_forbidden": True,
         "left": {
             "profile_id": left_spec.profile_id,
+            "dataset_version": left_spec.dataset_version,
+            "seed": left_spec.seed,
+            "config_sha256": left_spec.config_sha256(),
             "merchant_source_id": left_spec.merchant_source_id,
             "tenant_id": str(left_spec.tenant_id),
             "store_count": len(left_inv),
@@ -534,6 +538,9 @@ def compare_store_populations(
         },
         "right": {
             "profile_id": right_spec.profile_id,
+            "dataset_version": right_spec.dataset_version,
+            "seed": right_spec.seed,
+            "config_sha256": right_spec.config_sha256(),
             "merchant_source_id": right_spec.merchant_source_id,
             "tenant_id": str(right_spec.tenant_id),
             "store_count": len(right_inv),
@@ -743,7 +750,17 @@ def filter_point_in_time_events(
             )
             continue
         admitted.append(event)
+    excluded.sort(key=lambda row: (row["scenario_id"], row["event_id"], sha256_json(row)))
     return admitted, excluded
+
+
+def _canonical_order_transaction_key(order: dict[str, Any], fallback_source_id: str) -> str:
+    """Mirror apps/data_platform/mapping.py::_canonical_transaction_key for ORDERS."""
+    for value in (order.get("orderId"), order.get("transactionId")):
+        normalized = str(value or "").strip()
+        if normalized:
+            return normalized
+    return fallback_source_id
 
 
 def validate_and_separate_scenario_events(
@@ -763,10 +780,15 @@ def validate_and_separate_scenario_events(
                 "SCENARIO_CONTAMINATION_IN_ORDERS",
                 f"Operational order {doc.get('_id')!r} carries scenario keys {contaminated}",
             )
-        for key in ("_id", "id", "orderId"):
+        for key in ("_id", "id", "orderId", "transactionId"):
             value = str(doc.get(key) or "").strip()
             if value:
                 order_ids.add(value)
+        order_sid = source_id_for_document(SourceKind.ORDERS, doc)
+        order_ids.add(order_sid)
+        tx_key = _canonical_order_transaction_key(doc, order_sid)
+        order_ids.add(tx_key)
+        order_ids.add(str(transaction_id_for_source(tx_key)))
 
     expected_tenant = str(spec.tenant_id)
     valid_store_ids = {
@@ -784,10 +806,10 @@ def validate_and_separate_scenario_events(
                 "DUPLICATE_SCENARIO_EVENT", f"Duplicate scenario event key: {key}"
             )
         seen_keys.add(key)
-        if event.event_id in order_ids:
+        if event.event_id in order_ids or event.scenario_id in order_ids:
             raise SimulatedDataValidationError(
                 "SCENARIO_ORDER_ID_COLLISION",
-                f"Scenario event_id {event.event_id!r} collides with operational order ID",
+                f"Scenario event {event.scenario_id}:{event.event_id!r} collides with operational order ID",
             )
         if event.tenant_id != expected_tenant or event.store_id not in valid_store_ids:
             raise SimulatedDataValidationError(
@@ -842,7 +864,8 @@ def filter_point_in_time_documents(
     cutoff = _parse_as_of(as_of)
     admitted: dict[SourceKind, list[dict[str, Any]]] = {}
     excluded: list[dict[str, Any]] = []
-    for kind, docs in documents_by_kind.items():
+    for kind in sorted(documents_by_kind, key=lambda item: item.value):
+        docs = documents_by_kind[kind]
         kept: list[dict[str, Any]] = []
         for doc in docs:
             future_fields = [
@@ -856,7 +879,7 @@ def filter_point_in_time_documents(
                         "source_kind": kind.value,
                         "source_id": source_id_for_document(kind, doc),
                         "reason": "FUTURE_INFORMATION_EXCLUDED",
-                        "fields": dict(future_fields),
+                        "fields": dict(sorted(future_fields)),
                         "as_of": cutoff.isoformat(),
                     }
                 )
@@ -864,6 +887,7 @@ def filter_point_in_time_documents(
             kept.append(doc)
         if kept:
             admitted[kind] = kept
+    excluded.sort(key=lambda row: (row["source_kind"], row["source_id"], sha256_json(row)))
     return admitted, excluded
 
 
@@ -930,24 +954,38 @@ def validate_source_identities(
     device_place_by_id: dict[str, str] = {}
 
     for kind, docs in documents_by_kind.items():
+        seen_mongo_ids: set[str] = set()
         seen_source_ids: set[str] = set()
+        seen_store_uuids: set[str] = set()
+        seen_machine_uuids: set[str] = set()
         for doc in docs:
-            sid = source_id_for_document(kind, doc)
-            if "_id" in doc and "id" in doc:
-                raw_underscore_id = str(doc.get("_id") or "").strip()
+            mongo_id = str(doc.get("_id") or "").strip()
+            if not mongo_id:
+                raise SimulatedDataValidationError(
+                    "MISSING_MONGO_ID",
+                    f"{kind.value} document is missing non-empty _id",
+                )
+            if "id" in doc:
                 raw_id = str(doc.get("id") or "").strip()
-                if not raw_underscore_id or not raw_id or raw_underscore_id != raw_id:
+                if not raw_id or mongo_id != raw_id:
                     raise SimulatedDataValidationError(
                         "IDENTITY_FIELD_CONFLICT",
-                        f"{kind.value} {sid!r} has conflicting _id ({raw_underscore_id!r}) "
+                        f"{kind.value} {mongo_id!r} has conflicting _id ({mongo_id!r}) "
                         f"and id ({raw_id!r})",
                     )
+            sid = source_id_for_document(kind, doc)
             if sid in seen_source_ids:
                 raise SimulatedDataValidationError(
                     "DUPLICATE_SOURCE_ID",
                     f"Duplicate source_id {sid!r} in collection {kind.value}",
                 )
             seen_source_ids.add(sid)
+            if mongo_id in seen_mongo_ids:
+                raise SimulatedDataValidationError(
+                    "DUPLICATE_MONGO_ID",
+                    f"Duplicate Mongo _id {mongo_id!r} in collection {kind.value}",
+                )
+            seen_mongo_ids.add(mongo_id)
             if kind is SourceKind.MERCHANT:
                 if sid != spec.merchant_source_id:
                     raise SimulatedDataValidationError(
@@ -965,8 +1003,22 @@ def validate_source_identities(
                         f"{kind.value} {sid!r} references merchant {merchant_ref!r} != {spec.merchant_source_id!r}",
                     )
             if kind is SourceKind.PLACE:
+                store_uuid = str(store_id_for_place(sid))
+                if store_uuid in seen_store_uuids:
+                    raise SimulatedDataValidationError(
+                        "DUPLICATE_CANONICAL_STORE_ID",
+                        f"Duplicate canonical store_id {store_uuid} for place {sid!r}",
+                    )
+                seen_store_uuids.add(store_uuid)
                 place_ids.add(sid)
             elif kind is SourceKind.DEVICE:
+                machine_uuid = str(machine_id_for_device(sid))
+                if machine_uuid in seen_machine_uuids:
+                    raise SimulatedDataValidationError(
+                        "DUPLICATE_CANONICAL_DEVICE_ID",
+                        f"Duplicate canonical machine_id {machine_uuid} for device {sid!r}",
+                    )
+                seen_machine_uuids.add(machine_uuid)
                 device_ids.add(sid)
         per_kind_counts[kind.value] = len(docs)
 
@@ -995,7 +1047,7 @@ def validate_source_identities(
     seen_tx_ids: set[str] = set()
     for order in documents_by_kind.get(SourceKind.ORDERS, []):
         order_sid = source_id_for_document(SourceKind.ORDERS, order)
-        order_key = str(order.get("orderId") or order.get("transactionId") or order.get("_id") or "").strip()
+        order_key = _canonical_order_transaction_key(order, order_sid)
         tx_uuid = str(transaction_id_for_source(order_key))
         if tx_uuid in seen_tx_ids:
             raise SimulatedDataValidationError(
@@ -1122,15 +1174,37 @@ def _coerce_query_dates(kind: SourceKind, document: dict[str, Any]) -> dict[str,
     out = dict(document)
     for field_name in _QUERY_DATE_FIELDS.get(kind, ()):
         value = out.get(field_name)
-        if isinstance(value, str) and value.strip():
+        if isinstance(value, datetime) or (isinstance(value, str) and value.strip()):
             out[field_name] = parse_datetime(value, field_name=f"{kind.value}.{field_name}")
     return out
+
+
+def _normalize_simulated_documents(
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+) -> dict[SourceKind, list[dict[str, Any]]]:
+    """Normalize query/envelope timestamp fields once at entry so manifest and replay share identical snapshots."""
+    return {
+        kind: [_coerce_query_dates(kind, doc) for doc in docs]
+        for kind, docs in documents_by_kind.items()
+    }
 
 
 class _Collection:
     """Evaluates MongoSource's own query; no predicate is re-derived here."""
 
     def __init__(self, documents: list[dict[str, Any]]) -> None:
+        seen_ids: set[str] = set()
+        for doc in documents:
+            mongo_id = str(doc.get("_id") or "").strip()
+            if not mongo_id:
+                raise SimulatedDataValidationError(
+                    "MISSING_MONGO_ID", "Mongo document is missing non-empty _id"
+                )
+            if mongo_id in seen_ids:
+                raise SimulatedDataValidationError(
+                    "DUPLICATE_MONGO_ID", f"Duplicate Mongo _id {mongo_id!r} in collection"
+                )
+            seen_ids.add(mongo_id)
         self.documents = sorted(documents, key=lambda d: str(d["_id"]))
         self.queries = 0
 
@@ -1224,6 +1298,8 @@ class _StrictLineageCanonicalStore(MappingLookup):
         self.lineage_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.canonical_owners: dict[tuple[str, str], uuid.UUID] = {}
         self.completed_runs: list[str] = []
+        self.run_partition_complete: dict[str, bool] = {}
+        self.run_reference_snapshot_ids: dict[str, tuple[uuid.UUID, ...] | None] = {}
 
     def require_merchant(self, source_merchant_id: str) -> MerchantIdentity:
         try:
@@ -1404,6 +1480,7 @@ class _StrictLineageCanonicalStore(MappingLookup):
         raw_rows = self.raw_loaded.get(run_id, [])
         quarantined = self.run_quarantine.get(run_id, {})
         matched_checksums: list[str] = []
+        matched_snapshot_ids: list[str] = []
         for snap_id, content_sha in raw_rows:
             if snap_id in quarantined:
                 continue
@@ -1415,12 +1492,18 @@ class _StrictLineageCanonicalStore(MappingLookup):
             )
             if has_lineage:
                 matched_checksums.append(f"{snap_id}:{content_sha}")
+                matched_snapshot_ids.append(snap_id)
 
         raw_checksum = aggregate_checksum([f"{snap}:{sha}" for snap, sha in raw_rows])
         canonical_checksum = aggregate_checksum(matched_checksums)
         reason_counts: dict[str, int] = {}
         for reason in quarantined.values():
             reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        reference_ids = (
+            tuple(sorted({uuid.UUID(snap_id) for snap_id in matched_snapshot_ids}))
+            if source_kind in REFERENCE_KINDS
+            else None
+        )
         return ReconciliationResult(
             source_total=source_count,
             valid_loaded=len(self.run_valid.get(run_id, [])),
@@ -1432,9 +1515,35 @@ class _StrictLineageCanonicalStore(MappingLookup):
             valid_checksum=valid_checksum,
             canonical_checksum=canonical_checksum,
             quarantine_reason_counts=reason_counts,
+            reference_snapshot_ids=reference_ids,
         )
 
-    def complete_run(self, run_id: str, **_: Any) -> None:
+    def complete_run(
+        self,
+        run_id: str,
+        *,
+        final_cursor: str | None = None,
+        processed_count: int = 0,
+        reconciliation: ReconciliationResult | None = None,
+        partition_complete: bool = False,
+        finished_at: datetime | None = None,
+        **_: Any,
+    ) -> None:
+        del final_cursor, finished_at
+        self.run_partition_complete[run_id] = bool(partition_complete)
+        reference_ids = (
+            reconciliation.reference_snapshot_ids if reconciliation is not None else None
+        )
+        if not (
+            partition_complete
+            and reconciliation is not None
+            and reconciliation.reconciled
+            and not reconciliation.quarantined_count
+            and reference_ids is not None
+            and len(reference_ids) == processed_count == reconciliation.valid_loaded
+        ):
+            reference_ids = None
+        self.run_reference_snapshot_ids[run_id] = reference_ids
         self.completed_runs.append(run_id)
 
     def fail_run(self, *_: Any, **__: Any) -> None:
@@ -1471,13 +1580,52 @@ def _run_backfill_pass(
         spec.as_of,
         f"{(spec.as_of - timedelta(days=1)).date().isoformat()}__{spec.as_of.date().isoformat()}",
     )
+    reference_runs: dict[str, dict[str, Any]] = {}
+    reference_checksums: list[tuple[str, str, str, str]] = []
+    reference_quarantine_counter: Counter[str] = Counter()
     for kind in REFERENCE_KINDS:
-        if coerced[kind]:
+        source_count = len(coerced[kind])
+        if source_count:
             summary = runner.run_partition(kind, ref_window, resume=resume)
             if summary.status != "SUCCEEDED":
                 raise SimulatedDataValidationError(
                     "RECONCILIATION_FAILED", f"Reference run failed for {kind.value}"
                 )
+            ref_reasons = dict(summary.reconciliation.quarantine_reason_counts)
+            reference_quarantine_counter.update(ref_reasons)
+            reference_runs[kind.value] = {
+                "source_count": source_count,
+                "status": summary.status,
+                "processed_count": summary.processed_count,
+                "valid_loaded": summary.reconciliation.valid_loaded,
+                "canonical_count": summary.reconciliation.canonical_count,
+                "quarantined_count": summary.reconciliation.quarantined_count,
+                "quarantine_reason_counts": ref_reasons,
+                "partition_complete": store.run_partition_complete.get(summary.run_id, False),
+                "reference_snapshot_sealed": (
+                    store.run_reference_snapshot_ids.get(summary.run_id) is not None
+                ),
+            }
+            reference_checksums.append(
+                (
+                    kind.value,
+                    summary.partition_key,
+                    summary.reconciliation.source_checksum,
+                    summary.reconciliation.canonical_checksum,
+                )
+            )
+        else:
+            reference_runs[kind.value] = {
+                "source_count": 0,
+                "status": "EMPTY",
+                "processed_count": 0,
+                "valid_loaded": 0,
+                "canonical_count": 0,
+                "quarantined_count": 0,
+                "quarantine_reason_counts": {},
+                "partition_complete": True,
+                "reference_snapshot_sealed": True,
+            }
 
     orders = coerced[SourceKind.ORDERS]
     order_summaries = []
@@ -1494,17 +1642,32 @@ def _run_backfill_pass(
             order_summaries.append(summary)
             cursor_day += timedelta(days=1)
 
+    order_quarantine_counter = sum(
+        (Counter(s.reconciliation.quarantine_reason_counts) for s in order_summaries),
+        Counter(),
+    )
+    reference_quarantined_count = sum(
+        info["quarantined_count"] for info in reference_runs.values()
+    )
+    order_quarantined_count = sum(
+        s.reconciliation.quarantined_count for s in order_summaries
+    )
+    combined_quarantine_counter = reference_quarantine_counter + order_quarantine_counter
+    orders_all_partition_complete = all(
+        store.run_partition_complete.get(s.run_id, False) for s in order_summaries
+    )
+
     return {
+        "reference_runs": reference_runs,
+        "reference_checksums": reference_checksums,
+        "reference_quarantined_count": reference_quarantined_count,
+        "order_quarantined_count": order_quarantined_count,
         "order_runs_count": len(order_summaries),
         "order_statuses": dict(Counter(s.status for s in order_summaries)),
+        "orders_all_partition_complete": orders_all_partition_complete,
         "processed_total": sum(s.processed_count for s in order_summaries),
-        "quarantined_count": sum(s.reconciliation.quarantined_count for s in order_summaries),
-        "quarantine_reason_counts": dict(
-            sum(
-                (Counter(s.reconciliation.quarantine_reason_counts) for s in order_summaries),
-                Counter(),
-            )
-        ),
+        "quarantined_count": reference_quarantined_count + order_quarantined_count,
+        "quarantine_reason_counts": dict(combined_quarantine_counter),
         "order_checksums": [
             (s.partition_key, s.reconciliation.source_checksum, s.reconciliation.canonical_checksum)
             for s in order_summaries
@@ -1524,17 +1687,18 @@ def prepare_point_in_time_simulated_inputs(
     list[dict[str, Any]],
     list[dict[str, Any]],
 ]:
-    """Enforce or filter point-in-time boundaries once for manifest, reconciliation, and replay."""
+    """Normalize timestamps and enforce or filter point-in-time boundaries once for manifest, reconciliation, and replay."""
+    normalized_docs = _normalize_simulated_documents(documents_by_kind)
     if filter_future:
         effective_docs, excluded_docs = filter_point_in_time_documents(
-            documents_by_kind, spec.as_of
+            normalized_docs, spec.as_of
         )
         effective_events, excluded_events = filter_point_in_time_events(
             scenario_events, spec.as_of
         )
         return effective_docs, effective_events, excluded_docs, excluded_events
 
-    validate_no_future_leakage(documents_by_kind, spec.as_of)
+    validate_no_future_leakage(normalized_docs, spec.as_of)
     _, future_events = filter_point_in_time_events(scenario_events, spec.as_of)
     if future_events:
         sample = future_events[0]
@@ -1543,7 +1707,197 @@ def prepare_point_in_time_simulated_inputs(
             f"Found {len(future_events)} future-dated scenario events beyond {spec.as_of.isoformat()} "
             f"(first: {sample['scenario_id']}:{sample['event_id']})",
         )
-    return documents_by_kind, list(scenario_events), [], []
+    return normalized_docs, list(scenario_events), [], []
+
+
+def _reconcile_simulated_dataset_with_snapshots(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    *,
+    replay: bool = True,
+    extra_order_documents: Sequence[dict[str, Any]] = (),
+    filter_future: bool = False,
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    normalized_docs = _normalize_simulated_documents(documents_by_kind)
+    base_orders = list(normalized_docs.get(SourceKind.ORDERS, []))
+    normalized_extra = [_coerce_query_dates(SourceKind.ORDERS, doc) for doc in extra_order_documents]
+    combined_orders = [*base_orders, *normalized_extra]
+    combined_docs = {**normalized_docs, SourceKind.ORDERS: combined_orders}
+
+    if filter_future:
+        effective_docs, excluded_docs = filter_point_in_time_documents(combined_docs, spec.as_of)
+        if normalized_extra:
+            base_effective_docs, _ = filter_point_in_time_documents(normalized_docs, spec.as_of)
+            validate_source_identities(spec, base_effective_docs)
+        else:
+            validate_source_identities(spec, effective_docs)
+    else:
+        validate_no_future_leakage(combined_docs, spec.as_of)
+        if normalized_extra:
+            validate_source_identities(spec, normalized_docs)
+        else:
+            validate_source_identities(spec, combined_docs)
+        effective_docs = combined_docs
+        excluded_docs = []
+
+    orders = list(effective_docs.get(SourceKind.ORDERS, []))
+
+    store = _StrictLineageCanonicalStore()
+    first = _run_backfill_pass(spec, effective_docs, store, resume=True)
+
+    canonical_counts_by_kind = {
+        SourceKind.MERCHANT: len(store.merchants),
+        SourceKind.PLACE: len(store.places),
+        SourceKind.DEVICE: len(store.devices),
+    }
+    reference_reconciliation: dict[str, dict[str, Any]] = {}
+    for kind in REFERENCE_KINDS:
+        run_info = first["reference_runs"][kind.value]
+        source_count = run_info["source_count"]
+        canonical_entities = canonical_counts_by_kind[kind]
+        lineage_rows = [
+            row for row in store.lineage_by_key.values() if row["source_kind"] == kind.value
+        ]
+        lineage_distinct_sources = len({row["source_id"] for row in lineage_rows})
+        if source_count == 0:
+            kind_reconciled = (
+                canonical_entities == 0
+                and len(lineage_rows) == 0
+                and run_info["quarantined_count"] == 0
+            )
+        else:
+            kind_reconciled = (
+                run_info["status"] == "SUCCEEDED"
+                and run_info["partition_complete"] is True
+                and run_info["reference_snapshot_sealed"] is True
+                and run_info["quarantined_count"] == 0
+                and run_info["processed_count"]
+                == run_info["valid_loaded"]
+                == run_info["canonical_count"]
+                == canonical_entities
+                == len(lineage_rows)
+                == lineage_distinct_sources
+                == source_count
+            )
+        reference_reconciliation[kind.value] = {
+            **run_info,
+            "canonical_entities": canonical_entities,
+            "lineage_rows": len(lineage_rows),
+            "lineage_distinct_sources": lineage_distinct_sources,
+            "reconciled": kind_reconciled,
+        }
+
+    all_references_reconciled = all(
+        entry["reconciled"] for entry in reference_reconciliation.values()
+    )
+
+    order_lineage = [
+        row
+        for row in store.lineage_by_key.values()
+        if row["source_kind"] == SourceKind.ORDERS.value
+    ]
+    merchants_before = len(store.merchants)
+    places_before = len(store.places)
+    devices_before = len(store.devices)
+    tx_count_before = len(store.transactions)
+    lineage_before = {k: dict(v) for k, v in store.lineage_by_key.items()}
+
+    distinct_sources = len({row["source_id"] for row in order_lineage})
+    every_order_landed_once = (
+        len(orders) == len(store.transactions) == len(order_lineage) == distinct_sources
+        and first["quarantined_count"] == 0
+        and all_references_reconciled
+    )
+
+    replay_verified = False
+    replay_checksums_equal = False
+    if replay:
+        second = _run_backfill_pass(spec, effective_docs, store, resume=False)
+        replay_checksums_equal = (
+            first["reference_checksums"] == second["reference_checksums"]
+            and first["order_checksums"] == second["order_checksums"]
+        )
+        second_refs_sealed = all(
+            info["reference_snapshot_sealed"]
+            and info["quarantined_count"] == 0
+            and info["partition_complete"]
+            for info in second["reference_runs"].values()
+            if info["source_count"] > 0
+        )
+        replay_verified = (
+            replay_checksums_equal
+            and all_references_reconciled
+            and second_refs_sealed
+            and second["quarantined_count"] == 0
+            and every_order_landed_once
+            and len(store.merchants) == merchants_before
+            and len(store.places) == places_before
+            and len(store.devices) == devices_before
+            and len(store.transactions) == tx_count_before
+            and store.lineage_by_key == lineage_before
+        )
+
+    cross_day = sum(
+        1
+        for o in orders
+        if _taipei_day(parse_datetime(o["createdAt"], field_name="orders.createdAt"))
+        != _taipei_day(parse_datetime(o["updatedAt"], field_name="orders.updatedAt"))
+    )
+    reconciled = (
+        all_references_reconciled
+        and every_order_landed_once
+        and first["quarantined_count"] == 0
+        and (
+            not orders
+            or (
+                set(first["order_statuses"]) == {"SUCCEEDED"}
+                and first["orders_all_partition_complete"]
+            )
+        )
+        and (not replay or replay_verified)
+    )
+
+    reconciled_snapshot_digests: dict[str, list[str]] = {}
+    for kind in (*REFERENCE_KINDS, SourceKind.ORDERS):
+        digests = sorted(
+            f"{row['source_snapshot_id']}:{row['content_sha256']}"
+            for row in store.lineage_by_key.values()
+            if row["source_kind"] == kind.value
+        )
+        reconciled_snapshot_digests[kind.value] = digests
+    snapshot_set_checksum_by_kind = {
+        kind_name: aggregate_checksum(digests)
+        for kind_name, digests in reconciled_snapshot_digests.items()
+    }
+
+    return (
+        {
+            "label": SIMULATED_LABEL,
+            "persistence_backend": "in_memory_strict_lineage_double",
+            "proves_native_postgres_persistence": False,
+            "excluded_future_documents_count": len(excluded_docs),
+            "all_references_reconciled": all_references_reconciled,
+            "reference_reconciliation": reference_reconciliation,
+            "reference_quarantined_count": first["reference_quarantined_count"],
+            "order_quarantined_count": first["order_quarantined_count"],
+            "source_orders": len(orders),
+            "canonical_transactions": len(store.transactions),
+            "order_lineage_rows": len(order_lineage),
+            "order_lineage_distinct_sources": distinct_sources,
+            "order_lineage_owner_runs": len({row["run_id"] for row in order_lineage}),
+            "cross_taipei_midnight_orders": cross_day,
+            "every_order_landed_once": every_order_landed_once,
+            "reconciled": reconciled,
+            "replay_verified": replay_verified,
+            "replay_checksums_equal": replay_checksums_equal,
+            "order_runs_count": first["order_runs_count"],
+            "processed_total": first["processed_total"],
+            "quarantined_count": first["quarantined_count"],
+            "quarantine_reason_counts": first["quarantine_reason_counts"],
+            "snapshot_set_checksum_by_kind": snapshot_set_checksum_by_kind,
+        },
+        reconciled_snapshot_digests,
+    )
 
 
 def reconcile_simulated_dataset(
@@ -1559,88 +1913,17 @@ def reconcile_simulated_dataset(
     Uses ``_StrictLineageCanonicalStore`` (in-memory test double) — never proves native PostgreSQL
     persistence (``proves_native_postgres_persistence=False``).
     """
-    base_orders = list(documents_by_kind.get(SourceKind.ORDERS, []))
-    combined_orders = [*base_orders, *extra_order_documents]
-    combined_docs = {**documents_by_kind, SourceKind.ORDERS: combined_orders}
-
-    if filter_future:
-        effective_docs, excluded_docs = filter_point_in_time_documents(combined_docs, spec.as_of)
-        if extra_order_documents:
-            base_effective_docs, _ = filter_point_in_time_documents(documents_by_kind, spec.as_of)
-            validate_source_identities(spec, base_effective_docs)
-        else:
-            validate_source_identities(spec, effective_docs)
-    else:
-        validate_no_future_leakage(combined_docs, spec.as_of)
-        if extra_order_documents:
-            validate_source_identities(spec, documents_by_kind)
-        else:
-            validate_source_identities(spec, combined_docs)
-        effective_docs = combined_docs
-        excluded_docs = []
-
-    orders = list(effective_docs.get(SourceKind.ORDERS, []))
-
-    store = _StrictLineageCanonicalStore()
-    first = _run_backfill_pass(spec, effective_docs, store, resume=True)
-
-    order_lineage = [
-        row
-        for row in store.lineage_by_key.values()
-        if row["source_kind"] == SourceKind.ORDERS.value
-    ]
-    tx_count_before = len(store.transactions)
-    lineage_before = {k: dict(v) for k, v in store.lineage_by_key.items()}
-
-    replay_verified = False
-    replay_checksums_equal = False
-    if replay:
-        second = _run_backfill_pass(spec, effective_docs, store, resume=False)
-        replay_checksums_equal = first["order_checksums"] == second["order_checksums"]
-        replay_verified = (
-            replay_checksums_equal
-            and len(store.transactions) == tx_count_before
-            and store.lineage_by_key == lineage_before
-        )
-
-    cross_day = sum(
-        1
-        for o in orders
-        if _taipei_day(parse_datetime(o["createdAt"], field_name="orders.createdAt"))
-        != _taipei_day(parse_datetime(o["updatedAt"], field_name="orders.updatedAt"))
+    reconciliation, _ = _reconcile_simulated_dataset_with_snapshots(
+        spec,
+        documents_by_kind,
+        replay=replay,
+        extra_order_documents=extra_order_documents,
+        filter_future=filter_future,
     )
-    distinct_sources = len({row["source_id"] for row in order_lineage})
-    every_order_landed_once = (
-        len(orders) == len(store.transactions) == len(order_lineage) == distinct_sources
-        and first["quarantined_count"] == 0
-    )
-    reconciled = (
-        not orders or set(first["order_statuses"]) == {"SUCCEEDED"}
-    ) and (not replay or replay_verified)
-
-    return {
-        "label": SIMULATED_LABEL,
-        "persistence_backend": "in_memory_strict_lineage_double",
-        "proves_native_postgres_persistence": False,
-        "excluded_future_documents_count": len(excluded_docs),
-        "source_orders": len(orders),
-        "canonical_transactions": len(store.transactions),
-        "order_lineage_rows": len(order_lineage),
-        "order_lineage_distinct_sources": distinct_sources,
-        "order_lineage_owner_runs": len({row["run_id"] for row in order_lineage}),
-        "cross_taipei_midnight_orders": cross_day,
-        "every_order_landed_once": every_order_landed_once,
-        "reconciled": reconciled,
-        "replay_verified": replay_verified,
-        "replay_checksums_equal": replay_checksums_equal,
-        "order_runs_count": first["order_runs_count"],
-        "processed_total": first["processed_total"],
-        "quarantined_count": first["quarantined_count"],
-        "quarantine_reason_counts": first["quarantine_reason_counts"],
-    }
+    return reconciliation
 
 
-def _build_manifest_from_prepared(
+def _build_manifest_from_prepared_with_snapshots(
     spec: SimulatedDatasetSpec,
     effective_docs: dict[SourceKind, list[dict[str, Any]]],
     effective_events: Sequence[SimulatedScenarioEvent],
@@ -1650,25 +1933,36 @@ def _build_manifest_from_prepared(
     generator_digests: dict[str, str] | None = None,
     comparison_target_spec: SimulatedDatasetSpec | None = None,
     comparison_target_place_ids: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    identity_summary = validate_source_identities(spec, effective_docs)
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    normalized_docs = _normalize_simulated_documents(effective_docs)
+    sorted_excluded_docs = sorted(
+        excluded_docs,
+        key=lambda row: (row["source_kind"], row["source_id"], sha256_json(row)),
+    )
+    sorted_excluded_events = sorted(
+        excluded_events,
+        key=lambda row: (row["scenario_id"], row["event_id"], sha256_json(row)),
+    )
+    identity_summary = validate_source_identities(spec, normalized_docs)
     scenario_summary = validate_and_separate_scenario_events(
         spec,
-        effective_docs,
+        normalized_docs,
         effective_events,
         allow_future_events=False,
     )
 
     run_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"odp-sim-manifest/{spec.config_sha256()}"))
     per_kind_sha256: dict[str, str] = {}
-    per_kind_snapshot_ids: dict[str, list[str]] = {}
-    for kind in sorted(effective_docs, key=lambda k: k.value):
+    per_kind_snapshot_digests: dict[str, list[str]] = {}
+    for kind in sorted(normalized_docs, key=lambda k: k.value):
         envelopes = [
             envelope_for_document(kind, doc, run_id=run_id, observed_at=spec.as_of)
-            for doc in effective_docs[kind]
+            for doc in normalized_docs[kind]
         ]
         envelopes.sort(key=lambda env: (env.source_id, env.source_snapshot_id))
-        per_kind_snapshot_ids[kind.value] = [env.source_snapshot_id for env in envelopes]
+        per_kind_snapshot_digests[kind.value] = sorted(
+            f"{env.source_snapshot_id}:{env.content_sha256}" for env in envelopes
+        )
         per_kind_sha256[kind.value] = sha256_json(
             [
                 {
@@ -1682,7 +1976,7 @@ def _build_manifest_from_prepared(
 
     place_source_ids = [
         source_id_for_document(SourceKind.PLACE, doc)
-        for doc in effective_docs.get(SourceKind.PLACE, [])
+        for doc in normalized_docs.get(SourceKind.PLACE, [])
     ]
     store_inventory = build_store_inventory(spec.merchant_source_id, place_source_ids)
 
@@ -1690,7 +1984,11 @@ def _build_manifest_from_prepared(
     target_places = comparison_target_place_ids
     if target_spec is None and spec.merchant_source_id == FORECAST_MERCHANT_ID:
         target_spec = sitescore_1899_simulated_spec(dataset_version=spec.dataset_version)
-        target_places = expected_store_source_ids(target_spec.merchant_source_id, target_spec.store_count)
+    elif target_spec is None and target_places is not None:
+        raise SimulatedDataValidationError(
+            "INVALID_COMPARISON_TARGET",
+            "comparison_target_place_ids requires comparison_target_spec",
+        )
 
     population_comparison: dict[str, Any] | None = None
     if target_spec is not None:
@@ -1720,49 +2018,76 @@ def _build_manifest_from_prepared(
         "store_inventory_sha256": sha256_json(store_inventory),
         "store_population_comparison_sha256": population_comparison_sha256,
         "per_kind_sha256": per_kind_sha256,
-        "excluded_future_documents": excluded_docs,
-        "excluded_future_events": excluded_events,
+        "excluded_future_documents": sorted_excluded_docs,
+        "excluded_future_events": sorted_excluded_events,
     }
     manifest_version_sha256 = sha256_json(manifest_core)
 
-    return {
-        "schema_version": SIMULATION_SCHEMA_VERSION,
-        "label": SIMULATED_LABEL,
-        "statement": "SIMULATED data manifest only. Not real-data, live, cloud, or production validation.",
-        "proves_real_or_live_data": False,
-        "config": spec.to_dict(),
-        "config_sha256": spec.config_sha256(),
-        "generator": {
-            "seed_commit": spec.seed_commit,
-            "sha256": dict(generator_digests or EXPECTED_GENERATOR_SHA256),
-        },
-        "operational_content_sha256": operational_content_sha256,
-        "scenario_content_sha256": scenario_summary["scenario_content_sha256"],
-        "store_population_comparison_sha256": population_comparison_sha256,
-        "manifest_version_sha256": manifest_version_sha256,
-        "per_kind_counts": identity_summary["per_kind_counts"],
-        "per_kind_sha256": per_kind_sha256,
-        "store_inventory": store_inventory,
-        "store_population_comparison": population_comparison,
-        "scenario_isolation": scenario_summary,
-        "excluded_future_documents": excluded_docs,
-        "excluded_future_events": excluded_events,
-        "downstream_contract": {
+    return (
+        {
             "schema_version": SIMULATION_SCHEMA_VERSION,
-            "command": (
-                "env UV_PYTHON=3.12 uv run --frozen python "
-                "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py "
-                "--mode manifest --as-of 2026-12-02 --stores 10 --order-days 180 "
-                "--seed 20261111 --include-default-scenarios "
-                "--scratch /tmp/odp-sim-scratch --out /tmp/odp-sim-manifest.json"
-            ),
-            "print_schema_command": (
-                "env UV_PYTHON=3.12 uv run --frozen python "
-                "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py "
-                "--print-schema"
-            ),
+            "label": SIMULATED_LABEL,
+            "statement": "SIMULATED data manifest only. Not real-data, live, cloud, or production validation.",
+            "proves_real_or_live_data": False,
+            "config": spec.to_dict(),
+            "config_sha256": spec.config_sha256(),
+            "generator": {
+                "seed_commit": spec.seed_commit,
+                "sha256": dict(generator_digests or EXPECTED_GENERATOR_SHA256),
+            },
+            "operational_content_sha256": operational_content_sha256,
+            "scenario_content_sha256": scenario_summary["scenario_content_sha256"],
+            "store_population_comparison_sha256": population_comparison_sha256,
+            "manifest_version_sha256": manifest_version_sha256,
+            "per_kind_counts": identity_summary["per_kind_counts"],
+            "per_kind_sha256": per_kind_sha256,
+            "store_inventory": store_inventory,
+            "store_population_comparison": population_comparison,
+            "scenario_isolation": scenario_summary,
+            "excluded_future_documents": sorted_excluded_docs,
+            "excluded_future_events": sorted_excluded_events,
+            "downstream_contract": {
+                "schema_version": SIMULATION_SCHEMA_VERSION,
+                "command": (
+                    "env UV_PYTHON=3.12 uv run --frozen python "
+                    "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py "
+                    "--mode manifest --as-of 2026-12-02 --stores 10 --order-days 180 "
+                    "--seed 20261111 --include-default-scenarios "
+                    "--scratch /tmp/odp-sim-scratch --out /tmp/odp-sim-manifest.json"
+                ),
+                "print_schema_command": (
+                    "env UV_PYTHON=3.12 uv run --frozen python "
+                    "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py "
+                    "--print-schema"
+                ),
+            },
         },
-    }
+        per_kind_snapshot_digests,
+    )
+
+
+def _build_manifest_from_prepared(
+    spec: SimulatedDatasetSpec,
+    effective_docs: dict[SourceKind, list[dict[str, Any]]],
+    effective_events: Sequence[SimulatedScenarioEvent],
+    excluded_docs: list[dict[str, Any]],
+    excluded_events: list[dict[str, Any]],
+    *,
+    generator_digests: dict[str, str] | None = None,
+    comparison_target_spec: SimulatedDatasetSpec | None = None,
+    comparison_target_place_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    manifest, _ = _build_manifest_from_prepared_with_snapshots(
+        spec,
+        effective_docs,
+        effective_events,
+        excluded_docs,
+        excluded_events,
+        generator_digests=generator_digests,
+        comparison_target_spec=comparison_target_spec,
+        comparison_target_place_ids=comparison_target_place_ids,
+    )
+    return manifest
 
 
 def build_simulated_snapshot_manifest(
@@ -1816,7 +2141,7 @@ def build_simulated_manifest_receipt(
             filter_future=filter_future,
         )
     )
-    manifest = _build_manifest_from_prepared(
+    manifest, manifest_snapshot_digests = _build_manifest_from_prepared_with_snapshots(
         spec,
         effective_docs,
         effective_events,
@@ -1826,18 +2151,45 @@ def build_simulated_manifest_receipt(
         comparison_target_spec=comparison_target_spec,
         comparison_target_place_ids=comparison_target_place_ids,
     )
-    reconciliation = reconcile_simulated_dataset(
+    reconciliation, reconciled_snapshot_digests = _reconcile_simulated_dataset_with_snapshots(
         spec,
         effective_docs,
         replay=replay,
         filter_future=False,
     )
-    manifest_orders = manifest["per_kind_counts"].get(SourceKind.ORDERS.value, 0)
-    if reconciliation["source_orders"] != manifest_orders:
+    if (
+        not reconciliation["all_references_reconciled"]
+        or reconciliation["quarantined_count"] > 0
+        or not reconciliation["every_order_landed_once"]
+        or not reconciliation["reconciled"]
+        or (replay and not reconciliation["replay_verified"])
+    ):
         raise SimulatedDataValidationError(
-            "MANIFEST_RECONCILIATION_MISMATCH",
-            f"Manifest orders ({manifest_orders}) != reconciliation source_orders ({reconciliation['source_orders']})",
+            "RECONCILIATION_FAILED",
+            "Simulated reconciliation failed "
+            f"(quarantined={reconciliation['quarantined_count']}, "
+            f"reasons={reconciliation['quarantine_reason_counts']}, "
+            f"all_references_reconciled={reconciliation['all_references_reconciled']}, "
+            f"reconciled={reconciliation['reconciled']}, "
+            f"replay_verified={reconciliation['replay_verified']})",
         )
+    for kind in (*REFERENCE_KINDS, SourceKind.ORDERS):
+        manifest_count = manifest["per_kind_counts"].get(kind.value, 0)
+        reconciled_count = (
+            reconciliation["source_orders"]
+            if kind is SourceKind.ORDERS
+            else reconciliation["reference_reconciliation"][kind.value]["source_count"]
+        )
+        manifest_digests = manifest_snapshot_digests.get(kind.value, [])
+        reconciled_digests = reconciled_snapshot_digests.get(kind.value, [])
+        if reconciled_count != manifest_count or reconciled_digests != manifest_digests:
+            raise SimulatedDataValidationError(
+                "MANIFEST_RECONCILIATION_MISMATCH",
+                f"Manifest vs reconciliation snapshot mismatch for {kind.value}: "
+                f"manifest={len(manifest_digests)} (count={manifest_count}), "
+                f"reconciled={len(reconciled_digests)} (count={reconciled_count})",
+            )
+    reconciliation["snapshot_set_verified"] = True
     manifest["reconciliation"] = reconciliation
     return manifest
 
@@ -1896,6 +2248,8 @@ MANIFEST_OUTPUT_SCHEMA: dict[str, Any] = {
                 "label",
                 "persistence_backend",
                 "proves_native_postgres_persistence",
+                "all_references_reconciled",
+                "reference_reconciliation",
                 "source_orders",
                 "canonical_transactions",
                 "order_lineage_rows",
@@ -1904,6 +2258,8 @@ MANIFEST_OUTPUT_SCHEMA: dict[str, Any] = {
                 "reconciled",
                 "replay_verified",
                 "replay_checksums_equal",
+                "snapshot_set_checksum_by_kind",
+                "snapshot_set_verified",
             ],
             "properties": {
                 "proves_native_postgres_persistence": {"const": False},
