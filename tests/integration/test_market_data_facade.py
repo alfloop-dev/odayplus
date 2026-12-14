@@ -4431,6 +4431,7 @@ def test_listing_ambiguous_target_explicit_criteria_inner_identity_and_required_
     [
         ("days_on_market", None), ("days_on_market", True), ("days_on_market", "13"),
         ("days_on_market", "missing"), ("days_on_market", -1),
+        pytest.param("days_on_market", -(10**400), id="days-on-market-negative-huge-int"),
         ("days_on_market", float("nan")), ("days_on_market", float("inf")),
         ("listing_obs_id", []), ("listing_obs_id", {}), ("listing_obs_id", 7),
         ("listing_obs_id", None),

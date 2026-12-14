@@ -2340,16 +2340,32 @@ def test_coverage_surface_blocker_tenant_version_target_and_cell_cutoff_enforced
         if entry == "document" or invalid not in ("root_version", "missing_root")
     ],
 )
-def test_round6_data_gap_version_envelopes(
-    test_setup, sample_data_gap_payload, monkeypatch, entry, invalid
-):
-    client, _, transport = test_setup
+def test_round6_data_gap_version_envelopes(sample_data_gap_payload, entry, invalid):
+    from packages.oday_data_product_contracts_client import load_release
+
+    transport = InMemoryDataPlatformTransport()
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    client = TestClient(app)
     payload = json.loads(json.dumps(sample_data_gap_payload))
     gap = payload["gaps"][0]
     gap.update(
         contract_version="emgi.data-gap.v1", gap_kind="partial",
         reason_code="partial_partition_coverage", remediation="manual_review",
     )
+    release = load_release()
+    schema = release.schema_for(release.pin.contract("emgi.coverage-surface.v1"))
+    defs = schema["$defs"]
+    assert list(Draft202012Validator({**defs["DataGap"], "$defs": defs}).iter_errors(gap)) == []
+    # tenant_id is the transport scope envelope, not a pinned document field.
+    assert list(
+        Draft202012Validator({**defs["DataGapDocument"], "$defs": defs}).iter_errors(
+            {key: value for key, value in payload.items() if key != "tenant_id"}
+        )
+    ) == []
     if invalid == "root_version":
         payload["contract_version"] = "emgi.data-gap.v2"
     elif invalid == "gap_version":
@@ -2362,8 +2378,7 @@ def test_round6_data_gap_version_envelopes(
         gap.pop("dataset_id")
 
     if entry == "records":
-        # Force the existing records entry; do not let in-memory fetch return a record.
-        monkeypatch.setattr(transport, "fetch_document", lambda *args, **kwargs: None)
+        # Exercise the original transport, with records only and no stored document.
         record = {**gap, "tenant_id": TENANT_ALPHA}
         if invalid:
             valid_record = {
@@ -2452,14 +2467,20 @@ def test_round6_coverage_ready_conflicts_are_structured_errors(
 
 @pytest.mark.parametrize("entry", ["document", "records"])
 @pytest.mark.parametrize("owner", ["conflicting", "missing", "foreign"])
-def test_round6_data_gap_scope_precedes_decode(test_setup, monkeypatch, entry, owner):
-    client, _, transport = test_setup
-    payload = transport.fetch_document("emgi.data-gap.v1", document_id="gap-doc-001")
-    assert payload is not None
+def test_round6_data_gap_scope_precedes_decode(sample_data_gap_payload, entry, owner):
+    transport = InMemoryDataPlatformTransport()
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    client = TestClient(app)
+    payload = json.loads(json.dumps(sample_data_gap_payload))
     if entry == "records":
         payload = {**payload["gaps"][0], "tenant_id": TENANT_ALPHA}
-        monkeypatch.setattr(transport, "fetch_document", lambda *args, **kwargs: None)
         transport.store_record("emgi.data-gap.v1", payload)
+    else:
+        transport.store_document("emgi.data-gap.v1", "gap-doc-001", payload)
     if owner == "conflicting":
         payload["metadata"] = {"tenant_id": TENANT_BETA}
     elif owner == "missing":
@@ -2479,6 +2500,52 @@ def test_round6_data_gap_scope_precedes_decode(test_setup, monkeypatch, entry, o
         assert response.json()["count"] == 0
     assert TENANT_BETA not in response.text
     assert "private-marker" not in response.text
+
+
+@pytest.mark.parametrize("gaps_field", ["missing", "empty", "populated"])
+def test_data_gap_document_required_gaps_and_priority(sample_data_gap_payload, gaps_field):
+    payload = json.loads(json.dumps(sample_data_gap_payload))
+    gap = payload["gaps"][0]
+    gap.update(
+        gap_kind="partial", reason_code="partial_partition_coverage", remediation="manual_review",
+    )
+    if gaps_field == "missing":
+        payload.pop("gaps")
+    elif gaps_field == "empty":
+        payload["gaps"] = []
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.data-gap.v1", "gap-doc-001", payload)
+    # Neither an invalid document nor an explicitly empty one may fall back to records.
+    transport.store_record("emgi.data-gap.v1", {**gap, "tenant_id": TENANT_ALPHA})
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(app) as client:
+        for path in ("/data-gaps", "/data-gaps/gap-rent-xinyi-01"):
+            response = client.get(
+                "/api/v1/market-intelligence" + path, headers=HEADERS_EXPANSION_ALPHA,
+            )
+            if gaps_field == "missing":
+                assert response.status_code == 422, response.text
+                detail = response.json()["detail"]
+                assert detail["code"] == "market_intelligence_validation_error"
+                assert "gaps:required" in detail["details"]["version_envelope_violations"]
+            elif gaps_field == "empty":
+                assert response.status_code == (200 if path == "/data-gaps" else 404)
+                if path == "/data-gaps":
+                    assert response.json()["count"] == 0
+            else:
+                assert response.status_code == 200, response.text
+                if path == "/data-gaps":
+                    assert response.json()["count"] == 1
+            foreign = client.get(
+                "/api/v1/market-intelligence" + path, headers=HEADERS_EXPANSION_BETA,
+            )
+            assert foreign.status_code == (200 if path == "/data-gaps" else 404)
+            if path == "/data-gaps":
+                assert foreign.json()["count"] == 0
 
 
 def test_compare_excludes_whitespace_padded_stale_domain_from_ranking_while_preserving_display(
