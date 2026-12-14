@@ -19,7 +19,10 @@ from modules.external_data.application.market_data_facade import (
 )
 from modules.external_data.infrastructure.data_platform_client import (
     COVERAGE_CELL_PARAMS,
+    DataPlatformIntegrityError,
     DataPlatformTransport,
+    DataPlatformValidationError,
+    extract_envelope_tenants,
 )
 from modules.market_intelligence_api.application.auth import (
     MarketIntelligenceAuthorizationError,
@@ -527,6 +530,20 @@ class DataPlatformMarketIntelligenceRepository:
                 f"CoverageSurface not found (surface_id={surface_id}, params={params})",
                 details={"surface_id": surface_id, "params": params},
             )
+        if len(extract_envelope_tenants(raw)) > 1:
+            raise MarketIntelligenceAuthorizationError(
+                "CoverageSurface envelope contains conflicting tenant identifiers",
+                code="cross_tenant_access_denied",
+                details={"contract_id": "emgi.coverage-surface.v1"},
+            )
+        try:
+            self._facade.client.validate_product_version_envelope(
+                "emgi.coverage-surface.v1", raw, model_name="CoverageSurface"
+            )
+        except DataPlatformValidationError as err:
+            raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+        except DataPlatformIntegrityError as err:
+            raise MarketIntelligenceError(str(err), code=err.code, details=err.details) from err
         try:
             surface = CoverageSurface.from_dict(raw)
         except Exception as err:

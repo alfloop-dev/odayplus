@@ -479,6 +479,7 @@ def sample_market_cell_payload() -> dict[str, Any]:
 @pytest.fixture
 def sample_coverage_surface_payload() -> dict[str, Any]:
     return {
+        "contract_version": "emgi.coverage-surface.v1",
         "surface_id": "cov-surface-001",
         "tenant_id": TENANT_ALPHA,
         "domain": "GEOGRAPHY",
@@ -965,6 +966,13 @@ def test_candidate_compare_post_success(
     assert first_candidate["mobility"]["resident_population"] is None
     assert "unique_visitors_daily" not in first_candidate["mobility"]
 
+    # TRANSPORT:stale keeps display/evidence intact but excludes site-taipei-001 from mobility ranking.
+    assert data["best_in_class"]["mobility"] == "site-taipei-002"
+    assert data["domain_comparisons"]["mobility"]["best_candidate_id"] == "site-taipei-002"
+    assert data["domain_comparisons"]["mobility"]["values_by_candidate"]["site-taipei-001"] is None
+    assert data["domain_comparisons"]["mobility"]["values_by_candidate"]["site-taipei-002"] == 10000
+    assert "site-taipei-001" in data["domain_comparisons"]["mobility"]["missing_candidate_ids"]
+
 
 def test_candidate_compare_get_success(
     test_setup: tuple[TestClient, MarketIntelligenceService, InMemoryDataPlatformTransport],
@@ -1080,6 +1088,7 @@ def test_get_site_evidence_chain_success(
     assert data["domains"]["competitor"]["negative_evidence_valid"] is None
     assert data["domains"]["event"]["negative_evidence_valid"] is None
     assert data["domains"]["traffic"]["freshness_state"] == "stale"
+    assert data["domains"]["mobility"]["freshness_state"] == "stale"
     assert data["domains"]["event"]["freshness_state"] == "unknown"
     assert data["overall_confidence_pct"] is None
     assert len(data["component_manifest_refs"]) >= 1
@@ -2033,6 +2042,12 @@ def test_malformed_upstream_document_never_returns_unvalidated_payload(
             "sample_market_cell_payload",
             "emgi.market-cell-profile.v2",
         ),
+        (
+            "/coverage",
+            "emgi.coverage-surface.v1",
+            "sample_coverage_surface_payload",
+            "emgi.coverage-surface.v2",
+        ),
     ],
 )
 def test_mismatched_contract_version_upstream_document_is_rejected(
@@ -2065,3 +2080,74 @@ def test_mismatched_contract_version_upstream_document_is_rejected(
         "version_envelope_violations": ["contract_version:enum"],
     }
     assert foreign_version not in response.text
+
+
+def test_missing_contract_version_on_coverage_surface_is_rejected(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    payload = json.loads(json.dumps(sample_coverage_surface_payload))
+    payload.pop("contract_version", None)
+    payload["tenant_id"] = TENANT_ALPHA
+
+    transport = _ParamsIgnoringTransport()
+    transport.store_document("emgi.coverage-surface.v1", "cov-surface-001", payload)
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/v1/market-intelligence/coverage",
+            params={"surface_id": "cov-surface-001"},
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "market_intelligence_validation_error"
+    assert detail["details"] == {
+        "contract_id": "emgi.coverage-surface.v1",
+        "version_envelope_violations": ["contract_version:required"],
+    }
+
+
+def test_candidate_compare_accepts_pinned_decimal_strings_on_market_cell(
+    sample_site_context_payload: dict[str, Any],
+    sample_market_cell_payload: dict[str, Any],
+) -> None:
+    site_payload = json.loads(json.dumps(sample_site_context_payload))
+    site_payload["contexts"] = [site_payload["contexts"][0]]
+    site_payload["contexts"][0]["rent"]["mean_rent_per_ping"] = 3000.0
+    site_payload["contexts"][0]["demand"]["total_population"] = 4000.0
+
+    cell_payload = json.loads(json.dumps(sample_market_cell_payload))
+    cell_payload["cells"][0]["rent"]["mean_rent_per_ping"] = "2500.0"
+    cell_payload["cells"][0]["demographics"]["total_population"] = "5000"
+
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.site-market-context.v1", "smc-doc-001", site_payload)
+    transport.store_document("emgi.market-cell-profile.v1", "mcp-doc-001", cell_payload)
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/market-intelligence/compare",
+            json={
+                "site_ids": ["site-taipei-001"],
+                "cell_ids": ["8928308280fffff"],
+                "period_grain": "MONTHLY",
+                "period_key": "2026-08",
+            },
+            headers={**HEADERS_EXPANSION_ALPHA, "Idempotency-Key": f"idem-cmp-str-{uuid4()}"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["best_in_class"]["rent"] == "8928308280fffff"
+    assert data["best_in_class"]["demand"] == "8928308280fffff"
+    assert data["domain_comparisons"]["rent"]["values_by_candidate"]["8928308280fffff"] == 2500.0
+    assert data["domain_comparisons"]["demand"]["values_by_candidate"]["8928308280fffff"] == 5000.0

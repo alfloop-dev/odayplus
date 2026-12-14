@@ -71,6 +71,15 @@ _CANONICAL_DOMAIN_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+_UNUSABLE_RANKING_COVERAGE_STATES = frozenset({
+    "quarantined",
+    "withheld",
+    "stale",
+    "missing",
+    "unobserved",
+})
+
+
 def _normalize_domain_name(value: Any) -> str:
     candidate = getattr(value, "value", value)
     return str(candidate).casefold().replace("-", "_").replace(" ", "_")
@@ -80,19 +89,65 @@ def _canonical_domain_freshness(coverage: Any, domain: str) -> str:
     """Read the canonical per-domain freshness map without inventing a value."""
     values = getattr(coverage, "domain_freshness", None) if coverage is not None else None
     if isinstance(values, Mapping):
-        wanted = set(
-            _CANONICAL_DOMAIN_ALIASES.get(
-                _normalize_domain_name(domain),
-                (_normalize_domain_name(domain),),
-            )
-        )
+        norm_domain = _normalize_domain_name(domain)
+        wanted = set(_CANONICAL_DOMAIN_ALIASES.get(norm_domain, (norm_domain,)))
+        matched: list[tuple[str, str]] = []
         for key, value in values.items():
             normalized = _normalize_domain_name(key)
             if normalized in wanted:
-                return getattr(value, "value", str(value))
+                matched.append((normalized, getattr(value, "value", str(value))))
+        if any(state == "stale" for _, state in matched):
+            return "stale"
+        for normalized, state in matched:
+            if normalized == norm_domain:
+                return state
+        if matched:
+            return matched[0][1]
     # `unknown` is a canonical freshness state and explicitly means that the
     # producer did not publish a freshness verdict for this domain.
     return "unknown"
+
+
+def _domain_is_rankable(
+    candidate: CandidateSiteSummary | CandidateCellSummary, domain: str
+) -> bool:
+    """Return False when candidate readiness, coverage, or freshness disqualifies a domain from ranking."""
+    if candidate.overall_readiness in ("blocked", "unavailable"):
+        return False
+    coverage = None
+    if isinstance(candidate, CandidateSiteSummary) and candidate.raw_context is not None:
+        coverage = candidate.raw_context.coverage
+    elif isinstance(candidate, CandidateCellSummary) and candidate.raw_cell is not None:
+        coverage = candidate.raw_cell.coverage
+    if coverage is None:
+        return True
+    if _canonical_domain_freshness(coverage, domain) == "stale":
+        return False
+
+    norm_domain = _normalize_domain_name(domain)
+    wanted = set(_CANONICAL_DOMAIN_ALIASES.get(norm_domain, (norm_domain,)))
+
+    for blocked in getattr(coverage, "blocked_domains", None) or ():
+        if _normalize_domain_name(blocked) in wanted:
+            return False
+
+    for reason in getattr(coverage, "readiness_reasons", None) or ():
+        sev = getattr(reason, "severity", None)
+        if getattr(sev, "value", sev) == "blocking":
+            reason_dom = getattr(reason, "domain", None)
+            if reason_dom is None or not str(reason_dom).strip():
+                return False
+            if _normalize_domain_name(reason_dom) in wanted:
+                return False
+
+    domain_cov = getattr(coverage, "domain_coverage", None)
+    if isinstance(domain_cov, Mapping):
+        for key, state in domain_cov.items():
+            if _normalize_domain_name(key) in wanted:
+                state_val = str(getattr(state, "value", state)).strip().casefold()
+                if state_val in _UNUSABLE_RANKING_COVERAGE_STATES:
+                    return False
+    return True
 
 
 def _canonical_support_values(
@@ -466,7 +521,11 @@ class MarketIntelligenceService:
 
         for c in candidates:
             cand_id = c.site_id if isinstance(c, CandidateSiteSummary) else c.cell_id
-            if c.population is not None and c.demand_status == "available":
+            if (
+                c.population is not None
+                and c.demand_status == "available"
+                and _domain_is_rankable(c, "demand")
+            ):
                 pop_values[cand_id] = c.population
                 if c.population > max_pop:
                     max_pop = c.population
@@ -495,7 +554,11 @@ class MarketIntelligenceService:
 
         for c in candidates:
             cand_id = c.site_id if isinstance(c, CandidateSiteSummary) else c.cell_id
-            if c.active_competitors is not None and c.competitor_status == "available":
+            if (
+                c.active_competitors is not None
+                and c.competitor_status == "available"
+                and _domain_is_rankable(c, "competitor")
+            ):
                 comp_values[cand_id] = c.active_competitors
                 if c.active_competitors < min_comp:
                     min_comp = c.active_competitors
@@ -524,7 +587,11 @@ class MarketIntelligenceService:
 
         for c in candidates:
             cand_id = c.site_id if isinstance(c, CandidateSiteSummary) else c.cell_id
-            if c.mean_rent_per_ping is not None and c.rent_status == "available":
+            if (
+                c.mean_rent_per_ping is not None
+                and c.rent_status == "available"
+                and _domain_is_rankable(c, "rent")
+            ):
                 rent_values[cand_id] = c.mean_rent_per_ping
                 if c.mean_rent_per_ping < min_rent:
                     min_rent = c.mean_rent_per_ping
@@ -553,7 +620,11 @@ class MarketIntelligenceService:
 
         for c in candidates:
             cand_id = c.site_id if isinstance(c, CandidateSiteSummary) else c.cell_id
-            if c.total_poi_count is not None and c.poi_status == "available":
+            if (
+                c.total_poi_count is not None
+                and c.poi_status == "available"
+                and _domain_is_rankable(c, "poi")
+            ):
                 poi_values[cand_id] = c.total_poi_count
                 if c.total_poi_count > max_poi:
                     max_poi = c.total_poi_count
@@ -587,7 +658,11 @@ class MarketIntelligenceService:
             # visitor populations are distinct measures and must not be
             # substituted for it when it is absent (especially when it is 0).
             val = c.activity_population
-            if val is not None and c.mobility_status == "available":
+            if (
+                val is not None
+                and c.mobility_status == "available"
+                and _domain_is_rankable(c, "mobility")
+            ):
                 mob_values[cand_id] = val
                 if val > max_mob:
                     max_mob = val

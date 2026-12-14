@@ -22,7 +22,7 @@ Architectural Invariants (ODP-LISTING-001):
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -120,6 +120,66 @@ class ObservationEnrichment:
         }
 
 
+def _select_matching_listing(
+    observations: Sequence[PropertyListingObservation],
+    *,
+    listing_id: str | None,
+    source_listing_id: str | None,
+    property_id: str | None,
+) -> PropertyListingObservation | None:
+    if listing_id or source_listing_id:
+        for obs in observations:
+            if property_id and obs.property_id != property_id:
+                continue
+            if listing_id and obs.listing_obs_id != listing_id and obs.source_listing_id != listing_id:
+                continue
+            if (
+                source_listing_id
+                and obs.source_listing_id != source_listing_id
+                and obs.listing_obs_id != source_listing_id
+            ):
+                continue
+            return obs
+        return None
+    if property_id:
+        matched = [obs for obs in observations if obs.property_id == property_id]
+        return matched[0] if len(matched) == 1 else None
+    return observations[0] if len(observations) == 1 else None
+
+
+def _select_matching_property(
+    properties: Sequence[PropertyEntity],
+    *,
+    target_prop_id: str | None,
+) -> PropertyEntity | None:
+    if target_prop_id:
+        for prop in properties:
+            if prop.property_id == target_prop_id:
+                return prop
+        return None
+    return properties[0] if len(properties) == 1 else None
+
+
+def _select_matching_status_history(
+    histories: Sequence[ListingStatusHistory],
+    *,
+    listing_obs: PropertyListingObservation | None,
+    target_prop_id: str | None,
+) -> ListingStatusHistory | None:
+    if listing_obs is not None:
+        for hist in histories:
+            if hist.listing_obs_id != listing_obs.listing_obs_id:
+                continue
+            if target_prop_id and hist.property_id != target_prop_id:
+                continue
+            return hist
+        return None
+    if target_prop_id:
+        matched = [h for h in histories if h.property_id == target_prop_id]
+        return matched[0] if len(matched) == 1 else None
+    return histories[0] if len(histories) == 1 else None
+
+
 class AssistedListingPlatformBridge:
     """Bridge service connecting EMGI Property Observations to odayplus Listing Domain.
 
@@ -182,25 +242,43 @@ class AssistedListingPlatformBridge:
                 principal=principal,
             )
             if obs_doc:
-                if obs_doc.properties:
-                    prop_entity = obs_doc.properties[0]
-                if obs_doc.listing_observations:
-                    listing_obs = obs_doc.listing_observations[0]
-                if obs_doc.status_histories:
-                    status_hist = obs_doc.status_histories[0]
+                listing_obs = _select_matching_listing(
+                    obs_doc.listing_observations,
+                    listing_id=listing_id,
+                    source_listing_id=source_listing_id,
+                    property_id=property_id,
+                )
+                doc_prop_id = property_id or (listing_obs.property_id if listing_obs else None)
+                prop_entity = _select_matching_property(
+                    obs_doc.properties,
+                    target_prop_id=doc_prop_id,
+                )
+                status_hist = _select_matching_status_history(
+                    obs_doc.status_histories,
+                    listing_obs=listing_obs,
+                    target_prop_id=doc_prop_id,
+                )
         except MarketDataNotFoundError:
             pass
 
         # 2. If listing observation not found from doc, try explicit lookup
         if listing_obs is None and target_listing_query:
             try:
-                listing_obs = self._facade.get_listing_observation(
+                candidate_obs = self._facade.get_listing_observation(
                     target_listing_query,
                     tenant_id=tenant_id,
                     principal=principal,
                 )
+                if property_id is None or candidate_obs.property_id == property_id:
+                    listing_obs = candidate_obs
             except MarketDataNotFoundError:
                 pass
+        if obs_doc and status_hist is None and listing_obs is not None:
+            status_hist = _select_matching_status_history(
+                obs_doc.status_histories,
+                listing_obs=listing_obs,
+                target_prop_id=property_id or listing_obs.property_id,
+            )
 
         # 3. If property entity not found from doc, try explicit lookup
         target_prop_id = property_id or (listing_obs.property_id if listing_obs else None)
@@ -214,8 +292,9 @@ class AssistedListingPlatformBridge:
             except MarketDataNotFoundError:
                 pass
 
-        if prop_entity is None and listing_obs is None and obs_doc is None:
-            return None
+        if prop_entity is None and listing_obs is None:
+            if target_listing_query or property_id or obs_doc is None:
+                return None
 
         return ObservationEnrichment(
             property_entity=prop_entity,

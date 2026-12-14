@@ -226,6 +226,7 @@ _FoundationDocumentT = TypeVar(
 
 _SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
 _DECIMAL_STR_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+_COVERAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]*$")
 
 _PRODUCT_DOMAIN_ATTRS: dict[type[Any], tuple[str, ...]] = {
     SiteMarketContext: (
@@ -640,9 +641,12 @@ def _collect_direct_item_tenants(
 def extract_authoritative_envelope_tenants(envelope: Any) -> set[str]:
     """Collect tenant identifiers from authoritative current-ownership fields only.
 
-    Nested structures (e.g. ``metadata["previous_owner"]``, ``status_histories``)
-    are scanned by ``extract_envelope_tenants`` for conflict detection, never as
-    proof of current ownership.
+    Only direct document-level ownership fields (and direct ``coverage``
+    tenant fields) prove current ownership. Child items (``properties``,
+    ``listing_observations``) and nested structures (e.g.
+    ``metadata["previous_owner"]``, ``status_histories``) are scanned by
+    ``extract_envelope_tenants`` for conflict detection, never as proof of
+    document or sibling-target ownership.
     """
     if envelope is None:
         return set()
@@ -657,15 +661,6 @@ def extract_authoritative_envelope_tenants(envelope: Any) -> set[str]:
     if coverage is not None:
         _collect_direct_item_tenants(coverage, tenants, include_direct_metadata=False)
 
-    for attr in ("properties", "listing_observations"):
-        items = (
-            envelope.get(attr)
-            if isinstance(envelope, Mapping)
-            else getattr(envelope, attr, None)
-        )
-        if isinstance(items, (list, tuple)):
-            for item in items:
-                _collect_direct_item_tenants(item, tenants, include_direct_metadata=True)
     return tenants
 
 
@@ -832,6 +827,22 @@ def _domain_is_populated_without_status(attr: str, domain_obj: Any) -> bool:
             )
         )
     return False
+
+
+def _parse_finite_decimal(value: Any) -> float | None:
+    """Parse an int, float, or decimal string into a finite float, or return None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str) and _DECIMAL_STR_RE.match(value.strip()) is not None:
+        try:
+            num = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return num if math.isfinite(num) else None
 
 
 def _parse_iso_timestamp(value: Any, *, allow_date_only: bool = False) -> datetime | None:
@@ -1475,7 +1486,7 @@ class DataPlatformClient:
     def _foundation_version_envelope_violations(
         self, contract_id: str, raw: Mapping[str, Any]
     ) -> list[str]:
-        """Check the raw foundation envelope against its pinned version constraints."""
+        """Check the raw foundation envelope and nested versioned contracts against pinned constraints."""
         release = self._verified_foundation_release()
         try:
             pinned = release.pin.contract(contract_id)
@@ -1484,7 +1495,48 @@ class DataPlatformClient:
             raise DataPlatformIntegrityError(
                 f"Pinned foundation contract {contract_id} is unavailable: {err}"
             ) from err
-        return _schema_version_envelope_violations(contract_id, schema, raw)
+        violations = _schema_version_envelope_violations(contract_id, schema, raw)
+
+        properties = schema.get("properties")
+        defs = schema.get("$defs")
+        if isinstance(properties, Mapping) and isinstance(defs, Mapping):
+            for sub_field in ("time_contract", "coverage"):
+                sub_raw = raw.get(sub_field)
+                sub_prop = properties.get(sub_field)
+                if not isinstance(sub_raw, Mapping) or not isinstance(sub_prop, Mapping):
+                    continue
+                ref = sub_prop.get("$ref")
+                sub_schema: Mapping[str, Any] | None = None
+                if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                    candidate = defs.get(ref.removeprefix("#/$defs/"))
+                    if isinstance(candidate, Mapping):
+                        sub_schema = candidate
+                elif isinstance(sub_prop.get("properties"), Mapping):
+                    sub_schema = sub_prop
+                if sub_schema is None:
+                    continue
+                sub_violations = _schema_version_envelope_violations(
+                    f"{contract_id}.{sub_field}", sub_schema, sub_raw
+                )
+                x_contract_id = sub_schema.get("x-contract-id")
+                if isinstance(x_contract_id, str) and x_contract_id.strip():
+                    try:
+                        x_pinned = release.pin.contract(x_contract_id.strip())
+                        x_schema = release.schema_for(x_pinned)
+                    except FoundationClientError:
+                        x_schema = None
+                    if isinstance(x_schema, Mapping):
+                        scoped_x_schema = {
+                            **x_schema,
+                            "required": sub_schema.get("required") or (),
+                        }
+                        for item in _schema_version_envelope_violations(
+                            f"{contract_id}.{sub_field}", scoped_x_schema, sub_raw
+                        ):
+                            if item not in sub_violations:
+                                sub_violations.append(item)
+                violations.extend(f"{sub_field}.{item}" for item in sub_violations)
+        return violations
 
     def _validate_product_document(self, contract_id: str, doc: _ProductDocumentT) -> None:
         """Verify temporal causality, digest formats, and readiness consistency."""
@@ -1822,8 +1874,13 @@ class DataPlatformClient:
             _validate_time_contract(doc.time_contract, violations)
 
         elif isinstance(doc, StoreDayCoverage):
-            if not isinstance(doc.store_id, str) or len(doc.store_id) < 1:
+            if not isinstance(doc.store_id, str) or len(doc.store_id.strip()) < 1:
                 violations.append("store_id:minLength")
+            if (
+                not isinstance(doc.business_date, str)
+                or _parse_iso_timestamp(doc.business_date, allow_date_only=True) is None
+            ):
+                violations.append("business_date:format")
             if not isinstance(doc.raw_source_table, str) or doc.raw_source_table != "transactions":
                 violations.append("raw_source_table:const")
             if (
@@ -1841,6 +1898,33 @@ class DataPlatformClient:
                 violations.append("window:inverted")
 
             cov = doc.coverage
+            if not isinstance(cov.coverage_id, str) or len(cov.coverage_id.strip()) < 1:
+                violations.append("coverage.coverage_id:minLength")
+            elif len(cov.coverage_id) > 200 or _COVERAGE_ID_RE.match(cov.coverage_id) is None:
+                violations.append("coverage.coverage_id:pattern")
+            if not isinstance(cov.dataset_id, str) or len(cov.dataset_id.strip()) < 1:
+                violations.append("coverage.dataset_id:minLength")
+            if not isinstance(cov.scope_principal_id, str) or len(cov.scope_principal_id.strip()) < 1:
+                violations.append("coverage.scope_principal_id:minLength")
+
+            if cov.entity_type is not None:
+                if not isinstance(cov.entity_type, str) or cov.entity_type.strip().casefold() != "store":
+                    violations.append("coverage.entity_type:scope_mismatch")
+            if cov.entity_id is not None:
+                if (
+                    not isinstance(cov.entity_id, str)
+                    or not isinstance(doc.store_id, str)
+                    or cov.entity_id.strip() != doc.store_id.strip()
+                ):
+                    violations.append("coverage.entity_id:store_id_mismatch")
+            if cov.business_date is not None:
+                if (
+                    not isinstance(cov.business_date, str)
+                    or _parse_iso_timestamp(cov.business_date, allow_date_only=True) is None
+                    or cov.business_date.strip() != str(doc.business_date).strip()
+                ):
+                    violations.append("coverage.business_date:business_date_mismatch")
+
             _validate_numeric_bounds(
                 cov, _STORE_COVERAGE_BOUNDS, prefix="coverage", violations=violations
             )
@@ -1892,11 +1976,25 @@ class DataPlatformClient:
                     violations.append("coverage.is_complete:state_contradiction")
                 if cov.quarantine_reason is not None:
                     violations.append("coverage.is_complete:quarantined")
+            if cov_state == "empty":
+                if (
+                    isinstance(cov.observed_count, int)
+                    and not isinstance(cov.observed_count, bool)
+                    and cov.observed_count > 0
+                ):
+                    violations.append("coverage.observed_count:contradicts_empty_state")
+                if cov.observation_ids:
+                    violations.append("coverage.observation_ids:contradicts_empty_state")
 
         elif isinstance(doc, StoreDailyPerformance):
-            if not isinstance(doc.store_id, str) or len(doc.store_id) < 1:
+            if not isinstance(doc.store_id, str) or len(doc.store_id.strip()) < 1:
                 violations.append("store_id:minLength")
-            if not isinstance(doc.coverage_id, str) or len(doc.coverage_id) < 1:
+            if (
+                not isinstance(doc.business_date, str)
+                or _parse_iso_timestamp(doc.business_date, allow_date_only=True) is None
+            ):
+                violations.append("business_date:format")
+            if not isinstance(doc.coverage_id, str) or len(doc.coverage_id.strip()) < 1:
                 violations.append("coverage_id:minLength")
             if not isinstance(doc.raw_source_table, str) or doc.raw_source_table != "transactions":
                 violations.append("raw_source_table:const")
@@ -1923,6 +2021,17 @@ class DataPlatformClient:
             cov_state = getattr(doc.coverage_state, "value", doc.coverage_state)
             if doc.is_complete and cov_state not in _COMPLETE_COVERAGE_STATES:
                 violations.append("is_complete:state_contradiction")
+            if cov_state == "empty":
+                if (
+                    isinstance(doc.transaction_count, int)
+                    and not isinstance(doc.transaction_count, bool)
+                    and doc.transaction_count > 0
+                ):
+                    violations.append("transaction_count:contradicts_empty_state")
+                for amt_field in ("gross_amount", "paid_amount"):
+                    amt_val = _parse_finite_decimal(getattr(doc, amt_field, None))
+                    if amt_val is not None and amt_val > 0:
+                        violations.append(f"{amt_field}:contradicts_empty_state")
 
         elif isinstance(doc, OperationalStartObservation):
             if not isinstance(doc.store_id, str) or len(doc.store_id) < 1:
@@ -1955,6 +2064,30 @@ class DataPlatformClient:
                 },
             )
 
+    def validate_product_version_envelope(
+        self,
+        contract_id: str,
+        raw: Mapping[str, Any],
+        *,
+        model_name: str | None = None,
+    ) -> None:
+        """Validate a fetched product mapping against its pinned version envelope."""
+        label = model_name or contract_id
+        if not isinstance(raw, Mapping):
+            raise DataPlatformValidationError(
+                f"Failed to parse {label}",
+                details={"contract_id": contract_id},
+            )
+        violations = self._version_envelope_violations(contract_id, raw)
+        if violations:
+            raise DataPlatformValidationError(
+                f"{label} version envelope does not satisfy the pinned contract",
+                details={
+                    "contract_id": contract_id,
+                    "version_envelope_violations": violations,
+                },
+            )
+
     def _decode_product_document(
         self,
         contract_id: str,
@@ -1964,20 +2097,7 @@ class DataPlatformClient:
         preserve_missing_tenant: bool,
     ) -> _ProductDocumentT:
         """Decode a fetched product document after its version envelope holds."""
-        if not isinstance(raw, Mapping):
-            raise DataPlatformValidationError(
-                f"Failed to parse {model.__name__}",
-                details={"contract_id": contract_id},
-            )
-        violations = self._version_envelope_violations(contract_id, raw)
-        if violations:
-            raise DataPlatformValidationError(
-                f"{model.__name__} version envelope does not satisfy the pinned contract",
-                details={
-                    "contract_id": contract_id,
-                    "version_envelope_violations": violations,
-                },
-            )
+        self.validate_product_version_envelope(contract_id, raw, model_name=model.__name__)
         payload = self._preserve_missing_product_tenant(raw) if preserve_missing_tenant else raw
         try:
             doc = model.from_dict(payload)
@@ -2436,6 +2556,28 @@ class DataPlatformClient:
             "emgi.platform-foundation.v1", EMGIPlatformFoundationConfig, raw
         )
 
+    @staticmethod
+    def _verify_store_scope(
+        contract_id: str,
+        doc: Any,
+        *,
+        store_id: str,
+        date_key: str | None = None,
+    ) -> None:
+        violations: list[str] = []
+        if getattr(doc, "store_id", None) != store_id:
+            violations.append("store_id:query_mismatch")
+        if date_key is not None and getattr(doc, "business_date", None) != date_key:
+            violations.append("business_date:query_mismatch")
+        if violations:
+            raise DataPlatformValidationError(
+                f"{type(doc).__name__} scope does not match requested key",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": violations,
+                },
+            )
+
     def get_store_reference(self, store_id: str) -> StoreReference:
         """Retrieve StoreReference for a store_id."""
         raw = self._transport.fetch_document(
@@ -2446,9 +2588,9 @@ class DataPlatformClient:
                 f"StoreReference not found for store_id={store_id}",
                 details={"store_id": store_id},
             )
-        return self._decode_foundation_document(
-            "oday.store-reference.v1", StoreReference, raw
-        )
+        doc = self._decode_foundation_document("oday.store-reference.v1", StoreReference, raw)
+        self._verify_store_scope("oday.store-reference.v1", doc, store_id=store_id)
+        return doc
 
     def get_store_day_coverage(self, store_id: str, date_key: str) -> StoreDayCoverage:
         """Retrieve StoreDayCoverage for (store_id, date_key)."""
@@ -2463,9 +2605,11 @@ class DataPlatformClient:
                 f"StoreDayCoverage not found for store_id={store_id}, date={date_key}",
                 details={"store_id": store_id, "date_key": date_key},
             )
-        return self._decode_foundation_document(
-            "oday.store-coverage.v1", StoreDayCoverage, raw
+        doc = self._decode_foundation_document("oday.store-coverage.v1", StoreDayCoverage, raw)
+        self._verify_store_scope(
+            "oday.store-coverage.v1", doc, store_id=store_id, date_key=date_key
         )
+        return doc
 
     def get_store_daily_performance(self, store_id: str, date_key: str) -> StoreDailyPerformance:
         """Retrieve StoreDailyPerformance for (store_id, date_key)."""
@@ -2480,9 +2624,13 @@ class DataPlatformClient:
                 f"StoreDailyPerformance not found for store_id={store_id}, date={date_key}",
                 details={"store_id": store_id, "date_key": date_key},
             )
-        return self._decode_foundation_document(
+        doc = self._decode_foundation_document(
             "oday.store-daily-performance.v1", StoreDailyPerformance, raw
         )
+        self._verify_store_scope(
+            "oday.store-daily-performance.v1", doc, store_id=store_id, date_key=date_key
+        )
+        return doc
 
     def get_operational_start_observation(self, store_id: str) -> OperationalStartObservation:
         """Retrieve OperationalStartObservation for store_id."""
@@ -2497,9 +2645,13 @@ class DataPlatformClient:
                 f"OperationalStartObservation not found for store_id={store_id}",
                 details={"store_id": store_id},
             )
-        return self._decode_foundation_document(
+        doc = self._decode_foundation_document(
             "oday.operational-start-observation.v1", OperationalStartObservation, raw
         )
+        self._verify_store_scope(
+            "oday.operational-start-observation.v1", doc, store_id=store_id
+        )
+        return doc
 
 
 __all__ = [

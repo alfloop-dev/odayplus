@@ -3948,3 +3948,343 @@ def test_foundation_readback_validates_raw_source_provenance_constraints(
         assert client_read() is not None
         assert facade_read() is not None
         assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+
+def test_unrelated_property_tenant_cannot_prove_target_or_document_ownership(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    # Negative: nested previous_owner on document + unrelated prop-other with tenant-alpha
+    # passes schema, but must NOT prove ownership of target list-obs-001/prop-tw-001.
+    other_prop = copy.deepcopy(sample_property_observation_payload["properties"][0])
+    other_prop["property_id"] = "prop-other"
+    other_prop["metadata"] = {"tenant_id": "tenant-alpha"}
+
+    spoof_prop = copy.deepcopy(sample_property_observation_payload)
+    spoof_prop["metadata"] = {"previous_owner": {"tenant_id": "tenant-alpha"}}
+    spoof_prop["properties"].append(other_prop)
+    assert _raw_schema_errors("emgi.property-observation.v1", spoof_prop) == []
+
+    spoof_transport = InMemoryDataPlatformTransport()
+    spoof_transport.store_document("emgi.property-observation.v1", "prop-spoof", spoof_prop)
+    spoof_engine = AuthorizationEngine()
+    spoof_facade = MarketDataFacade(
+        transport=spoof_transport, auth_engine=spoof_engine, enforce_auth=True
+    )
+
+    with pytest.raises(MarketDataAuthorizationError) as obs_exc:
+        spoof_facade.get_listing_observation(
+            "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+    assert obs_exc.value.code == "missing_tenant"
+
+    with pytest.raises(MarketDataAuthorizationError) as prop_exc:
+        spoof_facade.get_property_entity(
+            "prop-tw-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+    assert prop_exc.value.code == "missing_tenant"
+
+    with pytest.raises(MarketDataAuthorizationError) as doc_exc:
+        spoof_facade.get_property_observation_document(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+    assert doc_exc.value.code == "missing_tenant"
+
+    bridge = AssistedListingPlatformBridge(facade=spoof_facade)
+    with pytest.raises(MarketDataAuthorizationError) as bridge_exc:
+        bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+    assert bridge_exc.value.code == "missing_tenant"
+    assert [ev.outcome for ev in spoof_engine.audit_log.list_events()] == [
+        "deny",
+        "deny",
+        "deny",
+        "deny",
+    ]
+
+    # Negative 2: authoritative document tenant + conflicting foreign prop-other fails closed.
+    conflict_prop = copy.deepcopy(sample_property_observation_payload)
+    foreign_other = copy.deepcopy(sample_property_observation_payload["properties"][0])
+    foreign_other["property_id"] = "prop-other"
+    foreign_other["metadata"] = {"tenant_id": "tenant-beta"}
+    conflict_prop["properties"].append(foreign_other)
+
+    conflict_transport = InMemoryDataPlatformTransport()
+    conflict_transport.store_document(
+        "emgi.property-observation.v1", "prop-conflict-multi", conflict_prop
+    )
+    conflict_engine = AuthorizationEngine()
+    conflict_facade = MarketDataFacade(
+        transport=conflict_transport, auth_engine=conflict_engine, enforce_auth=True
+    )
+    with pytest.raises(MarketDataAuthorizationError) as conflict_exc:
+        AssistedListingPlatformBridge(facade=conflict_facade).reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+    assert conflict_exc.value.code == "cross_tenant_access_denied"
+    assert [ev.outcome for ev in conflict_engine.audit_log.list_events()] == ["deny"]
+
+    # Positive: multi-property document with authoritative document tenant allows both facade and bridge.
+    ok_prop = copy.deepcopy(sample_property_observation_payload)
+    ok_other = copy.deepcopy(sample_property_observation_payload["properties"][0])
+    ok_other["property_id"] = "prop-other"
+    ok_prop["properties"].append(ok_other)
+
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_document("emgi.property-observation.v1", "prop-ok-multi", ok_prop)
+    ok_engine = AuthorizationEngine()
+    ok_facade = MarketDataFacade(transport=ok_transport, auth_engine=ok_engine, enforce_auth=True)
+    obs = ok_facade.get_listing_observation(
+        "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    assert obs.monthly_rent == 65000
+    enrichment = AssistedListingPlatformBridge(facade=ok_facade).reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.listing_observation.monthly_rent == 65000
+    assert enrichment.property_entity.property_id == "prop-tw-001"
+    assert [ev.outcome for ev in ok_engine.audit_log.list_events()] == ["allow", "allow"]
+
+
+def test_foundation_time_contract_and_coverage_versions_enforced(
+    sample_store_reference_payload,
+    sample_store_coverage_payload,
+    sample_store_performance_payload,
+    sample_operational_start_payload,
+    data_owner_principal,
+):
+    # Negative: unsupported time_contract.contract_version and coverage.contract_version rejected.
+    bad_perf = copy.deepcopy(sample_store_performance_payload)
+    bad_perf["time_contract"]["contract_version"] = "emgi.time-contract.v999"
+
+    bad_ref = copy.deepcopy(sample_store_reference_payload)
+    bad_ref["time_contract"]["contract_version"] = "emgi.time-contract.v999"
+
+    bad_op = copy.deepcopy(sample_operational_start_payload)
+    bad_op["time_contract"]["contract_version"] = "emgi.time-contract.v999"
+
+    bad_cov = copy.deepcopy(sample_store_coverage_payload)
+    bad_cov["coverage"]["contract_version"] = "emgi.coverage.v999"
+
+    for contract_id, payload, expected_violation in (
+        ("oday.store-daily-performance.v1", bad_perf, "time_contract.contract_version:enum"),
+        ("oday.store-reference.v1", bad_ref, "time_contract.contract_version:enum"),
+        (
+            "oday.operational-start-observation.v1",
+            bad_op,
+            "time_contract.contract_version:enum",
+        ),
+        ("oday.store-coverage.v1", bad_cov, "coverage.contract_version:enum"),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["version_envelope_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+    # Positive: v4, v4.1, and omitted contract_version continue to pass.
+    for tc_ver in ("emgi.time-contract.v4", "emgi.time-contract.v4.1"):
+        for contract_id, base in (
+            ("oday.store-daily-performance.v1", sample_store_performance_payload),
+            ("oday.store-reference.v1", sample_store_reference_payload),
+            ("oday.operational-start-observation.v1", sample_operational_start_payload),
+        ):
+            ok_payload = copy.deepcopy(base)
+            ok_payload["time_contract"]["contract_version"] = tc_ver
+            engine = AuthorizationEngine()
+            client_read, facade_read = _read_foundation(
+                contract_id, ok_payload, data_owner_principal, auth_engine=engine
+            )
+            assert client_read() is not None
+            assert facade_read() is not None
+            assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+    for cov_ver in ("emgi.coverage.v4", "emgi.coverage.v4.1"):
+        ok_cov = copy.deepcopy(sample_store_coverage_payload)
+        ok_cov["coverage"]["contract_version"] = cov_ver
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            "oday.store-coverage.v1", ok_cov, data_owner_principal, auth_engine=engine
+        )
+        assert client_read() is not None
+        assert facade_read() is not None
+        assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+
+def test_store_coverage_and_performance_scope_ids_and_empty_counts_enforced(
+    sample_store_coverage_payload,
+    sample_store_performance_payload,
+    data_owner_principal,
+):
+    # Negative 1: mismatched inner coverage entity_type/entity_id/business_date rejected.
+    wrong_scope_cov = copy.deepcopy(sample_store_coverage_payload)
+    wrong_scope_cov["coverage"]["entity_type"] = "store"
+    wrong_scope_cov["coverage"]["entity_id"] = "store-202"
+    wrong_scope_cov["coverage"]["business_date"] = "2026-08-15"
+
+    wrong_entity_type_cov = copy.deepcopy(sample_store_coverage_payload)
+    wrong_entity_type_cov["coverage"]["entity_type"] = "cell"
+    wrong_entity_type_cov["coverage"]["entity_id"] = "store-101"
+
+    empty_sp_cov = copy.deepcopy(sample_store_coverage_payload)
+    empty_sp_cov["coverage"]["scope_principal_id"] = ""
+
+    empty_ds_cov = copy.deepcopy(sample_store_coverage_payload)
+    empty_ds_cov["coverage"]["dataset_id"] = ""
+
+    empty_cov_id = copy.deepcopy(sample_store_coverage_payload)
+    empty_cov_id["coverage"]["coverage_id"] = ""
+
+    empty_obs_cov = copy.deepcopy(sample_store_coverage_payload)
+    empty_obs_cov["coverage"]["state"] = "empty"
+    empty_obs_cov["coverage"]["observed_count"] = 350
+
+    empty_obs_perf = copy.deepcopy(sample_store_performance_payload)
+    empty_obs_perf["coverage_state"] = "empty"
+
+    for contract_id, payload, expected_violation in (
+        ("oday.store-coverage.v1", wrong_scope_cov, "coverage.entity_id:store_id_mismatch"),
+        ("oday.store-coverage.v1", wrong_scope_cov, "coverage.business_date:business_date_mismatch"),
+        ("oday.store-coverage.v1", wrong_entity_type_cov, "coverage.entity_type:scope_mismatch"),
+        ("oday.store-coverage.v1", empty_sp_cov, "coverage.scope_principal_id:minLength"),
+        ("oday.store-coverage.v1", empty_ds_cov, "coverage.dataset_id:minLength"),
+        ("oday.store-coverage.v1", empty_cov_id, "coverage.coverage_id:minLength"),
+        ("oday.store-coverage.v1", empty_obs_cov, "coverage.observed_count:contradicts_empty_state"),
+        ("oday.store-daily-performance.v1", empty_obs_perf, "transaction_count:contradicts_empty_state"),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+    # Positive: matching inner scope and legitimate empty/0 records pass client & facade.
+    matched_scope_cov = copy.deepcopy(sample_store_coverage_payload)
+    matched_scope_cov["coverage"]["entity_type"] = "store"
+    matched_scope_cov["coverage"]["entity_id"] = "store-101"
+    matched_scope_cov["coverage"]["business_date"] = "2026-08-14"
+
+    valid_empty_cov = copy.deepcopy(sample_store_coverage_payload)
+    valid_empty_cov["coverage"]["state"] = "empty"
+    valid_empty_cov["coverage"]["observed_count"] = 0
+    valid_empty_cov["coverage"]["is_complete"] = True
+
+    valid_empty_perf = copy.deepcopy(sample_store_performance_payload)
+    valid_empty_perf["coverage_state"] = "empty"
+    valid_empty_perf["transaction_count"] = 0
+    valid_empty_perf["gross_amount"] = 0.0
+    valid_empty_perf["paid_amount"] = 0.0
+    valid_empty_perf["is_complete"] = True
+
+    for contract_id, payload in (
+        ("oday.store-coverage.v1", matched_scope_cov),
+        ("oday.store-coverage.v1", valid_empty_cov),
+        ("oday.store-daily-performance.v1", valid_empty_perf),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        assert client_read() is not None
+        assert facade_read() is not None
+        assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+
+def test_market_cell_decimal_strings_compare_and_bridge_selects_target_listing(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    sample_property_observation_payload,
+    expansion_principal,
+    site_reviewer_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    # 1. Valid MarketCell decimal strings compare cleanly with numeric SiteMarketContext.
+    site_payload = copy.deepcopy(sample_site_context_payload)
+    site_payload["contexts"][0]["rent"]["mean_rent_per_ping"] = 3000.0
+    site_payload["contexts"][0]["demand"]["total_population"] = 4000.0
+
+    cell_str = copy.deepcopy(sample_cell_profile_payload)
+    cell_str["cells"][0]["rent"]["mean_rent_per_ping"] = "2500.0"
+    cell_str["cells"][0]["demographics"]["total_population"] = "5000"
+    assert _raw_schema_errors("emgi.market-cell-profile.v1", cell_str) == []
+
+    cmp_transport = InMemoryDataPlatformTransport()
+    cmp_transport.store_document("emgi.site-market-context.v1", "smc-3000", site_payload)
+    cmp_transport.store_document("emgi.market-cell-profile.v1", "mcp-str", cell_str)
+    cmp_service = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=cmp_transport, enforce_auth=True),
+        enforce_auth=True,
+    )
+    cmp_res = cmp_service.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-taipei-001"],
+            cell_ids=["8928308280fffff"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert cmp_res.best_in_class["rent"] == "8928308280fffff"
+    assert cmp_res.best_in_class["demand"] == "8928308280fffff"
+
+    # 2. Bridge selects the requested observation instead of blindly taking index 0.
+    other_obs = copy.deepcopy(sample_property_observation_payload["listing_observations"][0])
+    other_obs["listing_obs_id"] = "list-obs-002"
+    other_obs["monthly_rent"] = 88000
+
+    multi_obs_prop = copy.deepcopy(sample_property_observation_payload)
+    multi_obs_prop["listing_observations"].insert(0, other_obs)
+    assert _raw_schema_errors("emgi.property-observation.v1", multi_obs_prop) == []
+
+    bridge_transport = InMemoryDataPlatformTransport()
+    bridge_transport.store_document("emgi.property-observation.v1", "prop-multi-obs", multi_obs_prop)
+    bridge_facade = MarketDataFacade(transport=bridge_transport, enforce_auth=True)
+    obs = bridge_facade.get_listing_observation(
+        "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    assert obs.monthly_rent == 65000
+
+    bridge = AssistedListingPlatformBridge(facade=bridge_facade)
+    enrichment = bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.listing_obs_id == "list-obs-001"
+    assert enrichment.listing_observation.monthly_rent == 65000
+
+    assert (
+        bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-missing",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        is None
+    )
