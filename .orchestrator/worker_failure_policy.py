@@ -2297,12 +2297,6 @@ def review_churn_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings.setdefault("reassign_after_reopens", 2)
     settings.setdefault("eligible_statuses", ["todo", "in_progress"])
     settings.setdefault("require_different_account_pool", True)
-    # Rotating owners answers "this agent could not pass review". It cannot
-    # answer "no agent can pass review from here", and the rotation had no
-    # terminating case: one live task reached 8 reopens and 20 dispatches,
-    # cycling owners against a gate that needed an authorized human action.
-    # Past this count the task stops consuming the fleet and waits for a human.
-    settings.setdefault("escalate_to_human_after_reopens", 6)
     return settings
 
 @_entrypoint
@@ -3260,8 +3254,10 @@ def reassign_tasks_after_review_churn(
     To prevent churn bounce (來回彈跳), all owners who have failed during the
     current review churn epoch are remembered and excluded from reassignment
     until a successful merge or an explicit reset clears the epoch history.
-    If no healthy alternative owner is available, the task fails closed to
-    'blocked' with an auditable reason.
+    Exhausted owner lanes return to the original owner with an evidence-bound
+    Supervisor repair plan, not a count-based Human/Ops gate. Independence and
+    existing external waits still fail closed. The same epoch checkpoint makes
+    both rotation and repair-plan handoff one-shot.
     """
     settings = review_churn_settings(config)
     if not settings.get("enabled", True):
@@ -3270,15 +3266,6 @@ def reassign_tasks_after_review_churn(
         threshold = max(2, int(settings.get("reassign_after_reopens", 2) or 2))
     except (TypeError, ValueError):
         threshold = 2
-    try:
-        escalate_threshold = max(0, int(settings.get("escalate_to_human_after_reopens", 6) or 0))
-    except (TypeError, ValueError):
-        escalate_threshold = 6
-    # 0 disables escalation; anything lower than the rotation threshold would
-    # escalate before a single rotation was ever tried, which defeats the point
-    # of having a rotation at all.
-    if escalate_threshold and escalate_threshold < threshold:
-        escalate_threshold = threshold
     eligible_statuses = {str(value).strip().lower() for value in settings.get("eligible_statuses", [])}
     skipped = {str(value) for value in (skip_task_ids or set())}
     changed = False
@@ -3291,7 +3278,31 @@ def reassign_tasks_after_review_churn(
             continue
         if str(snapshot.get("status") or "").strip().lower() not in eligible_statuses:
             continue
-        if task_is_human_gate(snapshot) or bool(snapshot.get("non_dispatchable")):
+        # This policy is not authority to release any existing wait or permit.
+        if (
+            task_is_human_gate(snapshot)
+            or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(snapshot)
+            or snapshot.get("waiting_for")
+            or snapshot.get("human_continuation_approval") is not None
+            or any(
+                blocker.get("task_id") == task_id and blocker.get("status") != "resolved"
+                for blocker in (status.get("blockers") or []) if isinstance(blocker, dict)
+            )
+        ):
+            continue
+        # Prefer the most recent substantive finding over a later routing note.
+        history = snapshot.get("review_reopen_history")
+        finding = next((
+            item for item in reversed(history if isinstance(history, list) else [])
+            if isinstance(item, dict) and item.get("is_churn") is True
+        ), {})
+        evidence = str(finding.get("message") or snapshot.get("next") or "").strip()
+        evidence_context = blocked_task_prose_context(
+            {**snapshot, "next": evidence}, canonical_gate_prose=True,
+        )
+        # Reuse the native conservative gate guard, never infer human duties
+        # from a reopen count, task title, or historical owner failures.
+        if any(marker in evidence_context for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS):
             continue
         try:
             reopen_count = substantive_review_reopen_count(snapshot)
@@ -3327,6 +3338,7 @@ def reassign_tasks_after_review_churn(
                         "review_churn_last_reassigned_at": None,
                         "review_churn_epoch_failed_owners": [],
                     },
+                    status_snapshot=status,
                 ):
                     clear_task_failure_streaks_for_task(state, task_id)
                     changed = True
@@ -3350,58 +3362,8 @@ def reassign_tasks_after_review_churn(
         if owner and owner not in epoch_failed_owners:
             epoch_failed_owners.append(owner)
 
-        # Terminating case for the rotation itself.
-        #
-        # The fail-closed branch below already stops when no viable owner is
-        # LEFT; it answers "we ran out of agents". It cannot answer "rotating
-        # agents is not what is wrong here", and with a large enough roster it
-        # never fires. DPF-EMGI-LIVE-ROLLOUT-001 reached 8 reopens and 20
-        # dispatches cycling owners against a gate that needed an authorized
-        # human action -- every rotation found a willing agent and every one of
-        # them hit the same external refusal.
-        #
-        # `eligible_statuses` excludes `blocked`, so this fires once rather
-        # than every tick.
-        if escalate_threshold and reopen_count >= escalate_threshold:
-            escalation = (
-                f"Escalated to Human/Ops after {reopen_count} reviewer reopens: owner rotation "
-                f"is not clearing this review"
-                + (
-                    f" (tried in current review epoch: {', '.join(epoch_failed_owners)})"
-                    if epoch_failed_owners
-                    else ""
-                )
-                + ". A human decision or an authorized action is needed before further dispatch."
-            )
-            if persist_task_reassignment(
-                config,
-                task_id=task_id,
-                new_owner=owner,
-                new_reviewer=reviewer,
-                message=escalation,
-                new_status="blocked",
-                new_waiting_for="Human/Ops",
-                task_updates={
-                    "review_churn_escalated_at_count": reopen_count,
-                    "review_churn_escalated_at": utc_now(),
-                    "review_churn_epoch_failed_owners": list(epoch_failed_owners),
-                },
-            ):
-                write_activity_log(
-                    config,
-                    {
-                        "type": "review_churn_escalated_to_human",
-                        "task_id": task_id,
-                        "message": escalation,
-                        "review_reopen_count": reopen_count,
-                        "owner": owner,
-                        "reviewer": reviewer,
-                        "failed_owners": list(epoch_failed_owners),
-                    },
-                )
-                clear_task_failure_streaks_for_task(state, task_id)
-                changed = True
-            continue
+        recovery_reason = ""
+        recovery_status = "todo"
 
         owner_pool = agent_account_pool_id(config, owner)
         excluded_pools = {owner_pool} if settings.get("require_different_account_pool", True) and owner_pool else set()
@@ -3427,42 +3389,8 @@ def reassign_tasks_after_review_churn(
                 role=ROLE_OWNER,
             ):
                 continue
-            # Fail closed: no viable alternative owner available in this review churn epoch
-            blocked_message = (
-                f"Review churn fail-closed: no viable alternative owner available after {reopen_count} reviewer reopens "
-                f"(failed in current review epoch: {', '.join(epoch_failed_owners)}). "
-                "Task marked blocked for human intervention."
-            )
-            if persist_task_reassignment(
-                config,
-                task_id=task_id,
-                new_owner=owner,
-                new_reviewer=reviewer,
-                message=blocked_message,
-                new_status="blocked",
-                new_waiting_for="Human/Ops",
-                task_updates={
-                    "review_churn_reassigned_at_count": reopen_count,
-                    "review_churn_previous_owner": owner,
-                    "review_churn_last_reassigned_at": utc_now(),
-                    "review_churn_epoch_failed_owners": list(epoch_failed_owners),
-                },
-            ):
-                write_activity_log(
-                    config,
-                    {
-                        "type": "review_churn_blocked",
-                        "task_id": task_id,
-                        "message": blocked_message,
-                        "review_reopen_count": reopen_count,
-                        "owner": owner,
-                        "reviewer": reviewer,
-                        "failed_owners": list(epoch_failed_owners),
-                    },
-                )
-                clear_task_failure_streaks_for_task(state, task_id)
-                changed = True
-            continue
+            recovery_reason = "no independent alternative owner remains in this review epoch"
+            new_owner = owner
 
         # The reviewer has to stay independent of every source author of the
         # submitted range, its genuine submitter and the current owner, not
@@ -3519,54 +3447,37 @@ def reassign_tasks_after_review_churn(
                 role=ROLE_REVIEWER,
             ):
                 continue
-            # Fail closed: no viable reviewer available for new owner
-            blocked_message = (
-                f"Review churn fail-closed: no viable reviewer available for new owner {new_owner} after "
-                f"{reopen_count} reviewer reopens. Task marked blocked for human intervention."
-            )
-            if persist_task_reassignment(
-                config,
-                task_id=task_id,
-                new_owner=owner,
-                new_reviewer=reviewer,
-                message=blocked_message,
-                new_status="blocked",
-                new_waiting_for="Human/Ops",
-                task_updates={
-                    "review_churn_reassigned_at_count": reopen_count,
-                    "review_churn_previous_owner": owner,
-                    "review_churn_last_reassigned_at": utc_now(),
-                    "review_churn_epoch_failed_owners": list(epoch_failed_owners),
-                },
-            ):
-                write_activity_log(
-                    config,
-                    {
-                        "type": "review_churn_blocked",
-                        "task_id": task_id,
-                        "message": blocked_message,
-                        "review_reopen_count": reopen_count,
-                        "owner": owner,
-                        "reviewer": reviewer,
-                        "failed_owners": list(epoch_failed_owners),
-                    },
-                )
-                clear_task_failure_streaks_for_task(state, task_id)
-                changed = True
-            continue
+            # Keep work and actors intact; a plan is not proof of independence.
+            # Native assignment repair can restore a legal reviewer later.
+            recovery_reason = f"no independent reviewer is configured for proposed owner {new_owner}"
+            recovery_status = "blocked"
+            new_owner, new_reviewer = owner, reviewer
 
         message = (
             f"Auto-reassigned ownership from {owner} to {new_owner} after "
             f"{reopen_count} reviewer reopens. Task returned to todo for a fresh implementation run."
         )
+        if recovery_reason:
+            message = (
+                f"Supervisor review recovery after {reopen_count} reviewer reopens: {recovery_reason}. "
+                f"Failed owners retained: {', '.join(epoch_failed_owners)}. "
+                f"Latest finding: {evidence or 'consult the retained reviewer handoff and submitted PR'}. "
+                "Revised repair plan: reproduce the latest finding on the existing task branch; "
+                "fix its root cause rather than repeat the rejected approach; add a regression for the finding; "
+                "run the task's declared verification and related regressions, then submit the exact new head "
+                "for independent review. Preserve existing commits, review history and external acceptance."
+            )
+            if recovery_status == "blocked":
+                message += " Supervisor must repair reviewer eligibility before dispatch; no review independence is waived."
         if not persist_task_reassignment(
             config,
             task_id=task_id,
             new_owner=new_owner,
             new_reviewer=new_reviewer,
             message=message,
-            new_status="todo",
-            handoff_to=new_owner,
+            new_status=recovery_status,
+            new_waiting_for=owner if recovery_status == "blocked" else None,
+            handoff_to=new_owner if recovery_status == "todo" else None,
             handoff_from=owner,
             task_updates={
                 "review_churn_reassigned_at_count": reopen_count,
@@ -3574,12 +3485,13 @@ def reassign_tasks_after_review_churn(
                 "review_churn_last_reassigned_at": utc_now(),
                 "review_churn_epoch_failed_owners": list(epoch_failed_owners),
             },
+            status_snapshot=status,
         ):
             continue
         write_activity_log(
             config,
             {
-                "type": "review_churn_reassigned",
+                "type": "review_churn_supervisor_recovery" if recovery_reason else "review_churn_reassigned",
                 "task_id": task_id,
                 "message": message,
                 "review_reopen_count": reopen_count,

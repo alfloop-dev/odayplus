@@ -1229,10 +1229,6 @@
             },
             "require_different_account_pool": {
               "type": "boolean"
-            },
-            "escalate_to_human_after_reopens": {
-              "type": "integer",
-              "minimum": 0
             }
           },
           "additionalProperties": false
