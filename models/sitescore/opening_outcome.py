@@ -7,7 +7,7 @@ import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from models.shared_ml.model_card import ModelCard, ModelCardApproval, ModelRiskLevel
@@ -108,13 +108,13 @@ def _is_valid_realized_outcome(val: Any) -> bool:
     return float(val) >= 0.0
 
 
-def _build_canonical_manifest_record(idx: int, r: dict[str, Any]) -> list[Any]:
+def _build_canonical_manifest_record(
+    idx: int, r: dict[str, Any], m6_days: int | None, m12_days: int | None,
+) -> list[Any]:
     """Canonicalize complete evidence-bearing row schema for dataset manifest integrity."""
     identity = str(r.get("store_id") or r.get("entity_id") or idx)
     eligible = bool(_is_strictly_eligible(r))
     opened_on = str(r.get("opened_on") or "")
-    m6_days = int(r["m6_days"]) if _is_finite_float(r.get("m6_days")) else (int(r["store_age_days"]) if _is_finite_float(r.get("store_age_days")) else None)
-    m12_days = int(r["m12_days"]) if _is_finite_float(r.get("m12_days")) else (int(r["store_age_days"]) if _is_finite_float(r.get("store_age_days")) else None)
     m6_cov = bool(r.get("m6_covered")) if r.get("m6_covered") is not None else None
     m12_cov = bool(r.get("m12_covered")) if r.get("m12_covered") is not None else None
 
@@ -612,40 +612,46 @@ def evaluate_sitescore_opening_outcome_benchmark(
     ]
     mature_label_count = len(mature_records)
 
-    ref_date = datetime.now(UTC).date()
+    ref_date: date | None
     observed_at_iso: str | None = None
     if isinstance(observed_at, str):
         observed_at_iso = observed_at
         try:
             ref_date = datetime.fromisoformat(observed_at.replace("Z", "+00:00")).date()
-        except Exception:
-            pass
+        except ValueError:
+            ref_date = None
     elif isinstance(observed_at, datetime):
         observed_at_iso = observed_at.isoformat().replace("+00:00", "Z")
         ref_date = observed_at.date()
     else:
-        observed_at_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        now = datetime.now(UTC)
+        ref_date = now.date()
+        observed_at_iso = now.isoformat().replace("+00:00", "Z")
 
     def get_days_elapsed(r: dict[str, Any], key: str) -> int | None:
-        val = r.get(key)
-        if val is not None and isinstance(val, (int, float)) and _is_finite_float(val):
-            return int(val)
-        val = r.get("store_age_days")
-        if val is not None and isinstance(val, (int, float)) and _is_finite_float(val):
-            return int(val)
-        opened_on = r.get("opened_on")
-        if opened_on:
-            try:
-                if isinstance(opened_on, str):
-                    d = datetime.strptime(opened_on[:10], "%Y-%m-%d").date()
-                elif hasattr(opened_on, "year"):
-                    d = opened_on
-                else:
+        # A reported window can limit observation time but cannot extend store age.
+        if ref_date is None:
+            return None
+        bounds: list[int] = []
+        for field_name in (key, "store_age_days"):
+            value = r.get(field_name)
+            if value is not None:
+                if not isinstance(value, (int, float)) or not _is_finite_float(value):
                     return None
-                return (ref_date - d).days
-            except Exception:
-                pass
-        return None
+                bounds.append(int(value))
+        opened = r.get("opened_on")
+        if opened is not None:
+            if isinstance(opened, datetime):
+                opened = opened.date()
+            elif isinstance(opened, str):
+                try:
+                    opened = datetime.fromisoformat(opened).date()
+                except ValueError:
+                    return None
+            if not isinstance(opened, date):
+                return None
+            bounds.append((ref_date - opened).days)
+        return min(bounds, default=None)
 
     def has_explicit_m6_outcome(r: dict[str, Any]) -> bool:
         # Must have explicit realized M6 outcome data AND store age >= 180 days
@@ -847,7 +853,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
     if mature_label_count > 0:
         sorted_mature = sorted(mature_records, key=lambda r: str(r.get("store_id") or r.get("entity_id") or ""))
         canonical_list = [
-            _build_canonical_manifest_record(idx, r)
+            _build_canonical_manifest_record(idx, r, get_days_elapsed(r, "m6_days"), get_days_elapsed(r, "m12_days"))
             for idx, r in enumerate(sorted_mature)
         ]
         raw_payload = json.dumps(canonical_list, sort_keys=True)

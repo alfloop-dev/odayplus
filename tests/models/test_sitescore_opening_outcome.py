@@ -2540,3 +2540,49 @@ def test_sitescore_verifier_rejects_rebound_m6_coverage_forgery_against_unchange
 
     assert verif.is_valid is False
     assert any("drifts from authoritative dataset manifest" in e or "mature_population_digest" in e for e in verif.errors)
+
+
+def test_inventory_horizon_maturity_respects_all_known_age_bounds():
+    row = dict(
+        is_training_eligible=True, m6_days=180, m12_days=365,
+        realized_90d_net_revenue=10, realized_180d_net_revenue=20, realized_365d_net_revenue=30,
+    )
+    young = run_benchmark_from_inventory(records=[dict(row, store_age_days=120)])
+    assert (young.m6_mature_count, young.m12_mature_count) == (0, 0)
+    assert young.mature_population_digest != run_benchmark_from_inventory(records=[row]).mature_population_digest
+
+    for age, m6, m12 in [(179, 0, 0), (180, 1, 0), (364, 1, 0), (365, 1, 1), (None, 1, 1)]:
+        result = run_benchmark_from_inventory(records=[dict(row, store_age_days=age)])
+        assert (result.m6_mature_count, result.m12_mature_count) == (m6, m12)
+
+    result = run_benchmark_from_inventory(records=[
+        dict(row, store_age_days=400, m6_days=179, m12_days=364),
+        dict(row, store_age_days=120, predicted_m6_revenue=10, predicted_m12_revenue=10),
+        dict(row, store_age_days=365, m6_days=None, m12_days=None,
+             realized_180d_net_revenue=0, realized_365d_net_revenue=0),
+        dict(row, realized_180d_net_revenue=None, realized_365d_net_revenue=None),
+    ])
+    receipt = build_sitescore_gate2_receipt(result)
+    assert receipt["is_governed_disabled"]
+    for horizon in ("m6", "m12"):
+        assert receipt["benchmark_summary"][f"{horizon}_mature_count"] == 1
+        assert result.calibration_summary[f"{horizon}_prediction_coverage_ratio"] == 0
+        assert result.segment_metrics[0]["metrics"][f"{horizon}_coverage"] == 0.25
+
+
+def test_opening_date_caps_reported_age_at_observation():
+    observed = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    row = _generate_candidate_records(1, include_m6_m12_realized=True)[0]
+    for days, expected in [(-1, (0, 0)), (179, (0, 0)), (364, (1, 0)), (365, (1, 1))]:
+        opening = observed - timedelta(days=days)
+        for value in (opening, opening.date(), opening.date().isoformat()):
+            result = evaluate_sitescore_opening_outcome_benchmark(
+                [dict(row, store_age_days=400, opened_on=value)], observed_at=observed.isoformat(),
+            )
+            assert (result.m6_mature_count, result.m12_mature_count) == expected
+
+    for opened, as_of in [("invalid", observed), ("2024-01-01", "invalid")]:
+        result = evaluate_sitescore_opening_outcome_benchmark(
+            [dict(row, store_age_days=400, opened_on=opened)], observed_at=as_of,
+        )
+        assert (result.m6_mature_count, result.m12_mature_count) == (0, 0)
