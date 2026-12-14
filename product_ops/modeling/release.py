@@ -1226,6 +1226,25 @@ def _row_prediction_origin_time(row: PreparedRow) -> datetime:
     return _timestamp(value) if value is not None else row.temporal_value
 
 
+def _parse_survival_settlement(value: Any) -> tuple[datetime, datetime]:
+    """Parse canonical settlement_date into (earliest_known_time, maturity_time) UTC."""
+    try:
+        if isinstance(value, datetime):
+            parsed = _timestamp(value)
+            return parsed, parsed
+        if isinstance(value, date):
+            parsed = _timestamp(value)
+            return parsed, _label_maturity_time(parsed)
+        raw_text = str(value).strip()
+        parsed = _timestamp(raw_text)
+        is_date_only = (
+            "T" not in raw_text and " " not in raw_text and parsed.time() == time.min
+        )
+        return parsed, (_label_maturity_time(parsed) if is_date_only else parsed)
+    except (TypeError, ValueError) as exc:
+        raise ModelReadyDataError("survival row has invalid canonical settlement_date") from exc
+
+
 def _survival_label_maturity_time(
     *,
     base_maturity_time: datetime,
@@ -1244,27 +1263,18 @@ def _survival_label_maturity_time(
     else:
         candidates.append(duration_end)
     if deal_outcome.settlement_date is not None:
-        try:
-            if isinstance(deal_outcome.settlement_date, datetime):
-                settlement_maturity = _timestamp(deal_outcome.settlement_date)
-            elif isinstance(deal_outcome.settlement_date, date):
-                settlement_maturity = _label_maturity_time(
-                    _timestamp(deal_outcome.settlement_date)
-                )
-            else:
-                raw_text = str(deal_outcome.settlement_date).strip()
-                parsed = _timestamp(raw_text)
-                settlement_maturity = (
-                    _label_maturity_time(parsed)
-                    if "T" not in raw_text
-                    and " " not in raw_text
-                    and parsed.time() == time.min
-                    else parsed
-                )
-        except (TypeError, ValueError) as exc:
+        settlement_known, settlement_maturity = _parse_survival_settlement(
+            deal_outcome.settlement_date
+        )
+        precedes_observation = (
+            settlement_maturity <= temporal_value
+            if settlement_maturity > settlement_known
+            else settlement_known < temporal_value
+        )
+        if precedes_observation:
             raise ModelReadyDataError(
-                "survival row has invalid canonical settlement_date"
-            ) from exc
+                "survival canonical settlement_date cannot precede observation_date"
+            )
         candidates.append(settlement_maturity)
     return max(candidates)
 
@@ -1301,19 +1311,13 @@ def _survival_outcome_known_time(row: PreparedRow) -> datetime:
     deal_outcome = row.deal_outcome
     if deal_outcome is None:
         return maturity_time
-    candidates = [maturity_time]
-    duration_days = float(deal_outcome.duration_days)
-    if duration_days > 0.0:
-        candidates.append(row.temporal_value + timedelta(days=duration_days))
+    candidates = [
+        maturity_time,
+        row.temporal_value + timedelta(days=float(deal_outcome.duration_days)),
+    ]
     if deal_outcome.settlement_date is not None:
-        if isinstance(deal_outcome.settlement_date, datetime):
-            settlement_time = _timestamp(deal_outcome.settlement_date)
-        elif isinstance(deal_outcome.settlement_date, date):
-            settlement_time = _timestamp(deal_outcome.settlement_date)
-        else:
-            settlement_time = _timestamp(str(deal_outcome.settlement_date).strip())
-        if settlement_time > row.temporal_value:
-            candidates.append(settlement_time)
+        settlement_known, _ = _parse_survival_settlement(deal_outcome.settlement_date)
+        candidates.append(settlement_known)
     return min(candidates)
 
 
@@ -1364,7 +1368,7 @@ def _validate_holdout_rows(holdout_rows: Sequence[PreparedRow]) -> None:
             maturity_time = _row_label_maturity_time(row)
             if (
                 feature_snapshot_time >= maturity_time
-                or prediction_origin_time > maturity_time
+                or prediction_origin_time >= maturity_time
             ):
                 invalid_horizon += 1
     if invalid_survival > 0:
