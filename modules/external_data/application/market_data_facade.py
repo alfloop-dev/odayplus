@@ -27,6 +27,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformTenantConflictError,
     DataPlatformTransport,
     DataPlatformValidationError,
+    extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
 )
 from packages.oday_data_contracts_client.models import (
@@ -201,12 +202,14 @@ class MarketDataValidationError(MarketDataFacadeError, ValueError):
 
 
 _extract_envelope_tenants = extract_envelope_tenants
+_extract_authoritative_envelope_tenants = extract_authoritative_envelope_tenants
 
 
 def _extract_envelope_tenant(envelope: Any) -> str | None:
-    tenants = extract_envelope_tenants(envelope)
-    if len(tenants) == 1:
-        return next(iter(tenants))
+    all_tenants = extract_envelope_tenants(envelope)
+    auth_tenants = extract_authoritative_envelope_tenants(envelope)
+    if len(auth_tenants) == 1 and all_tenants <= auth_tenants:
+        return next(iter(auth_tenants))
     return None
 
 
@@ -571,10 +574,11 @@ class MarketDataFacade:
         if not self._enforce_auth and principal is None:
             return
 
-        envelope_tenants = _extract_envelope_tenants(envelope)
+        all_tenants = _extract_envelope_tenants(envelope)
+        auth_tenants = _extract_authoritative_envelope_tenants(envelope)
         is_foundation = resource_type in _GLOBAL_FOUNDATION_RESOURCE_TYPES
 
-        if len(envelope_tenants) > 1:
+        if len(all_tenants) > 1:
             decision = Decision.deny(
                 "Resource envelope contains conflicting tenant identifiers",
                 policy_id="tenant_isolation",
@@ -597,7 +601,14 @@ class MarketDataFacade:
                 },
             )
 
-        clean_envelope_tenant = next(iter(envelope_tenants)) if envelope_tenants else ""
+        if is_foundation:
+            clean_envelope_tenant = (
+                next(iter(auth_tenants))
+                if auth_tenants
+                else (next(iter(all_tenants)) if all_tenants else "")
+            )
+        else:
+            clean_envelope_tenant = next(iter(auth_tenants)) if auth_tenants else ""
         clean_requested = str(requested_tenant_id).strip() if requested_tenant_id else ""
 
         if (
