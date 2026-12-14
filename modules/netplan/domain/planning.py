@@ -33,7 +33,11 @@ from solver.netplan import (
     compute_solver_problem_hash,
     parse_planning_horizon,
 )
-from solver.netplan.model import _optional_float, _parse_finite_float
+from solver.netplan.model import (
+    _optional_float,
+    _parse_finite_float,
+    _validate_period_key_delimiter,
+)
 from solver.netplan.optimizer import (
     _is_candidate_defer_option,
     _normalized_period_key,
@@ -113,7 +117,7 @@ def _parse_optional_period_key(value: Any) -> str:
     cleaned = value.strip()
     if value != "" and not cleaned:
         raise ValueError("period_key cannot be whitespace-only")
-    return cleaned
+    return _validate_period_key_delimiter(cleaned)
 
 
 def _resolve_action_resource_map(

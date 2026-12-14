@@ -23,6 +23,7 @@ from solver.netplan.model import (
     BUSINESS_UAT_VERIFIED,
     GOVERNED_DISABLED,
     GOVERNED_ENABLED,
+    RESERVED_PERIOD_KEY_DELIMITER,
     ActionOption,
     ConstraintClass,
     InfeasibilityDiagnosis,
@@ -33,6 +34,7 @@ from solver.netplan.model import (
     ManagementBaselineInput,
     NetPlanConstraints,
     NetworkAction,
+    _validate_period_key_delimiter,
     canonical_sha256,
 )
 from solver.process_isolation import run_in_process_isolation
@@ -451,6 +453,69 @@ def _has_physical_site_occupancy_conflict(
     return bool(_physical_site_occupancy_conflicts(selected, options_by_entity))
 
 
+def _terminated_store_lease_reuse_conflicts(
+    selected: Sequence[ActionOption],
+    options_by_entity: Mapping[str, Sequence[ActionOption]] | None = None,
+    *,
+    constraints: NetPlanConstraints | None = None,
+) -> dict[tuple[str, str], tuple[str, ...]]:
+    """Return ``(period_key, site_id) -> entities`` when a store lease is reused after EXIT/MOVE."""
+    if not selected or constraints is None or not constraints.lease_constraint_active:
+        return {}
+    global_periods = (
+        _global_ordered_periods(options_by_entity)
+        if options_by_entity is not None
+        else _global_ordered_periods({"_": selected})
+    )
+    by_period: defaultdict[str, list[ActionOption]] = defaultdict(list)
+    for option in selected:
+        if (
+            option.action
+            in {
+                NetworkAction.KEEP,
+                NetworkAction.IMPROVE,
+                NetworkAction.MOVE,
+                NetworkAction.EXIT,
+            }
+            and not _is_candidate_defer_option(option)
+        ):
+            by_period[_normalized_period_key(option.period_key)].append(option)
+
+    terminated_by: defaultdict[str, set[str]] = defaultdict(set)
+    conflicts: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
+    for pk in global_periods:
+        period_options = by_period.get(pk, ())
+        for option in period_options:
+            src = _lease_source_site_id(option)
+            if src is not None and src in terminated_by:
+                conflicts[(pk, src)].update(terminated_by[src])
+                conflicts[(pk, src)].add(option.entity_id)
+        for option in period_options:
+            if option.action in {NetworkAction.EXIT, NetworkAction.MOVE}:
+                src = _lease_source_site_id(option)
+                if src is not None:
+                    terminated_by[src].add(option.entity_id)
+    return {
+        key: tuple(sorted(entities))
+        for key, entities in sorted(conflicts.items())
+    }
+
+
+def _has_terminated_store_lease_reuse(
+    selected: Sequence[ActionOption],
+    options_by_entity: Mapping[str, Sequence[ActionOption]] | None = None,
+    *,
+    constraints: NetPlanConstraints | None = None,
+) -> bool:
+    return bool(
+        _terminated_store_lease_reuse_conflicts(
+            selected,
+            options_by_entity,
+            constraints=constraints,
+        )
+    )
+
+
 def _scaled_integer_values_decimal(values: Sequence[Decimal]) -> tuple[int, ...]:
     """Losslessly scale declared Decimal values, never round a hard constraint."""
     if not values:
@@ -625,26 +690,38 @@ def _lease_source_site_id(option: ActionOption) -> str | None:
     return source or None
 
 
-def _action_signature_for_actions(
+def _action_slot_key_pairs(
     actions: Sequence[ActionOption],
-) -> tuple[tuple[str, str], ...]:
+) -> tuple[tuple[str, NetworkAction], ...]:
+    """Build unique slot keys ``entity_id`` or ``entity_id@period_key`` for selected actions."""
     non_empty_periods = {
         _normalized_period_key(action.period_key)
         for action in actions
         if _normalized_period_key(action.period_key)
     }
     has_duplicate_entities = len({action.entity_id for action in actions}) != len(actions)
-    if len(non_empty_periods) > 1 or has_duplicate_entities:
-        return tuple(
-            sorted(
-                (
-                    f"{action.entity_id}@{_normalized_period_key(action.period_key)}",
-                    action.action.value,
-                )
-                for action in actions
-            )
-        )
-    return tuple(sorted((action.entity_id, action.action.value) for action in actions))
+    use_period_key = len(non_empty_periods) > 1 or has_duplicate_entities
+    pairs: list[tuple[str, NetworkAction]] = []
+    seen_keys: set[str] = set()
+    for action in actions:
+        if use_period_key:
+            period = _validate_period_key_delimiter(_normalized_period_key(action.period_key))
+            key = f"{action.entity_id}{RESERVED_PERIOD_KEY_DELIMITER}{period}"
+        else:
+            key = action.entity_id
+        if key in seen_keys:
+            raise ValueError(f"action slot key collision: {key!r}")
+        seen_keys.add(key)
+        pairs.append((key, action.action))
+    return tuple(pairs)
+
+
+def _action_signature_for_actions(
+    actions: Sequence[ActionOption],
+) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        sorted((key, action.value) for key, action in _action_slot_key_pairs(actions))
+    )
 
 
 def _require_sequencing_inputs(
@@ -708,6 +785,27 @@ def _require_sequencing_inputs(
                     f"{label} is set but {len(missing)} option(s) declare no {attr}: "
                     f"{', '.join(missing[:5])}{' ...' if len(missing) > 5 else ''}"
                 )
+
+
+def _require_declared_constraint_inputs(
+    options_by_entity: Mapping[str, Sequence[ActionOption]],
+    constraints: NetPlanConstraints,
+) -> None:
+    """Run every declared constraint input check before any feasibility early-return."""
+    _require_sequencing_inputs(options_by_entity, constraints)
+    if constraints.lease_constraint_active:
+        _require_lease_admissibility(options_by_entity)
+    for attribute, cap, label in (
+        ("construction_days", constraints.max_construction_days, "max_construction_days"),
+        ("equipment_units", constraints.max_equipment_units, "max_equipment_units"),
+        ("labour_headcount", constraints.max_labour_headcount, "max_labour_headcount"),
+    ):
+        if cap is not None:
+            _require_declared_resource(options_by_entity, attribute, label)
+    if constraints.min_coverage_delta is not None:
+        _require_declared_resource(options_by_entity, "coverage_delta", "min_coverage_delta")
+    if constraints.max_open_per_dilution_zone is not None:
+        _require_open_options_declare_zone(options_by_entity)
 
 
 def _has_state_continuity_violation(
@@ -1164,6 +1262,7 @@ def _solve_scip_reference_mip(
     exact_int_limit: int | None = None,
 ) -> tuple[str, tuple[ActionOption, ...] | None]:
     """Solve the NetPlan MILP with SCIP using exact scaled integer hard constraints."""
+    _require_declared_constraint_inputs(options_by_entity, constraints)
     bounds = _selected_action_count_bounds(options_by_entity, constraints)
     if bounds is None:
         solver_probe = _pywraplp().Solver.CreateSolver("SCIP")
@@ -1377,6 +1476,41 @@ def _solve_scip_for_action_count(
     for (_p_idx, _s), terms in sorted(site_occ_terms.items()):
         if len(terms) > 1:
             solver.Add(sum(terms) <= 1)
+
+    if constraints.lease_constraint_active and len(global_periods) > 1:
+        lease_use_vars: defaultdict[tuple[int, str], list[Any]] = defaultdict(list)
+        lease_term_vars: defaultdict[tuple[int, str], list[Any]] = defaultdict(list)
+        lease_sites: set[str] = set()
+        for entity_id, period_groups in entity_groups.items():
+            for pk, members in period_groups:
+                p_idx = period_to_idx[pk]
+                for j, opt in members:
+                    if (
+                        opt.action
+                        in {
+                            NetworkAction.KEEP,
+                            NetworkAction.IMPROVE,
+                            NetworkAction.MOVE,
+                            NetworkAction.EXIT,
+                        }
+                        and not _is_candidate_defer_option(opt)
+                    ):
+                        src = _lease_source_site_id(opt)
+                        if src is None:
+                            continue
+                        lease_sites.add(src)
+                        lease_use_vars[(p_idx, src)].append(x[entity_id][j])
+                        if opt.action in {NetworkAction.EXIT, NetworkAction.MOVE}:
+                            lease_term_vars[(p_idx, src)].append(x[entity_id][j])
+        for site in sorted(lease_sites):
+            for prev_p in range(len(global_periods)):
+                term_vars = lease_term_vars.get((prev_p, site))
+                if not term_vars:
+                    continue
+                for next_p in range(prev_p + 1, len(global_periods)):
+                    use_vars = lease_use_vars.get((next_p, site))
+                    if use_vars:
+                        solver.Add(sum(term_vars) + sum(use_vars) <= 1)
 
     # 2. Budget & per-period budget constraints (exact scaled integer coefficients)
     for period_key, ceiling in (
@@ -1640,9 +1774,7 @@ def _solve_network_plan_impl(
     if alternative_limit < 0:
         raise ValueError("alternative_limit must be non-negative")
     _validate_option_domain(options_by_entity)
-    _require_sequencing_inputs(options_by_entity, constraints)
-    if constraints.lease_constraint_active:
-        _require_lease_admissibility(options_by_entity)
+    _require_declared_constraint_inputs(options_by_entity, constraints)
 
     # Handle empty/missing inputs
     if not options_by_entity or any(not options for options in options_by_entity.values()):
@@ -1790,7 +1922,7 @@ def build_feasible_candidates(
     risk_penalty: float,
 ) -> list[NetworkPlanCandidate]:
     _validate_option_domain(options_by_entity)
-    _require_sequencing_inputs(options_by_entity, constraints)
+    _require_declared_constraint_inputs(options_by_entity, constraints)
     if not options_by_entity or any(not options for options in options_by_entity.values()):
         return []
 
@@ -2075,6 +2207,129 @@ def diagnose_infeasible(
                 )
             )
 
+    diagnosed_terminated_lease_sites: set[str] = set()
+    if constraints.lease_constraint_active and len(global_periods) > 1:
+        valid_entities = {
+            entity_id: opts
+            for entity_id, opts in sorted(eval_options_by_entity.items())
+            if opts
+            and _entity_has_valid_trajectory(
+                opts,
+                full_options=options_by_entity[entity_id],
+                constraints=constraints,
+                is_multiperiod=is_multiperiod,
+            )
+        }
+        term_sites_by_entity: dict[str, set[str]] = {}
+        use_sites_by_entity: dict[str, set[str]] = {}
+        for entity_id, opts in valid_entities.items():
+            term_sites_by_entity[entity_id] = {
+                src
+                for opt in opts
+                if opt.action in {NetworkAction.EXIT, NetworkAction.MOVE}
+                and not _is_candidate_defer_option(opt)
+                for src in (_lease_source_site_id(opt),)
+                if src is not None
+            }
+            use_sites_by_entity[entity_id] = {
+                src
+                for opt in opts
+                if opt.action
+                in {
+                    NetworkAction.KEEP,
+                    NetworkAction.IMPROVE,
+                    NetworkAction.MOVE,
+                    NetworkAction.EXIT,
+                }
+                and not _is_candidate_defer_option(opt)
+                for src in (_lease_source_site_id(opt),)
+                if src is not None
+            }
+        candidate_lease_sites = sorted(
+            {s for sites in term_sites_by_entity.values() for s in sites}
+            & {s for sites in use_sites_by_entity.values() for s in sites}
+        )
+        period_to_idx = {pk: idx for idx, pk in enumerate(global_periods)}
+        for site_id in candidate_lease_sites:
+            for p_idx in range(1, len(global_periods)):
+                pk = global_periods[p_idx]
+                forced_term_entities = {
+                    entity_id
+                    for entity_id, opts in valid_entities.items()
+                    if site_id in term_sites_by_entity[entity_id]
+                    and (
+                        _entity_trajectory_dp_bound(
+                            opts,
+                            options_by_entity[entity_id],
+                            metric=lambda opt, target_site=site_id, cutoff=p_idx: (
+                                1.0
+                                if period_to_idx.get(_normalized_period_key(opt.period_key), -1) < cutoff
+                                and opt.action in {NetworkAction.EXIT, NetworkAction.MOVE}
+                                and not _is_candidate_defer_option(opt)
+                                and _lease_source_site_id(opt) == target_site
+                                else 0.0
+                            ),
+                            take_max=False,
+                            constraints=constraints,
+                            is_multiperiod=is_multiperiod,
+                        )
+                        or Decimal("0")
+                    )
+                    >= Decimal("1")
+                }
+                if not forced_term_entities:
+                    continue
+                forced_use_entities = {
+                    entity_id
+                    for entity_id, opts in valid_entities.items()
+                    if site_id in use_sites_by_entity[entity_id]
+                    and (
+                        _entity_trajectory_dp_bound(
+                            opts,
+                            options_by_entity[entity_id],
+                            metric=lambda opt, target_site=site_id, target_pk=pk: (
+                                1.0
+                                if _normalized_period_key(opt.period_key) == target_pk
+                                and opt.action
+                                in {
+                                    NetworkAction.KEEP,
+                                    NetworkAction.IMPROVE,
+                                    NetworkAction.MOVE,
+                                    NetworkAction.EXIT,
+                                }
+                                and not _is_candidate_defer_option(opt)
+                                and _lease_source_site_id(opt) == target_site
+                                else 0.0
+                            ),
+                            take_max=False,
+                            constraints=constraints,
+                            is_multiperiod=is_multiperiod,
+                        )
+                        or Decimal("0")
+                    )
+                    >= Decimal("1")
+                }
+                if forced_use_entities:
+                    diagnosed_terminated_lease_sites.add(site_id)
+                    diagnostics.append(
+                        InfeasibilityDiagnosis(
+                            violated_constraint="DIAG_LEASE_TERMINATED_REUSE",
+                            affected_stores=tuple(sorted(forced_term_entities | forced_use_entities)),
+                            required_relaxation=(
+                                f"avoid reusing terminated store lease at site {site_id} in {pk} "
+                                "or provide a new admissible candidate lease"
+                            ),
+                            business_impact=(
+                                f"store lease for site {site_id} was already terminated prior to {pk}, "
+                                f"so continuing operation or repeating EXIT in {pk} is infeasible"
+                            ),
+                            suggested_action=(
+                                f"prevent operating or exiting on terminated lease {site_id} in {pk}"
+                            ),
+                        )
+                    )
+                    break
+
     if is_multiperiod:
         min_budget = _sum_trajectory_bound(
             eval_options_by_entity,
@@ -2162,6 +2417,33 @@ def diagnose_infeasible(
                     ),
                 )
             )
+    if floors.lease_reuse_conflict_only:
+        unreported_sites = tuple(
+            site
+            for site in floors.lease_reuse_conflict_sites
+            if site not in diagnosed_terminated_lease_sites
+        )
+        if unreported_sites or not diagnosed_terminated_lease_sites:
+            sites_label = ", ".join(unreported_sites or floors.lease_reuse_conflict_sites) or "store_lease"
+            periods_label = ", ".join(floors.lease_reuse_conflict_periods) or "later periods"
+            diagnostics.append(
+                InfeasibilityDiagnosis(
+                    violated_constraint="DIAG_LEASE_TERMINATED_REUSE",
+                    affected_stores=floors.lease_reuse_conflict_entities or tuple(sorted(options_by_entity)),
+                    required_relaxation=(
+                        f"relax min_action_counts or avoid reusing terminated store lease(s) "
+                        f"({sites_label}) in {periods_label}"
+                    ),
+                    business_impact=(
+                        f"required action counts force reusing store lease(s) ({sites_label}) in "
+                        f"{periods_label} after prior EXIT/MOVE termination"
+                    ),
+                    suggested_action=(
+                        "relax min_action_counts, avoid terminating the lease early, or remove "
+                        "post-termination actions on the terminated lease"
+                    ),
+                )
+            )
     budget_floor = floors.min_effective_budget if floors.min_effective_budget is not None else min_budget
     base_budget_floor = (
         floors.min_base_budget
@@ -2232,6 +2514,7 @@ def diagnose_infeasible(
             lambda option: float(option.labour_headcount or 0.0),
         ),
     ):
+        diagnosed_single_periods: list[str] = []
         for period_key, period_cap in sorted(cap_map.items()):
             period_min = _sum_period_min_floor(
                 eval_options_by_entity,
@@ -2250,6 +2533,7 @@ def diagnose_infeasible(
                 period_min = max(period_min, req_period_min)
             period_cap_dec = _decimal_value(period_cap)
             if period_min > period_cap_dec:
+                diagnosed_single_periods.append(period_key)
                 diagnostics.append(
                     InfeasibilityDiagnosis(
                         violated_constraint=f"{label}.{period_key}",
@@ -2262,6 +2546,81 @@ def diagnose_infeasible(
                         ),
                         suggested_action=(
                             f"raise {label} for {period_key} or defer resource-intensive actions to another period"
+                        ),
+                    )
+                )
+        if len(cap_map) > 1 and not diagnosed_single_periods:
+            has_missing_attr = attr_name is not None and any(
+                getattr(opt, attr_name) is None
+                for opts in eval_options_by_entity.values()
+                for opt in opts
+                if _normalized_period_key(opt.period_key) in cap_map
+            )
+            req_excess = floors.min_period_cap_excess.get(label)
+            joint_excess: Decimal | None = None
+            conflict_periods: tuple[str, ...] = ()
+            from_action_policy = False
+            if req_excess is not None and req_excess > Decimal("0"):
+                joint_excess = req_excess
+                conflict_periods = (
+                    floors.min_period_cap_excess_periods.get(label)
+                    or tuple(sorted(cap_map, key=_period_sort_key))
+                )
+                from_action_policy = True
+            elif is_multiperiod and not has_missing_attr:
+                dp_capped_min = _sum_trajectory_bound(
+                    eval_options_by_entity,
+                    options_by_entity,
+                    metric=lambda opt, target_map=cap_map, fn=metric: (
+                        float(fn(opt)) if _normalized_period_key(opt.period_key) in target_map else 0.0
+                    ),
+                    take_max=False,
+                    constraints=constraints,
+                    is_multiperiod=is_multiperiod,
+                )
+                total_cap = sum((_decimal_value(cap) for cap in cap_map.values()), Decimal("0"))
+                if dp_capped_min > total_cap:
+                    joint_excess = dp_capped_min - total_cap
+                    conflict_periods = tuple(sorted(cap_map, key=_period_sort_key))
+            if joint_excess is not None and joint_excess > Decimal("0"):
+                policy_parts = [
+                    f"min_action_counts.{action.value}={minimum}"
+                    for action, minimum in sorted(
+                        constraints.min_action_counts.items(),
+                        key=lambda item: item[0].value,
+                    )
+                ] + [
+                    f"max_action_counts.{action.value}={maximum}"
+                    for action, maximum in sorted(
+                        constraints.max_action_counts.items(),
+                        key=lambda item: item[0].value,
+                    )
+                ]
+                policy_clause = (
+                    f" under {', '.join(policy_parts)}"
+                    if from_action_policy and policy_parts
+                    else ""
+                )
+                relax_policy_clause = (
+                    f" or relax {', '.join(policy_parts)}"
+                    if from_action_policy and policy_parts
+                    else ""
+                )
+                periods_str = ", ".join(conflict_periods)
+                diagnostics.append(
+                    InfeasibilityDiagnosis(
+                        violated_constraint=label,
+                        affected_stores=tuple(sorted(options_by_entity)),
+                        required_relaxation=(
+                            f"increase {label} across periods {periods_str} by at least "
+                            f"{round(float(joint_excess), 4)}{relax_policy_clause}"
+                        ),
+                        business_impact=(
+                            f"minimum feasible resource consumption across periods {periods_str} "
+                            f"exceeds {label}{policy_clause}"
+                        ),
+                        suggested_action=(
+                            f"raise {label} in at least one of {periods_str}{relax_policy_clause}"
                         ),
                     )
                 )
@@ -2644,6 +3003,10 @@ def _is_feasible(
         return False
     if _has_physical_site_occupancy_conflict(candidate.actions, options_by_entity):
         return False
+    if _has_terminated_store_lease_reuse(
+        candidate.actions, options_by_entity, constraints=constraints
+    ):
+        return False
     if _decimal_exceeds_cap(
         [_effective_budget_cost(action_option, constraints) for action_option in candidate.actions],
         constraints.max_budget,
@@ -2852,6 +3215,7 @@ def _validate_option_domain(
                 )
             period = _normalized_period_key(option.period_key)
             if period:
+                _validate_period_key_delimiter(period)
                 has_non_blank_period = True
                 try:
                     interval = parse_planning_horizon(period)
@@ -3435,11 +3799,29 @@ def compare_solver_against_management_baseline(
         missing_matches = []
         extra_keys: list[str] = []
         requested_by_entity: defaultdict[str, dict[str, NetworkAction]] = defaultdict(dict)
+        use_period_key = not all(
+            raw_key in options_by_entity
+            and not (
+                RESERVED_PERIOD_KEY_DELIMITER in raw_key
+                and raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)[0] in options_by_entity
+                and any(
+                    _normalized_period_key(opt.period_key)
+                    == _normalized_period_key(raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)[1])
+                    for opt in options_by_entity[raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)[0]]
+                )
+            )
+            for raw_key in baseline.actions_by_entity
+        )
         for raw_key, target_action in sorted(baseline.actions_by_entity.items()):
-            if "@" in raw_key:
-                entity_id, period_key = raw_key.rsplit("@", 1)
+            if use_period_key and RESERVED_PERIOD_KEY_DELIMITER in raw_key:
+                entity_id, period_key = raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)
             else:
-                entity_id, period_key = raw_key, ""
+                entity_id = raw_key
+                entity_opts = options_by_entity.get(entity_id, ())
+                distinct_periods = {
+                    _normalized_period_key(opt.period_key) for opt in entity_opts
+                }
+                period_key = next(iter(distinct_periods)) if len(distinct_periods) == 1 else ""
             if entity_id not in options_by_entity:
                 extra_keys.append(raw_key)
                 continue
@@ -3622,6 +4004,10 @@ def compare_solver_against_management_baseline(
             or _has_physical_site_occupancy_conflict(baseline_options, options_by_entity)
         ):
             violations.append("destination_site_exclusivity")
+        if _has_terminated_store_lease_reuse(
+            baseline_options, options_by_entity, constraints=constraints
+        ):
+            violations.append("DIAG_LEASE_TERMINATED_REUSE")
 
         return receipt(
             baseline_feasible=False,
@@ -3847,8 +4233,14 @@ class _RequiredActionPolicyFloors:
     min_period_budget: dict[str, Decimal] = field(default_factory=dict)
     min_resource: dict[str, Decimal] = field(default_factory=dict)
     min_period_resource: dict[tuple[str, str], Decimal] = field(default_factory=dict)
+    min_period_cap_excess: dict[str, Decimal] = field(default_factory=dict)
+    min_period_cap_excess_periods: dict[str, tuple[str, ...]] = field(default_factory=dict)
     site_conflict_only: bool = False
     site_conflict_entities: tuple[str, ...] = ()
+    lease_reuse_conflict_only: bool = False
+    lease_reuse_conflict_entities: tuple[str, ...] = ()
+    lease_reuse_conflict_sites: tuple[str, ...] = ()
+    lease_reuse_conflict_periods: tuple[str, ...] = ()
 
 
 def _entity_forced_site_periods(
@@ -4072,8 +4464,13 @@ def _required_action_policy_floors(
     min_period_budget: dict[str, Decimal] = {}
     min_resource: dict[str, Decimal] = {}
     min_period_resource: dict[tuple[str, str], Decimal] = {}
+    min_period_cap_excess: dict[str, Decimal] = {}
+    min_period_cap_excess_periods: dict[str, set[str]] = {}
     found_ignoring_conflicts = False
     conflict_entities: set[str] = set()
+    lease_reuse_entities: set[str] = set()
+    lease_reuse_sites: set[str] = set()
+    lease_reuse_periods: set[str] = set()
     global_res_caps = (
         ("construction_days", constraints.max_construction_days),
         ("equipment_units", constraints.max_equipment_units),
@@ -4083,6 +4480,32 @@ def _required_action_policy_floors(
         ("construction_days", constraints.max_construction_days_by_period),
         ("equipment_units", constraints.max_equipment_units_by_period),
         ("labour_headcount", constraints.max_labour_headcount_by_period),
+    )
+    period_excess_specs = (
+        (
+            "max_budget_by_period",
+            None,
+            constraints.max_budget_by_period,
+            lambda opt: _effective_budget_cost(opt, constraints),
+        ),
+        (
+            "max_construction_days_by_period",
+            "construction_days",
+            constraints.max_construction_days_by_period,
+            lambda opt: float(opt.construction_days),
+        ),
+        (
+            "max_equipment_units_by_period",
+            "equipment_units",
+            constraints.max_equipment_units_by_period,
+            lambda opt: float(opt.equipment_units),
+        ),
+        (
+            "max_labour_headcount_by_period",
+            "labour_headcount",
+            constraints.max_labour_headcount_by_period,
+            lambda opt: float(opt.labour_headcount),
+        ),
     )
     for chosen_trajs in product(*trajectories_by_entity):
         selected = tuple(option for traj in chosen_trajs for option in traj)
@@ -4100,7 +4523,10 @@ def _required_action_policy_floors(
         found_ignoring_conflicts = True
         dest_conflict = _has_destination_site_conflict(selected)
         occ_conflicts = _physical_site_occupancy_conflicts(selected, full_map)
-        if dest_conflict or occ_conflicts:
+        lease_reuse_conflicts = _terminated_store_lease_reuse_conflicts(
+            selected, full_map, constraints=constraints
+        )
+        if dest_conflict or occ_conflicts or lease_reuse_conflicts:
             if dest_conflict:
                 by_dest: defaultdict[str, set[str]] = defaultdict(set)
                 for opt in selected:
@@ -4112,6 +4538,10 @@ def _required_action_policy_floors(
                         conflict_entities.update(colliding)
             for colliding in occ_conflicts.values():
                 conflict_entities.update(colliding)
+            for (pk, site), colliding in lease_reuse_conflicts.items():
+                lease_reuse_periods.add(pk)
+                lease_reuse_sites.add(site)
+                lease_reuse_entities.update(colliding)
             continue
         effective = _decimal_sum([_effective_budget_cost(option, constraints) for option in selected])
         base = _decimal_sum([_base_budget_cost(option, constraints) for option in selected])
@@ -4149,14 +4579,58 @@ def _required_action_policy_floors(
                     if key not in min_period_resource
                     else min(min_period_resource[key], pk_val)
                 )
+        for cap_label, attr_name, cap_map, metric in period_excess_specs:
+            if len(cap_map) <= 1:
+                continue
+            if attr_name is not None and any(
+                getattr(opt, attr_name) is None
+                for opt in selected
+                if _normalized_period_key(opt.period_key) in cap_map
+            ):
+                continue
+            total_excess = Decimal("0")
+            over_periods: set[str] = set()
+            for pk, period_cap in cap_map.items():
+                pk_val = _decimal_sum(
+                    [
+                        metric(opt)
+                        for opt in selected
+                        if _normalized_period_key(opt.period_key) == pk
+                    ]
+                )
+                cap_dec = _decimal_value(period_cap)
+                if pk_val > cap_dec:
+                    total_excess += pk_val - cap_dec
+                    over_periods.add(pk)
+            if (
+                cap_label not in min_period_cap_excess
+                or total_excess < min_period_cap_excess[cap_label]
+            ):
+                min_period_cap_excess[cap_label] = total_excess
+                min_period_cap_excess_periods[cap_label] = set(over_periods)
+            elif total_excess == min_period_cap_excess[cap_label]:
+                min_period_cap_excess_periods[cap_label].update(over_periods)
     return _RequiredActionPolicyFloors(
         min_effective_budget=best_effective,
         min_base_budget=best_base,
         min_period_budget=min_period_budget,
         min_resource=min_resource,
         min_period_resource=min_period_resource,
-        site_conflict_only=(found_ignoring_conflicts and best_effective is None),
+        min_period_cap_excess=min_period_cap_excess,
+        min_period_cap_excess_periods={
+            label: tuple(sorted(periods, key=_period_sort_key))
+            for label, periods in min_period_cap_excess_periods.items()
+        },
+        site_conflict_only=(
+            found_ignoring_conflicts and best_effective is None and bool(conflict_entities)
+        ),
         site_conflict_entities=tuple(sorted(conflict_entities)),
+        lease_reuse_conflict_only=(
+            found_ignoring_conflicts and best_effective is None and bool(lease_reuse_entities)
+        ),
+        lease_reuse_conflict_entities=tuple(sorted(lease_reuse_entities)),
+        lease_reuse_conflict_sites=tuple(sorted(lease_reuse_sites)),
+        lease_reuse_conflict_periods=tuple(sorted(lease_reuse_periods, key=_period_sort_key)),
     )
 
 

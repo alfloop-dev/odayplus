@@ -75,7 +75,7 @@ from solver.netplan import (
     solve_network_plan,
     validate_network_plan_solve_result,
 )
-from solver.netplan.optimizer import _action_signature_for_actions, _normalized_period_key
+from solver.netplan.optimizer import _action_signature_for_actions, _action_slot_key_pairs
 
 
 class NetPlanNotFoundError(LookupError):
@@ -1491,23 +1491,7 @@ class NetPlanService:
             solve,
             selected_candidate_id=selected_candidate_id,
         )
-        non_empty_periods = {
-            _normalized_period_key(action.period_key)
-            for action in subject.actions
-            if _normalized_period_key(action.period_key)
-        }
-        use_period_key = (
-            len(non_empty_periods) > 1
-            or len({action.entity_id for action in subject.actions}) != len(subject.actions)
-        )
-        actions_by_entity = {
-            (
-                f"{action.entity_id}@{_normalized_period_key(action.period_key)}"
-                if use_period_key
-                else action.entity_id
-            ): action.action
-            for action in subject.actions
-        }
+        actions_by_entity = dict(_action_slot_key_pairs(subject.actions))
         source_snapshot_ids = tuple(
             sorted(
                 {

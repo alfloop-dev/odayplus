@@ -47,10 +47,9 @@ from solver.netplan.optimizer import (
     _option_is_lease_admissible,
     _ordered_periods,
     _period_sort_key,
+    _require_declared_constraint_inputs,
     _require_declared_resource,
-    _require_lease_admissibility,
     _require_open_options_declare_zone,
-    _require_sequencing_inputs,
     _requires_prior_open_for_candidate,
     _scaled_integer_values,
     _scaled_integer_values_decimal,
@@ -255,20 +254,19 @@ class NetPlanProductionExecutor:
         is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
         slot_count = _decision_slot_count(scenario.options_by_entity)
         ordered_periods = _ordered_periods(scenario.options_by_entity)
-        duplicate_action_keys = _duplicate_action_option_keys(scenario.options_by_entity)
+        option_ids = _production_option_id_map(
+            scenario.options_by_entity,
+            is_multiperiod=is_multiperiod,
+        )
         admissible_frontier_options = tuple(
             EvolutionaryPortfolioOption(
-                option_id=_production_option_id(
-                    option,
-                    is_multiperiod=is_multiperiod,
-                    duplicate_action_keys=duplicate_action_keys,
-                ),
+                option_id=option_ids[(entity_id, index)],
                 expected_gross_margin=option.expected_gross_margin,
                 budget_cost=_effective_budget_cost(option, scenario.constraints),
                 risk_score=option.risk_score,
             )
             for entity_id in sorted(scenario.options_by_entity)
-            for option in scenario.options_by_entity[entity_id]
+            for index, option in enumerate(scenario.options_by_entity[entity_id])
             if _option_is_lease_admissible(option, scenario.constraints)
         )
         has_entity_without_admissible = scenario.constraints.lease_constraint_active and any(
@@ -408,6 +406,40 @@ def _production_option_id(
     return base_id
 
 
+def _production_option_id_map(
+    options_by_entity: Mapping[str, Sequence[ActionOption]],
+    *,
+    is_multiperiod: bool,
+) -> dict[tuple[str, int], str]:
+    """Build collision-free option IDs while preserving readable names when unique."""
+    duplicate_action_keys = _duplicate_action_option_keys(options_by_entity)
+    raw_entries: list[tuple[tuple[str, int], str]] = []
+    counts: Counter[str] = Counter()
+    for entity_id in sorted(options_by_entity):
+        for index, option in enumerate(options_by_entity[entity_id]):
+            raw_id = _production_option_id(
+                option,
+                is_multiperiod=is_multiperiod,
+                duplicate_action_keys=duplicate_action_keys,
+            )
+            raw_entries.append(((entity_id, index), raw_id))
+            counts[raw_id] += 1
+    entity_ranks = {
+        entity_id: rank for rank, entity_id in enumerate(sorted(options_by_entity))
+    }
+    used: set[str] = set()
+    resolved: dict[tuple[str, int], str] = {}
+    for (entity_id, index), raw_id in raw_entries:
+        candidate = raw_id
+        if counts[raw_id] > 1 or candidate in used:
+            candidate = f"{raw_id}#{entity_ranks[entity_id]}:{index}"
+            while candidate in used:
+                candidate = f"{candidate}!"
+        used.add(candidate)
+        resolved[(entity_id, index)] = candidate
+    return resolved
+
+
 def _selection_key_set(
     options_by_entity: Mapping[str, tuple[ActionOption, ...]],
     selected_actions: tuple[ActionOption, ...],
@@ -479,19 +511,17 @@ def _solve_ortools_cp_sat(
         from ortools.sat.python import cp_model
     except ImportError as exc:
         raise NetPlanSolverUnavailableError("OR-Tools CP-SAT runtime is unavailable") from exc
-    if not scenario.options_by_entity or any(
-        not options for options in scenario.options_by_entity.values()
-    ):
-        return _infeasible_primary(scenario)
     _validate_option_domain(dict(scenario.options_by_entity))
     validate_periods_within_planning_horizon(
         scenario.options_by_entity,
         scenario.planning_horizon,
         evaluation_date=scenario.evaluation_date,
     )
-    _require_sequencing_inputs(scenario.options_by_entity, scenario.constraints)
-    if scenario.constraints.lease_constraint_active:
-        _require_lease_admissibility(scenario.options_by_entity)
+    _require_declared_constraint_inputs(scenario.options_by_entity, scenario.constraints)
+    if not scenario.options_by_entity or any(
+        not options for options in scenario.options_by_entity.values()
+    ):
+        return _infeasible_primary(scenario)
 
     bounds = _selected_action_count_bounds(scenario.options_by_entity, scenario.constraints)
     if bounds is None:
@@ -680,6 +710,43 @@ def _solve_ortools_cp_sat_for_action_count(
         if len(terms) > 1:
             model.add(sum(terms) <= 1)
 
+    if scenario.constraints.lease_constraint_active and len(global_periods) > 1:
+        lease_use_vars: dict[tuple[int, str], list[Any]] = {}
+        lease_term_vars: dict[tuple[int, str], list[Any]] = {}
+        lease_sites: set[str] = set()
+        for entity_id, period_groups in entity_groups.items():
+            for pk, members in period_groups:
+                p_idx = period_to_idx[pk]
+                for idx, opt in members:
+                    if (
+                        opt.action
+                        in {
+                            NetworkAction.KEEP,
+                            NetworkAction.IMPROVE,
+                            NetworkAction.MOVE,
+                            NetworkAction.EXIT,
+                        }
+                        and not _is_candidate_defer_option(opt)
+                    ):
+                        src = _lease_source_site_id(opt)
+                        if src is None:
+                            continue
+                        lease_sites.add(src)
+                        lease_use_vars.setdefault((p_idx, src), []).append(variables[(entity_id, idx)])
+                        if opt.action in {NetworkAction.EXIT, NetworkAction.MOVE}:
+                            lease_term_vars.setdefault((p_idx, src), []).append(
+                                variables[(entity_id, idx)]
+                            )
+        for site in sorted(lease_sites):
+            for prev_p in range(len(global_periods)):
+                term_vars = lease_term_vars.get((prev_p, site))
+                if not term_vars:
+                    continue
+                for next_p in range(prev_p + 1, len(global_periods)):
+                    use_vars = lease_use_vars.get((next_p, site))
+                    if use_vars:
+                        model.add(sum(term_vars) + sum(use_vars) <= 1)
+
     if scenario.constraints.lease_constraint_active:
         for entity_id, options in canonical_options.items():
             for index, option in enumerate(options):
@@ -696,18 +763,31 @@ def _solve_ortools_cp_sat_for_action_count(
             >= 1
         )
     for signature in sorted(excluded_signatures or ()):
+        sig_has_period_keys = not all(
+            key in canonical_options
+            and not (
+                "@" in key
+                and key.rsplit("@", 1)[0] in canonical_options
+                and any(
+                    _normalized_period_key(opt.period_key)
+                    == _normalized_period_key(key.rsplit("@", 1)[1])
+                    for opt in canonical_options[key.rsplit("@", 1)[0]]
+                )
+            )
+            for key, _action in signature
+        )
         matched_groups = [
             [
                 variables[(entity_id, index)]
                 for index, option in enumerate(canonical_options[entity_id])
                 if option.action.value == action
                 and (
-                    "@" not in key
+                    not sig_has_period_keys
                     or _normalized_period_key(option.period_key) == key.rsplit("@", 1)[1]
                 )
             ]
             for key, action in signature
-            for entity_id in (key.rsplit("@", 1)[0] if "@" in key else key,)
+            for entity_id in (key.rsplit("@", 1)[0] if sig_has_period_keys and "@" in key else key,)
             if entity_id in canonical_options
         ]
         if len(matched_groups) == len(signature) and all(matched_groups):
@@ -957,10 +1037,13 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
         Scenario("upside", 0.25),
     )
     is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
-    duplicate_action_keys = _duplicate_action_option_keys(scenario.options_by_entity)
+    option_ids = _production_option_id_map(
+        scenario.options_by_entity,
+        is_multiperiod=is_multiperiod,
+    )
     options: dict[str, list[ScenarioActionOption]] = {}
     for entity_id in sorted(scenario.options_by_entity):
-        for option in scenario.options_by_entity[entity_id]:
+        for index, option in enumerate(scenario.options_by_entity[entity_id]):
             period = _normalized_period_key(option.period_key)
             slot_entity_id = f"{entity_id}@{period}" if is_multiperiod else entity_id
             dest_site = option.destination_site_id or (
@@ -968,11 +1051,7 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
             )
             options.setdefault(slot_entity_id, []).append(
                 ScenarioActionOption(
-                    option_id=_production_option_id(
-                        option,
-                        is_multiperiod=is_multiperiod,
-                        duplicate_action_keys=duplicate_action_keys,
-                    ),
+                    option_id=option_ids[(entity_id, index)],
                     entity_id=slot_entity_id,
                     action=option.action,
                     scenario_values={
