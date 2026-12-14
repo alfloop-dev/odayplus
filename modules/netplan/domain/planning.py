@@ -757,6 +757,7 @@ def apply_lease_admissibility_to_options(
             )
     elif evaluation_date is not None:
         eval_date = evaluation_date
+        horizon_start = evaluation_date
         horizon_end = evaluation_date
     else:
         raise ValueError(
@@ -770,12 +771,25 @@ def apply_lease_admissibility_to_options(
     lease_by_candidate = dict(candidate_leases or {})
     evaluated: dict[str, tuple[ActionOption, ...]] = {}
 
+    def option_window(option: ActionOption) -> tuple[date, date]:
+        if not option.period_key:
+            return eval_date, horizon_end
+        period_start, period_end = parse_planning_horizon(option.period_key)
+        if period_start < horizon_start or period_end > horizon_end:
+            raise ValueError(f"period_key {option.period_key!r} falls outside planning_horizon")
+        # A pinned as-of date remains a lower bound, never silently rewound.
+        period_eval = max(eval_date, period_start)
+        if period_eval > period_end:
+            raise ValueError(f"evaluation_date is after period_key {option.period_key!r} end")
+        return period_eval, period_end
+
     for entity_id, raw_options in options_by_entity.items():
         base_options = tuple(_strip_lease_from_option(option) for option in raw_options)
         if _is_candidate_entity(base_options):
             site_lease = lease_by_candidate.get(entity_id)
             updated_opts: list[ActionOption] = []
             for opt in base_options:
+                opt_eval_date, opt_horizon_end = option_window(opt)
                 site_snapshots = _merge_snapshots(
                     opt.source_snapshot_ids,
                     site_lease.source_snapshot_id if site_lease is not None else None,
@@ -783,8 +797,8 @@ def apply_lease_admissibility_to_options(
                 if opt.action is NetworkAction.OPEN:
                     open_eval = resolved_checker.evaluate_candidate_site(
                         site_lease,
-                        evaluation_date=eval_date,
-                        horizon_end=horizon_end,
+                        evaluation_date=opt_eval_date,
+                        horizon_end=opt_horizon_end,
                         entity_id=entity_id,
                         base_open_cost=opt.budget_cost,
                     )
@@ -841,6 +855,7 @@ def apply_lease_admissibility_to_options(
         store_lease = lease_by_store.get(entity_id)
         updated_store_opts: list[ActionOption] = []
         for opt in base_options:
+            opt_eval_date, opt_horizon_end = option_window(opt)
             store_snapshots = _merge_snapshots(
                 opt.source_snapshot_ids,
                 store_lease.source_snapshot_id if store_lease is not None else None,
@@ -849,8 +864,8 @@ def apply_lease_admissibility_to_options(
                 lease_eval = resolved_checker.evaluate_existing_store(
                     store_lease,
                     NetworkAction.KEEP,
-                    evaluation_date=eval_date,
-                    horizon_end=horizon_end,
+                    evaluation_date=opt_eval_date,
+                    horizon_end=opt_horizon_end,
                     entity_id=entity_id,
                 )
                 snapshots = store_snapshots
@@ -858,8 +873,8 @@ def apply_lease_admissibility_to_options(
                 lease_eval = resolved_checker.evaluate_existing_store(
                     store_lease,
                     NetworkAction.IMPROVE,
-                    evaluation_date=eval_date,
-                    horizon_end=horizon_end,
+                    evaluation_date=opt_eval_date,
+                    horizon_end=opt_horizon_end,
                     entity_id=entity_id,
                     base_improve_cost=opt.budget_cost,
                 )
@@ -879,8 +894,8 @@ def apply_lease_admissibility_to_options(
                 lease_eval = resolved_checker.evaluate_move(
                     store_lease,
                     dest_lease,
-                    evaluation_date=eval_date,
-                    horizon_end=horizon_end,
+                    evaluation_date=opt_eval_date,
+                    horizon_end=opt_horizon_end,
                     entity_id=move_pair_id,
                     base_move_cost=opt.budget_cost,
                     max_overlap_days=max_overlap_days,
@@ -893,8 +908,8 @@ def apply_lease_admissibility_to_options(
                 lease_eval = resolved_checker.evaluate_existing_store(
                     store_lease,
                     NetworkAction.EXIT,
-                    evaluation_date=eval_date,
-                    horizon_end=horizon_end,
+                    evaluation_date=opt_eval_date,
+                    horizon_end=opt_horizon_end,
                     entity_id=entity_id,
                 )
                 snapshots = store_snapshots

@@ -12,7 +12,9 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from itertools import product
+from math import gcd, lcm
 from typing import Any
 
 from solver.netplan.lease import parse_planning_horizon
@@ -332,6 +334,22 @@ def _has_destination_site_conflict(selected: Sequence[ActionOption]) -> bool:
     return False
 
 
+def _scaled_integer_values(values: Sequence[float]) -> tuple[int, ...]:
+    """Losslessly scale declared decimal values, never round a hard constraint.
+
+    CP-SAT uses these same coefficients that independent resource checks use.
+    Reject unrepresentable int64 expressions rather than relaxing a constraint.
+    """
+    ratios = [Decimal(str(value)).as_integer_ratio() for value in values]
+    denominator = lcm(*(den for _num, den in ratios))
+    integers = [num * (denominator // den) for num, den in ratios]
+    divisor = gcd(*integers) or 1
+    integers = [value // divisor for value in integers]
+    if sum(abs(value) for value in integers) >= (1 << 62):
+        raise ValueError("hard constraint precision/range exceeds CP-SAT int64 capacity")
+    return tuple(integers)
+
+
 def _normalized_period_key(period_key: str) -> str:
     return str(period_key or "").strip()
 
@@ -546,9 +564,6 @@ def _entity_trajectories(
     for option in options:
         by_period[_normalized_period_key(option.period_key)].append(option)
     period_lists = [by_period[p] for p in sorted(by_period, key=_period_sort_key)]
-    if len(period_lists) <= 1:
-        return [(opt,) for opt in options]
-
     is_candidate = _is_candidate_entity_options(options)
     trajectories: list[tuple[ActionOption, ...]] = []
 
@@ -1634,24 +1649,21 @@ def _is_feasible(
         ("labour_headcount", constraints.max_labour_headcount, constraints.max_labour_headcount_by_period),
     ):
         if cap is not None:
-            total = 0.0
-            for action_option in candidate.actions:
-                value = getattr(action_option, attribute)
-                if value is None:
-                    return False
-                total += float(value)
-            if total > cap:
+            values = [getattr(option, attribute) for option in candidate.actions]
+            if any(value is None for value in values):
+                return False
+            *costs, ceiling = _scaled_integer_values([*values, cap])
+            if sum(costs) > ceiling:
                 return False
         for period_key, period_cap in period_caps.items():
-            period_total = 0.0
-            for action_option in candidate.actions:
-                if _normalized_period_key(action_option.period_key) != period_key:
-                    continue
-                value = getattr(action_option, attribute)
-                if value is None:
-                    return False
-                period_total += float(value)
-            if period_total > period_cap:
+            values = [
+                getattr(option, attribute) for option in candidate.actions
+                if _normalized_period_key(option.period_key) == period_key
+            ]
+            if any(value is None for value in values):
+                return False
+            *costs, ceiling = _scaled_integer_values([*values, period_cap])
+            if sum(costs) > ceiling:
                 return False
     if constraints.min_coverage_delta is not None:
         total_coverage = 0.0
@@ -1745,6 +1757,7 @@ def _validate_option_domain(
     """Reject action-only identities or inconsistent period_key declarations."""
     has_blank_period = False
     has_non_blank_period = False
+    interval_keys: dict[tuple[Any, Any], str] = {}
     for entity_id, options in options_by_entity.items():
         seen_identities: set[tuple[str, NetworkAction]] = set()
         for option in options:
@@ -1759,6 +1772,17 @@ def _validate_option_domain(
             period = _normalized_period_key(option.period_key)
             if period:
                 has_non_blank_period = True
+                try:
+                    interval = parse_planning_horizon(period)
+                except ValueError:
+                    pass  # Opaque period labels retain the existing lexical contract.
+                else:
+                    prior_key = interval_keys.setdefault(interval, period)
+                    if prior_key != period:
+                        raise ValueError(
+                            f"period_key aliases {prior_key!r} and {period!r} describe the same interval; "
+                            "use one period_key consistently across options and caps"
+                        )
             else:
                 has_blank_period = True
             identity = (period, option.action)

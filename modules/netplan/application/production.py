@@ -38,6 +38,7 @@ from solver.netplan.optimizer import (
     _require_lease_admissibility,
     _require_open_options_declare_zone,
     _require_sequencing_inputs,
+    _scaled_integer_values,
     _validate_option_domain,
     compute_solver_problem_hash,
     diagnose_infeasible,
@@ -623,25 +624,21 @@ def _solve_ortools_cp_sat(
     ):
         if cap is not None:
             _require_declared_resource(scenario.options_by_entity, attribute, label)
-            model.add(
-                sum(
-                    variables[(entity_id, index)]
-                    * round(float(getattr(option, attribute)) * money_scale)
-                    for entity_id, options in scenario.options_by_entity.items()
-                    for index, option in enumerate(options)
-                )
-                <= round(cap * money_scale)
+        for period_key, ceiling in ((None, cap), *period_caps.items()):
+            if ceiling is None:
+                continue
+            members = [
+                ((entity_id, index), float(getattr(option, attribute)))
+                for entity_id, options in scenario.options_by_entity.items()
+                for index, option in enumerate(options)
+                if period_key is None or _normalized_period_key(option.period_key) == period_key
+            ]
+            *costs, integer_ceiling = _scaled_integer_values(
+                [*(value for _key, value in members), ceiling]
             )
-        for period_key, period_cap in period_caps.items():
             model.add(
-                sum(
-                    variables[(entity_id, index)]
-                    * round(float(getattr(option, attribute)) * money_scale)
-                    for entity_id, options in scenario.options_by_entity.items()
-                    for index, option in enumerate(options)
-                    if _normalized_period_key(option.period_key) == period_key
-                )
-                <= round(period_cap * money_scale)
+                sum(variables[key] * cost for (key, _value), cost in zip(members, costs, strict=True))
+                <= integer_ceiling
             )
 
     if scenario.constraints.min_coverage_delta is not None:
