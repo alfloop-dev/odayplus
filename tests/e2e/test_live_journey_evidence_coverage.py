@@ -2650,3 +2650,288 @@ def test_resealed_growth_adlift_version_and_store_scope_tamper_is_blocked(target
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["status"] == "BLOCKED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_expansion_split_scenario_and_production_solver_versions_pass_full_gate() -> None:
+    web = fixtures.BusinessWeb()
+    assert web.scenario["solver_version"] == "netplan-ortools-mip-v1"
+    ui = fixtures.OfflineUi()
+    receipt, _, _ = fixtures.run(web, ui=ui)
+    assert set(receipt["summary"]["statuses"].values()) == {"PASSED"}
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["captured"]["scenario_solver_version"] == "netplan-ortools-mip-v1"
+    assert expansion["captured"]["solve_solver_version"] == "netplan-ortools-cp-sat-v2"
+    assert expansion["captured"]["solve_authoritative_contract_version"] == "netplan-ortools-cp-sat-v2"
+    assert expansion["after"]["state"]["solver_version"] == "netplan-ortools-mip-v1"
+    assert expansion["after"]["state"]["solve.result.solver_version"] == "netplan-ortools-cp-sat-v2"
+    assert expansion["after"]["state"]["solve.result.solver_status"] == "optimal"
+    assert expansion["after"]["state"]["solve.result.infeasible"] is False
+    assert fixtures.failing_checks(receipt) == set()
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "PASSED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is True
+
+
+@pytest.mark.parametrize(
+    "stage,fault,value",
+    [
+        ("solved", "solver_status", "infeasible"),
+        ("solved", "infeasible", True),
+        ("solved", "solver_version", "wrong-version"),
+        ("solved", "auth_contract_version", "wrong-version"),
+        ("solved", "auth_status", "infeasible"),
+        ("solved", "scenario_solver_version", "wrong-version"),
+        ("pending_approval", "solver_version", "wrong-version"),
+        ("pending_approval", "solver_status", "infeasible"),
+        ("pending_approval", "auth_contract_version", "wrong-version"),
+        ("approved", "solver_status", "infeasible"),
+        ("approved", "solver_version", "wrong-version"),
+        ("approved", "auth_status", "infeasible"),
+    ],
+)
+def test_expansion_get_solve_result_or_engine_contradiction_stops_and_blocks(
+    stage: str, fault: str, value: Any
+) -> None:
+    class BadSolveResultGetWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "GET"
+                and path == "/api/v1/netplan/scenarios/NP-SCN-31"
+                and resp.status == 200
+                and resp.payload.get("status") == stage
+            ):
+                if fault in {"solver_status", "infeasible", "solver_version"}:
+                    resp.payload["solve"]["result"][fault] = value
+                elif fault == "auth_contract_version":
+                    resp.payload["solve"]["execution_metadata"]["engines"]["authoritative"][
+                        "contract_version"
+                    ] = value
+                elif fault == "auth_status":
+                    resp.payload["solve"]["execution_metadata"]["engines"]["authoritative"][
+                        "status"
+                    ] = value
+                else:
+                    resp.payload["solver_version"] = value
+            return resp
+
+    ui = fixtures.OfflineUi()
+    receipt, web, _ = fixtures.run(BadSolveResultGetWeb(), ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["status"] == "FAILED"
+    expected_check = {
+        "solved": "write:solve:fresh_projection",
+        "pending_approval": "write:submit:fresh_projection",
+        "approved": "readback:written_record_identity",
+    }[stage]
+    assert expansion["first_failure"]["check"] == expected_check
+    if stage == "solved":
+        assert ui.calls == []
+        assert not any(
+            method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+            for method, path, _ in web.calls
+        )
+    elif stage == "pending_approval":
+        assert not any(
+            method == "POST" and "/netplan/" in path and path.endswith("/decide")
+            for method, path, _ in web.calls
+        )
+    assert "business_journey:expansion" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_expansion_projection_row_solver_version_mismatch_aborts_before_ui() -> None:
+    class MismatchedSolverVersionWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/network-rebalance/stores/RB-801/netplan/solve"
+                and resp.status == 200
+            ):
+                resp.payload["store"]["netPlanScenarios"][0]["solverVersion"] = "wrong-version"
+            return resp
+
+    ui = fixtures.OfflineUi()
+    receipt, web, _ = fixtures.run(MismatchedSolverVersionWeb(), ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["status"] == "FAILED"
+    assert expansion["first_failure"]["check"] == "write:solve:projection_validity"
+    assert ui.calls == []
+    assert not any(
+        method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+        for method, path, _ in web.calls
+    )
+    assert "business_journey:expansion" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "target,value",
+    [
+        ("after_solver_status", "infeasible"),
+        ("after_solver_version", "wrong-version"),
+        ("after_infeasible", True),
+        ("after_auth_contract", "wrong-version"),
+        ("after_auth_status", "infeasible"),
+        ("after_scenario_solver_version", "wrong-version"),
+        ("captured_solve_solver_version", "wrong-version"),
+    ],
+)
+def test_resealed_expansion_solve_result_and_engine_tamper_is_blocked(
+    target: str, value: Any
+) -> None:
+    receipt, _, _ = fixtures.run()
+    expansion = receipt["journeys"]["expansion"]
+    if target == "after_solver_status":
+        expansion["after"]["state"]["solve.result.solver_status"] = value
+    elif target == "after_solver_version":
+        expansion["after"]["state"]["solve.result.solver_version"] = value
+    elif target == "after_infeasible":
+        expansion["after"]["state"]["solve.result.infeasible"] = value
+    elif target == "after_auth_contract":
+        expansion["after"]["state"][
+            "solve.execution_metadata.engines.authoritative.contract_version"
+        ] = value
+    elif target == "after_auth_status":
+        expansion["after"]["state"]["solve.execution_metadata.engines.authoritative.status"] = value
+    elif target == "after_scenario_solver_version":
+        expansion["after"]["state"]["solver_version"] = value
+    else:
+        expansion["captured"]["solve_solver_version"] = value
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_growth_initial_adlift_report_foreign_treatment_store_blocks_zero_writes() -> None:
+    class ForeignInitialTreatmentWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "GET"
+                and path == "/api/v1/adlift/reports/CMP-3001"
+                and resp.status == 200
+                and resp.payload.get("report_id") == "ALR-76"
+            ):
+                resp.payload["treatment_store_ids"] = ["ST-0999"]
+            return resp
+
+    receipt, web, _ = fixtures.run(ForeignInitialTreatmentWeb())
+    growth = receipt["journeys"]["growth"]
+    assert growth["status"] == "BLOCKED"
+    assert growth["first_failure"]["check"] == "read:read_adlift_report:treatment_scope"
+    assert growth["requests"]["business_writes"] == 0
+    assert not web.writes_to("/priceops/")
+    assert not web.writes_to("/adlift/")
+    for other_id, other in receipt["journeys"].items():
+        if other_id != "growth":
+            assert other["status"] == "PASSED"
+    assert "business_journey:growth" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("sync_post", [False, True])
+def test_growth_adlift_empty_control_store_ids_fails_runner_and_gate(sync_post: bool) -> None:
+    base = _SyncAdLiftPostWeb if sync_post else fixtures.BusinessWeb
+
+    class EmptyControlStoreAdLiftWeb(base):  # type: ignore[valid-type, misc]
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            if method == "POST" and path == "/api/v1/adlift/incrementality-jobs":
+                self.report["control_store_ids"] = []
+            return deepcopy(super().request(method, path, **kwargs))
+
+    receipt, _, _ = fixtures.run(EmptyControlStoreAdLiftWeb())
+    growth = receipt["journeys"]["growth"]
+    assert growth["status"] == "FAILED"
+    expected_check = "write:adlift_job:sync_result" if sync_post else "job:business_result"
+    assert growth["first_failure"]["check"] == expected_check
+    assert "business_journey:growth" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("empty_report_controls", [False, True])
+def test_growth_adlift_empty_authorized_candidate_controls_blocks_zero_writes(
+    empty_report_controls: bool,
+) -> None:
+    class OptionalEmptyReportWeb(_SyncAdLiftPostWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            if (
+                empty_report_controls
+                and method == "POST"
+                and path == "/api/v1/adlift/incrementality-jobs"
+            ):
+                self.report["control_store_ids"] = []
+            return deepcopy(super().request(method, path, **kwargs))
+
+    scope = fixtures.scope_document()
+    scope["journeys"]["growth"]["writes"]["adlift_job"]["body"]["campaigns"][0][
+        "candidate_control_store_ids"
+    ] = []
+    receipt, web, _ = fixtures.run(OptionalEmptyReportWeb(), scope=scope, selection=["growth"])
+    growth = receipt["journeys"]["growth"]
+    assert growth["status"] == "BLOCKED"
+    assert growth["preflight_passed"] is False
+    assert growth["requests"]["business_writes"] == 0
+    assert not web.business_writes
+    assert "business_journey:growth" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["previous_treatment_store_ids", "empty_control_store_ids", "empty_candidate_controls"],
+)
+def test_resealed_growth_adlift_initial_treatment_and_empty_controls_are_blocked(
+    target: str,
+) -> None:
+    receipt, _, _ = fixtures.run(_SyncAdLiftPostWeb())
+    growth = receipt["journeys"]["growth"]
+    if target == "previous_treatment_store_ids":
+        growth["captured"]["previous_treatment_store_ids"] = ["ST-0999"]
+    elif target == "empty_control_store_ids":
+        ref = growth["job_refs"][0]
+        ref["control_store_ids"] = []
+        ref["job_report_provenance"]["control_store_ids"] = []
+        ref["post_report_provenance"]["control_store_ids"] = []
+    else:
+        growth["scope"]["authorized_outcomes"]["adlift_campaign"][
+            "candidate_control_store_ids"
+        ] = []
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("bad_value", [[], {}])
+@pytest.mark.parametrize(
+    "target", ["captured_solve_solver_status", "after_solve_result_solver_status"]
+)
+def test_resealed_expansion_unhashable_solver_status_is_blocked_without_crashing(
+    target: str, bad_value: Any
+) -> None:
+    receipt, _, _ = fixtures.run()
+    expansion = receipt["journeys"]["expansion"]
+    if target == "captured_solve_solver_status":
+        expansion["captured"]["solve_solver_status"] = deepcopy(bad_value)
+    else:
+        expansion["after"]["state"]["solve.result.solver_status"] = deepcopy(bad_value)
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False

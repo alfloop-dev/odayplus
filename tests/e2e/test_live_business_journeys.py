@@ -206,7 +206,7 @@ class BusinessWeb:
             "options_by_entity": {"RB-801": ["C-1", "C-2"]},
             "model_version": "sitescore-2026.09",
             "feature_version": "fs-14",
-            "solver_version": "cp-sat-9.10",
+            "solver_version": "netplan-ortools-mip-v1",
             "approvals": [],
             # OFFLINE stand-in; the actual GET computes policy/solve/ack readiness.
             "solve": {
@@ -215,8 +215,24 @@ class BusinessWeb:
                 "problem_hash": "f" * 64,
                 "is_stale": False,
                 "result": {
+                    "solver_status": "optimal",
+                    "infeasible": False,
+                    "solver_version": "netplan-ortools-cp-sat-v2",
                     "modelled_constraint_classes": ["CAPITAL"],
                     "unmodelled_constraint_classes": ["LEASE"],
+                },
+                "execution_metadata": {
+                    "mode": "production_oss",
+                    "model_version": "sitescore-2026.09",
+                    "feature_version": "fs-14",
+                    "engines": {
+                        "authoritative": {
+                            "library": "ortools",
+                            "solver": "CP-SAT",
+                            "contract_version": "netplan-ortools-cp-sat-v2",
+                            "status": "optimal",
+                        }
+                    },
                 },
             },
             "approval_disclosure_readiness": {
@@ -682,14 +698,36 @@ class BusinessWeb:
             if ctx.match.group(1) != self.rebalance["id"]:
                 return Resp(404, {})
             if "expansion" not in self.non_durable:
+                prev_exec_meta = deepcopy(
+                    self.scenario.get("solve", {}).get("execution_metadata", {})
+                )
+                exec_meta: dict[str, Any] = {
+                    "mode": "production_oss",
+                    "model_version": self.scenario["model_version"],
+                    "feature_version": self.scenario["feature_version"],
+                    "engines": {
+                        "authoritative": {
+                            "library": "ortools",
+                            "solver": "CP-SAT",
+                            "contract_version": "netplan-ortools-cp-sat-v2",
+                            "status": "optimal",
+                        }
+                    },
+                }
+                if isinstance(prev_exec_meta, dict) and "lease_admissibility" in prev_exec_meta:
+                    exec_meta["lease_admissibility"] = prev_exec_meta["lease_admissibility"]
                 self.scenario.update({
                     "status": "solved", "selected_candidate_id": None,
                     "solve": {"scenario_id": self.scenario["scenario_id"],
                               "solved_at": NOW, "model_version": self.scenario["model_version"],
                               "problem_hash": self.scenario["solve"]["problem_hash"],
                               "is_stale": False,
-                              "result": {"modelled_constraint_classes": ["CAPITAL"],
-                                         "unmodelled_constraint_classes": ["LEASE"]}},
+                              "result": {"solver_status": "optimal",
+                                         "infeasible": False,
+                                         "solver_version": "netplan-ortools-cp-sat-v2",
+                                         "modelled_constraint_classes": ["CAPITAL"],
+                                         "unmodelled_constraint_classes": ["LEASE"]},
+                              "execution_metadata": exec_meta},
                 })
                 self.scenario["status_history"].append("solved")
                 self.rebalance.update({
@@ -700,13 +738,13 @@ class BusinessWeb:
                         "completedAt": NOW,
                         "modelVersion": self.scenario["model_version"],
                         "featureVersion": self.scenario["feature_version"],
-                        "solverVersion": self.scenario["solver_version"],
+                        "solverVersion": "netplan-ortools-cp-sat-v2",
                     },
                     "netPlanScenarios": [{"id": self.scenario["scenario_id"],
                                           "modelledConstraintClasses": ["CAPITAL"],
                                           "unmodelledConstraintClasses": ["LEASE"],
                                           "solverStatus": "optimal",
-                                          "solverVersion": self.scenario["solver_version"],
+                                          "solverVersion": "netplan-ortools-cp-sat-v2",
                                           "isStale": False,
                                           "isInfeasible": False,
                                           "leaseDataProvenance": None}],
@@ -3277,13 +3315,13 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
             super().__init__()
             actual_solve = repo.get_solve(scenario.scenario_id)
             assert actual_solve is not None
+            self.actual_result = actual_solve.result.to_dict()
+            self.actual_exec_meta = deepcopy(actual_solve.execution_metadata)
             self.modelled_classes = list(actual_solve.result.modelled_constraint_classes)
             self.unmodelled_classes = list(actual_solve.result.unmodelled_constraint_classes)
             self.scenario["solve"]["problem_hash"] = actual_solve.problem_hash
-            self.scenario["solve"]["result"] = {
-                "modelled_constraint_classes": list(self.modelled_classes),
-                "unmodelled_constraint_classes": list(self.unmodelled_classes),
-            }
+            self.scenario["solve"]["result"] = deepcopy(self.actual_result)
+            self.scenario["solve"]["execution_metadata"] = deepcopy(self.actual_exec_meta)
             self.scenario["approval_disclosure_readiness"] = service.inspect_approval_disclosure(scenario.scenario_id)
             assert self.scenario["approval_disclosure_readiness"]["ready"] is True
             self.observed_times: list[str] = []
@@ -3291,16 +3329,20 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
             response = super().request(method, path, **kwargs)
             if method == "POST" and path.endswith("/netplan/solve") and response.status == 200:
-                self.scenario["solve"]["result"] = {
-                    "modelled_constraint_classes": list(self.modelled_classes),
-                    "unmodelled_constraint_classes": list(self.unmodelled_classes),
-                }
-                for row in self.rebalance.get("netPlanScenarios", []):
-                    row["modelledConstraintClasses"] = list(self.modelled_classes)
-                    row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
-                for row in response.payload.get("store", {}).get("netPlanScenarios", []):
-                    row["modelledConstraintClasses"] = list(self.modelled_classes)
-                    row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
+                self.scenario["solve"]["result"] = deepcopy(self.actual_result)
+                self.scenario["solve"]["execution_metadata"] = deepcopy(self.actual_exec_meta)
+                for target_store in (self.rebalance, response.payload.get("store", {})):
+                    if isinstance(target_store.get("netPlanJob"), dict):
+                        target_store["netPlanJob"]["status"] = self.actual_result["solver_status"]
+                        target_store["netPlanJob"]["solverVersion"] = self.actual_result[
+                            "solver_version"
+                        ]
+                    for row in target_store.get("netPlanScenarios", []):
+                        row["solverStatus"] = self.actual_result["solver_status"]
+                        row["solverVersion"] = self.actual_result["solver_version"]
+                        row["isInfeasible"] = self.actual_result["infeasible"]
+                        row["modelledConstraintClasses"] = list(self.modelled_classes)
+                        row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
             if method == "GET" and path == f"/api/v1/netplan/scenarios/{scenario.scenario_id}" and response.status == 200:
                 # Consecutive actual GET producer calls must change checked_at,
                 # not business identity. BFF/auth/solve shell is still OFFLINE.

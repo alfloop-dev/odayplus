@@ -175,6 +175,7 @@ AUDIT_EVENTS_PATH = "/api/v1/audit/events"
 SECURITY_EVENT_TYPE = "security.authorization"
 DURABLE_AUDIT_SOURCES = frozenset({"platform", "durable-readback"})
 NETPLAN_FEASIBLE_SOLVER_STATUSES = frozenset({"optimal", "feasible"})
+NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v2"
 #: Actor slots a journey may use. ``denied`` is always required.
 ACTOR_SLOTS = ("primary", "approver", "marketer", "denied")
 
@@ -693,11 +694,13 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                     "model_version",
                     "feature_version",
                     "source_snapshot_ids",
+                    "treatment_store_ids",
                 ),
                 response_bindings={"campaign_id": "{record.campaign_id}"},
                 capture={
                     "previous_report_id": "report_id",
                     "previous_report_version": "report_version",
+                    "previous_treatment_store_ids": "treatment_store_ids",
                 },
             ),
         ),
@@ -915,13 +918,21 @@ JOURNEYS: tuple[JourneySpec, ...] = (
             "status_history",
             "selected_candidate_id",
             "model_version",
+            "feature_version",
+            "solver_version",
             "solve.scenario_id",
             "solve.model_version",
             "solve.problem_hash",
             "solve.is_stale",
             "solve.solved_at",
+            "solve.result.solver_status",
+            "solve.result.solver_version",
+            "solve.result.infeasible",
             "solve.result.modelled_constraint_classes",
             "solve.result.unmodelled_constraint_classes",
+            "solve.execution_metadata.mode",
+            "solve.execution_metadata.engines.authoritative.contract_version",
+            "solve.execution_metadata.engines.authoritative.status",
             "solve.execution_metadata.lease_admissibility",
             "approval_disclosure_readiness",
             "approvals",
@@ -1240,12 +1251,6 @@ def _nonempty_string_list(value: Any) -> list[str] | None:
     return [item.strip() for item in value]
 
 
-def _string_list(value: Any) -> list[str] | None:
-    if not isinstance(value, list) or not all(_nonempty_str(item) for item in value):
-        return None
-    return [item.strip() for item in value]
-
-
 def _contains_simulated_lease_text(value: str) -> bool:
     cleaned = re.sub(r"\bnon[-_\s]+simulated\b", "", value, flags=re.IGNORECASE)
     return "simulated" in cleaned.strip().lower()
@@ -1362,15 +1367,15 @@ def _extract_adlift_report_provenance(
         errors.append(
             f"{prefix}.treatment_store_ids={report_treatment!r} (expected {expected_treatment!r})"
         )
-    expected_controls = _string_list(authorized_campaign.get("candidate_control_store_ids"))
-    report_controls = _string_list(report.get("control_store_ids"))
+    expected_controls = _nonempty_string_list(authorized_campaign.get("candidate_control_store_ids"))
+    report_controls = _nonempty_string_list(report.get("control_store_ids"))
     if report_controls is None:
         errors.append(
-            f"{prefix}.control_store_ids={report.get('control_store_ids')!r} (expected string list)"
+            f"{prefix}.control_store_ids={report.get('control_store_ids')!r} (expected non-empty string list)"
         )
     elif expected_controls is None or not (set(report_controls) <= set(expected_controls)):
         errors.append(
-            f"{prefix}.control_store_ids={report_controls!r} (expected subset of {expected_controls!r})"
+            f"{prefix}.control_store_ids={report_controls!r} (expected non-empty subset of {expected_controls!r})"
         )
     provenance = {
         "report_id": report_id,
@@ -1449,6 +1454,110 @@ def netplan_disclosure_ready(
         and not find_netplan_simulated_lease_markers(payload)
         and (not proof["requires_acknowledgement"] or _present(proof.get("acknowledgement_id")))
     )
+
+
+def _normalized_netplan_solver_status(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    return normalized if normalized in NETPLAN_FEASIBLE_SOLVER_STATUSES else None
+
+
+def _netplan_solve_result_and_engine_ok(
+    solve_obj: Mapping[str, Any],
+    *,
+    expected_solver_status: Any,
+    expected_solver_version: Any,
+    expected_model_version: Any,
+    expected_feature_version: Any,
+    expected_modelled_classes: Any,
+    expected_unmodelled_classes: Any,
+    expected_execution_mode: Any = None,
+    expected_authoritative_contract_version: Any = None,
+    expected_authoritative_status: Any = None,
+) -> bool:
+    """Validate NetPlan solve.result and authoritative engine metadata consistently."""
+    exp_status = _normalized_netplan_solver_status(expected_solver_status)
+    if exp_status is None or not _nonempty_str(expected_solver_version):
+        return False
+    if not _nonempty_str(expected_model_version) or not _nonempty_str(expected_feature_version):
+        return False
+    if expected_modelled_classes is None or expected_unmodelled_classes is None:
+        return False
+    result = solve_obj.get("result")
+    if not isinstance(result, dict):
+        return False
+    result_status = _normalized_netplan_solver_status(result.get("solver_status"))
+    if result_status != exp_status:
+        return False
+    if result.get("infeasible") is not False:
+        return False
+    result_version = result.get("solver_version")
+    if not _nonempty_str(result_version) or result_version != expected_solver_version:
+        return False
+    if _nonempty_string_list(result.get("modelled_constraint_classes")) != expected_modelled_classes:
+        return False
+    if _nonempty_string_list(result.get("unmodelled_constraint_classes")) != expected_unmodelled_classes:
+        return False
+
+    raw_exec_meta = solve_obj.get("execution_metadata")
+    if raw_exec_meta is not None and not isinstance(raw_exec_meta, dict):
+        return False
+    exec_meta = raw_exec_meta if isinstance(raw_exec_meta, dict) else {}
+    mode = exec_meta.get("mode")
+    has_mode = "mode" in exec_meta and mode is not None
+    if has_mode and not _nonempty_str(mode):
+        return False
+    if expected_execution_mode is not None:
+        if not _nonempty_str(expected_execution_mode) or mode != expected_execution_mode:
+            return False
+    if (
+        exec_meta.get("model_version") is not None
+        and exec_meta.get("model_version") != expected_model_version
+    ):
+        return False
+    if (
+        exec_meta.get("feature_version") is not None
+        and exec_meta.get("feature_version") != expected_feature_version
+    ):
+        return False
+
+    raw_engines = exec_meta.get("engines")
+    has_engines = "engines" in exec_meta and raw_engines is not None
+    require_authoritative = (
+        mode == "production_oss"
+        or has_engines
+        or expected_authoritative_contract_version is not None
+        or expected_authoritative_status is not None
+    )
+    if require_authoritative:
+        if not isinstance(raw_engines, dict):
+            return False
+        auth_engine = raw_engines.get("authoritative")
+        if not isinstance(auth_engine, dict):
+            return False
+        contract_version = auth_engine.get("contract_version")
+        if not _nonempty_str(contract_version) or contract_version != expected_solver_version:
+            return False
+        if mode == "production_oss" and contract_version != NETPLAN_PRODUCTION_SOLVER_VERSION:
+            return False
+        if (
+            expected_authoritative_contract_version is not None
+            and (
+                not _nonempty_str(expected_authoritative_contract_version)
+                or contract_version != expected_authoritative_contract_version
+            )
+        ):
+            return False
+        auth_status = _normalized_netplan_solver_status(auth_engine.get("status"))
+        if auth_status != exp_status:
+            return False
+        if (
+            expected_authoritative_status is not None
+            and _normalized_netplan_solver_status(expected_authoritative_status) != auth_status
+        ):
+            return False
+    return True
 
 
 def governance_outcome(action: str, body: Mapping[str, Any]) -> dict[str, str]:
@@ -1896,7 +2005,7 @@ class JourneyScope:
                     ),
                     "source_snapshot_ids": _nonempty_string_list(adlift_campaign.get("source_snapshot_ids")),
                     "treatment_store_ids": _nonempty_string_list(adlift_campaign.get("treatment_store_ids")),
-                    "candidate_control_store_ids": _string_list(
+                    "candidate_control_store_ids": _nonempty_string_list(
                         adlift_campaign.get("candidate_control_store_ids")
                     ),
                 } if self.journey_id == "growth" else None,
@@ -2206,11 +2315,11 @@ def journey_scope(
                                 "authorized campaign needs non-empty treatment_store_ids scope",
                             )
                         )
-                    if _string_list(campaign.get("candidate_control_store_ids")) is None:
+                    if _nonempty_string_list(campaign.get("candidate_control_store_ids")) is None:
                         blockers.append(
                             (
                                 "scope-authorization",
-                                "authorized campaign needs explicit candidate_control_store_ids list",
+                                "authorized campaign needs non-empty candidate_control_store_ids scope",
                             )
                         )
     if spec.policy is not None:
@@ -2907,6 +3016,24 @@ class JourneyRunner:
             ):
                 return None
             self.result.captured["previous_report_version"] = prev_version
+            authorized_campaign = _as_dict(
+                _as_dict(self.scope.as_receipt().get("authorized_outcomes")).get("adlift_campaign")
+            )
+            auth_treatment = _nonempty_string_list(authorized_campaign.get("treatment_store_ids"))
+            prev_treatment = _nonempty_string_list(
+                self.captured.get("previous_treatment_store_ids")
+            )
+            if not self.result.check(
+                prev_treatment is not None
+                and auth_treatment is not None
+                and prev_treatment == auth_treatment,
+                "read:read_adlift_report:treatment_scope",
+                f"treatment_store_ids={self.captured.get('previous_treatment_store_ids')!r} "
+                f"(expected {auth_treatment!r})",
+                "scope-authorization",
+            ):
+                return None
+            self.result.captured["previous_treatment_store_ids"] = prev_treatment
         if self.spec.journey_id == "governance":
             approval = dig(payload, self.path_of("approvals[id={record.approval_id}]"))
             self.captured["governance_entity_ref"] = _as_dict(approval).get("entityRef") or self.scope.records["approval_id"]
@@ -3297,8 +3424,10 @@ class JourneyRunner:
                 proj_row = _as_dict(
                     dig(payload, self.path_of("store.netPlanScenarios[id={record.scenario_id}]"))
                 )
-                job_status = str(job_obj.get("status") or "").strip().lower()
-                row_solver_status = str(proj_row.get("solverStatus") or "").strip().lower()
+                job_status = _normalized_netplan_solver_status(job_obj.get("status"))
+                row_solver_status = _normalized_netplan_solver_status(proj_row.get("solverStatus"))
+                job_solver_version = job_obj.get("solverVersion")
+                row_solver_version = proj_row.get("solverVersion")
                 proj_modelled = _nonempty_string_list(proj_row.get("modelledConstraintClasses"))
                 proj_unmodelled = _nonempty_string_list(proj_row.get("unmodelledConstraintClasses"))
                 proj_problems: list[str] = []
@@ -3306,7 +3435,7 @@ class JourneyRunner:
                     proj_problems.append(
                         f"store.status={dig(payload, 'store.status')!r} (expected 'netplanreview')"
                     )
-                if job_status not in NETPLAN_FEASIBLE_SOLVER_STATUSES:
+                if job_status is None:
                     proj_problems.append(f"store.netPlanJob.status={job_obj.get('status')!r}")
                 if job_obj.get("modelVersion") != self.captured.get("scenario_model_version"):
                     proj_problems.append(
@@ -3316,21 +3445,21 @@ class JourneyRunner:
                     proj_problems.append(
                         f"store.netPlanJob.featureVersion={job_obj.get('featureVersion')!r}"
                     )
-                if job_obj.get("solverVersion") != self.captured.get("scenario_solver_version"):
+                if not _nonempty_str(job_solver_version):
                     proj_problems.append(
-                        f"store.netPlanJob.solverVersion={job_obj.get('solverVersion')!r}"
+                        f"store.netPlanJob.solverVersion={job_solver_version!r}"
                     )
                 if proj_row.get("isStale") is not False:
                     proj_problems.append(f"isStale={proj_row.get('isStale')!r}")
                 if proj_row.get("isInfeasible") is not False:
                     proj_problems.append(f"isInfeasible={proj_row.get('isInfeasible')!r}")
-                if row_solver_status not in NETPLAN_FEASIBLE_SOLVER_STATUSES or row_solver_status != job_status:
+                if row_solver_status is None or row_solver_status != job_status:
                     proj_problems.append(
                         f"solverStatus={proj_row.get('solverStatus')!r} (job={job_status!r})"
                     )
-                if proj_row.get("solverVersion") != self.captured.get("scenario_solver_version"):
+                if not _nonempty_str(row_solver_version) or row_solver_version != job_solver_version:
                     proj_problems.append(
-                        f"row.solverVersion={proj_row.get('solverVersion')!r}"
+                        f"row.solverVersion={row_solver_version!r} (job={job_solver_version!r})"
                     )
                 if proj_modelled is None or self.scope.records.get("modelled_class") not in proj_modelled:
                     proj_problems.append(
@@ -3351,7 +3480,7 @@ class JourneyRunner:
                     "solve_solver_status": job_status,
                     "solve_model_version": job_obj.get("modelVersion"),
                     "solve_feature_version": job_obj.get("featureVersion"),
-                    "solve_solver_version": job_obj.get("solverVersion"),
+                    "solve_solver_version": job_solver_version,
                     "solve_is_stale": False,
                     "solve_is_infeasible": False,
                     "solve_modelled_classes": proj_modelled,
@@ -3388,10 +3517,15 @@ class JourneyRunner:
                     and dig(canonical.payload, "solve.model_version") == self.captured.get("scenario_model_version")
                     and canonical.payload.get("feature_version") == self.captured.get("scenario_feature_version")
                     and canonical.payload.get("solver_version") == self.captured.get("scenario_solver_version")
-                    and _nonempty_string_list(dig(canonical.payload, "solve.result.modelled_constraint_classes"))
-                    == self.captured.get("solve_modelled_classes")
-                    and _nonempty_string_list(dig(canonical.payload, "solve.result.unmodelled_constraint_classes"))
-                    == self.captured.get("solve_unmodelled_classes")
+                    and _netplan_solve_result_and_engine_ok(
+                        _as_dict(canonical.payload.get("solve")),
+                        expected_solver_status=self.captured.get("solve_solver_status"),
+                        expected_solver_version=self.captured.get("solve_solver_version"),
+                        expected_model_version=self.captured.get("scenario_model_version"),
+                        expected_feature_version=self.captured.get("scenario_feature_version"),
+                        expected_modelled_classes=self.captured.get("solve_modelled_classes"),
+                        expected_unmodelled_classes=self.captured.get("solve_unmodelled_classes"),
+                    )
                     and _nonempty_str(completed_at)
                     and completed_at != self.captured.get("previous_solve_completed_at")
                     and dig(canonical.payload, "solve.solved_at") == completed_at,
@@ -3399,6 +3533,21 @@ class JourneyRunner:
                     "disclosure",
                 ):
                     return False
+                exec_meta = _as_dict(dig(canonical.payload, "solve.execution_metadata"))
+                auth_engine = _as_dict(_as_dict(exec_meta.get("engines")).get("authoritative"))
+                exec_capture: dict[str, Any] = {}
+                if _nonempty_str(exec_meta.get("mode")):
+                    exec_capture["solve_execution_mode"] = exec_meta["mode"]
+                if _nonempty_str(auth_engine.get("contract_version")):
+                    exec_capture["solve_authoritative_contract_version"] = auth_engine[
+                        "contract_version"
+                    ]
+                auth_status = _normalized_netplan_solver_status(auth_engine.get("status"))
+                if auth_status is not None:
+                    exec_capture["solve_authoritative_status"] = auth_status
+                if exec_capture:
+                    self.captured.update(exec_capture)
+                    self.result.captured.update(exec_capture)
                 if not self.result.check(
                     netplan_disclosure_ready(
                         _as_dict(canonical.payload),
@@ -3428,16 +3577,33 @@ class JourneyRunner:
                     "data-binding",
                 ):
                     return False
-                if isinstance(payload.get("solve"), dict) and (
-                    _nonempty_string_list(dig(payload, "solve.result.modelled_constraint_classes"))
-                    != self.captured.get("solve_modelled_classes")
-                    or _nonempty_string_list(dig(payload, "solve.result.unmodelled_constraint_classes"))
-                    != self.captured.get("solve_unmodelled_classes")
+                if (
+                    ("feature_version" in payload and payload.get("feature_version") != self.captured.get("scenario_feature_version"))
+                    or ("solver_version" in payload and payload.get("solver_version") != self.captured.get("scenario_solver_version"))
+                    or (
+                        isinstance(payload.get("solve"), dict)
+                        and not _netplan_solve_result_and_engine_ok(
+                            payload["solve"],
+                            expected_solver_status=self.captured.get("solve_solver_status"),
+                            expected_solver_version=self.captured.get("solve_solver_version"),
+                            expected_model_version=self.captured.get("scenario_model_version"),
+                            expected_feature_version=self.captured.get("scenario_feature_version"),
+                            expected_modelled_classes=self.captured.get("solve_modelled_classes"),
+                            expected_unmodelled_classes=self.captured.get("solve_unmodelled_classes"),
+                            expected_execution_mode=self.captured.get("solve_execution_mode"),
+                            expected_authoritative_contract_version=self.captured.get(
+                                "solve_authoritative_contract_version"
+                            ),
+                            expected_authoritative_status=self.captured.get(
+                                "solve_authoritative_status"
+                            ),
+                        )
+                    )
                 ):
                     self.result.check(
                         False,
                         "write:submit:fresh_projection",
-                        "submit response solve disclosure classes do not match canonical solve",
+                        "submit response solve result, versions or disclosure classes do not match canonical solve",
                         "disclosure",
                     )
                     return False
@@ -3469,10 +3635,22 @@ class JourneyRunner:
                     and dig(submitted.payload, "solve.model_version") == self.captured.get("scenario_model_version")
                     and submitted.payload.get("feature_version") == self.captured.get("scenario_feature_version")
                     and submitted.payload.get("solver_version") == self.captured.get("scenario_solver_version")
-                    and _nonempty_string_list(dig(submitted.payload, "solve.result.modelled_constraint_classes"))
-                    == self.captured.get("solve_modelled_classes")
-                    and _nonempty_string_list(dig(submitted.payload, "solve.result.unmodelled_constraint_classes"))
-                    == self.captured.get("solve_unmodelled_classes")
+                    and _netplan_solve_result_and_engine_ok(
+                        _as_dict(submitted.payload.get("solve")),
+                        expected_solver_status=self.captured.get("solve_solver_status"),
+                        expected_solver_version=self.captured.get("solve_solver_version"),
+                        expected_model_version=self.captured.get("scenario_model_version"),
+                        expected_feature_version=self.captured.get("scenario_feature_version"),
+                        expected_modelled_classes=self.captured.get("solve_modelled_classes"),
+                        expected_unmodelled_classes=self.captured.get("solve_unmodelled_classes"),
+                        expected_execution_mode=self.captured.get("solve_execution_mode"),
+                        expected_authoritative_contract_version=self.captured.get(
+                            "solve_authoritative_contract_version"
+                        ),
+                        expected_authoritative_status=self.captured.get(
+                            "solve_authoritative_status"
+                        ),
+                    )
                     and _nonempty_str(completed_at)
                     and dig(submitted.payload, "solve.solved_at") == completed_at
                     and netplan_disclosure_ready(
@@ -3843,10 +4021,22 @@ class JourneyRunner:
                 and dig(payload, "solve.model_version") == self.captured.get("scenario_model_version")
                 and payload.get("feature_version") == self.captured.get("scenario_feature_version")
                 and payload.get("solver_version") == self.captured.get("scenario_solver_version")
-                and _nonempty_string_list(dig(payload, "solve.result.modelled_constraint_classes"))
-                == self.captured.get("solve_modelled_classes")
-                and _nonempty_string_list(dig(payload, "solve.result.unmodelled_constraint_classes"))
-                == self.captured.get("solve_unmodelled_classes")
+                and _netplan_solve_result_and_engine_ok(
+                    _as_dict(payload.get("solve")),
+                    expected_solver_status=self.captured.get("solve_solver_status"),
+                    expected_solver_version=self.captured.get("solve_solver_version"),
+                    expected_model_version=self.captured.get("scenario_model_version"),
+                    expected_feature_version=self.captured.get("scenario_feature_version"),
+                    expected_modelled_classes=self.captured.get("solve_modelled_classes"),
+                    expected_unmodelled_classes=self.captured.get("solve_unmodelled_classes"),
+                    expected_execution_mode=self.captured.get("solve_execution_mode"),
+                    expected_authoritative_contract_version=self.captured.get(
+                        "solve_authoritative_contract_version"
+                    ),
+                    expected_authoritative_status=self.captured.get(
+                        "solve_authoritative_status"
+                    ),
+                )
                 and netplan_disclosure_ready(
                     payload,
                     self.scope.records,
@@ -5412,6 +5602,43 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     },
                 },
             }
+            post_exec_meta: dict[str, Any] = {
+                "lease_admissibility": post_state.get(
+                    "solve.execution_metadata.lease_admissibility"
+                ),
+            }
+            if post_state.get("solve.execution_metadata.mode") is not None:
+                post_exec_meta["mode"] = post_state.get("solve.execution_metadata.mode")
+            if (
+                post_state.get("solve.execution_metadata.engines.authoritative.contract_version")
+                is not None
+                or post_state.get("solve.execution_metadata.engines.authoritative.status")
+                is not None
+            ):
+                post_exec_meta["engines"] = {
+                    "authoritative": {
+                        "contract_version": post_state.get(
+                            "solve.execution_metadata.engines.authoritative.contract_version"
+                        ),
+                        "status": post_state.get(
+                            "solve.execution_metadata.engines.authoritative.status"
+                        ),
+                    }
+                }
+            post_solve = {
+                "result": {
+                    "solver_status": post_state.get("solve.result.solver_status"),
+                    "solver_version": post_state.get("solve.result.solver_version"),
+                    "infeasible": post_state.get("solve.result.infeasible"),
+                    "modelled_constraint_classes": post_state.get(
+                        "solve.result.modelled_constraint_classes"
+                    ),
+                    "unmodelled_constraint_classes": post_state.get(
+                        "solve.result.unmodelled_constraint_classes"
+                    ),
+                },
+                "execution_metadata": post_exec_meta,
+            }
             post_payload = {
                 "selected_candidate_id": post_state.get("selected_candidate_id"),
                 "model_version": post_state.get("model_version"),
@@ -5421,11 +5648,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "model_version": post_state.get("solve.model_version"),
                     "problem_hash": post_state.get("solve.problem_hash"),
                     "is_stale": post_state.get("solve.is_stale"),
-                    "execution_metadata": {
-                        "lease_admissibility": post_state.get(
-                            "solve.execution_metadata.lease_admissibility"
-                        )
-                    },
+                    **post_solve,
                 },
             }
             solved_at = captures.get("solve_completed_at")
@@ -5448,18 +5671,50 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     scope.get("tenant_id"),
                     require_selected_candidate=True,
                 )
-                and captures.get("solve_solver_status") in NETPLAN_FEASIBLE_SOLVER_STATUSES
+                and isinstance(captures.get("solve_solver_status"), str)
+                and captures["solve_solver_status"] in NETPLAN_FEASIBLE_SOLVER_STATUSES
                 and captures.get("solve_is_stale") is False
                 and captures.get("solve_is_infeasible") is False
                 and _nonempty_str(captures.get("scenario_model_version"))
                 and _nonempty_str(captures.get("scenario_feature_version"))
                 and _nonempty_str(captures.get("scenario_solver_version"))
+                and _nonempty_str(captures.get("solve_solver_version"))
+                and (
+                    "solve_execution_mode" not in captures
+                    or _nonempty_str(captures.get("solve_execution_mode"))
+                )
+                and (
+                    "solve_authoritative_contract_version" not in captures
+                    or _nonempty_str(captures.get("solve_authoritative_contract_version"))
+                )
+                and (
+                    "solve_authoritative_status" not in captures
+                    or (
+                        isinstance(captures.get("solve_authoritative_status"), str)
+                        and captures["solve_authoritative_status"] in NETPLAN_FEASIBLE_SOLVER_STATUSES
+                    )
+                )
                 and captures.get("solve_model_version") == captures.get("scenario_model_version")
                 and captures.get("solve_feature_version") == captures.get("scenario_feature_version")
-                and captures.get("solve_solver_version") == captures.get("scenario_solver_version")
                 and pre_state.get("model_version") == post_state.get("model_version") == captures.get("scenario_model_version")
+                and pre_state.get("feature_version") == post_state.get("feature_version") == captures.get("scenario_feature_version")
+                and pre_state.get("solver_version") == post_state.get("solver_version") == captures.get("scenario_solver_version")
                 and pre_state.get("solve.model_version") == post_state.get("solve.model_version") == captures.get("scenario_model_version")
                 and pre_state.get("solve.scenario_id") == post_state.get("solve.scenario_id") == records.get("scenario_id")
+                and _netplan_solve_result_and_engine_ok(
+                    post_solve,
+                    expected_solver_status=captures.get("solve_solver_status"),
+                    expected_solver_version=captures.get("solve_solver_version"),
+                    expected_model_version=captures.get("scenario_model_version"),
+                    expected_feature_version=captures.get("scenario_feature_version"),
+                    expected_modelled_classes=cap_modelled,
+                    expected_unmodelled_classes=cap_unmodelled,
+                    expected_execution_mode=captures.get("solve_execution_mode"),
+                    expected_authoritative_contract_version=captures.get(
+                        "solve_authoritative_contract_version"
+                    ),
+                    expected_authoritative_status=captures.get("solve_authoritative_status"),
+                )
                 and _nonempty_str(solved_at)
                 and post_state.get("solve.solved_at") == solved_at
                 and post_state.get("solve.solved_at") != pre_state.get("solve.solved_at")
@@ -5561,12 +5816,17 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             else None
         )
         auth_controls = (
-            _string_list(authorized_campaign.get("candidate_control_store_ids"))
+            _nonempty_string_list(authorized_campaign.get("candidate_control_store_ids"))
             if spec.journey_id == "growth"
             else None
         )
         expected_prev_version = (
             captures.get("previous_report_version") if spec.journey_id == "growth" else None
+        )
+        prev_treatment = (
+            _nonempty_string_list(captures.get("previous_treatment_store_ids"))
+            if spec.journey_id == "growth"
+            else None
         )
         growth_scope_ok = spec.journey_id != "growth" or (
             authorized_campaign.get("campaign_id") == records.get("campaign_id")
@@ -5575,6 +5835,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _nonempty_str(authorized_campaign.get("declared_data_version"))
             and auth_snapshots is not None
             and auth_treatment is not None
+            and prev_treatment is not None
+            and prev_treatment == auth_treatment
             and auth_controls is not None
             and type(expected_prev_version) is int
             and expected_prev_version >= 1
@@ -5584,7 +5846,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 return True
             ref_snapshots = _nonempty_string_list(ref.get("source_snapshot_ids"))
             ref_treatment = _nonempty_string_list(ref.get("treatment_store_ids"))
-            ref_controls = _string_list(ref.get("control_store_ids"))
+            ref_controls = _nonempty_string_list(ref.get("control_store_ids"))
             job_prov = _as_dict(ref.get("job_report_provenance"))
             job_prov_snapshots = _nonempty_string_list(job_prov.get("source_snapshot_ids"))
             has_post_fields = any(
@@ -5845,9 +6107,17 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             required_checks.extend(
                 ["job:terminal_succeeded", "job:business_result", "job:durable_result"]
             )
+        if spec.journey_id == "growth":
+            required_checks.extend(
+                [
+                    "read:read_adlift_report:version",
+                    "read:read_adlift_report:treatment_scope",
+                ]
+            )
         if spec.journey_id == "expansion":
             required_checks.extend(
                 [
+                    "write:solve:projection_validity",
                     "readback:solve_readback:record_binding",
                     "readback:solve_readback:scope_binding",
                     "readback:solve_readback:tenant_binding",
