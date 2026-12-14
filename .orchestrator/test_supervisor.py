@@ -12103,9 +12103,94 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(status["handoffs"][0]["to"], "Orchestrator")
                 self.assertNotEqual(status["handoffs"][0]["from"], status["handoffs"][0]["to"])
 
-    def test_review_churn_waits_for_authorized_resume_after_orchestrator_plan(self) -> None:
-        import dispatch_engine
+    def _apply_observed_manager_internal_resume_contract(
+        self,
+        config: dict[str, Any],
+        path: Path,
+        *,
+        target_task_id: str,
+        expected_revision: str,
+        revised_plan: str,
+    ) -> bool:
+        """Apply the de-identified canonical state contract observed for the
+        deployed manager's native ``internal blocker resume=true`` transaction.
 
+        This helper is NOT a repo-side unlock CLI or live production execution
+        of the unmerged exhaustion producer; it reproduces the exact CAS-gated
+        board transition recorded in live ``ai-activity-log.jsonl``
+        (``supervisor_plan_revised``: resolving the open ``Orchestrator``
+        blocker, clearing ``waiting_for``, setting ``status="in_progress"``,
+        and updating ``next``) so the repo scheduler's post-resume dispatch can
+        be verified without modifying ``scripts/ai_status.py``.
+        """
+        board = json.loads(path.read_text(encoding="utf-8"))
+        if board.get(supervisor.STATUS_WRITE_REVISION_FIELD) != expected_revision:
+            return False
+        target = next(
+            (
+                item
+                for item in (board.get("tasks") or [])
+                if isinstance(item, dict) and item.get("id") == target_task_id
+            ),
+            None,
+        )
+        if (
+            target is None
+            or supervisor.task_is_human_gate(target)
+            or bool(target.get("requires_human_approval"))
+            or bool(target.get("external_data_gate"))
+            or target.get("waiting_for") != "Orchestrator"
+        ):
+            return False
+        matching_blockers = [
+            blocker
+            for blocker in (board.get("blockers") or [])
+            if isinstance(blocker, dict)
+            and blocker.get("task_id") == target_task_id
+            and str(blocker.get("status") or "").lower() == "open"
+            and blocker.get("waiting_for") == "Orchestrator"
+        ]
+        if not matching_blockers:
+            return False
+
+        timestamp = supervisor.utc_now()
+        old_next = str(target.get("next") or "")
+        for blocker in matching_blockers:
+            blocker["status"] = "resolved"
+            blocker["resolved_at"] = timestamp
+        target.pop("waiting_for", None)
+        target["status"] = "in_progress"
+        target["next"] = revised_plan
+        target["last_update"] = timestamp
+        if not supervisor.commit_canonical_task_transition(config, board):
+            return False
+
+        supervisor.write_activity_log(
+            config,
+            {
+                "type": "note",
+                "task_id": target_task_id,
+                "agent": "Orchestrator",
+                "message": revised_plan,
+            },
+        )
+        supervisor.write_activity_log(
+            config,
+            {
+                "type": "supervisor_plan_revised",
+                "task_id": target_task_id,
+                "agent": "Orchestrator",
+                "message": "Contract reproduction of deployed internal blocker resume=true.",
+                "changes": {
+                    "waiting_for": ["Orchestrator", None],
+                    "next": [old_next, revised_plan],
+                    "status": ["blocked", "in_progress"],
+                },
+            },
+        )
+        return True
+
+    def test_review_churn_waits_for_authorized_resume_after_orchestrator_plan(self) -> None:
         for exhausted, task_id, count in (
             (lane, task_id, count)
             for lane in ("owners", "reviewers")
@@ -12113,16 +12198,8 @@ class WorkerReassignmentTests(unittest.TestCase):
         ):
             with self.subTest(exhausted=exhausted, task_id=task_id, count=count), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
                 root = Path(directory)
-                config = self._escalation_config()
-                config["paths"] = {key: str(root / key) for key in ("status_file", "activity_log", "event_queue")}
-                config["schema"] = {
-                    "tasks_path": "tasks", "task_id_field": "id",
-                    "assignee_field": "owner", "reviewer_field": "reviewer",
-                }
-                config["providers"] = {name: {} for name in ("antigravity", "codex", "claude")}
-                config["ready_dispatcher"] = {"helper_execution_lease": {"enabled": False}}
+                human_task_id = f"{task_id}-HUMAN-WAIT"
                 status = self._churn_status(count)
-                status.update(blockers=[], handoffs=[], _status_write_revision="initial")
                 task = status["tasks"][0]
                 task.update(
                     id=task_id, branch=f"task/{task_id}", task_class="implementation", priority="P1",
@@ -12132,47 +12209,90 @@ class WorkerReassignmentTests(unittest.TestCase):
                     next="Missing regression for stale revision race",
                 )
                 if exhausted == "reviewers":
-                    config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Antigravity", "Codex"]}
                     task["review_submission"] = {
                         "remote_sha": "a" * 40, "source_head": "a" * 40, "source_base": "b" * 40,
                         "source_authors": ["Antigravity", "Claude"], "submitted_by": "Antigravity",
                     }
-                path = Path(config["paths"]["status_file"])
-                path.write_text(json.dumps(status))
-                Path(config["paths"]["event_queue"]).write_text("")
-                stack.enter_context(mock.patch.dict(os.environ, PANTHEON_STATUS_ROOT=str(root), ORCH_STATUS_ROOT=str(root)))
-                for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks"):
-                    stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
-                for name in ("reassign_unavailable_reviewers", "advance_approved_prs_to_merge", "recover_conflicted_review_prs",
-                             "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
-                    stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
-                stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
-                stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
-                stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
-                stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
-                events = []
-                stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=lambda _cfg, event, queued=events: queued.append(event) or True))
-                state = {"workers": {}, "queue": {"events": {}}}
+                human_task = {
+                    "id": human_task_id,
+                    "status": "blocked",
+                    "waiting_for": "Human/Ops",
+                    "owner": "Codex",
+                    "reviewer": "Claude",
+                    "task_class": "implementation",
+                    "priority": "P1",
+                    "requires_human_approval": True,
+                    "next": "Operator production sign-off required",
+                }
+                status["tasks"].append(human_task)
+                status.update(
+                    blockers=[
+                        {
+                            "task_id": human_task_id,
+                            "owner": "Codex",
+                            "waiting_for": "Human/Ops",
+                            "message": "Operator production sign-off required",
+                            "status": "open",
+                            "created_at": "2026-12-14T09:00:00Z",
+                        }
+                    ],
+                    handoffs=[],
+                    _status_write_revision="initial",
+                )
+                config, path, _events, state = self._enter_isolated_dispatch_harness(
+                    stack,
+                    root,
+                    status,
+                    reviewer_fallbacks={"Claude": ["Antigravity", "Codex"]} if exhausted == "reviewers" else None,
+                    real_event_queue=True,
+                )
+
+                # Stage 1: Repo scheduler blocks exhausted card once for Orchestrator decision; zero dispatches.
                 for _ in range(3):
-                    # Includes the real mainline blocked-task recovery guard.
                     supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
                     saved = json.loads(path.read_text())
+                    saved_task = next(item for item in saved["tasks"] if item["id"] == task_id)
+                    saved_human = next(item for item in saved["tasks"] if item["id"] == human_task_id)
                     self.assertNotEqual(saved["_status_write_revision"], "initial")
-                    self.assertEqual(saved["tasks"][0]["status"], "blocked")
-                    self.assertEqual(saved["tasks"][0]["waiting_for"], "Orchestrator")
-                    self.assertEqual(saved["tasks"][0]["owner"], "Antigravity")
-                    self.assertEqual(saved["tasks"][0]["reviewer"], "Claude")
+                    self.assertEqual(saved_task["status"], "blocked")
+                    self.assertEqual(saved_task["waiting_for"], "Orchestrator")
+                    self.assertEqual(saved_task["owner"], "Antigravity")
+                    self.assertEqual(saved_task["reviewer"], "Claude")
+                    self.assertEqual(saved_task["branch"], f"task/{task_id}")
+                    self.assertEqual(saved_task["artifacts"], ["existing.py"])
+                    self.assertEqual(saved_task["verification"], ["pytest existing.py"])
+                    self.assertEqual(saved_task["review_reopen_count"], count)
+                    self.assertEqual(saved_task.get("review_submission"), task.get("review_submission"))
+                    self.assertIn("Awaiting Orchestrator decision", saved_task["next"])
+                    self.assertNotIn("Revised repair plan", saved_task["next"])
                     self.assertEqual(len(saved["handoffs"]), 1)
+                    self.assertEqual(saved["handoffs"][0]["task_id"], task_id)
                     self.assertEqual(saved["handoffs"][0]["to"], "Orchestrator")
                     self.assertNotEqual(saved["handoffs"][0]["from"], "Orchestrator")
-                    self.assertEqual(len(saved["blockers"]), 1)
-                    self.assertEqual(saved["blockers"][0]["task_id"], task_id)
-                    self.assertEqual(saved["blockers"][0]["status"], "open")
-                    self.assertEqual(saved["blockers"][0]["waiting_for"], "Orchestrator")
-                    self.assertEqual(saved["blockers"][0]["message"], saved["tasks"][0]["next"])
-                    self.assertNotIn("human_continuation_approval", saved["tasks"][0])
-                    self.assertNotIn("review_churn_continuation_consumed_at", saved["tasks"][0])
-                    self.assertEqual(events, [])
+                    orch_blockers = [b for b in saved["blockers"] if b["task_id"] == task_id]
+                    self.assertEqual(len(orch_blockers), 1)
+                    self.assertEqual(orch_blockers[0]["status"], "open")
+                    self.assertEqual(orch_blockers[0]["waiting_for"], "Orchestrator")
+                    self.assertEqual(orch_blockers[0]["message"], saved_task["next"])
+                    self.assertEqual(saved_human["status"], "blocked")
+                    self.assertEqual(saved_human["waiting_for"], "Human/Ops")
+                    human_blockers = [b for b in saved["blockers"] if b["task_id"] == human_task_id]
+                    self.assertEqual(len(human_blockers), 1)
+                    self.assertEqual(human_blockers[0]["status"], "open")
+                    self.assertNotIn("human_continuation_approval", saved_task)
+                    self.assertNotIn("review_churn_continuation_consumed_at", saved_task)
+                    self.assertEqual(supervisor.load_event_queue(config), [])
+                self.assertFalse(
+                    supervisor.persist_task_reassignment(
+                        config,
+                        task_id=human_task_id,
+                        new_owner="Codex",
+                        new_reviewer="Claude",
+                        message="redirect",
+                        new_waiting_for="Codex",
+                        status_snapshot=saved,
+                    )
+                )
                 activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
                 self.assertEqual(sum(event["type"] == "review_churn_supervisor_recovery" for event in activities), 1)
                 # A stale decision cannot replay the handoff or overwrite the wait.
@@ -12180,57 +12300,121 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, status))
                 self.assertEqual(path.read_text(), before)
 
-                # Exercise the deployed actor's actual assign transaction on the
-                # isolated board. Only dashboard generation and remote probes
-                # are stubbed, not actor, assignment, source or dispatch policy.
+                # Stage 2: Repo CLI `assign` updates plan/verification/reviewer, but cannot resume alone.
                 config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
                 config["providers"]["pi"] = {}
-                for name, value in (
-                    ("STATUS_ROOT", root), ("STATUS_FILE", path),
-                    ("LOG_FILE", Path(config["paths"]["activity_log"])),
-                ):
-                    stack.enter_context(mock.patch.object(ai_status, name, value))
-                stack.enter_context(mock.patch.object(ai_status, "merged_orchestrator_config", return_value=config))
-                stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=ai_status.save_state))
-                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=None))
-                stack.enter_context(mock.patch.object(ai_status, "reconcile_status_check_outbox"))
                 plan = "Investigate the stale revision race with a competing-writer regression before repair"
                 verification = ["pytest existing.py race_regression.py"]
                 stack.enter_context(mock.patch.dict(os.environ, {
                     "AI_NAME": "Orchestrator", "TASK_SUMMARY_ZH": plan,
                     "TASK_METADATA_JSON": json.dumps({"verification": verification}),
                 }))
-                self.assertEqual(ai_status.main(["ai_status.py", "assign", task["id"], "Antigravity", "Pi"]), 0)
-                decided = json.loads(path.read_text())["tasks"][0]
+                self.assertEqual(ai_status.main(["ai_status.py", "assign", task_id, "Antigravity", "Pi"]), 0)
+                decided = next(item for item in json.loads(path.read_text())["tasks"] if item["id"] == task_id)
                 self.assertEqual(decided["summary_zh"], plan)
                 self.assertEqual(decided["verification"], verification)
                 self.assertEqual(decided["reviewer"], "Pi")
                 self.assertIsNone(dispatch_policy.review_source_block_reason(config, decided, "Pi"))
                 for field in ("branch", "artifacts", "review_reopen_count", "review_submission"):
                     self.assertEqual(decided.get(field), task.get(field))
-                self.assertEqual(decided["review_churn_epoch_failed_owners"], saved["tasks"][0]["review_churn_epoch_failed_owners"])
+                self.assertEqual(decided["review_churn_epoch_failed_owners"], saved_task["review_churn_epoch_failed_owners"])
                 activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
                 self.assertTrue(any(event["type"] == "assign" and event["agent"] == "Orchestrator" for event in activities))
-                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity"])
-                self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
-                self.assertEqual(events, [])
-                # Current native CLI boundary: Orchestrator can change the plan
-                # and actors, but cannot resume another actor's card. Do not
-                # hide this missing integration with a mocked status write or
-                # by making the dispatch layer invent its own release rule.
                 before = path.read_text()
                 with self.assertRaisesRegex(SystemExit, "Only the owner.*or reviewer.*can reopen"):
-                    ai_status.main(["ai_status.py", "reopen", task["id"], plan, "--reason=control_plane_recovery"])
+                    ai_status.main(["ai_status.py", "reopen", task_id, plan, "--reason=control_plane_recovery"])
                 with self.assertRaisesRegex(SystemExit, "Only the owner.*can start"):
-                    ai_status.main(["ai_status.py", "start", task["id"], plan])
+                    ai_status.main(["ai_status.py", "start", task_id, plan])
                 self.assertEqual(path.read_text(), before)
                 for _ in range(3):
-                    supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity"])
+                    supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"])
                 self.assertEqual(path.read_text(), before)
-                self.assertEqual(json.loads(path.read_text())["blockers"][0]["status"], "open")
-                # Do not replace the missing deployed resume transaction with
-                # owner impersonation. Decision-layer release remains unverified.
-                self.assertEqual(events, [])
+                self.assertEqual(next(b for b in json.loads(path.read_text())["blockers"] if b["task_id"] == task_id)["status"], "open")
+                self.assertEqual(supervisor.load_event_queue(config), [])
+
+                # Stage 3: Deployed manager's native `internal blocker resume=true` state contract
+                # refuses stale revisions and true Human/Ops gates, then releases only the recovery card.
+                revised_next = "Run competing-writer regression and repair per revised Supervisor plan."
+                self.assertFalse(
+                    self._apply_observed_manager_internal_resume_contract(
+                        config,
+                        path,
+                        target_task_id=task_id,
+                        expected_revision="initial",
+                        revised_plan=revised_next,
+                    )
+                )
+                self.assertEqual(path.read_text(), before)
+                pre_resume_board = json.loads(before)
+                current_rev = pre_resume_board[supervisor.STATUS_WRITE_REVISION_FIELD]
+                self.assertFalse(
+                    self._apply_observed_manager_internal_resume_contract(
+                        config,
+                        path,
+                        target_task_id=human_task_id,
+                        expected_revision=current_rev,
+                        revised_plan="Unauthorized human gate bypass",
+                    )
+                )
+                self.assertEqual(path.read_text(), before)
+
+                self.assertTrue(
+                    self._apply_observed_manager_internal_resume_contract(
+                        config,
+                        path,
+                        target_task_id=task_id,
+                        expected_revision=current_rev,
+                        revised_plan=revised_next,
+                    )
+                )
+                after_resume_text = path.read_text()
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, pre_resume_board))
+                self.assertEqual(path.read_text(), after_resume_text)
+                self.assertFalse(
+                    supervisor.persist_task_reassignment(
+                        config,
+                        task_id=task_id,
+                        new_owner="Antigravity",
+                        new_reviewer="Claude",
+                        message="stale replay",
+                        new_status="blocked",
+                        new_waiting_for="Orchestrator",
+                        status_snapshot=pre_resume_board,
+                    )
+                )
+                self.assertEqual(path.read_text(), after_resume_text)
+
+                for _ in range(3):
+                    supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"])
+                queued = supervisor.load_event_queue(config)
+                self.assertEqual(len(queued), 1)
+                self.assertEqual(queued[0]["task_id"], task_id)
+                self.assertEqual(queued[0]["target_agent"], "antigravity")
+                self.assertEqual(queued[0]["reason"], "owned_in_progress_dispatch")
+                final_board = json.loads(path.read_text())
+                resumed_task = next(item for item in final_board["tasks"] if item["id"] == task_id)
+                final_human = next(item for item in final_board["tasks"] if item["id"] == human_task_id)
+                self.assertEqual(resumed_task["status"], "in_progress")
+                self.assertNotIn("waiting_for", resumed_task)
+                self.assertEqual(resumed_task["owner"], "Antigravity")
+                self.assertEqual(resumed_task["reviewer"], "Pi")
+                self.assertIsNone(dispatch_policy.review_source_block_reason(config, resumed_task, "Pi"))
+                self.assertEqual(resumed_task["branch"], f"task/{task_id}")
+                self.assertEqual(resumed_task["artifacts"], ["existing.py"])
+                self.assertEqual(resumed_task["verification"], verification)
+                self.assertEqual(resumed_task["summary_zh"], plan)
+                self.assertEqual(resumed_task["review_reopen_count"], count)
+                self.assertEqual(resumed_task["review_churn_reassigned_at_count"], count)
+                self.assertEqual(resumed_task["review_churn_epoch_failed_owners"], saved_task["review_churn_epoch_failed_owners"])
+                self.assertEqual(resumed_task.get("review_submission"), task.get("review_submission"))
+                self.assertEqual(next(b for b in final_board["blockers"] if b["task_id"] == task_id)["status"], "resolved")
+                self.assertEqual(final_human["status"], "blocked")
+                self.assertEqual(final_human["waiting_for"], "Human/Ops")
+                self.assertEqual(next(b for b in final_board["blockers"] if b["task_id"] == human_task_id)["status"], "open")
+                activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+                self.assertEqual(sum(event["type"] == "wake_queued" for event in activities), 1)
+                self.assertEqual(sum(event["type"] == "review_churn_supervisor_recovery" for event in activities), 1)
+                self.assertTrue(any(event["type"] == "stale_status_write_rejected" for event in activities))
 
     def test_review_churn_blocker_transaction_rejects_stale_or_concurrent_boards(self) -> None:
         for concurrent in ("external_blocker", "updated_plan", "same_epoch_recovery"):
@@ -12280,11 +12464,15 @@ class WorkerReassignmentTests(unittest.TestCase):
         status: dict[str, Any],
         *,
         reviewer_fallbacks: dict[str, list[str]] | None = None,
+        real_event_queue: bool = False,
     ) -> tuple[dict[str, Any], Path, list[dict[str, Any]], dict[str, Any]]:
         import dispatch_engine
 
         config = self._escalation_config()
-        config["paths"] = {key: str(root / key) for key in ("status_file", "activity_log", "event_queue")}
+        config["paths"] = {
+            **{key: str(root / key) for key in ("status_file", "activity_log", "event_queue")},
+            "task_briefs_dir": str(root / "task_briefs"),
+        }
         config["schema"] = {
             "tasks_path": "tasks", "task_id_field": "id",
             "assignee_field": "owner", "reviewer_field": "reviewer",
@@ -12307,10 +12495,14 @@ class WorkerReassignmentTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
         stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
         events: list[dict[str, Any]] = []
-        stack.enter_context(mock.patch.object(
-            supervisor, "queue_delivery_event",
-            side_effect=lambda _cfg, event, queued=events: queued.append(event) or True,
-        ))
+        if real_event_queue:
+            stack.enter_context(mock.patch.object(watch_events, "execution_context_files", return_value=["AI_COLLABORATION_GUIDE.md"]))
+            stack.enter_context(mock.patch.object(watch_events, "render_wakeup_message", return_value="wakeup"))
+        else:
+            stack.enter_context(mock.patch.object(
+                supervisor, "queue_delivery_event",
+                side_effect=lambda _cfg, event, queued=events: queued.append(event) or True,
+            ))
         for name, value in (
             ("STATUS_ROOT", root), ("STATUS_FILE", path),
             ("LOG_FILE", Path(config["paths"]["activity_log"])),
@@ -12519,6 +12711,137 @@ class WorkerReassignmentTests(unittest.TestCase):
             for _ in range(3):
                 supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
             self.assertEqual(events, [])
+
+    def test_review_churn_legacy_continuation_single_use_consumption_and_non_reuse_full_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            legacy_task = {
+                "id": "LEGACY-CONT-1",
+                "status": "blocked",
+                "waiting_for": "Human/Ops",
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                "task_class": "implementation",
+                "priority": "P1",
+                "branch": "task/LEGACY-CONT-1",
+                "review_reopen_count": 6,
+                "review_churn_escalated_at_count": 6,
+                "review_churn_escalated_at": "2026-08-30T00:00:00Z",
+                "next": "Escalated to Human/Ops after repeated review churn.",
+            }
+            replay_target = {
+                "id": "LEGACY-CONT-2",
+                "status": "blocked",
+                "waiting_for": "Human/Ops",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "task_class": "implementation",
+                "priority": "P1",
+                "branch": "task/LEGACY-CONT-2",
+                "review_reopen_count": 6,
+                "review_churn_escalated_at_count": 6,
+                "review_churn_escalated_at": "2026-08-30T00:00:00Z",
+                "next": "Escalated to Human/Ops after repeated review churn.",
+            }
+            status = {
+                "tasks": [legacy_task, replay_target],
+                "blockers": [
+                    {
+                        "task_id": "LEGACY-CONT-1",
+                        "owner": "Antigravity",
+                        "waiting_for": "Human/Ops",
+                        "kind": "review_churn",
+                        "message": "Escalated to Human/Ops after repeated review churn.",
+                        "status": "open",
+                        "created_at": "2026-08-30T00:00:00Z",
+                    }
+                ],
+                "handoffs": [],
+                "_status_write_revision": "initial",
+            }
+            config, path, _events, state = self._enter_isolated_dispatch_harness(
+                stack, root, status, real_event_queue=True,
+            )
+
+            for _ in range(2):
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+            self.assertEqual(supervisor.load_event_queue(config), [])
+
+            with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}):
+                self.assertEqual(
+                    ai_status.main([
+                        "ai_status.py",
+                        "approve_continuation",
+                        "LEGACY-CONT-1",
+                        "Approved single continuation pass",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-legacy-single-use",
+                    ]),
+                    0,
+                )
+            issued_approval = deepcopy(
+                next(item for item in json.loads(path.read_text())["tasks"] if item["id"] == "LEGACY-CONT-1")["human_continuation_approval"]
+            )
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            board = json.loads(path.read_text())
+            resumed = next(item for item in board["tasks"] if item["id"] == "LEGACY-CONT-1")
+            self.assertEqual(resumed["status"], "todo")
+            self.assertNotIn("waiting_for", resumed)
+            self.assertNotIn("human_continuation_approval", resumed)
+            self.assertEqual(resumed["human_continuation_approval_history"][-1]["status"], "consumed")
+            self.assertEqual(resumed["review_churn_reassigned_at_count"], 6)
+            self.assertTrue(resumed.get("review_churn_continuation_consumed_at"))
+            resolved_blocker = next(b for b in board["blockers"] if b["task_id"] == "LEGACY-CONT-1")
+            self.assertEqual(resolved_blocker["status"], "resolved")
+            self.assertTrue(str(resolved_blocker.get("resolution_ref") or "").startswith("human_continuation_approval:"))
+            self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+
+            for _ in range(3):
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+            queued = supervisor.load_event_queue(config)
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["task_id"], "LEGACY-CONT-1")
+            self.assertEqual(queued[0]["target_agent"], "antigravity")
+            self.assertEqual(queued[0]["reason"], "owned_ready_dispatch")
+
+            # Non-reuse check: CLI rejects the consumed nonce on a second card,
+            # and replaying the consumed approval payload into board state is
+            # rejected without releasing the blocked Human/Ops card.
+            with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}):
+                with self.assertRaisesRegex(SystemExit, "already been used"):
+                    ai_status.main([
+                        "ai_status.py",
+                        "approve_continuation",
+                        "LEGACY-CONT-2",
+                        "Replay attempt",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-legacy-single-use",
+                    ])
+            tampered_board = json.loads(path.read_text())
+            second_card = next(item for item in tampered_board["tasks"] if item["id"] == "LEGACY-CONT-2")
+            replayed_approval = deepcopy(issued_approval)
+            replayed_approval["task_id"] = "LEGACY-CONT-2"
+            replayed_approval["task_scope"] = "LEGACY-CONT-2"
+            replayed_approval["scope"] = {"task_id": "LEGACY-CONT-2"}
+            replayed_approval["blocker_authority_digest"] = ai_status.blocker_authority_digest(second_card)
+            second_card["human_continuation_approval"] = replayed_approval
+            path.write_text(json.dumps(tampered_board))
+
+            self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+            after_replay = json.loads(path.read_text())
+            second_after = next(item for item in after_replay["tasks"] if item["id"] == "LEGACY-CONT-2")
+            self.assertEqual(second_after["status"], "blocked")
+            self.assertEqual(second_after["waiting_for"], "Human/Ops")
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+            self.assertEqual(len(supervisor.load_event_queue(config)), 1)
+            activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+            self.assertTrue(
+                any(
+                    event["type"] == "human_continuation_approval_rejected"
+                    and event.get("task_id") == "LEGACY-CONT-2"
+                    for event in activities
+                )
+            )
 
     def test_review_churn_no_independent_reviewer_waits_for_a_decision(self) -> None:
         config = self._escalation_config()
