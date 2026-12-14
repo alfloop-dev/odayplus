@@ -7865,6 +7865,43 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
     append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
 
 
+def task_command_event(
+    task: dict[str, Any], *, timestamp: str, actor: str, kind: str, message: str,
+    **details: Any,
+) -> dict[str, Any]:
+    """Version native note/reopen/progress events inside the existing task record.
+
+    Contract v1: event_id is opaque; event_version is monotonic *per task*,
+    allocated under the canonical command lock, not a timestamp, log offset or
+    board write revision. Missing fields on legacy tasks mean unknown history,
+    not an adjudication. Only these commands advance task_event_version.
+
+    last_task_event is the latest observation, not a resolution marker. Notes
+    live in note_history; reviewer reopens live in review_reopen_history and
+    carry the same reference on their routing handoff. Neither history is
+    truncated: a consumer's saved event must survive progress and log rotation.
+    All persistence still goes through sync_all/save_state (and task archival).
+    These records confer no approval, provenance or continuation authority.
+    """
+    version = task.get("task_event_version", 0)
+    if type(version) is not int or version < 0:
+        raise SystemExit("Invalid task_event_version; refusing to reuse an event version")
+    event = {
+        **details,
+        "event_schema_version": 1,
+        "event_id": uuid.uuid4().hex,
+        "event_version": version + 1,
+        "ts": timestamp,
+        "agent": actor,
+        "type": kind,
+        "task_id": task["id"],
+        "message": message,
+    }
+    task["task_event_version"] = version + 1
+    task["last_task_event"] = deepcopy(event)
+    return event
+
+
 def command_progress(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: progress <task-id> <message>")
@@ -7884,7 +7921,7 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
-    append_log({"ts": timestamp, "agent": actor, "type": "progress", "task_id": task_id, "message": message})
+    append_log(task_command_event(task, timestamp=timestamp, actor=actor, kind="progress", message=message))
 
 
 def _continuation_approval_nonce_in_use(state: dict[str, Any], nonce: str) -> bool:
@@ -8056,12 +8093,17 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
         task["blocker_provenance"] = record
         task["last_update"] = timestamp
         # Do not rewrite blocker prose, status, roles, counters or approvals.
-        append_log({"ts": timestamp, "agent": actor, "type": "blocker_provenance_recorded",
-                    "task_id": task_id, "message": message, "provenance": record})
+        append_log(task_command_event(task, timestamp=timestamp, actor=actor,
+                    kind="blocker_provenance_recorded", message=message, provenance=record))
         return
+    history = task.setdefault("note_history", [])
+    if not isinstance(history, list):
+        raise SystemExit("Invalid note_history; refusing to overwrite event evidence")
+    event = task_command_event(task, timestamp=timestamp, actor=actor, kind="note", message=message)
+    history.append(deepcopy(event))
     task["last_update"] = timestamp
     task["next"] = message
-    append_log({"ts": timestamp, "agent": actor, "type": "note", "task_id": task_id, "message": message})
+    append_log(event)
 
 
 def command_reopen(state: dict[str, Any], args: list[str]) -> None:
@@ -8125,6 +8167,11 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     mark_blockers_resolved(state, task_id)
     mark_handoffs_done(state, task_id)
 
+    event = task_command_event(
+        task, timestamp=timestamp, actor=actor, kind="reopen", message=message,
+        reason=reason, category=category, review_churn=is_churn,
+    )
+    event_ref = {key: event[key] for key in ("event_schema_version", "event_id", "event_version")}
     if actor == reviewer and owner and owner != reviewer:
         try:
             current_reopen_count = max(0, int(task.get("review_reopen_count", 0) or 0))
@@ -8143,6 +8190,7 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
         review_reopen_history = list(raw_history) if isinstance(raw_history, list) else []
         review_reopen_history.append(
             {
+                **event_ref,
                 "count": review_reopen_count,
                 "at": timestamp,
                 "by": reviewer,
@@ -8153,9 +8201,10 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
                 "is_churn": is_churn,
             }
         )
-        task["review_reopen_history"] = review_reopen_history[-20:]
+        task["review_reopen_history"] = review_reopen_history
         state.setdefault("handoffs", []).append(
             {
+                **event_ref,
                 "task_id": task_id,
                 "from": reviewer,
                 "to": owner,
@@ -8164,19 +8213,9 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
                 "created_at": timestamp,
             }
         )
-    append_log(
-        {
-            "ts": timestamp,
-            "agent": actor,
-            "type": "reopen",
-            "task_id": task_id,
-            "message": message,
-            "reason": reason,
-            "category": category,
-            "review_reopen_count": task.get("review_reopen_count", 0),
-            "review_churn": is_churn,
-        }
-    )
+    event["review_reopen_count"] = task.get("review_reopen_count", 0)
+    task["last_task_event"] = deepcopy(event)
+    append_log(event)
 
 
 def review_submission_source_evidence(identity: Any) -> dict[str, Any]:
