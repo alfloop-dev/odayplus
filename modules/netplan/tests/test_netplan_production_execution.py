@@ -3499,3 +3499,553 @@ def test_candidate_cannot_defer_after_open_and_requires_operating_store_lease(
     ]
     assert "defer_candidate_site" in solve_f_ok.result.selected_actions[0].notes
     assert "defer_candidate_site" not in solve_f_ok.result.selected_actions[2].notes
+
+
+def test_relocation_blocks_double_occupancy_of_destination_store_and_preserves_single_move(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    dataset = load_lease_dataset(
+        Path(__file__).resolve().parents[3]
+        / "docs/evidence/human-decisions/"
+        / "ODP-NET002-LEASE-IMPLEMENTATION-001/pilot_simulated_leases.json"
+    )
+    store_a = "STR-KHH-002"
+    site_b = "CND-TXG-CENTRAL-02"
+    lease_a = dataset.stores_by_id[store_a]
+    cand_b = dataset.candidates_by_id[site_b]
+    lease_b = replace(
+        lease_a,
+        store_id=site_b,
+        lease_contract_id="SIM-B",
+        lease_start_date=date(2026, 11, 1),
+        lease_expiry_date=date(2029, 10, 31),
+        source_snapshot_id="sim-B",
+        restoration_cost_estimate=5.0,
+    )
+    existing_three = [
+        {
+            "store_id": store_a,
+            "period_key": "2026Q4",
+            "baseline_gross_margin": 100_000.0,
+            "keep_risk": 0.0,
+            "move_risk": 0.0,
+            "move_destination_site_id": site_b,
+            "source_snapshot_ids": ["sim-a-q4"],
+        },
+        {
+            "store_id": store_a,
+            "period_key": "2027Q1",
+            "baseline_gross_margin": 100_000.0,
+            "keep_risk": 0.0,
+            "move_risk": 0.0,
+            "source_snapshot_ids": ["sim-a-q1"],
+        },
+        {
+            "store_id": site_b,
+            "period_key": "2027Q1",
+            "baseline_gross_margin": 100_000.0,
+            "keep_risk": 0.0,
+            "move_risk": 0.0,
+            "source_snapshot_ids": ["sim-b-q1"],
+        },
+    ]
+
+    def _run_reloc(
+        existing_rows: list[dict[str, object]],
+        constraints: NetPlanConstraints,
+    ):
+        repo = InMemoryNetPlanRepository()
+        service = NetPlanService(repository=repo)
+        scenario = service.create_scenario(
+            tenant_id="tenant-reloc-occupancy",
+            scenario_name="reloc-occupancy-check",
+            planning_horizon="2026-10-01..2027-03-31",
+            constraints=constraints,
+            existing_stores=existing_rows,
+            store_leases={store_a: lease_a, site_b: lease_b},
+            candidate_leases={site_b: cand_b},
+            correlation_id="corr-reloc-occ",
+        )
+        solve = service.solve(scenario.scenario_id, alternative_limit=2)
+        exec_res = production.NetPlanProductionExecutor().execute(
+            scenario, alternative_limit=2
+        ).result
+        assert solve.result.to_dict() == exec_res.to_dict()
+        assert (
+            validate_network_plan_solve_result(
+                options_by_entity=scenario.options_by_entity,
+                constraints=constraints,
+                solve_result=solve.result,
+                alternative_limit=None,
+                expected_solver_version=solve.result.solver_version,
+            )
+            == ()
+        )
+        mip_res = planning.solve_network_plan(
+            options_by_entity=scenario.options_by_entity,
+            constraints=constraints,
+            alternative_limit=2,
+        )
+        return scenario, solve, mip_res
+
+    # Case 1a: MOVE(A->B in Q4) + KEEP(A at B in Q1) + KEEP(B at B in Q1) must be blocked.
+    c_move_keep = NetPlanConstraints(
+        max_budget=1_000_000.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+        min_action_counts={NetworkAction.MOVE: 1, NetworkAction.KEEP: 2},
+    )
+    _scn_1a, solve_1a, mip_1a = _run_reloc(existing_three, c_move_keep)
+    assert solve_1a.result.infeasible is True
+    assert mip_1a.infeasible is True
+    diag_1a = [
+        d for d in solve_1a.result.diagnostics if d.violated_constraint == "destination_site_exclusivity"
+    ]
+    assert diag_1a
+    assert set(diag_1a[0].affected_stores) == {store_a, site_b}
+
+    # Case 1b: MOVE(A->B in Q4) + EXIT(A at B in Q1) + EXIT(B at B in Q1) must be blocked too.
+    c_move_exit = NetPlanConstraints(
+        max_budget=1_000_000.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+        min_action_counts={NetworkAction.MOVE: 1, NetworkAction.EXIT: 2},
+    )
+    _scn_1b, solve_1b, mip_1b = _run_reloc(existing_three, c_move_exit)
+    assert solve_1b.result.infeasible is True
+    assert mip_1b.infeasible is True
+    diag_1b = [
+        d for d in solve_1b.result.diagnostics if d.violated_constraint == "destination_site_exclusivity"
+    ]
+    assert diag_1b
+    assert set(diag_1b[0].affected_stores) == {store_a, site_b}
+
+    # Case 1c: Without min_action_counts, primary and all alternatives avoid moving A onto occupied B.
+    c_free = NetPlanConstraints(
+        max_budget=1_000_000.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+    )
+    scn_1c, solve_1c, mip_1c = _run_reloc(existing_three, c_free)
+    assert solve_1c.result.solver_status == "optimal"
+    assert mip_1c.solver_status == "optimal"
+    all_plans = [solve_1c.result.selected_actions, *(alt.actions for alt in solve_1c.result.alternatives)]
+    for plan in all_plans:
+        assert not any(
+            opt.entity_id == store_a and opt.action is NetworkAction.MOVE
+            for opt in plan
+        )
+
+    # Case 1d: Independent validator rejects forged double-occupancy in primary and alternative.
+    forged_a_move = next(
+        o
+        for o in scn_1c.options_by_entity[store_a]
+        if o.period_key == "2026Q4" and o.action is NetworkAction.MOVE
+    )
+    forged_a_keep_b = next(
+        o
+        for o in scn_1c.options_by_entity[store_a]
+        if o.period_key == "2027Q1"
+        and o.action is NetworkAction.KEEP
+        and o.lease_admissibility is not None
+        and o.lease_admissibility.entity_id == site_b
+    )
+    forged_b_keep = next(
+        o
+        for o in scn_1c.options_by_entity[site_b]
+        if o.period_key == "2027Q1" and o.action is NetworkAction.KEEP
+    )
+    forged_cand = optimizer._candidate_from_selected(
+        (forged_a_move, forged_a_keep_b, forged_b_keep),
+        c_free,
+        100_000.0,
+    )
+    forged_primary_res = replace(
+        solve_1c.result,
+        objective_value=forged_cand.objective_value,
+        selected_actions=forged_cand.actions,
+        expected_gross_margin=forged_cand.expected_gross_margin,
+        budget_usage=forged_cand.budget_usage,
+        average_risk=forged_cand.average_risk,
+        capacity_delta=forged_cand.capacity_delta,
+        action_counts=forged_cand.action_counts,
+        binding_constraints=forged_cand.binding_constraints,
+        alternatives=(),
+    )
+    forged_primary_v = validate_network_plan_solve_result(
+        options_by_entity=scn_1c.options_by_entity,
+        constraints=c_free,
+        solve_result=forged_primary_res,
+        alternative_limit=None,
+        expected_solver_version=forged_primary_res.solver_version,
+    )
+    assert "selected_actions_infeasible" in forged_primary_v
+
+    forged_alt_res = replace(
+        solve_1c.result,
+        alternatives=(forged_cand,),
+    )
+    forged_alt_v = validate_network_plan_solve_result(
+        options_by_entity=scn_1c.options_by_entity,
+        constraints=c_free,
+        solve_result=forged_alt_res,
+        alternative_limit=None,
+        expected_solver_version=forged_alt_res.solver_version,
+    )
+    assert "alternative_infeasible" in forged_alt_v
+
+    # Case 1e: Single legal relocation without colliding store B entity succeeds.
+    c_single_move = NetPlanConstraints(
+        max_budget=1_000_000.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+        min_action_counts={NetworkAction.MOVE: 1, NetworkAction.KEEP: 1},
+    )
+    _scn_1e, solve_1e, mip_1e = _run_reloc(existing_three[:2], c_single_move)
+    assert solve_1e.result.solver_status == "optimal"
+    assert mip_1e.solver_status == "optimal"
+    assert [(a.entity_id, a.period_key, a.action) for a in solve_1e.result.selected_actions] == [
+        (store_a, "2026Q4", NetworkAction.MOVE),
+        (store_a, "2027Q1", NetworkAction.KEEP),
+    ]
+    assert "sim-B" in solve_1e.result.selected_actions[1].source_snapshot_ids
+
+
+def test_whitespace_entity_id_unified_and_cannot_bypass_candidate_open_before_operate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    dataset = load_lease_dataset(
+        Path(__file__).resolve().parents[3]
+        / "docs/evidence/human-decisions/"
+        / "ODP-NET002-LEASE-IMPLEMENTATION-001/pilot_simulated_leases.json"
+    )
+    site_id = "CND-TXG-CENTRAL-02"
+    pilot_terms = dataset.candidates_by_id[site_id]
+    valid_store_lease = replace(
+        dataset.stores_by_id["STR-KHH-002"],
+        store_id=site_id,
+        lease_expiry_date=date(2028, 12, 31),
+        alteration_permitted=True,
+        landlord_consent_status=LandlordConsentStatus.APPROVED,
+    )
+    constraints = NetPlanConstraints(
+        max_budget=1.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+    )
+    cand_padded = [
+        {
+            "candidate_site_id": f" {site_id}",
+            "period_key": "2026Q4",
+            "expected_gross_margin": 100_000.0,
+            "open_cost": 10.0,
+            "risk_score": 0.8,
+            "source_snapshot_ids": ["sim-cand-q4"],
+        }
+    ]
+    cand_clean = [{**cand_padded[0], "candidate_site_id": site_id}]
+    store_q1 = [
+        {
+            "store_id": site_id,
+            "period_key": "2027Q1",
+            "baseline_gross_margin": 100_000.0,
+            "keep_risk": 0.0,
+            "source_snapshot_ids": ["sim-store-q1"],
+        }
+    ]
+
+    repo = InMemoryNetPlanRepository()
+    service = NetPlanService(repository=repo)
+    scn_clean = service.create_scenario(
+        tenant_id="tenant-ws-id",
+        scenario_name="clean-id",
+        planning_horizon="2026-10-01..2027-03-31",
+        constraints=constraints,
+        existing_stores=store_q1,
+        candidate_sites=cand_clean,
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: pilot_terms},
+        correlation_id="corr-ws-clean",
+    )
+    scn_padded = service.create_scenario(
+        tenant_id="tenant-ws-id",
+        scenario_name="padded-id",
+        planning_horizon="2026-10-01..2027-03-31",
+        constraints=constraints,
+        existing_stores=store_q1,
+        candidate_sites=cand_padded,
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: pilot_terms},
+        correlation_id="corr-ws-padded",
+    )
+    assert list(scn_padded.options_by_entity) == [site_id]
+    assert scn_padded.options_by_entity == scn_clean.options_by_entity
+    solve_padded = service.solve(scn_padded.scenario_id, alternative_limit=2)
+    exec_padded = production.NetPlanProductionExecutor().execute(
+        scn_padded, alternative_limit=2
+    ).result
+    assert solve_padded.result.to_dict() == exec_padded.to_dict()
+    assert solve_padded.result.infeasible is True
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=scn_padded.options_by_entity,
+            constraints=constraints,
+            solve_result=solve_padded.result,
+            alternative_limit=None,
+            expected_solver_version=solve_padded.result.solver_version,
+        )
+        == ()
+    )
+
+    # Partial update: Q1 existing store first, then update candidate_sites with leading whitespace.
+    scn_partial = service.create_scenario(
+        tenant_id="tenant-ws-id",
+        scenario_name="partial-update-id",
+        planning_horizon="2026-10-01..2027-03-31",
+        constraints=constraints,
+        existing_stores=store_q1,
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: pilot_terms},
+        correlation_id="corr-ws-partial",
+    )
+    updated_partial = service.update_scenario(
+        scn_partial.scenario_id,
+        candidate_sites=cand_padded,
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: pilot_terms},
+    )
+    assert list(updated_partial.options_by_entity) == [site_id]
+    solve_partial = service.solve(scn_partial.scenario_id, alternative_limit=2)
+    assert solve_partial.result.infeasible is True
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=updated_partial.options_by_entity,
+            constraints=constraints,
+            solve_result=solve_partial.result,
+            alternative_limit=None,
+            expected_solver_version=solve_partial.result.solver_version,
+        )
+        == ()
+    )
+
+    # Ambiguous overlapping period after whitespace normalization must be rejected.
+    with pytest.raises(ValueError, match="candidate_sites and existing_stores in period"):
+        service.update_scenario(
+            scn_partial.scenario_id,
+            existing_stores=[
+                *store_q1,
+                {
+                    "store_id": f" {site_id} ",
+                    "period_key": "2026Q4",
+                    "baseline_gross_margin": 100_000.0,
+                    "source_snapshot_ids": ["sim-store-q4"],
+                },
+            ],
+            store_leases={site_id: valid_store_lease},
+            candidate_leases={site_id: pilot_terms},
+        )
+
+    # Raw ActionOption / options_by_entity with whitespace entity_id is rejected fail-closed.
+    padded_raw = {
+        f" {site_id}": (
+            ActionOption(
+                entity_id=f" {site_id}",
+                action=NetworkAction.OPEN,
+                expected_gross_margin=100_000.0,
+                budget_cost=10.0,
+                risk_score=0.8,
+                period_key="2026Q4",
+                source_snapshot_ids=("sim-raw",),
+            ),
+        )
+    }
+    with pytest.raises(ValueError, match="leading or trailing whitespace"):
+        apply_lease_admissibility_to_options(
+            padded_raw,
+            candidate_leases={site_id: pilot_terms},
+            planning_horizon="2026-10-01..2027-03-31",
+        )
+    raw_scenario = NetPlanScenario.create(
+        tenant_id="tenant-ws-id",
+        scenario_name="raw-ws",
+        planning_horizon="2026-10-01..2027-03-31",
+        options_by_entity=padded_raw,
+        constraints=NetPlanConstraints(max_budget=1.0),
+        correlation_id="corr-raw-ws",
+    )
+    with pytest.raises(production.NetPlanProductionInputError, match="leading or trailing whitespace"):
+        production.NetPlanProductionExecutor().execute(raw_scenario, alternative_limit=1)
+
+
+def test_required_action_counts_diagnosed_for_cumulative_and_per_period_caps() -> None:
+    store_rows = [
+        {
+            "store_id": "STR-A",
+            "period_key": period_key,
+            "baseline_gross_margin": 100.0,
+            "improve_cost": 1.0,
+            "labour_headcount": {"KEEP": 0.0, "IMPROVE": 1.0, "MOVE": 0.0, "EXIT": 0.0},
+            "source_snapshot_ids": [f"sim-{period_key}"],
+        }
+        for period_key in ("2026Q4", "2027Q1")
+    ]
+
+    def _run_diag_case(constraints: NetPlanConstraints):
+        repo = InMemoryNetPlanRepository()
+        service = NetPlanService(repository=repo)
+        scn = service.create_scenario(
+            tenant_id="tenant-req-diag",
+            scenario_name="req-action-diag",
+            planning_horizon="2026-10-01..2027-03-31",
+            constraints=constraints,
+            existing_stores=store_rows,
+            correlation_id="corr-req-diag",
+        )
+        solve = service.solve(scn.scenario_id, alternative_limit=2)
+        exec_res = production.NetPlanProductionExecutor().execute(
+            scn, alternative_limit=2
+        ).result
+        assert solve.result.to_dict() == exec_res.to_dict()
+        assert (
+            validate_network_plan_solve_result(
+                options_by_entity=scn.options_by_entity,
+                constraints=constraints,
+                solve_result=solve.result,
+                alternative_limit=None,
+                expected_solver_version=solve.result.solver_version,
+            )
+            == ()
+        )
+        return solve.result
+
+    ok_res = _run_diag_case(
+        NetPlanConstraints(
+            max_budget=100.0,
+            max_labour_headcount=2.0,
+            min_action_counts={NetworkAction.IMPROVE: 2},
+            enforce_multiperiod_sequencing=True,
+        )
+    )
+    assert ok_res.solver_status == "optimal"
+
+    cum_labour_inf = _run_diag_case(
+        NetPlanConstraints(
+            max_budget=100.0,
+            max_labour_headcount=1.0,
+            min_action_counts={NetworkAction.IMPROVE: 2},
+            enforce_multiperiod_sequencing=True,
+        )
+    )
+    assert cum_labour_inf.infeasible is True
+    assert "max_labour_headcount" in {d.violated_constraint for d in cum_labour_inf.diagnostics}
+    assert all(d.violated_constraint != "combined_constraints" for d in cum_labour_inf.diagnostics)
+
+    period_labour_inf = _run_diag_case(
+        NetPlanConstraints(
+            max_budget=100.0,
+            max_labour_headcount_by_period={"2027Q1": 0.0},
+            min_action_counts={NetworkAction.IMPROVE: 2},
+            enforce_multiperiod_sequencing=True,
+        )
+    )
+    assert period_labour_inf.infeasible is True
+    assert "max_labour_headcount_by_period.2027Q1" in {
+        d.violated_constraint for d in period_labour_inf.diagnostics
+    }
+    assert all(d.violated_constraint != "combined_constraints" for d in period_labour_inf.diagnostics)
+
+    period_budget_inf = _run_diag_case(
+        NetPlanConstraints(
+            max_budget=100.0,
+            max_budget_by_period={"2027Q1": 0.0},
+            min_action_counts={NetworkAction.IMPROVE: 2},
+            enforce_multiperiod_sequencing=True,
+        )
+    )
+    assert period_budget_inf.infeasible is True
+    assert "max_budget_by_period.2027Q1" in {
+        d.violated_constraint for d in period_budget_inf.diagnostics
+    }
+    assert all(d.violated_constraint != "combined_constraints" for d in period_budget_inf.diagnostics)
+
+
+def test_single_period_cap_preserves_sequencing_unmodelled_disclosure() -> None:
+    store_q4 = [
+        {
+            "store_id": "STR-A",
+            "period_key": "2026Q4",
+            "baseline_gross_margin": 100.0,
+            "improve_cost": 1.0,
+            "source_snapshot_ids": ["sim-2026Q4"],
+        }
+    ]
+    c_base = NetPlanConstraints(max_budget=100.0)
+    c_single_cap = NetPlanConstraints(
+        max_budget=100.0,
+        max_budget_by_period={"2026Q4": 100.0},
+    )
+    assert ConstraintClass.SEQUENCING in c_single_cap.unmodelled_classes()
+    assert ConstraintClass.SEQUENCING not in c_single_cap.modelled_classes()
+
+    policy_repo = InMemoryDecisionPolicyRepository(
+        [
+            replace(
+                default_netplan_disclosure_policy("tenant-single-seq"),
+                effective_from=datetime(2020, 1, 1, tzinfo=UTC),
+            )
+        ]
+    )
+
+    def _run_single(constraints: NetPlanConstraints):
+        repo = InMemoryNetPlanRepository()
+        service = NetPlanService(
+            repository=repo,
+            policy_repository=policy_repo,
+        )
+        scn = service.create_scenario(
+            tenant_id="tenant-single-seq",
+            scenario_name="single-period-sequencing",
+            planning_horizon="2026Q4",
+            constraints=constraints,
+            existing_stores=store_q4,
+            correlation_id="corr-single-seq",
+        )
+        solve = service.solve(scn.scenario_id, alternative_limit=2)
+        exec_res = production.NetPlanProductionExecutor().execute(
+            scn, alternative_limit=2
+        ).result
+        assert solve.result.to_dict() == exec_res.to_dict()
+        assert (
+            validate_network_plan_solve_result(
+                options_by_entity=scn.options_by_entity,
+                constraints=constraints,
+                solve_result=solve.result,
+                alternative_limit=None,
+                expected_solver_version=solve.result.solver_version,
+            )
+            == ()
+        )
+        return service, scn, solve
+
+    _svc_base, _scn_base, solve_base = _run_single(c_base)
+    svc_cap, scn_cap, solve_cap = _run_single(c_single_cap)
+
+    assert solve_cap.result.solver_status == "optimal"
+    assert solve_cap.result.selected_actions == solve_base.result.selected_actions
+    assert [alt.actions for alt in solve_cap.result.alternatives] == [
+        alt.actions for alt in solve_base.result.alternatives
+    ]
+    assert ConstraintClass.SEQUENCING in solve_cap.result.unmodelled_constraint_classes
+    assert ConstraintClass.SEQUENCING not in solve_cap.result.modelled_constraint_classes
+    inspection = svc_cap.inspect_approval_disclosure(scn_cap.scenario_id)
+    assert inspection["blocker"] == "disclosure_policy_or_acknowledgement"
+
+    # Contrast: two distinct periods with per-period caps model SEQUENCING.
+    c_two_periods = NetPlanConstraints(
+        max_budget=100.0,
+        max_budget_by_period={"2026Q4": 100.0, "2027Q1": 100.0},
+    )
+    assert ConstraintClass.SEQUENCING in c_two_periods.modelled_classes()
+    assert ConstraintClass.SEQUENCING not in c_two_periods.unmodelled_classes()

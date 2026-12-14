@@ -183,6 +183,12 @@ def _resolve_action_resource_map(
     return resolved
 
 
+def _normalize_entity_id(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string, got {value!r}")
+    return value.strip()
+
+
 @dataclass(frozen=True)
 class ExistingStoreInput:
     store_id: str
@@ -218,6 +224,10 @@ class ExistingStoreInput:
     exit_coverage_delta: float | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "store_id", _normalize_entity_id(self.store_id, field_name="store_id"))
+        if self.move_destination_site_id is not None:
+            cleaned_dest = str(self.move_destination_site_id).strip()
+            object.__setattr__(self, "move_destination_site_id", cleaned_dest or None)
         object.__setattr__(self, "period_key", _parse_optional_period_key(self.period_key))
         for field_name in (
             "baseline_gross_margin",
@@ -250,6 +260,9 @@ class ExistingStoreInput:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> ExistingStoreInput:
+        raw_store_id = data["store_id"]
+        if raw_store_id is None or isinstance(raw_store_id, bool):
+            raise ValueError("store_id must be a non-empty string")
         raw_dest = data.get("move_destination_site_id")
         actions = ("keep", "improve", "move", "exit")
         construction = _resolve_action_resource_map(
@@ -265,7 +278,7 @@ class ExistingStoreInput:
             data, metric="coverage_delta", actions=actions, non_negative=False
         )
         return cls(
-            store_id=str(data["store_id"]),
+            store_id=str(raw_store_id),
             baseline_gross_margin=_parse_finite_float(
                 data.get("baseline_gross_margin", data.get("baseline_gm", 0.0)),
                 field_name="baseline_gross_margin",
@@ -336,6 +349,11 @@ class CandidateSiteInput:
     dilution_zone_id: str = ""
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "candidate_site_id",
+            _normalize_entity_id(self.candidate_site_id, field_name="candidate_site_id"),
+        )
         object.__setattr__(self, "period_key", _parse_optional_period_key(self.period_key))
         object.__setattr__(self, "dilution_zone_id", str(self.dilution_zone_id or "").strip())
         for field_name in ("expected_gross_margin", "open_cost", "risk_score"):
@@ -388,8 +406,11 @@ class CandidateSiteInput:
             non_negative=False,
             alias_map=alias_map,
         )
+        raw_site_id = data["candidate_site_id"]
+        if raw_site_id is None or isinstance(raw_site_id, bool):
+            raise ValueError("candidate_site_id must be a non-empty string")
         return cls(
-            candidate_site_id=str(data["candidate_site_id"]),
+            candidate_site_id=str(raw_site_id),
             expected_gross_margin=_parse_finite_float(
                 data.get("expected_gross_margin", data.get("expected_gm", 0.0)),
                 field_name="expected_gross_margin",
@@ -1011,6 +1032,21 @@ def merge_scenario_options_parts(
     candidate_options: Mapping[str, tuple[ActionOption, ...]],
 ) -> dict[str, tuple[ActionOption, ...]]:
     """Merge existing-store and candidate-site option slices using the builder's exact rules."""
+    normalized_keys: dict[str, str] = {}
+    for part in (existing_options, candidate_options):
+        for entity_id in part:
+            if not isinstance(entity_id, str) or not entity_id.strip():
+                raise ValueError("entity_id must be a non-empty string")
+            if entity_id != entity_id.strip():
+                raise ValueError(
+                    f"entity_id {entity_id!r} cannot have leading or trailing whitespace"
+                )
+            norm = entity_id.strip()
+            prior = normalized_keys.setdefault(norm, entity_id)
+            if prior != entity_id:
+                raise ValueError(
+                    f"entity_id keys {prior!r} and {entity_id!r} collide after normalization"
+                )
     merged: dict[str, tuple[ActionOption, ...]] = {}
     for entity_id in sorted(set(existing_options) | set(candidate_options)):
         combined = tuple(existing_options.get(entity_id, ())) + tuple(
@@ -1159,6 +1195,33 @@ def apply_lease_admissibility_to_options(
         if period_eval > period_end:
             raise ValueError(f"evaluation_date is after period_key {option.period_key!r} end")
         return period_eval, period_end
+
+    normalized_entities: dict[str, str] = {}
+    for entity_id, raw_options in options_by_entity.items():
+        if not isinstance(entity_id, str) or not entity_id.strip():
+            raise ValueError("entity_id must be a non-empty string")
+        if entity_id != entity_id.strip():
+            raise ValueError(
+                f"entity_id {entity_id!r} cannot have leading or trailing whitespace"
+            )
+        norm = entity_id.strip()
+        prior = normalized_entities.setdefault(norm, entity_id)
+        if prior != entity_id:
+            raise ValueError(
+                f"entity_id keys {prior!r} and {entity_id!r} collide after normalization"
+            )
+        for opt in raw_options:
+            if opt.entity_id != entity_id:
+                raise ValueError(
+                    f"option entity_id {opt.entity_id!r} does not match domain {entity_id!r}"
+                )
+            if (
+                opt.destination_site_id is not None
+                and opt.destination_site_id != opt.destination_site_id.strip()
+            ):
+                raise ValueError(
+                    f"destination_site_id {opt.destination_site_id!r} cannot have leading or trailing whitespace"
+                )
 
     for entity_id, raw_options in options_by_entity.items():
         base_options = _strip_lease_from_options(raw_options)

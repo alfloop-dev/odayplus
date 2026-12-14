@@ -36,6 +36,8 @@ from solver.netplan.optimizer import (
     _destination_site_option_groups,
     _effective_budget_cost,
     _entity_period_groups,
+    _entity_reachable_sites,
+    _global_ordered_periods,
     _is_candidate_defer_option,
     _is_candidate_entity_options,
     _is_multiperiod_domain,
@@ -603,29 +605,30 @@ def _solve_ortools_cp_sat_for_action_count(
                 ]
                 if defer_vars and prior_open_vars:
                     model.add(sum(defer_vars) + sum(prior_open_vars) <= 1)
-        if scenario.constraints.lease_constraint_active:
-            entity_is_candidate = _is_candidate_entity_options(canonical_options[entity_id])
-            site_ids = sorted(
-                (set() if entity_is_candidate else {entity_id})
-                | {
-                    site
-                    for _pk, members in period_groups
-                    for _i, opt in members
-                    if opt.action in {NetworkAction.OPEN, NetworkAction.MOVE}
-                    for site in (_occupied_destination_site_id(opt),)
-                    if site
-                }
+
+    global_periods = _global_ordered_periods(canonical_options)
+    period_to_idx = {pk: idx for idx, pk in enumerate(global_periods)}
+    site_occ_terms: dict[tuple[int, str], list[Any]] = {}
+    for entity_id, period_groups in entity_groups.items():
+        entity_is_candidate = _is_candidate_entity_options(canonical_options[entity_id])
+        site_ids = _entity_reachable_sites(entity_id, canonical_options[entity_id])
+        entity_period_map = {pk: members for pk, members in period_groups}
+        first_p_idx = period_to_idx[period_groups[0][0]]
+        at_site = {
+            (p_idx, s): model.new_bool_var(f"at_site_{entity_id}_{p_idx}_{s}")
+            for p_idx in range(len(global_periods))
+            for s in site_ids
+        }
+        for s in site_ids:
+            for p_idx in range(first_p_idx):
+                model.add(at_site[(p_idx, s)] == 0)
+            model.add(
+                at_site[(first_p_idx, s)]
+                == (1 if (not entity_is_candidate and s == entity_id.strip()) else 0)
             )
-            at_site = {
-                (p_idx, s): model.new_bool_var(f"at_site_{entity_id}_{p_idx}_{s}")
-                for p_idx in range(len(period_groups))
-                for s in site_ids
-            }
-            for s in site_ids:
-                model.add(
-                    at_site[(0, s)] == (1 if (not entity_is_candidate and s == entity_id) else 0)
-                )
-            for p_idx, (_pk, members) in enumerate(period_groups):
+        for p_idx, pk in enumerate(global_periods):
+            members = entity_period_map.get(pk, ())
+            if scenario.constraints.lease_constraint_active:
                 for idx, opt in members:
                     if (
                         opt.action
@@ -642,24 +645,40 @@ def _solve_ortools_cp_sat_for_action_count(
                             model.add(variables[(entity_id, idx)] <= at_site[(p_idx, src)])
                         else:
                             model.add(variables[(entity_id, idx)] == 0)
-                if p_idx + 1 < len(period_groups):
-                    for s in site_ids:
-                        leaving = [
-                            variables[(entity_id, idx)]
-                            for idx, opt in members
-                            if opt.action in {NetworkAction.EXIT, NetworkAction.MOVE}
-                            and _lease_source_site_id(opt) == s
-                        ]
-                        entering = [
-                            variables[(entity_id, idx)]
-                            for idx, opt in members
-                            if opt.action in {NetworkAction.OPEN, NetworkAction.MOVE}
-                            and _occupied_destination_site_id(opt) == s
-                        ]
-                        model.add(
-                            at_site[(p_idx + 1, s)]
-                            == at_site[(p_idx, s)] - sum(leaving) + sum(entering)
-                        )
+            leave_all = [
+                variables[(entity_id, idx)]
+                for idx, opt in members
+                if opt.action in {NetworkAction.EXIT, NetworkAction.MOVE}
+            ]
+            leave_expr = sum(leave_all) if leave_all else 0
+            for s in site_ids:
+                enter_s = [
+                    variables[(entity_id, idx)]
+                    for idx, opt in members
+                    if opt.action in {NetworkAction.OPEN, NetworkAction.MOVE}
+                    and _occupied_destination_site_id(opt) == s
+                ]
+                if enter_s:
+                    enter_expr = sum(enter_s)
+                    occ_var = model.new_bool_var(f"occ_{entity_id}_{p_idx}_{s}")
+                    model.add(occ_var >= at_site[(p_idx, s)])
+                    model.add(occ_var >= enter_expr)
+                    site_occ_terms.setdefault((p_idx, s), []).append(occ_var)
+                else:
+                    enter_expr = 0
+                    site_occ_terms.setdefault((p_idx, s), []).append(at_site[(p_idx, s)])
+                if p_idx >= first_p_idx and p_idx + 1 < len(global_periods):
+                    if members:
+                        model.add(at_site[(p_idx + 1, s)] >= enter_expr)
+                        model.add(at_site[(p_idx + 1, s)] <= 1 - leave_expr + enter_expr)
+                        model.add(at_site[(p_idx + 1, s)] <= at_site[(p_idx, s)] + enter_expr)
+                        model.add(at_site[(p_idx + 1, s)] >= at_site[(p_idx, s)] - leave_expr)
+                    else:
+                        model.add(at_site[(p_idx + 1, s)] == at_site[(p_idx, s)])
+
+    for (_p_idx, _s), terms in sorted(site_occ_terms.items()):
+        if len(terms) > 1:
+            model.add(sum(terms) <= 1)
 
     if scenario.constraints.lease_constraint_active:
         for entity_id, options in canonical_options.items():

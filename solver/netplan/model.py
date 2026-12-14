@@ -422,13 +422,36 @@ class NetPlanConstraints:
         return bool(self.enforce_lease_admissibility or self.max_lease_overlap_days is not None)
 
     @property
-    def sequencing_constraint_active(self) -> bool:
+    def has_period_caps(self) -> bool:
         return bool(
-            self.enforce_multiperiod_sequencing
-            or self.max_budget_by_period
+            self.max_budget_by_period
             or self.max_construction_days_by_period
             or self.max_equipment_units_by_period
             or self.max_labour_headcount_by_period
+        )
+
+    def _declared_cap_period_identities(self) -> set[tuple[str, Any]]:
+        from solver.netplan.lease import parse_planning_horizon
+
+        identities: set[tuple[str, Any]] = set()
+        for cap_map in (
+            self.max_budget_by_period,
+            self.max_construction_days_by_period,
+            self.max_equipment_units_by_period,
+            self.max_labour_headcount_by_period,
+        ):
+            for period_key in cap_map:
+                try:
+                    identities.add(("calendar", parse_planning_horizon(period_key)))
+                except ValueError:
+                    identities.add(("opaque", period_key))
+        return identities
+
+    @property
+    def sequencing_constraint_active(self) -> bool:
+        return bool(
+            self.enforce_multiperiod_sequencing
+            or len(self._declared_cap_period_identities()) >= 2
         )
 
     def modelled_classes(self) -> tuple[ConstraintClass, ...]:
