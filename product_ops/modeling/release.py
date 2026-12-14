@@ -907,6 +907,14 @@ def prepare_model_rows(
             raise ModelReadyDataError(
                 f"{spec.key}: feature_snapshot_time must precede prediction_origin_time"
             )
+        if (
+            feature_snapshot_time > loaded.as_of_time
+            or prediction_origin_time > loaded.as_of_time
+        ):
+            raise ModelReadyDataError(
+                f"{spec.key}: feature_snapshot_time and prediction_origin_time "
+                "must not exceed training as_of_time"
+            )
         if effective_maturity_time > loaded.as_of_time:
             raise ModelReadyDataError(f"{spec.key}: label is not mature at training as_of_time")
         labels: dict[str, Any] = {
@@ -1287,6 +1295,90 @@ def _row_training_availability_time(row: PreparedRow) -> datetime:
     )
 
 
+def _survival_outcome_known_time(row: PreparedRow) -> datetime:
+    """Return the earliest UTC timestamp when a survival row's outcome is already known."""
+    maturity_time = _row_label_maturity_time(row)
+    deal_outcome = row.deal_outcome
+    if deal_outcome is None:
+        return maturity_time
+    candidates = [maturity_time]
+    duration_days = float(deal_outcome.duration_days)
+    if duration_days > 0.0:
+        candidates.append(row.temporal_value + timedelta(days=duration_days))
+    if deal_outcome.settlement_date is not None:
+        if isinstance(deal_outcome.settlement_date, datetime):
+            settlement_time = _timestamp(deal_outcome.settlement_date)
+        elif isinstance(deal_outcome.settlement_date, date):
+            settlement_time = _timestamp(deal_outcome.settlement_date)
+        else:
+            settlement_time = _timestamp(str(deal_outcome.settlement_date).strip())
+        if settlement_time > row.temporal_value:
+            candidates.append(settlement_time)
+    return min(candidates)
+
+
+def _validate_row_causal_bounds(rows: Sequence[PreparedRow]) -> None:
+    """Ensure every row respects feature<prediction order and training as_of_time bounds."""
+    for row in rows:
+        feature_snapshot_time = _timestamp(row.mapping["feature_snapshot_time"])
+        prediction_origin_time = _row_prediction_origin_time(row)
+        if feature_snapshot_time >= prediction_origin_time:
+            raise ModelReadyDataError(
+                "temporal validation rejected row: "
+                "feature_snapshot_time must precede prediction_origin_time"
+            )
+        raw_as_of = row.mapping.get("training_as_of_time")
+        if raw_as_of is not None:
+            as_of_time = _timestamp(raw_as_of)
+            if feature_snapshot_time > as_of_time or prediction_origin_time > as_of_time:
+                raise ModelReadyDataError(
+                    "temporal validation rejected row: feature_snapshot_time and "
+                    "prediction_origin_time must not exceed training as_of_time "
+                    f"{as_of_time.isoformat()}"
+                )
+            if _row_label_maturity_time(row) > as_of_time:
+                raise ModelReadyDataError(
+                    "temporal validation rejected row: label is not mature at "
+                    f"training as_of_time {as_of_time.isoformat()}"
+                )
+
+
+def _validate_holdout_rows(holdout_rows: Sequence[PreparedRow]) -> None:
+    """Reject holdout rows whose outcome is already known at snapshot or prediction time."""
+    invalid_survival = 0
+    invalid_horizon = 0
+    for row in holdout_rows:
+        feature_snapshot_time = _timestamp(row.mapping["feature_snapshot_time"])
+        prediction_origin_time = _row_prediction_origin_time(row)
+        if row.deal_outcome is not None:
+            outcome_known_time = _survival_outcome_known_time(row)
+            if (
+                feature_snapshot_time >= outcome_known_time
+                or prediction_origin_time >= outcome_known_time
+            ):
+                invalid_survival += 1
+        elif (
+            isinstance(row.mapping.get("features"), Mapping)
+            and row.mapping["features"].get("horizon_weeks") is not None
+        ):
+            maturity_time = _row_label_maturity_time(row)
+            if (
+                feature_snapshot_time >= maturity_time
+                or prediction_origin_time > maturity_time
+            ):
+                invalid_horizon += 1
+    if invalid_survival > 0:
+        raise ModelReadyDataError(
+            f"temporal validation rejected {invalid_survival} holdout survival row(s): "
+            "survival outcome is already known at feature_snapshot_time or prediction_origin_time"
+        )
+    if invalid_horizon > 0:
+        raise ModelReadyDataError(
+            f"temporal validation rejected {invalid_horizon} holdout forecast row(s): "
+            "horizon label is already mature at feature_snapshot_time or prediction_origin_time"
+        )
+
+
 def _holdout_maturity_cutoff(holdout_rows: Sequence[PreparedRow]) -> datetime:
     min_holdout_time = min(row.temporal_value for row in holdout_rows)
     first_holdout_prediction_time = min(_row_prediction_origin_time(row) for row in holdout_rows)
@@ -1298,6 +1390,7 @@ def _temporal_split(
     *,
     holdout_fraction: float,
 ) -> tuple[tuple[PreparedRow, ...], tuple[PreparedRow, ...]]:
+    _validate_row_causal_bounds(rows)
     unique_times = sorted({row.temporal_value for row in rows})
     if len(unique_times) < 2:
         raise ModelReadyDataError(
@@ -1310,6 +1403,7 @@ def _temporal_split(
     holdout = tuple(row for row in rows if row.temporal_value >= cutoff)
     if len(holdout) < 1:
         raise ModelReadyDataError("temporal split produced an empty or undersized partition")
+    _validate_holdout_rows(holdout)
     maturity_cutoff = _holdout_maturity_cutoff(holdout)
     pre_cutoff = tuple(row for row in rows if row.temporal_value < cutoff)
     training = tuple(
@@ -1336,12 +1430,15 @@ def _validate_temporal_partition(
         raise ModelReadyDataError(
             "temporal validation requires non-empty training (>=2) and holdout partitions"
         )
+    _validate_row_causal_bounds(training_rows)
+    _validate_row_causal_bounds(holdout_rows)
     max_training_time = max(row.temporal_value for row in training_rows)
     min_holdout_time = min(row.temporal_value for row in holdout_rows)
     if max_training_time >= min_holdout_time:
         raise ModelReadyDataError(
             "temporal validation requires all training rows to precede holdout cutoff"
         )
+    _validate_holdout_rows(holdout_rows)
     maturity_cutoff = _holdout_maturity_cutoff(holdout_rows)
     unavailable_count = sum(
         _row_training_availability_time(row) > maturity_cutoff for row in training_rows

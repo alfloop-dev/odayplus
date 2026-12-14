@@ -2022,6 +2022,321 @@ def test_temporal_row_availability_is_shared_by_split_and_direct_validation(
         assert not transport.objects
 
 
+def test_temporal_holdout_availability_rejects_future_as_of_and_known_survival_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = MODEL_SPECS["avm-liquidity"]
+    as_of_time = datetime(2026, 8, 1, tzinfo=UTC)
+    base_rows = _raw_liquidity_rows()
+    loaded = LoadedModelReadyRows(
+        rows=tuple(base_rows),
+        relation=spec.relation,
+        bounds=DataBounds(
+            datetime(2026, 1, 1, tzinfo=UTC),
+            datetime(2026, 7, 1, tzinfo=UTC),
+            1000,
+        ),
+        query_sha256="b" * 64,
+        as_of_time=as_of_time,
+    )
+
+    class PassSurvivalAdapter:
+        def __init__(self, *, model_version: str = "avm-liquidity-coxph-v1", **_kwargs: Any) -> None:
+            self.model_version = model_version
+            self._mean_duration = 0.0
+
+        def fit(self, records: Any) -> Any:
+            items = list(records)
+            self._mean_duration = sum(r.duration_days for r in items) / len(items)
+            return self
+
+        def predict(self, _features: dict[str, float]) -> Any:
+            return SimpleNamespace(expected_days=max(1.0, self._mean_duration - 2.0))
+
+    monkeypatch.setattr(
+        "product_ops.modeling.release.LifelinesLiquiditySurvivalAdapter",
+        PassSurvivalAdapter,
+    )
+
+    # 1. Control: normal holdout survival rows prepare, split, and validate cleanly.
+    prepared = prepare_model_rows(spec, loaded)
+    training, holdout = _temporal_split(prepared, holdout_fraction=spec.holdout_fraction)
+    assert len(training) == 75
+    assert len(holdout) == 32
+    control_report = _validate_survival_temporally(spec, training, holdout)
+    assert control_report.passed
+    assert {
+        seg["segment_value"]: seg["record_count"] for seg in control_report.segments
+    } == {"prime": 16, "secondary": 16}
+    assert all(seg["comparison"]["wape_comparable"] is True for seg in control_report.segments)
+
+    def unexpected_fit(**_kwargs: Any) -> Any:
+        pytest.fail("validation fitted a model before rejecting invalid holdout row")
+
+    monkeypatch.setattr(
+        "product_ops.modeling.release.LifelinesLiquiditySurvivalAdapter",
+        unexpected_fit,
+    )
+
+    target_index = next(
+        idx for idx, row in enumerate(holdout) if row.deal_outcome.outcome_id == "outcome-0130"
+    )
+    target_row = holdout[target_index]
+    assert base_rows[130]["outcome_id"] == "outcome-0130"
+    assert base_rows[130]["observation_date"].isoformat() == "2026-03-07"
+    assert base_rows[130]["settlement_date"].isoformat() == "2026-04-06"
+
+    def _mutate_prepared_row(
+        row: Any,
+        *,
+        snapshot_time: datetime | None = None,
+        prediction_time: datetime,
+    ) -> Any:
+        mapping = dict(row.mapping)
+        if snapshot_time is not None:
+            mapping["feature_snapshot_time"] = snapshot_time
+        mapping["prediction_origin_time"] = prediction_time
+        return replace(row, mapping=mapping)
+
+    # 2. Counterexample 1: rows[130] snapshot 2026-08-02, prediction 2026-08-02 + 1us > as_of 2026-08-01.
+    future_snapshot = datetime(2026, 8, 2, 0, 0, 0, tzinfo=UTC)
+    future_prediction = future_snapshot + timedelta(microseconds=1)
+    future_raw_rows = [dict(r) for r in base_rows]
+    future_raw_rows[130]["feature_snapshot_time"] = future_snapshot
+    future_raw_rows[130]["prediction_origin_time"] = future_prediction
+    future_loaded = replace(loaded, rows=tuple(future_raw_rows))
+
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        prepare_model_rows(spec, future_loaded)
+
+    future_prepared = tuple(
+        _mutate_prepared_row(
+            row,
+            snapshot_time=future_snapshot,
+            prediction_time=future_prediction,
+        )
+        if row is target_row
+        else row
+        for row in prepared
+    )
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        _temporal_split(future_prepared, holdout_fraction=spec.holdout_fraction)
+
+    future_holdout = tuple(
+        _mutate_prepared_row(
+            row,
+            snapshot_time=future_snapshot,
+            prediction_time=future_prediction,
+        )
+        if idx == target_index
+        else row
+        for idx, row in enumerate(holdout)
+    )
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        _validate_survival_temporally(spec, training, future_holdout)
+
+    future_transport = FakeGcsTransport()
+    future_repo = InMemoryLearningHubRepository()
+    future_app = BoundedModelTrainingRelease(
+        source=SimpleNamespace(inventory=lambda _s: None, load=lambda _s, _b: future_loaded),
+        service=LearningHubService(repository=future_repo),
+        artifact_store=GcsArtifactStore("gs://oday-model-artifacts/production", future_transport),
+        git_sha="abc1234",
+        actor="ml-training-operator",
+        decision_policy=default_model_performance_drift_policy("tenant-modeling"),
+    )
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        future_app.train(spec=spec, version="2026.07.24.5", bounds=loaded.bounds)
+    assert not future_transport.objects
+    assert future_repo.get_model_version(spec.model_name, "2026.07.24.5") is None
+    assert future_repo.get_model_card(spec.model_name, "2026.07.24.5") is None
+
+    # 3. Counterexample 2: rows[130] snapshot/prediction on or after 2026-04-06 settlement within as_of_time.
+    for snap_dt, pred_dt in (
+        (
+            datetime(2026, 4, 7, 0, 0, 0, tzinfo=UTC),
+            datetime(2026, 4, 7, 0, 0, 0, 1, tzinfo=UTC),
+        ),
+        (
+            datetime(2026, 4, 6, 0, 0, 0, tzinfo=UTC),
+            datetime(2026, 4, 6, 0, 0, 0, 1, tzinfo=UTC),
+        ),
+        (
+            None,
+            datetime(2026, 4, 7, 0, 0, 0, 1, tzinfo=UTC),
+        ),
+    ):
+        known_raw_rows = [dict(r) for r in base_rows]
+        if snap_dt is not None:
+            known_raw_rows[130]["feature_snapshot_time"] = snap_dt
+        known_raw_rows[130]["prediction_origin_time"] = pred_dt
+        known_loaded = replace(loaded, rows=tuple(known_raw_rows))
+        known_prepared = prepare_model_rows(spec, known_loaded)
+
+        with pytest.raises(ModelReadyDataError, match="survival outcome is already known"):
+            _temporal_split(known_prepared, holdout_fraction=spec.holdout_fraction)
+
+        known_holdout = tuple(
+            _mutate_prepared_row(
+                row,
+                snapshot_time=snap_dt,
+                prediction_time=pred_dt,
+            )
+            if idx == target_index
+            else row
+            for idx, row in enumerate(holdout)
+        )
+        with pytest.raises(ModelReadyDataError, match="survival outcome is already known"):
+            _validate_survival_temporally(spec, training, known_holdout)
+
+        known_transport = FakeGcsTransport()
+        known_repo = InMemoryLearningHubRepository()
+        known_app = BoundedModelTrainingRelease(
+            source=SimpleNamespace(
+                inventory=lambda _s: None,
+                load=lambda _s, _b, loaded_rows=known_loaded: loaded_rows,
+            ),
+            service=LearningHubService(repository=known_repo),
+            artifact_store=GcsArtifactStore(
+                "gs://oday-model-artifacts/production",
+                known_transport,
+            ),
+            git_sha="abc1234",
+            actor="ml-training-operator",
+            decision_policy=default_model_performance_drift_policy("tenant-modeling"),
+        )
+        with pytest.raises(ModelReadyDataError, match="survival outcome is already known"):
+            known_app.train(spec=spec, version="2026.07.24.6", bounds=loaded.bounds)
+        assert not known_transport.objects
+        assert known_repo.get_model_version(spec.model_name, "2026.07.24.6") is None
+        assert known_repo.get_model_card(spec.model_name, "2026.07.24.6") is None
+
+    # 4. Non-Forecast (sitescore) and Forecast (forecastops) holdout availability regressions.
+    sitescore_spec = MODEL_SPECS["sitescore"]
+    ss_start = datetime(2026, 1, 1, tzinfo=UTC)
+    ss_rows = []
+    for index in range(300):
+        opened = ss_start + timedelta(days=index // 2)
+        fmt = "flagship" if index % 2 == 0 else "express"
+        prior_rev = 500_000.0 + index * 1000.0
+        ss_rows.append(
+            {
+                "view_name": "candidate_site_view",
+                "view_version": "candidate-site-view-v2",
+                "entity_id": f"site-{index:04d}",
+                "tenant_id": "tenant-1",
+                "store_id": f"site-{index:04d}",
+                "h3_index": "894ba06299fffff",
+                "target_format_code": fmt,
+                "opened_on": opened.date(),
+                "feature_snapshot_time": opened - timedelta(days=1),
+                "prediction_origin_time": opened,
+                "label_maturity_time": opened + timedelta(days=90),
+                "source_snapshot_ids": [f"site-snap-{index:04d}"],
+                "is_training_eligible": True,
+                "latitude": 25.033,
+                "longitude": 121.565,
+                "geocode_confidence": 0.95,
+                "prior_90d_cell_net_revenue": prior_rev,
+                "prior_90d_cell_transaction_count": 1000 + index,
+                "prior_90d_cell_store_count": 3,
+                "realized_90d_net_revenue": prior_rev * 1.05,
+            }
+        )
+    ss_as_of = datetime(2026, 10, 1, tzinfo=UTC)
+    ss_loaded = LoadedModelReadyRows(
+        rows=tuple(ss_rows),
+        relation=sitescore_spec.relation,
+        bounds=DataBounds(ss_start, datetime(2026, 7, 1, tzinfo=UTC), 1000),
+        query_sha256="c" * 64,
+        as_of_time=ss_as_of,
+    )
+    ss_prepared = prepare_model_rows(sitescore_spec, ss_loaded)
+    ss_train, ss_holdout = _temporal_split(
+        ss_prepared, holdout_fraction=sitescore_spec.holdout_fraction
+    )
+
+    ss_future_snap = ss_as_of + timedelta(days=1)
+    ss_future_pred = ss_future_snap + timedelta(microseconds=1)
+    ss_future_raw = [dict(r) for r in ss_rows]
+    ss_future_raw[-1]["feature_snapshot_time"] = ss_future_snap
+    ss_future_raw[-1]["prediction_origin_time"] = ss_future_pred
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        prepare_model_rows(sitescore_spec, replace(ss_loaded, rows=tuple(ss_future_raw)))
+
+    ss_target = ss_holdout[-1]
+    ss_mutated_prepared = tuple(
+        _mutate_prepared_row(row, snapshot_time=ss_future_snap, prediction_time=ss_future_pred)
+        if row is ss_target
+        else row
+        for row in ss_prepared
+    )
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        _temporal_split(ss_mutated_prepared, holdout_fraction=sitescore_spec.holdout_fraction)
+    ss_mutated_holdout = (
+        *ss_holdout[:-1],
+        _mutate_prepared_row(
+            ss_target, snapshot_time=ss_future_snap, prediction_time=ss_future_pred
+        ),
+    )
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        _validate_regression_temporally(
+            sitescore_spec, ss_train, ss_mutated_holdout, trainer=unexpected_fit
+        )
+
+    fc_spec = MODEL_SPECS["forecastops"]
+    fc_rows = _raw_forecast_rows(240)
+    fc_loaded = _loaded(fc_rows)
+    fc_prepared = prepare_model_rows(fc_spec, fc_loaded)
+    fc_train, fc_holdout = _temporal_split(fc_prepared, holdout_fraction=fc_spec.holdout_fraction)
+
+    fc_target = fc_holdout[-1]
+    fc_future_snap = fc_loaded.as_of_time + timedelta(days=1)
+    fc_future_pred = fc_future_snap + timedelta(microseconds=1)
+    fc_future_raw = [dict(r) for r in fc_rows]
+    fc_origin_row = next(
+        r
+        for r in fc_future_raw
+        if r["date"] == fc_target.temporal_value.date()
+        and r["store_id"] == fc_target.segment_value
+    )
+    fc_origin_row["feature_snapshot_time"] = fc_future_snap
+    fc_origin_row["prediction_origin_time"] = fc_future_pred
+    with pytest.raises(
+        ModelReadyDataError,
+        match=r"(training as_of_time|horizon label maturity cannot precede prediction origin)",
+    ):
+        prepare_model_rows(fc_spec, replace(fc_loaded, rows=tuple(fc_future_raw)))
+    fc_mutated_prepared = tuple(
+        _mutate_prepared_row(row, snapshot_time=fc_future_snap, prediction_time=fc_future_pred)
+        if row is fc_target
+        else row
+        for row in fc_prepared
+    )
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        _temporal_split(fc_mutated_prepared, holdout_fraction=fc_spec.holdout_fraction)
+    fc_mutated_holdout = (
+        *fc_holdout[:-1],
+        _mutate_prepared_row(
+            fc_target, snapshot_time=fc_future_snap, prediction_time=fc_future_pred
+        ),
+    )
+    with pytest.raises(ModelReadyDataError, match="training as_of_time"):
+        _validate_regression_temporally(
+            fc_spec, fc_train, fc_mutated_holdout, trainer=unexpected_fit
+        )
+
+    fc_mature_pred = fc_target.label_maturity_time + timedelta(microseconds=1)
+    fc_known_holdout = (
+        *fc_holdout[:-1],
+        _mutate_prepared_row(fc_target, prediction_time=fc_mature_pred),
+    )
+    with pytest.raises(ModelReadyDataError, match="horizon label is already mature"):
+        _validate_regression_temporally(
+            fc_spec, fc_train, fc_known_holdout, trainer=unexpected_fit
+        )
+
+
 def test_survival_maturity_excludes_post_cutoff_settlements_and_isolates_future_outcomes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
