@@ -12103,93 +12103,6 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(status["handoffs"][0]["to"], "Orchestrator")
                 self.assertNotEqual(status["handoffs"][0]["from"], status["handoffs"][0]["to"])
 
-    def _apply_observed_manager_internal_resume_contract(
-        self,
-        config: dict[str, Any],
-        path: Path,
-        *,
-        target_task_id: str,
-        expected_revision: str,
-        revised_plan: str,
-    ) -> bool:
-        """Apply the de-identified canonical state contract observed for the
-        deployed manager's native ``internal blocker resume=true`` transaction.
-
-        This helper is NOT a repo-side unlock CLI or live production execution
-        of the unmerged exhaustion producer; it reproduces the exact CAS-gated
-        board transition recorded in live ``ai-activity-log.jsonl``
-        (``supervisor_plan_revised``: resolving the open ``Orchestrator``
-        blocker, clearing ``waiting_for``, setting ``status="in_progress"``,
-        and updating ``next``) so the repo scheduler's post-resume dispatch can
-        be verified without modifying ``scripts/ai_status.py``.
-        """
-        board = json.loads(path.read_text(encoding="utf-8"))
-        if board.get(supervisor.STATUS_WRITE_REVISION_FIELD) != expected_revision:
-            return False
-        target = next(
-            (
-                item
-                for item in (board.get("tasks") or [])
-                if isinstance(item, dict) and item.get("id") == target_task_id
-            ),
-            None,
-        )
-        if (
-            target is None
-            or supervisor.task_is_human_gate(target)
-            or bool(target.get("requires_human_approval"))
-            or bool(target.get("external_data_gate"))
-            or target.get("waiting_for") != "Orchestrator"
-        ):
-            return False
-        matching_blockers = [
-            blocker
-            for blocker in (board.get("blockers") or [])
-            if isinstance(blocker, dict)
-            and blocker.get("task_id") == target_task_id
-            and str(blocker.get("status") or "").lower() == "open"
-            and blocker.get("waiting_for") == "Orchestrator"
-        ]
-        if not matching_blockers:
-            return False
-
-        timestamp = supervisor.utc_now()
-        old_next = str(target.get("next") or "")
-        for blocker in matching_blockers:
-            blocker["status"] = "resolved"
-            blocker["resolved_at"] = timestamp
-        target.pop("waiting_for", None)
-        target["status"] = "in_progress"
-        target["next"] = revised_plan
-        target["last_update"] = timestamp
-        if not supervisor.commit_canonical_task_transition(config, board):
-            return False
-
-        supervisor.write_activity_log(
-            config,
-            {
-                "type": "note",
-                "task_id": target_task_id,
-                "agent": "Orchestrator",
-                "message": revised_plan,
-            },
-        )
-        supervisor.write_activity_log(
-            config,
-            {
-                "type": "supervisor_plan_revised",
-                "task_id": target_task_id,
-                "agent": "Orchestrator",
-                "message": "Contract reproduction of deployed internal blocker resume=true.",
-                "changes": {
-                    "waiting_for": ["Orchestrator", None],
-                    "next": [old_next, revised_plan],
-                    "status": ["blocked", "in_progress"],
-                },
-            },
-        )
-        return True
-
     def test_review_churn_waits_for_authorized_resume_after_orchestrator_plan(self) -> None:
         for exhausted, task_id, count in (
             (lane, task_id, count)
@@ -12332,41 +12245,111 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(next(b for b in json.loads(path.read_text())["blockers"] if b["task_id"] == task_id)["status"], "open")
                 self.assertEqual(supervisor.load_event_queue(config), [])
 
-                # Stage 3: Deployed manager's native `internal blocker resume=true` state contract
-                # refuses stale revisions and true Human/Ops gates, then releases only the recovery card.
-                revised_next = "Run competing-writer regression and repair per revised Supervisor plan."
-                self.assertFalse(
-                    self._apply_observed_manager_internal_resume_contract(
-                        config,
-                        path,
-                        target_task_id=task_id,
-                        expected_revision="initial",
-                        revised_plan=revised_next,
-                    )
-                )
-                self.assertEqual(path.read_text(), before)
-                pre_resume_board = json.loads(before)
-                current_rev = pre_resume_board[supervisor.STATUS_WRITE_REVISION_FIELD]
-                self.assertFalse(
-                    self._apply_observed_manager_internal_resume_contract(
-                        config,
-                        path,
-                        target_task_id=human_task_id,
-                        expected_revision=current_rev,
-                        revised_plan="Unauthorized human gate bypass",
-                    )
-                )
-                self.assertEqual(path.read_text(), before)
+    def test_review_churn_post_resume_board_fixture_dispatches_once_without_reblocking(self) -> None:
+        """Verify scheduler dispatch behavior from a post-resume board fixture.
 
-                self.assertTrue(
-                    self._apply_observed_manager_internal_resume_contract(
-                        config,
-                        path,
-                        target_task_id=task_id,
-                        expected_revision=current_rev,
-                        revised_plan=revised_next,
-                    )
+        Note: this fixture starts *after* an external Orchestrator resume cleared
+        the ``Orchestrator`` blocker; it verifies scheduler dispatch and stale-CAS
+        rejection, not deployed manager authorization itself.
+        """
+        for exhausted, task_id, count in (
+            (lane, task_id, count)
+            for lane in ("owners", "reviewers")
+            for task_id, count in (("RECOVERY-A", 4), ("RECOVERY-B", 12), ("RECOVERY-C", 98))
+        ):
+            with self.subTest(exhausted=exhausted, task_id=task_id, count=count), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                root = Path(directory)
+                human_task_id = f"{task_id}-HUMAN-WAIT"
+                plan = "Investigate the stale revision race with a competing-writer regression before repair"
+                verification = ["pytest existing.py race_regression.py"]
+                failed_owners = ["Codex", "Antigravity"] if exhausted == "owners" else ["Antigravity"]
+                resumed_task_fixture = {
+                    "id": task_id,
+                    "status": "in_progress",
+                    "owner": "Antigravity",
+                    "reviewer": "Pi",
+                    "task_class": "implementation",
+                    "priority": "P1",
+                    "branch": f"task/{task_id}",
+                    "artifacts": ["existing.py"],
+                    "verification": verification,
+                    "summary_zh": plan,
+                    "review_reopen_count": count,
+                    "review_churn_reassigned_at_count": count,
+                    "review_churn_epoch_failed_owners": failed_owners,
+                    "next": "Run competing-writer regression and repair per revised Supervisor plan.",
+                }
+                if exhausted == "reviewers":
+                    resumed_task_fixture["review_submission"] = {
+                        "remote_sha": "a" * 40,
+                        "source_head": "a" * 40,
+                        "source_base": "b" * 40,
+                        "source_authors": ["Antigravity", "Claude"],
+                        "submitted_by": "Antigravity",
+                    }
+                human_task = {
+                    "id": human_task_id,
+                    "status": "blocked",
+                    "waiting_for": "Human/Ops",
+                    "owner": "Codex",
+                    "reviewer": "Claude",
+                    "task_class": "implementation",
+                    "priority": "P1",
+                    "requires_human_approval": True,
+                    "next": "Operator production sign-off required",
+                }
+                status = {
+                    "tasks": [resumed_task_fixture, human_task],
+                    "blockers": [
+                        {
+                            "task_id": task_id,
+                            "owner": "Antigravity",
+                            "waiting_for": "Orchestrator",
+                            "message": "Awaiting Orchestrator decision",
+                            "status": "resolved",
+                            "created_at": "2026-12-14T09:00:00Z",
+                            "resolved_at": "2026-12-14T09:05:00Z",
+                        },
+                        {
+                            "task_id": human_task_id,
+                            "owner": "Codex",
+                            "waiting_for": "Human/Ops",
+                            "message": "Operator production sign-off required",
+                            "status": "open",
+                            "created_at": "2026-12-14T09:00:00Z",
+                        },
+                    ],
+                    "handoffs": [
+                        {
+                            "task_id": task_id,
+                            "from": "Antigravity",
+                            "to": "Orchestrator",
+                            "message": "Awaiting Orchestrator decision",
+                            "status": "done",
+                            "created_at": "2026-12-14T09:00:00Z",
+                        }
+                    ],
+                    "_status_write_revision": "post-resume-rev",
+                }
+                pre_resume_board = deepcopy(status)
+                pre_resume_board["_status_write_revision"] = "pre-resume-rev"
+                pre_resume_board["tasks"][0]["status"] = "blocked"
+                pre_resume_board["tasks"][0]["waiting_for"] = "Orchestrator"
+                pre_resume_board["tasks"][0]["review_churn_reassigned_at_count"] = count - 2
+                pre_resume_board["blockers"][0]["status"] = "open"
+
+                config, path, _events, state = self._enter_isolated_dispatch_harness(
+                    stack,
+                    root,
+                    status,
+                    reviewer_fallbacks={"Claude": ["Antigravity", "Codex"]} if exhausted == "reviewers" else None,
+                    real_event_queue=True,
                 )
+                config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+                config["providers"]["pi"] = {}
+                Path(config["paths"]["activity_log"]).write_text("")
+
+                # Stale pre-resume board cannot re-block or overwrite the post-resume state.
                 after_resume_text = path.read_text()
                 self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, pre_resume_board))
                 self.assertEqual(path.read_text(), after_resume_text)
@@ -12391,6 +12374,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(queued[0]["task_id"], task_id)
                 self.assertEqual(queued[0]["target_agent"], "antigravity")
                 self.assertEqual(queued[0]["reason"], "owned_in_progress_dispatch")
+
                 final_board = json.loads(path.read_text())
                 resumed_task = next(item for item in final_board["tasks"] if item["id"] == task_id)
                 final_human = next(item for item in final_board["tasks"] if item["id"] == human_task_id)
@@ -12405,15 +12389,15 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(resumed_task["summary_zh"], plan)
                 self.assertEqual(resumed_task["review_reopen_count"], count)
                 self.assertEqual(resumed_task["review_churn_reassigned_at_count"], count)
-                self.assertEqual(resumed_task["review_churn_epoch_failed_owners"], saved_task["review_churn_epoch_failed_owners"])
-                self.assertEqual(resumed_task.get("review_submission"), task.get("review_submission"))
+                self.assertEqual(resumed_task["review_churn_epoch_failed_owners"], failed_owners)
+                self.assertEqual(resumed_task.get("review_submission"), resumed_task_fixture.get("review_submission"))
                 self.assertEqual(next(b for b in final_board["blockers"] if b["task_id"] == task_id)["status"], "resolved")
                 self.assertEqual(final_human["status"], "blocked")
                 self.assertEqual(final_human["waiting_for"], "Human/Ops")
                 self.assertEqual(next(b for b in final_board["blockers"] if b["task_id"] == human_task_id)["status"], "open")
                 activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
                 self.assertEqual(sum(event["type"] == "wake_queued" for event in activities), 1)
-                self.assertEqual(sum(event["type"] == "review_churn_supervisor_recovery" for event in activities), 1)
+                self.assertEqual(sum(event["type"] == "review_churn_supervisor_recovery" for event in activities), 0)
                 self.assertTrue(any(event["type"] == "stale_status_write_rejected" for event in activities))
 
     def test_review_churn_blocker_transaction_rejects_stale_or_concurrent_boards(self) -> None:
@@ -12465,6 +12449,8 @@ class WorkerReassignmentTests(unittest.TestCase):
         *,
         reviewer_fallbacks: dict[str, list[str]] | None = None,
         real_event_queue: bool = False,
+        helper_lease_enabled: bool = False,
+        mock_auto_block: bool = True,
     ) -> tuple[dict[str, Any], Path, list[dict[str, Any]], dict[str, Any]]:
         import dispatch_engine
 
@@ -12478,7 +12464,13 @@ class WorkerReassignmentTests(unittest.TestCase):
             "assignee_field": "owner", "reviewer_field": "reviewer",
         }
         config["providers"] = {name: {} for name in ("antigravity", "codex", "claude")}
-        config["ready_dispatcher"] = {"helper_execution_lease": {"enabled": False}}
+        config["ready_dispatcher"] = {
+            "helper_execution_lease": (
+                {"enabled": True, "require_owner_saturated": False}
+                if helper_lease_enabled
+                else {"enabled": False}
+            )
+        }
         if reviewer_fallbacks:
             config["worker_reassignment"]["reviewer_fallbacks"] = reviewer_fallbacks
         path = Path(config["paths"]["status_file"])
@@ -12492,7 +12484,8 @@ class WorkerReassignmentTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
         stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
         stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
-        stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
+        if mock_auto_block:
+            stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
         stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
         events: list[dict[str, Any]] = []
         if real_event_queue:
@@ -12654,11 +12647,75 @@ class WorkerReassignmentTests(unittest.TestCase):
                     self.assertEqual(saved["tasks"][2]["next"], "Concurrent operator update")
                     self.assertEqual(len(saved["handoffs"]), 2)
 
-    def test_review_churn_retry_cas_conflict_and_saturation_defer_unresolved_tasks(self) -> None:
-        # 1. Retry-CAS conflict: both CAS attempts for CONCURRENT-1 collide;
-        #    CONCURRENT-1 stays in deferred_task_ids, board syncs to the latest
-        #    revision, CONCURRENT-3's concurrent update survives, and CONCURRENT-2
-        #    commits cleanly.
+        # Target task receives a concurrent non-blocking update before the first CAS write:
+        # CAS refuses overwrite, full dispatch_ready_tasks with idle owner + helper produces
+        # zero dispatch for the unresolved churn cards while an unrelated card dispatches,
+        # and the next tick commits cleanly without re-blocking already-settled cards.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            status = {
+                "tasks": [
+                    {
+                        "id": "CONCURRENT-1", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                        "task_class": "implementation", "priority": "P1", "review_reopen_count": 4,
+                        "review_churn_reassigned_at_count": 2, "review_churn_epoch_failed_owners": ["Codex"],
+                        "next": "Missing regression 1",
+                    },
+                    {
+                        "id": "CONCURRENT-2", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                        "task_class": "implementation", "priority": "P1", "review_reopen_count": 4,
+                        "review_churn_reassigned_at_count": 2, "review_churn_epoch_failed_owners": ["Codex"],
+                        "next": "Missing regression 2",
+                    },
+                    {
+                        "id": "NORMAL-1", "status": "todo", "owner": "Claude", "reviewer": "Codex",
+                        "task_class": "implementation", "priority": "P2", "review_reopen_count": 0,
+                        "next": "Ordinary ready work",
+                    },
+                ],
+                "blockers": [],
+                "handoffs": [],
+                "_status_write_revision": "initial",
+            }
+            config, path, events, state = self._enter_isolated_dispatch_harness(
+                stack, root, status, helper_lease_enabled=True,
+            )
+            config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+            config["providers"]["pi"] = {}
+            real_cas = supervisor.write_status_snapshot_if_current
+            cas_calls = {"count": 0}
+
+            def racing_target_cas(cfg, snap, counter=cas_calls, board_path=path, cas_fn=real_cas):
+                counter["count"] += 1
+                if counter["count"] == 1:
+                    latest = json.loads(board_path.read_text())
+                    latest["tasks"][0]["verification"] = ["pytest competing_writer.py"]
+                    latest["_status_write_revision"] = "concurrent-target-update"
+                    board_path.write_text(json.dumps(latest))
+                return cas_fn(cfg, snap)
+
+            with mock.patch.object(supervisor, "write_status_snapshot_if_current", side_effect=racing_target_cas):
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["claude", "antigravity", "codex", "pi"])
+            self.assertEqual([(ev["task_id"], ev["target_agent"]) for ev in events], [("NORMAL-1", "Claude")])
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["tasks"][0]["status"], "in_progress")
+            self.assertEqual(saved["tasks"][0]["verification"], ["pytest competing_writer.py"])
+            self.assertEqual(saved["tasks"][1]["status"], "blocked")
+            self.assertEqual(saved["tasks"][1]["waiting_for"], "Orchestrator")
+            activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+            self.assertFalse(any(ev["type"] == "task_assignment_integrity_repaired" for ev in activities))
+
+            # Tick 2: CONCURRENT-1 now commits once; CONCURRENT-2 is not re-handed-off; zero churn dispatch.
+            events.clear()
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["claude", "antigravity", "codex", "pi"])
+            self.assertEqual([(ev["task_id"], ev["target_agent"]) for ev in events], [("NORMAL-1", "Claude")])
+            saved_after = json.loads(path.read_text())
+            self.assertEqual(saved_after["tasks"][0]["status"], "blocked")
+            self.assertEqual(saved_after["tasks"][0]["waiting_for"], "Orchestrator")
+            self.assertEqual(saved_after["tasks"][0]["verification"], ["pytest competing_writer.py"])
+            self.assertEqual(len(saved_after["handoffs"]), 2)
+
+    def test_review_churn_retry_cas_conflict_full_dispatch_zero_dispatch_and_recovers(self) -> None:
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             root = Path(directory)
             status = {
@@ -12680,12 +12737,21 @@ class WorkerReassignmentTests(unittest.TestCase):
                         "owner": "Antigravity", "reviewer": "Claude", "task_class": "human_gate",
                         "priority": "P1", "next": "Initial wait",
                     },
+                    {
+                        "id": "NORMAL-1", "status": "todo", "owner": "Claude", "reviewer": "Codex",
+                        "task_class": "implementation", "priority": "P2", "review_reopen_count": 0,
+                        "next": "Normal task ready",
+                    },
                 ],
                 "blockers": [],
                 "handoffs": [],
                 "_status_write_revision": "initial",
             }
-            config, path, _events, state = self._enter_isolated_dispatch_harness(stack, root, status)
+            config, path, events, state = self._enter_isolated_dispatch_harness(
+                stack, root, status, helper_lease_enabled=True,
+            )
+            config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+            config["providers"]["pi"] = {}
             real_cas = supervisor.write_status_snapshot_if_current
             cas_calls = {"count": 0}
 
@@ -12698,102 +12764,214 @@ class WorkerReassignmentTests(unittest.TestCase):
                     board_path.write_text(json.dumps(latest))
                 return cas_fn(cfg, snap)
 
-            stack.enter_context(mock.patch.object(supervisor, "write_status_snapshot_if_current", side_effect=double_racing_cas))
-            deferred: set[str] = set()
-            board_snapshot = supervisor.load_status(config)
-            self.assertTrue(
-                supervisor.reassign_tasks_after_review_churn(
-                    config,
-                    state,
-                    board_snapshot,
-                    deferred_task_ids=deferred,
-                )
-            )
-            self.assertIn("CONCURRENT-1", deferred)
-            self.assertNotIn("CONCURRENT-2", deferred)
+            with mock.patch.object(supervisor, "write_status_snapshot_if_current", side_effect=double_racing_cas):
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["claude", "antigravity", "codex", "pi"])
+            self.assertEqual([(ev["task_id"], ev["target_agent"]) for ev in events], [("NORMAL-1", "Claude")])
             saved = json.loads(path.read_text())
             self.assertEqual(saved["tasks"][0]["status"], "in_progress")
             self.assertEqual(saved["tasks"][1]["status"], "blocked")
             self.assertEqual(saved["tasks"][1]["waiting_for"], "Orchestrator")
             self.assertEqual(saved["tasks"][2]["next"], "Concurrent update 2")
-            self.assertEqual(board_snapshot["_status_write_revision"], saved["_status_write_revision"])
+            activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+            self.assertFalse(any(ev["type"] == "task_assignment_integrity_repaired" for ev in activities))
 
-        # 2. Temporary owner candidate saturation exports task_id in deferred_task_ids
-        owner_sat_config = {
-            "account_pools": {
-                "agy_shared": {"max_concurrent": 1, "state": "healthy"},
+            # Tick 2 (no collision): CONCURRENT-1 blocks once for Orchestrator; CONCURRENT-2 is not re-handed-off.
+            events.clear()
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["claude", "antigravity", "codex", "pi"])
+            self.assertEqual([(ev["task_id"], ev["target_agent"]) for ev in events], [("NORMAL-1", "Claude")])
+            saved_after = json.loads(path.read_text())
+            self.assertEqual(saved_after["tasks"][0]["status"], "blocked")
+            self.assertEqual(saved_after["tasks"][0]["waiting_for"], "Orchestrator")
+            self.assertEqual(len(saved_after["handoffs"]), 2)
+            self.assertEqual(
+                {h["task_id"] for h in saved_after["handoffs"]},
+                {"CONCURRENT-1", "CONCURRENT-2"},
+            )
+
+    def test_review_churn_owner_saturation_full_dispatch_zero_dispatch_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            status = {
+                "tasks": [
+                    {
+                        "id": "OWNER-SAT-1", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                        "task_class": "implementation", "priority": "P1", "review_reopen_count": 2,
+                        "next": "Needs alternative owner",
+                    },
+                    {
+                        "id": "NORMAL-1", "status": "todo", "owner": "Antigravity", "reviewer": "Claude",
+                        "task_class": "implementation", "priority": "P2", "review_reopen_count": 0,
+                        "next": "Unrelated ready card for same owner",
+                    },
+                ],
+                "blockers": [],
+                "handoffs": [],
+                "_status_write_revision": "initial",
+            }
+            config, path, _events, state = self._enter_isolated_dispatch_harness(
+                stack,
+                root,
+                status,
+                real_event_queue=True,
+                helper_lease_enabled=True,
+                mock_auto_block=False,
+            )
+            config["account_pools"] = {
+                "agy_shared": {"max_concurrent": 2, "state": "healthy"},
                 "codex_main": {"max_concurrent": 1, "state": "healthy"},
                 "claude_main": {"max_concurrent": 1, "state": "healthy"},
-            },
-            "worker_reassignment": {
-                "enabled": True,
-                "review_churn": {"enabled": True, "reassign_after_reopens": 2, "require_different_account_pool": True},
-                "owner_fallbacks": {"Antigravity": ["Codex"]},
-            },
-            "agents": {
+                "pi_main": {"max_concurrent": 1, "state": "healthy"},
+            }
+            config["worker_reassignment"]["review_churn"]["require_different_account_pool"] = True
+            config["agents"] = {
                 "antigravity": {"display_name": "Antigravity", "provider": "antigravity", "account_pool": "agy_shared"},
                 "codex": {"display_name": "Codex", "provider": "codex", "account_pool": "codex_main"},
                 "claude": {"display_name": "Claude", "provider": "claude", "account_pool": "claude_main"},
-            },
-        }
-        owner_sat_status = {
-            "tasks": [{
-                "id": "OWNER-SAT-1", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
-                "review_reopen_count": 2,
-            }]
-        }
-        owner_sat_state = {
-            "workers": {
+                "pi": {"display_name": "Pi", "provider": "pi", "account_pool": "pi_main"},
+            }
+            config["providers"]["pi"] = {}
+            state["workers"] = {
                 "w1": {"run_id": "r1", "task_id": "OTHER-1", "agent_id": "codex", "quota_group": "codex_main", "status": "running"}
             }
-        }
-        owner_deferred: set[str] = set()
-        self.assertFalse(
-            supervisor.reassign_tasks_after_review_churn(
-                owner_sat_config, owner_sat_state, owner_sat_status, deferred_task_ids=owner_deferred,
-            )
-        )
-        self.assertEqual(owner_deferred, {"OWNER-SAT-1"})
-        self.assertEqual(owner_sat_status["tasks"][0]["status"], "in_progress")
 
-        # 3. Temporary reviewer candidate saturation exports task_id in deferred_task_ids
-        rev_sat_config = {
-            "account_pools": {
+            # Tick 1 (Codex busy): OWNER-SAT-1 stays in_progress with zero dispatch (owner & helper blocked),
+            # while unrelated NORMAL-1 still dispatches to Antigravity.
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"])
+            saved = json.loads(path.read_text())
+            sat_task = next(item for item in saved["tasks"] if item["id"] == "OWNER-SAT-1")
+            self.assertEqual(sat_task["status"], "in_progress")
+            self.assertEqual(sat_task["owner"], "Antigravity")
+            self.assertNotIn("waiting_for", sat_task)
+            queued = supervisor.load_event_queue(config)
+            self.assertEqual([(ev["task_id"], ev["target_agent"]) for ev in queued], [("NORMAL-1", "antigravity")])
+
+            # Tick 2 (Codex capacity recovers): OWNER-SAT-1 rotates to Codex and dispatches once.
+            state["workers"] = {}
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"])
+            saved_2 = json.loads(path.read_text())
+            sat_task_2 = next(item for item in saved_2["tasks"] if item["id"] == "OWNER-SAT-1")
+            self.assertEqual(sat_task_2["status"], "todo")
+            self.assertEqual(sat_task_2["owner"], "Codex")
+            self.assertEqual(sat_task_2["review_churn_reassigned_at_count"], 2)
+            self.assertEqual(sat_task_2["review_churn_epoch_failed_owners"], ["Antigravity"])
+            queued_2 = supervisor.load_event_queue(config)
+            sat_events = [ev for ev in queued_2 if ev["task_id"] == "OWNER-SAT-1"]
+            self.assertEqual([(ev["target_agent"], ev["reason"]) for ev in sat_events], [("codex", "owned_ready_dispatch")])
+
+            # Tick 3 (same epoch): no duplicate rotation or re-dispatch.
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"])
+            queued_3 = supervisor.load_event_queue(config)
+            self.assertEqual(len([ev for ev in queued_3 if ev["task_id"] == "OWNER-SAT-1"]), 1)
+
+    def test_review_churn_reviewer_saturation_full_dispatch_zero_dispatch_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            status = {
+                "tasks": [
+                    {
+                        "id": "REV-SAT-1", "status": "in_progress", "owner": "Antigravity", "reviewer": "",
+                        "task_class": "implementation", "priority": "P1", "review_reopen_count": 2,
+                        "next": "Needs independent reviewer",
+                    },
+                    {
+                        "id": "NORMAL-1", "status": "todo", "owner": "Codex", "reviewer": "Antigravity",
+                        "task_class": "implementation", "priority": "P2", "review_reopen_count": 0,
+                        "next": "Unrelated ready card",
+                    },
+                ],
+                "blockers": [],
+                "handoffs": [],
+                "_status_write_revision": "initial",
+            }
+            config, path, _events, state = self._enter_isolated_dispatch_harness(
+                stack,
+                root,
+                status,
+                reviewer_fallbacks={"Antigravity": ["Gemini"]},
+                real_event_queue=True,
+                helper_lease_enabled=True,
+                mock_auto_block=False,
+            )
+            config["account_pools"] = {
                 "agy_shared": {"max_concurrent": 1, "state": "healthy"},
-                "codex_main": {"max_concurrent": 1, "state": "healthy"},
+                "codex_main": {"max_concurrent": 2, "state": "healthy"},
                 "gemini_main": {"max_concurrent": 1, "state": "healthy"},
-            },
-            "worker_reassignment": {
-                "enabled": True,
-                "review_churn": {"enabled": True, "reassign_after_reopens": 2, "require_different_account_pool": True},
-                "owner_fallbacks": {"Antigravity": ["Codex"]},
-                "reviewer_fallbacks": {"Antigravity": ["Gemini"]},
-            },
-            "agents": {
+                "pi_main": {"max_concurrent": 1, "state": "healthy"},
+            }
+            config["worker_reassignment"]["review_churn"]["require_different_account_pool"] = True
+            config["agents"] = {
                 "antigravity": {"display_name": "Antigravity", "provider": "antigravity", "account_pool": "agy_shared"},
                 "codex": {"display_name": "Codex", "provider": "codex", "account_pool": "codex_main"},
                 "gemini": {"display_name": "Gemini", "provider": "gemini", "account_pool": "gemini_main"},
-            },
-        }
-        rev_sat_status = {
-            "tasks": [{
-                "id": "REV-SAT-1", "status": "in_progress", "owner": "Antigravity", "reviewer": "",
-                "review_reopen_count": 2,
-            }]
-        }
-        rev_sat_state = {
-            "workers": {
+                "pi": {"display_name": "Pi", "provider": "pi", "account_pool": "pi_main"},
+            }
+            config["providers"].update({"gemini": {}, "pi": {}})
+            state["workers"] = {
                 "w1": {"run_id": "r1", "task_id": "OTHER-2", "agent_id": "gemini", "quota_group": "gemini_main", "status": "running"}
             }
+
+            # Tick 1 (Gemini busy, Codex idle): REV-SAT-1 stays in_progress with owner=Antigravity,
+            # reviewer="", not hijacked by assignment normalization, zero dispatch for REV-SAT-1,
+            # while unrelated NORMAL-1 dispatches normally.
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "gemini", "pi"])
+            saved = json.loads(path.read_text())
+            sat_task = next(item for item in saved["tasks"] if item["id"] == "REV-SAT-1")
+            self.assertEqual(sat_task["status"], "in_progress")
+            self.assertEqual(sat_task["owner"], "Antigravity")
+            self.assertEqual(sat_task["reviewer"], "")
+            activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+            self.assertFalse(any(ev["type"] == "task_assignment_integrity_repaired" for ev in activities))
+            queued = supervisor.load_event_queue(config)
+            self.assertEqual([(ev["task_id"], ev["target_agent"]) for ev in queued], [("NORMAL-1", "codex")])
+
+            # Tick 2 (NORMAL-1 completed, Gemini recovers): REV-SAT-1 rotates to owner=Codex, reviewer=Gemini and dispatches once.
+            Path(config["paths"]["event_queue"]).write_text("")
+            state["workers"] = {}
+            config["ready_dispatcher"]["helper_execution_lease"]["require_owner_saturated"] = True
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "gemini", "pi"])
+            saved_2 = json.loads(path.read_text())
+            sat_task_2 = next(item for item in saved_2["tasks"] if item["id"] == "REV-SAT-1")
+            self.assertEqual(sat_task_2["status"], "todo")
+            self.assertEqual(sat_task_2["owner"], "Codex")
+            self.assertEqual(sat_task_2["reviewer"], "Gemini")
+            self.assertEqual(sat_task_2["review_churn_reassigned_at_count"], 2)
+            queued_2 = supervisor.load_event_queue(config)
+            sat_events = [ev for ev in queued_2 if ev["task_id"] == "REV-SAT-1"]
+            self.assertEqual([(ev["target_agent"], ev["reason"]) for ev in sat_events], [("codex", "owned_ready_dispatch")])
+
+            # Tick 3 (same epoch): no duplicate rotation or re-dispatch.
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "gemini", "pi"])
+            queued_3 = supervisor.load_event_queue(config)
+            self.assertEqual(len([ev for ev in queued_3 if ev["task_id"] == "REV-SAT-1"]), 1)
+
+    def test_agent_can_take_task_pending_review_churn_gate_and_opt_in(self) -> None:
+        config = self._escalation_config()
+        config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+        pending_task = {
+            "id": "PENDING-CHURN-1",
+            "status": "in_progress",
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            "task_class": "implementation",
+            "review_reopen_count": 2,
         }
-        rev_deferred: set[str] = set()
-        self.assertFalse(
-            supervisor.reassign_tasks_after_review_churn(
-                rev_sat_config, rev_sat_state, rev_sat_status, deferred_task_ids=rev_deferred,
+        normal_task = {
+            "id": "NORMAL-CHURN-0",
+            "status": "todo",
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            "task_class": "implementation",
+            "review_reopen_count": 0,
+        }
+        self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", pending_task, role="owner"))
+        self.assertFalse(supervisor.agent_can_take_task(config, "Pi", pending_task, role="helper"))
+        self.assertTrue(
+            supervisor.agent_can_take_task(
+                config, "Codex", pending_task, role="owner", allow_pending_review_churn=True
             )
         )
-        self.assertEqual(rev_deferred, {"REV-SAT-1"})
-        self.assertEqual(rev_sat_status["tasks"][0]["status"], "in_progress")
+        self.assertTrue(supervisor.agent_can_take_task(config, "Antigravity", normal_task, role="owner"))
+        self.assertTrue(supervisor.agent_can_take_task(config, "Pi", normal_task, role="helper"))
 
     def test_review_churn_explicit_human_obligation_full_dispatch_zero_redispatch_after_note(self) -> None:
         for case_name, task_overrides, run_pre_note in (

@@ -10,7 +10,7 @@ import re
 import signal
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from adapters.base import DeliveryRequest
 from common import (
@@ -49,7 +49,7 @@ def _sync_supervisor_scope() -> None:
     # Keep module-local definitions authoritative and avoid replacing them on sync.
     excluded = {
         "__name__", "__doc__", "__package__", "__loader__", "__spec__", "__file__", "__cached__", "__builtins__",
-        "Any", "_supervisor_module", "_sync_supervisor_scope", "_entrypoint", "_sync_scope_guard", "status_transition",
+        "Any", "NamedTuple", "_supervisor_module", "_sync_supervisor_scope", "_entrypoint", "_sync_scope_guard", "status_transition",
         "claude_model_selection_args", "configured_provider_binary", "provider_config_entry", "spawn_background_process",
         "protected_execution_paths", "ProtectedExecutionUnavailable",
         # The role/provider policy is a leaf that both this module and the
@@ -2467,6 +2467,7 @@ def agent_can_take_task(
     task: dict[str, Any] | None,
     *,
     role: str | None = None,
+    allow_pending_review_churn: bool = False,
 ) -> bool:
     name = str(agent_name or "").strip()
     if not name:
@@ -2498,6 +2499,13 @@ def agent_can_take_task(
         or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
         or bool(task.get("non_dispatchable"))
     ):
+        return False
+    # A task whose substantive review churn or explicit human-gate prose has
+    # not yet been handed off (e.g. deferred on CAS conflict or temporary
+    # candidate saturation) must not be dispatched back to its failing owner
+    # or a helper while awaiting handoff. Alternative candidate selection opts
+    # in via `allow_pending_review_churn=True`.
+    if not allow_pending_review_churn and _review_churn_task_state(config, task).pending_handoff:
         return False
     # Role/provider eligibility is asked here, once, for every lane that can
     # take work: initial assignment, repair, failover, churn rotation and
@@ -2666,6 +2674,13 @@ def owner_preference_applies_to_task(
         or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
         or bool(task.get("non_dispatchable"))
     ):
+        return False
+    # A task whose substantive review churn or explicit human-gate prose has
+    # not yet been handed off (e.g. deferred on CAS conflict or temporary
+    # candidate saturation) must not be dispatched back to its failing owner
+    # or a helper while awaiting handoff. Alternative candidate selection opts
+    # in via `allow_pending_review_churn=True`.
+    if not allow_pending_review_churn and _review_churn_task_state(config, task).pending_handoff:
         return False
     if task_closeout_owner_is_frozen(config, task):
         return False
@@ -2917,6 +2932,7 @@ def first_viable_agent(
     balance_load: bool = True,
     role: str = "owner",
     exclude_pools: set[str] | None = None,
+    allow_pending_review_churn: bool = False,
 ) -> str | None:
     known = known_agent_display_names(config)
     seen: set[str] = set()
@@ -2938,7 +2954,13 @@ def first_viable_agent(
                 continue
             if agent_account_pool_id(config, name) in excluded_pool_ids:
                 continue
-            if task is not None and not agent_can_take_task(config, name, task, role=role):
+            if task is not None and not agent_can_take_task(
+                config,
+                name,
+                task,
+                role=role,
+                allow_pending_review_churn=allow_pending_review_churn,
+            ):
                 continue
             # The pool exclusions above are the caller's; whether this name may
             # review the submitted work at all is the common source rule's, the
@@ -2984,6 +3006,7 @@ def has_configured_reassignment_candidates(
     task: dict[str, Any] | None = None,
     exclude_pools: set[str] | None = None,
     role: str = "owner",
+    allow_pending_review_churn: bool = False,
 ) -> bool:
     """Whether any *role-eligible* alternative is configured for this search.
 
@@ -3007,7 +3030,13 @@ def has_configured_reassignment_candidates(
         if name in known:
             if agent_account_pool_id(config, name) in excluded_pool_ids:
                 continue
-            if not agent_can_take_task(config, name, task, role=role):
+            if not agent_can_take_task(
+                config,
+                name,
+                task,
+                role=role,
+                allow_pending_review_churn=allow_pending_review_churn,
+            ):
                 continue
             if task is not None and role == "reviewer" and review_source_block_reason(config, task, name):
                 continue
@@ -3286,6 +3315,7 @@ _CONTINUATION_CONSUMED_RE = re.compile(
 
 _ENGINEERING_CODE_OR_TEST_CITATION_RE = re.compile(
     r"\btest_[a-z0-9_]+\.py\b"
+    r"|\btest_[a-z0-9_]{3,}\b"
     r"|\b[a-z0-9_./-]+\.py:\d+"
     r"|\b[a-z_][a-z0-9_]*:\d{2,}\b"
     r"|\b(?:unit\s+test|test\s+case|regression\s+test|reproduction\s+test)\b"
@@ -3374,6 +3404,111 @@ def _explicit_human_obligation_prose(task: dict[str, Any], raw_text: str) -> str
     return ""
 
 
+class _ReviewChurnTaskState(NamedTuple):
+    eligible: bool
+    reopen_count: int
+    raw_last_reassigned: int
+    last_reassigned_count: int
+    is_reset: bool
+    churn_due: bool
+    has_unhandled_reopen: bool
+    evidence: str
+    human_evidence: str
+    pending_handoff: bool
+
+
+_INERT_REVIEW_CHURN_TASK_STATE = _ReviewChurnTaskState(
+    eligible=False,
+    reopen_count=0,
+    raw_last_reassigned=0,
+    last_reassigned_count=0,
+    is_reset=False,
+    churn_due=False,
+    has_unhandled_reopen=False,
+    evidence="",
+    human_evidence="",
+    pending_handoff=False,
+)
+
+
+def _review_churn_task_state(
+    config: dict[str, Any],
+    task: dict[str, Any] | None,
+    *,
+    open_blockers: bool = False,
+) -> _ReviewChurnTaskState:
+    """Evaluate shared review-churn epoch and pending-handoff state for a task."""
+    settings = review_churn_settings(config)
+    if not settings.get("enabled", True) or not isinstance(task, dict):
+        return _INERT_REVIEW_CHURN_TASK_STATE
+    eligible_statuses = {str(value).strip().lower() for value in settings.get("eligible_statuses", [])}
+    if str(task.get("status") or "").strip().lower() not in eligible_statuses:
+        return _INERT_REVIEW_CHURN_TASK_STATE
+    # This policy is not authority to release any existing wait or permit.
+    if (
+        task_is_human_gate(task)
+        or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        or task.get("waiting_for")
+        or task.get("human_continuation_approval") is not None
+        or open_blockers
+    ):
+        return _INERT_REVIEW_CHURN_TASK_STATE
+    owner = str(task.get("owner") or "").strip()
+    if not owner or is_human_gate_agent(owner):
+        return _INERT_REVIEW_CHURN_TASK_STATE
+    try:
+        threshold = max(2, int(settings.get("reassign_after_reopens", 2) or 2))
+    except (TypeError, ValueError):
+        threshold = 2
+    try:
+        reopen_count = substantive_review_reopen_count(task)
+        raw_last_reassigned = max(0, int(task.get("review_churn_reassigned_at_count", 0) or 0))
+        # If reopen_count was reset below the previous reassignment count, start a new epoch with last_reassigned_count=0
+        last_reassigned_count = raw_last_reassigned if raw_last_reassigned <= reopen_count else 0
+    except (TypeError, ValueError):
+        return _INERT_REVIEW_CHURN_TASK_STATE
+
+    is_reset = raw_last_reassigned > reopen_count or reopen_count == 0
+    # Prefer the most recent substantive finding over a later routing note.
+    history = task.get("review_reopen_history")
+    finding = next(
+        (
+            item
+            for item in reversed(history if isinstance(history, list) else [])
+            if isinstance(item, dict)
+            and substantive_review_reopen_count({"review_reopen_history": [item]})
+        ),
+        {},
+    )
+    finding_message = str(finding.get("message") or "").strip()
+    next_message = str(task.get("next") or "").strip()
+    evidence = finding_message or next_message
+    churn_due = reopen_count >= threshold and reopen_count - last_reassigned_count >= threshold
+    has_unhandled_reopen = reopen_count > last_reassigned_count
+
+    # Only treat current explicit human/external obligations as Human/Ops
+    # gates; never infer human duties from engineering/test citations,
+    # prior-epoch history after continuation consumption, or bare nouns.
+    human_evidence = ""
+    if has_unhandled_reopen and finding_message:
+        human_evidence = _explicit_human_obligation_prose(task, finding_message)
+    if not human_evidence and next_message:
+        human_evidence = _explicit_human_obligation_prose(task, next_message)
+
+    return _ReviewChurnTaskState(
+        eligible=True,
+        reopen_count=reopen_count,
+        raw_last_reassigned=raw_last_reassigned,
+        last_reassigned_count=last_reassigned_count,
+        is_reset=is_reset,
+        churn_due=churn_due,
+        has_unhandled_reopen=has_unhandled_reopen,
+        evidence=evidence,
+        human_evidence=human_evidence,
+        pending_handoff=bool(churn_due or human_evidence),
+    )
+
+
 @_entrypoint
 def reassign_tasks_after_review_churn(
     config: dict[str, Any],
@@ -3382,7 +3517,6 @@ def reassign_tasks_after_review_churn(
     *,
     provider_report: dict[str, Any] | None = None,
     skip_task_ids: set[str] | None = None,
-    deferred_task_ids: set[str] | None = None,
 ) -> bool:
     """Move repeatedly rejected work to another healthy provider/account pool.
 
@@ -3425,10 +3559,6 @@ def reassign_tasks_after_review_churn(
 
     changed = False
 
-    def _mark_deferred(target_task_id: str) -> None:
-        if deferred_task_ids is not None and target_task_id:
-            deferred_task_ids.add(target_task_id)
-
     def _task_and_blockers(
         board: dict[str, Any] | None,
         target_task_id: str,
@@ -3455,13 +3585,9 @@ def reassign_tasks_after_review_churn(
         target_task_id: str,
         pre_cas_task: dict[str, Any],
         pre_cas_blockers: list[dict[str, Any]],
-        *,
-        defer_if_unresolved: bool,
     ) -> bool:
         previous_revision = status.get(STATUS_WRITE_REVISION_FIELD)
         if not previous_revision:
-            if defer_if_unresolved:
-                _mark_deferred(target_task_id)
             return False
         latest = load_status(config)
         if (
@@ -3473,15 +3599,7 @@ def reassign_tasks_after_review_churn(
             latest_task, latest_blockers = _task_and_blockers(latest, target_task_id)
             if attempt == 0 and latest_task == pre_cas_task and latest_blockers == pre_cas_blockers:
                 return True
-            if (
-                defer_if_unresolved
-                and isinstance(latest_task, dict)
-                and str(latest_task.get("status") or "").strip().lower() in eligible_statuses
-            ):
-                _mark_deferred(target_task_id)
             return False
-        if defer_if_unresolved:
-            _mark_deferred(target_task_id)
         return False
 
     for task_id in candidate_task_ids:
@@ -3498,35 +3616,26 @@ def reassign_tasks_after_review_churn(
             )
             if snapshot is None:
                 break
-            if str(snapshot.get("status") or "").strip().lower() not in eligible_statuses:
+            has_open_blocker = any(
+                blocker.get("task_id") == task_id and blocker.get("status") != "resolved"
+                for blocker in (status.get("blockers") or [])
+                if isinstance(blocker, dict)
+            )
+            churn_state = _review_churn_task_state(
+                config,
+                snapshot,
+                open_blockers=has_open_blocker,
+            )
+            if not churn_state.eligible:
                 break
-            # This policy is not authority to release any existing wait or permit.
-            if (
-                task_is_human_gate(snapshot)
-                or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(snapshot)
-                or snapshot.get("waiting_for")
-                or snapshot.get("human_continuation_approval") is not None
-                or any(
-                    blocker.get("task_id") == task_id and blocker.get("status") != "resolved"
-                    for blocker in (status.get("blockers") or []) if isinstance(blocker, dict)
-                )
-            ):
-                break
-            try:
-                reopen_count = substantive_review_reopen_count(snapshot)
-                raw_last_reassigned = max(0, int(snapshot.get("review_churn_reassigned_at_count", 0) or 0))
-                # If reopen_count was reset below the previous reassignment count, start a new epoch with last_reassigned_count=0
-                last_reassigned_count = raw_last_reassigned if raw_last_reassigned <= reopen_count else 0
-            except (TypeError, ValueError):
-                break
+            reopen_count = churn_state.reopen_count
+            raw_last_reassigned = churn_state.raw_last_reassigned
+            is_reset = churn_state.is_reset
             owner = str(snapshot.get("owner") or "").strip()
             reviewer = str(snapshot.get("reviewer") or "").strip()
-            if not owner or is_human_gate_agent(owner):
-                break
 
             # Collect failed owners in the current review churn epoch to avoid bouncing.
             # An explicit reset (e.g. reopen_count < raw_last_reassigned or reopen_count == 0) resets epoch history.
-            is_reset = raw_last_reassigned > reopen_count or reopen_count == 0
             if is_reset and (
                 raw_last_reassigned > 0
                 or bool(snapshot.get("review_churn_previous_owner"))
@@ -3559,33 +3668,14 @@ def reassign_tasks_after_review_churn(
                             task_id,
                             pre_cas_task,
                             pre_cas_blockers,
-                            defer_if_unresolved=False,
                         )
                     ):
                         continue
                     break
 
-            # Prefer the most recent substantive finding over a later routing note.
-            history = snapshot.get("review_reopen_history")
-            finding = next((
-                item for item in reversed(history if isinstance(history, list) else [])
-                if isinstance(item, dict)
-                and substantive_review_reopen_count({"review_reopen_history": [item]})
-            ), {})
-            finding_message = str(finding.get("message") or "").strip()
-            next_message = str(snapshot.get("next") or "").strip()
-            evidence = finding_message or next_message
-            churn_due = reopen_count >= threshold and reopen_count - last_reassigned_count >= threshold
-            has_unhandled_reopen = reopen_count > last_reassigned_count
-
-            # Only treat current explicit human/external obligations as Human/Ops
-            # gates; never infer human duties from engineering/test citations,
-            # prior-epoch history after continuation consumption, or bare nouns.
-            human_evidence = ""
-            if has_unhandled_reopen and finding_message:
-                human_evidence = _explicit_human_obligation_prose(snapshot, finding_message)
-            if not human_evidence and next_message:
-                human_evidence = _explicit_human_obligation_prose(snapshot, next_message)
+            evidence = churn_state.evidence
+            churn_due = churn_state.churn_due
+            human_evidence = churn_state.human_evidence
 
             if human_evidence:
                 human_wait_message = (
@@ -3626,7 +3716,6 @@ def reassign_tasks_after_review_churn(
                         task_id,
                         pre_cas_task,
                         pre_cas_blockers,
-                        defer_if_unresolved=True,
                     )
                 ):
                     continue
@@ -3665,6 +3754,7 @@ def reassign_tasks_after_review_churn(
                 status=status,
                 role="owner",
                 exclude_pools=excluded_pools,
+                allow_pending_review_churn=True,
             )
             if not new_owner or is_human_gate_agent(new_owner):
                 if has_configured_reassignment_candidates(
@@ -3674,8 +3764,8 @@ def reassign_tasks_after_review_churn(
                     task=snapshot,
                     exclude_pools=excluded_pools,
                     role=ROLE_OWNER,
+                    allow_pending_review_churn=True,
                 ):
-                    _mark_deferred(task_id)
                     break
                 recovery_reason = "no independent alternative owner remains in this review epoch"
                 new_owner = owner
@@ -3687,7 +3777,6 @@ def reassign_tasks_after_review_churn(
             # established the rotation waits: no reviewer can be shown independent.
             source = task_review_source_identity(config, snapshot)
             if source.error and not recovery_reason:
-                _mark_deferred(task_id)
                 break
             author_pool_exclusions = set(source.pools)
             # Retaining actors on a blocked card grants no new review authority.
@@ -3708,6 +3797,7 @@ def reassign_tasks_after_review_churn(
                         balance_load=False,
                         role="reviewer",
                         exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
+                        allow_pending_review_churn=True,
                     )
                     if reviewer
                     else None
@@ -3726,6 +3816,7 @@ def reassign_tasks_after_review_churn(
                         status=status,
                         role="reviewer",
                         exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
+                        allow_pending_review_churn=True,
                     )
             if not new_reviewer:
                 reviewer_pool_exclusions = {agent_account_pool_id(config, new_owner)} | author_pool_exclusions
@@ -3737,8 +3828,8 @@ def reassign_tasks_after_review_churn(
                     task=snapshot,
                     exclude_pools=reviewer_pool_exclusions,
                     role=ROLE_REVIEWER,
+                    allow_pending_review_churn=True,
                 ):
-                    _mark_deferred(task_id)
                     break
                 recovery_reason = recovery_reason or f"no independent reviewer is configured for proposed owner {new_owner}"
 
@@ -3785,7 +3876,6 @@ def reassign_tasks_after_review_churn(
                         task_id,
                         pre_cas_task,
                         pre_cas_blockers,
-                        defer_if_unresolved=True,
                     )
                 ):
                     continue
