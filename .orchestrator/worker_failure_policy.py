@@ -2675,13 +2675,6 @@ def owner_preference_applies_to_task(
         or bool(task.get("non_dispatchable"))
     ):
         return False
-    # A task whose substantive review churn or explicit human-gate prose has
-    # not yet been handed off (e.g. deferred on CAS conflict or temporary
-    # candidate saturation) must not be dispatched back to its failing owner
-    # or a helper while awaiting handoff. Alternative candidate selection opts
-    # in via `allow_pending_review_churn=True`.
-    if not allow_pending_review_churn and _review_churn_task_state(config, task).pending_handoff:
-        return False
     if task_closeout_owner_is_frozen(config, task):
         return False
     task_class = str(task.get("task_class") or "").strip().lower()
@@ -3490,10 +3483,11 @@ def _review_churn_task_state(
     # gates; never infer human duties from engineering/test citations,
     # prior-epoch history after continuation consumption, or bare nouns.
     human_evidence = ""
-    if has_unhandled_reopen and finding_message:
-        human_evidence = _explicit_human_obligation_prose(task, finding_message)
-    if not human_evidence and next_message:
-        human_evidence = _explicit_human_obligation_prose(task, next_message)
+    if has_unhandled_reopen:
+        if finding_message:
+            human_evidence = _explicit_human_obligation_prose(task, finding_message)
+        if not human_evidence and next_message:
+            human_evidence = _explicit_human_obligation_prose(task, next_message)
 
     return _ReviewChurnTaskState(
         eligible=True,
