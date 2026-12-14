@@ -491,11 +491,11 @@ class BusinessWeb:
                 "growth",
                 action=audit_action,
                 resource=f"priceops/plans/{self.plan['plan_id']}",
-                reason=str(
-                    ctx.body.get("reason")
-                    or ctx.body.get("comment")
-                    or ("submitted for pilot approval" if price_act == "submit" else f"PriceOps {price_act}")
-                ).strip(),
+                reason=(
+                    ctx.body["reason"].strip()
+                    if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                    else bj.PRICEOPS_DEFAULT_REASONS.get(price_act, "")
+                ),
                 metadata={"plan_id": self.plan["plan_id"]},
             )
             return Resp(200, self.plan)
@@ -956,7 +956,7 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
         "transition": {"action": "triage", "body": {"note": "Field lead to inspect the chiller"}}
     }
     scopes["growth"]["writes"] = {
-        "price_action": {"action": "submit", "body": {"comment": "Q4 basket price move"}},
+        "price_action": {"action": "submit", "body": {"reason": "Q4 basket price move"}},
         "adlift_job": {
             "action": "incrementality",
             "body": {

@@ -733,3 +733,259 @@ def test_unhashable_json_values_never_raise_typeerror_in_runner_or_gate(bad_valu
     fixtures.reseal(good_policy)
     assert "business_journey:intake" in fixtures.failing_checks(good_policy)
     assert fixtures.gate_report(good_policy)["full_acceptance"]["status"] == "BLOCKED"
+
+
+def test_final_readback_get_foreign_tenant_fails_runner_and_gate() -> None:
+    class ForeignReadbackIssueWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and path == "/api/v1/operator/store-ops/issues/SO-ISS-1001"
+                and resp.status == 200
+                and resp.payload.get("issue", {}).get("status") == "triaged"
+            ):
+                resp.payload["issue"]["tenantId"] = fixtures.FOREIGN_TENANT
+            return resp
+
+    receipt, _, _ = fixtures.run(ForeignReadbackIssueWeb(), selection=["operations"])
+    entry = receipt["journeys"]["operations"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "operations") == {
+        "readback:readback_issue:tenant_binding": "tenant-isolation"
+    }
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_final_readback_get_foreign_store_scope_fails_runner_and_gate() -> None:
+    class ForeignReadbackStoreWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and path.startswith("/api/v1/operator/shell/franchisee?storeId=ST-0412")
+                and resp.status == 200
+                and resp.payload.get("reports")
+            ):
+                resp.payload["meta"]["scope"]["storeId"] = "ST-0999"
+            return resp
+
+    receipt, _, _ = fixtures.run(ForeignReadbackStoreWeb(), selection=["franchise"])
+    entry = receipt["journeys"]["franchise"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "franchise") == {
+        "readback:readback_own_store:scope_binding": "tenant-isolation"
+    }
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "scope_foreign_tenant",
+        "foreign_record_matches_own",
+        "denied_account_matches_primary",
+        "actor_account_mismatch",
+        "denied_holds_write_role",
+        "denied_holds_grant",
+    ],
+)
+def test_resealed_contradictory_scope_actor_or_foreign_identity_is_blocked(
+    tamper_case: str,
+) -> None:
+    receipt, _, _ = fixtures.run()
+    franchise = receipt["journeys"]["franchise"]
+    if tamper_case == "scope_foreign_tenant":
+        franchise["scope"]["tenant_id"] = fixtures.FOREIGN_TENANT
+    elif tamper_case == "foreign_record_matches_own":
+        franchise["scope"]["foreign_records"]["store_id"] = "ST-0412"
+    elif tamper_case == "denied_account_matches_primary":
+        franchise["scope"]["account_ids"]["denied"] = franchise["scope"]["account_ids"]["primary"]
+    elif tamper_case == "actor_account_mismatch":
+        franchise["actor"]["account_ids"]["primary"] = fixtures.FOREIGN_TENANT
+    elif tamper_case == "denied_holds_write_role":
+        franchise["actor"]["verified_business_roles"]["denied"] = [
+            "operations_manager",
+            "franchisee",
+        ]
+    else:
+        franchise["actor"]["verified_grants"]["denied"] = dict(
+            franchise["actor"]["verified_grants"]["primary"]
+        )
+
+    fixtures.reseal(receipt)
+    assert "business_journey:franchise" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_audit_events_non_200_response_with_events_body_fails_runner_and_gate() -> None:
+    class Audit503Web(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "GET" and path.startswith("/api/v1/audit/events") and resp.status == 200:
+                if any(
+                    e.get("event_type") == "intake.submitted"
+                    for e in resp.payload.get("events", [])
+                ):
+                    return fixtures.Resp(503, resp.payload)
+            return resp
+
+    receipt, _, _ = fixtures.run(Audit503Web(), selection=["intake"])
+    entry = receipt["journeys"]["intake"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "intake") == {"audit:policy_blocked_submission": "audit"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("bad_outcome", ["rejected", "", None])
+def test_intake_policy_non_accepted_business_audit_outcome_fails_runner_and_gate(
+    bad_outcome: str | None,
+) -> None:
+    class RejectedAuditOutcomeWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path == "/api/v1/canonical-intakes" and resp.status < 400:
+                for event in reversed(self.audit):
+                    if event.get("event_type") == "intake.submitted":
+                        event["outcome"] = bad_outcome
+                        break
+            return resp
+
+    receipt, _, _ = fixtures.run(RejectedAuditOutcomeWeb(), selection=["intake"])
+    entry = receipt["journeys"]["intake"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "intake") == {"audit:policy_blocked_submission": "audit"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("bad_outcome", ["idempotent_replay", "rejected"])
+def test_adlift_non_accepted_business_audit_outcome_fails_runner_and_gate(
+    bad_outcome: str,
+) -> None:
+    class ReplayAdliftAuditWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path == "/api/v1/adlift/incrementality-jobs" and resp.status < 400:
+                for event in reversed(self.audit):
+                    if event.get("event_type") == "adlift.incrementality_evaluated.v1":
+                        event["outcome"] = bad_outcome
+                        break
+            return resp
+
+    receipt, _, _ = fixtures.run(ReplayAdliftAuditWeb(), selection=["growth"])
+    entry = receipt["journeys"]["growth"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "growth") == {"audit:adlift_job": "audit"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_resealed_platform_audit_ref_rejected_outcome_is_blocked() -> None:
+    receipt, _, _ = fixtures.run()
+    receipt["journeys"]["franchise"]["audit_refs"][0]["outcome"] = "rejected"
+    fixtures.reseal(receipt)
+    assert "business_journey:franchise" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_adlift_response_audit_event_id_mismatch_fails_runner_and_gate() -> None:
+    class MismatchedAdliftAuditIdWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path == "/api/v1/adlift/incrementality-jobs" and resp.status < 400:
+                resp.payload["audit_event_id"] = "evt-9999"
+            return resp
+
+    receipt, _, _ = fixtures.run(MismatchedAdliftAuditIdWeb(), selection=["growth"])
+    entry = receipt["journeys"]["growth"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "growth") == {"audit:adlift_job": "audit"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("tamper_kind", ["job_id", "result_id", "drop_captured_audit_id"])
+def test_resealed_growth_job_ref_and_adlift_audit_id_binding_is_enforced(
+    tamper_kind: str,
+) -> None:
+    receipt, _, _ = fixtures.run()
+    growth = receipt["journeys"]["growth"]
+    if tamper_kind == "job_id":
+        growth["job_refs"][0]["job_id"] = "ALJ-other"
+    elif tamper_kind == "result_id":
+        growth["job_refs"][0]["result_id"] = "ALR-other"
+    else:
+        growth["captured"].pop("adlift_audit_event_id")
+
+    fixtures.reseal(receipt)
+    assert "business_journey:growth" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_priceops_submit_reason_matches_native_contract_not_comment() -> None:
+    from apps.api.app.routes.priceops import PriceOpsSubmitPayload
+
+    assert "reason" in PriceOpsSubmitPayload.model_fields
+    assert "comment" not in PriceOpsSubmitPayload.model_fields
+
+    scope = fixtures.scope_document()
+    scope["journeys"]["growth"]["writes"]["price_action"] = {
+        "action": "submit",
+        "body": {"comment": "ignored comment"},
+    }
+    receipt, _, _ = fixtures.run(scope=scope, selection=["growth"])
+    growth = receipt["journeys"]["growth"]
+    assert growth["status"] == "PASSED"
+    assert growth["scope"]["authorized_outcomes"]["price_action_reason"] == "submitted for pilot approval"
+
+    class CommentReasonAuditWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and "/priceops/plans/" in path and resp.status < 400:
+                for event in reversed(self.audit):
+                    if event.get("event_type") == "priceops.submitted.v1":
+                        event["metadata"]["reason"] = "ignored comment"
+                        break
+            return resp
+
+    bad_receipt, _, _ = fixtures.run(CommentReasonAuditWeb(), scope=scope, selection=["growth"])
+    assert bad_receipt["journeys"]["growth"]["status"] == "FAILED"
+    assert fixtures.blockers(bad_receipt, "growth") == {"audit:price_action": "audit"}
+    assert fixtures.gate_report(bad_receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("target", ["policy_correlation", "write_correlation"])
+def test_unhashable_correlation_id_in_resealed_receipt_is_blocked_without_typeerror(
+    target: str,
+) -> None:
+    receipt, _, _ = fixtures.run()
+    if target == "policy_correlation":
+        intake = receipt["journeys"]["intake"]
+        intake["policy_outcome"]["correlation_id"] = ["x"]
+        intake["correlation_ids"]["policy_blocked_submission"] = ["x"]
+        expected_check = "business_journey:intake"
+    else:
+        receipt["journeys"]["operations"]["correlation_ids"]["transition"] = ["x"]
+        expected_check = "business_journey:operations"
+
+    fixtures.reseal(receipt)
+    assert expected_check in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
