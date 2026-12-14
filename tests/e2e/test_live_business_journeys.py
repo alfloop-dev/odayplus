@@ -548,7 +548,9 @@ class BusinessWeb:
                 "ALJ-77",
                 action="run_model",
                 resource="adlift/incrementality-job",
-                reason=str(ctx.body.get("reason") or "AdLift incrementality evaluation job").strip(),
+                reason=ctx.body["reason"].strip()
+                if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                else "",
             )
             self.report = {**self.report, "report_id": "ALR-77"}
             return Resp(
@@ -685,7 +687,9 @@ class BusinessWeb:
                 "expansion",
                 action="rebalance.netplan.solved",
                 resource=f"operator/network-rebalance/stores/{self.rebalance['id']}",
-                reason=str(ctx.body.get("reason") or "Operator network rebalance canonical solve").strip(),
+                reason=ctx.body["reason"].strip()
+                if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                else "",
                 metadata={"scenarioId": self.scenario["scenario_id"]},
             )
             return Resp(200, {"store": self.rebalance,
@@ -1012,12 +1016,16 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
         "adlift_job": {
             "action": "incrementality",
             "body": {
-                "campaigns": [{"campaign_id": "CMP-3001", "source_snapshot_ids": ["snap-201"]}]
+                "campaigns": [{"campaign_id": "CMP-3001", "source_snapshot_ids": ["snap-201"]}],
+                "reason": "Offline Q4 AdLift incrementality run",
             },
         },
     }
     scopes["expansion"]["writes"] = {
-        "solve": {"action": "solve", "body": {}},
+        "solve": {
+            "action": "solve",
+            "body": {"reason": "Offline canonical NetPlan rebalance solve"},
+        },
         "submit": {"action": "submit", "body": {}},
         "decide": {"action": "approved", "body": {
             "decision": "approved", "actor_id": account_id(ACTORS["expansion"]["approver"]),
