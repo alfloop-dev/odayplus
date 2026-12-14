@@ -57,6 +57,7 @@ from modules.learninghub.infrastructure.mlflow_adapter import (
     release_governance_values,
 )
 from product_ops.modeling.contracts import MODEL_SPECS, DataBounds
+from product_ops.modeling.install_views import ModelReadyViewInstaller
 from product_ops.modeling.release import prepare_model_rows
 from product_ops.modeling.storage import ModelReadyDataError, PostgresModelReadySource
 from shared.governance import default_model_performance_drift_policy
@@ -70,7 +71,6 @@ from shared.infrastructure.persistence import (
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration.test_model_ready_geo_views import (
     H3_INDEX,
-    MODEL_READY_SQL,
     ORIGIN,
     _install_minimal_authoritative_schema,
     _PsycopgInstallationClient,
@@ -553,8 +553,9 @@ def test_real_geo_rows_diagnose_dataset_snapshot_maturity_blocker(
     with intake_blank_db.connect() as connection:
         _install_minimal_authoritative_schema(connection)
         tenant_a, target_a, _tenant_c, _target_c, _runs = _seed_point_in_time_history(connection)
-        connection.execute(MODEL_READY_SQL)
-        source = PostgresModelReadySource(_PsycopgInstallationClient(connection))
+        client = _PsycopgInstallationClient(connection)
+        ModelReadyViewInstaller(client).install()
+        source = PostgresModelReadySource(client)
         loaded = replace(source.load(spec, bounds), as_of_time=datetime(2026, 1, 1, tzinfo=UTC))
         prepared = prepare_model_rows(spec, loaded)
 
@@ -599,7 +600,7 @@ def test_real_geo_rows_diagnose_dataset_snapshot_maturity_blocker(
     try:
         with pytest.raises(PointInTimeViolation, match="label_maturity_time must not be after feature_snapshot_time"):
             service.register_dataset_snapshot([row.mapping for row in prepared])
-        assert service.repository.list_model_versions(spec.model_name) == ()
+        assert not service.repository.list_model_versions(spec.model_name)
         assert not service.registry._require_client().search_registered_models()
     finally:
         engine.close()
