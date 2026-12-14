@@ -179,6 +179,7 @@ class BusinessWeb:
             "storeId": "ST-0412",
             "tenantId": TENANT,
             "status": "new",
+            "severity": "low",
             "ownerRoleId": "opsLead", "ownerName": "Offline owner",
             "slaDueAt": NOW, "relatedGrowthId": None,
             "updatedAt": NOW,
@@ -289,8 +290,16 @@ class BusinessWeb:
             "report_version": 1,
             "campaign_id": "CMP-3001",
             "campaign_name": "Q4 Offline Incrementality Campaign",
-            "model_version": "adlift-1",
-            "feature_version": "fs-14",
+            "model_version": "adlift-statsmodels-matched-did-v2",
+            "feature_version": "matched-control-view-v1",
+            "estimator_metadata": {
+                "library": "statsmodels",
+                "library_version": "0.14.0",
+                "estimator": "WLS",
+                "design": "matched_pair_difference_in_differences",
+                "execution_mode": "production_oss",
+                "model_version": "adlift-statsmodels-matched-did-v2",
+            },
             "source_snapshot_ids": ["snap-201"],
             "treatment_store_ids": ["ST-0412"],
             "control_store_ids": ["ST-0413"],
@@ -519,6 +528,13 @@ class BusinessWeb:
                 if ctx.body.get("targetOwnerName"):
                     issue_view["ownerName"] = ctx.body["targetOwnerName"].strip()
             else:
+                if action == "triage" and ctx.body.get("severity") in {
+                    "low",
+                    "medium",
+                    "high",
+                    "critical",
+                }:
+                    issue_view["severity"] = ctx.body["severity"]
                 issue_view["status"] = f"{action}d" if action.endswith("e") else f"{action}ed"
                 issue_view.setdefault("history", []).append({"status": issue_view["status"], "by": ctx.actor})
             issue_view["updatedAt"] = NOW
@@ -867,9 +883,34 @@ class BusinessWeb:
                     "solverVersion": "netplan-ortools-cp-sat-v2",
                 },
             )
-            return Resp(200, {"store": self.rebalance,
-                              "auditEvent": {"id": None if "expansion" in self.drop_audit else event_id},
-                              "correlationId": ctx.headers.get("x-correlation-id")})
+            return Resp(
+                200,
+                {
+                    "store": self.rebalance,
+                    "auditEvent": (
+                        {"id": None}
+                        if "expansion" in self.drop_audit
+                        else {
+                            "id": event_id,
+                            "occurredAt": NOW,
+                            "actorRoleId": "expansionManager",
+                            "actorName": ctx.actor,
+                            "category": "workflow",
+                            "action": "rebalance.netplan.solved",
+                            "targetType": "rebalanceStore",
+                            "targetId": self.rebalance["id"],
+                            "correlationId": ctx.headers.get("x-correlation-id"),
+                            "metadata": {
+                                "scenarioId": self.scenario["scenario_id"],
+                                "solverStatus": "optimal",
+                                "solverVersion": "netplan-ortools-cp-sat-v2",
+                                "alternativeCount": 1,
+                            },
+                        }
+                    ),
+                    "correlationId": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         self.route("GET", rf"{v1}/operator/network-rebalance", lambda ctx: Resp(200, {"stores": [self.rebalance]}))
         self.route("POST", rf"{v1}/operator/network-rebalance/stores/([^/]+)/netplan/solve", operator_solve)
@@ -1450,8 +1491,12 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
             "report_version": 2,
             "report_sha256": expected_report_sha,
             "campaign_id": "CMP-3001",
-            "model_version": "adlift-1",
-            "feature_version": "fs-14",
+            "model_version": "adlift-statsmodels-matched-did-v2",
+            "feature_version": "matched-control-view-v1",
+            "estimator_execution_mode": "production_oss",
+            "estimator_library": "statsmodels",
+            "estimator_library_version": "0.14.0",
+            "estimator_model_version": "adlift-statsmodels-matched-did-v2",
             "source_snapshot_ids": ["snap-201"],
             "treatment_store_ids": ["ST-0412"],
             "control_store_ids": ["ST-0413"],
@@ -1468,8 +1513,12 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
                 "report_version": 2,
                 "report_sha256": expected_report_sha,
                 "campaign_id": "CMP-3001",
-                "model_version": "adlift-1",
-                "feature_version": "fs-14",
+                "model_version": "adlift-statsmodels-matched-did-v2",
+                "feature_version": "matched-control-view-v1",
+                "estimator_execution_mode": "production_oss",
+                "estimator_library": "statsmodels",
+                "estimator_library_version": "0.14.0",
+                "estimator_model_version": "adlift-statsmodels-matched-did-v2",
                 "source_snapshot_ids": ["snap-201"],
                 "treatment_store_ids": ["ST-0412"],
                 "control_store_ids": ["ST-0413"],
@@ -3535,6 +3584,11 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
                             row["isInfeasible"] = self.actual_result["infeasible"]
                             row["modelledConstraintClasses"] = list(self.modelled_classes)
                             row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
+                    if isinstance(response.payload.get("auditEvent"), dict):
+                        meta = response.payload["auditEvent"].get("metadata")
+                        if isinstance(meta, dict):
+                            meta["solverStatus"] = self.actual_result["solver_status"]
+                            meta["solverVersion"] = self.actual_result["solver_version"]
                 if method == "GET" and path == f"/api/v1/netplan/scenarios/{scenario.scenario_id}" and response.status == 200:
                     # Consecutive actual GET producer calls must change checked_at,
                     # not business identity. BFF/auth/solve shell is still OFFLINE.

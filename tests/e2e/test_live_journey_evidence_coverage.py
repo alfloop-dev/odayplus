@@ -3508,3 +3508,477 @@ def test_growth_adlift_invalid_native_dates_or_observations_blocks_zero_writes(
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["status"] == "BLOCKED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "source,bad_ts",
+    [
+        ("scenario", "2026-10-08T07:00:00+00:00"),
+        ("scenario", "2026-10-08T08:00:00Z"),
+        ("scenario", "2026-10-08T06:00:00"),
+        ("rebalance", "2026-10-08T07:00:00+00:00"),
+        ("rebalance", "2026-10-08T08:00:00Z"),
+    ],
+)
+def test_expansion_non_strictly_later_or_naive_solved_at_aborts_before_ui(
+    source: str, bad_ts: str
+) -> None:
+    web = fixtures.BusinessWeb()
+    if source == "scenario":
+        web.scenario["solve"]["solved_at"] = bad_ts
+    else:
+        web.rebalance["netPlanJob"] = {"id": web.scenario["scenario_id"], "completedAt": bad_ts}
+    ui = fixtures.OfflineUi()
+    receipt, _, _ = fixtures.run(web, ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["status"] == "FAILED"
+    assert expansion["first_failure"]["check"] == "write:solve:fresh_projection"
+    assert ui.calls == []
+    assert not any(
+        method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+        for method, path, _ in web.calls
+    )
+    assert "business_journey:expansion" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("stage", ["solved", "pending_approval", "approved"])
+def test_expansion_get_changed_options_by_entity_fails_and_blocks(stage: str) -> None:
+    class ChangedOptionsWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "GET"
+                and path == "/api/v1/netplan/scenarios/NP-SCN-31"
+                and resp.status == 200
+                and resp.payload.get("status") == stage
+            ):
+                resp.payload["options_by_entity"] = {"RB-OTHER": ["C-1"]}
+            return resp
+
+    ui = fixtures.OfflineUi()
+    receipt, web, _ = fixtures.run(ChangedOptionsWeb(), ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["status"] == "FAILED"
+    expected_check = {
+        "solved": "write:solve:fresh_projection",
+        "pending_approval": "write:submit:fresh_projection",
+        "approved": "readback:written_record_identity",
+    }[stage]
+    assert expansion["first_failure"]["check"] == expected_check
+    if stage == "solved":
+        assert ui.calls == []
+        assert not any(
+            method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+            for method, path, _ in web.calls
+        )
+    elif stage == "pending_approval":
+        assert not any(
+            method == "POST" and "/netplan/" in path and path.endswith("/decide")
+            for method, path, _ in web.calls
+        )
+    assert "business_journey:expansion" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_expansion_solve_post_audit_event_wrong_scenario_id_aborts_before_ui() -> None:
+    class WrongSolvePostAuditWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/network-rebalance/stores/RB-801/netplan/solve"
+                and resp.status == 200
+            ):
+                resp.payload["auditEvent"]["metadata"]["scenarioId"] = "NP-OTHER"
+            return resp
+
+    ui = fixtures.OfflineUi()
+    receipt, web, _ = fixtures.run(WrongSolvePostAuditWeb(), ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["status"] == "FAILED"
+    assert expansion["first_failure"]["check"] == "write:solve:workflow_audit"
+    assert expansion["first_failure"]["dependency"] == "audit"
+    assert ui.calls == []
+    assert not any(
+        method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+        for method, path, _ in web.calls
+    )
+    assert "business_journey:expansion" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "equal_offset_before_solved_at",
+        "later_previous_completed_at",
+        "after_options_by_entity",
+        "missing_solve_workflow_audit_id",
+    ],
+)
+def test_resealed_expansion_timestamp_options_and_workflow_audit_tamper_is_blocked(
+    target: str,
+) -> None:
+    receipt, _, _ = fixtures.run()
+    expansion = receipt["journeys"]["expansion"]
+    if target == "equal_offset_before_solved_at":
+        expansion["before"]["state"]["solve.solved_at"] = "2026-10-08T07:00:00+00:00"
+    elif target == "later_previous_completed_at":
+        expansion["captured"]["previous_solve_completed_at"] = "2026-10-08T08:00:00Z"
+    elif target == "after_options_by_entity":
+        expansion["after"]["state"]["options_by_entity"] = {"RB-OTHER": ["C-1"]}
+    else:
+        expansion["captured"].pop("solve_workflow_audit_id", None)
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "journey_id,event_type,meta_key,bad_value,expected_check",
+    [
+        (
+            "operations",
+            "operator.store_ops.issue_transition",
+            "actor_subject_id",
+            fixtures.account_id(fixtures.ACTORS["operations"]["denied"]),
+            "audit:transition",
+        ),
+        (
+            "growth",
+            "priceops.submitted.v1",
+            "plan_id",
+            "PLN-9902",
+            "audit:price_action",
+        ),
+        (
+            "expansion",
+            "netplan.submitted",
+            "scenario_id",
+            "NP-OTHER",
+            "audit:submit",
+        ),
+        (
+            "expansion",
+            "netplan.approved",
+            "scenario_id",
+            "NP-OTHER",
+            "audit:decide",
+        ),
+    ],
+)
+def test_platform_audit_metadata_identity_or_entity_mismatch_fails_runner_and_gate(
+    journey_id: str,
+    event_type: str,
+    meta_key: str,
+    bad_value: str,
+    expected_check: str,
+) -> None:
+    class TamperedAuditMetaWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if method == "POST" and resp.status < 400:
+                for ev in reversed(self.audit):
+                    if ev.get("event_type") == event_type:
+                        ev["metadata"][meta_key] = bad_value
+                        break
+            return resp
+
+    receipt, _, _ = fixtures.run(TamperedAuditMetaWeb())
+    row = receipt["journeys"][journey_id]
+    assert row["status"] == "FAILED"
+    assert row["first_failure"]["check"] == expected_check
+    assert f"business_journey:{journey_id}" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "journey_id,write_name,field,bad_value",
+    [
+        (
+            "operations",
+            "transition",
+            "actor_subject_id",
+            fixtures.account_id(fixtures.ACTORS["operations"]["denied"]),
+        ),
+        ("operations", "transition", "issue_id", "ISS-OTHER"),
+        ("growth", "price_action", "plan_id", "PLN-9902"),
+        ("expansion", "submit", "scenario_id", "NP-OTHER"),
+        ("expansion", "decide", "scenario_id", "NP-OTHER"),
+    ],
+)
+def test_resealed_audit_ref_metadata_binding_tamper_is_blocked(
+    journey_id: str, write_name: str, field: str, bad_value: str
+) -> None:
+    receipt, _, _ = fixtures.run()
+    ref = next(
+        item
+        for item in receipt["journeys"][journey_id]["audit_refs"]
+        if item.get("write") == write_name
+    )
+    ref[field] = bad_value
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {f"business_journey:{journey_id}"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("sync_post", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "estimator_model_version",
+        "estimator_execution_mode",
+        "estimator_library",
+        "non_native_model_version",
+        "non_native_feature_version",
+    ],
+)
+def test_growth_adlift_non_native_version_or_estimator_metadata_fails(
+    sync_post: bool, fault: str
+) -> None:
+    base = _SyncAdLiftPostWeb if sync_post else fixtures.BusinessWeb
+
+    class BadEstimatorAdLiftWeb(base):  # type: ignore[valid-type, misc]
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            if method == "POST" and path == "/api/v1/adlift/incrementality-jobs":
+                if fault == "estimator_model_version":
+                    self.report["estimator_metadata"]["model_version"] = "wrong-version"
+                elif fault == "estimator_execution_mode":
+                    self.report["estimator_metadata"]["execution_mode"] = "offline"
+                elif fault == "estimator_library":
+                    self.report["estimator_metadata"]["library"] = "custom"
+                elif fault == "non_native_model_version":
+                    self.report["model_version"] = "adlift-1"
+                else:
+                    self.report["feature_version"] = "fs-14"
+            return deepcopy(super().request(method, path, **kwargs))
+
+    receipt, _, _ = fixtures.run(BadEstimatorAdLiftWeb())
+    growth = receipt["journeys"]["growth"]
+    assert growth["status"] == "FAILED"
+    expected_check = "write:adlift_job:sync_result" if sync_post else "job:business_result"
+    assert growth["first_failure"]["check"] == expected_check
+    assert "business_journey:growth" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_growth_initial_adlift_report_inconsistent_controls_blocks_zero_writes() -> None:
+    class InconsistentInitialControlsWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "GET"
+                and path == "/api/v1/adlift/reports/CMP-3001"
+                and resp.status == 200
+                and resp.payload.get("report_id") == "ALR-76"
+            ):
+                resp.payload["control_store_ids"] = []
+                resp.payload["report_card"]["controlStores"] = ["ST-0999"]
+            return resp
+
+    receipt, web, _ = fixtures.run(InconsistentInitialControlsWeb())
+    growth = receipt["journeys"]["growth"]
+    assert growth["status"] == "BLOCKED"
+    assert growth["first_failure"]["check"] == "read:read_adlift_report:treatment_scope"
+    assert "control_store_ids=[]" in growth["first_failure"]["detail"]
+    assert "report_card.controlStores=['ST-0999']" in growth["first_failure"]["detail"]
+    assert growth["requests"]["business_writes"] == 0
+    assert not web.writes_to("/priceops/")
+    assert not web.writes_to("/adlift/")
+    assert "business_journey:growth" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["estimator_model_version", "estimator_execution_mode", "previous_control_store_ids"],
+)
+def test_resealed_growth_adlift_native_estimator_or_initial_controls_tamper_is_blocked(
+    target: str,
+) -> None:
+    receipt, _, _ = fixtures.run(_SyncAdLiftPostWeb())
+    growth = receipt["journeys"]["growth"]
+    ref = growth["job_refs"][0]
+    if target == "estimator_model_version":
+        ref["estimator_model_version"] = "wrong-version"
+    elif target == "estimator_execution_mode":
+        ref["estimator_execution_mode"] = "offline"
+    else:
+        growth["captured"]["previous_control_store_ids"] = []
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "fault,expected_check",
+    [
+        ("version", "readback:intake_decision_outcome"),
+        ("targetListingId", "readback:intake_decision_outcome"),
+        ("audit_id", "audit:intake_decision"),
+    ],
+)
+def test_intake_decide_post_response_mismatch_with_get_fails_runner_and_gate(
+    fault: str, expected_check: str
+) -> None:
+    class MismatchedIntakePostWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/network-listings/intake/LI-6001/decide"
+                and resp.status == 200
+            ):
+                if fault == "version":
+                    resp.payload["version"] = 99
+                elif fault == "targetListingId":
+                    resp.payload["matchResult"]["targetListingId"] = "L-OTHER"
+                else:
+                    resp.payload["auditEvents"][-1]["id"] = "AUD-OTHER"
+            return resp
+
+    receipt, _, _ = fixtures.run(MismatchedIntakePostWeb())
+    intake = receipt["journeys"]["intake"]
+    assert intake["status"] == "FAILED"
+    assert intake["first_failure"]["check"] == expected_check
+    assert "business_journey:intake" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("fault", ["wrong_actor_subject_id", "ambiguous_actor"])
+def test_intake_policy_initial_transition_actor_mismatch_fails_runner_and_gate(
+    fault: str,
+) -> None:
+    web = fixtures.BusinessWeb()
+    first = web.policy_intake["processing_history"]["items"][0]
+    if fault == "wrong_actor_subject_id":
+        first["actor_subject_id"] = fixtures.account_id(fixtures.ACTORS["intake"]["denied"])
+    else:
+        first["service_principal"] = "native-intake-source-policy"
+    receipt, _, _ = fixtures.run(web)
+    intake = receipt["journeys"]["intake"]
+    assert intake["status"] == "FAILED"
+    assert intake["first_failure"]["check"] == "policy:blocked_source_rejected"
+    assert "business_journey:intake" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "intake_post_version",
+        "intake_post_target_listing_id",
+        "intake_post_audit_id",
+        "policy_first_actor",
+    ],
+)
+def test_resealed_intake_post_and_policy_actor_tamper_is_blocked(target: str) -> None:
+    receipt, _, _ = fixtures.run()
+    intake = receipt["journeys"]["intake"]
+    if target == "intake_post_version":
+        intake["captured"]["intake_post_version"] = 99
+    elif target == "intake_post_target_listing_id":
+        intake["captured"]["intake_post_target_listing_id"] = "L-OTHER"
+    elif target == "intake_post_audit_id":
+        intake["captured"]["intake_post_audit_id"] = "AUD-OTHER"
+    else:
+        intake["policy_outcome"]["transitions"][0]["actor_subject_id"] = fixtures.account_id(
+            fixtures.ACTORS["intake"]["denied"]
+        )
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:intake"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_operations_explicit_wrong_store_id_in_body_blocks_zero_writes() -> None:
+    scope = fixtures.scope_document()
+    scope["journeys"]["operations"]["writes"]["transition"]["body"]["storeId"] = "ST-0999"
+    receipt, web, _ = fixtures.run(scope=scope, selection=["operations"])
+    ops = receipt["journeys"]["operations"]
+    assert ops["status"] == "BLOCKED"
+    assert ops["preflight_passed"] is False
+    assert ops["first_failure"]["check"] == "read:transition_store_binding"
+    assert ops["requests"]["business_writes"] == 0
+    assert not web.business_writes
+    assert "business_journey:operations" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_operations_triage_unpersisted_severity_fails_runner_and_gate() -> None:
+    class UnpersistedSeverityWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if method == "POST" and path.endswith("/triage") and resp.status == 200:
+                self.issue["severity"] = "low"
+                resp.payload["issue"]["severity"] = "low"
+            return resp
+
+    scope = fixtures.scope_document()
+    scope["journeys"]["operations"]["writes"]["transition"]["body"]["severity"] = "critical"
+    receipt, _, _ = fixtures.run(UnpersistedSeverityWeb(), scope=scope)
+    ops = receipt["journeys"]["operations"]
+    assert ops["status"] == "FAILED"
+    assert ops["first_failure"]["check"] == "readback:transition_outcome"
+    assert "business_journey:operations" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_operations_triage_persisted_severity_and_matching_store_id_passes_full_gate() -> None:
+    scope = fixtures.scope_document()
+    scope["journeys"]["operations"]["writes"]["transition"]["body"]["storeId"] = "ST-0412"
+    scope["journeys"]["operations"]["writes"]["transition"]["body"]["severity"] = "critical"
+    receipt, _, _ = fixtures.run(scope=scope)
+    ops = receipt["journeys"]["operations"]
+    assert ops["status"] == "PASSED"
+    assert ops["after"]["state"]["issue.severity"] == "critical"
+    assert fixtures.failing_checks(receipt) == set()
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "PASSED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is True
+
+
+@pytest.mark.parametrize("target", ["after_severity", "body_store_id"])
+def test_resealed_operations_severity_and_store_id_tamper_is_blocked(target: str) -> None:
+    scope = fixtures.scope_document()
+    scope["journeys"]["operations"]["writes"]["transition"]["body"]["storeId"] = "ST-0412"
+    scope["journeys"]["operations"]["writes"]["transition"]["body"]["severity"] = "critical"
+    receipt, _, _ = fixtures.run(scope=scope)
+    ops = receipt["journeys"]["operations"]
+    if target == "after_severity":
+        ops["after"]["state"]["issue.severity"] = "low"
+    else:
+        ops["scope"]["authorized_outcomes"]["transition_body"]["storeId"] = "ST-0999"
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:operations"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
