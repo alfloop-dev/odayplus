@@ -3254,10 +3254,11 @@ def reassign_tasks_after_review_churn(
     To prevent churn bounce (來回彈跳), all owners who have failed during the
     current review churn epoch are remembered and excluded from reassignment
     until a successful merge or an explicit reset clears the epoch history.
-    Exhausted owner lanes return to the original owner with an evidence-bound
-    Supervisor repair plan, not a count-based Human/Ops gate. Independence and
-    existing external waits still fail closed. The same epoch checkpoint makes
-    both rotation and repair-plan handoff one-shot.
+    Exhausted owner or reviewer lanes block the original task pending an
+    Orchestrator decision through the existing canonical task transactions.
+    This layer records evidence, not a repair prescription or a grant to retry
+    a failed owner. The same epoch checkpoint makes the handoff one-shot;
+    independence and existing external waits still fail closed.
     """
     settings = review_churn_settings(config)
     if not settings.get("enabled", True):
@@ -3364,7 +3365,6 @@ def reassign_tasks_after_review_churn(
             epoch_failed_owners.append(owner)
 
         recovery_reason = ""
-        recovery_status = "todo"
 
         owner_pool = agent_account_pool_id(config, owner)
         excluded_pools = {owner_pool} if settings.get("require_different_account_pool", True) and owner_pool else set()
@@ -3393,16 +3393,19 @@ def reassign_tasks_after_review_churn(
             recovery_reason = "no independent alternative owner remains in this review epoch"
             new_owner = owner
 
+        reviewer_candidates: list[str] = []
         # The reviewer has to stay independent of every source author of the
         # submitted range, its genuine submitter and the current owner, not
         # only of the owner being rotated in. When that set cannot be
         # established the rotation waits: no reviewer can be shown independent.
         source = task_review_source_identity(config, snapshot)
-        if source.error:
+        if source.error and not recovery_reason:
             continue
         author_pool_exclusions = set(source.pools)
-        reviewer_candidates: list[str] = []
-        if is_human_gate_agent(reviewer):
+        # Retaining actors on a blocked card grants no new review authority.
+        # Do not let reviewer availability defer an already-exhausted owner
+        # handoff and accidentally leave that failed owner dispatchable.
+        if recovery_reason or is_human_gate_agent(reviewer):
             new_reviewer = reviewer
         else:
             new_reviewer = (
@@ -3439,7 +3442,7 @@ def reassign_tasks_after_review_churn(
         if not new_reviewer:
             reviewer_pool_exclusions = {agent_account_pool_id(config, new_owner)} | author_pool_exclusions
             all_reviewer_candidates = ([reviewer] if reviewer else []) + reviewer_candidates
-            if has_configured_reassignment_candidates(
+            if not recovery_reason and has_configured_reassignment_candidates(
                 config,
                 all_reviewer_candidates,
                 exclude={new_owner} | set(source.agents),
@@ -3448,39 +3451,34 @@ def reassign_tasks_after_review_churn(
                 role=ROLE_REVIEWER,
             ):
                 continue
-            # Do not rotate into an unreviewable pair or invent another wait
-            # state. Keep the original actors/status for engineering repair;
-            # native reviewer assignment/submission/dispatch still require
-            # proof of source independence before any review can execute.
-            recovery_reason = f"no independent reviewer is configured for proposed owner {new_owner}"
-            recovery_status = None
-            new_owner, new_reviewer = owner, reviewer
+            recovery_reason = recovery_reason or f"no independent reviewer is configured for proposed owner {new_owner}"
 
         message = (
             f"Auto-reassigned ownership from {owner} to {new_owner} after "
             f"{reopen_count} reviewer reopens. Task returned to todo for a fresh implementation run."
         )
         if recovery_reason:
+            # Neither exhaustion case grants execution to a failed owner or
+            # an unreviewable pair. The deployed decision layer is Orchestrator,
+            # not a new actor, service, or a fixed plan generated here.
+            new_owner, new_reviewer = owner, reviewer
             message = (
                 f"Supervisor review recovery after {reopen_count} reviewer reopens: {recovery_reason}. "
                 f"Failed owners retained: {', '.join(epoch_failed_owners)}. "
+                f"Owner candidates considered: {', '.join(owner_candidates) or '(none)'}. "
+                f"Reviewer candidates considered: {', '.join(([reviewer] if reviewer else []) + reviewer_candidates) or '(none)'}. "
                 f"Latest finding: {evidence or 'consult the retained reviewer handoff and submitted PR'}. "
-                "Revised repair plan: reproduce the latest finding on the existing task branch; "
-                "fix its root cause rather than repeat the rejected approach; add a regression for the finding; "
-                "run the task's declared verification and related regressions, then submit the exact new head "
-                "for independent review. Preserve existing commits, review history and external acceptance."
+                "Awaiting Orchestrator decision on the original task; no retry or independent review is authorized by this handoff."
             )
-            if recovery_status is None:
-                message += " Supervisor must repair reviewer eligibility before review submission; no review independence is waived."
         if not persist_task_reassignment(
             config,
             task_id=task_id,
             new_owner=new_owner,
             new_reviewer=new_reviewer,
             message=message,
-            new_status=recovery_status,
-            new_waiting_for=None,
-            handoff_to=new_owner,
+            new_status="blocked" if recovery_reason else "todo",
+            new_waiting_for="Orchestrator" if recovery_reason else None,
+            handoff_to="Orchestrator" if recovery_reason else new_owner,
             handoff_from=owner,
             task_updates={
                 "review_churn_reassigned_at_count": reopen_count,
