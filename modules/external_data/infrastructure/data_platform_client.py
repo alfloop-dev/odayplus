@@ -232,6 +232,7 @@ _FoundationDocumentT = TypeVar(
 _SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
 _DECIMAL_STR_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 _COVERAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]*$")
+_H3_INDEX_RE = re.compile(r"^[0-9a-fA-F]{15}$")
 
 _PRODUCT_DOMAIN_ATTRS: dict[type[Any], tuple[str, ...]] = {
     SiteMarketContext: (
@@ -602,6 +603,25 @@ _DOMAIN_BOUNDS_BY_TYPE: dict[type[Any], dict[str, _NumericBound]] = {
     SiteEvent: _EVENT_BOUNDS,
 }
 
+_DOMAIN_REQUIRED_NUMERIC_FIELDS_BY_TYPE: dict[type[Any], tuple[str, ...]] = {
+    MarketCellRent: ("sample_count",),
+    SiteRent: ("sample_count",),
+    CatchmentRent: ("sample_count",),
+    MarketCellCompetitors: ("active_competitors", "total_competitors", "capacity_sample_count"),
+    SiteCompetitor: ("capacity_sample_count",),
+    CatchmentCompetitors: ("capacity_sample_count",),
+    SitePOI: (
+        "commercial_centers_count",
+        "convenience_stores_count",
+        "hospitals_count",
+        "restaurants_count",
+        "schools_count",
+        "transit_stations_count",
+    ),
+    SiteCatchment: ("cutoff_seconds", "h3_resolution", "total_cells_count"),
+    CatchmentBoundary: ("cutoff_seconds", "h3_resolution", "total_cells_count"),
+}
+
 
 def _add_tenant_value(value: Any, tenants: set[str]) -> None:
     if value is not None:
@@ -630,14 +650,14 @@ def _collect_item_tenants(item: Any, tenants: set[str]) -> None:
         _add_tenant_value(item.get("tenant_id"), tenants)
         _add_tenant_value(item.get("tenantId"), tenants)
         meta = item.get("metadata")
-        if isinstance(meta, Mapping):
+        if isinstance(meta, (Mapping, list, tuple)):
             _collect_mapping_tenants_recursive(meta, tenants)
         return
 
     _add_tenant_value(getattr(item, "tenant_id", None), tenants)
     _add_tenant_value(getattr(item, "tenantId", None), tenants)
     meta = getattr(item, "metadata", None)
-    if isinstance(meta, Mapping):
+    if isinstance(meta, (Mapping, list, tuple)):
         _collect_mapping_tenants_recursive(meta, tenants)
 
 
@@ -716,6 +736,7 @@ def extract_envelope_tenants(envelope: Any) -> set[str]:
         "profiles",
         "blockers",
         "gaps",
+        "experiments",
     ):
         items = envelope.get(attr) if isinstance(envelope, Mapping) else getattr(envelope, attr, None)
         if isinstance(items, (list, tuple)):
@@ -848,6 +869,93 @@ def select_matching_property_entity(
     return properties[0] if allow_singleton_fallback and len(properties) == 1 else None
 
 
+def select_matching_site_market_context(
+    contexts: Sequence[SiteMarketContext],
+    *,
+    site_id: str,
+    period_grain: PeriodGrain,
+    period_key: str | None = None,
+    contract_id: str = "emgi.site-market-context.v1",
+) -> SiteMarketContext | None:
+    """Select a single SiteMarketContext matching site/period, rejecting ambiguous duplicates."""
+    matched: list[SiteMarketContext] = []
+    for ctx in contexts:
+        if ctx.identity.site_id == site_id:
+            if ctx.period_grain != period_grain:
+                continue
+            if period_key is not None and ctx.period_key != period_key:
+                continue
+            matched.append(ctx)
+    if len(matched) > 1:
+        raise DataPlatformValidationError(
+            "SiteMarketContext target match is ambiguous",
+            details={
+                "contract_id": contract_id,
+                "integrity_violations": ["contexts:ambiguous_target"],
+            },
+        )
+    return matched[0] if len(matched) == 1 else None
+
+
+def select_matching_market_cell_profile(
+    cells: Sequence[MarketCellProfile],
+    *,
+    cell_id: str,
+    period_grain: PeriodGrain,
+    period_key: str | None = None,
+    contract_id: str = "emgi.market-cell-profile.v1",
+) -> MarketCellProfile | None:
+    """Select a single MarketCellProfile matching cell_id/h3_index and period, rejecting ambiguous matches."""
+    matched: list[MarketCellProfile] = []
+    for cell in cells:
+        if cell.cell_id == cell_id or cell.h3_index == cell_id:
+            if cell.period_grain != period_grain:
+                continue
+            if period_key is not None and cell.period_key != period_key:
+                continue
+            matched.append(cell)
+    if len(matched) > 1:
+        raise DataPlatformValidationError(
+            "MarketCellProfile target match is ambiguous",
+            details={
+                "contract_id": contract_id,
+                "integrity_violations": ["cells:ambiguous_target"],
+            },
+        )
+    return matched[0] if len(matched) == 1 else None
+
+
+def select_matching_catchment_profile(
+    profiles: Sequence[CatchmentProfile],
+    *,
+    catchment_id: str,
+    period_grain: PeriodGrain,
+    period_key: str | None = None,
+    contract_id: str = "emgi.catchment-profile.v1",
+) -> CatchmentProfile | None:
+    """Select a single CatchmentProfile matching profile_id/boundary and period, rejecting ambiguous matches."""
+    matched: list[CatchmentProfile] = []
+    for prof in profiles:
+        is_match = prof.profile_id == catchment_id or (
+            hasattr(prof, "boundary") and prof.boundary.catchment_id == catchment_id
+        )
+        if is_match:
+            if prof.period_grain != period_grain:
+                continue
+            if period_key is not None and prof.period_key != period_key:
+                continue
+            matched.append(prof)
+    if len(matched) > 1:
+        raise DataPlatformValidationError(
+            "CatchmentProfile target match is ambiguous",
+            details={
+                "contract_id": contract_id,
+                "integrity_violations": ["profiles:ambiguous_target"],
+            },
+        )
+    return matched[0] if len(matched) == 1 else None
+
+
 def extract_property_observation_cutoffs(
     doc: PropertyObservationDocument | None = None,
     *,
@@ -950,19 +1058,19 @@ def _validate_numeric_bounds(
             if not isinstance(raw_val, int):
                 violations.append(f"{prefix}.{field_name}:type")
                 continue
-            num = float(raw_val)
+            num: int | float = raw_val
         elif kind == "number":
             if not isinstance(raw_val, (int, float)):
                 violations.append(f"{prefix}.{field_name}:type")
                 continue
-            num = float(raw_val)
+            num = raw_val
         elif kind == "decimal_number":
             if isinstance(raw_val, (int, float)):
-                num = float(raw_val)
+                num = raw_val
             elif isinstance(raw_val, str) and _DECIMAL_STR_RE.match(raw_val) is not None:
                 try:
                     num = float(raw_val)
-                except ValueError:
+                except (ValueError, OverflowError):
                     violations.append(f"{prefix}.{field_name}:type")
                     continue
             else:
@@ -972,7 +1080,9 @@ def _validate_numeric_bounds(
             violations.append(f"{prefix}.{field_name}:type")
             continue
 
-        if not math.isfinite(num):
+        # JSON integers are finite without conversion; float(huge_int) can
+        # overflow before a pinned minimum/maximum is checked.
+        if isinstance(num, float) and not math.isfinite(num):
             violations.append(f"{prefix}.{field_name}:finite")
             continue
         if min_val is not None and num < min_val:
@@ -1009,11 +1119,14 @@ def _parse_finite_decimal(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        num = float(value)
+        try:
+            num = float(value)
+        except OverflowError:
+            return None
     elif isinstance(value, str) and _DECIMAL_STR_RE.match(value.strip()) is not None:
         try:
             num = float(value.strip())
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     else:
         return None
@@ -1070,6 +1183,8 @@ def _validate_raw_string_list(
     prefix: str,
     violations: list[str],
     required: bool = False,
+    min_items: int | None = None,
+    min_item_length: int | None = None,
 ) -> None:
     """Ensure a JSON string-array field is a list/tuple of strings before ``from_dict`` runs ``list()``."""
     key = f"{prefix}.{field_name}" if prefix else field_name
@@ -1081,8 +1196,43 @@ def _validate_raw_string_list(
     if not isinstance(raw_val, (list, tuple)):
         violations.append(f"{key}:type")
         return
+    if min_items is not None and len(raw_val) < min_items:
+        violations.append(f"{key}:minItems")
     if any(not isinstance(item, str) for item in raw_val):
         violations.append(f"{key}:item_type")
+    elif min_item_length is not None and any(len(item) < min_item_length for item in raw_val):
+        violations.append(f"{key}:item_minLength")
+
+
+def _validate_raw_metadata(
+    mapping: Mapping[str, Any],
+    *,
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Ensure optional ``metadata`` is a JSON object before generated ``from_dict`` preserves non-objects."""
+    if "metadata" not in mapping:
+        return
+    if not isinstance(mapping["metadata"], Mapping):
+        key = f"{prefix}.metadata" if prefix else "metadata"
+        violations.append(f"{key}:type")
+
+
+def _validate_raw_coverage_map(
+    raw_cov: Mapping[str, Any],
+    *,
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Ensure coverage maps/flags have JSON object/boolean types before decoding."""
+    if "domain_coverage" not in raw_cov:
+        violations.append(f"{prefix}.domain_coverage:required")
+    elif not isinstance(raw_cov["domain_coverage"], Mapping):
+        violations.append(f"{prefix}.domain_coverage:type")
+    if "domain_freshness" in raw_cov and not isinstance(raw_cov["domain_freshness"], Mapping):
+        violations.append(f"{prefix}.domain_freshness:type")
+    if "has_gaps" in raw_cov and not isinstance(raw_cov["has_gaps"], bool):
+        violations.append(f"{prefix}.has_gaps:type")
 
 
 def _validate_raw_source_support(
@@ -1215,7 +1365,7 @@ def _validate_data_gap_item(
 
 
 def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) -> None:
-    """Validate raw nested ``source_support`` and string-array types prior to ``from_dict``."""
+    """Validate raw nested ``source_support``, ``metadata``, coverage maps, and string-array types prior to ``from_dict``."""
     collection_spec: dict[str, tuple[str, tuple[str, ...]]] = {
         "emgi.site-market-context.v1": (
             "contexts",
@@ -1230,10 +1380,47 @@ def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) ->
             ("demographics", "competitors", "rent", "mobility", "traffic"),
         ),
     }
-    if contract_id not in collection_spec:
+    if contract_id not in collection_spec and contract_id != "emgi.property-observation.v1":
         return
 
     violations: list[str] = []
+    _validate_raw_metadata(raw, prefix="", violations=violations)
+
+    if contract_id == "emgi.property-observation.v1":
+        for list_field in ("properties", "listing_observations", "rent_benchmarks"):
+            raw_entries = raw.get(list_field)
+            if isinstance(raw_entries, (list, tuple)):
+                for entry in raw_entries:
+                    if isinstance(entry, Mapping):
+                        _validate_raw_metadata(entry, prefix=list_field, violations=violations)
+        raw_histories = raw.get("status_histories")
+        if isinstance(raw_histories, (list, tuple)):
+            for hist in raw_histories:
+                if not isinstance(hist, Mapping):
+                    continue
+                raw_transitions = hist.get("transitions")
+                if isinstance(raw_transitions, (list, tuple)):
+                    for tr in raw_transitions:
+                        if isinstance(tr, Mapping):
+                            _validate_raw_metadata(
+                                tr, prefix="status_histories.transitions", violations=violations
+                            )
+                if "price_history" in hist:
+                    raw_price_hist = hist["price_history"]
+                    if not isinstance(raw_price_hist, (list, tuple)):
+                        violations.append("status_histories.price_history:type")
+                    elif any(not isinstance(entry, Mapping) for entry in raw_price_hist):
+                        violations.append("status_histories.price_history:item_type")
+        if violations:
+            raise DataPlatformValidationError(
+                f"{contract_id} failed contract integrity validation",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": violations,
+                },
+            )
+        return
+
     if "source_support" in raw:
         _validate_raw_source_support(
             raw.get("source_support"), prefix="source_support", violations=violations
@@ -1241,23 +1428,46 @@ def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) ->
 
     items_key, domain_attrs = collection_spec[contract_id]
     raw_items = raw.get(items_key)
+    item_meta_prefix = "cell" if contract_id == "emgi.market-cell-profile.v1" else "item"
     if isinstance(raw_items, (list, tuple)):
         for item in raw_items:
             if not isinstance(item, Mapping):
                 continue
+            _validate_raw_metadata(item, prefix=item_meta_prefix, violations=violations)
+            if contract_id == "emgi.site-market-context.v1":
+                raw_identity = item.get("identity")
+                if isinstance(raw_identity, Mapping):
+                    _validate_raw_metadata(raw_identity, prefix="identity", violations=violations)
             if "source_support" in item:
                 _validate_raw_source_support(
                     item.get("source_support"), prefix="item.source_support", violations=violations
                 )
-            raw_cov = item.get("coverage")
-            if isinstance(raw_cov, Mapping):
-                _validate_raw_string_list(
-                    raw_cov, "blocked_domains", prefix="coverage", violations=violations
-                )
+            if "coverage" in item:
+                raw_cov = item.get("coverage")
+                if not isinstance(raw_cov, Mapping):
+                    violations.append("coverage:type")
+                else:
+                    _validate_raw_coverage_map(raw_cov, prefix="coverage", violations=violations)
+                    _validate_raw_string_list(
+                        raw_cov, "blocked_domains", prefix="coverage", violations=violations
+                    )
+                    if "source_support" in raw_cov:
+                        _validate_raw_source_support(
+                            raw_cov.get("source_support"),
+                            prefix="coverage.source_support",
+                            violations=violations,
+                        )
             for attr in domain_attrs:
                 domain_raw = item.get(attr)
                 if not isinstance(domain_raw, Mapping):
                     continue
+                if contract_id == "emgi.market-cell-profile.v1":
+                    if attr == "rent" and "sample_count" not in domain_raw:
+                        violations.append("rent.sample_count:required")
+                    if attr == "competitors":
+                        for req_field in ("active_competitors", "total_competitors"):
+                            if req_field not in domain_raw:
+                                violations.append(f"competitors.{req_field}:required")
                 if "source_support" in domain_raw:
                     _validate_raw_source_support(
                         domain_raw.get("source_support"),
@@ -1296,6 +1506,7 @@ def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) ->
             for zone in raw_zones:
                 if not isinstance(zone, Mapping):
                     continue
+                _validate_raw_metadata(zone, prefix="zone", violations=violations)
                 _validate_raw_string_list(
                     zone, "h3_cells", prefix="zone", violations=violations
                 )
@@ -1305,11 +1516,23 @@ def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) ->
                         prefix="zone.source_support",
                         violations=violations,
                     )
-                raw_zcov = zone.get("zone_coverage")
-                if isinstance(raw_zcov, Mapping):
-                    _validate_raw_string_list(
-                        raw_zcov, "blocked_domains", prefix="zone_coverage", violations=violations
-                    )
+                if "zone_coverage" in zone:
+                    raw_zcov = zone.get("zone_coverage")
+                    if not isinstance(raw_zcov, Mapping):
+                        violations.append("zone_coverage:type")
+                    else:
+                        _validate_raw_coverage_map(
+                            raw_zcov, prefix="zone_coverage", violations=violations
+                        )
+                        _validate_raw_string_list(
+                            raw_zcov, "blocked_domains", prefix="zone_coverage", violations=violations
+                        )
+                        if "source_support" in raw_zcov:
+                            _validate_raw_source_support(
+                                raw_zcov.get("source_support"),
+                                prefix="zone_coverage.source_support",
+                                violations=violations,
+                            )
                 for attr in (
                     "aggregated_demographics",
                     "aggregated_competitors",
@@ -1319,6 +1542,12 @@ def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) ->
                     domain_raw = zone.get(attr)
                     if not isinstance(domain_raw, Mapping):
                         continue
+                    if attr == "aggregated_rent" and "sample_count" not in domain_raw:
+                        violations.append("aggregated_rent.sample_count:required")
+                    if attr == "aggregated_competitors":
+                        for req_field in ("active_competitors", "total_competitors"):
+                            if req_field not in domain_raw:
+                                violations.append(f"aggregated_competitors.{req_field}:required")
                     if "source_support" in domain_raw:
                         _validate_raw_source_support(
                             domain_raw.get("source_support"),
@@ -1354,34 +1583,49 @@ def _validate_product_coverage(
 
     blocked_domains = getattr(coverage, "blocked_domains", None) or ()
     readiness_reasons = getattr(coverage, "readiness_reasons", None) or ()
-    domain_coverage = getattr(coverage, "domain_coverage", None) or {}
-    domain_freshness = getattr(coverage, "domain_freshness", None) or {}
+    raw_domain_coverage = getattr(coverage, "domain_coverage", None)
+    raw_domain_freshness = getattr(coverage, "domain_freshness", None)
+
+    if not isinstance(raw_domain_coverage, Mapping):
+        violations.append("coverage.domain_coverage:type")
+        domain_coverage: Mapping[Any, Any] = {}
+    else:
+        domain_coverage = raw_domain_coverage
+    if not isinstance(raw_domain_freshness, Mapping):
+        violations.append("coverage.domain_freshness:type")
+        domain_freshness: Mapping[Any, Any] = {}
+    else:
+        domain_freshness = raw_domain_freshness
 
     norm_cov_states: dict[str, set[str]] = {}
     cov_conflict = False
-    if isinstance(domain_coverage, Mapping):
-        for raw_key, raw_state in domain_coverage.items():
-            state = str(getattr(raw_state, "value", raw_state)).strip()
-            if state not in _VALID_COVERAGE_STATES:
-                violations.append("coverage.domain_coverage:enum")
-            group = _canonical_domain_group(_normalize_domain_key(raw_key))
-            existing = norm_cov_states.setdefault(group, set())
-            if existing and state not in existing:
-                cov_conflict = True
-            existing.add(state)
+    for raw_key, raw_state in domain_coverage.items():
+        if not isinstance(raw_key, str):
+            violations.append("coverage.domain_coverage:key_type")
+            continue
+        state = str(getattr(raw_state, "value", raw_state)).strip()
+        if state not in _VALID_COVERAGE_STATES:
+            violations.append("coverage.domain_coverage:enum")
+        group = _canonical_domain_group(_normalize_domain_key(raw_key))
+        existing = norm_cov_states.setdefault(group, set())
+        if existing and state not in existing:
+            cov_conflict = True
+        existing.add(state)
 
     norm_fresh_states: dict[str, set[str]] = {}
     fresh_conflict = False
-    if isinstance(domain_freshness, Mapping):
-        for raw_key, raw_state in domain_freshness.items():
-            state = str(getattr(raw_state, "value", raw_state)).strip()
-            if state not in _VALID_FRESHNESS_STATES:
-                violations.append("coverage.domain_freshness:enum")
-            group = _canonical_domain_group(_normalize_domain_key(raw_key))
-            existing = norm_fresh_states.setdefault(group, set())
-            if existing and state not in existing:
-                fresh_conflict = True
-            existing.add(state)
+    for raw_key, raw_state in domain_freshness.items():
+        if not isinstance(raw_key, str):
+            violations.append("coverage.domain_freshness:key_type")
+            continue
+        state = str(getattr(raw_state, "value", raw_state)).strip()
+        if state not in _VALID_FRESHNESS_STATES:
+            violations.append("coverage.domain_freshness:enum")
+        group = _canonical_domain_group(_normalize_domain_key(raw_key))
+        existing = norm_fresh_states.setdefault(group, set())
+        if existing and state not in existing:
+            fresh_conflict = True
+        existing.add(state)
 
     if cov_conflict:
         violations.append("coverage.domain_coverage:conflicting_keys")
@@ -1624,9 +1868,6 @@ class InMemoryDataPlatformTransport:
     ) -> Mapping[str, Any] | None:
         query_params = dict(params) if params else {}
 
-        if contract_id not in self._documents:
-            return None
-
         # 1. Exact document_id match in documents. An id hit still has to
         #    satisfy the rest of the query: returning it on tenant_id alone
         #    would silently drop every other filter for keyed reads, so a
@@ -1653,6 +1894,26 @@ class InMemoryDataPlatformTransport:
                 if self._document_matches_params(contract_id, doc, query_params):
                     return doc
 
+        # DataGap records and DataGapDocument have distinct pinned schemas.
+        # Leave records to query_records so the repository validates the whole
+        # batch, rather than decoding its first record as a document. Stored
+        # documents (including malformed or explicitly empty ones) still win.
+        if contract_id == "emgi.data-gap.v1":
+            return None
+
+        # 3. Fallback to records for document-shaped contracts (e.g. DataAcquisitionPlan).
+        if contract_id in self._records:
+            for rec in self._records[contract_id]:
+                if document_id and (
+                    rec.get("document_id") != document_id
+                    and rec.get("profile_id") != document_id
+                    and rec.get("plan_id") != document_id
+                    and rec.get("surface_id") != document_id
+                ):
+                    continue
+                if self._record_matches_params(contract_id, rec, query_params):
+                    return rec
+
         return None
 
     def query_records(
@@ -1666,17 +1927,7 @@ class InMemoryDataPlatformTransport:
             return list(records)
         matched = []
         for rec in records:
-            matches = True
-            for k, v in filter_params.items():
-                if k == "tenant_id":
-                    requested = str(v).strip()
-                    if requested not in extract_envelope_tenants(rec):
-                        matches = False
-                        break
-                elif rec.get(k) != v:
-                    matches = False
-                    break
-            if matches:
+            if self._record_matches_params(contract_id, rec, filter_params):
                 matched.append(rec)
         return matched
 
@@ -1869,7 +2120,11 @@ class InMemoryDataPlatformTransport:
         self, contract_id: str, rec: Mapping[str, Any], params: Mapping[str, Any]
     ) -> bool:
         for k, v in params.items():
-            if k in rec and str(rec[k]) != str(v):
+            if k == "tenant_id":
+                requested = str(v).strip()
+                if requested not in extract_authoritative_envelope_tenants(rec):
+                    return False
+            elif k not in rec or str(rec[k]) != str(v):
                 return False
         return True
 
@@ -1997,9 +2252,19 @@ class DataPlatformClient:
                             _validate_raw_string_list(
                                 item, list_field, prefix=field_name, violations=violations
                             )
+                        _validate_raw_metadata(item, prefix=field_name, violations=violations)
 
         if contract_id == "emgi.coverage-surface.v1":
-            _validate_raw_string_list(raw, "dataset_ids", prefix="", violations=violations)
+            _validate_raw_metadata(raw, prefix="", violations=violations)
+            _validate_raw_string_list(
+                raw,
+                "dataset_ids",
+                prefix="",
+                violations=violations,
+                required=True,
+                min_items=1,
+                min_item_length=1,
+            )
             raw_cells = raw.get("cells")
             if isinstance(raw_cells, (list, tuple)):
                 for cell in raw_cells:
@@ -2008,9 +2273,11 @@ class DataPlatformClient:
                             _validate_raw_string_list(
                                 cell, list_field, prefix="cells", violations=violations
                             )
-        elif contract_id == "emgi.data-gap.v1" and schema_model == "DataGap":
-            for list_field in ("coverage_ids", "search_execution_ids"):
-                _validate_raw_string_list(raw, list_field, prefix="", violations=violations)
+        elif contract_id == "emgi.data-gap.v1":
+            _validate_raw_metadata(raw, prefix="", violations=violations)
+            if schema_model == "DataGap":
+                for list_field in ("coverage_ids", "search_execution_ids"):
+                    _validate_raw_string_list(raw, list_field, prefix="", violations=violations)
 
         return violations
 
@@ -2094,6 +2361,7 @@ class DataPlatformClient:
                     {"h3_resolution": ("integer", 0.0, 15.0)},
                     prefix="document",
                     violations=violations,
+                    required_fields=("h3_resolution",),
                 )
             _validate_required_string(
                 doc, "period_key", max_len=50, prefix="document.", violations=violations
@@ -2161,11 +2429,26 @@ class DataPlatformClient:
                         _SITE_IDENTITY_BOUNDS,
                         prefix="identity",
                         violations=violations,
+                        required_fields=("latitude", "longitude", "h3_resolution"),
                     )
+                    if (
+                        not isinstance(item.identity.primary_h3_index, str)
+                        or _H3_INDEX_RE.match(item.identity.primary_h3_index) is None
+                    ):
+                        violations.append("identity.primary_h3_index:pattern")
                 elif isinstance(item, MarketCellProfile):
                     _validate_numeric_bounds(
-                        item, _CELL_ITEM_BOUNDS, prefix="cell", violations=violations
+                        item,
+                        _CELL_ITEM_BOUNDS,
+                        prefix="cell",
+                        violations=violations,
+                        required_fields=("h3_resolution",),
                     )
+                    if (
+                        not isinstance(item.h3_index, str)
+                        or _H3_INDEX_RE.match(item.h3_index) is None
+                    ):
+                        violations.append("cell.h3_index:pattern")
                     if isinstance(doc, MarketCellProfileDocument) and (
                         item.h3_resolution != doc.h3_resolution
                     ):
@@ -2176,12 +2459,19 @@ class DataPlatformClient:
                         _CATCHMENT_ORIGIN_BOUNDS,
                         prefix="origin",
                         violations=violations,
+                        required_fields=("latitude", "longitude"),
                     )
+                    if (
+                        not isinstance(item.origin.origin_h3, str)
+                        or _H3_INDEX_RE.match(item.origin.origin_h3) is None
+                    ):
+                        violations.append("origin.origin_h3:pattern")
                     _validate_numeric_bounds(
                         item.boundary,
                         _CATCHMENT_BOUNDS,
                         prefix="boundary",
                         violations=violations,
+                        required_fields=("cutoff_seconds", "h3_resolution", "total_cells_count"),
                     )
 
                 _validate_component_manifest_refs(item.component_manifest_refs, violations)
@@ -2198,7 +2488,13 @@ class DataPlatformClient:
                         bounds = _DOMAIN_BOUNDS_BY_TYPE.get(type(domain_obj))
                         if bounds is not None:
                             _validate_numeric_bounds(
-                                domain_obj, bounds, prefix=attr, violations=violations
+                                domain_obj,
+                                bounds,
+                                prefix=attr,
+                                violations=violations,
+                                required_fields=_DOMAIN_REQUIRED_NUMERIC_FIELDS_BY_TYPE.get(
+                                    type(domain_obj), ()
+                                ),
                             )
                         if isinstance(domain_obj, SiteEvent):
                             for ev in domain_obj.events:
@@ -2207,6 +2503,7 @@ class DataPlatformClient:
                                     _EVENT_SUMMARY_BOUNDS,
                                     prefix=f"{attr}.events",
                                     violations=violations,
+                                    required_fields=("confidence",),
                                 )
                         _validate_source_support(
                             getattr(domain_obj, "source_support", None),
@@ -2219,7 +2516,11 @@ class DataPlatformClient:
                 doc_grain = getattr(doc.period_grain, "value", doc.period_grain)
                 for zone in doc.zones:
                     _validate_numeric_bounds(
-                        zone, _ZONE_ITEM_BOUNDS, prefix="zone", violations=violations
+                        zone,
+                        _ZONE_ITEM_BOUNDS,
+                        prefix="zone",
+                        violations=violations,
+                        required_fields=("h3_resolution", "total_cells_count"),
                     )
                     if zone.h3_resolution != doc.h3_resolution:
                         violations.append("zone.h3_resolution:document_mismatch")
@@ -2247,7 +2548,13 @@ class DataPlatformClient:
                             bounds = _DOMAIN_BOUNDS_BY_TYPE.get(type(domain_obj))
                             if bounds is not None:
                                 _validate_numeric_bounds(
-                                    domain_obj, bounds, prefix=attr, violations=violations
+                                    domain_obj,
+                                    bounds,
+                                    prefix=attr,
+                                    violations=violations,
+                                    required_fields=_DOMAIN_REQUIRED_NUMERIC_FIELDS_BY_TYPE.get(
+                                        type(domain_obj), ()
+                                    ),
                                 )
                             _validate_source_support(
                                 getattr(domain_obj, "source_support", None),
@@ -2804,11 +3111,24 @@ class DataPlatformClient:
 
         if requested_surface_id is not None and surface.surface_id != requested_surface_id:
             violations.append("surface_id:query_mismatch")
-        if surface.readiness == "ready":
+        surface_readiness = getattr(surface.readiness, "value", surface.readiness)
+        if surface_readiness not in _VALID_COVERAGE_SURFACE_READINESS:
+            violations.append("readiness:enum")
+        if surface_readiness == "ready":
             if any(reason.severity == "blocking" for reason in surface.readiness_reasons):
                 violations.append("readiness:contradicts_blocking_reason")
             if any(blocker.blocking is True for blocker in surface.blockers):
                 violations.append("readiness:contradicts_blocking_blocker")
+        _validate_numeric_bounds(
+            surface,
+            {
+                "h3_resolution": ("integer", 0.0, 15.0),
+                "withheld_coverage_count": ("integer", 0.0, None),
+            },
+            prefix="surface",
+            violations=violations,
+            required_fields=("withheld_coverage_count",),
+        )
 
         surface_generated_dt = _parse_iso_timestamp(surface.generated_at)
         if surface_generated_dt is None:
@@ -2830,6 +3150,21 @@ class DataPlatformClient:
                 violations.append("time_window:inverted")
 
         freshness = surface.freshness
+        freshness_state = getattr(freshness.state, "value", freshness.state)
+        if freshness_state not in _VALID_FRESHNESS_STATES:
+            violations.append("freshness.state:enum")
+        _validate_numeric_bounds(
+            freshness,
+            {
+                "max_age_seconds": ("integer", 0.0, None),
+                "sla_seconds": ("integer", 0.0, None),
+                "stale_cell_count": ("integer", 0.0, None),
+                "unknown_cell_count": ("integer", 0.0, None),
+            },
+            prefix="freshness",
+            violations=violations,
+            required_fields=("stale_cell_count", "unknown_cell_count"),
+        )
         evaluated_dt = _parse_iso_timestamp(freshness.evaluated_at)
         if evaluated_dt is None:
             violations.append("freshness.evaluated_at:format")
@@ -2853,6 +3188,13 @@ class DataPlatformClient:
             violations.append("freshness.newest_knowledge_as_of:format")
         if oldest_dt is not None and newest_dt is not None and not _compare_ts(oldest_dt, newest_dt):
             violations.append("freshness.knowledge_window:inverted")
+        if oldest_dt is not None:
+            if surface_knowledge_dt is not None and not _compare_ts(oldest_dt, surface_knowledge_dt):
+                violations.append("freshness.oldest_knowledge_as_of:after_surface_knowledge_as_of")
+            if surface_generated_dt is not None and not _compare_ts(oldest_dt, surface_generated_dt):
+                violations.append("freshness.oldest_knowledge_as_of:after_surface_generated_at")
+            if evaluated_dt is not None and not _compare_ts(oldest_dt, evaluated_dt):
+                violations.append("freshness.oldest_knowledge_as_of:after_evaluated_at")
         if newest_dt is not None:
             if surface_knowledge_dt is not None and not _compare_ts(newest_dt, surface_knowledge_dt):
                 violations.append("freshness.newest_knowledge_as_of:after_surface_knowledge_as_of")
@@ -2861,8 +3203,9 @@ class DataPlatformClient:
             if evaluated_dt is not None and not _compare_ts(newest_dt, evaluated_dt):
                 violations.append("freshness.newest_knowledge_as_of:after_evaluated_at")
 
+        actual_stale_cells = 0
         for cell in surface.cells:
-            if (cell.readiness == "ready" or surface.readiness == "ready") and any(
+            if (cell.readiness == "ready" or surface_readiness == "ready") and any(
                 reason.severity == "blocking" for reason in cell.reasons
             ):
                 violations.append("cells.readiness:contradicts_blocking_reason")
@@ -2872,17 +3215,28 @@ class DataPlatformClient:
             )
             _validate_numeric_bounds(
                 cell,
-                {"observed_count": ("integer", 0.0, None), "expected_count": ("integer", 0.0, None)},
+                {
+                    "observed_count": ("integer", 0.0, None),
+                    "expected_count": ("integer", 0.0, None),
+                    "age_seconds": ("integer", 0.0, None),
+                },
                 prefix="cells",
                 violations=violations,
                 required_fields=("observed_count",),
             )
             cell_state = getattr(cell.state, "value", cell.state)
             cell_readiness = getattr(cell.readiness, "value", cell.readiness)
+            cell_freshness = getattr(cell.freshness_state, "value", cell.freshness_state)
             if cell_state not in _VALID_COVERAGE_SURFACE_CELL_STATES:
                 violations.append("cells.state:enum")
             if cell_readiness not in _VALID_COVERAGE_SURFACE_READINESS:
                 violations.append("cells.readiness:enum")
+            if cell_freshness not in _VALID_FRESHNESS_STATES:
+                violations.append("cells.freshness_state:enum")
+            if cell_freshness == "stale":
+                actual_stale_cells += 1
+                if cell_readiness == "ready" or surface_readiness == "ready":
+                    violations.append("cells.freshness_state:stale_when_ready")
             if cell_state == "empty":
                 if (
                     isinstance(cell.observed_count, int)
@@ -2893,7 +3247,7 @@ class DataPlatformClient:
                 if cell.is_complete is True and cell.negative_evidence_valid is False:
                     violations.append("cells.is_complete:contradicts_negative_evidence")
                 if cell.negative_evidence_valid is False and (
-                    cell_readiness == "ready" or surface.readiness == "ready"
+                    cell_readiness == "ready" or surface_readiness == "ready"
                 ):
                     violations.append("cells.readiness:contradicts_unverified_empty")
             elif cell_state in _INCOMPLETE_COVERAGE_SURFACE_CELL_STATES:
@@ -2901,14 +3255,14 @@ class DataPlatformClient:
                     violations.append("cells.is_complete:contradicts_state")
                 if cell.negative_evidence_valid is True:
                     violations.append("cells.negative_evidence_valid:contradicts_state")
-                if cell_readiness == "ready" or surface.readiness == "ready":
+                if cell_readiness == "ready" or surface_readiness == "ready":
                     violations.append("cells.readiness:contradicts_state")
             elif cell_state == "complete":
                 if cell.is_complete is False:
                     violations.append("cells.is_complete:contradicts_state")
             if cell_readiness == "ready" and cell.is_complete is False:
                 violations.append("cells.readiness:contradicts_incomplete_cell")
-            if surface.readiness == "ready":
+            if surface_readiness == "ready":
                 if cell_readiness != "ready":
                     violations.append("readiness:contradicts_cell_readiness")
                 if cell.is_complete is False:
@@ -2940,6 +3294,25 @@ class DataPlatformClient:
                     violations.append("cells.time_window.window_end:format")
                 if c_start is not None and c_end is not None and not _compare_ts(c_start, c_end):
                     violations.append("cells.time_window:inverted")
+
+        if actual_stale_cells > 0:
+            if freshness_state == "fresh":
+                violations.append("freshness.state:contradicts_stale_cells")
+            if (
+                isinstance(freshness.stale_cell_count, int)
+                and not isinstance(freshness.stale_cell_count, bool)
+                and freshness.stale_cell_count < actual_stale_cells
+            ):
+                violations.append("freshness.stale_cell_count:understates_stale_cells")
+        if surface_readiness == "ready":
+            if freshness_state == "stale":
+                violations.append("freshness.state:stale_when_ready")
+            if (
+                isinstance(freshness.stale_cell_count, int)
+                and not isinstance(freshness.stale_cell_count, bool)
+                and freshness.stale_cell_count > 0
+            ):
+                violations.append("freshness.stale_cell_count:nonzero_when_ready")
 
         for blocker in surface.blockers:
             _validate_data_gap_item(
@@ -3076,6 +3449,20 @@ class DataPlatformClient:
                 details={
                     "contract_id": contract_id,
                     "version_envelope_violations": violations,
+                },
+            )
+        raw_struct_violations: list[str] = []
+        _validate_raw_metadata(raw, prefix="", violations=raw_struct_violations)
+        if contract_id == "oday.store-coverage.v1" and isinstance(raw.get("coverage"), Mapping):
+            _validate_raw_metadata(
+                raw["coverage"], prefix="coverage", violations=raw_struct_violations
+            )
+        if raw_struct_violations:
+            raise DataPlatformValidationError(
+                f"{model.__name__} failed contract integrity validation",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": raw_struct_violations,
                 },
             )
         try:
@@ -3226,13 +3613,14 @@ class DataPlatformClient:
             period_key=period_key,
             tenant_id=tenant_id,
         )
-        for ctx in doc.contexts:
-            if ctx.identity.site_id == site_id:
-                if ctx.period_grain != normalized_grain:
-                    continue
-                if period_key is not None and ctx.period_key != period_key:
-                    continue
-                return ctx
+        ctx = select_matching_site_market_context(
+            doc.contexts,
+            site_id=site_id,
+            period_grain=normalized_grain,
+            period_key=period_key,
+        )
+        if ctx is not None:
+            return ctx
 
         raise DataPlatformDocumentNotFoundError(
             f"SiteMarketContext not found for site_id={site_id}, period_grain={normalized_grain.value}, period_key={period_key}",
@@ -3311,13 +3699,14 @@ class DataPlatformClient:
             period_key=period_key,
             tenant_id=tenant_id,
         )
-        for cell in doc.cells:
-            if cell.cell_id == cell_id or cell.h3_index == cell_id:
-                if cell.period_grain != normalized_grain:
-                    continue
-                if period_key is not None and cell.period_key != period_key:
-                    continue
-                return cell
+        cell = select_matching_market_cell_profile(
+            doc.cells,
+            cell_id=cell_id,
+            period_grain=normalized_grain,
+            period_key=period_key,
+        )
+        if cell is not None:
+            return cell
 
         raise DataPlatformDocumentNotFoundError(
             f"MarketCellProfile not found for cell_id={cell_id}, period_grain={normalized_grain.value}, period_key={period_key}",
@@ -3396,16 +3785,14 @@ class DataPlatformClient:
             period_key=period_key,
             tenant_id=tenant_id,
         )
-        for prof in doc.profiles:
-            is_match = prof.profile_id == catchment_id or (
-                hasattr(prof, "boundary") and prof.boundary.catchment_id == catchment_id
-            )
-            if is_match:
-                if prof.period_grain != normalized_grain:
-                    continue
-                if period_key is not None and prof.period_key != period_key:
-                    continue
-                return prof
+        prof = select_matching_catchment_profile(
+            doc.profiles,
+            catchment_id=catchment_id,
+            period_grain=normalized_grain,
+            period_key=period_key,
+        )
+        if prof is not None:
+            return prof
 
         raise DataPlatformDocumentNotFoundError(
             f"CatchmentProfile not found for catchment_id={catchment_id}, period_grain={normalized_grain.value}, period_key={period_key}",
@@ -3614,5 +4001,9 @@ __all__ = [
     "extract_authoritative_envelope_tenants",
     "extract_envelope_tenants",
     "normalize_domain_key",
+    "select_matching_catchment_profile",
     "select_matching_listing_observation",
+    "select_matching_market_cell_profile",
+    "select_matching_property_entity",
+    "select_matching_site_market_context",
 ]

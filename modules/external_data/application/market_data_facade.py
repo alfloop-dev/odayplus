@@ -30,8 +30,11 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformValidationError,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
+    select_matching_catchment_profile,
     select_matching_listing_observation,
+    select_matching_market_cell_profile,
     select_matching_property_entity,
+    select_matching_site_market_context,
     validate_property_entity_cutoffs,
 )
 from packages.oday_data_contracts_client.models import (
@@ -769,7 +772,7 @@ class MarketDataFacade:
                 period_key=period_key,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "site_market_context",
                 site_id,
                 doc,
@@ -780,23 +783,33 @@ class MarketDataFacade:
             normalized_grain = (
                 PeriodGrain(period_grain) if isinstance(period_grain, str) else period_grain
             )
-            for ctx in doc.contexts:
-                if ctx.identity.site_id == site_id:
-                    if ctx.period_grain != normalized_grain:
-                        continue
-                    if period_key is not None and ctx.period_key != period_key:
-                        continue
-                    return ctx
-
-            raise DataPlatformDocumentNotFoundError(
-                f"SiteMarketContext not found for site_id={site_id}, period_grain={normalized_grain.value}, period_key={period_key}",
-                details={
-                    "site_id": site_id,
-                    "period_grain": normalized_grain.value,
-                    "period_key": period_key,
-                    "tenant_id": effective_tenant_id,
-                },
+            ctx = select_matching_site_market_context(
+                doc.contexts,
+                site_id=site_id,
+                period_grain=normalized_grain,
+                period_key=period_key,
             )
+            if ctx is None:
+                raise DataPlatformDocumentNotFoundError(
+                    f"SiteMarketContext not found for site_id={site_id}, period_grain={normalized_grain.value}, period_key={period_key}",
+                    details={
+                        "site_id": site_id,
+                        "period_grain": normalized_grain.value,
+                        "period_key": period_key,
+                        "tenant_id": effective_tenant_id,
+                    },
+                )
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    "site_market_context",
+                    site_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
+            return ctx
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Site market context not found for site_id={site_id}: {err}", details=err.details
@@ -901,7 +914,7 @@ class MarketDataFacade:
                 period_key=period_key,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "market_cell_profile",
                 cell_id,
                 doc,
@@ -912,23 +925,33 @@ class MarketDataFacade:
             normalized_grain = (
                 PeriodGrain(period_grain) if isinstance(period_grain, str) else period_grain
             )
-            for cell in doc.cells:
-                if cell.cell_id == cell_id or cell.h3_index == cell_id:
-                    if cell.period_grain != normalized_grain:
-                        continue
-                    if period_key is not None and cell.period_key != period_key:
-                        continue
-                    return cell
-
-            raise DataPlatformDocumentNotFoundError(
-                f"MarketCellProfile not found for cell_id={cell_id}, period_grain={normalized_grain.value}, period_key={period_key}",
-                details={
-                    "cell_id": cell_id,
-                    "period_grain": normalized_grain.value,
-                    "period_key": period_key,
-                    "tenant_id": effective_tenant_id,
-                },
+            cell = select_matching_market_cell_profile(
+                doc.cells,
+                cell_id=cell_id,
+                period_grain=normalized_grain,
+                period_key=period_key,
             )
+            if cell is None:
+                raise DataPlatformDocumentNotFoundError(
+                    f"MarketCellProfile not found for cell_id={cell_id}, period_grain={normalized_grain.value}, period_key={period_key}",
+                    details={
+                        "cell_id": cell_id,
+                        "period_grain": normalized_grain.value,
+                        "period_key": period_key,
+                        "tenant_id": effective_tenant_id,
+                    },
+                )
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    "market_cell_profile",
+                    cell_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
+            return cell
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Market cell profile not found for cell_id={cell_id}: {err}", details=err.details
@@ -1033,7 +1056,7 @@ class MarketDataFacade:
                 period_key=period_key,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "catchment_profile",
                 catchment_id,
                 doc,
@@ -1044,23 +1067,33 @@ class MarketDataFacade:
             normalized_grain = (
                 PeriodGrain(period_grain) if isinstance(period_grain, str) else period_grain
             )
-            for prof in doc.profiles:
-                if prof.profile_id == catchment_id or prof.boundary.catchment_id == catchment_id:
-                    if prof.period_grain != normalized_grain:
-                        continue
-                    if period_key is not None and prof.period_key != period_key:
-                        continue
-                    return prof
-
-            raise DataPlatformDocumentNotFoundError(
-                f"CatchmentProfile not found for catchment_id={catchment_id}, period_grain={normalized_grain.value}, period_key={period_key}",
-                details={
-                    "catchment_id": catchment_id,
-                    "period_grain": normalized_grain.value,
-                    "period_key": period_key,
-                    "tenant_id": effective_tenant_id,
-                },
+            prof = select_matching_catchment_profile(
+                doc.profiles,
+                catchment_id=catchment_id,
+                period_grain=normalized_grain,
+                period_key=period_key,
             )
+            if prof is None:
+                raise DataPlatformDocumentNotFoundError(
+                    f"CatchmentProfile not found for catchment_id={catchment_id}, period_grain={normalized_grain.value}, period_key={period_key}",
+                    details={
+                        "catchment_id": catchment_id,
+                        "period_grain": normalized_grain.value,
+                        "period_key": period_key,
+                        "tenant_id": effective_tenant_id,
+                    },
+                )
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    "catchment_profile",
+                    catchment_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
+            return prof
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Catchment profile not found for catchment_id={catchment_id}: {err}",

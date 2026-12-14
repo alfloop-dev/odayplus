@@ -4431,6 +4431,7 @@ def test_listing_ambiguous_target_explicit_criteria_inner_identity_and_required_
     [
         ("days_on_market", None), ("days_on_market", True), ("days_on_market", "13"),
         ("days_on_market", "missing"), ("days_on_market", -1),
+        pytest.param("days_on_market", -(10**400), id="days-on-market-negative-huge-int"),
         ("days_on_market", float("nan")), ("days_on_market", float("inf")),
         ("listing_obs_id", []), ("listing_obs_id", {}), ("listing_obs_id", 7),
         ("listing_obs_id", None),
@@ -4483,10 +4484,15 @@ def test_round6_listing_history_types_fail_before_evidence(
                 v.startswith(f"status_histories.{field}:")
                 for v in exc.value.details["integrity_violations"]
             )
-        with pytest.raises(MarketDataValidationError):
+        with pytest.raises(MarketDataValidationError) as facade_exc:
             read_facade()
-        with pytest.raises(MarketDataValidationError):
+        with pytest.raises(MarketDataValidationError) as bridge_exc:
             read_bridge()
+        if field == "days_on_market" and isinstance(value, int) and not isinstance(value, bool) and value < 0:
+            for error in (exc.value, facade_exc.value, bridge_exc.value):
+                assert "status_histories.days_on_market:minimum" in error.details[
+                    "integrity_violations"
+                ]
         assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
 
 
@@ -4981,3 +4987,317 @@ def test_round7_source_support_type_and_required_counts_before_ranking(
                 principal=expansion_principal,
             )
         assert expected_violation in cmp_exc.value.details["integrity_violations"]
+
+
+def test_round8_listing_non_object_metadata_rejected_before_decode(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+):
+    """Non-object listing metadata must fail before decode/reconciliation instead of leaking foreign content."""
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    # Positive control: same-tenant dict metadata succeeds and is evidentiary.
+    ok_payload = copy.deepcopy(sample_property_observation_payload)
+    ok_payload["listing_observations"][0]["metadata"] = {
+        "tenant_id": "tenant-alpha",
+        "price": 64000,
+    }
+    assert _raw_schema_errors("emgi.property-observation.v1", ok_payload) == []
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_document("emgi.property-observation.v1", "prop-ok", ok_payload)
+    ok_engine = AuthorizationEngine()
+    ok_bridge = AssistedListingPlatformBridge(
+        facade=MarketDataFacade(transport=ok_transport, auth_engine=ok_engine, enforce_auth=True)
+    )
+    ok_res = ok_bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    assert ok_res.is_evidentiary is True
+
+    # Negative 1: cross-tenant dict metadata denies authorization with zero allow audits.
+    beta_dict_payload = copy.deepcopy(sample_property_observation_payload)
+    beta_dict_payload["listing_observations"][0]["metadata"] = {
+        "tenant_id": "tenant-beta",
+        "price": 64000,
+    }
+    beta_transport = InMemoryDataPlatformTransport()
+    beta_transport.store_document("emgi.property-observation.v1", "prop-beta-dict", beta_dict_payload)
+    beta_engine = AuthorizationEngine()
+    beta_bridge = AssistedListingPlatformBridge(
+        facade=MarketDataFacade(transport=beta_transport, auth_engine=beta_engine, enforce_auth=True)
+    )
+    with pytest.raises(MarketDataAuthorizationError):
+        beta_bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+    assert not [ev for ev in beta_engine.audit_log.list_events() if ev.outcome == "allow"]
+
+    # Negative 2: non-object list metadata containing foreign tenant data fails pre-decode validation.
+    list_meta_payload = copy.deepcopy(sample_property_observation_payload)
+    list_meta_payload["listing_observations"][0]["metadata"] = [
+        {"tenant_id": "tenant-beta", "price": 64000}
+    ]
+    assert len(_raw_schema_errors("emgi.property-observation.v1", list_meta_payload)) >= 1
+    bad_transport = InMemoryDataPlatformTransport()
+    bad_transport.store_document("emgi.property-observation.v1", "prop-bad-list", list_meta_payload)
+    bad_engine = AuthorizationEngine()
+    bad_client = DataPlatformClient(transport=bad_transport)
+    bad_facade = MarketDataFacade(client=bad_client, auth_engine=bad_engine, enforce_auth=True)
+    bad_bridge = AssistedListingPlatformBridge(facade=bad_facade)
+
+    with pytest.raises(DataPlatformValidationError) as c_exc:
+        bad_client.get_listing_observation("list-obs-001", tenant_id="tenant-alpha")
+    assert "listing_observations.metadata:type" in c_exc.value.details["integrity_violations"]
+
+    with pytest.raises(MarketDataValidationError) as f_exc:
+        bad_facade.get_listing_observation(
+            "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+    assert "listing_observations.metadata:type" in f_exc.value.details["integrity_violations"]
+
+    with pytest.raises(MarketDataValidationError) as b_exc:
+        bad_bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+    assert "listing_observations.metadata:type" in b_exc.value.details["integrity_violations"]
+    assert not [ev for ev in bad_engine.audit_log.list_events() if ev.outcome == "allow"]
+
+
+def test_round8_rent_ranking_malformed_coverage_maps_h3_and_null_sample_count(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    expansion_principal,
+):
+    """Non-Mapping domain coverage/freshness, invalid cell h3_index, and null rent.sample_count must fail before ranking."""
+    from types import SimpleNamespace
+
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import (
+        MarketIntelligenceService,
+        _domain_is_rankable,
+    )
+    from modules.market_intelligence_api.domain.models import (
+        CandidateCompareRequest,
+        CandidateSiteSummary,
+    )
+
+    ready_cov = {
+        "overall_readiness": "ready",
+        "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+        "domain_freshness": {"RENT": "fresh"},
+        "has_gaps": False,
+        "readiness_reasons": [],
+    }
+    site_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-fresh-3000",
+        mean_rent=3000.0,
+        coverage=ready_cov,
+    )
+    site_2500 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-rent-2500",
+        mean_rent=2500.0,
+        coverage=ready_cov,
+    )
+
+    # Positive control: valid 2500 site wins against 3000 site.
+    ok_t = InMemoryDataPlatformTransport()
+    ok_t.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+    ok_t.store_document("emgi.site-market-context.v1", "doc-2500", site_2500)
+    ok_svc = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=ok_t, enforce_auth=True), enforce_auth=True
+    )
+    ok_cmp = ok_svc.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-fresh-3000", "site-rent-2500"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert ok_cmp.best_in_class["rent"] == "site-rent-2500"
+
+    # Negative site cases: list-typed domain_freshness and domain_coverage.
+    bad_fresh_list = copy.deepcopy(site_2500)
+    bad_fresh_list["contexts"][0]["coverage"]["domain_freshness"] = [{"RENT": "stale"}]
+    bad_cov_list = copy.deepcopy(site_2500)
+    bad_cov_list["contexts"][0]["coverage"]["domain_coverage"] = [{"RENT": "withheld"}]
+
+    for bad_site, expected_violation in (
+        (bad_fresh_list, "coverage.domain_freshness:type"),
+        (bad_cov_list, "coverage.domain_coverage:type"),
+    ):
+        assert len(_raw_schema_errors("emgi.site-market-context.v1", bad_site)) >= 1
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+        t.store_document("emgi.site-market-context.v1", "doc-2500", bad_site)
+        client = DataPlatformClient(transport=t)
+        facade = MarketDataFacade(client=client, enforce_auth=True)
+        svc = MarketIntelligenceService(facade=facade, enforce_auth=True)
+
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client.get_site_market_context(
+                "site-rent-2500",
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            )
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError) as f_exc:
+            facade.get_site_market_context(
+                "site-rent-2500",
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+                principal=expansion_principal,
+            )
+        assert expected_violation in f_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketIntelligenceValidationError) as cmp_exc:
+            svc.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=["site-fresh-3000", "site-rent-2500"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+        assert expected_violation in cmp_exc.value.details["integrity_violations"]
+
+    # Defense-in-depth: _domain_is_rankable itself fails closed on non-Mapping coverage/freshness.
+    for malformed_cov in (
+        SimpleNamespace(domain_coverage=[{"RENT": "withheld"}], domain_freshness={}),
+        SimpleNamespace(domain_coverage={"RENT": "complete"}, domain_freshness=[{"RENT": "stale"}]),
+    ):
+        summary = CandidateSiteSummary(
+            site_id="site-malformed",
+            site_name="Malformed",
+            overall_readiness="ready",
+            raw_context=SimpleNamespace(coverage=malformed_cov),
+        )
+        assert _domain_is_rankable(summary, "rent") is False
+
+    # Negative cell cases: invalid h3_index and null rent.sample_count.
+    bad_h3_cell = copy.deepcopy(sample_cell_profile_payload)
+    bad_h3_cell["cells"][0]["h3_index"] = "invalid"
+
+    bad_null_sample = copy.deepcopy(sample_cell_profile_payload)
+    bad_null_sample["cells"][0]["rent"]["sample_count"] = None
+
+    for bad_cell, expected_violation in (
+        (bad_h3_cell, "cell.h3_index:pattern"),
+        (bad_null_sample, "rent.sample_count:type"),
+    ):
+        assert len(_raw_schema_errors("emgi.market-cell-profile.v1", bad_cell)) >= 1
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+        t.store_document("emgi.market-cell-profile.v1", "mcp-bad", bad_cell)
+        client = DataPlatformClient(transport=t)
+        facade = MarketDataFacade(client=client, enforce_auth=True)
+        svc = MarketIntelligenceService(facade=facade, enforce_auth=True)
+
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client.get_market_cell_profile(
+                "8928308280fffff",
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            )
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError) as f_exc:
+            facade.get_market_cell_profile(
+                "8928308280fffff",
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+                principal=expansion_principal,
+            )
+        assert expected_violation in f_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketIntelligenceValidationError) as cmp_exc:
+            svc.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=["site-fresh-3000"],
+                    cell_ids=["8928308280fffff"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+        assert expected_violation in cmp_exc.value.details["integrity_violations"]
+
+
+def test_round8_market_cell_ambiguous_target_order_independent(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    expansion_principal,
+):
+    """Ambiguous cell_id vs h3_index matches must fail identically regardless of list order."""
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    site_3000 = copy.deepcopy(sample_site_context_payload)
+    site_3000["contexts"][0]["rent"]["mean_rent_per_ping"] = 3000.0
+
+    cell_a = copy.deepcopy(sample_cell_profile_payload["cells"][0])
+    cell_a["cell_id"] = "other-001"
+    cell_a["h3_index"] = "8928308280fffff"
+    cell_a["rent"]["mean_rent_per_ping"] = 2500.0
+
+    cell_b = copy.deepcopy(sample_cell_profile_payload["cells"][0])
+    cell_b["cell_id"] = "8928308280fffff"
+    cell_b["h3_index"] = "8928308280bffff"
+    cell_b["rent"]["mean_rent_per_ping"] = 4000.0
+
+    for order_name, ordered_cells in (("A_then_B", [cell_a, cell_b]), ("B_then_A", [cell_b, cell_a])):
+        doc = copy.deepcopy(sample_cell_profile_payload)
+        doc["cells"] = ordered_cells
+        assert _raw_schema_errors("emgi.market-cell-profile.v1", doc) == []
+
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+        t.store_document("emgi.market-cell-profile.v1", f"mcp-{order_name}", doc)
+        engine = AuthorizationEngine()
+        client = DataPlatformClient(transport=t)
+        facade = MarketDataFacade(client=client, auth_engine=engine, enforce_auth=True)
+        svc = MarketIntelligenceService(facade=facade, enforce_auth=True)
+
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client.get_market_cell_profile(
+                "8928308280fffff",
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            )
+        assert "cells:ambiguous_target" in c_exc.value.details["integrity_violations"]
+
+        with pytest.raises(MarketDataValidationError) as f_exc:
+            facade.get_market_cell_profile(
+                "8928308280fffff",
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+                principal=expansion_principal,
+            )
+        assert "cells:ambiguous_target" in f_exc.value.details["integrity_violations"]
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+        with pytest.raises(MarketIntelligenceValidationError) as cmp_exc:
+            svc.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=["site-taipei-001"],
+                    cell_ids=["8928308280fffff"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+        assert "cells:ambiguous_target" in cmp_exc.value.details["integrity_violations"]

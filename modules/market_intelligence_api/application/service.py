@@ -120,6 +120,12 @@ def _domain_is_rankable(
         coverage = candidate.raw_cell.coverage
     if coverage is None:
         return True
+    domain_cov = getattr(coverage, "domain_coverage", None)
+    if domain_cov is not None and not isinstance(domain_cov, Mapping):
+        return False
+    domain_fresh = getattr(coverage, "domain_freshness", None)
+    if domain_fresh is not None and not isinstance(domain_fresh, Mapping):
+        return False
     if _canonical_domain_freshness(coverage, domain) == "stale":
         return False
 

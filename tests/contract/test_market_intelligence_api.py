@@ -2730,3 +2730,196 @@ def test_round7_coverage_cell_completeness_and_freshness_evaluated_at(
             )
         assert resp.status_code == 200, resp.text
         assert resp.json()["readiness"] == expect_readiness
+
+
+def test_round8_acquisition_plan_record_lookup_and_tenant_conflict(
+    sample_acquisition_plan_payload: dict[str, Any],
+) -> None:
+    """Acquisition plan record reads enforce authoritative tenant scope and reject conflicting envelopes."""
+    beta_plan = json.loads(json.dumps(sample_acquisition_plan_payload))
+    beta_plan["tenant_id"] = TENANT_BETA
+
+    transport = InMemoryDataPlatformTransport()
+    transport.store_record("emgi.data-acquisition-plan.v1", beta_plan)
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(app) as client:
+        alpha_list = client.get(
+            "/api/v1/market-intelligence/acquisition-plans",
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+        assert alpha_list.status_code == 200, alpha_list.text
+        assert alpha_list.json()["count"] == 0
+
+        alpha_get = client.get(
+            "/api/v1/market-intelligence/acquisition-plans/plan-acq-001",
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+        assert alpha_get.status_code == 404, alpha_get.text
+
+        beta_list = client.get(
+            "/api/v1/market-intelligence/acquisition-plans",
+            headers=HEADERS_EXPANSION_BETA,
+        )
+        assert beta_list.status_code == 200, beta_list.text
+        assert beta_list.json()["count"] == 1
+        assert beta_list.json()["items"][0]["plan_id"] == "plan-acq-001"
+
+        beta_get = client.get(
+            "/api/v1/market-intelligence/acquisition-plans/plan-acq-001",
+            headers=HEADERS_EXPANSION_BETA,
+        )
+        assert beta_get.status_code == 200, beta_get.text
+        assert beta_get.json()["plan_id"] == "plan-acq-001"
+
+        # Conflicting metadata.tenant_id must fail closed 403 for both tenants on list and get-by-id.
+        beta_plan["metadata"]["tenant_id"] = TENANT_ALPHA
+        for headers in (HEADERS_EXPANSION_ALPHA, HEADERS_EXPANSION_BETA):
+            for path in (
+                "/api/v1/market-intelligence/acquisition-plans",
+                "/api/v1/market-intelligence/acquisition-plans/plan-acq-001",
+            ):
+                conflict_resp = client.get(path, headers=headers)
+                assert conflict_resp.status_code == 403, (headers, path, conflict_resp.text)
+                assert conflict_resp.json()["detail"]["code"] == "cross_tenant_access_denied"
+                assert "plan-acq-001" not in conflict_resp.text
+                assert "site-taipei-002" not in conflict_resp.text
+
+    # Malformed non-object metadata on an authorized acquisition plan record must return 422.
+    bad_meta_plan = json.loads(json.dumps(sample_acquisition_plan_payload))
+    bad_meta_plan["metadata"] = ["not-an-object"]
+    bad_transport = InMemoryDataPlatformTransport()
+    bad_transport.store_record("emgi.data-acquisition-plan.v1", bad_meta_plan)
+    bad_app = FastAPI()
+    bad_app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=bad_transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(bad_app) as bad_client:
+        for path in (
+            "/api/v1/market-intelligence/acquisition-plans",
+            "/api/v1/market-intelligence/acquisition-plans/plan-acq-001",
+        ):
+            bad_resp = bad_client.get(path, headers=HEADERS_EXPANSION_ALPHA)
+            assert bad_resp.status_code == 422, (path, bad_resp.text)
+            detail = bad_resp.json()["detail"]
+            assert detail["code"] == "market_intelligence_validation_error"
+            assert "metadata:type" in detail["details"]["integrity_violations"]
+
+
+def test_round8_coverage_surface_stale_freshness_oldest_cutoff_dataset_ids_and_age_seconds(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """Reject stale ready cells, future oldest_knowledge_as_of, empty dataset_ids, and negative age_seconds while preserving valid gaps."""
+    from packages.oday_data_product_contracts_client import load_release
+
+    def _single_cell_ready_surface() -> dict[str, Any]:
+        surf = json.loads(json.dumps(sample_coverage_surface_payload))
+        surf.pop("coverage_percentage", None)
+        surf.pop("overall_state", None)
+        surf["store_timezone"] = "Asia/Taipei"
+        surf["spatial_grain"] = "h3_cell"
+        surf["temporal_grain"] = "month"
+        surf["readiness"] = "ready"
+        surf["readiness_reasons"] = [
+            {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
+        ]
+        surf["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+        surf["cells"][0]["expected_count"] = 150
+        surf["cells"][0]["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+        surf["state_breakdown"].update({"complete": 1, "partial": 0})
+        surf["search_completeness"].update({"complete": 1, "partial": 0})
+        surf["blockers"] = []
+        return surf
+
+    cov_schema = load_release().schema_for(load_release().pin.contract("emgi.coverage-surface.v1"))
+    cov_validator = Draft202012Validator(cov_schema)
+
+    def _get_cov(payload: dict[str, Any]) -> Any:
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.coverage-surface.v1", "cov-surface-001", payload)
+        app = FastAPI()
+        app.include_router(
+            create_market_intelligence_router(facade=MarketDataFacade(transport=t)),
+            prefix="/api/v1",
+        )
+        with TestClient(app) as client:
+            return client.get(
+                "/api/v1/market-intelligence/coverage",
+                params={"surface_id": "cov-surface-001"},
+                headers=HEADERS_EXPANSION_ALPHA,
+            )
+
+    # Positive control: single-cell ready surface returns 200.
+    ok_ready = _single_cell_ready_surface()
+    assert list(cov_validator.iter_errors(ok_ready)) == []
+    ok_resp = _get_cov(ok_ready)
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["readiness"] == "ready"
+
+    # Negative 1 & 2: schema-valid contradictory stale cell or future oldest_knowledge_as_of.
+    stale_cell_ready = _single_cell_ready_surface()
+    stale_cell_ready["cells"][0]["freshness_state"] = "stale"
+
+    future_oldest = _single_cell_ready_surface()
+    future_oldest["freshness"]["oldest_knowledge_as_of"] = "2026-08-15T00:00:00Z"
+    future_oldest["freshness"]["newest_knowledge_as_of"] = None
+
+    for schema_valid_bad, expected_violations in (
+        (
+            stale_cell_ready,
+            (
+                "cells.freshness_state:stale_when_ready",
+                "freshness.state:contradicts_stale_cells",
+                "freshness.stale_cell_count:understates_stale_cells",
+            ),
+        ),
+        (
+            future_oldest,
+            (
+                "freshness.oldest_knowledge_as_of:after_surface_knowledge_as_of",
+                "freshness.oldest_knowledge_as_of:after_surface_generated_at",
+                "freshness.oldest_knowledge_as_of:after_evaluated_at",
+            ),
+        ),
+    ):
+        assert list(cov_validator.iter_errors(schema_valid_bad)) == []
+        resp = _get_cov(schema_valid_bad)
+        assert resp.status_code == 422, resp.text
+        violations = resp.json()["detail"]["details"]["integrity_violations"]
+        for expected in expected_violations:
+            assert expected in violations
+
+    # Negative 3: dataset_ids=[] violates pinned minItems: 1.
+    empty_datasets = _single_cell_ready_surface()
+    empty_datasets["dataset_ids"] = []
+    assert len(list(cov_validator.iter_errors(empty_datasets))) >= 1
+    empty_ds_resp = _get_cov(empty_datasets)
+    assert empty_ds_resp.status_code == 422, empty_ds_resp.text
+    assert "dataset_ids:minItems" in empty_ds_resp.json()["detail"]["details"]["version_envelope_violations"]
+
+    # Negative 4: cells[0].age_seconds=-1 violates pinned minimum: 0.
+    neg_age = _single_cell_ready_surface()
+    neg_age["cells"][0]["age_seconds"] = -1
+    assert len(list(cov_validator.iter_errors(neg_age))) >= 1
+    neg_age_resp = _get_cov(neg_age)
+    assert neg_age_resp.status_code == 422, neg_age_resp.text
+    assert "cells.age_seconds:minimum" in neg_age_resp.json()["detail"]["details"]["integrity_violations"]
+
+    # Positive gap preservation: usable_with_gaps surface accurately reporting a stale cell returns 200.
+    valid_stale_gap = _single_cell_ready_surface()
+    valid_stale_gap["readiness"] = "usable_with_gaps"
+    valid_stale_gap["readiness_reasons"] = [
+        {"code": "stale_beyond_sla", "severity": "degrading", "detail": "cell stale"}
+    ]
+    valid_stale_gap["cells"][0]["readiness"] = "usable_with_gaps"
+    valid_stale_gap["cells"][0]["freshness_state"] = "stale"
+    valid_stale_gap["freshness"]["state"] = "stale"
+    valid_stale_gap["freshness"]["stale_cell_count"] = 1
+    assert list(cov_validator.iter_errors(valid_stale_gap)) == []
+    gap_resp = _get_cov(valid_stale_gap)
+    assert gap_resp.status_code == 200, gap_resp.text
+    assert gap_resp.json()["readiness"] == "usable_with_gaps"

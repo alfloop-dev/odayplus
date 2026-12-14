@@ -22,6 +22,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformIntegrityError,
     DataPlatformTransport,
     DataPlatformValidationError,
+    extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
 )
 from modules.market_intelligence_api.application.auth import (
@@ -70,26 +71,64 @@ def _payload_is_in_tenant_scope(
     payload: Mapping[str, Any] | None,
     tenant_id: str | None,
 ) -> bool:
-    """Fail closed when a raw payload cannot prove its tenant ownership.
-
-    The released coverage, data-gap, and acquisition-plan contracts do not
-    all expose tenant_id as a typed model field. The transport may still
-    provide the scope as a top-level envelope attribute. A tenant-scoped BFF
-    read must not treat an unscoped payload as shared data.
-    """
-    if tenant_id is None:
-        return payload is not None
+    """Fail closed when a raw payload cannot prove unambiguous tenant ownership."""
     if payload is None:
         return False
-    payload_tenant = payload.get("tenant_id")
-    if payload_tenant is not None and str(payload_tenant).strip() == tenant_id:
+    all_tenants = extract_envelope_tenants(payload)
+    if len(all_tenants) > 1:
+        return False
+    if tenant_id is None:
         return True
-    meta = payload.get("metadata")
-    if isinstance(meta, Mapping):
-        meta_tenant = meta.get("tenant_id")
-        if meta_tenant is not None and str(meta_tenant).strip() == tenant_id:
-            return True
-    return False
+    return tenant_id in extract_authoritative_envelope_tenants(payload)
+
+
+def _require_unambiguous_tenant_scope(
+    payload: Mapping[str, Any] | None,
+    tenant_id: str | None,
+    *,
+    contract_id: str,
+) -> bool:
+    """Return True when payload is unambiguously in ``tenant_id`` scope; raise on tenant conflicts."""
+    if payload is None:
+        return False
+    all_tenants = extract_envelope_tenants(payload)
+    if tenant_id is None:
+        if len(all_tenants) > 1:
+            raise MarketIntelligenceAuthorizationError(
+                f"{contract_id} envelope contains conflicting tenant identifiers",
+                code="cross_tenant_access_denied",
+                details={"contract_id": contract_id},
+            )
+        return True
+    auth_tenants = extract_authoritative_envelope_tenants(payload)
+    if tenant_id not in auth_tenants:
+        return False
+    if len(all_tenants) > 1:
+        raise MarketIntelligenceAuthorizationError(
+            f"{contract_id} envelope contains conflicting tenant identifiers",
+            code="cross_tenant_access_denied",
+            details={"contract_id": contract_id},
+        )
+    return True
+
+
+def _parse_acquisition_plan(raw: Mapping[str, Any]) -> DataAcquisitionPlan:
+    """Validate raw acquisition-plan metadata type and decode the pinned model."""
+    if "metadata" in raw and not isinstance(raw["metadata"], Mapping):
+        raise MarketIntelligenceValidationError(
+            "emgi.data-acquisition-plan.v1 failed contract integrity validation",
+            details={
+                "contract_id": "emgi.data-acquisition-plan.v1",
+                "integrity_violations": ["metadata:type"],
+            },
+        )
+    try:
+        return DataAcquisitionPlan.from_dict(raw)
+    except Exception as err:
+        raise MarketIntelligenceValidationError(
+            "Failed to parse DataAcquisitionPlan",
+            details={"contract_id": "emgi.data-acquisition-plan.v1"},
+        ) from err
 
 
 def _product_read_params(
@@ -126,7 +165,7 @@ def _require_scoped_product_document(
 ) -> None:
     """Require raw product evidence before returning a facade projection."""
     raw = transport.fetch_document(contract_id, document_id=document_id, params=params)
-    if not _payload_is_in_tenant_scope(raw, tenant_id):
+    if not _require_unambiguous_tenant_scope(raw, tenant_id, contract_id=contract_id):
         raise MarketIntelligenceNotFoundError(
             f"Unscoped {contract_id} read rejected (resource_id={resource_id})",
             details={
@@ -532,16 +571,12 @@ class DataPlatformMarketIntelligenceRepository:
             document_id=surface_id,
             params=params if params else None,
         )
-        if not _payload_is_in_tenant_scope(raw, effective_tenant):
+        if not _require_unambiguous_tenant_scope(
+            raw, effective_tenant, contract_id="emgi.coverage-surface.v1"
+        ):
             raise MarketIntelligenceNotFoundError(
                 f"CoverageSurface not found (surface_id={surface_id}, params={params})",
                 details={"surface_id": surface_id, "params": params},
-            )
-        if len(extract_envelope_tenants(raw)) > 1:
-            raise MarketIntelligenceAuthorizationError(
-                "CoverageSurface envelope contains conflicting tenant identifiers",
-                code="cross_tenant_access_denied",
-                details={"contract_id": "emgi.coverage-surface.v1"},
             )
         try:
             self._facade.client.validate_product_version_envelope(
@@ -582,13 +617,9 @@ class DataPlatformMarketIntelligenceRepository:
             params["tenant_id"] = effective_tenant
         raw = self._transport.fetch_document("emgi.data-gap.v1", params=params if params else None)
         gaps: list[DataGap] = []
-        if _payload_is_in_tenant_scope(raw, effective_tenant):
-            if len(extract_envelope_tenants(raw)) > 1:
-                raise MarketIntelligenceAuthorizationError(
-                    "DataGapDocument envelope contains conflicting tenant identifiers",
-                    code="cross_tenant_access_denied",
-                    details={"contract_id": "emgi.data-gap.v1"},
-                )
+        if _require_unambiguous_tenant_scope(
+            raw, effective_tenant, contract_id="emgi.data-gap.v1"
+        ):
             try:
                 self._facade.client.validate_product_version_envelope(
                     "emgi.data-gap.v1", raw, model_name="DataGapDocument"
@@ -611,14 +642,10 @@ class DataPlatformMarketIntelligenceRepository:
                 "emgi.data-gap.v1", filter_params=params if params else None
             )
             for rec in records:
-                if not _payload_is_in_tenant_scope(rec, effective_tenant):
+                if not _require_unambiguous_tenant_scope(
+                    rec, effective_tenant, contract_id="emgi.data-gap.v1"
+                ):
                     continue
-                if len(extract_envelope_tenants(rec)) > 1:
-                    raise MarketIntelligenceAuthorizationError(
-                        "DataGap envelope contains conflicting tenant identifiers",
-                        code="cross_tenant_access_denied",
-                        details={"contract_id": "emgi.data-gap.v1"},
-                    )
                 try:
                     self._facade.client.validate_product_version_envelope(
                         "emgi.data-gap.v1", rec, model_name="DataGap", schema_model="DataGap"
@@ -688,26 +715,25 @@ class DataPlatformMarketIntelligenceRepository:
         raw = self._transport.fetch_document(
             "emgi.data-acquisition-plan.v1", params=params if params else None
         )
-        if _payload_is_in_tenant_scope(raw, effective_tenant):
-            try:
-                plan = DataAcquisitionPlan.from_dict(raw)
-                if plan.plan_id not in [p.plan_id for p in plans]:
-                    plans.append(plan)
-            except Exception:
-                pass
+        if _require_unambiguous_tenant_scope(
+            raw, effective_tenant, contract_id="emgi.data-acquisition-plan.v1"
+        ):
+            assert raw is not None
+            plan = _parse_acquisition_plan(raw)
+            if plan.plan_id not in [p.plan_id for p in plans]:
+                plans.append(plan)
 
         records = self._transport.query_records(
             "emgi.data-acquisition-plan.v1", filter_params=params if params else None
         )
         for rec in records:
-            if not _payload_is_in_tenant_scope(rec, effective_tenant):
+            if not _require_unambiguous_tenant_scope(
+                rec, effective_tenant, contract_id="emgi.data-acquisition-plan.v1"
+            ):
                 continue
-            try:
-                p = DataAcquisitionPlan.from_dict(rec)
-                if p.plan_id not in [existing.plan_id for existing in plans]:
-                    plans.append(p)
-            except Exception:
-                pass
+            p = _parse_acquisition_plan(rec)
+            if p.plan_id not in [existing.plan_id for existing in plans]:
+                plans.append(p)
 
         if filters:
             if filters.status:
@@ -747,20 +773,17 @@ class DataPlatformMarketIntelligenceRepository:
             if effective_tenant
             else {"plan_id": plan_id},
         )
-        if not _payload_is_in_tenant_scope(raw, effective_tenant):
+        if not _require_unambiguous_tenant_scope(
+            raw, effective_tenant, contract_id="emgi.data-acquisition-plan.v1"
+        ):
             raise MarketIntelligenceNotFoundError(
                 f"DataAcquisitionPlan not found: plan_id={plan_id}",
                 details={"plan_id": plan_id, "tenant_id": effective_tenant}
                 if effective_tenant
                 else {"plan_id": plan_id},
             )
-        try:
-            return DataAcquisitionPlan.from_dict(raw)
-        except Exception as err:
-            raise MarketIntelligenceValidationError(
-                "Failed to parse DataAcquisitionPlan",
-                details={"contract_id": "emgi.data-acquisition-plan.v1"},
-            ) from err
+        assert raw is not None
+        return _parse_acquisition_plan(raw)
 
     def save_acquisition_plan(
         self,
