@@ -1102,3 +1102,206 @@ def test_duplicate_comparison_stores_and_unpinned_generator_claims_fail_closed()
                     {**readback.EXPECTED_GENERATOR_SHA256, readback.GENERATOR_FILES[0]: "0" * 64}):
         with pytest.raises(readback.SimulatedDataValidationError, match="PINNED_GENERATOR_MISMATCH"):
             readback.build_simulated_manifest_receipt(spec, docs, generator_digests=digests)
+
+
+def test_nested_scenario_contamination_and_direct_reconcile_isolation_fail_closed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    # Finding 1a: nested scenario dict inside payment (retained by Mongo ORDERS projection).
+    docs_nested = deepcopy(docs)
+    docs_nested[SourceKind.ORDERS][0]["payment"]["injection"] = events[0].to_dict()
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.build_simulated_manifest_receipt(
+            spec, docs_nested, scenario_events=events, filter_future=True
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.build_simulated_snapshot_manifest(
+            spec, docs_nested, scenario_events=events, filter_future=True
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.reconcile_simulated_dataset(spec, docs_nested)
+
+    # Finding 1b: top-level scenario_id on an order must fail closed even on direct reconcile_simulated_dataset.
+    docs_top = deepcopy(docs)
+    docs_top[SourceKind.ORDERS][0]["scenario_id"] = "SCN-OUTAGE-001"
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.reconcile_simulated_dataset(spec, docs_top)
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.build_simulated_manifest_receipt(
+            spec, docs_top, scenario_events=events, filter_future=True
+        )
+
+    # Finding 1c: smuggling scenario_id as a nested string value without scenario keys must fail closed.
+    docs_smuggled_val = deepcopy(docs)
+    docs_smuggled_val[SourceKind.ORDERS][0]["payment"]["note"] = events[0].scenario_id
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.build_simulated_manifest_receipt(
+            spec, docs_smuggled_val, scenario_events=events, filter_future=True
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.reconcile_simulated_dataset(spec, docs_smuggled_val, scenario_events=events)
+
+    # Finding 1d: nested contamination in extra_order_documents must also fail closed.
+    extra_contaminated = deepcopy(docs[SourceKind.ORDERS][0])
+    extra_contaminated["_id"] = "EXTRA-CONTAMINATED-001"
+    extra_contaminated["id"] = "EXTRA-CONTAMINATED-001"
+    extra_contaminated["orderId"] = "EXTRA-CONTAMINATED-001"
+    extra_contaminated["payment"]["injection"] = events[0].to_dict()
+    with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"):
+        readback.reconcile_simulated_dataset(
+            spec, docs, extra_order_documents=[extra_contaminated], scenario_events=events
+        )
+
+
+def test_dual_id_reference_conflict_and_extra_order_identity_bypass_fail_closed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+
+    # Finding 2a: conflicting _id vs id inside merchant reference dict.
+    docs_merchant_dual = deepcopy(docs)
+    docs_merchant_dual[SourceKind.ORDERS][0]["merchant"]["id"] = readback.SITESCORE_MERCHANT_ID
+    for fn in (
+        lambda: readback.validate_source_identities(spec, docs_merchant_dual),
+        lambda: readback.build_simulated_manifest_receipt(spec, docs_merchant_dual),
+        lambda: readback.reconcile_simulated_dataset(spec, docs_merchant_dual),
+    ):
+        with pytest.raises(readback.SimulatedDataValidationError, match="IDENTITY_FIELD_CONFLICT"):
+            fn()
+
+    # Finding 2b: conflicting _id vs id inside device reference dict.
+    docs_device_dual = deepcopy(docs)
+    docs_device_dual[SourceKind.ORDERS][0]["device"]["id"] = docs[SourceKind.DEVICE][1]["_id"]
+    for fn in (
+        lambda: readback.validate_source_identities(spec, docs_device_dual),
+        lambda: readback.build_simulated_manifest_receipt(spec, docs_device_dual),
+        lambda: readback.reconcile_simulated_dataset(spec, docs_device_dual),
+    ):
+        with pytest.raises(readback.SimulatedDataValidationError, match="IDENTITY_FIELD_CONFLICT"):
+            fn()
+
+    # Finding 2c: extra_order_documents cannot bypass DEVICE_STORE_MISMATCH or dual-ID checks.
+    docs_without_first = deepcopy(docs)
+    mismatched_order = docs_without_first[SourceKind.ORDERS].pop(0)
+    mismatched_order["device"] = {"_id": docs[SourceKind.DEVICE][1]["_id"]}
+    with pytest.raises(readback.SimulatedDataValidationError, match="DEVICE_STORE_MISMATCH"):
+        readback.reconcile_simulated_dataset(
+            spec, docs_without_first, extra_order_documents=[mismatched_order]
+        )
+
+    extra_dual_id = deepcopy(docs[SourceKind.ORDERS][0])
+    extra_dual_id["_id"] = "EXTRA-DUAL-ID-001"
+    extra_dual_id["id"] = "EXTRA-DUAL-ID-001"
+    extra_dual_id["orderId"] = "EXTRA-DUAL-ID-001"
+    extra_dual_id["device"]["id"] = docs[SourceKind.DEVICE][1]["_id"]
+    with pytest.raises(readback.SimulatedDataValidationError, match="IDENTITY_FIELD_CONFLICT"):
+        readback.reconcile_simulated_dataset(spec, docs, extra_order_documents=[extra_dual_id])
+
+
+def test_receipt_scenario_isolation_is_decoupled_from_mutable_event_inputs() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    raw_obs = {"zero_revenue_reason": "DEVICE_OUTAGE", "affected_device_index": 0}
+    custom_event = readback.SimulatedScenarioEvent(
+        scenario_id="SCN-CUSTOM-001",
+        event_id="EVT-CUSTOM-001",
+        event_type="outage",
+        tenant_id=str(spec.tenant_id),
+        store_id=str(store_id_for_place(place_ids[0])),
+        effective_from=spec.as_of - timedelta(days=5),
+        effective_until=spec.as_of - timedelta(days=4),
+        injected_at=spec.as_of - timedelta(days=5),
+        expected_observations=raw_obs,
+    )
+    orig_event_sha = custom_event.content_sha256()
+    raw_obs["affected_device_index"] = 77
+    assert custom_event.expected_observations["affected_device_index"] == 0
+    assert custom_event.content_sha256() == orig_event_sha
+
+    # Finding 3: mutating events[0].expected_observations after receipt creation must not mutate old receipt.
+    receipt_1 = readback.build_simulated_manifest_receipt(
+        spec, docs, scenario_events=events, filter_future=True
+    )
+    orig_scenario_sha = receipt_1["scenario_content_sha256"]
+    orig_manifest_sha = receipt_1["manifest_version_sha256"]
+    assert readback.sha256_json(receipt_1["scenario_isolation"]["events"]) == orig_scenario_sha
+
+    events[0].expected_observations["affected_device_index"] = 99
+    outage_row = next(
+        row
+        for row in receipt_1["scenario_isolation"]["events"]
+        if row["scenario_id"] == events[0].scenario_id
+    )
+    assert outage_row["expected_observations"]["affected_device_index"] == 0
+    assert readback.sha256_json(receipt_1["scenario_isolation"]["events"]) == orig_scenario_sha
+    assert receipt_1["scenario_content_sha256"] == orig_scenario_sha
+    assert receipt_1["manifest_version_sha256"] == orig_manifest_sha
+
+    receipt_2 = readback.build_simulated_manifest_receipt(
+        spec, docs, scenario_events=events, filter_future=True
+    )
+    assert receipt_2["scenario_content_sha256"] != orig_scenario_sha
+    assert receipt_2["manifest_version_sha256"] != orig_manifest_sha
+    assert (
+        readback.sha256_json(receipt_2["scenario_isolation"]["events"])
+        == receipt_2["scenario_content_sha256"]
+    )
+
+
+def test_zero_admitted_orders_distinguishes_reference_replay_from_order_replay() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    # Normal run with orders verifies both reference and order replay.
+    normal_receipt = readback.build_simulated_manifest_receipt(
+        spec, docs, scenario_events=events, filter_future=True, replay=True
+    )
+    normal_rec = normal_receipt["reconciliation"]
+    assert normal_rec["reference_replay_verified"] is True
+    assert normal_rec["order_replay_verified"] is True
+    assert normal_rec["order_replay_status"] == "VERIFIED"
+    assert normal_rec["replay_verified"] is True
+
+    no_replay_rec = readback.reconcile_simulated_dataset(spec, docs, replay=False)
+    assert no_replay_rec["reference_replay_verified"] is False
+    assert no_replay_rec["order_replay_verified"] is False
+    assert no_replay_rec["order_replay_status"] == "NOT_REQUESTED"
+    assert no_replay_rec["replay_verified"] is False
+
+    # All 3 orders future-dated => 0 admitted orders => reference replay verified, order replay NOT run.
+    docs_all_future_orders = deepcopy(docs)
+    for order in docs_all_future_orders[SourceKind.ORDERS]:
+        order["updatedAt"] = spec.as_of + timedelta(days=1)
+
+    rec = readback.reconcile_simulated_dataset(
+        spec, docs_all_future_orders, filter_future=True, replay=True
+    )
+    assert rec["order_runs_count"] == 0
+    assert rec["source_orders"] == 0
+    assert rec["all_references_reconciled"] is True
+    assert rec["reference_replay_verified"] is True
+    assert rec["order_replay_verified"] is False
+    assert rec["order_replay_status"] == "NOT_RUN_NO_ORDERS"
+    assert rec["replay_verified"] is False
+    assert rec["reconciled"] is True
+
+    receipt = readback.build_simulated_manifest_receipt(
+        spec, docs_all_future_orders, scenario_events=events, filter_future=True, replay=True
+    )
+    assert len(receipt["excluded_future_documents"]) == 3
+    assert receipt["reconciliation"]["order_runs_count"] == 0
+    assert receipt["reconciliation"]["reference_replay_verified"] is True
+    assert receipt["reconciliation"]["order_replay_verified"] is False
+    assert receipt["reconciliation"]["order_replay_status"] == "NOT_RUN_NO_ORDERS"
+    assert receipt["reconciliation"]["replay_verified"] is False

@@ -34,6 +34,7 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -127,8 +128,15 @@ DEFAULT_SEED = 20261111
 DEFAULT_AS_OF = "2026-12-02T00:00:00+00:00"
 ALLOWED_SCENARIO_EVENT_TYPES = frozenset({"outage", "promotion", "construction", "lease"})
 SCENARIO_CONTAMINATION_KEYS = frozenset(
-    {"scenario_id", "fault_injection", "injected_event_type", "isolation_channel"}
+    {
+        "scenario_id",
+        "fault_injection",
+        "injected_event_type",
+        "isolation_channel",
+        "expected_observations",
+    }
 )
+_ORDER_TOP_LEVEL_ID_KEYS = frozenset({"_id", "id", "orderId", "transactionId"})
 REFERENCE_KINDS = (SourceKind.MERCHANT, SourceKind.PLACE, SourceKind.DEVICE)
 _OPENING_SOURCE_ID = "store_opening_authority"
 _OPENING_AUTHORITY_TYPE = "SIMULATED_ASSUMPTION"
@@ -622,6 +630,7 @@ class SimulatedScenarioEvent:
                 "INVALID_SCENARIO_EVENT",
                 "expected_observations must be a non-empty mapping",
             )
+        object.__setattr__(self, "expected_observations", deepcopy(self.expected_observations))
         for dt_name in ("effective_from", "effective_until", "injected_at"):
             dt_value = getattr(self, dt_name)
             if not isinstance(dt_value, datetime) or dt_value.tzinfo is None:
@@ -647,7 +656,7 @@ class SimulatedScenarioEvent:
             "effective_from": self.effective_from.isoformat(),
             "effective_until": self.effective_until.isoformat(),
             "injected_at": self.injected_at.isoformat(),
-            "expected_observations": self.expected_observations,
+            "expected_observations": deepcopy(self.expected_observations),
         }
 
     def content_sha256(self) -> str:
@@ -770,22 +779,91 @@ def filter_point_in_time_events(
     return admitted, excluded
 
 
-def validate_and_separate_scenario_events(
-    spec: SimulatedDatasetSpec,
-    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
-    events: Sequence[SimulatedScenarioEvent],
+def _find_nested_scenario_contamination(
+    value: Any,
     *,
-    allow_future_events: bool = False,
-) -> dict[str, Any]:
-    """Ensure scenario events remain isolated from operational transactions and replay deterministically."""
-    orders = documents_by_kind.get(SourceKind.ORDERS, [])
+    forbidden_keys: frozenset[str],
+    forbidden_values: frozenset[str],
+    path: str = "",
+    skip_top_level_value_keys: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Recursively detect scenario keys, channel markers, or event IDs nested in order docs."""
+    hits: list[str] = []
+    if isinstance(value, dict):
+        for raw_key, child in sorted(value.items(), key=lambda kv: str(kv[0])):
+            key_str = str(raw_key)
+            child_path = f"{path}.{key_str}" if path else key_str
+            if key_str in forbidden_keys:
+                hits.append(child_path)
+            if path == "" and key_str in skip_top_level_value_keys:
+                if isinstance(child, (dict, list, tuple, set, frozenset)):
+                    hits.extend(
+                        _find_nested_scenario_contamination(
+                            child,
+                            forbidden_keys=forbidden_keys,
+                            forbidden_values=forbidden_values,
+                            path=child_path,
+                        )
+                    )
+                continue
+            hits.extend(
+                _find_nested_scenario_contamination(
+                    child,
+                    forbidden_keys=forbidden_keys,
+                    forbidden_values=forbidden_values,
+                    path=child_path,
+                )
+            )
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            hits.extend(
+                _find_nested_scenario_contamination(
+                    item,
+                    forbidden_keys=forbidden_keys,
+                    forbidden_values=forbidden_values,
+                    path=f"{path}[{idx}]",
+                )
+            )
+    elif isinstance(value, (set, frozenset)):
+        for item in sorted(value, key=str):
+            hits.extend(
+                _find_nested_scenario_contamination(
+                    item,
+                    forbidden_keys=forbidden_keys,
+                    forbidden_values=forbidden_values,
+                    path=f"{path}[]",
+                )
+            )
+    elif isinstance(value, str):
+        normalized = value.strip()
+        if normalized == "scenario_injection" or normalized in forbidden_values:
+            hits.append(f"{path}={normalized!r}")
+    return hits
+
+
+def validate_operational_order_isolation(
+    orders: Sequence[dict[str, Any]],
+    events: Sequence[SimulatedScenarioEvent] = (),
+) -> set[str]:
+    """Ensure operational orders carry no top-level or nested scenario markers and return order IDs."""
+    event_markers = frozenset(
+        marker
+        for evt in events
+        for marker in (evt.scenario_id.strip(), evt.event_id.strip())
+        if marker
+    )
     order_ids: set[str] = set()
     for doc in orders:
-        contaminated = sorted(SCENARIO_CONTAMINATION_KEYS & set(doc.keys()))
-        if contaminated:
+        hits = _find_nested_scenario_contamination(
+            doc,
+            forbidden_keys=SCENARIO_CONTAMINATION_KEYS,
+            forbidden_values=event_markers,
+            skip_top_level_value_keys=_ORDER_TOP_LEVEL_ID_KEYS,
+        )
+        if hits:
             raise SimulatedDataValidationError(
                 "SCENARIO_CONTAMINATION_IN_ORDERS",
-                f"Operational order {doc.get('_id')!r} carries scenario keys {contaminated}",
+                f"Operational order {doc.get('_id')!r} carries scenario contamination at {hits}",
             )
         for key in ("_id", "id", "orderId", "transactionId"):
             value = str(doc.get(key) or "").strip()
@@ -796,6 +874,19 @@ def validate_and_separate_scenario_events(
         tx_key = _canonical_transaction_key(SourceKind.ORDERS, doc, order_sid)
         order_ids.add(tx_key)
         order_ids.add(str(transaction_id_for_source(tx_key)))
+    return order_ids
+
+
+def validate_and_separate_scenario_events(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    events: Sequence[SimulatedScenarioEvent],
+    *,
+    allow_future_events: bool = False,
+) -> dict[str, Any]:
+    """Ensure scenario events remain isolated from operational transactions and replay deterministically."""
+    orders = documents_by_kind.get(SourceKind.ORDERS, [])
+    order_ids = validate_operational_order_isolation(orders, events)
 
     expected_tenant = str(spec.tenant_id)
     valid_store_ids = {
@@ -913,9 +1004,39 @@ def validate_no_future_leakage(
         )
 
 
-def _extract_ref(value: Any) -> str:
+def _extract_ref(
+    value: Any,
+    *,
+    kind: SourceKind | None = None,
+    sid: str | None = None,
+    field_name: str = "ref",
+) -> str:
     if isinstance(value, dict):
-        return str(value.get("_id") or value.get("id") or "").strip()
+        has_under = "_id" in value
+        has_id = "id" in value
+        under_val = str(value.get("_id") or "").strip() if has_under else ""
+        id_val = str(value.get("id") or "").strip() if has_id else ""
+        context = (
+            f"{kind.value} {sid!r} {field_name}"
+            if kind is not None and sid is not None
+            else field_name
+        )
+        if has_under and not under_val:
+            raise SimulatedDataValidationError(
+                "IDENTITY_FIELD_CONFLICT",
+                f"{context} has empty '_id'",
+            )
+        if has_id and not id_val:
+            raise SimulatedDataValidationError(
+                "IDENTITY_FIELD_CONFLICT",
+                f"{context} has empty 'id'",
+            )
+        if has_under and has_id and under_val != id_val:
+            raise SimulatedDataValidationError(
+                "IDENTITY_FIELD_CONFLICT",
+                f"{context} has conflicting _id ({under_val!r}) and id ({id_val!r})",
+            )
+        return under_val or id_val
     return str(value or "").strip()
 
 
@@ -928,8 +1049,16 @@ def _extract_consistent_field_ref(
 ) -> str:
     has_primary = primary_key in doc
     has_alt = alt_key in doc
-    primary_ref = _extract_ref(doc.get(primary_key)) if has_primary else ""
-    alt_ref = _extract_ref(doc.get(alt_key)) if has_alt else ""
+    primary_ref = (
+        _extract_ref(doc.get(primary_key), kind=kind, sid=sid, field_name=primary_key)
+        if has_primary
+        else ""
+    )
+    alt_ref = (
+        _extract_ref(doc.get(alt_key), kind=kind, sid=sid, field_name=alt_key)
+        if has_alt
+        else ""
+    )
     if has_primary and not primary_ref:
         raise SimulatedDataValidationError(
             "IDENTITY_FIELD_CONFLICT",
@@ -952,6 +1081,8 @@ def _extract_consistent_field_ref(
 def validate_source_identities(
     spec: SimulatedDatasetSpec,
     documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    *,
+    allow_foreign_order_mongo_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Validate unique source IDs, canonical transaction IDs, and single-tenant ownership."""
     per_kind_counts: dict[str, int] = {}
@@ -1005,10 +1136,15 @@ def validate_source_identities(
                     kind, sid, doc, "merchant", "merchantId"
                 )
                 if merchant_ref != spec.merchant_source_id:
-                    raise SimulatedDataValidationError(
-                        "TENANT_OWNERSHIP_MISMATCH",
-                        f"{kind.value} {sid!r} references merchant {merchant_ref!r} != {spec.merchant_source_id!r}",
-                    )
+                    if not (
+                        kind is SourceKind.ORDERS
+                        and mongo_id in allow_foreign_order_mongo_ids
+                        and bool(merchant_ref)
+                    ):
+                        raise SimulatedDataValidationError(
+                            "TENANT_OWNERSHIP_MISMATCH",
+                            f"{kind.value} {sid!r} references merchant {merchant_ref!r} != {spec.merchant_source_id!r}",
+                        )
             if kind is SourceKind.PLACE:
                 store_uuid = str(store_id_for_place(sid))
                 if store_uuid in seen_store_uuids:
@@ -1745,6 +1881,7 @@ def _reconcile_simulated_dataset_with_snapshots(
     *,
     replay: bool = True,
     extra_order_documents: Sequence[dict[str, Any]] = (),
+    scenario_events: Sequence[SimulatedScenarioEvent] = (),
     filter_future: bool = False,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     normalized_docs = _normalize_simulated_documents(documents_by_kind)
@@ -1753,33 +1890,59 @@ def _reconcile_simulated_dataset_with_snapshots(
     combined_orders = [*base_orders, *normalized_extra]
     combined_docs = {**normalized_docs, SourceKind.ORDERS: combined_orders}
 
+    base_mongo_ids = {
+        str(doc.get("_id") or "").strip()
+        for doc in base_orders
+        if str(doc.get("_id") or "").strip()
+    }
+    extra_only_mongo_ids = frozenset(
+        {
+            str(doc.get("_id") or "").strip()
+            for doc in normalized_extra
+            if str(doc.get("_id") or "").strip()
+        }
+        - base_mongo_ids
+    )
+
     if filter_future:
         effective_docs, excluded_docs = filter_point_in_time_documents(combined_docs, spec.as_of)
-        if normalized_extra:
-            base_effective_docs, _ = filter_point_in_time_documents(normalized_docs, spec.as_of)
-            validate_source_identities(spec, base_effective_docs)
-        else:
-            validate_source_identities(spec, effective_docs)
+        effective_events, _ = filter_point_in_time_events(scenario_events, spec.as_of)
     else:
         validate_no_future_leakage(combined_docs, spec.as_of)
-        if normalized_extra:
-            validate_source_identities(spec, normalized_docs)
-        else:
-            validate_source_identities(spec, combined_docs)
         effective_docs = combined_docs
         excluded_docs = []
+        effective_events = list(scenario_events)
 
-    # Validate the original IDs above, then the actual native IDs after Mongo
-    # projection (e.g. ORDERS does not retain transactionId).
+    # Validate pre-projection isolation and identities (including extra_order_documents),
+    # then re-validate after native Mongo field projection.
+    validate_operational_order_isolation(effective_docs.get(SourceKind.ORDERS, []), effective_events)
+    validate_source_identities(
+        spec,
+        effective_docs,
+        allow_foreign_order_mongo_ids=extra_only_mongo_ids,
+    )
+    if effective_events:
+        validate_and_separate_scenario_events(
+            spec,
+            effective_docs,
+            effective_events,
+            allow_future_events=False,
+        )
+
     effective_docs = _project_simulated_documents(effective_docs)
-    if normalized_extra:
-        base_docs = {**effective_docs, SourceKind.ORDERS: [
-            doc for doc in effective_docs.get(SourceKind.ORDERS, [])
-            if doc["_id"] in {order["_id"] for order in base_orders}
-        ]}
-        validate_source_identities(spec, base_docs)
-    else:
-        validate_source_identities(spec, effective_docs)
+    validate_operational_order_isolation(effective_docs.get(SourceKind.ORDERS, []), effective_events)
+    validate_source_identities(
+        spec,
+        effective_docs,
+        allow_foreign_order_mongo_ids=extra_only_mongo_ids,
+    )
+    if effective_events:
+        validate_and_separate_scenario_events(
+            spec,
+            effective_docs,
+            effective_events,
+            allow_future_events=False,
+        )
     orders = list(effective_docs.get(SourceKind.ORDERS, []))
 
     store = _StrictLineageCanonicalStore()
@@ -1846,6 +2009,9 @@ def _reconcile_simulated_dataset_with_snapshots(
         and all_references_reconciled
     )
 
+    reference_replay_verified = False
+    order_replay_verified = False
+    order_replay_status = "NOT_REQUESTED"
     replay_verified = False
     replay_checksums_equal = False
     if replay:
@@ -1862,18 +2028,34 @@ def _reconcile_simulated_dataset_with_snapshots(
             for kind in REFERENCE_KINDS
             for info in (second["reference_runs"][kind.value],)
         )
-        replay_verified = (
-            replay_checksums_equal
+        reference_replay_verified = (
+            first["reference_checksums"] == second["reference_checksums"]
             and all_references_reconciled
             and second_refs_sealed
-            and second["quarantined_count"] == 0
-            and every_order_landed_once
+            and second["reference_quarantined_count"] == 0
             and len(store.merchants) == merchants_before
             and len(store.places) == places_before
             and len(store.devices) == devices_before
+            and store.lineage_by_key == lineage_before
+        )
+        order_replay_verified = (
+            first["order_runs_count"] > 0
+            and second["order_runs_count"] == first["order_runs_count"]
+            and first["order_checksums"] == second["order_checksums"]
+            and second["order_quarantined_count"] == 0
+            and set(second["order_statuses"]) == {"SUCCEEDED"}
+            and second["orders_all_partition_complete"]
+            and every_order_landed_once
             and len(store.transactions) == tx_count_before
             and store.lineage_by_key == lineage_before
         )
+        if first["order_runs_count"] == 0:
+            order_replay_status = "NOT_RUN_NO_ORDERS"
+        elif order_replay_verified:
+            order_replay_status = "VERIFIED"
+        else:
+            order_replay_status = "FAILED"
+        replay_verified = reference_replay_verified and order_replay_verified
 
     cross_day = sum(
         1
@@ -1892,7 +2074,13 @@ def _reconcile_simulated_dataset_with_snapshots(
                 and first["orders_all_partition_complete"]
             )
         )
-        and (not replay or replay_verified)
+        and (
+            not replay
+            or (
+                reference_replay_verified
+                and (not orders or order_replay_verified)
+            )
+        )
     )
 
     reconciled_snapshot_digests: dict[str, list[str]] = {}
@@ -1926,6 +2114,9 @@ def _reconcile_simulated_dataset_with_snapshots(
             "cross_taipei_midnight_orders": cross_day,
             "every_order_landed_once": every_order_landed_once,
             "reconciled": reconciled,
+            "reference_replay_verified": reference_replay_verified,
+            "order_replay_verified": order_replay_verified,
+            "order_replay_status": order_replay_status,
             "replay_verified": replay_verified,
             "replay_checksums_equal": replay_checksums_equal,
             "order_runs_count": first["order_runs_count"],
@@ -1944,6 +2135,7 @@ def reconcile_simulated_dataset(
     *,
     replay: bool = True,
     extra_order_documents: Sequence[dict[str, Any]] = (),
+    scenario_events: Sequence[SimulatedScenarioEvent] = (),
     filter_future: bool = False,
 ) -> dict[str, Any]:
     """Run source->canonical->lineage reconciliation via real DataPlaneRunner + MongoSource.
@@ -1956,6 +2148,7 @@ def reconcile_simulated_dataset(
         documents_by_kind,
         replay=replay,
         extra_order_documents=extra_order_documents,
+        scenario_events=scenario_events,
         filter_future=filter_future,
     )
     return reconciliation
@@ -1978,13 +2171,17 @@ def _build_manifest_from_prepared_with_snapshots(
         raise SimulatedDataValidationError(
             "PINNED_GENERATOR_MISMATCH", "Generator claim must match both complete pinned source hashes"
         )
-    sorted_excluded_docs = sorted(
-        excluded_docs,
-        key=lambda row: (row["source_kind"], row["source_id"], sha256_json(row)),
+    sorted_excluded_docs = deepcopy(
+        sorted(
+            excluded_docs,
+            key=lambda row: (row["source_kind"], row["source_id"], sha256_json(row)),
+        )
     )
-    sorted_excluded_events = sorted(
-        excluded_events,
-        key=lambda row: (row["scenario_id"], row["event_id"], sha256_json(row)),
+    sorted_excluded_events = deepcopy(
+        sorted(
+            excluded_events,
+            key=lambda row: (row["scenario_id"], row["event_id"], sha256_json(row)),
+        )
     )
     validate_source_identities(spec, normalized_docs)
     # Do not let projection erase conflicting source identities or scenario tags.
@@ -2203,6 +2400,7 @@ def build_simulated_manifest_receipt(
         spec,
         effective_docs,
         replay=replay,
+        scenario_events=effective_events,
         filter_future=False,
     )
     if (
@@ -2210,7 +2408,12 @@ def build_simulated_manifest_receipt(
         or reconciliation["quarantined_count"] > 0
         or not reconciliation["every_order_landed_once"]
         or not reconciliation["reconciled"]
-        or (replay and not reconciliation["replay_verified"])
+        or (replay and not reconciliation["reference_replay_verified"])
+        or (
+            replay
+            and reconciliation["source_orders"] > 0
+            and not reconciliation["order_replay_verified"]
+        )
     ):
         raise SimulatedDataValidationError(
             "RECONCILIATION_FAILED",
@@ -2219,6 +2422,9 @@ def build_simulated_manifest_receipt(
             f"reasons={reconciliation['quarantine_reason_counts']}, "
             f"all_references_reconciled={reconciliation['all_references_reconciled']}, "
             f"reconciled={reconciliation['reconciled']}, "
+            f"reference_replay_verified={reconciliation['reference_replay_verified']}, "
+            f"order_replay_verified={reconciliation['order_replay_verified']}, "
+            f"order_replay_status={reconciliation['order_replay_status']}, "
             f"replay_verified={reconciliation['replay_verified']})",
         )
     for kind in (*REFERENCE_KINDS, SourceKind.ORDERS):
@@ -2304,6 +2510,9 @@ MANIFEST_OUTPUT_SCHEMA: dict[str, Any] = {
                 "order_lineage_distinct_sources",
                 "every_order_landed_once",
                 "reconciled",
+                "reference_replay_verified",
+                "order_replay_verified",
+                "order_replay_status",
                 "replay_verified",
                 "replay_checksums_equal",
                 "snapshot_set_checksum_by_kind",
