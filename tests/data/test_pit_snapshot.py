@@ -298,6 +298,53 @@ def test_unknown_future_maturity_contract_stays_rejected(geographic_row, feature
         }])
 
 
+def test_geographic_feature_one_microsecond_before_origin_is_admitted(geographic_row) -> None:
+    row = {**geographic_row, "feature_snapshot_time": (
+        geographic_row["prediction_origin_time"] - timedelta(microseconds=1)
+    )}
+    snapshot = build_dataset_snapshot([row])
+    assert snapshot.training_record_count == 1
+    assert snapshot.source_snapshot_ids == ("canonical-orders", "canonical-place")
+
+
+def test_geographic_feature_equal_to_origin_is_rejected(geographic_row) -> None:
+    row = {**geographic_row, "feature_snapshot_time": geographic_row["prediction_origin_time"]}
+    with pytest.raises(PointInTimeViolation, match="before prediction_origin_time"):
+        build_dataset_snapshot([row])
+    issues = validate_point_in_time([row])
+    assert [issue.check_name for issue in issues] == ["feature_snapshot_not_before_prediction_origin"]
+
+
+@pytest.mark.parametrize("sources", ["omitted", [], None, "", [""], ["   "], ["canonical-orders", " "]])
+def test_geographic_training_without_actual_source_lineage_is_rejected(
+    geographic_row, sources,
+) -> None:
+    row = dict(geographic_row)
+    if sources == "omitted":
+        del row["source_snapshot_ids"]
+    else:
+        row["source_snapshot_ids"] = sources
+    with pytest.raises(PointInTimeViolation, match="source_snapshot_ids lineage"):
+        build_dataset_snapshot([row])
+    issues = validate_point_in_time([row])
+    assert [issue.check_name for issue in issues] == ["geographic_source_lineage_missing"]
+
+
+def test_non_geographic_view_keeps_optional_source_and_equal_time_rules() -> None:
+    origin = datetime(2025, 4, 1, tzinfo=UTC)
+    snapshot = build_dataset_snapshot([{
+        "view_name": "forecast_training_view",
+        "view_version": "v1",
+        "entity_id": "store-1",
+        "feature_snapshot_time": origin,
+        "prediction_origin_time": origin,
+        "data_quality_score": 1.0,
+        "confidence": 1.0,
+    }])
+    assert snapshot.training_record_count == 1
+    assert snapshot.source_snapshot_ids == ()
+
+
 def test_geographic_training_without_any_label_evidence_stays_rejected(geographic_row) -> None:
     with pytest.raises(PointInTimeViolation):
         build_dataset_snapshot([{**geographic_row, "labels": {}, "label_maturity_time": None}])

@@ -295,7 +295,8 @@ def _future_label_maturity_issues(
     label had matured before it entered training. Rows without both pieces of
     evidence keep the strict point-in-time rejection. Geographic v2 contracts
     instead require the full 90/28-day window and permit actual late settlement
-    up to the training cutoff; view, version and label must match exactly.
+    up to the training cutoff; view, version and label must match exactly,
+    features must strictly precede the origin and source lineage is mandatory.
     """
     # Geographic v2 labels observe a complete post-origin window, unlike
     # Forecast's bounded horizon maturity. Late settlement is valid evidence:
@@ -304,6 +305,25 @@ def _future_label_maturity_issues(
     if contract is not None:
         version, label, days = contract
         issues: list[PointInTimeIssue] = []
+        # Same causal order and lineage rule as the formal training preparation
+        # (product_ops.modeling.release): features strictly precede the origin
+        # and every row names its actual source snapshots.
+        if record.feature_snapshot_time >= record.prediction_origin_time:
+            issues.append(PointInTimeIssue(
+                "feature_snapshot_not_before_prediction_origin",
+                "geographic training requires feature_snapshot_time before prediction_origin_time",
+                row_index,
+                "feature_snapshot_time",
+            ))
+        if not record.source_snapshot_ids or any(
+            not source_id.strip() for source_id in record.source_snapshot_ids
+        ):
+            issues.append(PointInTimeIssue(
+                "geographic_source_lineage_missing",
+                "geographic training requires non-empty source_snapshot_ids lineage",
+                row_index,
+                "source_snapshot_ids",
+            ))
         if record.view_version != version or set(record.labels) != {label}:
             issues.append(PointInTimeIssue(
                 "label_window_contract_mismatch",

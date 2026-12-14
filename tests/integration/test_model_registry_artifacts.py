@@ -1022,12 +1022,21 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
         *({"labels": {MODEL_SPECS[model_key].label_name: value}}
           for value in (None, "", float("nan"), float("inf"), -float("inf"))),
     ]
+    # The formal preparation keeps features strictly before origin with real
+    # lineage; the API snapshot gate must refuse equal time and absent sources.
+    assert row["feature_snapshot_time"] < origin and row["source_snapshot_ids"]
+    rejected_rows = [{**row, **corruption} for corruption in corruptions]
+    rejected_rows += [
+        {**row, "feature_snapshot_time": origin},
+        {key: value for key, value in row.items() if key != "source_snapshot_ids"},
+        {**row, "source_snapshot_ids": []},
+    ]
     engine, service, _artifacts = _build_durable(db_path)
     try:
-        for index, corruption in enumerate(corruptions):
+        for index, rejected in enumerate(rejected_rows):
             snapshot_id = f"rejected-{model_key}-{index}"
             with pytest.raises(PointInTimeViolation):
-                service.register_dataset_snapshot([{**row, **corruption}], dataset_snapshot_id=snapshot_id)
+                service.register_dataset_snapshot([rejected], dataset_snapshot_id=snapshot_id)
             assert service.repository.get_dataset_snapshot(snapshot_id) is None
         assert not service.repository.list_model_versions(MODEL_SPECS[model_key].model_name)
         assert not service.registry._require_client().search_registered_models()
@@ -1036,7 +1045,9 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
     engine2, service2, _ = _build_durable(db_path)
     try:
         assert all(service2.repository.get_dataset_snapshot(f"rejected-{model_key}-{index}") is None
-                   for index in range(len(corruptions)))
+                   for index in range(len(rejected_rows)))
+        assert not service2.repository.list_model_versions(MODEL_SPECS[model_key].model_name)
+        assert not service2.registry._require_client().search_registered_models()
     finally:
         engine2.close()
 
