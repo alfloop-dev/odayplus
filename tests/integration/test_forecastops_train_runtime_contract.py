@@ -16,6 +16,7 @@ pytest.importorskip(
     reason="ForecastOps train-to-runtime verification requires MLflow",
 )
 
+from models.model_ready.storage import PostgresModelReadySource
 from models.shared_ml import (
     InMemoryArtifactStore,
     MlflowProductionModelRuntime,
@@ -38,7 +39,6 @@ from modules.learninghub.infrastructure import (
 )
 from pipelines.features import FeaturePipelineRunner
 from pipelines.training import TrainingPipelineRunner
-from models.model_ready.storage import PostgresModelReadySource
 from product_ops.modeling.contracts import MODEL_SPECS, DataBounds
 from product_ops.modeling.forecast_training import (
     ForecastHorizonContractError,
