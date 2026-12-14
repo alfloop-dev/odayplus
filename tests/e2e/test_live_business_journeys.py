@@ -209,7 +209,12 @@ class BusinessWeb:
             "solver_version": "cp-sat-9.10",
             "approvals": [],
             # OFFLINE stand-in; the actual GET computes policy/solve/ack readiness.
-            "solve": {"problem_hash": "f" * 64, "is_stale": False},
+            "solve": {
+                "scenario_id": "NP-SCN-31",
+                "model_version": "sitescore-2026.09",
+                "problem_hash": "f" * 64,
+                "is_stale": False,
+            },
             "approval_disclosure_readiness": {
                 "ready": True, "scenario_id": "NP-SCN-31", "tenant_id": TENANT,
                 "solver_problem_hash": "f" * 64, "selected_candidate_id": "NP-SCN-31",
@@ -237,6 +242,7 @@ class BusinessWeb:
         }
         self.report = {
             "report_id": "ALR-76",
+            "report_version": 1,
             "campaign_id": "CMP-3001",
             "model_version": "adlift-1",
             "feature_version": "fs-14",
@@ -552,7 +558,7 @@ class BusinessWeb:
                 if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
                 else "",
             )
-            self.report = {**self.report, "report_id": "ALR-77"}
+            self.report = {**self.report, "report_id": "ALR-77", "report_version": 2}
             return Resp(
                 202,
                 {
@@ -592,8 +598,9 @@ class BusinessWeb:
                 self.scenario.update(
                     {
                         "status": "solved",
-                        "selected_candidate_id": self.scenario["scenario_id"],
+                        "selected_candidate_id": None,
                         "solve": {
+                            "scenario_id": self.scenario["scenario_id"],
                             "result": {
                                 "objective": 1.25,
                                 "unmodelled_constraint_classes": ["lease_terms"],
@@ -605,7 +612,8 @@ class BusinessWeb:
                     }
                 )
             elif step == "submit" and durable:
-                self.scenario["status"] = "submitted"
+                self.scenario["status"] = "pending_approval"
+                self.scenario["selected_candidate_id"] = self.scenario["scenario_id"]
             elif step == "decide" and durable:
                 self.scenario["status"] = ctx.body.get("decision")
                 self.scenario["approvals"].append(
@@ -669,8 +677,9 @@ class BusinessWeb:
                 return Resp(404, {})
             if "expansion" not in self.non_durable:
                 self.scenario.update({
-                    "status": "solved", "selected_candidate_id": self.scenario["scenario_id"],
-                    "solve": {"solved_at": NOW, "model_version": self.scenario["model_version"],
+                    "status": "solved", "selected_candidate_id": None,
+                    "solve": {"scenario_id": self.scenario["scenario_id"],
+                              "solved_at": NOW, "model_version": self.scenario["model_version"],
                               "problem_hash": self.scenario["solve"]["problem_hash"],
                               "is_stale": False,
                               "result": {"unmodelled_constraint_classes": ["LEASE"]}},
@@ -1221,12 +1230,17 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
     assert expansion["before"]["record_id"] == expansion["after"]["record_id"] == "NP-SCN-31"
     assert {ref["write"] for ref in expansion["audit_refs"]} == {"solve", "submit", "decide"}
     growth = receipt["journeys"]["growth"]
+    expected_report_sha = bj.outcome_content_digest(web.report)
     assert growth["job_refs"] == [
         {
             "job_id": "ALJ-77",
             "status": "succeeded",
+            "job_report_count": 1,
+            "job_report_campaign_ids": ["CMP-3001"],
             "result_id": "ALR-77",
             "previous_result_id": "ALR-76",
+            "report_version": 2,
+            "report_sha256": expected_report_sha,
             "campaign_id": "CMP-3001",
             "model_version": "adlift-1",
             "feature_version": "fs-14",
@@ -1236,6 +1250,8 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
             "declared_data_version": "data-2026-10-08",
             "job_report_provenance": {
                 "report_id": "ALR-77",
+                "report_version": 2,
+                "report_sha256": expected_report_sha,
                 "campaign_id": "CMP-3001",
                 "model_version": "adlift-1",
                 "feature_version": "fs-14",
