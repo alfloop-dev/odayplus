@@ -16,6 +16,8 @@ from typing import Any
 import pytest
 
 from modules.external_data.application.market_data_facade import (
+    CUTOVER_MODE_PLATFORM_PRIMARY,
+    DEFAULT_CUTOVER_MODE,
     FACADE_CONTRACT,
     FACADE_VERSION,
     MarketDataAuthorizationError,
@@ -23,11 +25,14 @@ from modules.external_data.application.market_data_facade import (
     MarketDataFacadeError,
     MarketDataNotFoundError,
     MarketDataValidationError,
+    legacy_external_fetch_enabled,
 )
 from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformClient,
     DataPlatformClientError,
     DataPlatformDocumentNotFoundError,
+    DataPlatformIntegrityError,
+    DataPlatformTenantConflictError,
     DataPlatformValidationError,
     InMemoryDataPlatformTransport,
 )
@@ -47,12 +52,16 @@ from packages.oday_data_product_contracts_client.models.market_cell_profile impo
     MarketCellProfileDocument,
 )
 from packages.oday_data_product_contracts_client.models.property_observation import (
+    ListingStatus,
     PropertyEntity,
     PropertyListingObservation,
     PropertyObservationDocument,
 )
 from packages.oday_data_product_contracts_client.models.site_market_context import (
+    CoverageState,
     DomainStatus,
+    EventStatus,
+    FreshnessState,
     PeriodGrain,
     ReadinessLevel,
     SiteMarketContext,
@@ -1527,3 +1536,3073 @@ def test_version_envelope_check_precedes_tenant_preservation(request, sample_sit
     with pytest.raises(MarketDataAuthorizationError) as facade_exc:
         facade_read()
     assert facade_exc.value.code == "missing_tenant"
+
+
+# ===========================================================================
+# 12. Consumer Readback Governance: Digest, Version, Tenant, Time, Freshness,
+#     Retraction & Coverage (ODP-EMGI-CONSUMER-READBACK-261213)
+# ===========================================================================
+
+
+def _read_foundation(
+    contract_id: str,
+    payload: dict[str, Any],
+    data_owner_principal: Principal,
+    *,
+    auth_engine: AuthorizationEngine | None = None,
+) -> tuple[Any, Any]:
+    transport = InMemoryDataPlatformTransport()
+    doc_ids = {
+        "emgi.platform-foundation.v1": "foundation-cfg",
+        "oday.store-reference.v1": "store-101",
+        "oday.store-coverage.v1": "store-101:2026-08-14",
+        "oday.store-daily-performance.v1": "store-101:2026-08-14",
+        "oday.operational-start-observation.v1": "store-101",
+    }
+    transport.store_document(contract_id, doc_ids[contract_id], payload)
+    client = DataPlatformClient(transport=transport)
+    facade = MarketDataFacade(client=client, auth_engine=auth_engine, enforce_auth=True)
+
+    readers = {
+        "emgi.platform-foundation.v1": (
+            lambda: client.get_platform_foundation_config(),
+            lambda: facade.get_platform_foundation_config(principal=data_owner_principal),
+        ),
+        "oday.store-reference.v1": (
+            lambda: client.get_store_reference("store-101"),
+            lambda: facade.get_store_reference("store-101", principal=data_owner_principal),
+        ),
+        "oday.store-coverage.v1": (
+            lambda: client.get_store_day_coverage("store-101", "2026-08-14"),
+            lambda: facade.get_store_day_coverage(
+                "store-101", "2026-08-14", principal=data_owner_principal
+            ),
+        ),
+        "oday.store-daily-performance.v1": (
+            lambda: client.get_store_daily_performance("store-101", "2026-08-14"),
+            lambda: facade.get_store_daily_performance(
+                "store-101", "2026-08-14", principal=data_owner_principal
+            ),
+        ),
+        "oday.operational-start-observation.v1": (
+            lambda: client.get_operational_start_observation("store-101"),
+            lambda: facade.get_operational_start_observation(
+                "store-101", principal=data_owner_principal
+            ),
+        ),
+    }
+    return readers[contract_id]
+
+
+def test_readback_release_integrity_and_diagnostics_verified(client, facade):
+    integrity = client.verify_integrity()
+    assert integrity["status"] == "healthy"
+    assert integrity["foundation"]["compatible"] is True
+    assert integrity["foundation"]["release_id"] == "oday-data-foundation-contracts.v0.4.1"
+    assert integrity["foundation"]["semantic_version"] == "0.4.1"
+    assert integrity["foundation"]["contracts_checked"] > 0
+    assert integrity["product"]["compatible"] is True
+    assert integrity["product"]["release_id"] == "oday-data-product-contracts.v0.4.1"
+    assert integrity["product"]["semantic_version"] == "0.4.1"
+    assert integrity["product"]["contracts_checked"] > 0
+
+    health = facade.check_health()
+    assert health["status"] == "healthy"
+    assert health["integrity"] == integrity
+
+    diagnostics = facade.get_diagnostics()
+    assert diagnostics["facade_contract"] == FACADE_CONTRACT
+    assert diagnostics["client_diagnostics"]["foundation"]["foundation"]["release_id"] == (
+        "oday-data-foundation-contracts.v0.4.1"
+    )
+    assert diagnostics["client_diagnostics"]["product"]["product"]["release_id"] == (
+        "oday-data-product-contracts.v0.4.1"
+    )
+
+
+def test_readback_component_manifest_refs_positive(request, sample_site_context_payload):
+    payload = copy.deepcopy(sample_site_context_payload)
+    valid_sha = "a" * 64
+    ref = {
+        "component_id": "comp-geo-001",
+        "component_kind": "GEOGRAPHY",
+        "contract_id": "emgi.geo.v1",
+        "sha256": valid_sha,
+    }
+    payload["component_manifest_refs"] = [dict(ref)]
+    payload["contexts"][0]["component_manifest_refs"] = [dict(ref)]
+    assert _raw_schema_errors("emgi.site-market-context.v1", payload) == []
+
+    engine = AuthorizationEngine()
+    client_read, facade_read = _read_raw(
+        request, "emgi.site-market-context.v1", payload, auth_engine=engine
+    )
+    assert client_read().component_manifest_refs[0].sha256 == valid_sha
+    doc = facade_read()
+    assert doc.contexts[0].component_manifest_refs[0].sha256 == valid_sha
+    assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+
+@pytest.mark.parametrize(
+    "contract_id",
+    [
+        "emgi.site-market-context.v1",
+        "emgi.market-cell-profile.v1",
+        "emgi.catchment-profile.v1",
+    ],
+)
+@pytest.mark.parametrize("bad_sha", ["", "placeholder", "Z" * 64])
+def test_readback_invalid_component_manifest_digest_rejected(
+    request, contract_id, bad_sha
+):
+    payload = copy.deepcopy(request.getfixturevalue(_PRODUCT_READERS[contract_id][0]))
+    payload["component_manifest_refs"] = [
+        {
+            "component_id": "comp-geo-001",
+            "component_kind": "GEOGRAPHY",
+            "contract_id": "emgi.geo.v1",
+            "sha256": bad_sha,
+        }
+    ]
+    assert _raw_schema_errors(contract_id, payload), "invalid sha256 must fail raw schema"
+
+    engine = AuthorizationEngine()
+    client_read, facade_read = _read_raw(request, contract_id, payload, auth_engine=engine)
+    with pytest.raises(DataPlatformValidationError) as client_exc:
+        client_read()
+    assert "component_manifest_refs.sha256:pattern" in client_exc.value.details[
+        "integrity_violations"
+    ]
+    if bad_sha:
+        assert bad_sha not in str(client_exc.value)
+        assert bad_sha not in repr(client_exc.value.details)
+
+    with pytest.raises(MarketDataValidationError) as facade_exc:
+        facade_read()
+    assert facade_exc.value.code == "market_data_validation_error"
+    assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+
+def test_readback_release_digest_drift_degrades_health_and_snapshot(monkeypatch, seeded_transport):
+    from packages.oday_data_product_contracts_client import IncompatibleContractError
+
+    def _drift() -> Any:
+        raise IncompatibleContractError("product release digest drift")
+
+    monkeypatch.setattr(
+        "modules.external_data.infrastructure.data_platform_client.verify_product_release",
+        _drift,
+    )
+    client = DataPlatformClient(transport=seeded_transport)
+    facade = MarketDataFacade(client=client, enforce_auth=True)
+
+    with pytest.raises(DataPlatformIntegrityError):
+        client.verify_integrity()
+
+    health = facade.check_health()
+    assert health["status"] == "degraded"
+    assert "product release digest drift" in health["error"]
+
+    snapshot = facade.get_platform_snapshot(env={})
+    assert snapshot["status"] == "degraded"
+    assert snapshot["freshness"] == []
+    assert snapshot["writes"] == 0
+
+
+@pytest.mark.parametrize(
+    ("contract_id", "fixture_name", "field_name", "bad_value"),
+    [
+        (
+            "emgi.platform-foundation.v1",
+            "sample_foundation_config_payload",
+            "contract_id",
+            "emgi.platform-foundation.v999",
+        ),
+        (
+            "emgi.platform-foundation.v1",
+            "sample_foundation_config_payload",
+            "contract_version",
+            "9.9.9",
+        ),
+        (
+            "oday.store-reference.v1",
+            "sample_store_reference_payload",
+            "contract_id",
+            "oday.store-reference.v999",
+        ),
+        (
+            "oday.store-reference.v1",
+            "sample_store_reference_payload",
+            "contract_version",
+            "9.9.9",
+        ),
+        (
+            "oday.store-coverage.v1",
+            "sample_store_coverage_payload",
+            "contract_id",
+            "oday.store-coverage.v999",
+        ),
+        (
+            "oday.store-coverage.v1",
+            "sample_store_coverage_payload",
+            "contract_version",
+            "9.9.9",
+        ),
+        (
+            "oday.store-daily-performance.v1",
+            "sample_store_performance_payload",
+            "contract_id",
+            "oday.store-daily-performance.v999",
+        ),
+        (
+            "oday.store-daily-performance.v1",
+            "sample_store_performance_payload",
+            "contract_version",
+            "9.9.9",
+        ),
+        (
+            "oday.operational-start-observation.v1",
+            "sample_operational_start_payload",
+            "contract_id",
+            "oday.operational-start-observation.v999",
+        ),
+        (
+            "oday.operational-start-observation.v1",
+            "sample_operational_start_payload",
+            "contract_version",
+            "9.9.9",
+        ),
+    ],
+)
+def test_foundation_version_envelope_mismatched_identity_rejected(
+    request,
+    data_owner_principal,
+    contract_id,
+    fixture_name,
+    field_name,
+    bad_value,
+):
+    payload = copy.deepcopy(request.getfixturevalue(fixture_name))
+    payload[field_name] = bad_value
+    engine = AuthorizationEngine()
+    client_read, facade_read = _read_foundation(
+        contract_id, payload, data_owner_principal, auth_engine=engine
+    )
+
+    with pytest.raises(DataPlatformValidationError) as client_exc:
+        client_read()
+    assert client_exc.value.details["version_envelope_violations"] == [f"{field_name}:const"]
+    assert bad_value not in str(client_exc.value)
+    assert bad_value not in repr(client_exc.value.details)
+
+    with pytest.raises(MarketDataValidationError) as facade_exc:
+        facade_read()
+    assert facade_exc.value.code == "market_data_validation_error"
+    assert bad_value not in str(facade_exc.value)
+    assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+
+def test_foundation_missing_required_envelope_and_operator_truth_const_rejected(
+    sample_foundation_config_payload,
+    sample_operational_start_payload,
+    data_owner_principal,
+):
+    for field_name in ("contract_id", "contract_version"):
+        cfg_payload = copy.deepcopy(sample_foundation_config_payload)
+        del cfg_payload[field_name]
+        client_read, facade_read = _read_foundation(
+            "emgi.platform-foundation.v1", cfg_payload, data_owner_principal
+        )
+        with pytest.raises(DataPlatformValidationError) as exc_info:
+            client_read()
+        assert exc_info.value.details["version_envelope_violations"] == [f"{field_name}:required"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+
+    op_payload = copy.deepcopy(sample_operational_start_payload)
+    op_payload["is_operator_truth"] = True
+    engine = AuthorizationEngine()
+    client_read, facade_read = _read_foundation(
+        "oday.operational-start-observation.v1",
+        op_payload,
+        data_owner_principal,
+        auth_engine=engine,
+    )
+    with pytest.raises(DataPlatformValidationError) as op_exc:
+        client_read()
+    assert "is_operator_truth:const" in op_exc.value.details["integrity_violations"]
+    with pytest.raises(MarketDataValidationError):
+        facade_read()
+    assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+
+def test_catchment_profile_omitted_tenant_fails_closed(sample_catchment_profile_payload):
+    payload = copy.deepcopy(sample_catchment_profile_payload)
+    del payload["tenant_id"]
+
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.catchment-profile.v1", "cp-doc-001", payload)
+    client = DataPlatformClient(transport=transport)
+    engine = AuthorizationEngine()
+    facade = MarketDataFacade(client=client, auth_engine=engine, enforce_auth=True)
+
+    doc = client.get_catchment_profile_document(document_id="cp-doc-001")
+    assert doc.tenant_id is None
+
+    default_tenant_principal = Principal(
+        subject_id="user-default-tenant",
+        roles=frozenset({Role.EXPANSION_USER}),
+        scope=Scope(tenant_id="default", clearance=DataClassification.CONFIDENTIAL),
+        authenticated=True,
+    )
+    with pytest.raises(MarketDataAuthorizationError) as exc_info:
+        facade.get_catchment_profile_document(
+            document_id="cp-doc-001",
+            tenant_id="default",
+            principal=default_tenant_principal,
+        )
+    assert exc_info.value.code == "missing_tenant"
+    assert [ev.outcome for ev in engine.audit_log.list_events()] == ["deny"]
+
+
+def test_property_observation_metadata_tenant_isolation_and_mixed_tenant_rejection(
+    sample_property_observation_payload,
+):
+    alpha_payload = copy.deepcopy(sample_property_observation_payload)
+    beta_payload = {
+        "created_at": "2026-08-14T00:00:00Z",
+        "contract_id": "emgi.property-observation.v1",
+        "properties": [
+            {
+                "property_id": "prop-beta-001",
+                "county": "Taichung City",
+                "district": "Xitun",
+                "normalized_address": "No. 100, Taiwan Blvd.",
+                "created_at": "2026-08-01T00:00:00Z",
+                "updated_at": "2026-08-14T00:00:00Z",
+            }
+        ],
+        "listing_observations": [
+            {
+                "listing_obs_id": "list-beta-001",
+                "property_id": "prop-beta-001",
+                "channel": "listing_portal",
+                "observed_at": "2026-08-14T00:00:00Z",
+                "first_seen_at": "2026-08-01T00:00:00Z",
+                "last_seen_at": "2026-08-14T00:00:00Z",
+                "listing_status": "ACTIVE",
+                "listing_kind": "RENTAL",
+                "monthly_rent": 45000,
+                "floor_area_ping": 22.0,
+            }
+        ],
+        "status_histories": [],
+        "metadata": {"tenant_id": "tenant-beta"},
+    }
+    assert _raw_schema_errors("emgi.property-observation.v1", alpha_payload) == []
+    assert _raw_schema_errors("emgi.property-observation.v1", beta_payload) == []
+
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.property-observation.v1", "prop-doc-alpha", alpha_payload)
+    transport.store_document("emgi.property-observation.v1", "prop-doc-beta", beta_payload)
+    client = DataPlatformClient(transport=transport)
+    engine = AuthorizationEngine()
+    facade = MarketDataFacade(client=client, auth_engine=engine, enforce_auth=True)
+
+    principal_alpha = Principal(
+        subject_id="user-alpha",
+        roles=frozenset({Role.SITE_REVIEWER}),
+        scope=Scope(tenant_id="tenant-alpha", clearance=DataClassification.CONFIDENTIAL),
+        authenticated=True,
+    )
+    principal_beta = Principal(
+        subject_id="user-beta",
+        roles=frozenset({Role.SITE_REVIEWER}),
+        scope=Scope(tenant_id="tenant-beta", clearance=DataClassification.CONFIDENTIAL),
+        authenticated=True,
+    )
+
+    assert (
+        facade.get_property_entity(
+            "prop-tw-001", tenant_id="tenant-alpha", principal=principal_alpha
+        ).property_id
+        == "prop-tw-001"
+    )
+    assert (
+        facade.get_listing_observation(
+            "list-beta-001", tenant_id="tenant-beta", principal=principal_beta
+        ).listing_obs_id
+        == "list-beta-001"
+    )
+
+    with pytest.raises(MarketDataAuthorizationError) as cross_exc:
+        facade.get_property_entity(
+            "prop-beta-001", tenant_id="tenant-beta", principal=principal_alpha
+        )
+    assert cross_exc.value.code == "cross_tenant_access_denied"
+
+    with pytest.raises(MarketDataNotFoundError):
+        facade.get_property_entity(
+            "prop-beta-001", tenant_id="tenant-alpha", principal=principal_alpha
+        )
+
+    # Mixed-tenant contamination inside one document must fail closed.
+    mixed_payload = copy.deepcopy(alpha_payload)
+    mixed_payload["listing_observations"][0]["metadata"] = {"tenant_id": "tenant-beta"}
+    mixed_transport = InMemoryDataPlatformTransport()
+    mixed_transport.store_document("emgi.property-observation.v1", "prop-doc-mixed", mixed_payload)
+    mixed_engine = AuthorizationEngine()
+    mixed_facade = MarketDataFacade(
+        transport=mixed_transport, auth_engine=mixed_engine, enforce_auth=True
+    )
+    with pytest.raises(MarketDataAuthorizationError) as mixed_exc:
+        mixed_facade.get_listing_observation(
+            "list-obs-001", tenant_id="tenant-alpha", principal=principal_alpha
+        )
+    assert mixed_exc.value.code == "cross_tenant_access_denied"
+    assert [ev.outcome for ev in mixed_engine.audit_log.list_events()] == ["deny"]
+
+
+def test_facade_rejects_foreign_tenant_envelope_from_broken_transport(
+    sample_site_context_payload, expansion_principal
+):
+    foreign_payload = copy.deepcopy(sample_site_context_payload)
+    foreign_payload["tenant_id"] = "tenant-beta"
+
+    class BrokenTenantTransport:
+        def fetch_document(
+            self,
+            contract_id: str,
+            *,
+            document_id: str | None = None,
+            params: Any = None,
+        ) -> dict[str, Any] | None:
+            if contract_id == "emgi.site-market-context.v1":
+                return foreign_payload
+            return None
+
+        def query_records(
+            self, contract_id: str, *, filter_params: Any = None
+        ) -> list[dict[str, Any]]:
+            return []
+
+    engine = AuthorizationEngine()
+    facade = MarketDataFacade(
+        transport=BrokenTenantTransport(), auth_engine=engine, enforce_auth=True
+    )
+    with pytest.raises(MarketDataAuthorizationError) as exc_info:
+        facade.get_site_market_context(
+            "site-taipei-001", tenant_id="tenant-alpha", principal=expansion_principal
+        )
+    assert exc_info.value.code == "cross_tenant_access_denied"
+    assert [ev.outcome for ev in engine.audit_log.list_events()] == ["deny"]
+
+
+def test_readback_temporal_positive_preserves_observed_and_effective_times(
+    request, sample_site_context_payload, sample_property_observation_payload
+):
+    site_payload = copy.deepcopy(sample_site_context_payload)
+    site_payload["effective_as_of"] = "2026-08-14T00:00:00Z"
+    site_payload["knowledge_as_of"] = "2026-08-15T00:00:00Z"
+    site_payload["contexts"][0]["effective_as_of"] = "2026-08-14T00:00:00Z"
+    site_payload["contexts"][0]["knowledge_as_of"] = "2026-08-15T00:00:00Z"
+    assert _raw_schema_errors("emgi.site-market-context.v1", site_payload) == []
+
+    prop_payload = copy.deepcopy(sample_property_observation_payload)
+    prop_payload["knowledge_as_of"] = "2026-08-15T00:00:00Z"
+    assert _raw_schema_errors("emgi.property-observation.v1", prop_payload) == []
+
+    engine = AuthorizationEngine()
+    _, site_facade_read = _read_raw(
+        request, "emgi.site-market-context.v1", site_payload, auth_engine=engine
+    )
+    site_doc = site_facade_read()
+    assert site_doc.effective_as_of == "2026-08-14T00:00:00Z"
+    assert site_doc.knowledge_as_of == "2026-08-15T00:00:00Z"
+    assert site_doc.contexts[0].source_support.last_observed_at == "2026-08-14T00:00:00Z"
+
+    _, prop_facade_read = _read_raw(
+        request, "emgi.property-observation.v1", prop_payload, auth_engine=engine
+    )
+    prop_doc = prop_facade_read()
+    assert prop_doc.knowledge_as_of == "2026-08-15T00:00:00Z"
+    assert prop_doc.listing_observations[0].observed_at == "2026-08-14T00:00:00Z"
+    assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow", "allow"]
+
+
+def test_readback_temporal_violations_rejected(
+    request,
+    sample_site_context_payload,
+    sample_property_observation_payload,
+    sample_store_coverage_payload,
+    sample_store_reference_payload,
+    data_owner_principal,
+):
+    bad_site_fmt = copy.deepcopy(sample_site_context_payload)
+    bad_site_fmt["generated_at"] = "not-a-timestamp"
+
+    inverted_support = copy.deepcopy(sample_site_context_payload)
+    inverted_support["contexts"][0]["source_support"]["first_observed_at"] = "2026-08-20T00:00:00Z"
+    inverted_support["contexts"][0]["source_support"]["last_observed_at"] = "2026-08-14T00:00:00Z"
+
+    future_site_leak = copy.deepcopy(sample_site_context_payload)
+    future_site_leak["knowledge_as_of"] = "2026-08-10T00:00:00Z"
+
+    bad_prop_fmt = copy.deepcopy(sample_property_observation_payload)
+    bad_prop_fmt["listing_observations"][0]["observed_at"] = "2026-08-14"
+
+    inverted_prop_seen = copy.deepcopy(sample_property_observation_payload)
+    inverted_prop_seen["listing_observations"][0]["first_seen_at"] = "2026-08-15T00:00:00Z"
+
+    future_prop_leak = copy.deepcopy(sample_property_observation_payload)
+    future_prop_leak["knowledge_as_of"] = "2026-08-10T00:00:00Z"
+
+    product_cases = [
+        ("emgi.site-market-context.v1", bad_site_fmt, "generated_at:format"),
+        (
+            "emgi.site-market-context.v1",
+            inverted_support,
+            "item.source_support.observed_window:inverted",
+        ),
+        (
+            "emgi.site-market-context.v1",
+            future_site_leak,
+            "item.source_support.last_observed_at:after_knowledge_as_of",
+        ),
+        (
+            "emgi.property-observation.v1",
+            bad_prop_fmt,
+            "listing_observations.observed_at:format",
+        ),
+        (
+            "emgi.property-observation.v1",
+            inverted_prop_seen,
+            "listing_observations.seen_window:inverted",
+        ),
+        (
+            "emgi.property-observation.v1",
+            future_prop_leak,
+            "listing_observations.observed_at:after_knowledge_as_of",
+        ),
+    ]
+    for contract_id, payload, expected_violation in product_cases:
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_raw(
+            request, contract_id, payload, auth_engine=engine
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+    inverted_cov = copy.deepcopy(sample_store_coverage_payload)
+    inverted_cov["window_start"] = "2026-08-15T00:00:00+08:00"
+    inverted_cov["window_end"] = "2026-08-14T23:59:59+08:00"
+
+    inverted_ref = copy.deepcopy(sample_store_reference_payload)
+    inverted_ref["effective_to"] = "2025-12-31T00:00:00+08:00"
+
+    for contract_id, payload, expected_violation in (
+        ("oday.store-coverage.v1", inverted_cov, "window:inverted"),
+        ("oday.store-reference.v1", inverted_ref, "effective_window:inverted"),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+
+@pytest.mark.parametrize(
+    ("contract_id", "fixture_name"),
+    [
+        ("oday.store-reference.v1", "sample_store_reference_payload"),
+        ("oday.store-daily-performance.v1", "sample_store_performance_payload"),
+        ("oday.operational-start-observation.v1", "sample_operational_start_payload"),
+    ],
+)
+def test_readback_retracted_foundation_records_rejected(
+    request, data_owner_principal, contract_id, fixture_name
+):
+    payload = copy.deepcopy(request.getfixturevalue(fixture_name))
+    payload["time_contract"]["retracted_at"] = "2026-08-15T00:00:00+08:00"
+
+    engine = AuthorizationEngine()
+    _, facade_read = _read_foundation(
+        contract_id, payload, data_owner_principal, auth_engine=engine
+    )
+    with pytest.raises(MarketDataValidationError) as exc_info:
+        facade_read()
+    assert exc_info.value.details == {
+        "contract_id": contract_id,
+        "reason": "record_retracted",
+    }
+    assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+
+def test_readback_contradictory_readiness_and_completeness_rejected(
+    request,
+    sample_site_context_payload,
+    sample_store_coverage_payload,
+    sample_store_performance_payload,
+    data_owner_principal,
+):
+    blocked_domain_site = copy.deepcopy(sample_site_context_payload)
+    blocked_domain_site["contexts"][0]["coverage"]["blocked_domains"] = ["RENT"]
+
+    blocking_reason_site = copy.deepcopy(sample_site_context_payload)
+    blocking_reason_site["contexts"][0]["coverage"]["readiness_reasons"] = [
+        {
+            "code": "SOURCE_WITHHELD",
+            "detail": "Rent source withheld",
+            "severity": "blocking",
+            "domain": "rent",
+        }
+    ]
+
+    quarantined_domain_site = copy.deepcopy(sample_site_context_payload)
+    quarantined_domain_site["contexts"][0]["coverage"]["domain_coverage"]["RENT"] = "quarantined"
+
+    for payload, expected_violation in (
+        (blocked_domain_site, "coverage.overall_readiness:blocked_domains_present"),
+        (blocking_reason_site, "coverage.overall_readiness:blocking_reason_present"),
+        (quarantined_domain_site, "coverage.overall_readiness:unusable_domain_coverage"),
+    ):
+        client_read, facade_read = _read_raw(request, "emgi.site-market-context.v1", payload)
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+
+    bad_cov_state = copy.deepcopy(sample_store_coverage_payload)
+    bad_cov_state["coverage"]["state"] = "source_error"
+
+    bad_cov_quarantine = copy.deepcopy(sample_store_coverage_payload)
+    bad_cov_quarantine["coverage"]["quarantine_reason"] = "schema_mismatch"
+
+    bad_perf_state = copy.deepcopy(sample_store_performance_payload)
+    bad_perf_state["coverage_state"] = "partial"
+
+    for contract_id, payload, expected_violation in (
+        ("oday.store-coverage.v1", bad_cov_state, "coverage.is_complete:state_contradiction"),
+        ("oday.store-coverage.v1", bad_cov_quarantine, "coverage.is_complete:quarantined"),
+        ("oday.store-daily-performance.v1", bad_perf_state, "is_complete:state_contradiction"),
+    ):
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+
+
+def test_readback_preserves_non_usable_states_and_sources_off_default(
+    sample_site_context_payload,
+    sample_property_observation_payload,
+    sample_store_coverage_payload,
+    expansion_principal,
+    site_reviewer_principal,
+    data_owner_principal,
+):
+    site_payload = copy.deepcopy(sample_site_context_payload)
+    site_payload["contexts"][0]["rent"] = {
+        "status": "unavailable",
+        "unavailable_reason": "SOURCE_WITHHELD",
+    }
+    site_payload["contexts"][0]["coverage"] = {
+        "overall_readiness": "blocked",
+        "domain_coverage": {"RENT": "withheld"},
+        "domain_freshness": {"RENT": "stale"},
+        "blocked_domains": ["RENT"],
+        "has_gaps": True,
+        "readiness_reasons": [
+            {
+                "code": "SOURCE_WITHHELD",
+                "detail": "Rent source disabled",
+                "severity": "blocking",
+                "domain": "rent",
+            }
+        ],
+    }
+    site_payload["contexts"][0]["event"]["events"] = [
+        {
+            "event_id": "evt-revoked-001",
+            "title": "Revoked Store Opening",
+            "event_type": "STORE_OPENING",
+            "status": "REVOKED",
+            "start_date": "2026-08-01",
+        }
+    ]
+
+    prop_payload = copy.deepcopy(sample_property_observation_payload)
+    prop_payload["listing_observations"][0]["listing_status"] = "REMOVED"
+
+    cov_payload = copy.deepcopy(sample_store_coverage_payload)
+    cov_payload["coverage"]["is_complete"] = False
+    cov_payload["coverage"]["state"] = "source_error"
+
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.site-market-context.v1", "smc-doc-blocked", site_payload)
+    transport.store_document("emgi.property-observation.v1", "prop-doc-removed", prop_payload)
+    transport.store_document("oday.store-coverage.v1", "store-101:2026-08-14", cov_payload)
+
+    facade = MarketDataFacade(transport=transport, enforce_auth=True)
+
+    ctx = facade.get_site_market_context(
+        "site-taipei-001",
+        period_grain=PeriodGrain.MONTHLY,
+        period_key="2026-08",
+        tenant_id="tenant-alpha",
+        principal=expansion_principal,
+    )
+    assert ctx.coverage.overall_readiness is ReadinessLevel.blocked
+    assert ctx.coverage.domain_coverage["RENT"] == CoverageState.withheld
+    assert ctx.coverage.domain_freshness["RENT"] == FreshnessState.stale
+    assert ctx.rent.status is DomainStatus.unavailable
+    assert ctx.event.events[0].status is EventStatus.REVOKED
+
+    listing = facade.get_listing_observation(
+        "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    assert listing.listing_status is ListingStatus.REMOVED
+
+    cov = facade.get_store_day_coverage(
+        "store-101", "2026-08-14", principal=data_owner_principal
+    )
+    assert cov.coverage.is_complete is False
+    assert cov.coverage.state.value == "source_error"
+
+    assert DEFAULT_CUTOVER_MODE == CUTOVER_MODE_PLATFORM_PRIMARY
+    assert legacy_external_fetch_enabled({}) is False
+    snapshot = facade.get_platform_snapshot(env={})
+    assert snapshot["status"] == "healthy"
+    assert snapshot["writes"] == 0
+
+
+def test_store_day_coverage_enforces_explicit_tenant_and_allows_global(
+    sample_store_coverage_payload,
+    expansion_principal,
+):
+    # 1. Explicit foreign tenant on StoreDayCoverage must fail closed for tenant-alpha.
+    foreign_cov = copy.deepcopy(sample_store_coverage_payload)
+    foreign_cov["coverage"]["tenant_id"] = "tenant-beta"
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("oday.store-coverage.v1", "store-101:2026-08-14", foreign_cov)
+    engine = AuthorizationEngine()
+    facade = MarketDataFacade(transport=transport, auth_engine=engine, enforce_auth=True)
+
+    with pytest.raises(MarketDataAuthorizationError) as exc_info:
+        facade.get_store_day_coverage(
+            "store-101", "2026-08-14", principal=expansion_principal
+        )
+    assert exc_info.value.code == "cross_tenant_access_denied"
+    assert [ev.outcome for ev in engine.audit_log.list_events()] == ["deny"]
+
+    # 2. Matching tenant on StoreDayCoverage is allowed and audited with that tenant.
+    matching_cov = copy.deepcopy(sample_store_coverage_payload)
+    matching_cov["coverage"]["tenant_id"] = "tenant-alpha"
+    match_transport = InMemoryDataPlatformTransport()
+    match_transport.store_document("oday.store-coverage.v1", "store-101:2026-08-14", matching_cov)
+    match_engine = AuthorizationEngine()
+    match_facade = MarketDataFacade(
+        transport=match_transport, auth_engine=match_engine, enforce_auth=True
+    )
+    cov_ok = match_facade.get_store_day_coverage(
+        "store-101", "2026-08-14", principal=expansion_principal
+    )
+    assert cov_ok.coverage.is_complete is True
+    assert cov_ok.coverage.tenant_id == "tenant-alpha"
+    assert [ev.outcome for ev in match_engine.audit_log.list_events()] == ["allow"]
+
+    # 3. Legitimate global StoreDayCoverage (tenant_id omitted) remains readable.
+    global_transport = InMemoryDataPlatformTransport()
+    global_transport.store_document(
+        "oday.store-coverage.v1", "store-101:2026-08-14", sample_store_coverage_payload
+    )
+    global_engine = AuthorizationEngine()
+    global_facade = MarketDataFacade(
+        transport=global_transport, auth_engine=global_engine, enforce_auth=True
+    )
+    cov_global = global_facade.get_store_day_coverage(
+        "store-101", "2026-08-14", principal=expansion_principal
+    )
+    assert cov_global.coverage.is_complete is True
+    assert cov_global.coverage.tenant_id is None
+    assert [ev.outcome for ev in global_engine.audit_log.list_events()] == ["allow"]
+
+    # 4. Conflicting tenant between coverage.tenant_id and coverage.metadata fails closed.
+    conflicting_cov = copy.deepcopy(sample_store_coverage_payload)
+    conflicting_cov["coverage"]["tenant_id"] = "tenant-alpha"
+    conflicting_cov["coverage"]["metadata"] = {"tenant_id": "tenant-beta"}
+    conflict_transport = InMemoryDataPlatformTransport()
+    conflict_transport.store_document(
+        "oday.store-coverage.v1", "store-101:2026-08-14", conflicting_cov
+    )
+    conflict_engine = AuthorizationEngine()
+    conflict_facade = MarketDataFacade(
+        transport=conflict_transport, auth_engine=conflict_engine, enforce_auth=True
+    )
+    with pytest.raises(MarketDataAuthorizationError) as conflict_exc:
+        conflict_facade.get_store_day_coverage(
+            "store-101", "2026-08-14", principal=expansion_principal
+        )
+    assert conflict_exc.value.code == "cross_tenant_access_denied"
+    assert [ev.outcome for ev in conflict_engine.audit_log.list_events()] == ["deny"]
+
+
+def test_listing_transition_metadata_and_conflicting_tenant_keys_rejected_via_bridge(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    base_transition = {
+        "listing_obs_id": "list-obs-001",
+        "property_id": "prop-tw-001",
+        "transition_id": "tr-001",
+        "transition_time": "2026-08-14T00:00:00Z",
+        "from_status": "ACTIVE",
+        "to_status": "PRICE_CHANGED",
+        "metadata": {"tenant_id": "tenant-alpha"},
+    }
+    base_history = {
+        "listing_obs_id": "list-obs-001",
+        "property_id": "prop-tw-001",
+        "current_status": "ACTIVE",
+        "days_on_market": 13.0,
+        "first_seen_at": "2026-08-01T00:00:00Z",
+        "last_seen_at": "2026-08-14T00:00:00Z",
+        "transitions": [base_transition],
+    }
+
+    # Positive: matching transition metadata + consistent tenant_id/tenantId keys succeed via bridge.
+    ok_payload = copy.deepcopy(sample_property_observation_payload)
+    ok_payload["metadata"] = {"tenant_id": "tenant-alpha", "tenantId": "tenant-alpha"}
+    ok_payload["status_histories"] = [copy.deepcopy(base_history)]
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_document("emgi.property-observation.v1", "prop-doc-ok", ok_payload)
+    ok_engine = AuthorizationEngine()
+    ok_facade = MarketDataFacade(
+        transport=ok_transport, auth_engine=ok_engine, enforce_auth=True
+    )
+    ok_bridge = AssistedListingPlatformBridge(facade=ok_facade)
+    enrichment = ok_bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.is_evidentiary is True
+    assert [ev.outcome for ev in ok_engine.audit_log.list_events()] == ["allow"]
+
+    # Negative 1: status_histories[].transitions[].metadata.tenant_id belongs to tenant-beta.
+    foreign_tr_payload = copy.deepcopy(sample_property_observation_payload)
+    foreign_tr_payload["status_histories"] = [copy.deepcopy(base_history)]
+    foreign_tr_payload["status_histories"][0]["transitions"][0]["metadata"] = {
+        "tenant_id": "tenant-beta"
+    }
+
+    # Negative 2a: same metadata conflicts between tenant_id and tenantId (alpha then beta).
+    conflict_ab_payload = copy.deepcopy(sample_property_observation_payload)
+    conflict_ab_payload["metadata"] = {
+        "tenant_id": "tenant-alpha",
+        "tenantId": "tenant-beta",
+    }
+
+    # Negative 2b: same metadata conflicts between tenant_id and tenantId (beta then alpha).
+    conflict_ba_payload = copy.deepcopy(sample_property_observation_payload)
+    conflict_ba_payload["metadata"] = {
+        "tenant_id": "tenant-beta",
+        "tenantId": "tenant-alpha",
+    }
+
+    for bad_payload in (foreign_tr_payload, conflict_ab_payload, conflict_ba_payload):
+        bad_transport = InMemoryDataPlatformTransport()
+        bad_transport.store_document(
+            "emgi.property-observation.v1", "prop-doc-bad", bad_payload
+        )
+        bad_engine = AuthorizationEngine()
+        bad_facade = MarketDataFacade(
+            transport=bad_transport, auth_engine=bad_engine, enforce_auth=True
+        )
+        bad_bridge = AssistedListingPlatformBridge(facade=bad_facade)
+        with pytest.raises(MarketDataAuthorizationError) as facade_exc:
+            bad_facade.get_listing_observation(
+                "list-obs-001",
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+        assert facade_exc.value.code == "cross_tenant_access_denied"
+        with pytest.raises(MarketDataAuthorizationError) as bridge_exc:
+            bad_bridge.reconcile_observation_for_listing(
+                listing_id="list-obs-001",
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+        assert bridge_exc.value.code == "cross_tenant_access_denied"
+        assert [ev.outcome for ev in bad_engine.audit_log.list_events()] == ["deny", "deny"]
+
+
+def _make_compare_site_payload(
+    sample_site_context_payload: dict[str, Any],
+    *,
+    site_id: str,
+    mean_rent: float,
+    coverage: dict[str, Any],
+    rent_status: str = "available",
+) -> dict[str, Any]:
+    payload = copy.deepcopy(sample_site_context_payload)
+    payload["document_id"] = f"smc-doc-{site_id}"
+    ctx = payload["contexts"][0]
+    ctx["context_id"] = f"smc-ctx-{site_id}"
+    ctx["identity"]["site_id"] = site_id
+    ctx["coverage"] = coverage
+    if rent_status == "available":
+        ctx["rent"]["status"] = "available"
+        ctx["rent"]["mean_rent_per_ping"] = mean_rent
+        ctx["rent"]["median_rent_per_ping"] = mean_rent
+    else:
+        ctx["rent"] = {
+            "status": "unavailable",
+            "unavailable_reason": "SOURCE_WITHHELD_OR_STALE",
+        }
+    return payload
+
+
+def test_unusable_or_stale_rent_cannot_win_compare_candidates_and_preserves_gaps(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    expansion_principal,
+):
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import (
+        MarketIntelligenceService,
+    )
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    fresh_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-fresh-3000",
+        mean_rent=3000.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+    # Negative 1: blocked/withheld+stale RENT claiming rent.status=available (2500) must be rejected.
+    contradictory_blocked_2500 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-blocked-2500",
+        mean_rent=2500.0,
+        coverage={
+            "overall_readiness": "blocked",
+            "domain_coverage": {"RENT": "withheld"},
+            "domain_freshness": {"RENT": "stale"},
+            "blocked_domains": ["RENT"],
+            "has_gaps": True,
+            "readiness_reasons": [
+                {
+                    "code": "SOURCE_WITHHELD",
+                    "detail": "Rent source disabled",
+                    "severity": "blocking",
+                    "domain": "rent",
+                }
+            ],
+        },
+    )
+
+    # Negative 2: ready site with RENT marked stale and rent.status=available (2500) must be rejected.
+    contradictory_ready_stale_2500 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-ready-stale-2500",
+        mean_rent=2500.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "partial"},
+            "domain_freshness": {"RENT": "stale"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+    for bad_site in (contradictory_blocked_2500, contradictory_ready_stale_2500):
+        bad_id = bad_site["contexts"][0]["identity"]["site_id"]
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.site-market-context.v1", f"doc-{bad_id}", bad_site)
+        transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+        facade = MarketDataFacade(transport=transport, enforce_auth=True)
+        service = MarketIntelligenceService(facade=facade, enforce_auth=True)
+        with pytest.raises(MarketIntelligenceValidationError):
+            service.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=[bad_id, "site-fresh-3000"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+
+    # Positive gap handling: when RENT is unavailable and withheld/stale, gap evidence is
+    # preserved without letting the unusable site participate in rent best_in_class ranking.
+    honest_blocked_gap = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-gap-blocked",
+        mean_rent=2500.0,
+        rent_status="unavailable",
+        coverage={
+            "overall_readiness": "blocked",
+            "domain_coverage": {"RENT": "withheld"},
+            "domain_freshness": {"RENT": "stale"},
+            "blocked_domains": ["RENT"],
+            "has_gaps": True,
+            "readiness_reasons": [
+                {
+                    "code": "SOURCE_WITHHELD",
+                    "detail": "Rent source disabled",
+                    "severity": "blocking",
+                    "domain": "rent",
+                }
+            ],
+        },
+    )
+    honest_stale_gap = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-gap-stale",
+        mean_rent=2500.0,
+        rent_status="unavailable",
+        coverage={
+            "overall_readiness": "usable_with_gaps",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "stale"},
+            "domain_freshness": {"RENT": "stale"},
+            "has_gaps": True,
+            "readiness_reasons": [
+                {
+                    "code": "RENT_STALE",
+                    "detail": "Rent observations exceed freshness SLA",
+                    "severity": "degrading",
+                    "domain": "rent",
+                }
+            ],
+        },
+    )
+
+    transport_ok = InMemoryDataPlatformTransport()
+    transport_ok.store_document("emgi.site-market-context.v1", "doc-blocked-gap", honest_blocked_gap)
+    transport_ok.store_document("emgi.site-market-context.v1", "doc-stale-gap", honest_stale_gap)
+    transport_ok.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+    facade_ok = MarketDataFacade(transport=transport_ok, enforce_auth=True)
+    service_ok = MarketIntelligenceService(facade=facade_ok, enforce_auth=True)
+
+    result = service_ok.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-gap-blocked", "site-gap-stale", "site-fresh-3000"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert result.best_in_class["rent"] == "site-fresh-3000"
+    assert result.domain_comparisons["rent"].values_by_candidate == {
+        "site-gap-blocked": None,
+        "site-gap-stale": None,
+        "site-fresh-3000": 3000.0,
+    }
+    assert result.domain_comparisons["rent"].missing_candidate_ids == [
+        "site-gap-blocked",
+        "site-gap-stale",
+    ]
+    assert result.readiness_breakdown["site-gap-blocked"] == "blocked"
+    assert result.readiness_breakdown["site-gap-stale"] == "usable_with_gaps"
+    blocked_summary = next(c for c in result.candidates if c.site_id == "site-gap-blocked")
+    assert "Rent source disabled" in blocked_summary.reasons
+
+    # MarketCellProfile: ready + stale or withheld RENT with populated rent must also fail closed.
+    bad_cell_payload = copy.deepcopy(sample_cell_profile_payload)
+    bad_cell_payload["cells"][0]["coverage"]["domain_freshness"] = {"RENT": "stale"}
+    bad_cell_transport = InMemoryDataPlatformTransport()
+    bad_cell_transport.store_document("emgi.market-cell-profile.v1", "mcp-bad", bad_cell_payload)
+    bad_cell_client = DataPlatformClient(transport=bad_cell_transport)
+    with pytest.raises(DataPlatformValidationError) as cell_exc:
+        bad_cell_client.get_market_cell_profile("8928308280fffff", tenant_id="tenant-alpha")
+    assert "coverage.overall_readiness:stale_domain_freshness" in cell_exc.value.details[
+        "integrity_violations"
+    ]
+    assert "rent:populated_when_unusable" in cell_exc.value.details["integrity_violations"]
+
+
+def test_readback_point_in_time_causality_and_available_at_enforcement(
+    sample_site_context_payload,
+    sample_property_observation_payload,
+    sample_store_reference_payload,
+    sample_store_coverage_payload,
+    expansion_principal,
+    site_reviewer_principal,
+    data_owner_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import (
+        MarketIntelligenceService,
+    )
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    # 1. SiteMarketContext: rent.source_support with only first_observed_at > knowledge_as_of.
+    first_obs_future = copy.deepcopy(sample_site_context_payload)
+    first_obs_future["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+    first_obs_future["contexts"][0]["rent"]["source_support"] = {
+        "observation_count": 5,
+        "sample_count": 5,
+        "first_observed_at": "2026-08-15T00:00:00Z",
+    }
+
+    # 2. SiteMarketContext: item context widens knowledge_as_of beyond doc knowledge_as_of.
+    ctx_widened = copy.deepcopy(sample_site_context_payload)
+    ctx_widened["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+    ctx_widened["contexts"][0]["knowledge_as_of"] = "2026-08-16T00:00:00Z"
+    ctx_widened["contexts"][0]["rent"]["source_support"] = {
+        "observation_count": 5,
+        "sample_count": 5,
+        "first_observed_at": "2026-08-14T00:00:00Z",
+        "last_observed_at": "2026-08-15T00:00:00Z",
+    }
+
+    for payload, expected_violation in (
+        (first_obs_future, "rent.source_support.first_observed_at:after_knowledge_as_of"),
+        (ctx_widened, "item.knowledge_as_of:after_document_knowledge_as_of"),
+    ):
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.site-market-context.v1", "smc-bad", payload)
+        client = DataPlatformClient(transport=transport)
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client.get_site_market_context("site-taipei-001", tenant_id="tenant-alpha")
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+
+        facade = MarketDataFacade(client=client, enforce_auth=True)
+        with pytest.raises(MarketDataValidationError):
+            facade.get_site_market_context(
+                "site-taipei-001", tenant_id="tenant-alpha", principal=expansion_principal
+            )
+
+        service = MarketIntelligenceService(facade=facade, enforce_auth=True)
+        with pytest.raises(MarketIntelligenceValidationError):
+            service.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=["site-taipei-001"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+
+    # Positive SiteMarketContext: narrower context knowledge_as_of (8/13 <= doc 8/14) and
+    # rent observed 8/10..8/13 passes client, facade, and compare_candidates.
+    site_ok = copy.deepcopy(sample_site_context_payload)
+    site_ok["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+    site_ok["contexts"][0]["knowledge_as_of"] = "2026-08-13T00:00:00Z"
+    site_ok["contexts"][0]["source_support"]["last_observed_at"] = "2026-08-13T00:00:00Z"
+    site_ok["contexts"][0]["rent"]["source_support"] = {
+        "observation_count": 5,
+        "sample_count": 5,
+        "first_observed_at": "2026-08-10T00:00:00Z",
+        "last_observed_at": "2026-08-13T00:00:00Z",
+    }
+    site_ok_transport = InMemoryDataPlatformTransport()
+    site_ok_transport.store_document("emgi.site-market-context.v1", "smc-ok", site_ok)
+    site_ok_facade = MarketDataFacade(transport=site_ok_transport, enforce_auth=True)
+    site_ok_service = MarketIntelligenceService(facade=site_ok_facade, enforce_auth=True)
+    cmp_ok = site_ok_service.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-taipei-001"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert cmp_ok.best_in_class["rent"] == "site-taipei-001"
+
+    # 3. Listing available_at > knowledge_as_of (and > created_at when knowledge_as_of omitted)
+    # must fail closed before AssistedListingPlatformBridge can adopt it as is_evidentiary=True.
+    prop_avail_future = copy.deepcopy(sample_property_observation_payload)
+    prop_avail_future["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+    prop_avail_future["listing_observations"][0]["observed_at"] = "2026-08-14T00:00:00Z"
+    prop_avail_future["listing_observations"][0]["available_at"] = "2026-08-15T00:00:00Z"
+
+    prop_avail_after_created = copy.deepcopy(sample_property_observation_payload)
+    prop_avail_after_created["created_at"] = "2026-08-14T00:00:00Z"
+    prop_avail_after_created["listing_observations"][0]["observed_at"] = "2026-08-14T00:00:00Z"
+    prop_avail_after_created["listing_observations"][0]["available_at"] = "2026-08-15T00:00:00Z"
+
+    for bad_prop, expected_violation in (
+        (prop_avail_future, "listing_observations.available_at:after_knowledge_as_of"),
+        (prop_avail_after_created, "listing_observations.available_at:after_created_at"),
+    ):
+        prop_transport = InMemoryDataPlatformTransport()
+        prop_transport.store_document("emgi.property-observation.v1", "prop-bad", bad_prop)
+        prop_client = DataPlatformClient(transport=prop_transport)
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            prop_client.get_property_observation_document(
+                listing_id="list-obs-001", tenant_id="tenant-alpha"
+            )
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+
+        prop_facade = MarketDataFacade(client=prop_client, enforce_auth=True)
+        bridge = AssistedListingPlatformBridge(facade=prop_facade)
+        with pytest.raises(MarketDataValidationError):
+            bridge.reconcile_observation_for_listing(
+                listing_id="list-obs-001",
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+
+    # Positive Listing: available_at <= knowledge_as_of is adopted as evidentiary.
+    prop_ok = copy.deepcopy(sample_property_observation_payload)
+    prop_ok["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+    prop_ok["listing_observations"][0]["observed_at"] = "2026-08-14T00:00:00Z"
+    prop_ok["listing_observations"][0]["available_at"] = "2026-08-14T00:00:00Z"
+    prop_ok_transport = InMemoryDataPlatformTransport()
+    prop_ok_transport.store_document("emgi.property-observation.v1", "prop-ok", prop_ok)
+    prop_ok_facade = MarketDataFacade(transport=prop_ok_transport, enforce_auth=True)
+    ok_bridge = AssistedListingPlatformBridge(facade=prop_ok_facade)
+    enrichment = ok_bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.is_evidentiary is True
+
+    # 4. Foundation available_at > knowledge_as_of must also fail closed.
+    bad_ref = copy.deepcopy(sample_store_reference_payload)
+    bad_ref["time_contract"]["available_at"] = "2026-01-03T00:00:00+08:00"
+    ref_transport = InMemoryDataPlatformTransport()
+    ref_transport.store_document("oday.store-reference.v1", "store-101", bad_ref)
+    ref_facade = MarketDataFacade(transport=ref_transport, enforce_auth=True)
+    with pytest.raises(MarketDataValidationError):
+        ref_facade.get_store_reference("store-101", principal=data_owner_principal)
+
+    bad_cov = copy.deepcopy(sample_store_coverage_payload)
+    bad_cov["coverage"]["knowledge_as_of"] = "2026-08-14T23:59:59+08:00"
+    bad_cov["coverage"]["available_at"] = "2026-08-15T00:00:00+08:00"
+    cov_transport = InMemoryDataPlatformTransport()
+    cov_transport.store_document("oday.store-coverage.v1", "store-101:2026-08-14", bad_cov)
+    cov_facade = MarketDataFacade(transport=cov_transport, enforce_auth=True)
+    with pytest.raises(MarketDataValidationError):
+        cov_facade.get_store_day_coverage(
+            "store-101", "2026-08-14", principal=data_owner_principal
+        )
+
+
+def test_listing_price_history_and_dropped_top_level_tenant_conflicts_rejected(
+    sample_property_observation_payload,
+    sample_store_coverage_payload,
+    site_reviewer_principal,
+    expansion_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    base_history = {
+        "listing_obs_id": "list-obs-001",
+        "property_id": "prop-tw-001",
+        "current_status": "ACTIVE",
+        "days_on_market": 13.0,
+        "first_seen_at": "2026-08-01T00:00:00Z",
+        "last_seen_at": "2026-08-14T00:00:00Z",
+        "price_history": [{"tenant_id": "tenant-alpha", "price": 64000}],
+        "transitions": [],
+    }
+
+    # Positive: matching price_history tenant passes schema, client, facade, and bridge.
+    ok_payload = copy.deepcopy(sample_property_observation_payload)
+    ok_payload["status_histories"] = [copy.deepcopy(base_history)]
+    assert _raw_schema_errors("emgi.property-observation.v1", ok_payload) == []
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_document("emgi.property-observation.v1", "prop-doc-ok", ok_payload)
+    ok_engine = AuthorizationEngine()
+    ok_facade = MarketDataFacade(
+        transport=ok_transport, auth_engine=ok_engine, enforce_auth=True
+    )
+    ok_bridge = AssistedListingPlatformBridge(facade=ok_facade)
+    enrichment = ok_bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.is_evidentiary is True
+    assert enrichment.status_history is not None
+    assert enrichment.status_history.price_history == [{"tenant_id": "tenant-alpha", "price": 64000}]
+    assert [ev.outcome for ev in ok_engine.audit_log.list_events()] == ["allow"]
+
+    # Negative 1: foreign tenant inside status_histories[].price_history passes pinned schema
+    # and must be rejected before bridge returns foreign pricing as evidentiary.
+    foreign_price_payload = copy.deepcopy(sample_property_observation_payload)
+    foreign_price_payload["status_histories"] = [copy.deepcopy(base_history)]
+    foreign_price_payload["status_histories"][0]["price_history"] = [
+        {"tenant_id": "tenant-beta", "price": 64000}
+    ]
+    assert _raw_schema_errors("emgi.property-observation.v1", foreign_price_payload) == []
+
+    # Negative 2a/2b/2c: top-level tenant_id/tenantId conflicts with metadata.tenant_id
+    # before from_dict drops top-level tenant keys.
+    conflict_top_beta = copy.deepcopy(sample_property_observation_payload)
+    conflict_top_beta["tenant_id"] = "tenant-beta"
+
+    conflict_top_alpha = copy.deepcopy(sample_property_observation_payload)
+    conflict_top_alpha["tenant_id"] = "tenant-alpha"
+    conflict_top_alpha["metadata"] = {"tenant_id": "tenant-beta"}
+
+    conflict_camel = copy.deepcopy(sample_property_observation_payload)
+    conflict_camel["tenantId"] = "tenant-beta"
+
+    for bad_payload in (
+        foreign_price_payload,
+        conflict_top_beta,
+        conflict_top_alpha,
+        conflict_camel,
+    ):
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.property-observation.v1", "prop-doc-bad", bad_payload)
+        client = DataPlatformClient(transport=transport)
+        with pytest.raises(DataPlatformTenantConflictError) as client_exc:
+            client.get_property_observation_document(
+                listing_id="list-obs-001", tenant_id="tenant-alpha"
+            )
+        assert isinstance(client_exc.value, DataPlatformValidationError)
+
+        engine = AuthorizationEngine()
+        facade = MarketDataFacade(client=client, auth_engine=engine, enforce_auth=True)
+        bridge = AssistedListingPlatformBridge(facade=facade)
+        with pytest.raises(MarketDataAuthorizationError) as facade_exc:
+            facade.get_listing_observation(
+                "list-obs-001",
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+        assert facade_exc.value.code == "cross_tenant_access_denied"
+        with pytest.raises(MarketDataAuthorizationError) as bridge_exc:
+            bridge.reconcile_observation_for_listing(
+                listing_id="list-obs-001",
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+        assert bridge_exc.value.code == "cross_tenant_access_denied"
+        assert [ev.outcome for ev in engine.audit_log.list_events()] == ["deny", "deny"]
+
+    # Negative 3: Foundation StoreDayCoverage with top-level tenant_id dropped by from_dict
+    # must fail closed instead of looking like an unscoped global foundation record.
+    dropped_cov = copy.deepcopy(sample_store_coverage_payload)
+    dropped_cov["tenant_id"] = "tenant-beta"
+    cov_transport = InMemoryDataPlatformTransport()
+    cov_transport.store_document("oday.store-coverage.v1", "store-101:2026-08-14", dropped_cov)
+    cov_engine = AuthorizationEngine()
+    cov_facade = MarketDataFacade(
+        transport=cov_transport, auth_engine=cov_engine, enforce_auth=True
+    )
+    with pytest.raises(MarketDataAuthorizationError) as cov_exc:
+        cov_facade.get_store_day_coverage(
+            "store-101", "2026-08-14", principal=expansion_principal
+        )
+    assert cov_exc.value.code == "cross_tenant_access_denied"
+    assert [ev.outcome for ev in cov_engine.audit_log.list_events()] == ["deny"]
+
+
+def test_conflicting_domain_keys_and_numeric_bounds_rejected_across_readback(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    sample_property_observation_payload,
+    expansion_principal,
+    site_reviewer_principal,
+):
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import (
+        MarketIntelligenceService,
+    )
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    fresh_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-fresh-3000",
+        mean_rent=3000.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+    # Contradictory duplicate/alias keys in domain_freshness and domain_coverage (both orders)
+    contradictory_cases = [
+        (
+            "site-dup-fresh-sb",
+            {
+                "overall_readiness": "ready",
+                "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "partial"},
+                "domain_freshness": {"RENT": "stale", "rent": "fresh"},
+                "has_gaps": False,
+                "readiness_reasons": [],
+            },
+            "coverage.domain_freshness:conflicting_keys",
+        ),
+        (
+            "site-dup-fresh-fb",
+            {
+                "overall_readiness": "ready",
+                "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "partial"},
+                "domain_freshness": {"rent": "fresh", "RENT": "stale"},
+                "has_gaps": False,
+                "readiness_reasons": [],
+            },
+            "coverage.domain_freshness:conflicting_keys",
+        ),
+        (
+            "site-dup-cov-wc",
+            {
+                "overall_readiness": "ready",
+                "domain_coverage": {"RENT": "withheld", "rent": "complete"},
+                "domain_freshness": {"RENT": "fresh"},
+                "has_gaps": False,
+                "readiness_reasons": [],
+            },
+            "coverage.domain_coverage:conflicting_keys",
+        ),
+        (
+            "site-dup-cov-cw",
+            {
+                "overall_readiness": "ready",
+                "domain_coverage": {"rent": "complete", "RENT": "withheld"},
+                "domain_freshness": {"RENT": "fresh"},
+                "has_gaps": False,
+                "readiness_reasons": [],
+            },
+            "coverage.domain_coverage:conflicting_keys",
+        ),
+        (
+            "site-alias-fresh",
+            {
+                "overall_readiness": "ready",
+                "domain_coverage": {"GEOGRAPHY": "complete", "DEMAND": "partial"},
+                "domain_freshness": {"DEMOGRAPHICS": "stale", "demand": "fresh"},
+                "has_gaps": False,
+                "readiness_reasons": [],
+            },
+            "coverage.domain_freshness:conflicting_keys",
+        ),
+        (
+            "site-alias-cov",
+            {
+                "overall_readiness": "ready",
+                "domain_coverage": {"COMPETITOR": "withheld", "competition": "complete"},
+                "domain_freshness": {"COMPETITOR": "fresh"},
+                "has_gaps": False,
+                "readiness_reasons": [],
+            },
+            "coverage.domain_coverage:conflicting_keys",
+        ),
+    ]
+
+    for bad_id, bad_cov, expected_violation in contradictory_cases:
+        bad_site = _make_compare_site_payload(
+            sample_site_context_payload,
+            site_id=bad_id,
+            mean_rent=2500.0,
+            coverage=bad_cov,
+        )
+        assert _raw_schema_errors("emgi.site-market-context.v1", bad_site) == []
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.site-market-context.v1", f"doc-{bad_id}", bad_site)
+        transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+        client = DataPlatformClient(transport=transport)
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client.get_site_market_context(bad_id, tenant_id="tenant-alpha")
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+
+        facade = MarketDataFacade(client=client, enforce_auth=True)
+        with pytest.raises(MarketDataValidationError):
+            facade.get_site_market_context(
+                bad_id, tenant_id="tenant-alpha", principal=expansion_principal
+            )
+        service = MarketIntelligenceService(facade=facade, enforce_auth=True)
+        with pytest.raises(MarketIntelligenceValidationError):
+            service.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=[bad_id, "site-fresh-3000"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+
+    # Numeric minimum/finite constraints on SiteMarketContext ranking fields
+    negative_rent_site = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-neg-rent",
+        mean_rent=-1.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+    nan_rent_site = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-nan-rent",
+        mean_rent=float("nan"),
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+    neg_comp_site = copy.deepcopy(fresh_3000)
+    neg_comp_site["document_id"] = "smc-doc-neg-comp"
+    neg_comp_site["contexts"][0]["context_id"] = "smc-ctx-neg-comp"
+    neg_comp_site["contexts"][0]["identity"]["site_id"] = "site-neg-comp"
+    neg_comp_site["contexts"][0]["competitor"]["active_competitors"] = -1
+
+    neg_pop_site = copy.deepcopy(fresh_3000)
+    neg_pop_site["document_id"] = "smc-doc-neg-pop"
+    neg_pop_site["contexts"][0]["context_id"] = "smc-ctx-neg-pop"
+    neg_pop_site["contexts"][0]["identity"]["site_id"] = "site-neg-pop"
+    neg_pop_site["contexts"][0]["demand"]["total_population"] = -1.0
+
+    neg_mob_site = copy.deepcopy(fresh_3000)
+    neg_mob_site["document_id"] = "smc-doc-neg-mob"
+    neg_mob_site["contexts"][0]["context_id"] = "smc-ctx-neg-mob"
+    neg_mob_site["contexts"][0]["identity"]["site_id"] = "site-neg-mob"
+    neg_mob_site["contexts"][0]["mobility"]["activity_population"] = -1.0
+
+    for bad_site, expected_violation in (
+        (negative_rent_site, "rent.mean_rent_per_ping:minimum"),
+        (nan_rent_site, "rent.mean_rent_per_ping:finite"),
+        (neg_comp_site, "competitor.active_competitors:minimum"),
+        (neg_pop_site, "demand.total_population:minimum"),
+        (neg_mob_site, "mobility.activity_population:minimum"),
+    ):
+        bad_id = bad_site["contexts"][0]["identity"]["site_id"]
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.site-market-context.v1", f"doc-{bad_id}", bad_site)
+        transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+        client = DataPlatformClient(transport=transport)
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client.get_site_market_context(bad_id, tenant_id="tenant-alpha")
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+
+        facade = MarketDataFacade(client=client, enforce_auth=True)
+        service = MarketIntelligenceService(facade=facade, enforce_auth=True)
+        with pytest.raises(MarketIntelligenceValidationError):
+            service.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=[bad_id, "site-fresh-3000"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+
+    # Numeric minimum on MarketCellProfile rent (string/number field in schema) & PropertyListingObservation
+    bad_cell = copy.deepcopy(sample_cell_profile_payload)
+    bad_cell["cells"][0]["rent"]["mean_rent_per_ping"] = -1.0
+    cell_transport = InMemoryDataPlatformTransport()
+    cell_transport.store_document("emgi.market-cell-profile.v1", "mcp-neg", bad_cell)
+    cell_client = DataPlatformClient(transport=cell_transport)
+    with pytest.raises(DataPlatformValidationError) as cell_exc:
+        cell_client.get_market_cell_profile("8928308280fffff", tenant_id="tenant-alpha")
+    assert "rent.mean_rent_per_ping:minimum" in cell_exc.value.details["integrity_violations"]
+
+    bad_prop = copy.deepcopy(sample_property_observation_payload)
+    bad_prop["listing_observations"][0]["monthly_rent"] = -1
+    prop_transport = InMemoryDataPlatformTransport()
+    prop_transport.store_document("emgi.property-observation.v1", "prop-neg", bad_prop)
+    prop_facade = MarketDataFacade(transport=prop_transport, enforce_auth=True)
+    with pytest.raises(MarketDataValidationError):
+        prop_facade.get_listing_observation(
+            "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+
+    # Positive boundary: zero values at schema minimum=0 pass cleanly.
+    zero_rent_site = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-zero-rent",
+        mean_rent=0.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+    assert _raw_schema_errors("emgi.site-market-context.v1", zero_rent_site) == []
+    zero_transport = InMemoryDataPlatformTransport()
+    zero_transport.store_document("emgi.site-market-context.v1", "doc-zero", zero_rent_site)
+    zero_facade = MarketDataFacade(transport=zero_transport, enforce_auth=True)
+    zero_ctx = zero_facade.get_site_market_context(
+        "site-zero-rent", tenant_id="tenant-alpha", principal=expansion_principal
+    )
+    assert zero_ctx.rent.mean_rent_per_ping == 0.0
+
+
+def test_post_publication_observations_rejected_when_knowledge_as_of_omitted(
+    sample_site_context_payload,
+    sample_property_observation_payload,
+    expansion_principal,
+    site_reviewer_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import (
+        MarketIntelligenceService,
+    )
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    fresh_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-fresh-3000",
+        mean_rent=3000.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+    # 1. SiteMarketContextDocument without knowledge_as_of must clamp source_support to generated_at.
+    future_obs_no_kao = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-future-2500",
+        mean_rent=2500.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+    future_obs_no_kao.pop("knowledge_as_of", None)
+    future_obs_no_kao["generated_at"] = "2026-08-14T00:00:00Z"
+    future_obs_no_kao["contexts"][0].pop("knowledge_as_of", None)
+    future_obs_no_kao["contexts"][0]["rent"]["source_support"] = {
+        "observation_count": 5,
+        "sample_count": 5,
+        "first_observed_at": "2026-08-15T00:00:00Z",
+    }
+    assert _raw_schema_errors("emgi.site-market-context.v1", future_obs_no_kao) == []
+
+    # Context also cannot invent a knowledge_as_of after generated_at when doc knowledge_as_of is omitted.
+    future_ctx_kao = copy.deepcopy(fresh_3000)
+    future_ctx_kao.pop("knowledge_as_of", None)
+    future_ctx_kao["generated_at"] = "2026-08-14T00:00:00Z"
+    future_ctx_kao["contexts"][0]["identity"]["site_id"] = "site-future-ctx-kao"
+    future_ctx_kao["contexts"][0]["knowledge_as_of"] = "2026-08-16T00:00:00Z"
+    assert _raw_schema_errors("emgi.site-market-context.v1", future_ctx_kao) == []
+
+    for bad_site, expected_violation in (
+        (future_obs_no_kao, "rent.source_support.first_observed_at:after_generated_at"),
+        (future_ctx_kao, "item.knowledge_as_of:after_document_generated_at"),
+    ):
+        bad_id = bad_site["contexts"][0]["identity"]["site_id"]
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.site-market-context.v1", f"doc-{bad_id}", bad_site)
+        transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+        client = DataPlatformClient(transport=transport)
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client.get_site_market_context(bad_id, tenant_id="tenant-alpha")
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+
+        facade = MarketDataFacade(client=client, enforce_auth=True)
+        service = MarketIntelligenceService(facade=facade, enforce_auth=True)
+        with pytest.raises(MarketIntelligenceValidationError):
+            service.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=[bad_id, "site-fresh-3000"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+
+    # Positive gap preservation: omitted knowledge_as_of + honest unavailable rent gap succeeds
+    # and keeps fresh 3000 as best_in_class["rent"].
+    honest_gap = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-honest-gap",
+        mean_rent=2500.0,
+        rent_status="unavailable",
+        coverage={
+            "overall_readiness": "usable_with_gaps",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "missing"},
+            "domain_freshness": {"RENT": "unknown"},
+            "has_gaps": True,
+            "readiness_reasons": [
+                {
+                    "code": "NO_RENT",
+                    "detail": "Rent not observed yet",
+                    "severity": "degrading",
+                    "domain": "rent",
+                }
+            ],
+        },
+    )
+    honest_gap.pop("knowledge_as_of", None)
+    honest_gap["generated_at"] = "2026-08-14T00:00:00Z"
+    assert _raw_schema_errors("emgi.site-market-context.v1", honest_gap) == []
+    gap_transport = InMemoryDataPlatformTransport()
+    gap_transport.store_document("emgi.site-market-context.v1", "doc-gap", honest_gap)
+    gap_transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+    gap_facade = MarketDataFacade(transport=gap_transport, enforce_auth=True)
+    gap_service = MarketIntelligenceService(facade=gap_facade, enforce_auth=True)
+    cmp_res = gap_service.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-honest-gap", "site-fresh-3000"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert cmp_res.best_in_class["rent"] == "site-fresh-3000"
+    assert cmp_res.readiness_breakdown["site-honest-gap"] == "usable_with_gaps"
+
+    # 2. PropertyObservationDocument without knowledge_as_of must reject post-created_at
+    # status_histories.last_seen_at and transitions.transition_time before bridge adopts them.
+    future_hist_prop = copy.deepcopy(sample_property_observation_payload)
+    future_hist_prop.pop("knowledge_as_of", None)
+    future_hist_prop["created_at"] = "2026-08-14T00:00:00Z"
+    future_hist_prop["status_histories"] = [
+        {
+            "listing_obs_id": "list-obs-001",
+            "property_id": "prop-tw-001",
+            "current_status": "PRICE_CHANGED",
+            "days_on_market": 14.0,
+            "first_seen_at": "2026-08-01T00:00:00Z",
+            "last_seen_at": "2026-08-15T00:00:00Z",
+            "transitions": [
+                {
+                    "listing_obs_id": "list-obs-001",
+                    "property_id": "prop-tw-001",
+                    "transition_id": "tr-future-001",
+                    "transition_time": "2026-08-15T00:00:00Z",
+                    "from_status": "ACTIVE",
+                    "to_status": "PRICE_CHANGED",
+                }
+            ],
+        }
+    ]
+    assert _raw_schema_errors("emgi.property-observation.v1", future_hist_prop) == []
+    bad_prop_transport = InMemoryDataPlatformTransport()
+    bad_prop_transport.store_document("emgi.property-observation.v1", "prop-bad", future_hist_prop)
+    bad_prop_client = DataPlatformClient(transport=bad_prop_transport)
+    with pytest.raises(DataPlatformValidationError) as prop_exc:
+        bad_prop_client.get_property_observation_document(
+            listing_id="list-obs-001", tenant_id="tenant-alpha"
+        )
+    violations = prop_exc.value.details["integrity_violations"]
+    assert "status_histories.last_seen_at:after_created_at" in violations
+    assert "status_histories.transitions.transition_time:after_created_at" in violations
+
+    bad_prop_facade = MarketDataFacade(client=bad_prop_client, enforce_auth=True)
+    bad_bridge = AssistedListingPlatformBridge(facade=bad_prop_facade)
+    with pytest.raises(MarketDataValidationError):
+        bad_bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+
+    # Positive Listing: omitted knowledge_as_of with history/transition <= created_at succeeds.
+    ok_hist_prop = copy.deepcopy(future_hist_prop)
+    ok_hist_prop["status_histories"][0]["last_seen_at"] = "2026-08-14T00:00:00Z"
+    ok_hist_prop["status_histories"][0]["transitions"][0]["transition_time"] = "2026-08-14T00:00:00Z"
+    assert _raw_schema_errors("emgi.property-observation.v1", ok_hist_prop) == []
+    ok_prop_transport = InMemoryDataPlatformTransport()
+    ok_prop_transport.store_document("emgi.property-observation.v1", "prop-ok", ok_hist_prop)
+    ok_prop_facade = MarketDataFacade(transport=ok_prop_transport, enforce_auth=True)
+    ok_bridge = AssistedListingPlatformBridge(facade=ok_prop_facade)
+    enrichment = ok_bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.is_evidentiary is True
+
+
+def test_nested_historical_tenant_does_not_prove_current_ownership_via_bridge_and_facade(
+    sample_property_observation_payload,
+    sample_site_context_payload,
+    site_reviewer_principal,
+    expansion_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    # Negative 1: nested previous_owner.tenant_id alone passes schema, must fail closed as missing_tenant.
+    nested_only_prop = copy.deepcopy(sample_property_observation_payload)
+    nested_only_prop["metadata"] = {"previous_owner": {"tenant_id": "tenant-alpha"}}
+    assert _raw_schema_errors("emgi.property-observation.v1", nested_only_prop) == []
+
+    nested_transport = InMemoryDataPlatformTransport()
+    nested_transport.store_document("emgi.property-observation.v1", "prop-nested-only", nested_only_prop)
+    nested_client = DataPlatformClient(transport=nested_transport)
+    doc = nested_client.get_property_observation_document(
+        listing_id="list-obs-001", tenant_id="tenant-alpha"
+    )
+    assert doc.metadata["previous_owner"]["tenant_id"] == "tenant-alpha"
+
+    nested_engine = AuthorizationEngine()
+    nested_facade = MarketDataFacade(
+        client=nested_client, auth_engine=nested_engine, enforce_auth=True
+    )
+    with pytest.raises(MarketDataAuthorizationError) as facade_exc:
+        nested_facade.get_listing_observation(
+            "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+    assert facade_exc.value.code == "missing_tenant"
+    assert [ev.outcome for ev in nested_engine.audit_log.list_events()] == ["deny"]
+
+    nested_bridge = AssistedListingPlatformBridge(facade=nested_facade)
+    with pytest.raises(MarketDataAuthorizationError) as bridge_exc:
+        nested_bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+    assert bridge_exc.value.code == "missing_tenant"
+
+    # Negative 2: authoritative tenant + conflicting nested previous_owner still rejected.
+    conflict_prop = copy.deepcopy(sample_property_observation_payload)
+    conflict_prop["metadata"] = {
+        "tenant_id": "tenant-alpha",
+        "previous_owner": {"tenant_id": "tenant-beta"},
+    }
+    conflict_transport = InMemoryDataPlatformTransport()
+    conflict_transport.store_document("emgi.property-observation.v1", "prop-conflict", conflict_prop)
+    conflict_client = DataPlatformClient(transport=conflict_transport)
+    with pytest.raises(DataPlatformTenantConflictError):
+        conflict_client.get_property_observation_document(
+            listing_id="list-obs-001", tenant_id="tenant-alpha"
+        )
+    conflict_engine = AuthorizationEngine()
+    conflict_facade = MarketDataFacade(
+        client=conflict_client, auth_engine=conflict_engine, enforce_auth=True
+    )
+    conflict_bridge = AssistedListingPlatformBridge(facade=conflict_facade)
+    with pytest.raises(MarketDataAuthorizationError) as conflict_exc:
+        conflict_bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+    assert conflict_exc.value.code == "cross_tenant_access_denied"
+    assert [ev.outcome for ev in conflict_engine.audit_log.list_events()] == ["deny"]
+
+    # Negative 3: SiteMarketContext with top-level tenant omitted and only item-level metadata
+    # tenant fails closed as missing_tenant (only authoritative fields prove ownership).
+    nested_site = copy.deepcopy(sample_site_context_payload)
+    nested_site.pop("tenant_id", None)
+    nested_site["contexts"][0]["metadata"] = {"tenant_id": "tenant-alpha"}
+    site_transport = InMemoryDataPlatformTransport()
+    site_transport.store_document("emgi.site-market-context.v1", "smc-nested-only", nested_site)
+    site_engine = AuthorizationEngine()
+    site_facade = MarketDataFacade(
+        transport=site_transport, auth_engine=site_engine, enforce_auth=True
+    )
+    with pytest.raises(MarketDataAuthorizationError) as site_exc:
+        site_facade.get_site_market_context(
+            "site-taipei-001", tenant_id="tenant-alpha", principal=expansion_principal
+        )
+    assert site_exc.value.code == "missing_tenant"
+    assert [ev.outcome for ev in site_engine.audit_log.list_events()] == ["deny"]
+
+    # Positive: authoritative tenant_id + matching nested previous_owner succeeds cleanly.
+    ok_prop = copy.deepcopy(sample_property_observation_payload)
+    ok_prop["metadata"] = {
+        "tenant_id": "tenant-alpha",
+        "previous_owner": {"tenant_id": "tenant-alpha"},
+    }
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_document("emgi.property-observation.v1", "prop-ok-hist", ok_prop)
+    ok_engine = AuthorizationEngine()
+    ok_facade = MarketDataFacade(transport=ok_transport, auth_engine=ok_engine, enforce_auth=True)
+    ok_bridge = AssistedListingPlatformBridge(facade=ok_facade)
+    enrichment = ok_bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.is_evidentiary is True
+    assert enrichment.listing_observation.monthly_rent == 65000
+    assert [ev.outcome for ev in ok_engine.audit_log.list_events()] == ["allow"]
+
+
+def test_domainless_whole_site_blocking_blocks_ranking_while_preserving_partial_gaps(
+    sample_site_context_payload,
+    expansion_principal,
+):
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import (
+        MarketIntelligenceService,
+    )
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    fresh_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-fresh-3000",
+        mean_rent=3000.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+    domainless_blocking_cov = {
+        "overall_readiness": "blocked",
+        "domain_coverage": {},
+        "has_gaps": True,
+        "readiness_reasons": [
+            {
+                "severity": "blocking",
+                "code": "SOURCES_OFF",
+                "detail": "All sources disabled",
+            }
+        ],
+    }
+
+    # Negative: domainless whole-site blocking with rent.status=available (2500) must be rejected.
+    bad_domainless_2500 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-domainless-2500",
+        mean_rent=2500.0,
+        coverage=domainless_blocking_cov,
+    )
+    assert _raw_schema_errors("emgi.site-market-context.v1", bad_domainless_2500) == []
+
+    bad_transport = InMemoryDataPlatformTransport()
+    bad_transport.store_document("emgi.site-market-context.v1", "doc-bad", bad_domainless_2500)
+    bad_transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+    bad_client = DataPlatformClient(transport=bad_transport)
+    with pytest.raises(DataPlatformValidationError) as c_exc:
+        bad_client.get_site_market_context("site-domainless-2500", tenant_id="tenant-alpha")
+    assert "rent.status:available_when_unusable" in c_exc.value.details["integrity_violations"]
+
+    bad_facade = MarketDataFacade(client=bad_client, enforce_auth=True)
+    with pytest.raises(MarketDataValidationError):
+        bad_facade.get_site_market_context(
+            "site-domainless-2500", tenant_id="tenant-alpha", principal=expansion_principal
+        )
+    bad_service = MarketIntelligenceService(facade=bad_facade, enforce_auth=True)
+    with pytest.raises(MarketIntelligenceValidationError):
+        bad_service.compare_candidates(
+            CandidateCompareRequest(
+                site_ids=["site-domainless-2500", "site-fresh-3000"],
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            ),
+            principal=expansion_principal,
+        )
+
+    # Positive whole-site blocked: all domains marked unavailable are preserved without participating
+    # in best_in_class ranking.
+    honest_whole_blocked = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-whole-blocked",
+        mean_rent=2500.0,
+        rent_status="unavailable",
+        coverage=domainless_blocking_cov,
+    )
+    for domain_attr in (
+        "catchment",
+        "demand",
+        "poi",
+        "competitor",
+        "listing",
+        "mobility",
+        "traffic",
+        "event",
+    ):
+        honest_whole_blocked["contexts"][0][domain_attr]["status"] = "unavailable"
+    assert _raw_schema_errors("emgi.site-market-context.v1", honest_whole_blocked) == []
+
+    # Positive legitimate partial gap: domain-scoped RENT blocking preserves other available domains.
+    partial_gap_site = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-partial-gap",
+        mean_rent=2500.0,
+        rent_status="unavailable",
+        coverage={
+            "overall_readiness": "blocked",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "withheld"},
+            "blocked_domains": ["RENT"],
+            "has_gaps": True,
+            "readiness_reasons": [
+                {
+                    "severity": "blocking",
+                    "code": "SOURCE_WITHHELD",
+                    "detail": "Rent source disabled",
+                    "domain": "rent",
+                }
+            ],
+        },
+    )
+    assert _raw_schema_errors("emgi.site-market-context.v1", partial_gap_site) == []
+
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_document("emgi.site-market-context.v1", "doc-whole", honest_whole_blocked)
+    ok_transport.store_document("emgi.site-market-context.v1", "doc-partial", partial_gap_site)
+    ok_transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+    ok_facade = MarketDataFacade(transport=ok_transport, enforce_auth=True)
+    ok_service = MarketIntelligenceService(facade=ok_facade, enforce_auth=True)
+    result = ok_service.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-whole-blocked", "site-partial-gap", "site-fresh-3000"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert result.readiness_breakdown["site-whole-blocked"] == "blocked"
+    assert result.readiness_breakdown["site-partial-gap"] == "blocked"
+    assert result.best_in_class["rent"] == "site-fresh-3000"
+    assert result.best_in_class["demand"] in {"site-partial-gap", "site-fresh-3000"}
+
+
+def test_dual_ceiling_publication_and_knowledge_as_of_enforced_including_market_cell(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    sample_property_observation_payload,
+    expansion_principal,
+    site_reviewer_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import (
+        MarketIntelligenceService,
+    )
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    fresh_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-fresh-3000",
+        mean_rent=3000.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+    # 1. SiteMarketContext: later top-level knowledge_as_of (8/16) must not loosen generated_at (8/14).
+    site_future_pub = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-future-pub-2500",
+        mean_rent=2500.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+    site_future_pub["generated_at"] = "2026-08-14T00:00:00Z"
+    site_future_pub["knowledge_as_of"] = "2026-08-16T00:00:00Z"
+    site_future_pub["contexts"][0]["rent"]["source_support"] = {
+        "observation_count": 5,
+        "sample_count": 5,
+        "first_observed_at": "2026-08-15T00:00:00Z",
+    }
+    assert _raw_schema_errors("emgi.site-market-context.v1", site_future_pub) == []
+
+    site_transport = InMemoryDataPlatformTransport()
+    site_transport.store_document("emgi.site-market-context.v1", "doc-future-pub", site_future_pub)
+    site_transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+    site_client = DataPlatformClient(transport=site_transport)
+    with pytest.raises(DataPlatformValidationError) as site_exc:
+        site_client.get_site_market_context("site-future-pub-2500", tenant_id="tenant-alpha")
+    assert "rent.source_support.first_observed_at:after_generated_at" in (
+        site_exc.value.details["integrity_violations"]
+    )
+    site_facade = MarketDataFacade(client=site_client, enforce_auth=True)
+    site_service = MarketIntelligenceService(facade=site_facade, enforce_auth=True)
+    with pytest.raises(MarketIntelligenceValidationError):
+        site_service.compare_candidates(
+            CandidateCompareRequest(
+                site_ids=["site-future-pub-2500", "site-fresh-3000"],
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            ),
+            principal=expansion_principal,
+        )
+
+    # 2. PropertyObservation: later knowledge_as_of (8/16) must not allow post-created_at available_at (8/15).
+    prop_future_avail = copy.deepcopy(sample_property_observation_payload)
+    prop_future_avail["created_at"] = "2026-08-14T00:00:00Z"
+    prop_future_avail["knowledge_as_of"] = "2026-08-16T00:00:00Z"
+    prop_future_avail["listing_observations"][0]["available_at"] = "2026-08-15T00:00:00Z"
+    assert _raw_schema_errors("emgi.property-observation.v1", prop_future_avail) == []
+
+    prop_transport = InMemoryDataPlatformTransport()
+    prop_transport.store_document("emgi.property-observation.v1", "prop-future-avail", prop_future_avail)
+    prop_client = DataPlatformClient(transport=prop_transport)
+    with pytest.raises(DataPlatformValidationError) as prop_exc:
+        prop_client.get_property_observation_document(
+            listing_id="list-obs-001", tenant_id="tenant-alpha"
+        )
+    assert "listing_observations.available_at:after_created_at" in (
+        prop_exc.value.details["integrity_violations"]
+    )
+    prop_facade = MarketDataFacade(client=prop_client, enforce_auth=True)
+    prop_bridge = AssistedListingPlatformBridge(facade=prop_facade)
+    with pytest.raises(MarketDataValidationError):
+        prop_bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+
+    # 3. MarketCellProfile without knowledge_as_of has no exemption for post-generated_at last_observed_at.
+    fresh_cell = copy.deepcopy(sample_cell_profile_payload)
+    fresh_cell["cells"][0]["cell_id"] = "cell-fresh-3000"
+    fresh_cell["cells"][0]["h3_index"] = "89283082807ffff"
+    fresh_cell["cells"][0]["rent"]["mean_rent_per_ping"] = 3000.0
+
+    bad_cell_no_kao = copy.deepcopy(sample_cell_profile_payload)
+    bad_cell_no_kao.pop("knowledge_as_of", None)
+    bad_cell_no_kao["generated_at"] = "2026-08-14T00:00:00Z"
+    bad_cell_no_kao["cells"][0]["cell_id"] = "cell-future-2500"
+    bad_cell_no_kao["cells"][0]["h3_index"] = "89283082803ffff"
+    bad_cell_no_kao["cells"][0]["rent"]["mean_rent_per_ping"] = 2500.0
+    bad_cell_no_kao["source_support"]["last_observed_at"] = "2026-08-15T00:00:00Z"
+    bad_cell_no_kao["cells"][0]["source_support"]["last_observed_at"] = "2026-08-15T00:00:00Z"
+    assert _raw_schema_errors("emgi.market-cell-profile.v1", bad_cell_no_kao) == []
+
+    cell_transport = InMemoryDataPlatformTransport()
+    cell_transport.store_document("emgi.market-cell-profile.v1", "mcp-bad-no-kao", bad_cell_no_kao)
+    cell_transport.store_document("emgi.market-cell-profile.v1", "mcp-fresh", fresh_cell)
+    cell_client = DataPlatformClient(transport=cell_transport)
+    with pytest.raises(DataPlatformValidationError) as cell_exc:
+        cell_client.get_market_cell_profile("cell-future-2500", tenant_id="tenant-alpha")
+    cell_violations = cell_exc.value.details["integrity_violations"]
+    assert "source_support.last_observed_at:after_generated_at" in cell_violations
+    assert "item.source_support.last_observed_at:after_generated_at" in cell_violations
+
+    cell_facade = MarketDataFacade(client=cell_client, enforce_auth=True)
+    cell_service = MarketIntelligenceService(facade=cell_facade, enforce_auth=True)
+    with pytest.raises(MarketIntelligenceValidationError):
+        cell_service.compare_candidates(
+            CandidateCompareRequest(
+                cell_ids=["cell-future-2500", "cell-fresh-3000"],
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            ),
+            principal=expansion_principal,
+        )
+
+    # Positive: MarketCellProfile with omitted knowledge_as_of and last_observed_at <= generated_at succeeds.
+    ok_cell_no_kao = copy.deepcopy(bad_cell_no_kao)
+    ok_cell_no_kao["cells"][0]["cell_id"] = "cell-ok-2500"
+    ok_cell_no_kao["source_support"]["last_observed_at"] = "2026-08-14T00:00:00Z"
+    ok_cell_no_kao["cells"][0]["source_support"]["last_observed_at"] = "2026-08-14T00:00:00Z"
+    assert _raw_schema_errors("emgi.market-cell-profile.v1", ok_cell_no_kao) == []
+    ok_cell_transport = InMemoryDataPlatformTransport()
+    ok_cell_transport.store_document("emgi.market-cell-profile.v1", "mcp-ok", ok_cell_no_kao)
+    ok_cell_transport.store_document("emgi.market-cell-profile.v1", "mcp-fresh", fresh_cell)
+    ok_cell_service = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=ok_cell_transport, enforce_auth=True), enforce_auth=True
+    )
+    cmp_cell = ok_cell_service.compare_candidates(
+        CandidateCompareRequest(
+            cell_ids=["cell-ok-2500", "cell-fresh-3000"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert cmp_cell.best_in_class["rent"] == "cell-ok-2500"
+
+
+def test_pinned_schema_integer_number_and_decimal_string_types_enforced(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    sample_property_observation_payload,
+    sample_store_performance_payload,
+    expansion_principal,
+    site_reviewer_principal,
+    data_owner_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import (
+        MarketIntelligenceService,
+    )
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    fresh_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-fresh-3000",
+        mean_rent=3000.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+    # Negative 1: SiteRent.mean_rent_per_ping is strictly JSON number (not numeric string).
+    str_rent_site = copy.deepcopy(fresh_3000)
+    str_rent_site["contexts"][0]["identity"]["site_id"] = "site-str-rent"
+    str_rent_site["contexts"][0]["rent"]["mean_rent_per_ping"] = "2500"
+
+    # Negative 2: SiteCompetitor.active_competitors is strictly JSON integer (not 0.5).
+    float_comp_site = copy.deepcopy(fresh_3000)
+    float_comp_site["contexts"][0]["identity"]["site_id"] = "site-float-comp"
+    float_comp_site["contexts"][0]["competitor"]["active_competitors"] = 0.5
+
+    for bad_site, expected_violation in (
+        (str_rent_site, "rent.mean_rent_per_ping:type"),
+        (float_comp_site, "competitor.active_competitors:type"),
+    ):
+        bad_id = bad_site["contexts"][0]["identity"]["site_id"]
+        assert _raw_schema_errors("emgi.site-market-context.v1", bad_site) != []
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.site-market-context.v1", f"doc-{bad_id}", bad_site)
+        transport.store_document("emgi.site-market-context.v1", "doc-fresh", fresh_3000)
+        client = DataPlatformClient(transport=transport)
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client.get_site_market_context(bad_id, tenant_id="tenant-alpha")
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+
+        facade = MarketDataFacade(client=client, enforce_auth=True)
+        service = MarketIntelligenceService(facade=facade, enforce_auth=True)
+        with pytest.raises(MarketIntelligenceValidationError):
+            service.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=[bad_id, "site-fresh-3000"],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+
+    # Negative 3: Non-integer count on MarketCellCompetitors & StoreDailyPerformance.
+    bad_cell = copy.deepcopy(sample_cell_profile_payload)
+    bad_cell["cells"][0]["competitors"]["active_competitors"] = 0.5
+    cell_transport = InMemoryDataPlatformTransport()
+    cell_transport.store_document("emgi.market-cell-profile.v1", "mcp-float-comp", bad_cell)
+    with pytest.raises(DataPlatformValidationError) as cell_exc:
+        DataPlatformClient(transport=cell_transport).get_market_cell_profile(
+            "8928308280fffff", tenant_id="tenant-alpha"
+        )
+    assert "competitors.active_competitors:type" in cell_exc.value.details["integrity_violations"]
+
+    bad_perf = copy.deepcopy(sample_store_performance_payload)
+    bad_perf["transaction_count"] = 1.5
+    perf_client_read, perf_facade_read = _read_foundation(
+        "oday.store-daily-performance.v1", bad_perf, data_owner_principal
+    )
+    with pytest.raises(DataPlatformValidationError) as perf_exc:
+        perf_client_read()
+    assert (
+        "store_daily_performance.transaction_count:type"
+        in perf_exc.value.details["integrity_violations"]
+    )
+    with pytest.raises(MarketDataValidationError):
+        perf_facade_read()
+
+    # Positive: contracts that explicitly permit ["number", "string"] accept valid decimal strings.
+    dec_prop = copy.deepcopy(sample_property_observation_payload)
+    dec_prop["listing_observations"][0]["monthly_rent"] = "65000"
+    assert _raw_schema_errors("emgi.property-observation.v1", dec_prop) == []
+    prop_transport = InMemoryDataPlatformTransport()
+    prop_transport.store_document("emgi.property-observation.v1", "prop-dec-str", dec_prop)
+    prop_facade = MarketDataFacade(transport=prop_transport, enforce_auth=True)
+    enrichment = AssistedListingPlatformBridge(facade=prop_facade).reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.listing_observation.monthly_rent == "65000"
+
+    dec_cell = copy.deepcopy(sample_cell_profile_payload)
+    dec_cell["cells"][0]["rent"]["mean_rent_per_ping"] = "2500.0"
+    assert _raw_schema_errors("emgi.market-cell-profile.v1", dec_cell) == []
+    ok_cell_transport = InMemoryDataPlatformTransport()
+    ok_cell_transport.store_document("emgi.market-cell-profile.v1", "mcp-dec-str", dec_cell)
+    cell_res = MarketDataFacade(transport=ok_cell_transport, enforce_auth=True).get_market_cell_profile(
+        "8928308280fffff", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    assert cell_res.rent.mean_rent_per_ping == "2500.0"
+
+
+def test_foundation_readback_validates_raw_source_provenance_constraints(
+    sample_store_reference_payload,
+    sample_store_coverage_payload,
+    sample_store_performance_payload,
+    data_owner_principal,
+):
+    bad_cov_table = copy.deepcopy(sample_store_coverage_payload)
+    bad_cov_table["raw_source_table"] = "other"
+
+    bad_perf_table = copy.deepcopy(sample_store_performance_payload)
+    bad_perf_table["raw_source_table"] = "other"
+
+    bad_cov_fp = copy.deepcopy(sample_store_coverage_payload)
+    bad_cov_fp["raw_contract_fingerprint"] = ""
+
+    bad_perf_fp = copy.deepcopy(sample_store_performance_payload)
+    bad_perf_fp["raw_contract_fingerprint"] = ""
+
+    bad_ref_digest = copy.deepcopy(sample_store_reference_payload)
+    bad_ref_digest["source_row_digest"] = "bad"
+
+    bad_ref_entity = copy.deepcopy(sample_store_reference_payload)
+    bad_ref_entity["entity_type"] = "other"
+
+    for contract_id, payload, expected_violation in (
+        ("oday.store-coverage.v1", bad_cov_table, "raw_source_table:const"),
+        ("oday.store-daily-performance.v1", bad_perf_table, "raw_source_table:const"),
+        ("oday.store-coverage.v1", bad_cov_fp, "raw_contract_fingerprint:minLength"),
+        ("oday.store-daily-performance.v1", bad_perf_fp, "raw_contract_fingerprint:minLength"),
+        ("oday.store-reference.v1", bad_ref_digest, "source_row_digest:pattern"),
+        ("oday.store-reference.v1", bad_ref_entity, "entity_type:const"),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+    # Positive baseline: valid foundation provenance payloads pass client and audited facade.
+    for contract_id, payload in (
+        ("oday.store-reference.v1", sample_store_reference_payload),
+        ("oday.store-coverage.v1", sample_store_coverage_payload),
+        ("oday.store-daily-performance.v1", sample_store_performance_payload),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        assert client_read() is not None
+        assert facade_read() is not None
+        assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+
+def test_unrelated_property_tenant_cannot_prove_target_or_document_ownership(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    # Negative: nested previous_owner on document + unrelated prop-other with tenant-alpha
+    # passes schema, but must NOT prove ownership of target list-obs-001/prop-tw-001.
+    other_prop = copy.deepcopy(sample_property_observation_payload["properties"][0])
+    other_prop["property_id"] = "prop-other"
+    other_prop["metadata"] = {"tenant_id": "tenant-alpha"}
+
+    spoof_prop = copy.deepcopy(sample_property_observation_payload)
+    spoof_prop["metadata"] = {"previous_owner": {"tenant_id": "tenant-alpha"}}
+    spoof_prop["properties"].append(other_prop)
+    assert _raw_schema_errors("emgi.property-observation.v1", spoof_prop) == []
+
+    spoof_transport = InMemoryDataPlatformTransport()
+    spoof_transport.store_document("emgi.property-observation.v1", "prop-spoof", spoof_prop)
+    spoof_engine = AuthorizationEngine()
+    spoof_facade = MarketDataFacade(
+        transport=spoof_transport, auth_engine=spoof_engine, enforce_auth=True
+    )
+
+    with pytest.raises(MarketDataAuthorizationError) as obs_exc:
+        spoof_facade.get_listing_observation(
+            "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+    assert obs_exc.value.code == "missing_tenant"
+
+    with pytest.raises(MarketDataAuthorizationError) as prop_exc:
+        spoof_facade.get_property_entity(
+            "prop-tw-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+    assert prop_exc.value.code == "missing_tenant"
+
+    with pytest.raises(MarketDataAuthorizationError) as doc_exc:
+        spoof_facade.get_property_observation_document(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+    assert doc_exc.value.code == "missing_tenant"
+
+    bridge = AssistedListingPlatformBridge(facade=spoof_facade)
+    with pytest.raises(MarketDataAuthorizationError) as bridge_exc:
+        bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+    assert bridge_exc.value.code == "missing_tenant"
+    assert [ev.outcome for ev in spoof_engine.audit_log.list_events()] == [
+        "deny",
+        "deny",
+        "deny",
+        "deny",
+    ]
+
+    # Negative 2: authoritative document tenant + conflicting foreign prop-other fails closed.
+    conflict_prop = copy.deepcopy(sample_property_observation_payload)
+    foreign_other = copy.deepcopy(sample_property_observation_payload["properties"][0])
+    foreign_other["property_id"] = "prop-other"
+    foreign_other["metadata"] = {"tenant_id": "tenant-beta"}
+    conflict_prop["properties"].append(foreign_other)
+
+    conflict_transport = InMemoryDataPlatformTransport()
+    conflict_transport.store_document(
+        "emgi.property-observation.v1", "prop-conflict-multi", conflict_prop
+    )
+    conflict_engine = AuthorizationEngine()
+    conflict_facade = MarketDataFacade(
+        transport=conflict_transport, auth_engine=conflict_engine, enforce_auth=True
+    )
+    with pytest.raises(MarketDataAuthorizationError) as conflict_exc:
+        AssistedListingPlatformBridge(facade=conflict_facade).reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+    assert conflict_exc.value.code == "cross_tenant_access_denied"
+    assert [ev.outcome for ev in conflict_engine.audit_log.list_events()] == ["deny"]
+
+    # Positive: multi-property document with authoritative document tenant allows both facade and bridge.
+    ok_prop = copy.deepcopy(sample_property_observation_payload)
+    ok_other = copy.deepcopy(sample_property_observation_payload["properties"][0])
+    ok_other["property_id"] = "prop-other"
+    ok_prop["properties"].append(ok_other)
+
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_document("emgi.property-observation.v1", "prop-ok-multi", ok_prop)
+    ok_engine = AuthorizationEngine()
+    ok_facade = MarketDataFacade(transport=ok_transport, auth_engine=ok_engine, enforce_auth=True)
+    obs = ok_facade.get_listing_observation(
+        "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    assert obs.monthly_rent == 65000
+    enrichment = AssistedListingPlatformBridge(facade=ok_facade).reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.listing_observation.monthly_rent == 65000
+    assert enrichment.property_entity.property_id == "prop-tw-001"
+    assert [ev.outcome for ev in ok_engine.audit_log.list_events()] == ["allow", "allow"]
+
+
+def test_foundation_time_contract_and_coverage_versions_enforced(
+    sample_store_reference_payload,
+    sample_store_coverage_payload,
+    sample_store_performance_payload,
+    sample_operational_start_payload,
+    data_owner_principal,
+):
+    # Negative: unsupported time_contract.contract_version and coverage.contract_version rejected.
+    bad_perf = copy.deepcopy(sample_store_performance_payload)
+    bad_perf["time_contract"]["contract_version"] = "emgi.time-contract.v999"
+
+    bad_ref = copy.deepcopy(sample_store_reference_payload)
+    bad_ref["time_contract"]["contract_version"] = "emgi.time-contract.v999"
+
+    bad_op = copy.deepcopy(sample_operational_start_payload)
+    bad_op["time_contract"]["contract_version"] = "emgi.time-contract.v999"
+
+    bad_cov = copy.deepcopy(sample_store_coverage_payload)
+    bad_cov["coverage"]["contract_version"] = "emgi.coverage.v999"
+
+    for contract_id, payload, expected_violation in (
+        ("oday.store-daily-performance.v1", bad_perf, "time_contract.contract_version:enum"),
+        ("oday.store-reference.v1", bad_ref, "time_contract.contract_version:enum"),
+        (
+            "oday.operational-start-observation.v1",
+            bad_op,
+            "time_contract.contract_version:enum",
+        ),
+        ("oday.store-coverage.v1", bad_cov, "coverage.contract_version:enum"),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["version_envelope_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+    # Positive: v4, v4.1, and omitted contract_version continue to pass.
+    for tc_ver in ("emgi.time-contract.v4", "emgi.time-contract.v4.1"):
+        for contract_id, base in (
+            ("oday.store-daily-performance.v1", sample_store_performance_payload),
+            ("oday.store-reference.v1", sample_store_reference_payload),
+            ("oday.operational-start-observation.v1", sample_operational_start_payload),
+        ):
+            ok_payload = copy.deepcopy(base)
+            ok_payload["time_contract"]["contract_version"] = tc_ver
+            engine = AuthorizationEngine()
+            client_read, facade_read = _read_foundation(
+                contract_id, ok_payload, data_owner_principal, auth_engine=engine
+            )
+            assert client_read() is not None
+            assert facade_read() is not None
+            assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+    for cov_ver in ("emgi.coverage.v4", "emgi.coverage.v4.1"):
+        ok_cov = copy.deepcopy(sample_store_coverage_payload)
+        ok_cov["coverage"]["contract_version"] = cov_ver
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            "oday.store-coverage.v1", ok_cov, data_owner_principal, auth_engine=engine
+        )
+        assert client_read() is not None
+        assert facade_read() is not None
+        assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+
+def test_store_coverage_and_performance_scope_ids_and_empty_counts_enforced(
+    sample_store_coverage_payload,
+    sample_store_performance_payload,
+    data_owner_principal,
+):
+    # Negative 1: mismatched inner coverage entity_type/entity_id/business_date rejected.
+    wrong_scope_cov = copy.deepcopy(sample_store_coverage_payload)
+    wrong_scope_cov["coverage"]["entity_type"] = "store"
+    wrong_scope_cov["coverage"]["entity_id"] = "store-202"
+    wrong_scope_cov["coverage"]["business_date"] = "2026-08-15"
+
+    wrong_entity_type_cov = copy.deepcopy(sample_store_coverage_payload)
+    wrong_entity_type_cov["coverage"]["entity_type"] = "cell"
+    wrong_entity_type_cov["coverage"]["entity_id"] = "store-101"
+
+    empty_sp_cov = copy.deepcopy(sample_store_coverage_payload)
+    empty_sp_cov["coverage"]["scope_principal_id"] = ""
+
+    empty_ds_cov = copy.deepcopy(sample_store_coverage_payload)
+    empty_ds_cov["coverage"]["dataset_id"] = ""
+
+    empty_cov_id = copy.deepcopy(sample_store_coverage_payload)
+    empty_cov_id["coverage"]["coverage_id"] = ""
+
+    empty_obs_cov = copy.deepcopy(sample_store_coverage_payload)
+    empty_obs_cov["coverage"]["state"] = "empty"
+    empty_obs_cov["coverage"]["observed_count"] = 350
+
+    empty_obs_perf = copy.deepcopy(sample_store_performance_payload)
+    empty_obs_perf["coverage_state"] = "empty"
+
+    for contract_id, payload, expected_violation in (
+        ("oday.store-coverage.v1", wrong_scope_cov, "coverage.entity_id:store_id_mismatch"),
+        ("oday.store-coverage.v1", wrong_scope_cov, "coverage.business_date:business_date_mismatch"),
+        ("oday.store-coverage.v1", wrong_entity_type_cov, "coverage.entity_type:scope_mismatch"),
+        ("oday.store-coverage.v1", empty_sp_cov, "coverage.scope_principal_id:minLength"),
+        ("oday.store-coverage.v1", empty_ds_cov, "coverage.dataset_id:minLength"),
+        ("oday.store-coverage.v1", empty_cov_id, "coverage.coverage_id:minLength"),
+        ("oday.store-coverage.v1", empty_obs_cov, "coverage.observed_count:contradicts_empty_state"),
+        ("oday.store-daily-performance.v1", empty_obs_perf, "transaction_count:contradicts_empty_state"),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+    # Positive: matching inner scope and legitimate empty/0 records pass client & facade.
+    matched_scope_cov = copy.deepcopy(sample_store_coverage_payload)
+    matched_scope_cov["coverage"]["entity_type"] = "store"
+    matched_scope_cov["coverage"]["entity_id"] = "store-101"
+    matched_scope_cov["coverage"]["business_date"] = "2026-08-14"
+
+    valid_empty_cov = copy.deepcopy(sample_store_coverage_payload)
+    valid_empty_cov["coverage"]["state"] = "empty"
+    valid_empty_cov["coverage"]["observed_count"] = 0
+    valid_empty_cov["coverage"]["is_complete"] = True
+
+    valid_empty_perf = copy.deepcopy(sample_store_performance_payload)
+    valid_empty_perf["coverage_state"] = "empty"
+    valid_empty_perf["transaction_count"] = 0
+    valid_empty_perf["gross_amount"] = 0.0
+    valid_empty_perf["paid_amount"] = 0.0
+    valid_empty_perf["is_complete"] = True
+
+    for contract_id, payload in (
+        ("oday.store-coverage.v1", matched_scope_cov),
+        ("oday.store-coverage.v1", valid_empty_cov),
+        ("oday.store-daily-performance.v1", valid_empty_perf),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        assert client_read() is not None
+        assert facade_read() is not None
+        assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+
+def test_market_cell_decimal_strings_compare_and_bridge_selects_target_listing(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    sample_property_observation_payload,
+    expansion_principal,
+    site_reviewer_principal,
+):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    # 1. Valid MarketCell decimal strings compare cleanly with numeric SiteMarketContext.
+    site_payload = copy.deepcopy(sample_site_context_payload)
+    site_payload["contexts"][0]["rent"]["mean_rent_per_ping"] = 3000.0
+    site_payload["contexts"][0]["demand"]["total_population"] = 4000.0
+
+    cell_str = copy.deepcopy(sample_cell_profile_payload)
+    cell_str["cells"][0]["rent"]["mean_rent_per_ping"] = "2500.0"
+    cell_str["cells"][0]["demographics"]["total_population"] = "5000"
+    assert _raw_schema_errors("emgi.market-cell-profile.v1", cell_str) == []
+
+    cmp_transport = InMemoryDataPlatformTransport()
+    cmp_transport.store_document("emgi.site-market-context.v1", "smc-3000", site_payload)
+    cmp_transport.store_document("emgi.market-cell-profile.v1", "mcp-str", cell_str)
+    cmp_service = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=cmp_transport, enforce_auth=True),
+        enforce_auth=True,
+    )
+    cmp_res = cmp_service.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-taipei-001"],
+            cell_ids=["8928308280fffff"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert cmp_res.best_in_class["rent"] == "8928308280fffff"
+    assert cmp_res.best_in_class["demand"] == "8928308280fffff"
+
+    # 2. Bridge selects the requested observation instead of blindly taking index 0.
+    other_obs = copy.deepcopy(sample_property_observation_payload["listing_observations"][0])
+    other_obs["listing_obs_id"] = "list-obs-002"
+    other_obs["monthly_rent"] = 88000
+
+    multi_obs_prop = copy.deepcopy(sample_property_observation_payload)
+    multi_obs_prop["listing_observations"].insert(0, other_obs)
+    assert _raw_schema_errors("emgi.property-observation.v1", multi_obs_prop) == []
+
+    bridge_transport = InMemoryDataPlatformTransport()
+    bridge_transport.store_document("emgi.property-observation.v1", "prop-multi-obs", multi_obs_prop)
+    bridge_facade = MarketDataFacade(transport=bridge_transport, enforce_auth=True)
+    obs = bridge_facade.get_listing_observation(
+        "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    assert obs.monthly_rent == 65000
+
+    bridge = AssistedListingPlatformBridge(facade=bridge_facade)
+    enrichment = bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001",
+        tenant_id="tenant-alpha",
+        principal=site_reviewer_principal,
+    )
+    assert enrichment is not None
+    assert enrichment.listing_obs_id == "list-obs-001"
+    assert enrichment.listing_observation.monthly_rent == 65000
+
+    assert (
+        bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-missing",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        is None
+    )
+
+
+def test_listing_ambiguous_target_explicit_criteria_inner_identity_and_required_strings(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+):
+    """Listing target matching must reject ambiguity, enforce all criteria, and validate inner identities."""
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    # 1. Ambiguous match across listing_obs_id / source_listing_id fails in either order.
+    obs1 = copy.deepcopy(sample_property_observation_payload["listing_observations"][0])
+    obs1["source_listing_id"] = "src-1"
+    obs2 = copy.deepcopy(obs1)
+    obs2["listing_obs_id"] = "list-obs-002"
+    obs2["source_listing_id"] = "list-obs-001"
+    obs2["monthly_rent"] = 88000
+
+    for ordered in ([obs2, obs1], [obs1, obs2]):
+        ambig_payload = copy.deepcopy(sample_property_observation_payload)
+        ambig_payload["listing_observations"] = ordered
+        assert _raw_schema_errors("emgi.property-observation.v1", ambig_payload) == []
+
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.property-observation.v1", "prop-ambig", ambig_payload)
+        engine = AuthorizationEngine()
+        client_inst = DataPlatformClient(transport=transport)
+        facade_inst = MarketDataFacade(client=client_inst, auth_engine=engine, enforce_auth=True)
+        bridge = AssistedListingPlatformBridge(facade=facade_inst)
+
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_inst.get_listing_observation("list-obs-001", tenant_id="tenant-alpha")
+        assert "listing_observations:ambiguous_target" in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_inst.get_listing_observation(
+                "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+            )
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+        with pytest.raises(MarketDataValidationError):
+            bridge.reconcile_observation_for_listing(
+                listing_id="list-obs-001",
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+
+        # Positive disambiguation when explicit source_listing_id narrows to obs1.
+        disambig_engine = AuthorizationEngine()
+        disambig_facade = MarketDataFacade(
+            client=client_inst, auth_engine=disambig_engine, enforce_auth=True
+        )
+        disambig_bridge = AssistedListingPlatformBridge(facade=disambig_facade)
+        enrichment = disambig_bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            source_listing_id="src-1",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        assert enrichment is not None
+        assert enrichment.listing_obs_id == "list-obs-001"
+        assert enrichment.listing_observation.monthly_rent == 65000
+
+    # 2. Single observation with listing_id + mismatched source_listing_id must return None (1 read, not 2 allows).
+    single_payload = copy.deepcopy(sample_property_observation_payload)
+    single_payload["listing_observations"][0]["source_listing_id"] = "src-1"
+    single_transport = InMemoryDataPlatformTransport()
+    single_transport.store_document("emgi.property-observation.v1", "prop-single", single_payload)
+    single_engine = AuthorizationEngine()
+    single_facade = MarketDataFacade(
+        transport=single_transport, auth_engine=single_engine, enforce_auth=True
+    )
+    single_bridge = AssistedListingPlatformBridge(facade=single_facade)
+    assert (
+        single_bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001",
+            source_listing_id="src-2",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        is None
+    )
+    assert len([ev for ev in single_engine.audit_log.list_events() if ev.outcome == "allow"]) == 1
+
+    # 3. History transition inner identity mismatch (002 / prop-other) rejected across client/facade/bridge.
+    bad_tr_payload = copy.deepcopy(sample_property_observation_payload)
+    bad_tr_payload["status_histories"] = [
+        {
+            "listing_obs_id": "list-obs-001",
+            "property_id": "prop-tw-001",
+            "current_status": "ACTIVE",
+            "days_on_market": 13.0,
+            "first_seen_at": "2026-08-01T00:00:00Z",
+            "last_seen_at": "2026-08-14T00:00:00Z",
+            "transitions": [
+                {
+                    "listing_obs_id": "list-obs-002",
+                    "property_id": "prop-other",
+                    "transition_id": "tr-002",
+                    "transition_time": "2026-08-14T00:00:00Z",
+                    "from_status": "ACTIVE",
+                    "to_status": "PRICE_CHANGED",
+                    "price_after": 88000,
+                }
+            ],
+        }
+    ]
+    bad_channel_payload = copy.deepcopy(sample_property_observation_payload)
+    bad_channel_payload["listing_observations"][0]["channel"] = ""
+    bad_prop_id_payload = copy.deepcopy(sample_property_observation_payload)
+    bad_prop_id_payload["listing_observations"][0]["property_id"] = ""
+
+    for bad_payload, expected_violation in (
+        (bad_tr_payload, "status_histories.transitions.listing_obs_id:mismatch"),
+        (bad_tr_payload, "status_histories.transitions.property_id:mismatch"),
+        (bad_channel_payload, "listing_observations.channel:minLength"),
+        (bad_prop_id_payload, "listing_observations.property_id:minLength"),
+    ):
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.property-observation.v1", "prop-bad", bad_payload)
+        eng = AuthorizationEngine()
+        c = DataPlatformClient(transport=t)
+        f = MarketDataFacade(client=c, auth_engine=eng, enforce_auth=True)
+        b = AssistedListingPlatformBridge(facade=f)
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            c.get_listing_observation("list-obs-001", tenant_id="tenant-alpha")
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            f.get_listing_observation(
+                "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+            )
+        with pytest.raises(MarketDataValidationError):
+            b.reconcile_observation_for_listing(
+                listing_id="list-obs-001",
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+        assert not [ev for ev in eng.audit_log.list_events() if ev.outcome == "allow"]
+
+
+def test_foundation_booleans_complete_zero_vs_empty_and_time_contract_causality(
+    sample_store_coverage_payload,
+    sample_store_performance_payload,
+    sample_operational_start_payload,
+    data_owner_principal,
+):
+    """Enforce JSON boolean types, explicit-zero vs empty semantics, and TimeContract causality."""
+    from modules.heatzone.application.absorption_inputs import (
+        assemble_absorbing_store_observations,
+    )
+    from shared.governance import default_heatzone_absorption_policy
+
+    policy = default_heatzone_absorption_policy("tenant-alpha")
+
+    op_obs = _read_foundation(
+        "oday.operational-start-observation.v1",
+        copy.deepcopy(sample_operational_start_payload),
+        data_owner_principal,
+    )[1]()
+
+    # 1. String "false" for is_complete or is_valid_zero must fail closed before downstream adoption.
+    str_complete = copy.deepcopy(sample_store_performance_payload)
+    str_complete["is_complete"] = "false"
+
+    str_valid_zero = copy.deepcopy(sample_store_performance_payload)
+    str_valid_zero["coverage_state"] = "empty"
+    str_valid_zero["transaction_count"] = 0
+    str_valid_zero["gross_amount"] = 0
+    str_valid_zero["paid_amount"] = None
+    str_valid_zero["is_valid_zero"] = "false"
+
+    # 2. Explicit zero count on "complete" contradicts schema definition; must fail closed.
+    complete_zero_tx = copy.deepcopy(sample_store_performance_payload)
+    complete_zero_tx["transaction_count"] = 0
+
+    complete_zero_cov = copy.deepcopy(sample_store_coverage_payload)
+    complete_zero_cov["coverage"]["observed_count"] = 0
+
+    # 3. Causality & TimeContract conditional requirements.
+    early_kao_perf = copy.deepcopy(sample_store_performance_payload)
+    early_kao_perf["time_contract"]["knowledge_as_of"] = "2026-08-13T00:00:00+08:00"
+
+    incomplete_prod_feature_perf = copy.deepcopy(sample_store_performance_payload)
+    incomplete_prod_feature_perf["time_contract"] = {
+        "contract_version": "emgi.time-contract.v4.1",
+        "materialization_environment": "production",
+        "materialization_kind": "feature",
+    }
+
+    for contract_id, payload, expected_violation in (
+        ("oday.store-daily-performance.v1", str_complete, "is_complete:type"),
+        ("oday.store-daily-performance.v1", str_valid_zero, "is_valid_zero:type"),
+        (
+            "oday.store-daily-performance.v1",
+            complete_zero_tx,
+            "transaction_count:contradicts_complete_state",
+        ),
+        (
+            "oday.store-coverage.v1",
+            complete_zero_cov,
+            "coverage.observed_count:contradicts_complete_state",
+        ),
+        (
+            "oday.store-daily-performance.v1",
+            early_kao_perf,
+            "time_contract.knowledge_as_of:before_window_start",
+        ),
+        (
+            "oday.store-daily-performance.v1",
+            incomplete_prod_feature_perf,
+            "time_contract.build_at:required_for_production",
+        ),
+        (
+            "oday.store-daily-performance.v1",
+            incomplete_prod_feature_perf,
+            "time_contract.available_at:required_for_feature",
+        ),
+    ):
+        engine = AuthorizationEngine()
+        client_read, facade_read = _read_foundation(
+            contract_id, payload, data_owner_principal, auth_engine=engine
+        )
+        with pytest.raises(DataPlatformValidationError) as c_exc:
+            client_read()
+        assert expected_violation in c_exc.value.details["integrity_violations"]
+        with pytest.raises(MarketDataValidationError):
+            facade_read()
+        assert not [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"]
+
+    # Positive 1: legitimate empty valid-zero passes facade and yields 0.0 revenue downstream.
+    valid_empty_zero = copy.deepcopy(sample_store_performance_payload)
+    valid_empty_zero["coverage_state"] = "empty"
+    valid_empty_zero["is_complete"] = True
+    valid_empty_zero["transaction_count"] = 0
+    valid_empty_zero["gross_amount"] = 0
+    valid_empty_zero["paid_amount"] = None
+    valid_empty_zero["is_valid_zero"] = True
+
+    empty_engine = AuthorizationEngine()
+    _, empty_facade_read = _read_foundation(
+        "oday.store-daily-performance.v1",
+        valid_empty_zero,
+        data_owner_principal,
+        auth_engine=empty_engine,
+    )
+    empty_perf = empty_facade_read()
+    assert [ev.outcome for ev in empty_engine.audit_log.list_events()] == ["allow"]
+    assembled_empty = assemble_absorbing_store_observations([empty_perf], [op_obs], policy=policy)
+    assert len(assembled_empty) == 1
+    assert assembled_empty[0].actual_revenue == 0.0
+
+    # Positive 2: complete production+feature TimeContract with all required timestamps passes and is adopted.
+    full_prod_feature = copy.deepcopy(sample_store_performance_payload)
+    full_prod_feature["time_contract"] = {
+        "contract_version": "emgi.time-contract.v4.1",
+        "materialization_environment": "production",
+        "materialization_kind": "feature",
+        "knowledge_as_of": "2026-08-14T23:59:59+08:00",
+        "build_at": "2026-08-14T23:59:59+08:00",
+        "available_at": "2026-08-14T23:59:59+08:00",
+        "prediction_origin_time": "2026-08-15T00:00:00+08:00",
+    }
+    full_engine = AuthorizationEngine()
+    _, full_facade_read = _read_foundation(
+        "oday.store-daily-performance.v1",
+        full_prod_feature,
+        data_owner_principal,
+        auth_engine=full_engine,
+    )
+    full_perf = full_facade_read()
+    assert [ev.outcome for ev in full_engine.audit_log.list_events()] == ["allow"]
+    assembled_full = assemble_absorbing_store_observations([full_perf], [op_obs], policy=policy)
+    assert len(assembled_full) == 1
+    assert assembled_full[0].actual_revenue == 50000.0
+
+
+def test_compare_candidates_excludes_whitespace_padded_stale_domain_and_preserves_display(
+    sample_site_context_payload,
+    expansion_principal,
+):
+    """Unified domain key normalization must disqualify whitespace-padded stale keys from ranking."""
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    site1 = copy.deepcopy(sample_site_context_payload)
+    site1["contexts"][0]["mobility"]["activity_population"] = 15000
+    site1["contexts"][0]["coverage"]["domain_freshness"] = {" TRANSPORT ": "stale"}
+
+    site2 = copy.deepcopy(sample_site_context_payload)
+    site2["document_id"] = "smc-doc-test-002"
+    site2["contexts"][0]["context_id"] = "smc-ctx-002"
+    site2["contexts"][0]["identity"]["site_id"] = "site-taipei-002"
+    site2["contexts"][0]["mobility"]["activity_population"] = 10000
+    site2["contexts"][0]["coverage"]["domain_freshness"] = {"TRANSPORT": "fresh"}
+
+    assert _raw_schema_errors("emgi.site-market-context.v1", site1) == []
+    assert _raw_schema_errors("emgi.site-market-context.v1", site2) == []
+
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.site-market-context.v1", "smc-doc-test-001", site1)
+    transport.store_document("emgi.site-market-context.v1", "smc-doc-test-002", site2)
+
+    svc = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=transport, enforce_auth=True),
+        enforce_auth=True,
+    )
+    res = svc.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-taipei-001", "site-taipei-002"],
+            cell_ids=[],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert res.best_in_class["mobility"] == "site-taipei-002"
+    assert "site-taipei-001" in res.domain_comparisons["mobility"].missing_candidate_ids
+    by_site = {cand.site_id: cand for cand in res.candidates}
+    assert by_site["site-taipei-001"].activity_population == 15000

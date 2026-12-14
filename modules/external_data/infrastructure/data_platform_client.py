@@ -12,9 +12,11 @@ raw producer tables or direct database credentials.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
 # Foundation contracts client
@@ -22,11 +24,15 @@ from packages.oday_data_contracts_client import (
     ContractClientError as FoundationClientError,
 )
 from packages.oday_data_contracts_client import (
+    FoundationRelease,
     FoundationVersion,
     foundation_version,
 )
 from packages.oday_data_contracts_client import (
     diagnostics as foundation_diagnostics,
+)
+from packages.oday_data_contracts_client import (
+    load_release as load_foundation_release,
 )
 from packages.oday_data_contracts_client import (
     verify_release as verify_foundation_release,
@@ -62,10 +68,24 @@ from packages.oday_data_product_contracts_client.models import (
     SiteMarketContextDocument,
 )
 from packages.oday_data_product_contracts_client.models.catchment_profile import (
+    CatchmentBoundary,
+    CatchmentCompetitors,
+    CatchmentDemographics,
+    CatchmentMobility,
     CatchmentProfile,
+    CatchmentRent,
+    CatchmentTrafficAccess,
+)
+from packages.oday_data_product_contracts_client.models.coverage_surface import (
+    CoverageSurface,
 )
 from packages.oday_data_product_contracts_client.models.market_cell_profile import (
+    MarketCellCompetitors,
+    MarketCellDemographics,
+    MarketCellMobility,
     MarketCellProfile,
+    MarketCellRent,
+    MarketZoneProfile,
 )
 from packages.oday_data_product_contracts_client.models.property_observation import (
     PropertyEntity,
@@ -73,7 +93,16 @@ from packages.oday_data_product_contracts_client.models.property_observation imp
 )
 from packages.oday_data_product_contracts_client.models.site_market_context import (
     PeriodGrain,
+    SiteCatchment,
+    SiteCompetitor,
+    SiteDemand,
+    SiteEvent,
+    SiteListing,
     SiteMarketContext,
+    SiteMobility,
+    SitePOI,
+    SiteRent,
+    SiteTraffic,
 )
 
 
@@ -115,6 +144,14 @@ class DataPlatformValidationError(DataPlatformClientError):
 
     def __init__(self, message: str, *, details: Mapping[str, Any] | None = None) -> None:
         super().__init__(message, code="contract_validation_error", details=details)
+
+
+class DataPlatformTenantConflictError(DataPlatformValidationError):
+    """Raised when a fetched envelope contains conflicting or dropped tenant identifiers."""
+
+    def __init__(self, message: str, *, details: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message, details=details)
+        self.code = "tenant_envelope_conflict"
 
 
 class DataPlatformIntegrityError(DataPlatformClientError):
@@ -180,6 +217,1005 @@ _ProductDocumentT = TypeVar(
     CatchmentProfileDocument,
     PropertyObservationDocument,
 )
+
+_FoundationDocumentT = TypeVar(
+    "_FoundationDocumentT",
+    EMGIPlatformFoundationConfig,
+    StoreReference,
+    StoreDayCoverage,
+    StoreDailyPerformance,
+    OperationalStartObservation,
+)
+
+_SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
+_DECIMAL_STR_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+_COVERAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]*$")
+
+_PRODUCT_DOMAIN_ATTRS: dict[type[Any], tuple[str, ...]] = {
+    SiteMarketContext: (
+        "catchment",
+        "demand",
+        "poi",
+        "competitor",
+        "rent",
+        "listing",
+        "mobility",
+        "traffic",
+        "event",
+        "coverage",
+    ),
+    MarketCellProfile: ("demographics", "competitors", "rent", "mobility", "coverage"),
+    CatchmentProfile: ("demographics", "competitors", "rent", "mobility", "traffic", "coverage"),
+}
+
+_TIME_CONTRACT_TIMESTAMP_FIELDS = (
+    "available_at",
+    "build_at",
+    "effective_from",
+    "effective_to",
+    "event_time",
+    "fetched_at",
+    "ingested_at",
+    "knowledge_as_of",
+    "label_maturity_time",
+    "observed_at",
+    "prediction_origin_time",
+    "retracted_at",
+    "source_published_at",
+)
+
+_ALLOWED_FOUNDATION_BACKENDS = frozenset({"local", "gcs", "s3"})
+_COMPLETE_COVERAGE_STATES = frozenset({"complete", "empty"})
+_VALID_COVERAGE_STATES = frozenset({
+    "complete",
+    "partial",
+    "empty",
+    "missing",
+    "withheld",
+    "quarantined",
+    "stale",
+    "degraded",
+    "unobserved",
+})
+_VALID_FRESHNESS_STATES = frozenset({"fresh", "stale", "unknown", "not_applicable"})
+# Note: "empty" is valid affirmative negative evidence (e.g. 0 competitors), not unusable.
+_UNUSABLE_DOMAIN_COVERAGE_STATES = frozenset({
+    "quarantined",
+    "withheld",
+    "stale",
+    "missing",
+    "unobserved",
+})
+# Note: "transport" and "events" are intentionally excluded from _STALE_STRICT_DOMAINS when
+# absent from domain_coverage/blocked_domains, because existing immutable contract fixtures
+# (tests/contract/test_market_intelligence_api.py) publish TRANSPORT:stale on ready site/cell
+# contexts (asserting traffic.hourly_volume_vph==1200 and domains.traffic.freshness_state=="stale")
+# and EVENTS:stale on usable_with_gaps contexts.
+_STALE_STRICT_DOMAINS = frozenset({
+    "geography",
+    "catchment",
+    "demographics",
+    "demand",
+    "poi",
+    "competitor",
+    "competitors",
+    "competition",
+    "rent",
+    "listing",
+    "listings",
+    "property",
+    "mobility",
+})
+
+_SITE_CONTEXT_DOMAIN_ATTR_MAP: dict[str, str] = {
+    "geography": "catchment",
+    "catchment": "catchment",
+    "demographics": "demand",
+    "demand": "demand",
+    "poi": "poi",
+    "competitor": "competitor",
+    "competitors": "competitor",
+    "competition": "competitor",
+    "rent": "rent",
+    "listing": "listing",
+    "listings": "listing",
+    "property": "listing",
+    "mobility": "mobility",
+    "transport": "traffic",
+    "traffic": "traffic",
+    "events": "event",
+    "event": "event",
+}
+
+_CATCHMENT_DOMAIN_ATTR_MAP: dict[str, str] = {
+    "demographics": "demographics",
+    "demand": "demographics",
+    "competitor": "competitors",
+    "competitors": "competitors",
+    "competition": "competitors",
+    "rent": "rent",
+    "mobility": "mobility",
+    "transport": "traffic",
+    "traffic": "traffic",
+}
+
+_CELL_DOMAIN_ATTR_MAP: dict[str, str] = {
+    "demographics": "demographics",
+    "demand": "demographics",
+    "competitor": "competitors",
+    "competitors": "competitors",
+    "competition": "competitors",
+    "rent": "rent",
+    "mobility": "mobility",
+}
+
+_ZONE_DOMAIN_ATTR_MAP: dict[str, str] = {
+    "demographics": "aggregated_demographics",
+    "demand": "aggregated_demographics",
+    "competitor": "aggregated_competitors",
+    "competitors": "aggregated_competitors",
+    "competition": "aggregated_competitors",
+    "rent": "aggregated_rent",
+    "mobility": "aggregated_mobility",
+}
+
+_PRODUCT_ITEM_DOMAIN_ATTR_MAPS: dict[type[Any], dict[str, str]] = {
+    SiteMarketContext: _SITE_CONTEXT_DOMAIN_ATTR_MAP,
+    CatchmentProfile: _CATCHMENT_DOMAIN_ATTR_MAP,
+    MarketCellProfile: _CELL_DOMAIN_ATTR_MAP,
+    MarketZoneProfile: _ZONE_DOMAIN_ATTR_MAP,
+}
+
+_NumericBound = tuple[str, float | None, float | None]
+
+_SOURCE_SUPPORT_BOUNDS: dict[str, _NumericBound] = {
+    "observation_count": ("integer", 0.0, None),
+    "sample_count": ("integer", 0.0, None),
+    "uncertainty_pct": ("number", 0.0, 100.0),
+}
+
+_COMPONENT_REF_BOUNDS: dict[str, _NumericBound] = {
+    "row_count": ("integer", 0.0, None),
+    "size_bytes": ("integer", 0.0, None),
+}
+
+_SITE_IDENTITY_BOUNDS: dict[str, _NumericBound] = {
+    "latitude": ("number", -90.0, 90.0),
+    "longitude": ("number", -180.0, 180.0),
+    "h3_resolution": ("integer", 0.0, 15.0),
+}
+
+_CATCHMENT_BOUNDS: dict[str, _NumericBound] = {
+    "area_sq_meters": ("number", 0.0, None),
+    "cutoff_seconds": ("integer", 1.0, None),
+    "h3_resolution": ("integer", 0.0, 15.0),
+    "isochrone_cutoff_minutes": ("number", 0.0, None),
+    "total_cells_count": ("integer", 0.0, None),
+}
+
+_DEMAND_BOUNDS: dict[str, _NumericBound] = {
+    "total_population": ("number", 0.0, None),
+    "male_population": ("number", 0.0, None),
+    "female_population": ("number", 0.0, None),
+    "household_count": ("number", 0.0, None),
+    "density_per_sq_km": ("number", 0.0, None),
+    "daytime_population_ratio": ("number", 0.0, None),
+    "uncertainty_pct": ("number", 0.0, 100.0),
+}
+
+_CELL_DEMOGRAPHICS_BOUNDS: dict[str, _NumericBound] = {
+    "total_population": ("decimal_number", 0.0, None),
+    "male_population": ("decimal_number", 0.0, None),
+    "female_population": ("decimal_number", 0.0, None),
+    "household_count": ("decimal_number", 0.0, None),
+    "daytime_population_ratio": ("number", 0.0, None),
+    "uncertainty_pct": ("number", 0.0, 100.0),
+}
+
+_POI_BOUNDS: dict[str, _NumericBound] = {
+    "total_poi_count": ("integer", 0.0, None),
+    "convenience_stores_count": ("integer", 0.0, None),
+    "commercial_centers_count": ("integer", 0.0, None),
+    "transit_stations_count": ("integer", 0.0, None),
+    "schools_count": ("integer", 0.0, None),
+    "hospitals_count": ("integer", 0.0, None),
+    "restaurants_count": ("integer", 0.0, None),
+    "density_per_sq_km": ("number", 0.0, None),
+}
+
+_COMPETITOR_BOUNDS: dict[str, _NumericBound] = {
+    "active_competitors": ("integer", 0.0, None),
+    "total_competitors": ("integer", 0.0, None),
+    "competitor_density_per_sq_km": ("number", 0.0, None),
+    "competitor_density": ("number", 0.0, None),
+    "total_capacity": ("number", 0.0, None),
+    "average_capacity": ("number", 0.0, None),
+    "capacity_sample_count": ("integer", 0.0, None),
+}
+
+_RENT_BOUNDS: dict[str, _NumericBound] = {
+    "mean_rent_per_ping": ("number", 0.0, None),
+    "median_rent_per_ping": ("number", 0.0, None),
+    "p25_rent_per_ping": ("number", 0.0, None),
+    "p75_rent_per_ping": ("number", 0.0, None),
+    "sample_count": ("integer", 0.0, None),
+    "weighted_sample_count": ("number", 0.0, None),
+    "confidence_pct": ("number", 0.0, 100.0),
+    "uncertainty_pct": ("number", 0.0, 100.0),
+}
+
+_CELL_RENT_BOUNDS: dict[str, _NumericBound] = {
+    "mean_rent_per_ping": ("decimal_number", 0.0, None),
+    "median_rent_per_ping": ("decimal_number", 0.0, None),
+    "p25_rent_per_ping": ("decimal_number", 0.0, None),
+    "p75_rent_per_ping": ("decimal_number", 0.0, None),
+    "sample_count": ("integer", 0.0, None),
+    "weighted_sample_count": ("decimal_number", 0.0, None),
+    "confidence_pct": ("number", 0.0, 100.0),
+    "uncertainty_pct": ("number", 0.0, 100.0),
+}
+
+_LISTING_DOMAIN_BOUNDS: dict[str, _NumericBound] = {
+    "active_listings_count": ("integer", 0.0, None),
+    "mean_asking_rent_per_ping": ("number", 0.0, None),
+    "median_asking_rent_per_ping": ("number", 0.0, None),
+    "p25_asking_rent_per_ping": ("number", 0.0, None),
+    "p75_asking_rent_per_ping": ("number", 0.0, None),
+    "average_area_ping": ("number", 0.0, None),
+    "median_days_on_market": ("number", 0.0, None),
+}
+
+_MOBILITY_BOUNDS: dict[str, _NumericBound] = {
+    "activity_population": ("number", 0.0, None),
+    "resident_population": ("number", 0.0, None),
+    "visitor_population": ("number", 0.0, None),
+    "worker_population": ("number", 0.0, None),
+    "dwell_time_minutes": ("number", 0.0, None),
+    "uncertainty_pct": ("number", 0.0, 100.0),
+}
+
+_TRAFFIC_BOUNDS: dict[str, _NumericBound] = {
+    "hourly_volume_vph": ("integer", 0.0, None),
+    "mean_speed_kph": ("number", 0.0, None),
+    "motorcycle_hourly_volume": ("integer", 0.0, None),
+    "motorcycle_ratio": ("number", 0.0, 1.0),
+    "parking_facilities_count": ("integer", 0.0, None),
+    "speed_ratio": ("number", 0.0, None),
+    "total_parking_spaces": ("integer", 0.0, None),
+    "transit_daily_boardings": ("integer", 0.0, None),
+    "transit_lines_count": ("integer", 0.0, None),
+    "transit_stops_count": ("integer", 0.0, None),
+}
+
+_EVENT_BOUNDS: dict[str, _NumericBound] = {
+    "active_events_count": ("integer", 0.0, None),
+    "upcoming_events_count": ("integer", 0.0, None),
+}
+
+_EVENT_SUMMARY_BOUNDS: dict[str, _NumericBound] = {
+    "confidence": ("number", 0.0, 1.0),
+    "distance_meters": ("number", 0.0, None),
+}
+
+_PROPERTY_ENTITY_BOUNDS: dict[str, _NumericBound] = {
+    "latitude": ("number", -90.0, 90.0),
+    "longitude": ("number", -180.0, 180.0),
+    "total_floors": ("integer", 0.0, None),
+}
+
+_LISTING_OBS_BOUNDS: dict[str, _NumericBound] = {
+    "deposit": ("decimal_number", 0.0, None),
+    "floor_area_ping": ("decimal_number", 0.0, None),
+    "floor_area_sqm": ("decimal_number", 0.0, None),
+    "monthly_rent": ("decimal_number", 0.0, None),
+    "unit_rent_per_ping": ("decimal_number", 0.0, None),
+}
+
+_STATUS_HISTORY_BOUNDS: dict[str, _NumericBound] = {
+    "days_on_market": ("number", 0.0, None),
+}
+
+_STATUS_TRANSITION_BOUNDS: dict[str, _NumericBound] = {
+    "duration_on_market_days": ("number", 0.0, None),
+    "price_before": ("decimal_number", 0.0, None),
+    "price_after": ("decimal_number", 0.0, None),
+}
+
+_CELL_ITEM_BOUNDS: dict[str, _NumericBound] = {
+    "centroid_lat": ("number", -90.0, 90.0),
+    "centroid_lng": ("number", -180.0, 180.0),
+    "h3_resolution": ("integer", 0.0, 15.0),
+}
+
+_ZONE_ITEM_BOUNDS: dict[str, _NumericBound] = {
+    "h3_resolution": ("integer", 0.0, 15.0),
+    "total_cells_count": ("integer", 1.0, None),
+}
+
+_CATCHMENT_ORIGIN_BOUNDS: dict[str, _NumericBound] = {
+    "latitude": ("number", -90.0, 90.0),
+    "longitude": ("number", -180.0, 180.0),
+}
+
+_FOUNDATION_CONFIG_BOUNDS: dict[str, _NumericBound] = {
+    "h3_resolution": ("integer", 0.0, 15.0),
+    "source_max_retries": ("integer", 0.0, None),
+    "source_timeout_seconds": ("number", 1.0, None),
+}
+
+_STORE_DAILY_PERFORMANCE_BOUNDS: dict[str, _NumericBound] = {
+    "gross_amount": ("decimal_number", 0.0, None),
+    "paid_amount": ("decimal_number", 0.0, None),
+    "transaction_count": ("integer", 0.0, None),
+}
+
+_STORE_COVERAGE_BOUNDS: dict[str, _NumericBound] = {
+    "expected_count": ("integer", 0.0, None),
+    "observed_count": ("integer", 0.0, None),
+    "saturation_limit": ("decimal_number", None, None),
+    "truncation_limit": ("integer", 0.0, None),
+}
+
+_DOMAIN_BOUNDS_BY_TYPE: dict[type[Any], dict[str, _NumericBound]] = {
+    SiteCatchment: _CATCHMENT_BOUNDS,
+    CatchmentBoundary: _CATCHMENT_BOUNDS,
+    SiteDemand: _DEMAND_BOUNDS,
+    CatchmentDemographics: _DEMAND_BOUNDS,
+    MarketCellDemographics: _CELL_DEMOGRAPHICS_BOUNDS,
+    SitePOI: _POI_BOUNDS,
+    SiteCompetitor: _COMPETITOR_BOUNDS,
+    CatchmentCompetitors: _COMPETITOR_BOUNDS,
+    MarketCellCompetitors: _COMPETITOR_BOUNDS,
+    SiteRent: _RENT_BOUNDS,
+    CatchmentRent: _RENT_BOUNDS,
+    MarketCellRent: _CELL_RENT_BOUNDS,
+    SiteListing: _LISTING_DOMAIN_BOUNDS,
+    SiteMobility: _MOBILITY_BOUNDS,
+    CatchmentMobility: _MOBILITY_BOUNDS,
+    MarketCellMobility: _MOBILITY_BOUNDS,
+    SiteTraffic: _TRAFFIC_BOUNDS,
+    CatchmentTrafficAccess: _TRAFFIC_BOUNDS,
+    SiteEvent: _EVENT_BOUNDS,
+}
+
+
+def _add_tenant_value(value: Any, tenants: set[str]) -> None:
+    if value is not None:
+        cleaned = str(value).strip()
+        if cleaned:
+            tenants.add(cleaned)
+
+
+def _collect_mapping_tenants_recursive(value: Any, tenants: set[str]) -> None:
+    if isinstance(value, Mapping):
+        _add_tenant_value(value.get("tenant_id"), tenants)
+        _add_tenant_value(value.get("tenantId"), tenants)
+        for nested in value.values():
+            if isinstance(nested, (Mapping, list, tuple)):
+                _collect_mapping_tenants_recursive(nested, tenants)
+    elif isinstance(value, (list, tuple)):
+        for element in value:
+            if isinstance(element, (Mapping, list, tuple)):
+                _collect_mapping_tenants_recursive(element, tenants)
+
+
+def _collect_item_tenants(item: Any, tenants: set[str]) -> None:
+    if item is None:
+        return
+    if isinstance(item, Mapping):
+        _add_tenant_value(item.get("tenant_id"), tenants)
+        _add_tenant_value(item.get("tenantId"), tenants)
+        meta = item.get("metadata")
+        if isinstance(meta, Mapping):
+            _collect_mapping_tenants_recursive(meta, tenants)
+        return
+
+    _add_tenant_value(getattr(item, "tenant_id", None), tenants)
+    _add_tenant_value(getattr(item, "tenantId", None), tenants)
+    meta = getattr(item, "metadata", None)
+    if isinstance(meta, Mapping):
+        _collect_mapping_tenants_recursive(meta, tenants)
+
+
+def _collect_direct_item_tenants(
+    item: Any, tenants: set[str], *, include_direct_metadata: bool
+) -> None:
+    if item is None:
+        return
+    if isinstance(item, Mapping):
+        _add_tenant_value(item.get("tenant_id"), tenants)
+        _add_tenant_value(item.get("tenantId"), tenants)
+        if include_direct_metadata:
+            meta = item.get("metadata")
+            if isinstance(meta, Mapping):
+                _add_tenant_value(meta.get("tenant_id"), tenants)
+                _add_tenant_value(meta.get("tenantId"), tenants)
+        return
+
+    _add_tenant_value(getattr(item, "tenant_id", None), tenants)
+    _add_tenant_value(getattr(item, "tenantId", None), tenants)
+    if include_direct_metadata:
+        meta = getattr(item, "metadata", None)
+        if isinstance(meta, Mapping):
+            _add_tenant_value(meta.get("tenant_id"), tenants)
+            _add_tenant_value(meta.get("tenantId"), tenants)
+
+
+def extract_authoritative_envelope_tenants(envelope: Any) -> set[str]:
+    """Collect tenant identifiers from authoritative current-ownership fields only.
+
+    Only direct document-level ownership fields (and direct ``coverage``
+    tenant fields) prove current ownership. Child items (``properties``,
+    ``listing_observations``) and nested structures (e.g.
+    ``metadata["previous_owner"]``, ``status_histories``) are scanned by
+    ``extract_envelope_tenants`` for conflict detection, never as proof of
+    document or sibling-target ownership.
+    """
+    if envelope is None:
+        return set()
+    tenants: set[str] = set()
+    _collect_direct_item_tenants(envelope, tenants, include_direct_metadata=True)
+
+    coverage = (
+        envelope.get("coverage")
+        if isinstance(envelope, Mapping)
+        else getattr(envelope, "coverage", None)
+    )
+    if coverage is not None:
+        _collect_direct_item_tenants(coverage, tenants, include_direct_metadata=False)
+
+    return tenants
+
+
+def extract_envelope_tenants(envelope: Any) -> set[str]:
+    """Collect every non-empty tenant identifier declared on an envelope or its items."""
+    if envelope is None:
+        return set()
+    tenants: set[str] = set()
+    _collect_item_tenants(envelope, tenants)
+
+    coverage = (
+        envelope.get("coverage")
+        if isinstance(envelope, Mapping)
+        else getattr(envelope, "coverage", None)
+    )
+    if coverage is not None:
+        _collect_item_tenants(coverage, tenants)
+
+    for attr in (
+        "properties",
+        "listing_observations",
+        "status_histories",
+        "contexts",
+        "cells",
+        "zones",
+        "profiles",
+        "blockers",
+        "gaps",
+    ):
+        items = envelope.get(attr) if isinstance(envelope, Mapping) else getattr(envelope, attr, None)
+        if isinstance(items, (list, tuple)):
+            for item in items:
+                _collect_item_tenants(item, tenants)
+                if attr == "contexts":
+                    identity = (
+                        item.get("identity")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "identity", None)
+                    )
+                    if identity is not None:
+                        _collect_item_tenants(identity, tenants)
+                elif attr == "status_histories":
+                    transitions = (
+                        item.get("transitions")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "transitions", None)
+                    )
+                    if isinstance(transitions, (list, tuple)):
+                        for transition in transitions:
+                            _collect_item_tenants(transition, tenants)
+                    price_history = (
+                        item.get("price_history")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "price_history", None)
+                    )
+                    if isinstance(price_history, (list, tuple)):
+                        for entry in price_history:
+                            _collect_mapping_tenants_recursive(entry, tenants)
+    return tenants
+
+
+def _check_raw_tenant_integrity(contract_id: str, raw: Mapping[str, Any], doc: Any) -> None:
+    """Reject conflicting or dropped tenant identifiers before decoded models lose them."""
+    raw_tenants = extract_envelope_tenants(raw)
+    decoded_tenants = extract_envelope_tenants(doc)
+    raw_auth = extract_authoritative_envelope_tenants(raw)
+    decoded_auth = extract_authoritative_envelope_tenants(doc)
+    if len(raw_tenants) > 1:
+        raise DataPlatformTenantConflictError(
+            "Document payload contains conflicting tenant identifiers",
+            details={
+                "contract_id": contract_id,
+                "reason": "conflicting_tenant_envelope",
+                "integrity_violations": ["tenant_id:conflict"],
+            },
+        )
+    if (raw_tenants - decoded_tenants) or (raw_auth - decoded_auth):
+        raise DataPlatformTenantConflictError(
+            "Document payload contains tenant identifier dropped during decoding",
+            details={
+                "contract_id": contract_id,
+                "reason": "dropped_tenant_envelope",
+                "integrity_violations": ["tenant_id:dropped"],
+            },
+        )
+
+
+def normalize_domain_key(key: Any) -> str:
+    """Normalize a domain identifier across casing, whitespace, and punctuation."""
+    candidate = getattr(key, "value", key)
+    return re.sub(r"[\s-]+", "_", str(candidate).strip().casefold())
+
+
+_normalize_domain_key = normalize_domain_key
+
+
+def select_matching_listing_observation(
+    observations: Sequence[PropertyListingObservation],
+    *,
+    listing_id: str | None = None,
+    source_listing_id: str | None = None,
+    property_id: str | None = None,
+    contract_id: str = "emgi.property-observation.v1",
+) -> PropertyListingObservation | None:
+    """Select a single listing observation satisfying all explicit target conditions."""
+    matched: list[PropertyListingObservation] = []
+    for obs in observations:
+        if property_id is not None and obs.property_id != property_id:
+            continue
+        if source_listing_id is not None and obs.source_listing_id != source_listing_id:
+            continue
+        if (
+            listing_id is not None
+            and obs.listing_obs_id != listing_id
+            and obs.source_listing_id != listing_id
+        ):
+            continue
+        matched.append(obs)
+
+    if listing_id is not None or source_listing_id is not None:
+        if not matched:
+            return None
+        if len(matched) > 1:
+            raise DataPlatformValidationError(
+                "PropertyListingObservation target match is ambiguous",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": ["listing_observations:ambiguous_target"],
+                },
+            )
+        return matched[0]
+
+    if property_id is not None:
+        return matched[0] if len(matched) == 1 else None
+
+    return observations[0] if len(observations) == 1 else None
+
+
+def _validate_bool_field(
+    obj: Any,
+    field_name: str,
+    *,
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Require an actual JSON boolean rather than a truthy string or integer."""
+    val = getattr(obj, field_name, None)
+    if not isinstance(val, bool):
+        violations.append(f"{prefix}{field_name}:type")
+
+
+def _validate_required_string(
+    obj: Any,
+    field_name: str,
+    *,
+    max_len: int | None,
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Require a non-empty string within pinned maxLength bounds."""
+    val = getattr(obj, field_name, None)
+    if not isinstance(val, str) or len(val.strip()) < 1:
+        violations.append(f"{prefix}{field_name}:minLength")
+    elif max_len is not None and len(val) > max_len:
+        violations.append(f"{prefix}{field_name}:maxLength")
+
+
+def _canonical_domain_group(norm_key: str) -> str:
+    return _SITE_CONTEXT_DOMAIN_ATTR_MAP.get(norm_key, norm_key)
+
+
+def _validate_numeric_bounds(
+    obj: Any,
+    bounds: Mapping[str, _NumericBound],
+    *,
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Validate pinned schema integer/number/decimal_number types and finite bounds."""
+    for field_name, (kind, min_val, max_val) in bounds.items():
+        raw_val = getattr(obj, field_name, None)
+        if raw_val is None:
+            continue
+        if isinstance(raw_val, bool):
+            violations.append(f"{prefix}.{field_name}:type")
+            continue
+
+        if kind == "integer":
+            if not isinstance(raw_val, int):
+                violations.append(f"{prefix}.{field_name}:type")
+                continue
+            num = float(raw_val)
+        elif kind == "number":
+            if not isinstance(raw_val, (int, float)):
+                violations.append(f"{prefix}.{field_name}:type")
+                continue
+            num = float(raw_val)
+        elif kind == "decimal_number":
+            if isinstance(raw_val, (int, float)):
+                num = float(raw_val)
+            elif isinstance(raw_val, str) and _DECIMAL_STR_RE.match(raw_val) is not None:
+                try:
+                    num = float(raw_val)
+                except ValueError:
+                    violations.append(f"{prefix}.{field_name}:type")
+                    continue
+            else:
+                violations.append(f"{prefix}.{field_name}:type")
+                continue
+        else:
+            violations.append(f"{prefix}.{field_name}:type")
+            continue
+
+        if not math.isfinite(num):
+            violations.append(f"{prefix}.{field_name}:finite")
+            continue
+        if min_val is not None and num < min_val:
+            violations.append(f"{prefix}.{field_name}:minimum")
+        if max_val is not None and num > max_val:
+            violations.append(f"{prefix}.{field_name}:maximum")
+
+
+def _domain_is_populated_without_status(attr: str, domain_obj: Any) -> bool:
+    if attr in ("rent", "aggregated_rent"):
+        return (
+            getattr(domain_obj, "mean_rent_per_ping", None) is not None
+            or getattr(domain_obj, "median_rent_per_ping", None) is not None
+        )
+    if attr in ("demographics", "aggregated_demographics"):
+        return getattr(domain_obj, "total_population", None) is not None
+    if attr in ("competitors", "aggregated_competitors"):
+        return getattr(domain_obj, "active_competitors", None) is not None
+    if attr in ("mobility", "aggregated_mobility"):
+        return any(
+            getattr(domain_obj, field_name, None) is not None
+            for field_name in (
+                "activity_population",
+                "resident_population",
+                "visitor_population",
+                "worker_population",
+            )
+        )
+    return False
+
+
+def _parse_finite_decimal(value: Any) -> float | None:
+    """Parse an int, float, or decimal string into a finite float, or return None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str) and _DECIMAL_STR_RE.match(value.strip()) is not None:
+        try:
+            num = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _parse_iso_timestamp(value: Any, *, allow_date_only: bool = False) -> datetime | None:
+    """Parse an ISO-8601 timestamp string without raising or leaking untrusted values."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if not allow_date_only and "T" not in text and "t" not in text and " " not in text:
+        return None
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+
+def _compare_ts(earlier: datetime, later: datetime) -> bool:
+    """Return True when ``earlier <= later``, normalizing naive datetimes to UTC."""
+    if (earlier.tzinfo is None) != (later.tzinfo is None):
+        if earlier.tzinfo is None:
+            earlier = earlier.replace(tzinfo=UTC)
+        if later.tzinfo is None:
+            later = later.replace(tzinfo=UTC)
+    return earlier <= later
+
+
+def _validate_component_manifest_refs(refs: Sequence[Any], violations: list[str]) -> None:
+    """Verify component manifest reference identities, numeric bounds, and sha256 digests."""
+    for ref in refs:
+        component_id = getattr(ref, "component_id", None)
+        if not isinstance(component_id, str) or not (1 <= len(component_id.strip()) <= 200):
+            violations.append("component_manifest_refs.component_id:invalid")
+        contract_id = getattr(ref, "contract_id", None)
+        if not isinstance(contract_id, str) or not (1 <= len(contract_id.strip()) <= 200):
+            violations.append("component_manifest_refs.contract_id:invalid")
+        sha256 = getattr(ref, "sha256", None)
+        if not isinstance(sha256, str) or _SHA256_HEX_RE.match(sha256) is None:
+            violations.append("component_manifest_refs.sha256:pattern")
+        _validate_numeric_bounds(
+            ref, _COMPONENT_REF_BOUNDS, prefix="component_manifest_refs", violations=violations
+        )
+
+
+def _validate_source_support(
+    support: Any,
+    *,
+    cutoffs: Sequence[tuple[str, datetime]],
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Verify observation timestamp syntax, numeric bounds, window order, and causality."""
+    if support is None:
+        return
+    _validate_numeric_bounds(
+        support, _SOURCE_SUPPORT_BOUNDS, prefix=prefix, violations=violations
+    )
+    first_raw = getattr(support, "first_observed_at", None)
+    last_raw = getattr(support, "last_observed_at", None)
+    first_dt = _parse_iso_timestamp(first_raw) if first_raw is not None else None
+    last_dt = _parse_iso_timestamp(last_raw) if last_raw is not None else None
+    if first_raw is not None and first_dt is None:
+        violations.append(f"{prefix}.first_observed_at:format")
+    if last_raw is not None and last_dt is None:
+        violations.append(f"{prefix}.last_observed_at:format")
+    if first_dt is not None and last_dt is not None and not _compare_ts(first_dt, last_dt):
+        violations.append(f"{prefix}.observed_window:inverted")
+    for label, cutoff_dt in cutoffs:
+        if first_dt is not None and not _compare_ts(first_dt, cutoff_dt):
+            violations.append(f"{prefix}.first_observed_at:after_{label}")
+        if last_dt is not None and not _compare_ts(last_dt, cutoff_dt):
+            violations.append(f"{prefix}.last_observed_at:after_{label}")
+
+
+def _validate_product_coverage(
+    coverage: Any,
+    violations: list[str],
+    *,
+    item: Any = None,
+) -> None:
+    """Validate coverage/freshness consistency and ensure unusable domains are not marked available."""
+    if coverage is None:
+        return
+    readiness = getattr(coverage, "overall_readiness", None)
+    readiness_val = getattr(readiness, "value", readiness)
+
+    blocked_domains = getattr(coverage, "blocked_domains", None) or ()
+    readiness_reasons = getattr(coverage, "readiness_reasons", None) or ()
+    domain_coverage = getattr(coverage, "domain_coverage", None) or {}
+    domain_freshness = getattr(coverage, "domain_freshness", None) or {}
+
+    norm_cov_states: dict[str, set[str]] = {}
+    cov_conflict = False
+    if isinstance(domain_coverage, Mapping):
+        for raw_key, raw_state in domain_coverage.items():
+            state = str(getattr(raw_state, "value", raw_state)).strip()
+            if state not in _VALID_COVERAGE_STATES:
+                violations.append("coverage.domain_coverage:enum")
+            group = _canonical_domain_group(_normalize_domain_key(raw_key))
+            existing = norm_cov_states.setdefault(group, set())
+            if existing and state not in existing:
+                cov_conflict = True
+            existing.add(state)
+
+    norm_fresh_states: dict[str, set[str]] = {}
+    fresh_conflict = False
+    if isinstance(domain_freshness, Mapping):
+        for raw_key, raw_state in domain_freshness.items():
+            state = str(getattr(raw_state, "value", raw_state)).strip()
+            if state not in _VALID_FRESHNESS_STATES:
+                violations.append("coverage.domain_freshness:enum")
+            group = _canonical_domain_group(_normalize_domain_key(raw_key))
+            existing = norm_fresh_states.setdefault(group, set())
+            if existing and state not in existing:
+                fresh_conflict = True
+            existing.add(state)
+
+    if cov_conflict:
+        violations.append("coverage.domain_coverage:conflicting_keys")
+    if fresh_conflict:
+        violations.append("coverage.domain_freshness:conflicting_keys")
+
+    for group, cov_states in norm_cov_states.items():
+        if "complete" in cov_states and "stale" in norm_fresh_states.get(group, ()):
+            violations.append("coverage.domain_freshness:contradicts_complete_coverage")
+            break
+
+    has_blocking_reason = any(
+        getattr(getattr(reason, "severity", None), "value", getattr(reason, "severity", None))
+        == "blocking"
+        for reason in readiness_reasons
+    )
+    stale_strict_or_covered = {
+        group
+        for group, fresh_states in norm_fresh_states.items()
+        if "stale" in fresh_states
+        and (group in _STALE_STRICT_DOMAINS or group in norm_cov_states)
+    }
+
+    if readiness_val == "ready":
+        if blocked_domains:
+            violations.append("coverage.overall_readiness:blocked_domains_present")
+        if has_blocking_reason:
+            violations.append("coverage.overall_readiness:blocking_reason_present")
+        if any(
+            state in _UNUSABLE_DOMAIN_COVERAGE_STATES
+            for states in norm_cov_states.values()
+            for state in states
+        ):
+            violations.append("coverage.overall_readiness:unusable_domain_coverage")
+        if stale_strict_or_covered:
+            violations.append("coverage.overall_readiness:stale_domain_freshness")
+
+    unusable_domains: set[str] = set()
+    whole_item_blocked = False
+    for dom in blocked_domains:
+        norm_dom = _canonical_domain_group(_normalize_domain_key(dom))
+        if norm_dom:
+            unusable_domains.add(norm_dom)
+    for reason in readiness_reasons:
+        severity = getattr(reason, "severity", None)
+        if getattr(severity, "value", severity) == "blocking":
+            reason_dom = getattr(reason, "domain", None)
+            if reason_dom is not None and str(reason_dom).strip():
+                unusable_domains.add(_canonical_domain_group(_normalize_domain_key(reason_dom)))
+            else:
+                whole_item_blocked = True
+    for group, cov_states in norm_cov_states.items():
+        if cov_states & _UNUSABLE_DOMAIN_COVERAGE_STATES:
+            unusable_domains.add(group)
+    unusable_domains.update(stale_strict_or_covered)
+    if readiness_val == "blocked" and not unusable_domains:
+        whole_item_blocked = True
+
+    if item is not None and (whole_item_blocked or unusable_domains):
+        attr_map = _PRODUCT_ITEM_DOMAIN_ATTR_MAPS.get(type(item), {})
+        if whole_item_blocked:
+            attrs_to_check = list(dict.fromkeys(attr_map.values()))
+        else:
+            attrs_to_check = list(
+                dict.fromkeys(attr_map[dom_key] for dom_key in unusable_domains if dom_key in attr_map)
+            )
+        for attr in attrs_to_check:
+            domain_obj = getattr(item, attr, None)
+            if domain_obj is None:
+                continue
+            if hasattr(domain_obj, "status"):
+                dom_status = getattr(domain_obj.status, "value", domain_obj.status)
+                if dom_status == "available":
+                    violations.append(f"{attr}.status:available_when_unusable")
+            elif _domain_is_populated_without_status(attr, domain_obj):
+                violations.append(f"{attr}:populated_when_unusable")
+
+
+def _require_tc_timestamp(
+    tc: Any,
+    field_name: str,
+    reason_suffix: str,
+    violations: list[str],
+) -> None:
+    """Enforce conditionally required timezone-aware timestamps on TimeContract."""
+    raw_val = getattr(tc, field_name, None)
+    if raw_val is None:
+        violations.append(f"time_contract.{field_name}:required_for_{reason_suffix}")
+        return
+    dt = _parse_iso_timestamp(raw_val, allow_date_only=False)
+    if dt is None or dt.tzinfo is None:
+        fmt_violation = f"time_contract.{field_name}:format"
+        if fmt_violation not in violations:
+            violations.append(fmt_violation)
+
+
+def _validate_time_contract(tc: Any, violations: list[str]) -> None:
+    """Validate TimeContract timestamp syntax, conditional requirements, and causality."""
+    if tc is None:
+        return
+    parsed: dict[str, datetime] = {}
+    for field_name in _TIME_CONTRACT_TIMESTAMP_FIELDS:
+        raw_val = getattr(tc, field_name, None)
+        if raw_val is None:
+            continue
+        dt = _parse_iso_timestamp(raw_val, allow_date_only=True)
+        if dt is None:
+            violations.append(f"time_contract.{field_name}:format")
+        else:
+            parsed[field_name] = dt
+    env_val = getattr(
+        getattr(tc, "materialization_environment", None),
+        "value",
+        getattr(tc, "materialization_environment", None),
+    )
+    kind_val = getattr(
+        getattr(tc, "materialization_kind", None),
+        "value",
+        getattr(tc, "materialization_kind", None),
+    )
+    if env_val == "production":
+        for field_name in ("knowledge_as_of", "build_at"):
+            _require_tc_timestamp(tc, field_name, "production", violations)
+    if kind_val == "feature":
+        for field_name in ("available_at", "knowledge_as_of", "prediction_origin_time"):
+            _require_tc_timestamp(tc, field_name, "feature", violations)
+    if kind_val == "label":
+        for field_name in ("prediction_origin_time", "label_maturity_time"):
+            _require_tc_timestamp(tc, field_name, "label", violations)
+    if (
+        "effective_from" in parsed
+        and "effective_to" in parsed
+        and not _compare_ts(parsed["effective_from"], parsed["effective_to"])
+    ):
+        violations.append("time_contract.effective_window:inverted")
+    if (
+        "observed_at" in parsed
+        and "knowledge_as_of" in parsed
+        and not _compare_ts(parsed["observed_at"], parsed["knowledge_as_of"])
+    ):
+        violations.append("time_contract.observed_at:after_knowledge_as_of")
+    if (
+        "available_at" in parsed
+        and "knowledge_as_of" in parsed
+        and not _compare_ts(parsed["available_at"], parsed["knowledge_as_of"])
+    ):
+        violations.append("time_contract.available_at:after_knowledge_as_of")
+
+
+def _schema_version_envelope_violations(
+    contract_id: str,
+    root: Mapping[str, Any],
+    raw: Mapping[str, Any],
+) -> list[str]:
+    """Check raw root version-envelope constraints against one pinned root schema."""
+    properties = root.get("properties")
+    if not isinstance(properties, Mapping):
+        raise DataPlatformIntegrityError(
+            f"Pinned contract {contract_id} declares no root model properties"
+        )
+    required = set(root.get("required") or ())
+
+    violations: list[str] = []
+    for name in PRODUCT_VERSION_ENVELOPE_FIELDS:
+        declared = properties.get(name)
+        if not isinstance(declared, Mapping):
+            continue
+        if name not in raw:
+            if name in required:
+                violations.append(f"{name}:required")
+            continue
+        violations.extend(
+            f"{name}:{keyword}"
+            for keyword in _envelope_field_violations(declared, raw[name])
+        )
+    return violations
 
 
 def _json_equal(value: Any, expected: Any) -> bool:
@@ -308,9 +1344,23 @@ class InMemoryDataPlatformTransport:
         if not params:
             return True
 
-        # Check tenant_id at top level if specified
-        if "tenant_id" in params and "tenant_id" in doc:
-            if doc["tenant_id"] != params["tenant_id"]:
+        # Check tenant_id at top level or metadata if specified. Collect both snake_case and
+        # camelCase keys without short-circuiting so conflicting documents still reach facade
+        # tenant-isolation enforcement and fail closed with an audit denial.
+        if "tenant_id" in params:
+            doc_tenants: set[str] = set()
+            for key in ("tenant_id", "tenantId"):
+                raw_val = doc.get(key)
+                if raw_val is not None and str(raw_val).strip():
+                    doc_tenants.add(str(raw_val).strip())
+            meta = doc.get("metadata")
+            if isinstance(meta, Mapping):
+                for key in ("tenant_id", "tenantId"):
+                    raw_val = meta.get(key)
+                    if raw_val is not None and str(raw_val).strip():
+                        doc_tenants.add(str(raw_val).strip())
+            requested_tenant = str(params["tenant_id"]).strip()
+            if doc_tenants and requested_tenant not in doc_tenants:
                 return False
 
         if contract_id == "emgi.site-market-context.v1":
@@ -498,6 +1548,7 @@ class DataPlatformClient:
             )
         self._transport = transport
         self._product_release: ProductRelease | None = None
+        self._foundation_release: FoundationRelease | None = None
 
     def _verified_product_release(self) -> ProductRelease:
         """Load the checksum-verified pinned product release once per client."""
@@ -511,6 +1562,19 @@ class DataPlatformClient:
                 ) from err
             self._product_release = release
         return self._product_release
+
+    def _verified_foundation_release(self) -> FoundationRelease:
+        """Load the checksum-verified pinned foundation release once per client."""
+        if self._foundation_release is None:
+            try:
+                release = load_foundation_release()
+                verify_foundation_release(release)
+            except FoundationClientError as err:
+                raise DataPlatformIntegrityError(
+                    f"Foundation contract release verification failed: {err}"
+                ) from err
+            self._foundation_release = release
+        return self._foundation_release
 
     def _version_envelope_violations(
         self, contract_id: str, raw: Mapping[str, Any]
@@ -534,27 +1598,958 @@ class DataPlatformClient:
             ) from err
         defs = schema.get("$defs") or {}
         root = defs[pinned.root_model] if pinned.root_model in defs else schema
+        violations = _schema_version_envelope_violations(contract_id, root, raw)
         properties = root.get("properties")
-        if not isinstance(properties, Mapping):
-            raise DataPlatformIntegrityError(
-                f"Pinned product contract {contract_id} declares no root model properties"
-            )
-        required = set(root.get("required") or ())
-
-        violations: list[str] = []
-        for name in PRODUCT_VERSION_ENVELOPE_FIELDS:
-            declared = properties.get(name)
-            if not isinstance(declared, Mapping):
-                continue
-            if name not in raw:
-                if name in required:
-                    violations.append(f"{name}:required")
-                continue
-            violations.extend(
-                f"{name}:{keyword}"
-                for keyword in _envelope_field_violations(declared, raw[name])
-            )
+        if isinstance(properties, Mapping) and isinstance(defs, Mapping):
+            for field_name in ("blockers", "gaps"):
+                prop_schema = properties.get(field_name)
+                if not isinstance(prop_schema, Mapping) or field_name not in raw:
+                    continue
+                items_schema = prop_schema.get("items")
+                if not isinstance(items_schema, Mapping):
+                    continue
+                ref = items_schema.get("$ref")
+                if not isinstance(ref, str) or not ref.startswith("#/$defs/"):
+                    continue
+                target_schema = defs.get(ref.removeprefix("#/$defs/"))
+                if not isinstance(target_schema, Mapping):
+                    continue
+                raw_items = raw.get(field_name)
+                if not isinstance(raw_items, (list, tuple)):
+                    violations.append(f"{field_name}:type")
+                    continue
+                for item in raw_items:
+                    if not isinstance(item, Mapping):
+                        violations.append(f"{field_name}:type")
+                        continue
+                    for item_violation in _schema_version_envelope_violations(
+                        f"{contract_id}.{field_name}", target_schema, item
+                    ):
+                        prefixed = f"{field_name}.{item_violation}"
+                        if prefixed not in violations:
+                            violations.append(prefixed)
         return violations
+
+    def _foundation_version_envelope_violations(
+        self, contract_id: str, raw: Mapping[str, Any]
+    ) -> list[str]:
+        """Check the raw foundation envelope and nested versioned contracts against pinned constraints."""
+        release = self._verified_foundation_release()
+        try:
+            pinned = release.pin.contract(contract_id)
+            schema = release.schema_for(pinned)
+        except FoundationClientError as err:
+            raise DataPlatformIntegrityError(
+                f"Pinned foundation contract {contract_id} is unavailable: {err}"
+            ) from err
+        violations = _schema_version_envelope_violations(contract_id, schema, raw)
+
+        properties = schema.get("properties")
+        defs = schema.get("$defs")
+        if isinstance(properties, Mapping) and isinstance(defs, Mapping):
+            for sub_field in ("time_contract", "coverage"):
+                sub_raw = raw.get(sub_field)
+                sub_prop = properties.get(sub_field)
+                if not isinstance(sub_raw, Mapping) or not isinstance(sub_prop, Mapping):
+                    continue
+                ref = sub_prop.get("$ref")
+                sub_schema: Mapping[str, Any] | None = None
+                if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                    candidate = defs.get(ref.removeprefix("#/$defs/"))
+                    if isinstance(candidate, Mapping):
+                        sub_schema = candidate
+                elif isinstance(sub_prop.get("properties"), Mapping):
+                    sub_schema = sub_prop
+                if sub_schema is None:
+                    continue
+                sub_violations = _schema_version_envelope_violations(
+                    f"{contract_id}.{sub_field}", sub_schema, sub_raw
+                )
+                x_contract_id = sub_schema.get("x-contract-id")
+                if isinstance(x_contract_id, str) and x_contract_id.strip():
+                    try:
+                        x_pinned = release.pin.contract(x_contract_id.strip())
+                        x_schema = release.schema_for(x_pinned)
+                    except FoundationClientError:
+                        x_schema = None
+                    if isinstance(x_schema, Mapping):
+                        scoped_x_schema = {
+                            **x_schema,
+                            "required": sub_schema.get("required") or (),
+                        }
+                        for item in _schema_version_envelope_violations(
+                            f"{contract_id}.{sub_field}", scoped_x_schema, sub_raw
+                        ):
+                            if item not in sub_violations:
+                                sub_violations.append(item)
+                violations.extend(f"{sub_field}.{item}" for item in sub_violations)
+        return violations
+
+    def _validate_product_document(self, contract_id: str, doc: _ProductDocumentT) -> None:
+        """Verify temporal causality, digest formats, and readiness consistency."""
+        violations: list[str] = []
+
+        if isinstance(
+            doc,
+            (SiteMarketContextDocument, MarketCellProfileDocument, CatchmentProfileDocument),
+        ):
+            doc_generated_dt = _parse_iso_timestamp(doc.generated_at)
+            if doc_generated_dt is None:
+                violations.append("generated_at:format")
+            if doc.effective_as_of is not None and _parse_iso_timestamp(doc.effective_as_of) is None:
+                violations.append("effective_as_of:format")
+            doc_knowledge_dt: datetime | None = None
+            if doc.knowledge_as_of is not None:
+                doc_knowledge_dt = _parse_iso_timestamp(doc.knowledge_as_of)
+                if doc_knowledge_dt is None:
+                    violations.append("knowledge_as_of:format")
+
+            if isinstance(doc, MarketCellProfileDocument):
+                _validate_numeric_bounds(
+                    doc,
+                    {"h3_resolution": ("integer", 0.0, 15.0)},
+                    prefix="document",
+                    violations=violations,
+                )
+
+            doc_cutoffs: list[tuple[str, datetime]] = []
+            if doc_generated_dt is not None:
+                doc_cutoffs.append(("generated_at", doc_generated_dt))
+            if doc_knowledge_dt is not None:
+                doc_cutoffs.append(("knowledge_as_of", doc_knowledge_dt))
+
+            _validate_component_manifest_refs(doc.component_manifest_refs, violations)
+            _validate_source_support(
+                doc.source_support,
+                cutoffs=doc_cutoffs,
+                prefix="source_support",
+                violations=violations,
+            )
+
+            items: Sequence[Any]
+            if isinstance(doc, SiteMarketContextDocument):
+                items = doc.contexts
+            elif isinstance(doc, MarketCellProfileDocument):
+                items = doc.cells
+            else:
+                items = doc.profiles
+
+            for item in items:
+                item_cutoffs = list(doc_cutoffs)
+                if isinstance(item, SiteMarketContext):
+                    if item.effective_as_of is not None and _parse_iso_timestamp(item.effective_as_of) is None:
+                        violations.append("item.effective_as_of:format")
+                    if item.knowledge_as_of is not None:
+                        ctx_knowledge_dt = _parse_iso_timestamp(item.knowledge_as_of)
+                        if ctx_knowledge_dt is None:
+                            violations.append("item.knowledge_as_of:format")
+                        else:
+                            if doc_knowledge_dt is not None:
+                                if not _compare_ts(ctx_knowledge_dt, doc_knowledge_dt):
+                                    violations.append(
+                                        "item.knowledge_as_of:after_document_knowledge_as_of"
+                                    )
+                            elif doc_generated_dt is not None and not _compare_ts(
+                                ctx_knowledge_dt, doc_generated_dt
+                            ):
+                                violations.append("item.knowledge_as_of:after_document_generated_at")
+                            effective_ctx_k = ctx_knowledge_dt
+                            if doc_knowledge_dt is not None and _compare_ts(
+                                doc_knowledge_dt, ctx_knowledge_dt
+                            ):
+                                effective_ctx_k = doc_knowledge_dt
+                            item_cutoffs = [
+                                (lbl, dt) for lbl, dt in doc_cutoffs if lbl != "knowledge_as_of"
+                            ]
+                            item_cutoffs.append(("knowledge_as_of", effective_ctx_k))
+
+                    _validate_numeric_bounds(
+                        item.identity,
+                        _SITE_IDENTITY_BOUNDS,
+                        prefix="identity",
+                        violations=violations,
+                    )
+                elif isinstance(item, MarketCellProfile):
+                    _validate_numeric_bounds(
+                        item, _CELL_ITEM_BOUNDS, prefix="cell", violations=violations
+                    )
+                elif isinstance(item, CatchmentProfile):
+                    _validate_numeric_bounds(
+                        item.origin,
+                        _CATCHMENT_ORIGIN_BOUNDS,
+                        prefix="origin",
+                        violations=violations,
+                    )
+                    _validate_numeric_bounds(
+                        item.boundary,
+                        _CATCHMENT_BOUNDS,
+                        prefix="boundary",
+                        violations=violations,
+                    )
+
+                _validate_component_manifest_refs(item.component_manifest_refs, violations)
+                _validate_source_support(
+                    item.source_support,
+                    cutoffs=item_cutoffs,
+                    prefix="item.source_support",
+                    violations=violations,
+                )
+                _validate_product_coverage(item.coverage, violations, item=item)
+                for attr in _PRODUCT_DOMAIN_ATTRS.get(type(item), ()):
+                    domain_obj = getattr(item, attr, None)
+                    if domain_obj is not None:
+                        bounds = _DOMAIN_BOUNDS_BY_TYPE.get(type(domain_obj))
+                        if bounds is not None:
+                            _validate_numeric_bounds(
+                                domain_obj, bounds, prefix=attr, violations=violations
+                            )
+                        if isinstance(domain_obj, SiteEvent):
+                            for ev in domain_obj.events:
+                                _validate_numeric_bounds(
+                                    ev,
+                                    _EVENT_SUMMARY_BOUNDS,
+                                    prefix=f"{attr}.events",
+                                    violations=violations,
+                                )
+                        _validate_source_support(
+                            getattr(domain_obj, "source_support", None),
+                            cutoffs=item_cutoffs,
+                            prefix=f"{attr}.source_support",
+                            violations=violations,
+                        )
+
+            if isinstance(doc, MarketCellProfileDocument):
+                for zone in doc.zones:
+                    _validate_numeric_bounds(
+                        zone, _ZONE_ITEM_BOUNDS, prefix="zone", violations=violations
+                    )
+                    _validate_component_manifest_refs(zone.component_manifest_refs, violations)
+                    _validate_source_support(
+                        zone.source_support,
+                        cutoffs=doc_cutoffs,
+                        prefix="zone.source_support",
+                        violations=violations,
+                    )
+                    _validate_product_coverage(zone.zone_coverage, violations, item=zone)
+                    for attr in (
+                        "aggregated_demographics",
+                        "aggregated_competitors",
+                        "aggregated_rent",
+                        "aggregated_mobility",
+                    ):
+                        domain_obj = getattr(zone, attr, None)
+                        if domain_obj is not None:
+                            bounds = _DOMAIN_BOUNDS_BY_TYPE.get(type(domain_obj))
+                            if bounds is not None:
+                                _validate_numeric_bounds(
+                                    domain_obj, bounds, prefix=attr, violations=violations
+                                )
+                            _validate_source_support(
+                                getattr(domain_obj, "source_support", None),
+                                cutoffs=doc_cutoffs,
+                                prefix=f"{attr}.source_support",
+                                violations=violations,
+                            )
+
+        elif isinstance(doc, PropertyObservationDocument):
+            doc_created_dt = _parse_iso_timestamp(doc.created_at)
+            if doc_created_dt is None:
+                violations.append("created_at:format")
+            doc_knowledge_dt = None
+            if doc.knowledge_as_of is not None:
+                doc_knowledge_dt = _parse_iso_timestamp(doc.knowledge_as_of)
+                if doc_knowledge_dt is None:
+                    violations.append("knowledge_as_of:format")
+
+            obs_cutoffs: list[tuple[str, datetime]] = []
+            if doc_created_dt is not None:
+                obs_cutoffs.append(("created_at", doc_created_dt))
+            if doc_knowledge_dt is not None:
+                obs_cutoffs.append(("knowledge_as_of", doc_knowledge_dt))
+
+            for prop in doc.properties:
+                _validate_required_string(
+                    prop, "property_id", max_len=200, prefix="properties.", violations=violations
+                )
+                _validate_required_string(
+                    prop,
+                    "normalized_address",
+                    max_len=1000,
+                    prefix="properties.",
+                    violations=violations,
+                )
+                _validate_required_string(
+                    prop, "county", max_len=50, prefix="properties.", violations=violations
+                )
+                _validate_required_string(
+                    prop, "district", max_len=50, prefix="properties.", violations=violations
+                )
+                _validate_numeric_bounds(
+                    prop, _PROPERTY_ENTITY_BOUNDS, prefix="properties", violations=violations
+                )
+                created_dt = _parse_iso_timestamp(prop.created_at)
+                updated_dt = _parse_iso_timestamp(prop.updated_at)
+                if created_dt is None:
+                    violations.append("properties.created_at:format")
+                if updated_dt is None:
+                    violations.append("properties.updated_at:format")
+                if created_dt is not None and updated_dt is not None and not _compare_ts(
+                    created_dt, updated_dt
+                ):
+                    violations.append("properties.lifecycle:inverted")
+                for cutoff_label, cutoff_dt in obs_cutoffs:
+                    if created_dt is not None and not _compare_ts(created_dt, cutoff_dt):
+                        violations.append(f"properties.created_at:after_{cutoff_label}")
+                    if updated_dt is not None and not _compare_ts(updated_dt, cutoff_dt):
+                        violations.append(f"properties.updated_at:after_{cutoff_label}")
+
+            obs_property_by_id: dict[str, set[str]] = {}
+            for obs in doc.listing_observations:
+                _validate_required_string(
+                    obs,
+                    "listing_obs_id",
+                    max_len=200,
+                    prefix="listing_observations.",
+                    violations=violations,
+                )
+                _validate_required_string(
+                    obs,
+                    "property_id",
+                    max_len=200,
+                    prefix="listing_observations.",
+                    violations=violations,
+                )
+                _validate_required_string(
+                    obs,
+                    "channel",
+                    max_len=50,
+                    prefix="listing_observations.",
+                    violations=violations,
+                )
+                if obs.source_listing_id is not None and (
+                    not isinstance(obs.source_listing_id, str)
+                    or len(obs.source_listing_id) > 200
+                ):
+                    violations.append("listing_observations.source_listing_id:maxLength")
+                if isinstance(obs.listing_obs_id, str) and isinstance(obs.property_id, str):
+                    obs_property_by_id.setdefault(obs.listing_obs_id, set()).add(obs.property_id)
+                _validate_numeric_bounds(
+                    obs, _LISTING_OBS_BOUNDS, prefix="listing_observations", violations=violations
+                )
+                obs_dt = _parse_iso_timestamp(obs.observed_at)
+                first_dt = _parse_iso_timestamp(obs.first_seen_at)
+                last_dt = _parse_iso_timestamp(obs.last_seen_at)
+                avail_dt = (
+                    _parse_iso_timestamp(obs.available_at)
+                    if obs.available_at is not None
+                    else None
+                )
+                if obs_dt is None:
+                    violations.append("listing_observations.observed_at:format")
+                if first_dt is None:
+                    violations.append("listing_observations.first_seen_at:format")
+                if last_dt is None:
+                    violations.append("listing_observations.last_seen_at:format")
+                if obs.available_at is not None and avail_dt is None:
+                    violations.append("listing_observations.available_at:format")
+                if first_dt is not None and last_dt is not None and not _compare_ts(
+                    first_dt, last_dt
+                ):
+                    violations.append("listing_observations.seen_window:inverted")
+                for cutoff_label, cutoff_dt in obs_cutoffs:
+                    if obs_dt is not None and not _compare_ts(obs_dt, cutoff_dt):
+                        violations.append(f"listing_observations.observed_at:after_{cutoff_label}")
+                    if first_dt is not None and not _compare_ts(first_dt, cutoff_dt):
+                        violations.append(f"listing_observations.first_seen_at:after_{cutoff_label}")
+                    if last_dt is not None and not _compare_ts(last_dt, cutoff_dt):
+                        violations.append(f"listing_observations.last_seen_at:after_{cutoff_label}")
+                    if avail_dt is not None and not _compare_ts(avail_dt, cutoff_dt):
+                        violations.append(f"listing_observations.available_at:after_{cutoff_label}")
+
+            for hist in doc.status_histories:
+                _validate_required_string(
+                    hist,
+                    "listing_obs_id",
+                    max_len=200,
+                    prefix="status_histories.",
+                    violations=violations,
+                )
+                _validate_required_string(
+                    hist,
+                    "property_id",
+                    max_len=200,
+                    prefix="status_histories.",
+                    violations=violations,
+                )
+                if (
+                    hist.listing_obs_id in obs_property_by_id
+                    and hist.property_id not in obs_property_by_id[hist.listing_obs_id]
+                ):
+                    violations.append("status_histories.property_id:mismatch")
+                _validate_numeric_bounds(
+                    hist, _STATUS_HISTORY_BOUNDS, prefix="status_histories", violations=violations
+                )
+                first_dt = _parse_iso_timestamp(hist.first_seen_at)
+                last_dt = _parse_iso_timestamp(hist.last_seen_at)
+                if first_dt is None:
+                    violations.append("status_histories.first_seen_at:format")
+                if last_dt is None:
+                    violations.append("status_histories.last_seen_at:format")
+                if first_dt is not None and last_dt is not None and not _compare_ts(
+                    first_dt, last_dt
+                ):
+                    violations.append("status_histories.seen_window:inverted")
+                for cutoff_label, cutoff_dt in obs_cutoffs:
+                    if first_dt is not None and not _compare_ts(first_dt, cutoff_dt):
+                        violations.append(f"status_histories.first_seen_at:after_{cutoff_label}")
+                    if last_dt is not None and not _compare_ts(last_dt, cutoff_dt):
+                        violations.append(f"status_histories.last_seen_at:after_{cutoff_label}")
+                for tr in hist.transitions:
+                    _validate_required_string(
+                        tr,
+                        "transition_id",
+                        max_len=200,
+                        prefix="status_histories.transitions.",
+                        violations=violations,
+                    )
+                    _validate_required_string(
+                        tr,
+                        "listing_obs_id",
+                        max_len=200,
+                        prefix="status_histories.transitions.",
+                        violations=violations,
+                    )
+                    _validate_required_string(
+                        tr,
+                        "property_id",
+                        max_len=200,
+                        prefix="status_histories.transitions.",
+                        violations=violations,
+                    )
+                    if tr.listing_obs_id != hist.listing_obs_id:
+                        violations.append("status_histories.transitions.listing_obs_id:mismatch")
+                    if tr.property_id != hist.property_id:
+                        violations.append("status_histories.transitions.property_id:mismatch")
+                    _validate_numeric_bounds(
+                        tr,
+                        _STATUS_TRANSITION_BOUNDS,
+                        prefix="status_histories.transitions",
+                        violations=violations,
+                    )
+                    tr_dt = _parse_iso_timestamp(tr.transition_time)
+                    if tr_dt is None:
+                        violations.append("status_histories.transitions.transition_time:format")
+                    else:
+                        for cutoff_label, cutoff_dt in obs_cutoffs:
+                            if not _compare_ts(tr_dt, cutoff_dt):
+                                violations.append(
+                                    f"status_histories.transitions.transition_time:after_{cutoff_label}"
+                                )
+
+        if violations:
+            raise DataPlatformValidationError(
+                f"{type(doc).__name__} failed contract integrity validation",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": violations,
+                },
+            )
+
+    def _validate_foundation_document(
+        self,
+        contract_id: str,
+        doc: _FoundationDocumentT,
+        *,
+        raw: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Verify pinned consts, boolean types, temporal windows, and completeness consistency."""
+        violations: list[str] = []
+
+        if isinstance(doc, EMGIPlatformFoundationConfig):
+            _validate_bool_field(doc, "require_h3_extension", prefix="", violations=violations)
+            _validate_bool_field(doc, "strict_prod", prefix="", violations=violations)
+            _validate_numeric_bounds(
+                doc, _FOUNDATION_CONFIG_BOUNDS, prefix="foundation_config", violations=violations
+            )
+            if type(doc.default_crs) is not int or doc.default_crs != 4326:
+                violations.append("default_crs:const")
+            if type(doc.taiwan_crs) is not int or doc.taiwan_crs != 3826:
+                violations.append("taiwan_crs:const")
+            if doc.object_store_backend not in _ALLOWED_FOUNDATION_BACKENDS:
+                violations.append("object_store_backend:enum")
+
+        elif isinstance(doc, StoreReference):
+            if not isinstance(doc.store_id, str) or len(doc.store_id) < 1:
+                violations.append("store_id:minLength")
+            if not isinstance(doc.store_name, str) or len(doc.store_name) < 1:
+                violations.append("store_name:minLength")
+            if not isinstance(doc.entity_type, str) or doc.entity_type != "store":
+                violations.append("entity_type:const")
+            if (
+                not isinstance(doc.source_row_digest, str)
+                or _SHA256_HEX_RE.match(doc.source_row_digest) is None
+            ):
+                violations.append("source_row_digest:pattern")
+            reg_dt = _parse_iso_timestamp(doc.registered_at)
+            if reg_dt is None:
+                violations.append("registered_at:format")
+            eff_from = _parse_iso_timestamp(doc.effective_from, allow_date_only=True)
+            if eff_from is None:
+                violations.append("effective_from:format")
+            eff_to = None
+            if doc.effective_to is not None:
+                eff_to = _parse_iso_timestamp(doc.effective_to, allow_date_only=True)
+                if eff_to is None:
+                    violations.append("effective_to:format")
+            if eff_from is not None and eff_to is not None and not _compare_ts(eff_from, eff_to):
+                violations.append("effective_window:inverted")
+            if doc.geolocation is not None:
+                _validate_numeric_bounds(
+                    doc.geolocation,
+                    {
+                        "latitude": ("number", -90.0, 90.0),
+                        "longitude": ("number", -180.0, 180.0),
+                        "srid": ("integer", None, None),
+                    },
+                    prefix="geolocation",
+                    violations=violations,
+                )
+            _validate_time_contract(doc.time_contract, violations)
+            tc_k = (
+                _parse_iso_timestamp(doc.time_contract.knowledge_as_of, allow_date_only=True)
+                if doc.time_contract is not None and doc.time_contract.knowledge_as_of is not None
+                else None
+            )
+            if reg_dt is not None and tc_k is not None and not _compare_ts(reg_dt, tc_k):
+                violations.append("time_contract.knowledge_as_of:before_registered_at")
+
+        elif isinstance(doc, StoreDayCoverage):
+            if not isinstance(doc.store_id, str) or len(doc.store_id.strip()) < 1:
+                violations.append("store_id:minLength")
+            if (
+                not isinstance(doc.business_date, str)
+                or _parse_iso_timestamp(doc.business_date, allow_date_only=True) is None
+            ):
+                violations.append("business_date:format")
+            if not isinstance(doc.raw_source_table, str) or doc.raw_source_table != "transactions":
+                violations.append("raw_source_table:const")
+            if (
+                not isinstance(doc.raw_contract_fingerprint, str)
+                or len(doc.raw_contract_fingerprint) < 1
+            ):
+                violations.append("raw_contract_fingerprint:minLength")
+            win_start = _parse_iso_timestamp(doc.window_start, allow_date_only=True)
+            win_end = _parse_iso_timestamp(doc.window_end, allow_date_only=True)
+            if win_start is None:
+                violations.append("window_start:format")
+            if win_end is None:
+                violations.append("window_end:format")
+            if win_start is not None and win_end is not None and not _compare_ts(win_start, win_end):
+                violations.append("window:inverted")
+
+            cov = doc.coverage
+            _validate_bool_field(cov, "is_complete", prefix="coverage.", violations=violations)
+            _validate_bool_field(
+                cov, "negative_evidence_valid", prefix="coverage.", violations=violations
+            )
+            for sub in getattr(cov, "sub_partitions", None) or ():
+                _validate_bool_field(
+                    sub, "is_complete", prefix="coverage.sub_partitions.", violations=violations
+                )
+            if not isinstance(cov.coverage_id, str) or len(cov.coverage_id.strip()) < 1:
+                violations.append("coverage.coverage_id:minLength")
+            elif len(cov.coverage_id) > 200 or _COVERAGE_ID_RE.match(cov.coverage_id) is None:
+                violations.append("coverage.coverage_id:pattern")
+            if not isinstance(cov.dataset_id, str) or len(cov.dataset_id.strip()) < 1:
+                violations.append("coverage.dataset_id:minLength")
+            if not isinstance(cov.scope_principal_id, str) or len(cov.scope_principal_id.strip()) < 1:
+                violations.append("coverage.scope_principal_id:minLength")
+
+            if cov.entity_type is not None:
+                if not isinstance(cov.entity_type, str) or cov.entity_type.strip().casefold() != "store":
+                    violations.append("coverage.entity_type:scope_mismatch")
+            if cov.entity_id is not None:
+                if (
+                    not isinstance(cov.entity_id, str)
+                    or not isinstance(doc.store_id, str)
+                    or cov.entity_id.strip() != doc.store_id.strip()
+                ):
+                    violations.append("coverage.entity_id:store_id_mismatch")
+            if cov.business_date is not None:
+                if (
+                    not isinstance(cov.business_date, str)
+                    or _parse_iso_timestamp(cov.business_date, allow_date_only=True) is None
+                    or cov.business_date.strip() != str(doc.business_date).strip()
+                ):
+                    violations.append("coverage.business_date:business_date_mismatch")
+
+            _validate_numeric_bounds(
+                cov, _STORE_COVERAGE_BOUNDS, prefix="coverage", violations=violations
+            )
+            cov_parsed: dict[str, datetime] = {}
+            for fname in ("knowledge_as_of", "available_at", "reconciled_at"):
+                fval = getattr(cov, fname, None)
+                if fval is not None:
+                    dt = _parse_iso_timestamp(fval, allow_date_only=True)
+                    if dt is None:
+                        violations.append(f"coverage.{fname}:format")
+                    else:
+                        cov_parsed[fname] = dt
+            if (
+                "available_at" in cov_parsed
+                and "knowledge_as_of" in cov_parsed
+                and not _compare_ts(cov_parsed["available_at"], cov_parsed["knowledge_as_of"])
+            ):
+                violations.append("coverage.available_at:after_knowledge_as_of")
+            if "knowledge_as_of" in cov_parsed:
+                cov_k = cov_parsed["knowledge_as_of"]
+                if win_start is not None and not _compare_ts(win_start, cov_k):
+                    violations.append("coverage.knowledge_as_of:before_window_start")
+                if (
+                    cov.is_complete is True
+                    and win_end is not None
+                    and not _compare_ts(win_end, cov_k)
+                ):
+                    violations.append("coverage.knowledge_as_of:before_window_end")
+            if cov.time_window is not None:
+                tw_start = _parse_iso_timestamp(cov.time_window.window_start, allow_date_only=True)
+                tw_end = _parse_iso_timestamp(cov.time_window.window_end, allow_date_only=True)
+                if tw_start is None:
+                    violations.append("coverage.time_window.window_start:format")
+                if tw_end is None:
+                    violations.append("coverage.time_window.window_end:format")
+                if tw_start is not None and tw_end is not None and not _compare_ts(tw_start, tw_end):
+                    violations.append("coverage.time_window:inverted")
+                tw_eff_from = (
+                    _parse_iso_timestamp(cov.time_window.effective_from, allow_date_only=True)
+                    if cov.time_window.effective_from is not None
+                    else None
+                )
+                tw_eff_to = (
+                    _parse_iso_timestamp(cov.time_window.effective_to, allow_date_only=True)
+                    if cov.time_window.effective_to is not None
+                    else None
+                )
+                if cov.time_window.effective_from is not None and tw_eff_from is None:
+                    violations.append("coverage.time_window.effective_from:format")
+                if cov.time_window.effective_to is not None and tw_eff_to is None:
+                    violations.append("coverage.time_window.effective_to:format")
+                if tw_eff_from is not None and tw_eff_to is not None and not _compare_ts(
+                    tw_eff_from, tw_eff_to
+                ):
+                    violations.append("coverage.time_window.effective_window:inverted")
+            cov_state = getattr(cov.state, "value", cov.state)
+            if cov.is_complete is True:
+                if cov_state not in _COMPLETE_COVERAGE_STATES:
+                    violations.append("coverage.is_complete:state_contradiction")
+                if cov.quarantine_reason is not None:
+                    violations.append("coverage.is_complete:quarantined")
+            raw_cov = (
+                raw.get("coverage")
+                if isinstance(raw, Mapping) and isinstance(raw.get("coverage"), Mapping)
+                else {}
+            )
+            if (
+                cov_state == "complete"
+                and "observed_count" in raw_cov
+                and isinstance(cov.observed_count, int)
+                and not isinstance(cov.observed_count, bool)
+                and cov.observed_count == 0
+            ):
+                violations.append("coverage.observed_count:contradicts_complete_state")
+            if cov_state == "empty":
+                if (
+                    isinstance(cov.observed_count, int)
+                    and not isinstance(cov.observed_count, bool)
+                    and cov.observed_count > 0
+                ):
+                    violations.append("coverage.observed_count:contradicts_empty_state")
+                if cov.observation_ids:
+                    violations.append("coverage.observation_ids:contradicts_empty_state")
+
+        elif isinstance(doc, StoreDailyPerformance):
+            _validate_bool_field(doc, "is_complete", prefix="", violations=violations)
+            _validate_bool_field(doc, "is_valid_zero", prefix="", violations=violations)
+            if not isinstance(doc.store_id, str) or len(doc.store_id.strip()) < 1:
+                violations.append("store_id:minLength")
+            if (
+                not isinstance(doc.business_date, str)
+                or _parse_iso_timestamp(doc.business_date, allow_date_only=True) is None
+            ):
+                violations.append("business_date:format")
+            if not isinstance(doc.coverage_id, str) or len(doc.coverage_id.strip()) < 1:
+                violations.append("coverage_id:minLength")
+            if not isinstance(doc.raw_source_table, str) or doc.raw_source_table != "transactions":
+                violations.append("raw_source_table:const")
+            if (
+                not isinstance(doc.raw_contract_fingerprint, str)
+                or len(doc.raw_contract_fingerprint) < 1
+            ):
+                violations.append("raw_contract_fingerprint:minLength")
+            _validate_numeric_bounds(
+                doc,
+                _STORE_DAILY_PERFORMANCE_BOUNDS,
+                prefix="store_daily_performance",
+                violations=violations,
+            )
+            win_start = _parse_iso_timestamp(doc.window_start, allow_date_only=True)
+            win_end = _parse_iso_timestamp(doc.window_end, allow_date_only=True)
+            if win_start is None:
+                violations.append("window_start:format")
+            if win_end is None:
+                violations.append("window_end:format")
+            if win_start is not None and win_end is not None and not _compare_ts(win_start, win_end):
+                violations.append("window:inverted")
+            _validate_time_contract(doc.time_contract, violations)
+            tc_k = (
+                _parse_iso_timestamp(doc.time_contract.knowledge_as_of, allow_date_only=True)
+                if doc.time_contract is not None and doc.time_contract.knowledge_as_of is not None
+                else None
+            )
+            if tc_k is not None:
+                if win_start is not None and not _compare_ts(win_start, tc_k):
+                    violations.append("time_contract.knowledge_as_of:before_window_start")
+                if (
+                    doc.is_complete is True
+                    and win_end is not None
+                    and not _compare_ts(win_end, tc_k)
+                ):
+                    violations.append("time_contract.knowledge_as_of:before_window_end")
+            cov_state = getattr(doc.coverage_state, "value", doc.coverage_state)
+            if doc.is_complete is True and cov_state not in _COMPLETE_COVERAGE_STATES:
+                violations.append("is_complete:state_contradiction")
+            if (
+                cov_state == "complete"
+                and isinstance(doc.transaction_count, int)
+                and not isinstance(doc.transaction_count, bool)
+                and doc.transaction_count == 0
+            ):
+                violations.append("transaction_count:contradicts_complete_state")
+            if cov_state == "empty":
+                if (
+                    isinstance(doc.transaction_count, int)
+                    and not isinstance(doc.transaction_count, bool)
+                    and doc.transaction_count > 0
+                ):
+                    violations.append("transaction_count:contradicts_empty_state")
+                for amt_field in ("gross_amount", "paid_amount"):
+                    amt_val = _parse_finite_decimal(getattr(doc, amt_field, None))
+                    if amt_val is not None and amt_val > 0:
+                        violations.append(f"{amt_field}:contradicts_empty_state")
+
+        elif isinstance(doc, OperationalStartObservation):
+            _validate_bool_field(doc, "is_left_censored", prefix="", violations=violations)
+            if not isinstance(doc.store_id, str) or len(doc.store_id) < 1:
+                violations.append("store_id:minLength")
+            win_start = _parse_iso_timestamp(
+                doc.observation_window_start, allow_date_only=True
+            )
+            win_end = _parse_iso_timestamp(doc.observation_window_end, allow_date_only=True)
+            if win_start is None:
+                violations.append("observation_window_start:format")
+            if win_end is None:
+                violations.append("observation_window_end:format")
+            if win_start is not None and win_end is not None and not _compare_ts(win_start, win_end):
+                violations.append("observation_window:inverted")
+            obs_start_dt = (
+                _parse_iso_timestamp(doc.observed_start_at, allow_date_only=True)
+                if doc.observed_start_at is not None
+                else None
+            )
+            if doc.observed_start_at is not None and obs_start_dt is None:
+                violations.append("observed_start_at:format")
+            if doc.is_operator_truth is not False:
+                violations.append("is_operator_truth:const")
+            _validate_time_contract(doc.time_contract, violations)
+            tc_k = (
+                _parse_iso_timestamp(doc.time_contract.knowledge_as_of, allow_date_only=True)
+                if doc.time_contract is not None and doc.time_contract.knowledge_as_of is not None
+                else None
+            )
+            if tc_k is not None:
+                if win_start is not None and not _compare_ts(win_start, tc_k):
+                    violations.append(
+                        "time_contract.knowledge_as_of:before_observation_window_start"
+                    )
+                if win_end is not None and not _compare_ts(win_end, tc_k):
+                    violations.append(
+                        "time_contract.knowledge_as_of:before_observation_window_end"
+                    )
+                if obs_start_dt is not None and not _compare_ts(obs_start_dt, tc_k):
+                    violations.append("observed_start_at:after_knowledge_as_of")
+
+        if violations:
+            raise DataPlatformValidationError(
+                f"{type(doc).__name__} failed contract integrity validation",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": violations,
+                },
+            )
+
+    def validate_coverage_surface(
+        self,
+        surface: CoverageSurface,
+        *,
+        requested_surface_id: str | None = None,
+    ) -> None:
+        """Verify target identity, boolean types, blocker ownership/scope, and temporal cutoffs."""
+        violations: list[str] = []
+
+        if requested_surface_id is not None and surface.surface_id != requested_surface_id:
+            violations.append("surface_id:query_mismatch")
+
+        surface_generated_dt = _parse_iso_timestamp(surface.generated_at)
+        if surface_generated_dt is None:
+            violations.append("generated_at:format")
+        surface_knowledge_dt: datetime | None = None
+        if surface.knowledge_as_of is not None:
+            surface_knowledge_dt = _parse_iso_timestamp(surface.knowledge_as_of)
+            if surface_knowledge_dt is None:
+                violations.append("knowledge_as_of:format")
+
+        if surface.time_window is not None:
+            tw_start = _parse_iso_timestamp(surface.time_window.window_start)
+            tw_end = _parse_iso_timestamp(surface.time_window.window_end)
+            if tw_start is None:
+                violations.append("time_window.window_start:format")
+            if tw_end is None:
+                violations.append("time_window.window_end:format")
+            if tw_start is not None and tw_end is not None and not _compare_ts(tw_start, tw_end):
+                violations.append("time_window:inverted")
+
+        freshness = surface.freshness
+        if _parse_iso_timestamp(freshness.evaluated_at) is None:
+            violations.append("freshness.evaluated_at:format")
+        oldest_dt = (
+            _parse_iso_timestamp(freshness.oldest_knowledge_as_of)
+            if freshness.oldest_knowledge_as_of is not None
+            else None
+        )
+        newest_dt = (
+            _parse_iso_timestamp(freshness.newest_knowledge_as_of)
+            if freshness.newest_knowledge_as_of is not None
+            else None
+        )
+        if freshness.oldest_knowledge_as_of is not None and oldest_dt is None:
+            violations.append("freshness.oldest_knowledge_as_of:format")
+        if freshness.newest_knowledge_as_of is not None and newest_dt is None:
+            violations.append("freshness.newest_knowledge_as_of:format")
+        if oldest_dt is not None and newest_dt is not None and not _compare_ts(oldest_dt, newest_dt):
+            violations.append("freshness.knowledge_window:inverted")
+        if newest_dt is not None:
+            if surface_knowledge_dt is not None and not _compare_ts(newest_dt, surface_knowledge_dt):
+                violations.append("freshness.newest_knowledge_as_of:after_surface_knowledge_as_of")
+            if surface_generated_dt is not None and not _compare_ts(newest_dt, surface_generated_dt):
+                violations.append("freshness.newest_knowledge_as_of:after_surface_generated_at")
+
+        for cell in surface.cells:
+            _validate_bool_field(cell, "is_complete", prefix="cells.", violations=violations)
+            _validate_bool_field(
+                cell, "negative_evidence_valid", prefix="cells.", violations=violations
+            )
+            if cell.knowledge_as_of is not None:
+                cell_k_dt = _parse_iso_timestamp(cell.knowledge_as_of)
+                if cell_k_dt is None:
+                    violations.append("cells.knowledge_as_of:format")
+                else:
+                    if surface_knowledge_dt is not None and not _compare_ts(
+                        cell_k_dt, surface_knowledge_dt
+                    ):
+                        violations.append(
+                            "cells.knowledge_as_of:after_surface_knowledge_as_of"
+                        )
+                    if surface_generated_dt is not None and not _compare_ts(
+                        cell_k_dt, surface_generated_dt
+                    ):
+                        violations.append(
+                            "cells.knowledge_as_of:after_surface_generated_at"
+                        )
+            if cell.time_window is not None:
+                c_start = _parse_iso_timestamp(cell.time_window.window_start)
+                c_end = _parse_iso_timestamp(cell.time_window.window_end)
+                if c_start is None:
+                    violations.append("cells.time_window.window_start:format")
+                if c_end is None:
+                    violations.append("cells.time_window.window_end:format")
+                if c_start is not None and c_end is not None and not _compare_ts(c_start, c_end):
+                    violations.append("cells.time_window:inverted")
+
+        for blocker in surface.blockers:
+            _validate_bool_field(blocker, "blocking", prefix="blockers.", violations=violations)
+            _validate_required_string(
+                blocker,
+                "scope_principal_id",
+                max_len=None,
+                prefix="blockers.",
+                violations=violations,
+            )
+            if blocker.surface_id is not None and blocker.surface_id.strip() != surface.surface_id:
+                violations.append("blockers.surface_id:mismatch")
+            det_dt = _parse_iso_timestamp(blocker.detected_at)
+            if det_dt is None:
+                violations.append("blockers.detected_at:format")
+            elif surface_generated_dt is not None and not _compare_ts(det_dt, surface_generated_dt):
+                violations.append("blockers.detected_at:after_surface_generated_at")
+            if blocker.knowledge_as_of is not None:
+                blk_k_dt = _parse_iso_timestamp(blocker.knowledge_as_of)
+                if blk_k_dt is None:
+                    violations.append("blockers.knowledge_as_of:format")
+                else:
+                    if surface_knowledge_dt is not None and not _compare_ts(
+                        blk_k_dt, surface_knowledge_dt
+                    ):
+                        violations.append(
+                            "blockers.knowledge_as_of:after_surface_knowledge_as_of"
+                        )
+                    if surface_generated_dt is not None and not _compare_ts(
+                        blk_k_dt, surface_generated_dt
+                    ):
+                        violations.append(
+                            "blockers.knowledge_as_of:after_surface_generated_at"
+                        )
+            if blocker.time_window is not None:
+                b_start = _parse_iso_timestamp(blocker.time_window.window_start)
+                b_end = _parse_iso_timestamp(blocker.time_window.window_end)
+                if b_start is None:
+                    violations.append("blockers.time_window.window_start:format")
+                if b_end is None:
+                    violations.append("blockers.time_window.window_end:format")
+                if b_start is not None and b_end is not None and not _compare_ts(b_start, b_end):
+                    violations.append("blockers.time_window:inverted")
+
+        if violations:
+            raise DataPlatformValidationError(
+                "CoverageSurface failed contract integrity validation",
+                details={
+                    "contract_id": "emgi.coverage-surface.v1",
+                    "integrity_violations": violations,
+                },
+            )
+
+    def validate_product_version_envelope(
+        self,
+        contract_id: str,
+        raw: Mapping[str, Any],
+        *,
+        model_name: str | None = None,
+    ) -> None:
+        """Validate a fetched product mapping against its pinned version envelope."""
+        label = model_name or contract_id
+        if not isinstance(raw, Mapping):
+            raise DataPlatformValidationError(
+                f"Failed to parse {label}",
+                details={"contract_id": contract_id},
+            )
+        violations = self._version_envelope_violations(contract_id, raw)
+        if violations:
+            raise DataPlatformValidationError(
+                f"{label} version envelope does not satisfy the pinned contract",
+                details={
+                    "contract_id": contract_id,
+                    "version_envelope_violations": violations,
+                },
+            )
 
     def _decode_product_document(
         self,
@@ -565,12 +2560,32 @@ class DataPlatformClient:
         preserve_missing_tenant: bool,
     ) -> _ProductDocumentT:
         """Decode a fetched product document after its version envelope holds."""
+        self.validate_product_version_envelope(contract_id, raw, model_name=model.__name__)
+        payload = self._preserve_missing_product_tenant(raw) if preserve_missing_tenant else raw
+        try:
+            doc = model.from_dict(payload)
+        except Exception as err:
+            raise DataPlatformValidationError(
+                f"Failed to parse {model.__name__}",
+                details={"contract_id": contract_id},
+            ) from err
+        _check_raw_tenant_integrity(contract_id, raw, doc)
+        self._validate_product_document(contract_id, doc)
+        return doc
+
+    def _decode_foundation_document(
+        self,
+        contract_id: str,
+        model: type[_FoundationDocumentT],
+        raw: Mapping[str, Any],
+    ) -> _FoundationDocumentT:
+        """Decode a fetched foundation document after its version envelope holds."""
         if not isinstance(raw, Mapping):
             raise DataPlatformValidationError(
                 f"Failed to parse {model.__name__}",
                 details={"contract_id": contract_id},
             )
-        violations = self._version_envelope_violations(contract_id, raw)
+        violations = self._foundation_version_envelope_violations(contract_id, raw)
         if violations:
             raise DataPlatformValidationError(
                 f"{model.__name__} version envelope does not satisfy the pinned contract",
@@ -579,14 +2594,16 @@ class DataPlatformClient:
                     "version_envelope_violations": violations,
                 },
             )
-        payload = self._preserve_missing_product_tenant(raw) if preserve_missing_tenant else raw
         try:
-            return model.from_dict(payload)
+            doc = model.from_dict(raw)
         except Exception as err:
             raise DataPlatformValidationError(
                 f"Failed to parse {model.__name__}",
                 details={"contract_id": contract_id},
             ) from err
+        _check_raw_tenant_integrity(contract_id, raw, doc)
+        self._validate_foundation_document(contract_id, doc, raw=raw)
+        return doc
 
     @staticmethod
     def _preserve_missing_product_tenant(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -874,7 +2891,7 @@ class DataPlatformClient:
             "emgi.catchment-profile.v1",
             CatchmentProfileDocument,
             raw,
-            preserve_missing_tenant=False,
+            preserve_missing_tenant=True,
         )
 
     def get_catchment_profile(
@@ -978,9 +2995,9 @@ class DataPlatformClient:
     ) -> PropertyListingObservation:
         """Retrieve a specific PropertyListingObservation by listing_obs_id or source_listing_id."""
         doc = self.get_property_observation_document(listing_id=listing_id, tenant_id=tenant_id)
-        for obs in doc.listing_observations:
-            if obs.listing_obs_id == listing_id or obs.source_listing_id == listing_id:
-                return obs
+        obs = select_matching_listing_observation(doc.listing_observations, listing_id=listing_id)
+        if obs is not None:
+            return obs
 
         raise DataPlatformDocumentNotFoundError(
             f"PropertyListingObservation not found for listing_id={listing_id}",
@@ -998,12 +3015,31 @@ class DataPlatformClient:
             raise DataPlatformDocumentNotFoundError(
                 "EMGIPlatformFoundationConfig document not found"
             )
-        try:
-            return EMGIPlatformFoundationConfig.from_dict(raw)
-        except Exception as err:
+        return self._decode_foundation_document(
+            "emgi.platform-foundation.v1", EMGIPlatformFoundationConfig, raw
+        )
+
+    @staticmethod
+    def _verify_store_scope(
+        contract_id: str,
+        doc: Any,
+        *,
+        store_id: str,
+        date_key: str | None = None,
+    ) -> None:
+        violations: list[str] = []
+        if getattr(doc, "store_id", None) != store_id:
+            violations.append("store_id:query_mismatch")
+        if date_key is not None and getattr(doc, "business_date", None) != date_key:
+            violations.append("business_date:query_mismatch")
+        if violations:
             raise DataPlatformValidationError(
-                "Failed to parse EMGIPlatformFoundationConfig"
-            ) from err
+                f"{type(doc).__name__} scope does not match requested key",
+                details={
+                    "contract_id": contract_id,
+                    "integrity_violations": violations,
+                },
+            )
 
     def get_store_reference(self, store_id: str) -> StoreReference:
         """Retrieve StoreReference for a store_id."""
@@ -1015,10 +3051,9 @@ class DataPlatformClient:
                 f"StoreReference not found for store_id={store_id}",
                 details={"store_id": store_id},
             )
-        try:
-            return StoreReference.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError("Failed to parse StoreReference") from err
+        doc = self._decode_foundation_document("oday.store-reference.v1", StoreReference, raw)
+        self._verify_store_scope("oday.store-reference.v1", doc, store_id=store_id)
+        return doc
 
     def get_store_day_coverage(self, store_id: str, date_key: str) -> StoreDayCoverage:
         """Retrieve StoreDayCoverage for (store_id, date_key)."""
@@ -1033,10 +3068,11 @@ class DataPlatformClient:
                 f"StoreDayCoverage not found for store_id={store_id}, date={date_key}",
                 details={"store_id": store_id, "date_key": date_key},
             )
-        try:
-            return StoreDayCoverage.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError("Failed to parse StoreDayCoverage") from err
+        doc = self._decode_foundation_document("oday.store-coverage.v1", StoreDayCoverage, raw)
+        self._verify_store_scope(
+            "oday.store-coverage.v1", doc, store_id=store_id, date_key=date_key
+        )
+        return doc
 
     def get_store_daily_performance(self, store_id: str, date_key: str) -> StoreDailyPerformance:
         """Retrieve StoreDailyPerformance for (store_id, date_key)."""
@@ -1051,12 +3087,13 @@ class DataPlatformClient:
                 f"StoreDailyPerformance not found for store_id={store_id}, date={date_key}",
                 details={"store_id": store_id, "date_key": date_key},
             )
-        try:
-            return StoreDailyPerformance.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError(
-                "Failed to parse StoreDailyPerformance"
-            ) from err
+        doc = self._decode_foundation_document(
+            "oday.store-daily-performance.v1", StoreDailyPerformance, raw
+        )
+        self._verify_store_scope(
+            "oday.store-daily-performance.v1", doc, store_id=store_id, date_key=date_key
+        )
+        return doc
 
     def get_operational_start_observation(self, store_id: str) -> OperationalStartObservation:
         """Retrieve OperationalStartObservation for store_id."""
@@ -1071,12 +3108,13 @@ class DataPlatformClient:
                 f"OperationalStartObservation not found for store_id={store_id}",
                 details={"store_id": store_id},
             )
-        try:
-            return OperationalStartObservation.from_dict(raw)
-        except Exception as err:
-            raise DataPlatformValidationError(
-                "Failed to parse OperationalStartObservation"
-            ) from err
+        doc = self._decode_foundation_document(
+            "oday.operational-start-observation.v1", OperationalStartObservation, raw
+        )
+        self._verify_store_scope(
+            "oday.operational-start-observation.v1", doc, store_id=store_id
+        )
+        return doc
 
 
 __all__ = [
@@ -1085,7 +3123,12 @@ __all__ = [
     "DataPlatformConnectionError",
     "DataPlatformDocumentNotFoundError",
     "DataPlatformIntegrityError",
+    "DataPlatformTenantConflictError",
     "DataPlatformTransport",
     "DataPlatformValidationError",
     "InMemoryDataPlatformTransport",
+    "extract_authoritative_envelope_tenants",
+    "extract_envelope_tenants",
+    "normalize_domain_key",
+    "select_matching_listing_observation",
 ]

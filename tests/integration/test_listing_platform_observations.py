@@ -598,3 +598,80 @@ def test_candidate_promotion_tenant_isolation_mismatch() -> None:
             context=ctx,
         )
     assert exc_info.value.code == DenialCode.TENANT_SCOPE_DENIED
+
+
+def test_platform_bridge_selects_matching_observation_from_multi_item_document() -> None:
+    """Verify bridge selects the requested listing/property/history rather than the first item."""
+    other_prop = PropertyEntity(
+        property_id="PROP-TPE-OTHER-002",
+        county="台北市",
+        district="信義區",
+        normalized_address="台北市信義區松壽路1號",
+        created_at="2026-07-01T00:00:00Z",
+        updated_at="2026-07-15T00:00:00Z",
+        h3_index="8928308280fffff",
+        latitude=25.033,
+        longitude=121.565,
+        total_floors=5,
+    )
+    other_obs = PropertyListingObservation(
+        listing_obs_id="OBS-591-OTHER",
+        property_id="PROP-TPE-OTHER-002",
+        source_listing_id="s591-other",
+        channel="591",
+        monthly_rent=88000.0,
+        floor_area_ping=35.0,
+        target_floor="1F",
+        listing_status=ListingStatus.ACTIVE,
+        observed_at="2026-07-15T08:00:00Z",
+        first_seen_at="2026-07-01T00:00:00Z",
+        last_seen_at="2026-07-15T08:00:00Z",
+    )
+    other_hist = ListingStatusHistory(
+        listing_obs_id="OBS-591-OTHER",
+        property_id="PROP-TPE-OTHER-002",
+        current_status=ListingStatus.ACTIVE,
+        days_on_market=7.0,
+        first_seen_at="2026-07-01T00:00:00Z",
+        last_seen_at="2026-07-15T08:00:00Z",
+    )
+    target_hist = SAMPLE_OBSERVATION_DOCUMENT.status_histories[0]
+    multi_doc = PropertyObservationDocument(
+        created_at=SAMPLE_OBSERVATION_DOCUMENT.created_at,
+        properties=[other_prop, SAMPLE_PROPERTY_ENTITY],
+        listing_observations=[other_obs, SAMPLE_LISTING_OBSERVATION],
+        status_histories=[other_hist, target_hist],
+        metadata={"tenant_id": "tenant-a"},
+    )
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.property-observation.v1", "DOC-MULTI", multi_doc.to_dict())
+    facade = MarketDataFacade(client=DataPlatformClient(transport=transport), enforce_auth=True)
+    bridge = AssistedListingPlatformBridge(facade=facade)
+    principal = _authorized_principal("tenant-a", Role.EXPANSION_USER)
+
+    enrichment = bridge.reconcile_observation_for_listing(
+        listing_id="OBS-591-99881122",
+        tenant_id="tenant-a",
+        principal=principal,
+    )
+    assert enrichment is not None
+    assert enrichment.listing_obs_id == "OBS-591-99881122"
+    assert enrichment.listing_observation.monthly_rent == 48000.0
+    assert enrichment.property_id == "PROP-TPE-DAAN-001"
+    assert enrichment.status_history is not None
+    assert enrichment.status_history.listing_obs_id == "OBS-591-99881122"
+
+    by_source = bridge.reconcile_observation_for_listing(
+        source_listing_id="s591-99881122",
+        tenant_id="tenant-a",
+        principal=principal,
+    )
+    assert by_source is not None
+    assert by_source.listing_obs_id == "OBS-591-99881122"
+
+    missing = bridge.reconcile_observation_for_listing(
+        listing_id="OBS-DOES-NOT-EXIST",
+        tenant_id="tenant-a",
+        principal=principal,
+    )
+    assert missing is None
