@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { InterventionWorkspace } from "../InterventionWorkspace";
 import { COMMAND_LABELS, type LifecycleCommand } from "../lifecycleCommandContract";
 import type { ActorScope } from "../interventionContract";
-import fixture from "./fixtures/nativeInterventionLifecycle.json";
+import { zeroControlLifecycleProjection as fixture } from "./fixtures/zeroControlLifecycleProjection";
 const samples = fixture.samples;
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const copy = <T,>(v: T): T => structuredClone(v);
@@ -71,8 +71,8 @@ function fill(sample: typeof samples[number]) {
 }
 async function review(sample: typeof samples[number]) { await open(sample.command as LifecycleCommand); fill(sample); fireEvent.click(screen.getByTestId("lifecycle-submit")); await waitFor(() => expect(screen.getByTestId("lifecycle-submit")).toHaveTextContent("確認並提交操作")); }
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); window.sessionStorage.clear(); });
-describe("native thirteen command forms in the existing nine sections", () => {
-  it.each(samples)("$name confirms only after its actual receipt, CID proof and related native reads", async sample => {
+describe("native thirteen command forms with current zero-control L1 projections", () => {
+  it.each(samples)("$name confirms only after its projected receipt, CID proof and related reads", async sample => {
     const run = mount(sample); await review(sample); expect(run.posts()).toHaveLength(0);
     fireEvent.click(screen.getByTestId("lifecycle-submit")); await waitFor(() => expect(run.confirmed).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByTestId("lifecycle-confirmed")).toBeInTheDocument());
@@ -82,6 +82,12 @@ describe("native thirteen command forms in the existing nine sections", () => {
     if (sample.label) expect(run.fetch.mock.calls.some(([url]) => String(url).endsWith("/label"))).toBe(true);
     if (sample.child) expect(run.fetch.mock.calls.some(([url]) => String(url).includes(sample.child!.intervention_id + "?lifecycle_correlation_id="))).toBe(true);
     expect(run.fetch.mock.calls.every(([url]) => !String(url).includes("/audit/events"))).toBe(true);
+    if (sample.name === "evaluate") {
+      expect(screen.getByText("僅描述，不可宣稱因果。")).toBeInTheDocument();
+      expect(screen.getByText("no_control_group")).toBeInTheDocument();
+      expect(screen.getByText("100")).toBeInTheDocument();
+      expect(screen.queryByTestId("intervention-effect-withheld")).not.toBeInTheDocument();
+    }
   });
   it("does not turn a browser persona or manual role label into a command grant", async () => {
     const sample = samples.find(s => s.command === "assign")!;
@@ -143,8 +149,8 @@ describe("native thirteen command forms in the existing nine sections", () => {
   });
 });
 
-// Bounded source-arithmetic projections; the original17 native API captures above
-// remain byte exact. These two controls stop predictable ambiguity before POST.
+// Bounded source-arithmetic controls over the L1 projection above; the original
+// historical JSON remains byte exact. These stop predictable ambiguity before POST.
 describe("default child duration preflight", () => {
   it("requires an existing explicit replacement end before allowing adjustment confirmation", async () => {
     const sample = copy(samples.find(s => s.command === "adjust")!);
