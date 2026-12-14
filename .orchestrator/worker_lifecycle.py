@@ -447,7 +447,21 @@ def process_queue(
         if queue_event_is_orphaned(config, event, existing_record, related_workers):
             continue
         record = queue_event_record(state, event_id)
-        if record.get("status") in {"started", "manual_pending", "completed", "failed"}:
+        if record.get("status") == "manual_pending":
+            # The native holder predicate owns the complete retry/fallback
+            # lineage. A child may carry the original lease across a restart.
+            target = normalize_agent_id(str(event.get("target_agent") or event.get("agent_id") or ""))
+            if ((record.get("run_id") or record.get("lease_owner")) and target and any(
+                worker.get("status") == "running" and worker.get("run_id")
+                and worker.get("task_id") == event.get("task_id")
+                and normalize_agent_id(str(worker.get("logical_agent_id") or worker.get("agent_id") or "")) == target
+                for worker in queue_event_holders(state, event_id)
+            ) and not stale_dispatch_skip_message(config, event, task_map)):
+                record["status"] = "started"
+                sync_dispatched_task_status(config, event)
+                changed = True
+            continue
+        if record.get("status") in {"started", "completed", "failed"}:
             continue
         if record.get("status") == "retry_backoff":
             next_retry_at = _parse_iso_utc(str(record.get("next_retry_at") or ""))
@@ -470,7 +484,7 @@ def process_queue(
         ):
             continue
         if active_worker:
-            desired_status = "manual_pending" if active_worker.get("status") in {"manual_pending", "waiting_approval"} else "started"
+            desired_status = "started" if active_worker.get("status") == "running" else "manual_pending"
             if record.get("status") != desired_status or record.get("run_id") != active_worker.get("run_id"):
                 record["status"] = desired_status
                 record["run_id"] = active_worker.get("run_id") or event_id
@@ -478,7 +492,10 @@ def process_queue(
                 record["lease_acquired_at"] = record.get("lease_acquired_at") or active_worker.get("lease_acquired_at") or utc_now()
                 record["lease_expires_at"] = active_worker.get("lease_expires_at") or queue_lease_expiry(config)
                 record["processed_at"] = record.get("processed_at") or utc_now()
-                sync_dispatched_task_status(config, event)
+                # This run has already started. Restore its binding once;
+                # the status writer validates mutable actions on fresh data.
+                if desired_status == "started":
+                    sync_dispatched_task_status(config, event)
                 changed = True
             continue
         skip_message = stale_dispatch_skip_message(config, event, task_map)
@@ -894,7 +911,8 @@ def process_queue(
         record.pop("last_wait_reason", None)
         record.pop(model_rotation.DISPATCH_WAIT_KEY, None)
         record.pop("next_retry_at", None)
-        sync_dispatched_task_status(config, event)
+        if record["status"] == "started":
+            sync_dispatched_task_status(config, event)
         changed = True
     return changed
 
