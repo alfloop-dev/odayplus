@@ -1278,6 +1278,15 @@ def _row_label_maturity_time(row: PreparedRow) -> datetime:
     return maturity_time
 
 
+def _row_training_availability_time(row: PreparedRow) -> datetime:
+    """A mature label alone does not make a delayed feature row available."""
+    return max(
+        _row_label_maturity_time(row),
+        _timestamp(row.mapping["feature_snapshot_time"]),
+        _row_prediction_origin_time(row),
+    )
+
+
 def _holdout_maturity_cutoff(holdout_rows: Sequence[PreparedRow]) -> datetime:
     min_holdout_time = min(row.temporal_value for row in holdout_rows)
     first_holdout_prediction_time = min(_row_prediction_origin_time(row) for row in holdout_rows)
@@ -1304,14 +1313,15 @@ def _temporal_split(
     maturity_cutoff = _holdout_maturity_cutoff(holdout)
     pre_cutoff = tuple(row for row in rows if row.temporal_value < cutoff)
     training = tuple(
-        row for row in pre_cutoff if _row_label_maturity_time(row) <= maturity_cutoff
+        row for row in pre_cutoff if _row_training_availability_time(row) <= maturity_cutoff
     )
     if len(training) < 2:
         if len(training) < len(pre_cutoff):
             raise ModelReadyDataError(
-                "temporal split produced an undersized mature training partition "
-                f"({len(training)} mature row(s), {len(pre_cutoff) - len(training)} "
-                f"immature row(s) excluded at holdout cutoff {maturity_cutoff.isoformat()})"
+                "temporal split produced an undersized available training partition "
+                f"({len(training)} available row(s), {len(pre_cutoff) - len(training)} "
+                "immature row(s) or unavailable features/predictions excluded at "
+                f"holdout cutoff {maturity_cutoff.isoformat()})"
             )
         raise ModelReadyDataError("temporal split produced an empty or undersized partition")
     return training, holdout
@@ -1321,7 +1331,7 @@ def _validate_temporal_partition(
     training_rows: Sequence[PreparedRow],
     holdout_rows: Sequence[PreparedRow],
 ) -> tuple[datetime, datetime, datetime]:
-    """Verify training rows strictly precede holdout and are mature by cutoff."""
+    """Verify observation order and the split's full row-availability boundary."""
     if len(training_rows) < 2 or not holdout_rows:
         raise ModelReadyDataError(
             "temporal validation requires non-empty training (>=2) and holdout partitions"
@@ -1333,14 +1343,20 @@ def _validate_temporal_partition(
             "temporal validation requires all training rows to precede holdout cutoff"
         )
     maturity_cutoff = _holdout_maturity_cutoff(holdout_rows)
-    training_maturities = tuple(_row_label_maturity_time(row) for row in training_rows)
-    immature_count = sum(1 for ts in training_maturities if ts > maturity_cutoff)
-    if immature_count > 0:
+    unavailable_count = sum(
+        _row_training_availability_time(row) > maturity_cutoff for row in training_rows
+    )
+    if unavailable_count > 0:
         raise ModelReadyDataError(
-            f"temporal validation rejected {immature_count} training row(s) whose "
-            f"labels are not mature by holdout cutoff {maturity_cutoff.isoformat()}"
+            f"temporal validation rejected {unavailable_count} training row(s): "
+            "labels are not mature by holdout cutoff or features/predictions "
+            f"are not available by holdout cutoff {maturity_cutoff.isoformat()}"
         )
-    return min_holdout_time, maturity_cutoff, max(training_maturities)
+    return (
+        min_holdout_time,
+        maturity_cutoff,
+        max(_row_label_maturity_time(row) for row in training_rows),
+    )
 
 
 def _extract_prediction_interval(

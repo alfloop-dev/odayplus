@@ -1664,10 +1664,13 @@ def _raw_liquidity_rows(
     return rows
 
 
+@pytest.mark.parametrize("late_times", ("none", "snapshot_and_prediction", "prediction"))
 def test_survival_temporal_validation_and_training_preserve_normalized_mae_semantics(
     monkeypatch: pytest.MonkeyPatch,
+    late_times: str,
 ) -> None:
     spec = MODEL_SPECS["avm-liquidity"]
+    captured_fits: list[list[Any]] = []
 
     class FakeSurvivalAdapter:
         def __init__(self, *, model_version: str = "avm-liquidity-coxph-v1", **_kwargs: Any) -> None:
@@ -1677,6 +1680,7 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
 
         def fit(self, records: Any) -> Any:
             items = list(records)
+            captured_fits.append(items)
             self._mean_duration = sum(r.duration_days for r in items) / len(items)
             self.training_metadata = {
                 "sample_count": len(items),
@@ -1696,8 +1700,15 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
         FakeSurvivalAdapter,
     )
 
+    rows = _raw_liquidity_rows()
+    if late_times != "none":
+        # Reviewer reproduction: an old, mature outcome with March 7 features
+        # must not train a temporal model evaluated from March 6.
+        rows[1]["prediction_origin_time"] = rows[130]["prediction_origin_time"]
+        if late_times == "snapshot_and_prediction":
+            rows[1]["feature_snapshot_time"] = rows[130]["feature_snapshot_time"]
     loaded = LoadedModelReadyRows(
-        rows=tuple(_raw_liquidity_rows()),
+        rows=tuple(rows),
         relation=spec.relation,
         bounds=DataBounds(
             datetime(2026, 1, 1, tzinfo=UTC),
@@ -1711,6 +1722,9 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
     training, holdout = _temporal_split(prepared, holdout_fraction=spec.holdout_fraction)
     cutoff = min(row.temporal_value for row in holdout)
     pre_cutoff_count = sum(1 for row in prepared if row.temporal_value < cutoff)
+    if late_times != "none":
+        assert all(row.deal_outcome.outcome_id != "outcome-0001" for row in training)
+    assert len(training) == (75 if late_times == "none" else 74)
     assert len(training) < pre_cutoff_count
     assert all(row.deal_outcome.outcome_id != "outcome-0127" for row in training)
     assert all(
@@ -1761,6 +1775,18 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
         bounds=loaded.bounds,
     )
     assert train_result.temporal_validation.passed
+    # The temporal candidate and baseline use exactly the same eligible rows;
+    # the later full-snapshot candidate fit is intentionally a different fit.
+    assert len(captured_fits) == 3
+    expected_training_ids = [row.deal_outcome.valuation_id for row in training]
+    assert [item.valuation_id for item in captured_fits[0]] == expected_training_ids
+    assert [item.valuation_id for item in captured_fits[1]] == expected_training_ids
+    assert len(captured_fits[2]) == len(prepared)
+    assert train_result.temporal_validation.evaluation_evidence["baseline"][
+        "prediction_sum"
+    ] == pytest.approx(
+        sum(item.duration_days for item in captured_fits[1]) / len(training) * len(holdout)
+    )
     registered_version = repository.get_model_version(spec.model_name, "2026.07.24.1")
     assert registered_version is not None
     assert all(isinstance(val, float) for val in registered_version.metrics.values())
@@ -1770,6 +1796,10 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
     assert registered_card is not None
     assert registered_card.is_complete
     assert len(registered_card.segment_metrics) == 2
+    serialized_report = json.loads(json.dumps(train_result.temporal_validation.to_dict()))
+    assert registered_card.calibration_summary["training_rows"] == len(training)
+    assert registered_card.calibration_summary["evaluation_evidence"] == serialized_report["evaluation_evidence"]
+    assert list(registered_card.segment_metrics) == serialized_report["segments"]
 
     # Survival zero-denominator fails closed
     zero_loaded = replace(loaded, rows=tuple(_raw_liquidity_rows(zero_holdout_durations=True)))
@@ -1896,6 +1926,100 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
     serialized_ne_card = json.loads(json.dumps(ne_card.to_dict(), allow_nan=False))
     assert serialized_ne_card["calibration_summary"]["comparison"] == serialized_ne_report["comparison"]
     assert serialized_ne_card["segment_metrics"] == serialized_ne_report["segments"]
+
+
+@pytest.mark.parametrize("model_key", ("forecastops", "avm-liquidity"))
+@pytest.mark.parametrize("late_times", ("snapshot_and_prediction", "prediction"))
+@pytest.mark.parametrize("early_holdout_prediction", (False, True))
+def test_temporal_row_availability_is_shared_by_split_and_direct_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    model_key: str,
+    late_times: str,
+    early_holdout_prediction: bool,
+) -> None:
+    spec = MODEL_SPECS[model_key]
+    loaded = _loaded(_raw_forecast_rows(240)) if model_key == "forecastops" else replace(
+        _loaded(_raw_liquidity_rows()), relation=spec.relation
+    )
+    prepared = prepare_model_rows(spec, loaded)
+    training, holdout = _temporal_split(prepared, holdout_fraction=spec.holdout_fraction)
+    if early_holdout_prediction:
+        # The first prediction, not just observation_date, bounds availability.
+        holdout = tuple(
+            replace(row, mapping={
+                **row.mapping,
+                "feature_snapshot_time": row.mapping["feature_snapshot_time"] - timedelta(days=2),
+                "prediction_origin_time": row.mapping["prediction_origin_time"] - timedelta(days=2),
+            })
+            for row in holdout
+        )
+        by_id = {row.mapping["entity_id"]: row for row in holdout}
+        prepared = tuple(by_id.get(row.mapping["entity_id"], row) for row in prepared)
+        training, holdout = _temporal_split(prepared, holdout_fraction=spec.holdout_fraction)
+    boundary = min(
+        min(row.temporal_value for row in holdout),
+        min(row.mapping["prediction_origin_time"] for row in holdout),
+    )
+    original = training[1]
+
+    def delayed(row: Any) -> Any:
+        mapping = {**row.mapping, "prediction_origin_time": boundary + timedelta(days=1)}
+        if late_times == "snapshot_and_prediction":
+            mapping["feature_snapshot_time"] = boundary + timedelta(hours=1)
+        return replace(row, mapping=mapping)
+
+    late_row = delayed(original)
+    assert late_row.label_maturity_time <= boundary
+    assert late_row.mapping["feature_snapshot_time"] < late_row.mapping["prediction_origin_time"]
+    changed = tuple(late_row if row is original else row for row in prepared)
+    filtered, unchanged_holdout = _temporal_split(changed, holdout_fraction=spec.holdout_fraction)
+    assert unchanged_holdout == holdout
+    assert filtered == tuple(row for row in training if row is not original)
+
+    def unexpected_fit(**_kwargs: Any) -> Any:
+        pytest.fail("direct validation fitted a model before checking row availability")
+
+    monkeypatch.setattr(
+        "product_ops.modeling.release.LifelinesLiquiditySurvivalAdapter", unexpected_fit
+    )
+    with pytest.raises(ModelReadyDataError, match="features/predictions are not available"):
+        if model_key == "forecastops":
+            _validate_regression_temporally(
+                spec, (*filtered, late_row), holdout, trainer=unexpected_fit
+            )
+        else:
+            _validate_survival_temporally(spec, (*filtered, late_row), holdout)
+
+    # Excluding unavailable rows must not silently fit an undersized partition.
+    training_ids = {row.mapping["entity_id"] for row in training[1:]}
+    undersized = tuple(
+        delayed(row) if row.mapping["entity_id"] in training_ids else row
+        for row in prepared
+    )
+    with pytest.raises(ModelReadyDataError, match="1 available row"):
+        _temporal_split(undersized, holdout_fraction=spec.holdout_fraction)
+
+    if model_key == "avm-liquidity" and not early_holdout_prediction:
+        # Exercise the same rejection through train(), before artifacts/registry writes.
+        raw_rows = _raw_liquidity_rows()
+        delayed_outcomes = {row.deal_outcome.outcome_id for row in training[1:]}
+        for raw in raw_rows:
+            if raw["outcome_id"] in delayed_outcomes:
+                raw["prediction_origin_time"] = boundary + timedelta(days=1)
+                if late_times == "snapshot_and_prediction":
+                    raw["feature_snapshot_time"] = boundary + timedelta(hours=1)
+        transport = FakeGcsTransport()
+        app = BoundedModelTrainingRelease(
+            source=SimpleNamespace(load=lambda _s, _b: replace(loaded, rows=tuple(raw_rows))),
+            service=LearningHubService(repository=InMemoryLearningHubRepository()),
+            artifact_store=GcsArtifactStore("gs://oday-model-artifacts/production", transport),
+            git_sha="abc1234",
+            actor="ml-training-operator",
+            decision_policy=default_model_performance_drift_policy("tenant-modeling"),
+        )
+        with pytest.raises(ModelReadyDataError, match="1 available row"):
+            app.train(spec=spec, version="2026.07.24.4", bounds=loaded.bounds)
+        assert not transport.objects
 
 
 def test_survival_maturity_excludes_post_cutoff_settlements_and_isolates_future_outcomes(
