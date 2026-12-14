@@ -3950,6 +3950,7 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         normalized_mae: float,
         measured_90d_mae: float,
         segment_mae: float,
+        unmatched_mean_y: float = 0.0,
         mature_count: int = 2003,
         matched_count: int = 2003,
         m6_mature_count: int = 2003,
@@ -3958,6 +3959,7 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         m12_matched_count: int = 2003,
         provenance: str = "authenticated_governed_records",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        matched_cov = matched_count / mature_count
         res = SiteScoreOpeningOutcomeBenchmarkResult(
             observed_count=mature_count,
             eligible_count=mature_count,
@@ -3965,16 +3967,16 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
             m6_coverage_ratio=m6_mature_count / mature_count,
             m12_coverage_ratio=m12_mature_count / mature_count,
             normalized_mae=normalized_mae,
-            p80_coverage=1.0,
-            prediction_coverage_ratio=matched_count / mature_count,
-            interval_bounds_coverage_ratio=1.0,
+            p80_coverage=matched_cov,
+            prediction_coverage_ratio=matched_cov,
+            interval_bounds_coverage_ratio=matched_cov,
             matched_prediction_count=matched_count,
             m6_mature_count=m6_mature_count,
             m12_mature_count=m12_mature_count,
             interval_bounds_count=matched_count,
             in_p80_count=matched_count,
             matched_mean_y=matched_mean_y,
-            unmatched_mean_y=0.0,
+            unmatched_mean_y=unmatched_mean_y,
             realized_revenue_sum=realized_revenue_sum,
             mean_realized_revenue=mean_realized_revenue,
             mature_population_digest="UNAVAILABLE",
@@ -3994,7 +3996,7 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
                         "mae": segment_mae,
                         "m6_coverage": m6_mature_count / mature_count,
                         "m12_coverage": m12_mature_count / mature_count,
-                        "prediction_coverage": matched_count / mature_count,
+                        "prediction_coverage": matched_cov,
                     },
                 },
             ),
@@ -4002,10 +4004,10 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
                 "measured_90d_mae": measured_90d_mae,
                 "matched_prediction_count": matched_count,
                 "matched_mean_realized_revenue": matched_mean_y,
-                "unmatched_mean_realized_revenue": 0.0,
-                "prediction_coverage_ratio": matched_count / mature_count,
-                "interval_bounds_coverage_ratio": 1.0,
-                "p80_coverage_ratio": 1.0,
+                "unmatched_mean_realized_revenue": unmatched_mean_y,
+                "prediction_coverage_ratio": matched_cov,
+                "interval_bounds_coverage_ratio": matched_cov,
+                "p80_coverage_ratio": matched_cov,
                 "mean_realized_revenue": mean_realized_revenue,
                 "m6_matched_prediction_count": m6_matched_count,
                 "m12_matched_prediction_count": m12_matched_count,
@@ -4205,6 +4207,180 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
     verif_29807 = verify_sitescore_gate2_receipt(ok_29807_rec, model_card_artifact=ok_29807_mc)
     assert verif_29807.is_valid is True, verif_29807.errors
     assert verif_29807.reason_code == "RECEIPT_VALIDATED"
+
+    # 8. Reopen #12 partial-match negative counterexamples: negative matched_mean_y or unmatched_mean_y must be rejected
+    neg_matched_a_rec, neg_matched_a_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=-100.0,
+        unmatched_mean_y=900.0,
+        realized_revenue_sum=20_000.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.1,
+        measured_90d_mae=10.0,
+        segment_mae=10.0,
+        mature_count=200,
+        matched_count=160,
+        m6_mature_count=200,
+        m12_mature_count=200,
+        m6_matched_count=200,
+        m12_matched_count=200,
+    )
+    assert neg_matched_a_rec["gate_status"] == "PASSED"
+    verif_neg_matched_a = verify_sitescore_gate2_receipt(neg_matched_a_rec, model_card_artifact=neg_matched_a_mc)
+    assert verif_neg_matched_a.is_valid is False
+    assert verif_neg_matched_a.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("matched_mean_y" in err and "negative" in err for err in verif_neg_matched_a.errors)
+    assert any("measured_90d_mae" in err for err in verif_neg_matched_a.errors)
+    assert any("weighted segment MAE" in err for err in verif_neg_matched_a.errors)
+
+    neg_matched_b_rec, neg_matched_b_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=-100.0,
+        unmatched_mean_y=900.0,
+        realized_revenue_sum=20_000.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.1,
+        measured_90d_mae=1000.0,
+        segment_mae=1000.0,
+        mature_count=200,
+        matched_count=160,
+        m6_mature_count=200,
+        m12_mature_count=200,
+        m6_matched_count=200,
+        m12_matched_count=200,
+    )
+    assert neg_matched_b_rec["gate_status"] == "PASSED"
+    verif_neg_matched_b = verify_sitescore_gate2_receipt(neg_matched_b_rec, model_card_artifact=neg_matched_b_mc)
+    assert verif_neg_matched_b.is_valid is False
+    assert verif_neg_matched_b.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("matched_mean_y" in err and "negative" in err for err in verif_neg_matched_b.errors)
+    assert any("measured_90d_mae" in err for err in verif_neg_matched_b.errors)
+    assert any("weighted segment MAE" in err for err in verif_neg_matched_b.errors)
+
+    neg_unmatched_rec, neg_unmatched_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=200.0,
+        unmatched_mean_y=-300.0,
+        realized_revenue_sum=20_000.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.1,
+        measured_90d_mae=20.0,
+        segment_mae=20.0,
+        mature_count=200,
+        matched_count=160,
+        m6_mature_count=200,
+        m12_mature_count=200,
+        m6_matched_count=200,
+        m12_matched_count=200,
+    )
+    assert neg_unmatched_rec["gate_status"] == "PASSED"
+    verif_neg_unmatched = verify_sitescore_gate2_receipt(neg_unmatched_rec, model_card_artifact=neg_unmatched_mc)
+    assert verif_neg_unmatched.is_valid is False
+    assert verif_neg_unmatched.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("unmatched_mean_y" in err and "negative" in err for err in verif_neg_unmatched.errors)
+    assert any("measured_90d_mae" in err for err in verif_neg_unmatched.errors)
+    assert any("weighted segment MAE" in err for err in verif_neg_unmatched.errors)
+
+    # 9. Reopen #12 partial-match positive controls and forged-MAE negative check
+    partial_eq_ok_rec, partial_eq_ok_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=100.0,
+        unmatched_mean_y=100.0,
+        realized_revenue_sum=20_000.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.1,
+        measured_90d_mae=10.0,
+        segment_mae=10.0,
+        mature_count=200,
+        matched_count=160,
+        m6_mature_count=200,
+        m12_mature_count=200,
+        m6_matched_count=200,
+        m12_matched_count=200,
+    )
+    assert partial_eq_ok_rec["gate_status"] == "PASSED"
+    verif_partial_eq_ok = verify_sitescore_gate2_receipt(partial_eq_ok_rec, model_card_artifact=partial_eq_ok_mc)
+    assert verif_partial_eq_ok.is_valid is True, verif_partial_eq_ok.errors
+    assert verif_partial_eq_ok.reason_code == "RECEIPT_VALIDATED"
+
+    partial_asym_ok_rec, partial_asym_ok_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=50.0,
+        unmatched_mean_y=300.0,
+        realized_revenue_sum=20_000.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.1,
+        measured_90d_mae=5.0,
+        segment_mae=5.0,
+        mature_count=200,
+        matched_count=160,
+        m6_mature_count=200,
+        m12_mature_count=200,
+        m6_matched_count=200,
+        m12_matched_count=200,
+    )
+    assert partial_asym_ok_rec["gate_status"] == "PASSED"
+    verif_partial_asym_ok = verify_sitescore_gate2_receipt(partial_asym_ok_rec, model_card_artifact=partial_asym_ok_mc)
+    assert verif_partial_asym_ok.is_valid is True, verif_partial_asym_ok.errors
+    assert verif_partial_asym_ok.reason_code == "RECEIPT_VALIDATED"
+
+    partial_asym_bad_rec, partial_asym_bad_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=50.0,
+        unmatched_mean_y=300.0,
+        realized_revenue_sum=20_000.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.1,
+        measured_90d_mae=5.10,
+        segment_mae=5.10,
+        mature_count=200,
+        matched_count=160,
+        m6_mature_count=200,
+        m12_mature_count=200,
+        m6_matched_count=200,
+        m12_matched_count=200,
+    )
+    assert partial_asym_bad_rec["gate_status"] == "PASSED"
+    verif_partial_asym_bad = verify_sitescore_gate2_receipt(partial_asym_bad_rec, model_card_artifact=partial_asym_bad_mc)
+    assert verif_partial_asym_bad.is_valid is False
+    assert verif_partial_asym_bad.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in verif_partial_asym_bad.errors)
+    assert any("weighted segment MAE" in err for err in verif_partial_asym_bad.errors)
+
+    # 10. Partial-match legitimate zero matched_mean_y=0.0 with positive unmatched_mean_y=500.0
+    partial_zero_ok_rec, partial_zero_ok_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=0.0,
+        unmatched_mean_y=500.0,
+        realized_revenue_sum=20_000.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.0,
+        measured_90d_mae=0.0,
+        segment_mae=0.0,
+        mature_count=200,
+        matched_count=160,
+        m6_mature_count=200,
+        m12_mature_count=200,
+        m6_matched_count=200,
+        m12_matched_count=200,
+    )
+    assert partial_zero_ok_rec["gate_status"] == "PASSED"
+    verif_partial_zero_ok = verify_sitescore_gate2_receipt(partial_zero_ok_rec, model_card_artifact=partial_zero_ok_mc)
+    assert verif_partial_zero_ok.is_valid is True, verif_partial_zero_ok.errors
+    assert verif_partial_zero_ok.reason_code == "RECEIPT_VALIDATED"
+
+    partial_zero_denom_rec, partial_zero_denom_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=0.0,
+        unmatched_mean_y=500.0,
+        realized_revenue_sum=20_000.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=999.0,
+        measured_90d_mae=100.0,
+        segment_mae=100.0,
+        mature_count=200,
+        matched_count=160,
+        m6_mature_count=200,
+        m12_mature_count=200,
+        m6_matched_count=200,
+        m12_matched_count=200,
+    )
+    assert partial_zero_denom_rec["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    verif_partial_zero_denom = verify_sitescore_gate2_receipt(partial_zero_denom_rec, model_card_artifact=partial_zero_denom_mc)
+    assert verif_partial_zero_denom.is_valid is True, verif_partial_zero_denom.errors
+    assert verif_partial_zero_denom.reason_code == "RECEIPT_VALIDATED"
 
 
 def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrunk_population(monkeypatch):

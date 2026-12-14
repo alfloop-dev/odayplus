@@ -161,6 +161,13 @@ def _compute_exact_mae_metrics(pairs: Sequence[tuple[Any, Any]]) -> _ExactMaeMet
     )
 
 
+@dataclass(frozen=True)
+class _NoManifestMaeBounds:
+    status: str  # "bounded" | "true_zero_denominator" | "invalid_input"
+    min_mae: Fraction | None = None
+    max_mae: Fraction | None = None
+
+
 def _no_manifest_90d_mae_bounds(
     norm_mae_val: float | None,
     matched_mean_y_val: float | None,
@@ -170,50 +177,66 @@ def _no_manifest_90d_mae_bounds(
     mature_label_count: int | None = None,
     matched_prediction_count: int | None = None,
     max_mae_threshold: float | None = None,
-) -> tuple[Fraction, Fraction] | None:
+) -> _NoManifestMaeBounds:
     """Compute exact decimal interval bounds for measured_90d_mae without a dataset manifest."""
     if norm_mae_val is None or matched_mean_y_val is None:
-        return None
+        return _NoManifestMaeBounds(status="invalid_input")
     norm_exact = _to_exact_decimal_fraction(norm_mae_val)
     mean_exact = _to_exact_decimal_fraction(matched_mean_y_val)
     if norm_exact is None or mean_exact is None or norm_exact < 0 or mean_exact < 0:
-        return None
-    if mean_exact == 0 and norm_exact == 0:
-        return (Fraction(0), Fraction(0))
+        return _NoManifestMaeBounds(status="invalid_input")
+
+    rev_sum_exact: Fraction | None = None
+    if realized_revenue_sum_val is not None:
+        rev_sum_exact = _to_exact_decimal_fraction(realized_revenue_sum_val)
+        if rev_sum_exact is None or rev_sum_exact < 0:
+            return _NoManifestMaeBounds(status="invalid_input")
+
+    unmatched_exact: Fraction | None = None
+    if unmatched_mean_y_val is not None:
+        unmatched_exact = _to_exact_decimal_fraction(unmatched_mean_y_val)
+        if unmatched_exact is None or unmatched_exact < 0:
+            return _NoManifestMaeBounds(status="invalid_input")
+
+    if mature_label_count is not None and mature_label_count < 0:
+        return _NoManifestMaeBounds(status="invalid_input")
+    if matched_prediction_count is not None and matched_prediction_count < 0:
+        return _NoManifestMaeBounds(status="invalid_input")
+    if (
+        mature_label_count is not None
+        and matched_prediction_count is not None
+        and matched_prediction_count > mature_label_count
+    ):
+        return _NoManifestMaeBounds(status="invalid_input")
 
     mean_lo = max(Fraction(0), mean_exact - Fraction(1, 200))
     mean_hi = mean_exact + Fraction(1, 200)
-    if (
-        realized_revenue_sum_val is not None
-        and matched_prediction_count is not None
-        and matched_prediction_count > 0
-    ):
-        rev_sum_exact = _to_exact_decimal_fraction(realized_revenue_sum_val)
-        if rev_sum_exact is not None and rev_sum_exact >= 0:
-            rev_sum_lo = max(Fraction(0), rev_sum_exact - Fraction(1, 200))
-            rev_sum_hi = rev_sum_exact + Fraction(1, 200)
-            unmatched_count = (
-                (mature_label_count - matched_prediction_count)
-                if (mature_label_count is not None and mature_label_count >= matched_prediction_count)
-                else None
-            )
-            if unmatched_count == 0:
-                mean_lo = max(mean_lo, rev_sum_lo / matched_prediction_count)
-                mean_hi = min(mean_hi, rev_sum_hi / matched_prediction_count)
-            elif unmatched_count is not None and unmatched_count > 0:
-                sum_mean_hi = rev_sum_hi / matched_prediction_count
-                unmatched_exact = _to_exact_decimal_fraction(unmatched_mean_y_val)
-                if unmatched_exact is not None and unmatched_exact >= 0:
-                    unmatched_sum_lo = unmatched_count * max(Fraction(0), unmatched_exact - Fraction(1, 200))
-                    unmatched_sum_hi = unmatched_count * (unmatched_exact + Fraction(1, 200))
-                    sum_mean_lo = max(Fraction(0), rev_sum_lo - unmatched_sum_hi) / matched_prediction_count
-                    sum_mean_hi = max(Fraction(0), rev_sum_hi - unmatched_sum_lo) / matched_prediction_count
-                    mean_lo = max(mean_lo, sum_mean_lo)
-                mean_hi = min(mean_hi, sum_mean_hi)
+    if rev_sum_exact is not None and matched_prediction_count is not None and matched_prediction_count > 0:
+        rev_sum_lo = max(Fraction(0), rev_sum_exact - Fraction(1, 200))
+        rev_sum_hi = rev_sum_exact + Fraction(1, 200)
+        unmatched_count = (
+            (mature_label_count - matched_prediction_count)
+            if (mature_label_count is not None and mature_label_count >= matched_prediction_count)
+            else None
+        )
+        if unmatched_count == 0:
+            mean_lo = max(mean_lo, rev_sum_lo / matched_prediction_count)
+            mean_hi = min(mean_hi, rev_sum_hi / matched_prediction_count)
+        elif unmatched_count is not None and unmatched_count > 0:
+            sum_mean_hi = rev_sum_hi / matched_prediction_count
+            if unmatched_exact is not None:
+                unmatched_sum_lo = unmatched_count * max(Fraction(0), unmatched_exact - Fraction(1, 200))
+                unmatched_sum_hi = unmatched_count * (unmatched_exact + Fraction(1, 200))
+                sum_mean_lo = max(Fraction(0), rev_sum_lo - unmatched_sum_hi) / matched_prediction_count
+                sum_mean_hi = max(Fraction(0), rev_sum_hi - unmatched_sum_lo) / matched_prediction_count
+                mean_lo = max(mean_lo, sum_mean_lo)
+            mean_hi = min(mean_hi, sum_mean_hi)
     if mean_lo > mean_hi:
-        return (Fraction(1), Fraction(0))
+        return _NoManifestMaeBounds(status="invalid_input")
+    if mean_exact == 0 and norm_exact == 0:
+        return _NoManifestMaeBounds(status="bounded", min_mae=Fraction(0), max_mae=Fraction(0))
     if mean_lo == 0 and norm_exact == Fraction(999):
-        return None
+        return _NoManifestMaeBounds(status="true_zero_denominator")
 
     norm_lo = max(Fraction(0), norm_exact - Fraction(1, 20000))
     norm_hi = norm_exact + Fraction(1, 20000)
@@ -221,7 +244,11 @@ def _no_manifest_90d_mae_bounds(
         thresh_exact = _to_exact_decimal_fraction(max_mae_threshold)
         if thresh_exact is not None and norm_exact <= thresh_exact and norm_hi > thresh_exact:
             norm_hi = thresh_exact
-    return (norm_lo * mean_lo, norm_hi * mean_hi)
+    return _NoManifestMaeBounds(
+        status="bounded",
+        min_mae=norm_lo * mean_lo,
+        max_mae=norm_hi * mean_hi,
+    )
 
 
 def _is_strictly_eligible(r: dict[str, Any]) -> bool:
@@ -2024,6 +2051,10 @@ def verify_sitescore_gate2_receipt(
         # B3: Strict type checking and drift validation for matched_mean_y, unmatched_mean_y, realized_revenue_sum, and mean_realized_revenue
         sum_matched_mean_y = _check_strict_float(summary.get("matched_mean_y"), "benchmark_summary.matched_mean_y")
         hb_matched_mean_y = _check_strict_float(handback.get("matched_mean_y"), "handback.matched_mean_y")
+        if sum_matched_mean_y is not None and sum_matched_mean_y < 0.0:
+            errors.append(f"benchmark_summary.matched_mean_y cannot be negative (got {sum_matched_mean_y})")
+        if hb_matched_mean_y is not None and hb_matched_mean_y < 0.0:
+            errors.append(f"handback.matched_mean_y cannot be negative (got {hb_matched_mean_y})")
         if hb_matched_mean_y is not None and sum_matched_mean_y is not None:
             exp_hb_matched = _round_exact_decimal(sum_matched_mean_y, 2)
             if hb_matched_mean_y != exp_hb_matched:
@@ -2035,6 +2066,10 @@ def verify_sitescore_gate2_receipt(
         sum_unmatched_mean_y = _check_strict_float(sum_unmatched_raw, "benchmark_summary.unmatched_mean_y") if sum_unmatched_raw is not None else None
         hb_unmatched_raw = handback.get("unmatched_mean_y")
         hb_unmatched_mean_y = _check_strict_float(hb_unmatched_raw, "handback.unmatched_mean_y") if hb_unmatched_raw is not None else None
+        if sum_unmatched_mean_y is not None and sum_unmatched_mean_y < 0.0:
+            errors.append(f"benchmark_summary.unmatched_mean_y cannot be negative (got {sum_unmatched_mean_y})")
+        if hb_unmatched_mean_y is not None and hb_unmatched_mean_y < 0.0:
+            errors.append(f"handback.unmatched_mean_y cannot be negative (got {hb_unmatched_mean_y})")
         if hb_unmatched_mean_y is not None and sum_unmatched_mean_y is not None:
             exp_hb_unmatched = _round_exact_decimal(sum_unmatched_mean_y, 2)
             if hb_unmatched_mean_y != exp_hb_unmatched:
@@ -2047,6 +2082,15 @@ def verify_sitescore_gate2_receipt(
         sum_mean_rev = _check_strict_float(summary.get("mean_realized_revenue"), "benchmark_summary.mean_realized_revenue")
         hb_rev_sum = _check_strict_float(handback.get("realized_revenue_sum"), "handback.realized_revenue_sum")
         hb_mean_rev = _check_strict_float(handback.get("mean_realized_revenue"), "handback.mean_realized_revenue")
+
+        if sum_rev_sum is not None and sum_rev_sum < 0.0:
+            errors.append(f"benchmark_summary.realized_revenue_sum cannot be negative (got {sum_rev_sum})")
+        if sum_mean_rev is not None and sum_mean_rev < 0.0:
+            errors.append(f"benchmark_summary.mean_realized_revenue cannot be negative (got {sum_mean_rev})")
+        if hb_rev_sum is not None and hb_rev_sum < 0.0:
+            errors.append(f"handback.realized_revenue_sum cannot be negative (got {hb_rev_sum})")
+        if hb_mean_rev is not None and hb_mean_rev < 0.0:
+            errors.append(f"handback.mean_realized_revenue cannot be negative (got {hb_mean_rev})")
 
         if hb_rev_sum is not None and sum_rev_sum is not None and hb_rev_sum != sum_rev_sum:
             errors.append(f"handback.realized_revenue_sum ({hb_rev_sum}) drifts from summary.realized_revenue_sum ({sum_rev_sum})")
@@ -2522,10 +2566,13 @@ def verify_sitescore_gate2_receipt(
                     errors.append(f"Forbidden or unsupported synthetic horizon calibration field in {location_name}: {k!r}")
                 elif k == "unmatched_mean_realized_revenue":
                     flt = _check_strict_float(v, f"{location_name}.{k}")
-                    if flt is not None and sum_unmatched_mean_y is not None:
-                        exp_cal_unmatched = _round_exact_decimal(sum_unmatched_mean_y, 2)
-                        if flt != exp_cal_unmatched:
-                            errors.append(f"{location_name}.unmatched_mean_realized_revenue ({flt}) drifts from summary.unmatched_mean_y ({exp_cal_unmatched})")
+                    if flt is not None:
+                        if flt < 0.0:
+                            errors.append(f"{location_name}.unmatched_mean_realized_revenue cannot be negative (got {flt})")
+                        if sum_unmatched_mean_y is not None:
+                            exp_cal_unmatched = _round_exact_decimal(sum_unmatched_mean_y, 2)
+                            if flt != exp_cal_unmatched:
+                                errors.append(f"{location_name}.unmatched_mean_realized_revenue ({flt}) drifts from summary.unmatched_mean_y ({exp_cal_unmatched})")
                 elif k in ("measured_m6_mae", "measured_m12_mae"):
                     if v is not None:
                         flt = _check_strict_float(v, f"{location_name}.{k}")
@@ -2589,32 +2636,34 @@ def verify_sitescore_gate2_receipt(
                                                 f"{location_name}.measured_90d_mae ({flt}) with zero matched_mean_y requires fail-closed normalized_mae 999.0 (got {norm_mae})"
                                             )
                             elif sum_matched_mean_y is not None and norm_mae is not None:
-                                if sum_matched_mean_y == 0.0 and norm_mae == 0.0:
-                                    if flt != 0.0:
-                                        errors.append(f"{location_name}.measured_90d_mae ({flt}) must be 0.0 when matched_mean_y is 0.0")
-                                else:
-                                    mae_bounds = _no_manifest_90d_mae_bounds(
-                                        norm_mae,
-                                        sum_matched_mean_y,
-                                        realized_revenue_sum_val=sum_rev_sum,
-                                        unmatched_mean_y_val=sum_unmatched_mean_y,
-                                        mature_label_count=mat,
-                                        matched_prediction_count=match_cnt,
-                                        max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
+                                mae_bounds = _no_manifest_90d_mae_bounds(
+                                    norm_mae,
+                                    sum_matched_mean_y,
+                                    realized_revenue_sum_val=sum_rev_sum,
+                                    unmatched_mean_y_val=sum_unmatched_mean_y,
+                                    mature_label_count=mat,
+                                    matched_prediction_count=match_cnt,
+                                    max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
+                                )
+                                if mae_bounds.status == "invalid_input":
+                                    errors.append(
+                                        f"{location_name}.measured_90d_mae ({flt}) cannot be validated because realized revenue aggregates or normalized_mae are invalid"
                                     )
-                                    if mae_bounds is not None:
-                                        min_mae_exact, max_mae_exact = mae_bounds
-                                        min_mae_2d = _round_exact_decimal(min_mae_exact, 2)
-                                        max_mae_2d = _round_exact_decimal(max_mae_exact, 2)
-                                        if not (min_mae_2d <= flt <= max_mae_2d):
-                                            exp_mae_2d = _round_exact_decimal(
-                                                (_to_exact_decimal_fraction(norm_mae) or Fraction(0))
-                                                * (_to_exact_decimal_fraction(sum_matched_mean_y) or Fraction(0)),
-                                                2,
-                                            )
-                                            errors.append(
-                                                f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({exp_mae_2d}) derived from normalized_mae and matched_mean_y"
-                                            )
+                                elif mae_bounds.status == "bounded":
+                                    assert mae_bounds.min_mae is not None and mae_bounds.max_mae is not None
+                                    min_mae_2d = _round_exact_decimal(mae_bounds.min_mae, 2)
+                                    max_mae_2d = _round_exact_decimal(mae_bounds.max_mae, 2)
+                                    if sum_matched_mean_y == 0.0 and norm_mae == 0.0 and flt != 0.0:
+                                        errors.append(f"{location_name}.measured_90d_mae ({flt}) must be 0.0 when matched_mean_y is 0.0")
+                                    elif not (min_mae_2d <= flt <= max_mae_2d):
+                                        exp_mae_2d = _round_exact_decimal(
+                                            (_to_exact_decimal_fraction(norm_mae) or Fraction(0))
+                                            * (_to_exact_decimal_fraction(sum_matched_mean_y) or Fraction(0)),
+                                            2,
+                                        )
+                                        errors.append(
+                                            f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({exp_mae_2d}) derived from normalized_mae and matched_mean_y"
+                                        )
                 elif k == "matched_prediction_count":
                     cal_cnt = _check_strict_int(v, f"{location_name}.{k}")
                     if cal_cnt is not None and match_cnt is not None and cal_cnt != match_cnt:
@@ -2639,10 +2688,13 @@ def verify_sitescore_gate2_receipt(
                         errors.append(f"{location_name}.p80_coverage_ratio ({flt}) drifts from summary.p80_coverage ({p80_cov})")
                 elif k == "matched_mean_realized_revenue":
                     flt = _check_strict_float(v, f"{location_name}.{k}")
-                    if flt is not None and sum_matched_mean_y is not None:
-                        exp_cal_matched = _round_exact_decimal(sum_matched_mean_y, 2)
-                        if flt != exp_cal_matched:
-                            errors.append(f"{location_name}.matched_mean_realized_revenue ({flt}) drifts from summary.matched_mean_y ({exp_cal_matched})")
+                    if flt is not None:
+                        if flt < 0.0:
+                            errors.append(f"{location_name}.matched_mean_realized_revenue cannot be negative (got {flt})")
+                        if sum_matched_mean_y is not None:
+                            exp_cal_matched = _round_exact_decimal(sum_matched_mean_y, 2)
+                            if flt != exp_cal_matched:
+                                errors.append(f"{location_name}.matched_mean_realized_revenue ({flt}) drifts from summary.matched_mean_y ({exp_cal_matched})")
                 elif k == "mean_realized_revenue":
                     flt = _check_strict_float(v, f"{location_name}.{k}")
                     if flt is not None:
@@ -2787,37 +2839,44 @@ def verify_sitescore_gate2_receipt(
                         else:
                             active_seg_count = sum(1 for c in seg_matched_counts if c > 0)
                             max_seg_rc = max((int(s.get("record_count", 0)) for s in segs), default=0)
-                            mae_bounds = _no_manifest_90d_mae_bounds(
-                                norm_mae,
-                                sum_matched_mean_y,
-                                realized_revenue_sum_val=sum_rev_sum,
-                                unmatched_mean_y_val=sum_unmatched_mean_y,
-                                mature_label_count=mat,
-                                matched_prediction_count=match_cnt,
-                                max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
-                            )
-                            if mae_bounds is not None:
-                                min_mae_exact, max_mae_exact = mae_bounds
-                                exp_mae_2d = _round_exact_decimal(
-                                    (_to_exact_decimal_fraction(norm_mae) or Fraction(0))
-                                    * (_to_exact_decimal_fraction(sum_matched_mean_y) or Fraction(0)),
-                                    2,
+                            if sum_matched_mean_y is not None and norm_mae is not None:
+                                mae_bounds = _no_manifest_90d_mae_bounds(
+                                    norm_mae,
+                                    sum_matched_mean_y,
+                                    realized_revenue_sum_val=sum_rev_sum,
+                                    unmatched_mean_y_val=sum_unmatched_mean_y,
+                                    mature_label_count=mat,
+                                    matched_prediction_count=match_cnt,
+                                    max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
                                 )
-                                if active_seg_count == 1:
-                                    min_seg_2d = _round_exact_decimal(min_mae_exact, 2)
-                                    max_seg_2d = _round_exact_decimal(max_mae_exact, 2)
-                                    if not (min_seg_2d <= w_mae_2d <= max_seg_2d):
-                                        errors.append(
-                                            f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({exp_mae_2d})"
-                                        )
-                                else:
-                                    seg_tol = Fraction(1, 200) if max_seg_rc < 10000 else Fraction(5, 100)
-                                    seg_min = max(Fraction(0), min_mae_exact - seg_tol)
-                                    seg_max = max_mae_exact + seg_tol
-                                    if not (seg_min <= w_mae_exact <= seg_max):
-                                        errors.append(
-                                            f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({exp_mae_2d})"
-                                        )
+                                if mae_bounds.status == "invalid_input":
+                                    errors.append(
+                                        f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) cannot be validated because realized revenue aggregates or normalized_mae are invalid"
+                                    )
+                                elif mae_bounds.status == "bounded":
+                                    assert mae_bounds.min_mae is not None and mae_bounds.max_mae is not None
+                                    min_mae_exact = mae_bounds.min_mae
+                                    max_mae_exact = mae_bounds.max_mae
+                                    exp_mae_2d = _round_exact_decimal(
+                                        (_to_exact_decimal_fraction(norm_mae) or Fraction(0))
+                                        * (_to_exact_decimal_fraction(sum_matched_mean_y) or Fraction(0)),
+                                        2,
+                                    )
+                                    if active_seg_count == 1:
+                                        min_seg_2d = _round_exact_decimal(min_mae_exact, 2)
+                                        max_seg_2d = _round_exact_decimal(max_mae_exact, 2)
+                                        if not (min_seg_2d <= w_mae_2d <= max_seg_2d):
+                                            errors.append(
+                                                f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({exp_mae_2d})"
+                                            )
+                                    else:
+                                        seg_tol = Fraction(1, 200) if max_seg_rc < 10000 else Fraction(5, 100)
+                                        seg_min = max(Fraction(0), min_mae_exact - seg_tol)
+                                        seg_max = max_mae_exact + seg_tol
+                                        if not (seg_min <= w_mae_exact <= seg_max):
+                                            errors.append(
+                                                f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({exp_mae_2d})"
+                                            )
 
                             cal_summary_obj = summary.get("calibration_summary")
                             cal_mae_raw = cal_summary_obj.get("measured_90d_mae") if isinstance(cal_summary_obj, dict) else None
