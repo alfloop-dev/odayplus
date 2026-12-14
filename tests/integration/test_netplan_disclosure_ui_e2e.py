@@ -1339,7 +1339,11 @@ def test_e2e_selected_alternative_uses_one_approval_subject_end_to_end(
         engine.close()
 
 
-@pytest.mark.parametrize("period_keys", [("",), ("2026Q3", "2026Q4")], ids=["single", "multi"])
+@pytest.mark.parametrize(
+    "period_keys",
+    [("",), ("2026Q3",), ("2026Q3", "2026Q4")],
+    ids=["single-legacy", "single-period", "multi"],
+)
 @pytest.mark.parametrize("candidate_index", [0, 1], ids=["primary", "alternative"])
 @pytest.mark.parametrize("tamper_period", [False, True], ids=["intact", "tampered-period"])
 def test_e2e_period_bound_candidate_disclosure_over_http(
