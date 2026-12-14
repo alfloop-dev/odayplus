@@ -3879,7 +3879,10 @@ def test_whitespace_entity_id_unified_and_cannot_bypass_candidate_open_before_op
         production.NetPlanProductionExecutor().execute(raw_scenario, alternative_limit=1)
 
 
-def test_required_action_counts_diagnosed_for_cumulative_and_per_period_caps() -> None:
+def test_required_action_counts_diagnosed_for_cumulative_and_per_period_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
     store_rows = [
         {
             "store_id": "STR-A",
@@ -3971,7 +3974,10 @@ def test_required_action_counts_diagnosed_for_cumulative_and_per_period_caps() -
     assert all(d.violated_constraint != "combined_constraints" for d in period_budget_inf.diagnostics)
 
 
-def test_single_period_cap_preserves_sequencing_unmodelled_disclosure() -> None:
+def test_single_period_cap_preserves_sequencing_unmodelled_disclosure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
     store_q4 = [
         {
             "store_id": "STR-A",
