@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from datetime import UTC, datetime, timedelta, timezone
@@ -11,9 +12,12 @@ from models.shared_ml.model_card import ModelCard
 from models.sitescore.opening_outcome import (
     GATE2_RECEIPT_KIND,
     GATE2_RECEIPT_SCHEMA_VERSION,
+    SiteScoreOpeningOutcomeBenchmarkResult,
     build_sitescore_gate2_receipt,
     build_sitescore_opening_outcome_model_card,
     compute_gate2_receipt_sha256,
+    compute_handback_sha256,
+    compute_model_card_sha256,
     evaluate_sitescore_opening_outcome_benchmark,
     verify_sitescore_gate2_receipt,
 )
@@ -2698,22 +2702,241 @@ def test_timezone_aware_observed_at_uses_utc_date_across_day_boundary(monkeypatc
     assert dig_dec13 != dig_dec12
     assert agg_dec13 != agg_dec12
 
-    # Timezone-aware opened_on crossing UTC midnight matches 2026-06-16 at both boundaries
-    for opened in (
-        "2026-06-15T20:00:00-04:00",
-        datetime(2026, 6, 15, 20, 0, tzinfo=timezone(timedelta(hours=-4))),
-    ):
-        rec_opened = [dict(base_row, store_id="store-a", opened_on=opened, store_age_days=180)]
+    # Bidirectional cross-day opened_on comparison:
+    # observed_at uses UTC date, while opened_on preserves its authoritative calendar date.
+    positive_offset_variants = [
+        ("2026-06-17", "2025-12-14"),
+        ("2026-06-17T00:00:00+08:00", "2025-12-14T00:00:00+08:00"),
+        (
+            datetime(2026, 6, 17, 0, 0, tzinfo=timezone(timedelta(hours=8))),
+            datetime(2025, 12, 14, 0, 0, tzinfo=timezone(timedelta(hours=8))),
+        ),
+    ]
+    pos_digests = set()
+    for m6_open, m12_open in positive_offset_variants:
+        pos_records = [
+            dict(base_row, store_id="store-a", opened_on=m6_open),
+            dict(base_row, store_id="store-b", opened_on=m12_open),
+        ]
+        # Exclude reported age/window fields so maturity is governed purely by opened_on vs observed_at.
+        for rec in pos_records:
+            rec.pop("m6_days")
+            rec.pop("m12_days")
         res_dec13 = evaluate_sitescore_opening_outcome_benchmark(
-            rec_opened, observed_at="2026-12-13T00:00:00Z",
-        )
-        res_dec12 = evaluate_sitescore_opening_outcome_benchmark(
-            rec_opened, observed_at="2026-12-12T16:00:00Z",
+            pos_records, observed_at="2026-12-13T00:00:00Z",
         )
         assert (res_dec13.m6_mature_count, res_dec13.m12_mature_count) == (1, 0)
-        assert (res_dec12.m6_mature_count, res_dec12.m12_mature_count) == (0, 0)
+        assert (res_dec13.m6_coverage_ratio, res_dec13.m12_coverage_ratio) == (0.5, 0.0)
+        pos_digests.add(res_dec13.mature_population_digest)
+
+        mc_dec13 = build_sitescore_opening_outcome_model_card(res_dec13)
+        receipt_dec13 = build_sitescore_gate2_receipt(res_dec13, model_card=mc_dec13)
+        verif_dec13 = verify_sitescore_gate2_receipt(
+            receipt_dec13, model_card_artifact=mc_dec13, dataset_manifest=pos_records,
+        )
+        assert verif_dec13.is_valid is True, verif_dec13.errors
+        assert verif_dec13.reason_code == "RECEIPT_VALIDATED"
+
+        res_dec14 = evaluate_sitescore_opening_outcome_benchmark(
+            pos_records, observed_at="2026-12-14T00:00:00Z",
+        )
+        assert (res_dec14.m6_mature_count, res_dec14.m12_mature_count) == (2, 1)
+    assert len(pos_digests) == 3  # raw opened_on strings/datetimes remain distinct in manifest
+
+    negative_offset_variants = [
+        ("2026-06-15", "2025-12-12"),
+        ("2026-06-15T20:00:00-04:00", "2025-12-12T20:00:00-04:00"),
+        (
+            datetime(2026, 6, 15, 20, 0, tzinfo=timezone(timedelta(hours=-4))),
+            datetime(2025, 12, 12, 20, 0, tzinfo=timezone(timedelta(hours=-4))),
+        ),
+    ]
+    for m6_open, m12_open in negative_offset_variants:
+        neg_records = [
+            dict(base_row, store_id="store-a", opened_on=m6_open),
+            dict(base_row, store_id="store-b", opened_on=m12_open),
+        ]
+        for rec in neg_records:
+            rec.pop("m6_days")
+            rec.pop("m12_days")
+        res_dec12 = evaluate_sitescore_opening_outcome_benchmark(
+            neg_records, observed_at="2026-12-12T16:00:00Z",
+        )
+        assert (res_dec12.m6_mature_count, res_dec12.m12_mature_count) == (2, 1)
+        assert (res_dec12.m6_coverage_ratio, res_dec12.m12_coverage_ratio) == (1.0, 0.5)
+
+        mc_dec12 = build_sitescore_opening_outcome_model_card(res_dec12)
+        receipt_dec12 = build_sitescore_gate2_receipt(res_dec12, model_card=mc_dec12)
+        verif_dec12 = verify_sitescore_gate2_receipt(
+            receipt_dec12, model_card_artifact=mc_dec12, dataset_manifest=neg_records,
+        )
+        assert verif_dec12.is_valid is True, verif_dec12.errors
+        assert verif_dec12.reason_code == "RECEIPT_VALIDATED"
+
+        res_dec11 = evaluate_sitescore_opening_outcome_benchmark(
+            neg_records, observed_at="2026-12-11T16:00:00Z",
+        )
+        assert (res_dec11.m6_mature_count, res_dec11.m12_mature_count) == (1, 0)
 
     # Naive observed_at preserves literal calendar date
     for naive_obs in ("2026-12-13T00:00:00", datetime(2026, 12, 13, 0, 0)):
         res_naive = evaluate_sitescore_opening_outcome_benchmark(records, observed_at=naive_obs)
         assert (res_naive.m6_mature_count, res_naive.m12_mature_count) == (2, 1)
+
+
+def test_mixed_population_receipt_precision_and_threshold_verification(monkeypatch):
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, 0, tzinfo=UTC))
+
+    # 1. Mixed-population original receipt round-trip (repeating decimals 2/3, 1/3)
+    base_row = dict(
+        is_training_eligible=True,
+        m6_days=180,
+        m12_days=365,
+        realized_90d_net_revenue=10,
+        realized_180d_net_revenue=20,
+        realized_365d_net_revenue=30,
+    )
+    records = [
+        dict(base_row, store_id="s-120", store_age_days=120),
+        dict(base_row, store_id="s-180", store_age_days=180),
+        dict(base_row, store_id="s-365", store_age_days=365),
+    ]
+    result = run_benchmark_from_inventory(records=records)
+    assert (result.mature_label_count, result.m6_mature_count, result.m12_mature_count) == (3, 2, 1)
+    assert result.m6_coverage_ratio == 2 / 3
+    assert result.m12_coverage_ratio == 1 / 3
+
+    model_card = build_sitescore_opening_outcome_model_card(result)
+    receipt = build_sitescore_gate2_receipt(result, model_card=model_card)
+    summary = receipt["benchmark_summary"]
+    handback = receipt["handback"]
+    mc_dict = model_card.to_dict()
+
+    for container in (summary, handback, summary["handback_payload"], mc_dict["metrics_summary"]):
+        assert container["m6_coverage_ratio"] == 0.6667
+        assert container["m12_coverage_ratio"] == 0.3333
+
+    verif = verify_sitescore_gate2_receipt(
+        receipt, model_card_artifact=model_card, dataset_manifest=records,
+    )
+    assert verif.is_valid is True, verif.errors
+    assert verif.reason_code == "RECEIPT_VALIDATED"
+
+    # 2. Strict verifier still rejects unrounded or drifted ratio copies
+    mc_unrounded = copy.deepcopy(mc_dict)
+    mc_unrounded["metrics_summary"]["m6_coverage_ratio"] = 2 / 3
+    r_mc_drift = copy.deepcopy(receipt)
+    new_mc_hash = compute_model_card_sha256(mc_unrounded)
+    r_mc_drift["artifact_hashes"]["model_card_hash"] = new_mc_hash
+    r_mc_drift["integrity"]["model_card_hash"] = new_mc_hash
+    r_mc_drift["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(r_mc_drift)
+    verif_mc_drift = verify_sitescore_gate2_receipt(
+        r_mc_drift, model_card_artifact=mc_unrounded, dataset_manifest=records,
+    )
+    assert verif_mc_drift.is_valid is False
+    assert verif_mc_drift.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("model_card.metrics_summary.m6_coverage_ratio" in err for err in verif_mc_drift.errors)
+
+    r_hb_drift = copy.deepcopy(receipt)
+    r_hb_drift["handback"]["m6_coverage_ratio"] = 2 / 3
+    r_hb_drift["benchmark_summary"]["handback_payload"]["m6_coverage_ratio"] = 2 / 3
+    new_hb_hash = compute_handback_sha256(r_hb_drift["handback"])
+    r_hb_drift["artifact_hashes"]["handback_hash"] = new_hb_hash
+    r_hb_drift["integrity"]["handback_hash"] = new_hb_hash
+    r_hb_drift["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(r_hb_drift)
+    verif_hb_drift = verify_sitescore_gate2_receipt(
+        r_hb_drift, model_card_artifact=model_card, dataset_manifest=records,
+    )
+    assert verif_hb_drift.is_valid is False
+    assert verif_hb_drift.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("handback.m6_coverage_ratio" in err for err in verif_hb_drift.errors)
+
+    # 3. Exact threshold precision is preserved even when 4-decimal rounding reaches 0.7 from below
+    near_thresh_result = SiteScoreOpeningOutcomeBenchmarkResult(
+        observed_count=100000,
+        eligible_count=100000,
+        mature_label_count=100000,
+        m6_coverage_ratio=69999 / 100000,  # 0.69999 < 0.70, rounds to 0.7 at 4 decimals
+        m12_coverage_ratio=1.0,
+        normalized_mae=0.1,
+        p80_coverage=1.0,
+        prediction_coverage_ratio=1.0,
+        interval_bounds_coverage_ratio=1.0,
+        matched_prediction_count=100000,
+        m6_mature_count=69999,
+        m12_mature_count=100000,
+        interval_bounds_count=100000,
+        in_p80_count=100000,
+        matched_mean_y=100.0,
+        unmatched_mean_y=0.0,
+        realized_revenue_sum=10_000_000.0,
+        mean_realized_revenue=100.0,
+        mature_population_digest="UNAVAILABLE",
+        population_aggregate_digest="UNAVAILABLE",
+        dataset_snapshot_id="snap-1",
+        model_version="candidate-site-view-v2",
+        artifact_lineage_id="lin-1",
+        provenance="authenticated_governed_records",
+        prediction_source_verified=True,
+        prediction_receipt_hash="a" * 64,
+        segment_metrics=(
+            {
+                "segment_name": "target_format_code",
+                "segment_value": "CONVENIENCE_STANDARD",
+                "record_count": 100000,
+                "metrics": {
+                    "mae": 10.0,
+                    "m6_coverage": 0.7,
+                    "m12_coverage": 1.0,
+                    "prediction_coverage": 1.0,
+                },
+            },
+        ),
+        calibration_summary={
+            "measured_90d_mae": 10.0,
+            "matched_prediction_count": 100000,
+            "matched_mean_realized_revenue": 100.0,
+            "unmatched_mean_realized_revenue": 0.0,
+            "prediction_coverage_ratio": 1.0,
+            "interval_bounds_coverage_ratio": 1.0,
+            "p80_coverage_ratio": 1.0,
+            "mean_realized_revenue": 100.0,
+            "m6_prediction_coverage_ratio": 1.0,
+            "m12_prediction_coverage_ratio": 1.0,
+            "m6_normalized_mae": 0.1,
+            "m12_normalized_mae": 0.1,
+        },
+        observed_at="2026-12-13T00:00:00Z",
+    )
+    assert near_thresh_result.is_coverage_passed is False
+    assert near_thresh_result.is_gate2_passed is False
+    assert near_thresh_result.reason_code == "M6_M12_COVERAGE_INSUFFICIENT"
+    assert near_thresh_result.to_dict()["m6_coverage_ratio"] == 0.7
+    assert near_thresh_result.handback_payload["m6_coverage_ratio"] == 0.7
+
+    near_mc = build_sitescore_opening_outcome_model_card(near_thresh_result)
+    assert near_mc.to_dict()["metrics_summary"]["m6_coverage_ratio"] == 0.7
+    near_receipt = build_sitescore_gate2_receipt(near_thresh_result, model_card=near_mc)
+    near_verif = verify_sitescore_gate2_receipt(near_receipt, model_card_artifact=near_mc)
+    assert near_verif.is_valid is True, near_verif.errors
+    assert near_verif.reason_code == "RECEIPT_VALIDATED"
+
+    # Forging PASSED/ACTIVE on the same 69999/100000 counts must be rejected
+    forged_receipt = copy.deepcopy(near_receipt)
+    forged_receipt["gate_status"] = "PASSED"
+    forged_receipt["is_governed_disabled"] = False
+    forged_receipt["benchmark_summary"]["is_gate2_passed"] = True
+    forged_receipt["benchmark_summary"]["status"] = "ACTIVE"
+    forged_receipt["benchmark_summary"]["reason_code"] = "GATE2_CRITERIA_MET"
+    forged_receipt["handback"]["handback_required"] = False
+    forged_receipt["handback"]["governed_disabled"] = False
+    forged_receipt["handback"]["reason_code"] = "GATE2_CRITERIA_MET"
+    forged_receipt["benchmark_summary"]["handback_payload"] = copy.deepcopy(forged_receipt["handback"])
+    forged_hb_hash = compute_handback_sha256(forged_receipt["handback"])
+    forged_receipt["artifact_hashes"]["handback_hash"] = forged_hb_hash
+    forged_receipt["integrity"]["handback_hash"] = forged_hb_hash
+    forged_receipt["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(forged_receipt)
+    forged_verif = verify_sitescore_gate2_receipt(forged_receipt, model_card_artifact=near_mc)
+    assert forged_verif.is_valid is False
+    assert forged_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("is_gate2_passed mismatch" in err for err in forged_verif.errors)

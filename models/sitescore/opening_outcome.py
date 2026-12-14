@@ -125,6 +125,23 @@ def _to_utc_date(val: Any) -> date | None:
     return None
 
 
+def _to_calendar_date(val: Any) -> date | None:
+    """Extract the authoritative calendar date without shifting timezone-aware inputs."""
+    if isinstance(val, _DATETIME_TYPE):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        try:
+            return _DATETIME_TYPE.fromisoformat(stripped.replace("Z", "+00:00")).date()
+        except ValueError:
+            return None
+    return None
+
+
 def _canonical_age_evidence_value(val: Any) -> Any:
     """Keep age evidence JSON-safe without dropping non-finite or unparsed inputs."""
     if val is None or isinstance(val, (bool, int, str)):
@@ -307,9 +324,21 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             return "GATE2_CRITERIA_MET"
         return "GOVERNED_DISABLED"
 
+    def _serialized_metrics(self) -> dict[str, float]:
+        """Return 4-decimal serialized coverage and MAE metrics shared across artifacts."""
+        return {
+            "m6_coverage_ratio": round(float(self.m6_coverage_ratio), 4),
+            "m12_coverage_ratio": round(float(self.m12_coverage_ratio), 4),
+            "prediction_coverage_ratio": round(float(self.prediction_coverage_ratio), 4),
+            "interval_bounds_coverage_ratio": round(float(self.interval_bounds_coverage_ratio), 4),
+            "normalized_mae": round(float(self.normalized_mae), 4) if math.isfinite(self.normalized_mae) else 999.0,
+            "p80_coverage": round(float(self.p80_coverage), 4),
+        }
+
     @property
     def handback_payload(self) -> dict[str, Any]:
         missing_labels = max(0, self.activation_threshold - self.mature_label_count)
+        metrics = self._serialized_metrics()
         reasons = []
 
         if self.is_gate2_passed:
@@ -401,12 +430,12 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             "population_aggregate_digest": self.population_aggregate_digest,
             "activation_threshold": self.activation_threshold,
             "missing_labels_delta": missing_labels,
-            "m6_coverage_ratio": self.m6_coverage_ratio,
-            "m12_coverage_ratio": self.m12_coverage_ratio,
-            "prediction_coverage_ratio": self.prediction_coverage_ratio,
-            "interval_bounds_coverage_ratio": self.interval_bounds_coverage_ratio,
-            "normalized_mae": self.normalized_mae if math.isfinite(self.normalized_mae) else 999.0,
-            "p80_coverage": self.p80_coverage,
+            "m6_coverage_ratio": metrics["m6_coverage_ratio"],
+            "m12_coverage_ratio": metrics["m12_coverage_ratio"],
+            "prediction_coverage_ratio": metrics["prediction_coverage_ratio"],
+            "interval_bounds_coverage_ratio": metrics["interval_bounds_coverage_ratio"],
+            "normalized_mae": metrics["normalized_mae"],
+            "p80_coverage": metrics["p80_coverage"],
             "reasons": reasons,
             "handback_action": handback_action,
             "outcome_backfill_contract": {
@@ -485,7 +514,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
         }
 
     def to_dict(self) -> dict[str, Any]:
-        norm_mae = round(self.normalized_mae, 4) if math.isfinite(self.normalized_mae) else 999.0
+        metrics = self._serialized_metrics()
         is_governed_active = self.is_gate2_passed and self.is_lineage_governed
         res = {
             "provenance": self.provenance,
@@ -506,12 +535,12 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             "mean_realized_revenue": round(self.mean_realized_revenue, 2),
             "mature_population_digest": self.mature_population_digest,
             "population_aggregate_digest": self.population_aggregate_digest,
-            "prediction_coverage_ratio": round(self.prediction_coverage_ratio, 4),
-            "interval_bounds_coverage_ratio": round(self.interval_bounds_coverage_ratio, 4),
-            "m6_coverage_ratio": round(self.m6_coverage_ratio, 4),
-            "m12_coverage_ratio": round(self.m12_coverage_ratio, 4),
-            "normalized_mae": norm_mae,
-            "p80_coverage": round(self.p80_coverage, 4),
+            "prediction_coverage_ratio": metrics["prediction_coverage_ratio"],
+            "interval_bounds_coverage_ratio": metrics["interval_bounds_coverage_ratio"],
+            "m6_coverage_ratio": metrics["m6_coverage_ratio"],
+            "m12_coverage_ratio": metrics["m12_coverage_ratio"],
+            "normalized_mae": metrics["normalized_mae"],
+            "p80_coverage": metrics["p80_coverage"],
             "activation_threshold": self.activation_threshold,
             "min_coverage_threshold": self.min_coverage_threshold,
             "max_mae_threshold": self.max_mae_threshold,
@@ -671,7 +700,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
                 bounds.append(int(value))
         opened = r.get("opened_on")
         if opened is not None:
-            opened_date = _to_utc_date(opened)
+            opened_date = _to_calendar_date(opened)
             if opened_date is None:
                 return None
             bounds.append((ref_date - opened_date).days)
@@ -974,7 +1003,7 @@ def build_sitescore_opening_outcome_model_card(
     resolved_security_review = "UNVERIFIED"
     resolved_approvals: tuple[ModelCardApproval, ...] = ()
 
-    norm_mae = float(benchmark.normalized_mae) if math.isfinite(benchmark.normalized_mae) else 999.0
+    metrics = benchmark._serialized_metrics()
 
     if created_at is None:
         if benchmark.observed_at:
@@ -1012,12 +1041,7 @@ def build_sitescore_opening_outcome_model_card(
         metrics_summary={
             "mature_label_count": float(benchmark.mature_label_count),
             "matched_prediction_count": float(benchmark.matched_prediction_count),
-            "m6_coverage_ratio": float(benchmark.m6_coverage_ratio),
-            "m12_coverage_ratio": float(benchmark.m12_coverage_ratio),
-            "prediction_coverage_ratio": float(benchmark.prediction_coverage_ratio),
-            "interval_bounds_coverage_ratio": float(benchmark.interval_bounds_coverage_ratio),
-            "normalized_mae": norm_mae,
-            "p80_coverage": float(benchmark.p80_coverage),
+            **metrics,
         },
         segment_metrics=benchmark.segment_metrics,
         calibration_summary=benchmark.calibration_summary,
@@ -1477,6 +1501,7 @@ def verify_sitescore_gate2_receipt(
         sum_rev_sum = _check_strict_float(summary.get("realized_revenue_sum"), "benchmark_summary.realized_revenue_sum")
         sum_mean_rev = _check_strict_float(summary.get("mean_realized_revenue"), "benchmark_summary.mean_realized_revenue")
 
+        exp_bench: SiteScoreOpeningOutcomeBenchmarkResult | None = None
         if dataset_manifest is not None:
             exp_bench = evaluate_sitescore_opening_outcome_benchmark(
                 records=dataset_manifest,
@@ -2396,13 +2421,25 @@ def verify_sitescore_gate2_receipt(
         min_cov_thresh_val = MIN_COVERAGE_THRESHOLD
         max_mae_thresh_val = MAX_MAE_THRESHOLD
 
+        exact_pred_cov = (match_cnt / mat) if (mat is not None and mat > 0 and match_cnt is not None) else pred_cov
+        exact_m6_cov = (m6_mat / mat) if (mat is not None and mat > 0 and m6_mat is not None) else m6_cov
+        exact_m12_cov = (m12_mat / mat) if (mat is not None and mat > 0 and m12_mat is not None) else m12_cov
+        exact_bounds_cov = (bounds_cnt / mat) if (mat is not None and mat > 0 and bounds_cnt is not None) else bounds_cov
+        exact_p80_cov = (p80_cnt / mat) if (mat is not None and mat > 0 and p80_cnt is not None) else p80_cov
+        effective_norm_mae = exp_bench.normalized_mae if exp_bench is not None else norm_mae
+
         labels_sufficient = (mat is not None and mat >= act_thresh_val)
-        pred_cov_passed = (pred_cov is not None and pred_cov >= min_cov_thresh_val)
-        m6_cov_passed = (m6_cov is not None and m6_cov >= min_cov_thresh_val)
-        m12_cov_passed = (m12_cov is not None and m12_cov >= min_cov_thresh_val)
-        bounds_cov_passed = (bounds_cov is not None and bounds_cov >= min_cov_thresh_val)
-        p80_cov_passed = (p80_cov is not None and p80_cov >= min_cov_thresh_val)
-        mae_passed = (norm_mae is not None and norm_mae <= max_mae_thresh_val)
+        pred_cov_passed = (pred_cov is not None and exact_pred_cov is not None and exact_pred_cov >= min_cov_thresh_val)
+        m6_cov_passed = (m6_cov is not None and exact_m6_cov is not None and exact_m6_cov >= min_cov_thresh_val)
+        m12_cov_passed = (m12_cov is not None and exact_m12_cov is not None and exact_m12_cov >= min_cov_thresh_val)
+        bounds_cov_passed = (bounds_cov is not None and exact_bounds_cov is not None and exact_bounds_cov >= min_cov_thresh_val)
+        p80_cov_passed = (p80_cov is not None and exact_p80_cov is not None and exact_p80_cov >= min_cov_thresh_val)
+        mae_passed = (
+            norm_mae is not None
+            and effective_norm_mae is not None
+            and math.isfinite(effective_norm_mae)
+            and effective_norm_mae <= max_mae_thresh_val
+        )
 
         expected_gate2_passed = (
             lineage_governed
@@ -2487,29 +2524,29 @@ def verify_sitescore_gate2_receipt(
                 exp_reasons.append(
                     f"Mature label count ({mat}) is below threshold ({act_thresh_val})"
                 )
-            if not pred_cov_passed:
+            if not pred_cov_passed and exact_pred_cov is not None:
                 exp_reasons.append(
-                    f"Prediction coverage ({pred_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
+                    f"Prediction coverage ({exact_pred_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
                 )
-            if not m6_cov_passed:
+            if not m6_cov_passed and exact_m6_cov is not None:
                 exp_reasons.append(
-                    f"M6 horizon coverage ({m6_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
+                    f"M6 horizon coverage ({exact_m6_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
                 )
-            if not m12_cov_passed:
+            if not m12_cov_passed and exact_m12_cov is not None:
                 exp_reasons.append(
-                    f"M12 horizon coverage ({m12_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
+                    f"M12 horizon coverage ({exact_m12_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
                 )
-            if not bounds_cov_passed:
+            if not bounds_cov_passed and exact_bounds_cov is not None:
                 exp_reasons.append(
-                    f"Interval bounds coverage ({bounds_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
+                    f"Interval bounds coverage ({exact_bounds_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
                 )
-            if not p80_cov_passed:
+            if not p80_cov_passed and exact_p80_cov is not None:
                 exp_reasons.append(
-                    f"P80 coverage ({p80_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
+                    f"P80 coverage ({exact_p80_cov:.1%}) is below threshold ({min_cov_thresh_val:.1%})"
                 )
-            if norm_mae is not None and (not math.isfinite(norm_mae) or norm_mae > max_mae_thresh_val):
+            if effective_norm_mae is not None and (not math.isfinite(effective_norm_mae) or effective_norm_mae > max_mae_thresh_val):
                 exp_reasons.append(
-                    f"Normalized MAE ({norm_mae:.3f}) exceeds maximum threshold ({max_mae_thresh_val:.3f})"
+                    f"Normalized MAE ({effective_norm_mae:.3f}) exceeds maximum threshold ({max_mae_thresh_val:.3f})"
                 )
             exp_hb_action = (
                 f"Provide >= {act_thresh_val} mature opening outcome labels with complete "
