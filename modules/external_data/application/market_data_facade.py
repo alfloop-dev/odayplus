@@ -17,15 +17,17 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NoReturn
 
 from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformClient,
     DataPlatformClientError,
     DataPlatformDocumentNotFoundError,
     DataPlatformIntegrityError,
+    DataPlatformTenantConflictError,
     DataPlatformTransport,
     DataPlatformValidationError,
+    extract_envelope_tenants,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -198,85 +200,11 @@ class MarketDataValidationError(MarketDataFacadeError, ValueError):
         super().__init__(message, code="market_data_validation_error", details=details)
 
 
-def _add_tenant_value(value: Any, tenants: set[str]) -> None:
-    if value is not None:
-        cleaned = str(value).strip()
-        if cleaned:
-            tenants.add(cleaned)
-
-
-def _collect_mapping_tenants(mapping: Mapping[str, Any], tenants: set[str]) -> None:
-    _add_tenant_value(mapping.get("tenant_id"), tenants)
-    _add_tenant_value(mapping.get("tenantId"), tenants)
-
-
-def _collect_item_tenants(item: Any, tenants: set[str]) -> None:
-    if item is None:
-        return
-    if isinstance(item, Mapping):
-        _collect_mapping_tenants(item, tenants)
-        meta = item.get("metadata")
-        if isinstance(meta, Mapping):
-            _collect_mapping_tenants(meta, tenants)
-        return
-
-    _add_tenant_value(getattr(item, "tenant_id", None), tenants)
-    _add_tenant_value(getattr(item, "tenantId", None), tenants)
-    meta = getattr(item, "metadata", None)
-    if isinstance(meta, Mapping):
-        _collect_mapping_tenants(meta, tenants)
-
-
-def _extract_envelope_tenants(envelope: Any) -> set[str]:
-    """Collect every non-empty tenant identifier declared on an envelope or its items."""
-    if envelope is None:
-        return set()
-    tenants: set[str] = set()
-    _collect_item_tenants(envelope, tenants)
-
-    coverage = (
-        envelope.get("coverage")
-        if isinstance(envelope, Mapping)
-        else getattr(envelope, "coverage", None)
-    )
-    if coverage is not None:
-        _collect_item_tenants(coverage, tenants)
-
-    for attr in (
-        "properties",
-        "listing_observations",
-        "status_histories",
-        "contexts",
-        "cells",
-        "zones",
-        "profiles",
-    ):
-        items = envelope.get(attr) if isinstance(envelope, Mapping) else getattr(envelope, attr, None)
-        if isinstance(items, (list, tuple)):
-            for item in items:
-                _collect_item_tenants(item, tenants)
-                if attr == "contexts":
-                    identity = (
-                        item.get("identity")
-                        if isinstance(item, Mapping)
-                        else getattr(item, "identity", None)
-                    )
-                    if identity is not None:
-                        _collect_item_tenants(identity, tenants)
-                elif attr == "status_histories":
-                    transitions = (
-                        item.get("transitions")
-                        if isinstance(item, Mapping)
-                        else getattr(item, "transitions", None)
-                    )
-                    if isinstance(transitions, (list, tuple)):
-                        for transition in transitions:
-                            _collect_item_tenants(transition, tenants)
-    return tenants
+_extract_envelope_tenants = extract_envelope_tenants
 
 
 def _extract_envelope_tenant(envelope: Any) -> str | None:
-    tenants = _extract_envelope_tenants(envelope)
+    tenants = extract_envelope_tenants(envelope)
     if len(tenants) == 1:
         return next(iter(tenants))
     return None
@@ -595,6 +523,39 @@ class MarketDataFacade:
             decision=Decision.allow("authorized"),
         )
 
+    def _handle_tenant_conflict_error(
+        self,
+        resource_type: str,
+        resource_id: str | None,
+        err: DataPlatformTenantConflictError,
+        *,
+        principal: Principal | None = None,
+        classification: DataClassification = DataClassification.CONFIDENTIAL,
+    ) -> NoReturn:
+        if self._enforce_auth or principal is not None:
+            decision = Decision.deny(
+                "Resource envelope contains conflicting tenant identifiers",
+                policy_id="tenant_isolation",
+            )
+            self._record_audit(
+                resource_type,
+                resource_id,
+                tenant_id=None,
+                principal=principal,
+                classification=classification,
+                decision=decision,
+            )
+            raise MarketDataAuthorizationError(
+                decision.reason,
+                code="cross_tenant_access_denied",
+                details={
+                    "resource_type": resource_type,
+                    "resource_id": resource_id,
+                    "policy_id": decision.policy_id,
+                },
+            ) from err
+        raise MarketDataValidationError(str(err), details=err.details) from err
+
     def _verify_envelope_and_audit(
         self,
         resource_type: str,
@@ -808,6 +769,10 @@ class MarketDataFacade:
             raise MarketDataNotFoundError(
                 f"Site market context not found for site_id={site_id}: {err}", details=err.details
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "site_market_context", site_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid site market context schema: {err}", details=err.details
@@ -858,6 +823,13 @@ class MarketDataFacade:
             raise MarketDataNotFoundError(
                 f"Site market context document not found: {err}", details=err.details
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "site_market_context_document",
+                document_id or site_id,
+                err,
+                principal=principal,
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid site market context document schema: {err}", details=err.details
@@ -929,6 +901,10 @@ class MarketDataFacade:
             raise MarketDataNotFoundError(
                 f"Market cell profile not found for cell_id={cell_id}: {err}", details=err.details
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "market_cell_profile", cell_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid market cell profile schema: {err}", details=err.details
@@ -979,6 +955,13 @@ class MarketDataFacade:
             raise MarketDataNotFoundError(
                 f"Market cell profile document not found: {err}", details=err.details
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "market_cell_profile_document",
+                document_id or cell_id,
+                err,
+                principal=principal,
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid market cell profile document schema: {err}", details=err.details
@@ -1051,6 +1034,10 @@ class MarketDataFacade:
                 f"Catchment profile not found for catchment_id={catchment_id}: {err}",
                 details=err.details,
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "catchment_profile", catchment_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid catchment profile schema: {err}", details=err.details
@@ -1101,6 +1088,13 @@ class MarketDataFacade:
             raise MarketDataNotFoundError(
                 f"Catchment profile document not found: {err}", details=err.details
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "catchment_profile_document",
+                document_id or catchment_id,
+                err,
+                principal=principal,
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid catchment profile document schema: {err}", details=err.details
@@ -1157,6 +1151,10 @@ class MarketDataFacade:
                 f"Property entity not found for property_id={property_id}: {err}",
                 details=err.details,
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "property_entity", property_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid property entity schema: {err}", details=err.details
@@ -1209,6 +1207,10 @@ class MarketDataFacade:
                 f"Listing observation not found for listing_id={listing_id}: {err}",
                 details=err.details,
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "listing_observation", listing_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid listing observation schema: {err}", details=err.details
@@ -1257,6 +1259,13 @@ class MarketDataFacade:
             raise MarketDataNotFoundError(
                 f"Property observation document not found: {err}", details=err.details
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "property_observation_document",
+                document_id or property_id or listing_id,
+                err,
+                principal=principal,
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid property observation document schema: {err}", details=err.details
@@ -1291,6 +1300,10 @@ class MarketDataFacade:
             return config
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(f"Platform foundation config not found: {err}", details=err.details) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "platform_foundation_config", "foundation", err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(f"Invalid platform foundation config schema: {err}", details=err.details) from err
         except DataPlatformClientError as err:
@@ -1318,6 +1331,10 @@ class MarketDataFacade:
             return store_ref
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(f"Store reference not found for store_id={store_id}: {err}", details=err.details) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "store_reference", store_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(f"Invalid store reference schema: {err}", details=err.details) from err
         except DataPlatformClientError as err:
@@ -1355,6 +1372,10 @@ class MarketDataFacade:
             return cov
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(f"Store coverage not found for store_id={store_id}, date={date_key}: {err}", details=err.details) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "store_coverage", resource_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(f"Invalid store coverage schema: {err}", details=err.details) from err
         except DataPlatformClientError as err:
@@ -1384,6 +1405,10 @@ class MarketDataFacade:
             return perf
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(f"Store daily performance not found for store_id={store_id}, date={date_key}: {err}", details=err.details) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "store_performance", resource_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(f"Invalid store daily performance schema: {err}", details=err.details) from err
         except DataPlatformClientError as err:
@@ -1416,6 +1441,10 @@ class MarketDataFacade:
                 f"Operational start observation not found for store_id={store_id}: {err}",
                 details=err.details,
             ) from err
+        except DataPlatformTenantConflictError as err:
+            self._handle_tenant_conflict_error(
+                "operational_start", store_id, err, principal=principal
+            )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
                 f"Invalid operational start observation schema: {err}",

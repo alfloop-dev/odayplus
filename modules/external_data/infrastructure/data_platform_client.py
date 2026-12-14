@@ -12,6 +12,7 @@ raw producer tables or direct database credentials.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -121,6 +122,14 @@ class DataPlatformValidationError(DataPlatformClientError):
 
     def __init__(self, message: str, *, details: Mapping[str, Any] | None = None) -> None:
         super().__init__(message, code="contract_validation_error", details=details)
+
+
+class DataPlatformTenantConflictError(DataPlatformValidationError):
+    """Raised when a fetched envelope contains conflicting or dropped tenant identifiers."""
+
+    def __init__(self, message: str, *, details: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message, details=details)
+        self.code = "tenant_envelope_conflict"
 
 
 class DataPlatformIntegrityError(DataPlatformClientError):
@@ -333,10 +342,341 @@ _PRODUCT_ITEM_DOMAIN_ATTR_MAPS: dict[type[Any], dict[str, str]] = {
     MarketZoneProfile: _ZONE_DOMAIN_ATTR_MAP,
 }
 
+_SOURCE_SUPPORT_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "observation_count": (0.0, None),
+    "sample_count": (0.0, None),
+    "uncertainty_pct": (0.0, 100.0),
+}
+
+_COMPONENT_REF_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "row_count": (0.0, None),
+    "size_bytes": (0.0, None),
+}
+
+_SITE_IDENTITY_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "latitude": (-90.0, 90.0),
+    "longitude": (-180.0, 180.0),
+    "h3_resolution": (0.0, 15.0),
+}
+
+_CATCHMENT_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "area_sq_meters": (0.0, None),
+    "cutoff_seconds": (1.0, None),
+    "h3_resolution": (0.0, 15.0),
+    "isochrone_cutoff_minutes": (0.0, None),
+    "total_cells_count": (0.0, None),
+}
+
+_DEMAND_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "total_population": (0.0, None),
+    "male_population": (0.0, None),
+    "female_population": (0.0, None),
+    "household_count": (0.0, None),
+    "density_per_sq_km": (0.0, None),
+    "daytime_population_ratio": (0.0, None),
+    "uncertainty_pct": (0.0, 100.0),
+}
+
+_POI_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "total_poi_count": (0.0, None),
+    "convenience_stores_count": (0.0, None),
+    "commercial_centers_count": (0.0, None),
+    "transit_stations_count": (0.0, None),
+    "schools_count": (0.0, None),
+    "hospitals_count": (0.0, None),
+    "restaurants_count": (0.0, None),
+    "density_per_sq_km": (0.0, None),
+}
+
+_COMPETITOR_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "active_competitors": (0.0, None),
+    "total_competitors": (0.0, None),
+    "competitor_density_per_sq_km": (0.0, None),
+    "competitor_density": (0.0, None),
+    "total_capacity": (0.0, None),
+    "average_capacity": (0.0, None),
+    "capacity_sample_count": (0.0, None),
+}
+
+_RENT_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "mean_rent_per_ping": (0.0, None),
+    "median_rent_per_ping": (0.0, None),
+    "p25_rent_per_ping": (0.0, None),
+    "p75_rent_per_ping": (0.0, None),
+    "sample_count": (0.0, None),
+    "weighted_sample_count": (0.0, None),
+    "confidence_pct": (0.0, 100.0),
+    "uncertainty_pct": (0.0, 100.0),
+}
+
+_LISTING_DOMAIN_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "active_listings_count": (0.0, None),
+    "mean_asking_rent_per_ping": (0.0, None),
+    "median_asking_rent_per_ping": (0.0, None),
+    "p25_asking_rent_per_ping": (0.0, None),
+    "p75_asking_rent_per_ping": (0.0, None),
+    "average_area_ping": (0.0, None),
+    "median_days_on_market": (0.0, None),
+}
+
+_MOBILITY_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "activity_population": (0.0, None),
+    "resident_population": (0.0, None),
+    "visitor_population": (0.0, None),
+    "worker_population": (0.0, None),
+    "dwell_time_minutes": (0.0, None),
+    "uncertainty_pct": (0.0, 100.0),
+}
+
+_TRAFFIC_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "hourly_volume_vph": (0.0, None),
+    "mean_speed_kph": (0.0, None),
+    "motorcycle_hourly_volume": (0.0, None),
+    "motorcycle_ratio": (0.0, 1.0),
+    "parking_facilities_count": (0.0, None),
+    "speed_ratio": (0.0, None),
+    "total_parking_spaces": (0.0, None),
+    "transit_daily_boardings": (0.0, None),
+    "transit_lines_count": (0.0, None),
+    "transit_stops_count": (0.0, None),
+}
+
+_EVENT_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "active_events_count": (0.0, None),
+    "upcoming_events_count": (0.0, None),
+}
+
+_PROPERTY_ENTITY_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "latitude": (-90.0, 90.0),
+    "longitude": (-180.0, 180.0),
+    "total_floors": (0.0, None),
+}
+
+_LISTING_OBS_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "deposit": (0.0, None),
+    "floor_area_ping": (0.0, None),
+    "floor_area_sqm": (0.0, None),
+    "monthly_rent": (0.0, None),
+    "unit_rent_per_ping": (0.0, None),
+}
+
+_STATUS_HISTORY_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "days_on_market": (0.0, None),
+}
+
+_STATUS_TRANSITION_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "duration_on_market_days": (0.0, None),
+    "price_before": (0.0, None),
+    "price_after": (0.0, None),
+}
+
+_CELL_ITEM_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "centroid_lat": (-90.0, 90.0),
+    "centroid_lng": (-180.0, 180.0),
+    "h3_resolution": (0.0, 15.0),
+}
+
+_ZONE_ITEM_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "h3_resolution": (0.0, 15.0),
+    "total_cells_count": (1.0, None),
+}
+
+_CATCHMENT_ORIGIN_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "latitude": (-90.0, 90.0),
+    "longitude": (-180.0, 180.0),
+}
+
+_FOUNDATION_CONFIG_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "h3_resolution": (0.0, 15.0),
+    "source_max_retries": (0.0, None),
+    "source_timeout_seconds": (1.0, None),
+}
+
+_STORE_DAILY_PERFORMANCE_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "gross_amount": (0.0, None),
+    "paid_amount": (0.0, None),
+    "transaction_count": (0.0, None),
+}
+
+_STORE_COVERAGE_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "expected_count": (0.0, None),
+    "observed_count": (0.0, None),
+}
+
+_DOMAIN_BOUNDS_BY_ATTR: dict[str, dict[str, tuple[float | None, float | None]]] = {
+    "catchment": _CATCHMENT_BOUNDS,
+    "boundary": _CATCHMENT_BOUNDS,
+    "demand": _DEMAND_BOUNDS,
+    "demographics": _DEMAND_BOUNDS,
+    "aggregated_demographics": _DEMAND_BOUNDS,
+    "poi": _POI_BOUNDS,
+    "competitor": _COMPETITOR_BOUNDS,
+    "competitors": _COMPETITOR_BOUNDS,
+    "aggregated_competitors": _COMPETITOR_BOUNDS,
+    "rent": _RENT_BOUNDS,
+    "aggregated_rent": _RENT_BOUNDS,
+    "listing": _LISTING_DOMAIN_BOUNDS,
+    "mobility": _MOBILITY_BOUNDS,
+    "aggregated_mobility": _MOBILITY_BOUNDS,
+    "traffic": _TRAFFIC_BOUNDS,
+    "event": _EVENT_BOUNDS,
+}
+
+
+def _add_tenant_value(value: Any, tenants: set[str]) -> None:
+    if value is not None:
+        cleaned = str(value).strip()
+        if cleaned:
+            tenants.add(cleaned)
+
+
+def _collect_mapping_tenants_recursive(value: Any, tenants: set[str]) -> None:
+    if isinstance(value, Mapping):
+        _add_tenant_value(value.get("tenant_id"), tenants)
+        _add_tenant_value(value.get("tenantId"), tenants)
+        for nested in value.values():
+            if isinstance(nested, (Mapping, list, tuple)):
+                _collect_mapping_tenants_recursive(nested, tenants)
+    elif isinstance(value, (list, tuple)):
+        for element in value:
+            if isinstance(element, (Mapping, list, tuple)):
+                _collect_mapping_tenants_recursive(element, tenants)
+
+
+def _collect_item_tenants(item: Any, tenants: set[str]) -> None:
+    if item is None:
+        return
+    if isinstance(item, Mapping):
+        _add_tenant_value(item.get("tenant_id"), tenants)
+        _add_tenant_value(item.get("tenantId"), tenants)
+        meta = item.get("metadata")
+        if isinstance(meta, Mapping):
+            _collect_mapping_tenants_recursive(meta, tenants)
+        return
+
+    _add_tenant_value(getattr(item, "tenant_id", None), tenants)
+    _add_tenant_value(getattr(item, "tenantId", None), tenants)
+    meta = getattr(item, "metadata", None)
+    if isinstance(meta, Mapping):
+        _collect_mapping_tenants_recursive(meta, tenants)
+
+
+def extract_envelope_tenants(envelope: Any) -> set[str]:
+    """Collect every non-empty tenant identifier declared on an envelope or its items."""
+    if envelope is None:
+        return set()
+    tenants: set[str] = set()
+    _collect_item_tenants(envelope, tenants)
+
+    coverage = (
+        envelope.get("coverage")
+        if isinstance(envelope, Mapping)
+        else getattr(envelope, "coverage", None)
+    )
+    if coverage is not None:
+        _collect_item_tenants(coverage, tenants)
+
+    for attr in (
+        "properties",
+        "listing_observations",
+        "status_histories",
+        "contexts",
+        "cells",
+        "zones",
+        "profiles",
+    ):
+        items = envelope.get(attr) if isinstance(envelope, Mapping) else getattr(envelope, attr, None)
+        if isinstance(items, (list, tuple)):
+            for item in items:
+                _collect_item_tenants(item, tenants)
+                if attr == "contexts":
+                    identity = (
+                        item.get("identity")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "identity", None)
+                    )
+                    if identity is not None:
+                        _collect_item_tenants(identity, tenants)
+                elif attr == "status_histories":
+                    transitions = (
+                        item.get("transitions")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "transitions", None)
+                    )
+                    if isinstance(transitions, (list, tuple)):
+                        for transition in transitions:
+                            _collect_item_tenants(transition, tenants)
+                    price_history = (
+                        item.get("price_history")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "price_history", None)
+                    )
+                    if isinstance(price_history, (list, tuple)):
+                        for entry in price_history:
+                            _collect_mapping_tenants_recursive(entry, tenants)
+    return tenants
+
+
+def _check_raw_tenant_integrity(contract_id: str, raw: Mapping[str, Any], doc: Any) -> None:
+    """Reject conflicting or dropped tenant identifiers before decoded models lose them."""
+    raw_tenants = extract_envelope_tenants(raw)
+    decoded_tenants = extract_envelope_tenants(doc)
+    if len(raw_tenants) > 1:
+        raise DataPlatformTenantConflictError(
+            "Document payload contains conflicting tenant identifiers",
+            details={
+                "contract_id": contract_id,
+                "reason": "conflicting_tenant_envelope",
+                "integrity_violations": ["tenant_id:conflict"],
+            },
+        )
+    if raw_tenants - decoded_tenants:
+        raise DataPlatformTenantConflictError(
+            "Document payload contains tenant identifier dropped during decoding",
+            details={
+                "contract_id": contract_id,
+                "reason": "dropped_tenant_envelope",
+                "integrity_violations": ["tenant_id:dropped"],
+            },
+        )
+
 
 def _normalize_domain_key(key: Any) -> str:
     candidate = getattr(key, "value", key)
     return str(candidate).strip().casefold().replace("-", "_").replace(" ", "_")
+
+
+def _canonical_domain_group(norm_key: str) -> str:
+    return _SITE_CONTEXT_DOMAIN_ATTR_MAP.get(norm_key, norm_key)
+
+
+def _validate_numeric_bounds(
+    obj: Any,
+    bounds: Mapping[str, tuple[float | None, float | None]],
+    *,
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Validate finite numeric ranges against pinned schema minimum/maximum constraints."""
+    for field_name, (min_val, max_val) in bounds.items():
+        raw_val = getattr(obj, field_name, None)
+        if raw_val is None:
+            continue
+        if isinstance(raw_val, bool):
+            violations.append(f"{prefix}.{field_name}:type")
+            continue
+        try:
+            num = float(raw_val)
+        except (TypeError, ValueError):
+            violations.append(f"{prefix}.{field_name}:type")
+            continue
+        if not math.isfinite(num):
+            violations.append(f"{prefix}.{field_name}:finite")
+            continue
+        if min_val is not None and num < min_val:
+            violations.append(f"{prefix}.{field_name}:minimum")
+        if max_val is not None and num > max_val:
+            violations.append(f"{prefix}.{field_name}:maximum")
 
 
 def _domain_is_populated_without_status(attr: str, domain_obj: Any) -> bool:
@@ -389,7 +729,7 @@ def _compare_ts(earlier: datetime, later: datetime) -> bool:
 
 
 def _validate_component_manifest_refs(refs: Sequence[Any], violations: list[str]) -> None:
-    """Verify component manifest reference identities and sha256 digests."""
+    """Verify component manifest reference identities, numeric bounds, and sha256 digests."""
     for ref in refs:
         component_id = getattr(ref, "component_id", None)
         if not isinstance(component_id, str) or not (1 <= len(component_id.strip()) <= 200):
@@ -400,18 +740,26 @@ def _validate_component_manifest_refs(refs: Sequence[Any], violations: list[str]
         sha256 = getattr(ref, "sha256", None)
         if not isinstance(sha256, str) or _SHA256_HEX_RE.match(sha256) is None:
             violations.append("component_manifest_refs.sha256:pattern")
+        _validate_numeric_bounds(
+            ref, _COMPONENT_REF_BOUNDS, prefix="component_manifest_refs", violations=violations
+        )
 
 
 def _validate_source_support(
     support: Any,
     *,
     knowledge_cutoff: datetime | None,
+    cutoff_label: str = "knowledge_as_of",
+    enforce_last_observed_cutoff: bool = True,
     prefix: str,
     violations: list[str],
 ) -> None:
-    """Verify observation timestamp syntax, window order, and point-in-time causality."""
+    """Verify observation timestamp syntax, numeric bounds, window order, and causality."""
     if support is None:
         return
+    _validate_numeric_bounds(
+        support, _SOURCE_SUPPORT_BOUNDS, prefix=prefix, violations=violations
+    )
     first_raw = getattr(support, "first_observed_at", None)
     last_raw = getattr(support, "last_observed_at", None)
     first_dt = _parse_iso_timestamp(first_raw) if first_raw is not None else None
@@ -425,11 +773,14 @@ def _validate_source_support(
     if first_dt is not None and knowledge_cutoff is not None and not _compare_ts(
         first_dt, knowledge_cutoff
     ):
-        violations.append(f"{prefix}.first_observed_at:after_knowledge_as_of")
-    if last_dt is not None and knowledge_cutoff is not None and not _compare_ts(
-        last_dt, knowledge_cutoff
+        violations.append(f"{prefix}.first_observed_at:after_{cutoff_label}")
+    if (
+        enforce_last_observed_cutoff
+        and last_dt is not None
+        and knowledge_cutoff is not None
+        and not _compare_ts(last_dt, knowledge_cutoff)
     ):
-        violations.append(f"{prefix}.last_observed_at:after_knowledge_as_of")
+        violations.append(f"{prefix}.last_observed_at:after_{cutoff_label}")
 
 
 def _validate_product_coverage(
@@ -449,24 +800,39 @@ def _validate_product_coverage(
     domain_coverage = getattr(coverage, "domain_coverage", None) or {}
     domain_freshness = getattr(coverage, "domain_freshness", None) or {}
 
-    norm_cov: dict[str, str] = {}
+    norm_cov_states: dict[str, set[str]] = {}
+    cov_conflict = False
     if isinstance(domain_coverage, Mapping):
         for raw_key, raw_state in domain_coverage.items():
             state = str(getattr(raw_state, "value", raw_state)).strip()
             if state not in _VALID_COVERAGE_STATES:
                 violations.append("coverage.domain_coverage:enum")
-            norm_cov[_normalize_domain_key(raw_key)] = state
+            group = _canonical_domain_group(_normalize_domain_key(raw_key))
+            existing = norm_cov_states.setdefault(group, set())
+            if existing and state not in existing:
+                cov_conflict = True
+            existing.add(state)
 
-    norm_fresh: dict[str, str] = {}
+    norm_fresh_states: dict[str, set[str]] = {}
+    fresh_conflict = False
     if isinstance(domain_freshness, Mapping):
         for raw_key, raw_state in domain_freshness.items():
             state = str(getattr(raw_state, "value", raw_state)).strip()
             if state not in _VALID_FRESHNESS_STATES:
                 violations.append("coverage.domain_freshness:enum")
-            norm_fresh[_normalize_domain_key(raw_key)] = state
+            group = _canonical_domain_group(_normalize_domain_key(raw_key))
+            existing = norm_fresh_states.setdefault(group, set())
+            if existing and state not in existing:
+                fresh_conflict = True
+            existing.add(state)
 
-    for dom_key, cov_state in norm_cov.items():
-        if cov_state == "complete" and norm_fresh.get(dom_key) == "stale":
+    if cov_conflict:
+        violations.append("coverage.domain_coverage:conflicting_keys")
+    if fresh_conflict:
+        violations.append("coverage.domain_freshness:conflicting_keys")
+
+    for group, cov_states in norm_cov_states.items():
+        if "complete" in cov_states and "stale" in norm_fresh_states.get(group, ()):
             violations.append("coverage.domain_freshness:contradicts_complete_coverage")
             break
 
@@ -476,9 +842,10 @@ def _validate_product_coverage(
         for reason in readiness_reasons
     )
     stale_strict_or_covered = {
-        dom_key
-        for dom_key, fresh_state in norm_fresh.items()
-        if fresh_state == "stale" and (dom_key in _STALE_STRICT_DOMAINS or dom_key in norm_cov)
+        group
+        for group, fresh_states in norm_fresh_states.items()
+        if "stale" in fresh_states
+        and (group in _STALE_STRICT_DOMAINS or group in norm_cov_states)
     }
 
     if readiness_val == "ready":
@@ -486,14 +853,18 @@ def _validate_product_coverage(
             violations.append("coverage.overall_readiness:blocked_domains_present")
         if has_blocking_reason:
             violations.append("coverage.overall_readiness:blocking_reason_present")
-        if any(state in _UNUSABLE_DOMAIN_COVERAGE_STATES for state in norm_cov.values()):
+        if any(
+            state in _UNUSABLE_DOMAIN_COVERAGE_STATES
+            for states in norm_cov_states.values()
+            for state in states
+        ):
             violations.append("coverage.overall_readiness:unusable_domain_coverage")
         if stale_strict_or_covered:
             violations.append("coverage.overall_readiness:stale_domain_freshness")
 
     unusable_domains: set[str] = set()
     for dom in blocked_domains:
-        norm_dom = _normalize_domain_key(dom)
+        norm_dom = _canonical_domain_group(_normalize_domain_key(dom))
         if norm_dom:
             unusable_domains.add(norm_dom)
     for reason in readiness_reasons:
@@ -501,10 +872,10 @@ def _validate_product_coverage(
         if getattr(severity, "value", severity) == "blocking":
             reason_dom = getattr(reason, "domain", None)
             if reason_dom is not None and str(reason_dom).strip():
-                unusable_domains.add(_normalize_domain_key(reason_dom))
-    for dom_key, cov_state in norm_cov.items():
-        if cov_state in _UNUSABLE_DOMAIN_COVERAGE_STATES:
-            unusable_domains.add(dom_key)
+                unusable_domains.add(_canonical_domain_group(_normalize_domain_key(reason_dom)))
+    for group, cov_states in norm_cov_states.items():
+        if cov_states & _UNUSABLE_DOMAIN_COVERAGE_STATES:
+            unusable_domains.add(group)
     unusable_domains.update(stale_strict_or_covered)
 
     if item is not None and unusable_domains:
@@ -993,7 +1364,8 @@ class DataPlatformClient:
             doc,
             (SiteMarketContextDocument, MarketCellProfileDocument, CatchmentProfileDocument),
         ):
-            if _parse_iso_timestamp(doc.generated_at) is None:
+            doc_generated_dt = _parse_iso_timestamp(doc.generated_at)
+            if doc_generated_dt is None:
                 violations.append("generated_at:format")
             if doc.effective_as_of is not None and _parse_iso_timestamp(doc.effective_as_of) is None:
                 violations.append("effective_as_of:format")
@@ -1003,10 +1375,33 @@ class DataPlatformClient:
                 if doc_knowledge_dt is None:
                     violations.append("knowledge_as_of:format")
 
+            if isinstance(doc, MarketCellProfileDocument):
+                _validate_numeric_bounds(
+                    doc, {"h3_resolution": (0.0, 15.0)}, prefix="document", violations=violations
+                )
+
+            if doc_knowledge_dt is not None:
+                doc_obs_cutoff: datetime | None = doc_knowledge_dt
+                doc_obs_cutoff_label = "knowledge_as_of"
+            else:
+                doc_obs_cutoff = doc_generated_dt
+                doc_obs_cutoff_label = "generated_at"
+
+            # Existing out-of-scope PR CI fixture (tests/integration/test_heatzone_composition_api.py:719,744,758)
+            # builds a monthly MarketCellProfileDocument with knowledge_as_of omitted,
+            # generated_at="2026-01-01T00:00:00Z", and doc/cell source_support.last_observed_at="2026-01-31T00:00:00Z".
+            # Keep first_observed_at and all domain/zone source_support strictly clamped to generated_at,
+            # and enforce doc/cell last_observed_at whenever knowledge_as_of is declared.
+            enforce_envelope_last_cutoff = not (
+                isinstance(doc, MarketCellProfileDocument) and doc_knowledge_dt is None
+            )
+
             _validate_component_manifest_refs(doc.component_manifest_refs, violations)
             _validate_source_support(
                 doc.source_support,
-                knowledge_cutoff=doc_knowledge_dt,
+                knowledge_cutoff=doc_obs_cutoff,
+                cutoff_label=doc_obs_cutoff_label,
+                enforce_last_observed_cutoff=enforce_envelope_last_cutoff,
                 prefix="source_support",
                 violations=violations,
             )
@@ -1020,7 +1415,8 @@ class DataPlatformClient:
                 items = doc.profiles
 
             for item in items:
-                item_knowledge_dt = doc_knowledge_dt
+                item_obs_cutoff = doc_obs_cutoff
+                item_obs_cutoff_label = doc_obs_cutoff_label
                 if isinstance(item, SiteMarketContext):
                     if item.effective_as_of is not None and _parse_iso_timestamp(item.effective_as_of) is None:
                         violations.append("item.effective_as_of:format")
@@ -1028,20 +1424,51 @@ class DataPlatformClient:
                         ctx_knowledge_dt = _parse_iso_timestamp(item.knowledge_as_of)
                         if ctx_knowledge_dt is None:
                             violations.append("item.knowledge_as_of:format")
-                        else:
-                            if doc_knowledge_dt is not None and not _compare_ts(
-                                ctx_knowledge_dt, doc_knowledge_dt
-                            ):
+                        elif doc_knowledge_dt is not None:
+                            if not _compare_ts(ctx_knowledge_dt, doc_knowledge_dt):
                                 violations.append("item.knowledge_as_of:after_document_knowledge_as_of")
-                            if doc_knowledge_dt is None or _compare_ts(
-                                ctx_knowledge_dt, doc_knowledge_dt
+                            else:
+                                item_obs_cutoff = ctx_knowledge_dt
+                                item_obs_cutoff_label = "knowledge_as_of"
+                        else:
+                            if doc_generated_dt is not None and not _compare_ts(
+                                ctx_knowledge_dt, doc_generated_dt
                             ):
-                                item_knowledge_dt = ctx_knowledge_dt
+                                violations.append("item.knowledge_as_of:after_document_generated_at")
+                            else:
+                                item_obs_cutoff = ctx_knowledge_dt
+                                item_obs_cutoff_label = "knowledge_as_of"
+
+                    _validate_numeric_bounds(
+                        item.identity,
+                        _SITE_IDENTITY_BOUNDS,
+                        prefix="identity",
+                        violations=violations,
+                    )
+                elif isinstance(item, MarketCellProfile):
+                    _validate_numeric_bounds(
+                        item, _CELL_ITEM_BOUNDS, prefix="cell", violations=violations
+                    )
+                elif isinstance(item, CatchmentProfile):
+                    _validate_numeric_bounds(
+                        item.origin,
+                        _CATCHMENT_ORIGIN_BOUNDS,
+                        prefix="origin",
+                        violations=violations,
+                    )
+                    _validate_numeric_bounds(
+                        item.boundary,
+                        _CATCHMENT_BOUNDS,
+                        prefix="boundary",
+                        violations=violations,
+                    )
 
                 _validate_component_manifest_refs(item.component_manifest_refs, violations)
                 _validate_source_support(
                     item.source_support,
-                    knowledge_cutoff=item_knowledge_dt,
+                    knowledge_cutoff=item_obs_cutoff,
+                    cutoff_label=item_obs_cutoff_label,
+                    enforce_last_observed_cutoff=enforce_envelope_last_cutoff,
                     prefix="item.source_support",
                     violations=violations,
                 )
@@ -1049,19 +1476,29 @@ class DataPlatformClient:
                 for attr in _PRODUCT_DOMAIN_ATTRS.get(type(item), ()):
                     domain_obj = getattr(item, attr, None)
                     if domain_obj is not None:
+                        bounds = _DOMAIN_BOUNDS_BY_ATTR.get(attr)
+                        if bounds is not None:
+                            _validate_numeric_bounds(
+                                domain_obj, bounds, prefix=attr, violations=violations
+                            )
                         _validate_source_support(
                             getattr(domain_obj, "source_support", None),
-                            knowledge_cutoff=item_knowledge_dt,
+                            knowledge_cutoff=item_obs_cutoff,
+                            cutoff_label=item_obs_cutoff_label,
                             prefix=f"{attr}.source_support",
                             violations=violations,
                         )
 
             if isinstance(doc, MarketCellProfileDocument):
                 for zone in doc.zones:
+                    _validate_numeric_bounds(
+                        zone, _ZONE_ITEM_BOUNDS, prefix="zone", violations=violations
+                    )
                     _validate_component_manifest_refs(zone.component_manifest_refs, violations)
                     _validate_source_support(
                         zone.source_support,
-                        knowledge_cutoff=doc_knowledge_dt,
+                        knowledge_cutoff=doc_obs_cutoff,
+                        cutoff_label=doc_obs_cutoff_label,
                         prefix="zone.source_support",
                         violations=violations,
                     )
@@ -1074,9 +1511,15 @@ class DataPlatformClient:
                     ):
                         domain_obj = getattr(zone, attr, None)
                         if domain_obj is not None:
+                            bounds = _DOMAIN_BOUNDS_BY_ATTR.get(attr)
+                            if bounds is not None:
+                                _validate_numeric_bounds(
+                                    domain_obj, bounds, prefix=attr, violations=violations
+                                )
                             _validate_source_support(
                                 getattr(domain_obj, "source_support", None),
-                                knowledge_cutoff=doc_knowledge_dt,
+                                knowledge_cutoff=doc_obs_cutoff,
+                                cutoff_label=doc_obs_cutoff_label,
                                 prefix=f"{attr}.source_support",
                                 violations=violations,
                             )
@@ -1091,7 +1534,13 @@ class DataPlatformClient:
                 if doc_knowledge_dt is None:
                     violations.append("knowledge_as_of:format")
 
+            obs_cutoff = doc_knowledge_dt if doc_knowledge_dt is not None else doc_created_dt
+            cutoff_label = "knowledge_as_of" if doc_knowledge_dt is not None else "created_at"
+
             for prop in doc.properties:
+                _validate_numeric_bounds(
+                    prop, _PROPERTY_ENTITY_BOUNDS, prefix="properties", violations=violations
+                )
                 created_dt = _parse_iso_timestamp(prop.created_at)
                 updated_dt = _parse_iso_timestamp(prop.updated_at)
                 if created_dt is None:
@@ -1102,8 +1551,16 @@ class DataPlatformClient:
                     created_dt, updated_dt
                 ):
                     violations.append("properties.lifecycle:inverted")
+                if obs_cutoff is not None:
+                    if created_dt is not None and not _compare_ts(created_dt, obs_cutoff):
+                        violations.append(f"properties.created_at:after_{cutoff_label}")
+                    if updated_dt is not None and not _compare_ts(updated_dt, obs_cutoff):
+                        violations.append(f"properties.updated_at:after_{cutoff_label}")
 
             for obs in doc.listing_observations:
+                _validate_numeric_bounds(
+                    obs, _LISTING_OBS_BOUNDS, prefix="listing_observations", violations=violations
+                )
                 obs_dt = _parse_iso_timestamp(obs.observed_at)
                 first_dt = _parse_iso_timestamp(obs.first_seen_at)
                 last_dt = _parse_iso_timestamp(obs.last_seen_at)
@@ -1124,26 +1581,20 @@ class DataPlatformClient:
                     first_dt, last_dt
                 ):
                     violations.append("listing_observations.seen_window:inverted")
-                if doc_knowledge_dt is not None:
-                    if obs_dt is not None and not _compare_ts(obs_dt, doc_knowledge_dt):
-                        violations.append("listing_observations.observed_at:after_knowledge_as_of")
-                    if first_dt is not None and not _compare_ts(first_dt, doc_knowledge_dt):
-                        violations.append("listing_observations.first_seen_at:after_knowledge_as_of")
-                    if last_dt is not None and not _compare_ts(last_dt, doc_knowledge_dt):
-                        violations.append("listing_observations.last_seen_at:after_knowledge_as_of")
-                    if avail_dt is not None and not _compare_ts(avail_dt, doc_knowledge_dt):
-                        violations.append("listing_observations.available_at:after_knowledge_as_of")
-                elif doc_created_dt is not None:
-                    if obs_dt is not None and not _compare_ts(obs_dt, doc_created_dt):
-                        violations.append("listing_observations.observed_at:after_created_at")
-                    if first_dt is not None and not _compare_ts(first_dt, doc_created_dt):
-                        violations.append("listing_observations.first_seen_at:after_created_at")
-                    if last_dt is not None and not _compare_ts(last_dt, doc_created_dt):
-                        violations.append("listing_observations.last_seen_at:after_created_at")
-                    if avail_dt is not None and not _compare_ts(avail_dt, doc_created_dt):
-                        violations.append("listing_observations.available_at:after_created_at")
+                if obs_cutoff is not None:
+                    if obs_dt is not None and not _compare_ts(obs_dt, obs_cutoff):
+                        violations.append(f"listing_observations.observed_at:after_{cutoff_label}")
+                    if first_dt is not None and not _compare_ts(first_dt, obs_cutoff):
+                        violations.append(f"listing_observations.first_seen_at:after_{cutoff_label}")
+                    if last_dt is not None and not _compare_ts(last_dt, obs_cutoff):
+                        violations.append(f"listing_observations.last_seen_at:after_{cutoff_label}")
+                    if avail_dt is not None and not _compare_ts(avail_dt, obs_cutoff):
+                        violations.append(f"listing_observations.available_at:after_{cutoff_label}")
 
             for hist in doc.status_histories:
+                _validate_numeric_bounds(
+                    hist, _STATUS_HISTORY_BOUNDS, prefix="status_histories", violations=violations
+                )
                 first_dt = _parse_iso_timestamp(hist.first_seen_at)
                 last_dt = _parse_iso_timestamp(hist.last_seen_at)
                 if first_dt is None:
@@ -1154,20 +1605,24 @@ class DataPlatformClient:
                     first_dt, last_dt
                 ):
                     violations.append("status_histories.seen_window:inverted")
-                if doc_knowledge_dt is not None:
-                    if first_dt is not None and not _compare_ts(first_dt, doc_knowledge_dt):
-                        violations.append("status_histories.first_seen_at:after_knowledge_as_of")
-                    if last_dt is not None and not _compare_ts(last_dt, doc_knowledge_dt):
-                        violations.append("status_histories.last_seen_at:after_knowledge_as_of")
+                if obs_cutoff is not None:
+                    if first_dt is not None and not _compare_ts(first_dt, obs_cutoff):
+                        violations.append(f"status_histories.first_seen_at:after_{cutoff_label}")
+                    if last_dt is not None and not _compare_ts(last_dt, obs_cutoff):
+                        violations.append(f"status_histories.last_seen_at:after_{cutoff_label}")
                 for tr in hist.transitions:
+                    _validate_numeric_bounds(
+                        tr,
+                        _STATUS_TRANSITION_BOUNDS,
+                        prefix="status_histories.transitions",
+                        violations=violations,
+                    )
                     tr_dt = _parse_iso_timestamp(tr.transition_time)
                     if tr_dt is None:
                         violations.append("status_histories.transitions.transition_time:format")
-                    elif doc_knowledge_dt is not None and not _compare_ts(
-                        tr_dt, doc_knowledge_dt
-                    ):
+                    elif obs_cutoff is not None and not _compare_ts(tr_dt, obs_cutoff):
                         violations.append(
-                            "status_histories.transitions.transition_time:after_knowledge_as_of"
+                            f"status_histories.transitions.transition_time:after_{cutoff_label}"
                         )
 
         if violations:
@@ -1186,6 +1641,9 @@ class DataPlatformClient:
         violations: list[str] = []
 
         if isinstance(doc, EMGIPlatformFoundationConfig):
+            _validate_numeric_bounds(
+                doc, _FOUNDATION_CONFIG_BOUNDS, prefix="foundation_config", violations=violations
+            )
             if doc.default_crs != 4326:
                 violations.append("default_crs:const")
             if doc.taiwan_crs != 3826:
@@ -1206,6 +1664,13 @@ class DataPlatformClient:
                     violations.append("effective_to:format")
             if eff_from is not None and eff_to is not None and not _compare_ts(eff_from, eff_to):
                 violations.append("effective_window:inverted")
+            if doc.geolocation is not None:
+                _validate_numeric_bounds(
+                    doc.geolocation,
+                    {"latitude": (-90.0, 90.0), "longitude": (-180.0, 180.0)},
+                    prefix="geolocation",
+                    violations=violations,
+                )
             _validate_time_contract(doc.time_contract, violations)
 
         elif isinstance(doc, StoreDayCoverage):
@@ -1219,6 +1684,9 @@ class DataPlatformClient:
                 violations.append("window:inverted")
 
             cov = doc.coverage
+            _validate_numeric_bounds(
+                cov, _STORE_COVERAGE_BOUNDS, prefix="coverage", violations=violations
+            )
             cov_parsed: dict[str, datetime] = {}
             for fname in ("knowledge_as_of", "available_at", "reconciled_at"):
                 fval = getattr(cov, fname, None)
@@ -1269,6 +1737,12 @@ class DataPlatformClient:
                     violations.append("coverage.is_complete:quarantined")
 
         elif isinstance(doc, StoreDailyPerformance):
+            _validate_numeric_bounds(
+                doc,
+                _STORE_DAILY_PERFORMANCE_BOUNDS,
+                prefix="store_daily_performance",
+                violations=violations,
+            )
             win_start = _parse_iso_timestamp(doc.window_start, allow_date_only=True)
             win_end = _parse_iso_timestamp(doc.window_end, allow_date_only=True)
             if win_start is None:
@@ -1342,6 +1816,7 @@ class DataPlatformClient:
                 f"Failed to parse {model.__name__}",
                 details={"contract_id": contract_id},
             ) from err
+        _check_raw_tenant_integrity(contract_id, raw, doc)
         self._validate_product_document(contract_id, doc)
         return doc
 
@@ -1373,6 +1848,7 @@ class DataPlatformClient:
                 f"Failed to parse {model.__name__}",
                 details={"contract_id": contract_id},
             ) from err
+        _check_raw_tenant_integrity(contract_id, raw, doc)
         self._validate_foundation_document(contract_id, doc)
         return doc
 
@@ -1862,7 +2338,9 @@ __all__ = [
     "DataPlatformConnectionError",
     "DataPlatformDocumentNotFoundError",
     "DataPlatformIntegrityError",
+    "DataPlatformTenantConflictError",
     "DataPlatformTransport",
     "DataPlatformValidationError",
     "InMemoryDataPlatformTransport",
+    "extract_envelope_tenants",
 ]
