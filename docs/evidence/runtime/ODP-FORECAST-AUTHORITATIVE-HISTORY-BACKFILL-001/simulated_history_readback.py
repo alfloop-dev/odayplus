@@ -153,6 +153,25 @@ _QUERY_DATE_FIELDS: dict[SourceKind, tuple[str, ...]] = {
     SourceKind.MEMBER: ("createdAt", "updatedAt"),
     SourceKind.DEVICE_LOG: ("createdAt", "updatedAt"),
 }
+SUPPORTED_PINNED_SOURCE_KINDS: frozenset[SourceKind] = frozenset(_QUERY_DATE_FIELDS)
+
+
+def validate_supported_source_kinds(
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+) -> None:
+    """Reject non-empty collections for source kinds the pinned 181f614275c2 generator never emits."""
+    unsupported: list[str] = []
+    for kind, docs in documents_by_kind.items():
+        if not isinstance(kind, SourceKind):
+            unsupported.append(repr(kind))
+        elif kind not in SUPPORTED_PINNED_SOURCE_KINDS and bool(docs):
+            unsupported.append(kind.value)
+    if unsupported:
+        raise SimulatedDataValidationError(
+            "UNSUPPORTED_SOURCE_KIND",
+            f"Unsupported simulated source kind(s) not produced by pinned generator {SEED_COMMIT[:12]}: "
+            f"{', '.join(sorted(unsupported))}",
+        )
 
 
 class SimulatedDataValidationError(ValueError):
@@ -210,10 +229,21 @@ class SimulatedDatasetSpec:
                 f"SimulatedDatasetSpec requires label={SIMULATED_LABEL!r}, got {self.label!r}",
             )
         for field_name in ("profile_id", "dataset_version", "merchant_source_id", "seed_commit"):
-            if not str(getattr(self, field_name) or "").strip():
+            raw = getattr(self, field_name)
+            normalized = raw.strip() if isinstance(raw, str) else ""
+            if not normalized:
                 raise SimulatedDataValidationError(
                     "INVALID_DATASET_SPEC", f"{field_name} must be non-empty"
                 )
+            object.__setattr__(self, field_name, normalized)
+        if self.requires_extended_generator_ref is not None:
+            raw_ref = self.requires_extended_generator_ref
+            normalized_ref = raw_ref.strip() if isinstance(raw_ref, str) else ""
+            if not normalized_ref:
+                raise SimulatedDataValidationError(
+                    "INVALID_DATASET_SPEC", "requires_extended_generator_ref must be non-empty when set"
+                )
+            object.__setattr__(self, "requires_extended_generator_ref", normalized_ref)
         for count_name in (
             "store_count",
             "devices_per_store",
@@ -225,6 +255,12 @@ class SimulatedDatasetSpec:
             if int(getattr(self, count_name)) <= 0:
                 raise SimulatedDataValidationError(
                     "INVALID_DATASET_SPEC", f"{count_name} must be positive"
+                )
+        for optional_count_name in ("opening_baseline_count", "order_days_after_opening"):
+            optional_val = getattr(self, optional_count_name)
+            if optional_val is not None and int(optional_val) <= 0:
+                raise SimulatedDataValidationError(
+                    "INVALID_DATASET_SPEC", f"{optional_count_name} must be positive when set"
                 )
         if self.as_of.tzinfo is None:
             raise SimulatedDataValidationError(
@@ -248,8 +284,47 @@ class SimulatedDatasetSpec:
     def brand_id(self) -> uuid.UUID:
         return brand_id_for_merchant(self.merchant_source_id)
 
+    def unsupported_pinned_generator_fields(self) -> tuple[str, ...]:
+        """Return extended generator fields that the pinned 181f614275c2 SyntheticConfig cannot realize."""
+        unsupported: list[str] = []
+        if self.opening_start is not None:
+            unsupported.append("opening_start")
+        if self.opening_end is not None:
+            unsupported.append("opening_end")
+        if self.opening_baseline_count is not None:
+            unsupported.append("opening_baseline_count")
+        if self.order_days_after_opening is not None:
+            unsupported.append("order_days_after_opening")
+        if self.order_step_days != 1:
+            unsupported.append("order_step_days")
+        if self.site_driven_demand:
+            unsupported.append("site_driven_demand")
+        if self.requires_extended_generator_ref is not None:
+            unsupported.append("requires_extended_generator_ref")
+        return tuple(unsupported)
+
+    @property
+    def is_comparison_only(self) -> bool:
+        return bool(self.unsupported_pinned_generator_fields())
+
+    def require_pinned_generator_compatible(self) -> None:
+        """Refuse materializing or claiming pinned 181f614275c2 parameters for comparison-only specs."""
+        unsupported = self.unsupported_pinned_generator_fields()
+        if unsupported:
+            ref = (
+                f" (requires {self.requires_extended_generator_ref})"
+                if self.requires_extended_generator_ref
+                else ""
+            )
+            raise SimulatedDataValidationError(
+                "COMPARISON_ONLY_SPEC",
+                f"SimulatedDatasetSpec {self.profile_id!r} is comparison-only{ref}; "
+                f"pinned generator {SEED_COMMIT[:12]} cannot realize {', '.join(unsupported)}",
+            )
+
     def to_synthetic_config_kwargs(self) -> dict[str, Any]:
         """Return exact kwargs accepted by the pinned 181f614275c2 SyntheticConfig."""
+        self.require_pinned_generator_compatible()
         return {
             "merchant_source_id": self.merchant_source_id,
             "store_count": self.store_count,
@@ -277,6 +352,7 @@ class SimulatedDatasetSpec:
             "orders_per_store_per_day": self.orders_per_store_per_day,
             "seed": self.seed,
             "seed_commit": self.seed_commit,
+            "comparison_only": self.is_comparison_only,
             "opening_start": self.opening_start.isoformat() if self.opening_start else None,
             "opening_end": self.opening_end.isoformat() if self.opening_end else None,
             "opening_baseline_count": self.opening_baseline_count,
@@ -320,7 +396,7 @@ def sitescore_1899_simulated_spec(
     seed: int = DEFAULT_SEED,
     dataset_version: str = "sim-unified-v1",
 ) -> SimulatedDatasetSpec:
-    """Build the PR #1899 SiteScore 360-store SIMULATED configuration for identity/compat audit."""
+    """Build the comparison-only PR #1899 SiteScore 360-store spec (cannot materialize via 181f614275c2)."""
     return SimulatedDatasetSpec(
         profile_id="sitescore_360_store_1899",
         dataset_version=dataset_version,
@@ -580,6 +656,7 @@ def compare_store_populations(
             "profile_id": left_spec.profile_id,
             "dataset_version": left_spec.dataset_version,
             "seed": left_spec.seed,
+            "comparison_only": left_spec.is_comparison_only,
             "config_sha256": left_spec.config_sha256(),
             "merchant_source_id": left_spec.merchant_source_id,
             "tenant_id": str(left_spec.tenant_id),
@@ -594,6 +671,7 @@ def compare_store_populations(
             "profile_id": right_spec.profile_id,
             "dataset_version": right_spec.dataset_version,
             "seed": right_spec.seed,
+            "comparison_only": right_spec.is_comparison_only,
             "config_sha256": right_spec.config_sha256(),
             "merchant_source_id": right_spec.merchant_source_id,
             "tenant_id": str(right_spec.tenant_id),
@@ -653,10 +731,13 @@ class SimulatedScenarioEvent:
                 f"Unsupported scenario event_type={self.event_type!r}",
             )
         for field_name in ("scenario_id", "event_id", "tenant_id", "store_id"):
-            if not str(getattr(self, field_name) or "").strip():
+            raw = getattr(self, field_name)
+            normalized = raw.strip() if isinstance(raw, str) else ""
+            if not normalized:
                 raise SimulatedDataValidationError(
                     "INVALID_SCENARIO_EVENT", f"{field_name} is required"
                 )
+            object.__setattr__(self, field_name, normalized)
         if not isinstance(self.expected_observations, dict) or not self.expected_observations:
             raise SimulatedDataValidationError(
                 "INVALID_SCENARIO_EVENT",
@@ -702,6 +783,36 @@ class SimulatedScenarioEvent:
                 self.content_sha256(),
             )
         )
+
+
+def _scenario_event_identity(event: SimulatedScenarioEvent) -> tuple[str, str]:
+    """Return canonical normalized (scenario_id, event_id) for identity, dedupe, and isolation checks."""
+    return (
+        str(event.scenario_id or "").strip(),
+        str(event.event_id or "").strip(),
+    )
+
+
+def _scenario_event_markers(events: Sequence[SimulatedScenarioEvent]) -> frozenset[str]:
+    """Collect normalized scenario and event identifiers for contamination/collision guards."""
+    return frozenset(
+        marker
+        for evt in events
+        for marker in _scenario_event_identity(evt)
+        if marker
+    )
+
+
+def _validate_unique_scenario_event_keys(events: Sequence[SimulatedScenarioEvent]) -> None:
+    """Fail closed when two scenario events share the same normalized (scenario_id, event_id)."""
+    seen_keys: set[tuple[str, str]] = set()
+    for event in sorted(events, key=_scenario_event_identity):
+        key = _scenario_event_identity(event)
+        if key in seen_keys:
+            raise SimulatedDataValidationError(
+                "DUPLICATE_SCENARIO_EVENT", f"Duplicate scenario event key: {key}"
+            )
+        seen_keys.add(key)
 
 
 def default_simulated_scenario_events(
@@ -794,11 +905,12 @@ def filter_point_in_time_events(
     admitted: list[SimulatedScenarioEvent] = []
     excluded: list[dict[str, Any]] = []
     for event in events:
+        scenario_id, event_id = _scenario_event_identity(event)
         if event.injected_at > cutoff or event.effective_from > cutoff:
             excluded.append(
                 {
-                    "scenario_id": event.scenario_id,
-                    "event_id": event.event_id,
+                    "scenario_id": scenario_id,
+                    "event_id": event_id,
                     "reason": "FUTURE_INFORMATION_EXCLUDED",
                     "injected_at": event.injected_at.isoformat(),
                     "effective_from": event.effective_from.isoformat(),
@@ -824,8 +936,13 @@ def _find_nested_scenario_contamination(
     if isinstance(value, dict):
         for raw_key, child in sorted(value.items(), key=lambda kv: str(kv[0])):
             key_str = str(raw_key)
+            normalized_key = key_str.strip()
             child_path = f"{path}.{key_str}" if path else key_str
-            if key_str in forbidden_keys:
+            if (
+                normalized_key in forbidden_keys
+                or normalized_key == "scenario_injection"
+                or normalized_key in forbidden_values
+            ):
                 hits.append(child_path)
             if path == "" and key_str in skip_top_level_value_keys:
                 if isinstance(child, (dict, list, tuple, set, frozenset)):
@@ -837,6 +954,8 @@ def _find_nested_scenario_contamination(
                             path=child_path,
                         )
                     )
+                elif isinstance(child, str) and child.strip() == "scenario_injection":
+                    hits.append(f"{child_path}={child.strip()!r}")
                 continue
             hits.extend(
                 _find_nested_scenario_contamination(
@@ -878,12 +997,7 @@ def validate_operational_order_isolation(
     events: Sequence[SimulatedScenarioEvent] = (),
 ) -> set[str]:
     """Ensure operational orders carry no top-level or nested scenario markers and return order IDs."""
-    event_markers = frozenset(
-        marker
-        for evt in events
-        for marker in (evt.scenario_id.strip(), evt.event_id.strip())
-        if marker
-    )
+    event_markers = _scenario_event_markers(events)
     order_ids: set[str] = set()
     for doc in orders:
         hits = _find_nested_scenario_contamination(
@@ -918,17 +1032,22 @@ def validate_and_separate_scenario_events(
     guard_events: Sequence[SimulatedScenarioEvent] | None = None,
 ) -> dict[str, Any]:
     """Ensure scenario events remain isolated from operational transactions and replay deterministically."""
+    spec.require_pinned_generator_compatible()
+    validate_supported_source_kinds(documents_by_kind)
     orders = documents_by_kind.get(SourceKind.ORDERS, [])
     isolation_events: list[SimulatedScenarioEvent] = (
         list(events) if guard_events is None else [*events, *guard_events]
     )
+    if guard_events is not None:
+        _validate_unique_scenario_event_keys(guard_events)
     order_ids = validate_operational_order_isolation(orders, isolation_events)
 
-    for event in sorted(isolation_events, key=lambda evt: (evt.scenario_id, evt.event_id)):
-        if event.event_id in order_ids or event.scenario_id in order_ids:
+    for event in sorted(isolation_events, key=_scenario_event_identity):
+        scenario_id, event_id = _scenario_event_identity(event)
+        if event_id in order_ids or scenario_id in order_ids:
             raise SimulatedDataValidationError(
                 "SCENARIO_ORDER_ID_COLLISION",
-                f"Scenario event {event.scenario_id}:{event.event_id!r} collides with operational order ID",
+                f"Scenario event {scenario_id}:{event_id!r} collides with operational order ID",
             )
 
     expected_tenant = str(spec.tenant_id)
@@ -937,27 +1056,24 @@ def validate_and_separate_scenario_events(
         for doc in documents_by_kind.get(SourceKind.PLACE, [])
     }
 
-    seen_keys: set[tuple[str, str]] = set()
+    _validate_unique_scenario_event_keys(events)
     serialized_events: list[dict[str, Any]] = []
-    ordered_events = sorted(events, key=lambda evt: (evt.scenario_id, evt.event_id))
+    ordered_events = sorted(events, key=_scenario_event_identity)
     for event in ordered_events:
-        key = (event.scenario_id, event.event_id)
-        if key in seen_keys:
-            raise SimulatedDataValidationError(
-                "DUPLICATE_SCENARIO_EVENT", f"Duplicate scenario event key: {key}"
-            )
-        seen_keys.add(key)
-        if event.tenant_id != expected_tenant or event.store_id not in valid_store_ids:
+        scenario_id, event_id = _scenario_event_identity(event)
+        event_tenant = str(event.tenant_id or "").strip()
+        event_store = str(event.store_id or "").strip()
+        if event_tenant != expected_tenant or event_store not in valid_store_ids:
             raise SimulatedDataValidationError(
                 "SCENARIO_TENANT_OR_STORE_MISMATCH",
-                f"Scenario event {event.event_id!r} does not belong to {expected_tenant!r}",
+                f"Scenario event {event_id!r} does not belong to {expected_tenant!r}",
             )
         if not allow_future_events and (
             event.injected_at > spec.as_of or event.effective_from > spec.as_of
         ):
             raise SimulatedDataValidationError(
                 "FUTURE_INFORMATION_LEAKAGE",
-                f"Scenario event {event.event_id!r} crosses as_of={spec.as_of.isoformat()}",
+                f"Scenario event {event_id!r} crosses as_of={spec.as_of.isoformat()}",
             )
         payload = event.to_dict()
         payload["content_sha256"] = event.content_sha256()
@@ -997,10 +1113,13 @@ def filter_point_in_time_documents(
     as_of: datetime,
 ) -> tuple[dict[SourceKind, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Exclude documents whose operational timestamps exceed ``as_of``."""
+    validate_supported_source_kinds(documents_by_kind)
     cutoff = _parse_as_of(as_of)
     admitted: dict[SourceKind, list[dict[str, Any]]] = {}
     excluded: list[dict[str, Any]] = []
     for kind in sorted(documents_by_kind, key=lambda item: item.value):
+        if kind not in SUPPORTED_PINNED_SOURCE_KINDS:
+            continue
         docs = documents_by_kind[kind]
         kept: list[dict[str, Any]] = []
         for doc in docs:
@@ -1123,6 +1242,8 @@ def validate_source_identities(
     allow_foreign_order_mongo_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Validate unique source IDs, canonical transaction IDs, and single-tenant ownership."""
+    spec.require_pinned_generator_compatible()
+    validate_supported_source_kinds(documents_by_kind)
     per_kind_counts: dict[str, int] = {}
     merchant_ids: set[str] = set()
     place_ids: set[str] = set()
@@ -1130,6 +1251,8 @@ def validate_source_identities(
     device_place_by_id: dict[str, str] = {}
 
     for kind, docs in documents_by_kind.items():
+        if kind not in SUPPORTED_PINNED_SOURCE_KINDS:
+            continue
         seen_mongo_ids: set[str] = set()
         seen_source_ids: set[str] = set()
         seen_store_uuids: set[str] = set()
@@ -1370,9 +1493,11 @@ def _normalize_simulated_documents(
     documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
 ) -> dict[SourceKind, list[dict[str, Any]]]:
     """Normalize query/envelope timestamp fields once at entry so manifest and replay share identical snapshots."""
+    validate_supported_source_kinds(documents_by_kind)
     return {
         kind: [_coerce_query_dates(kind, doc) for doc in docs]
         for kind, docs in documents_by_kind.items()
+        if kind in SUPPORTED_PINNED_SOURCE_KINDS
     }
 
 
@@ -1891,6 +2016,8 @@ def prepare_point_in_time_simulated_inputs(
     list[dict[str, Any]],
 ]:
     """Normalize timestamps and enforce or filter point-in-time boundaries once for manifest, reconciliation, and replay."""
+    spec.require_pinned_generator_compatible()
+    _validate_unique_scenario_event_keys(scenario_events)
     normalized_docs = _normalize_simulated_documents(documents_by_kind)
     if filter_future:
         effective_docs, excluded_docs = filter_point_in_time_documents(
@@ -1923,7 +2050,9 @@ def _reconcile_simulated_dataset_with_snapshots(
     filter_future: bool = False,
     guard_scenario_events: Sequence[SimulatedScenarioEvent] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    spec.require_pinned_generator_compatible()
     all_scenario_events = tuple(scenario_events)
+    _validate_unique_scenario_event_keys(all_scenario_events)
     normalized_docs = _normalize_simulated_documents(documents_by_kind)
     base_orders = list(normalized_docs.get(SourceKind.ORDERS, []))
     normalized_extra = [_coerce_query_dates(SourceKind.ORDERS, doc) for doc in extra_order_documents]
@@ -1956,8 +2085,9 @@ def _reconcile_simulated_dataset_with_snapshots(
     isolation_guard_events = (
         all_scenario_events
         if guard_scenario_events is None
-        else (*effective_events, *guard_scenario_events)
+        else tuple(guard_scenario_events)
     )
+    _validate_unique_scenario_event_keys(isolation_guard_events)
 
     # Validate pre-projection isolation and identities (including extra_order_documents),
     # then re-validate after native Mongo field projection.
@@ -2218,6 +2348,7 @@ def _build_manifest_from_prepared_with_snapshots(
     comparison_target_place_ids: Sequence[str] | None = None,
     guard_scenario_events: Sequence[SimulatedScenarioEvent] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    spec.require_pinned_generator_compatible()
     normalized_docs = _normalize_simulated_documents(effective_docs)
     resolved_digests = dict(EXPECTED_GENERATOR_SHA256 if generator_digests is None else generator_digests)
     if spec.seed_commit != SEED_COMMIT or resolved_digests != EXPECTED_GENERATOR_SHA256:

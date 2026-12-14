@@ -1131,6 +1131,10 @@ def test_sitescore_1899_and_forecast_specs_share_opening_and_identity_rules_with
     assert sitescore_spec.store_count == 360
     assert sitescore_spec.opening_baseline_count == 280
     assert sitescore_spec.as_of == datetime(2026, 10, 14, 0, 0, tzinfo=UTC)
+    assert forecast_spec.is_comparison_only is False
+    assert sitescore_spec.is_comparison_only is True
+    with pytest.raises(readback.SimulatedDataValidationError, match="COMPARISON_ONLY_SPEC"):
+        sitescore_spec.to_synthetic_config_kwargs()
 
     sitescore_tenant = sitescore_spec.tenant_id
     records = [

@@ -1463,3 +1463,266 @@ def test_comparison_target_population_completeness_enforced_in_receipts_and_flag
     assert "CROSS_TENANT_IDENTITY_CONFLICT" in partial_conflict["non_mappable_reasons"]
     assert "INCOMPLETE_STORE_POPULATION" in partial_conflict["non_mappable_reasons"]
     assert "DISJOINT_SOURCE_AND_CANONICAL_STORE_IDS" not in partial_conflict["non_mappable_reasons"]
+
+
+def test_scenario_id_whitespace_normalization_and_nested_dict_key_contamination_fail_closed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+
+    # Whitespace-padded event fields normalize cleanly at construction.
+    padded_active = replace(
+        events[0],
+        scenario_id=f" {events[0].scenario_id} ",
+        event_id=f" {events[0].event_id} ",
+        tenant_id=f" {events[0].tenant_id} ",
+        store_id=f" {events[0].store_id} ",
+    )
+    assert padded_active.scenario_id == events[0].scenario_id
+    assert padded_active.event_id == events[0].event_id
+    assert padded_active.tenant_id == events[0].tenant_id
+    assert padded_active.store_id == events[0].store_id
+
+    future_padded = replace(
+        padded_active,
+        injected_at=spec.as_of + timedelta(days=1),
+        effective_from=spec.as_of + timedelta(days=1),
+        effective_until=spec.as_of + timedelta(days=2),
+    )
+
+    # Finding 1a: padded event_id & padded orderId fail closed with SCENARIO_ORDER_ID_COLLISION
+    # for both active and future-excluded events across all shared entrypoints.
+    docs_padded_collision = deepcopy(docs)
+    docs_padded_collision[SourceKind.ORDERS][0]["orderId"] = f" {events[0].event_id} "
+    for scenario_set, filter_flag in (
+        ([padded_active], False),
+        ([future_padded], True),
+    ):
+        for entry in (
+            readback.build_simulated_manifest_receipt,
+            readback.build_simulated_snapshot_manifest,
+            readback.reconcile_simulated_dataset,
+        ):
+            with pytest.raises(readback.SimulatedDataValidationError, match="SCENARIO_ORDER_ID_COLLISION"):
+                entry(spec, docs_padded_collision, scenario_events=scenario_set, filter_future=filter_flag)
+
+    # Duplicate scenario keys (even if an unnormalized event object bypasses __init__) fail closed.
+    bypassed_dup = deepcopy(events[0])
+    object.__setattr__(bypassed_dup, "event_id", f" {events[0].event_id} ")
+    for scenario_set, filter_flag in (
+        ([events[0], bypassed_dup], False),
+        (
+            [
+                replace(
+                    events[0],
+                    injected_at=spec.as_of + timedelta(days=1),
+                    effective_from=spec.as_of + timedelta(days=1),
+                    effective_until=spec.as_of + timedelta(days=2),
+                ),
+                replace(
+                    bypassed_dup,
+                    injected_at=spec.as_of + timedelta(days=1),
+                    effective_from=spec.as_of + timedelta(days=1),
+                    effective_until=spec.as_of + timedelta(days=2),
+                ),
+            ],
+            True,
+        ),
+    ):
+        for entry in (
+            readback.build_simulated_manifest_receipt,
+            readback.build_simulated_snapshot_manifest,
+            readback.reconcile_simulated_dataset,
+            readback.prepare_point_in_time_simulated_inputs,
+        ):
+            with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_SCENARIO_EVENT"):
+                entry(spec, docs, scenario_events=scenario_set, filter_future=filter_flag)
+
+    # Finding 1b: nested dict keys carrying event_id, scenario_id, forbidden keys (even padded),
+    # or isolation channel markers inside payment fail closed with SCENARIO_CONTAMINATION_IN_ORDERS.
+    contaminated_payloads = (
+        {events[0].event_id: True},
+        {f" {events[0].event_id} ": True},
+        {events[0].scenario_id: True},
+        {" scenario_id ": "x"},
+        {"scenario_injection": True},
+    )
+    for payload in contaminated_payloads:
+        docs_nested_key = deepcopy(docs)
+        docs_nested_key[SourceKind.ORDERS][0]["payment"]["events"] = payload
+        for scenario_set, filter_flag in (
+            ([events[0]], False),
+            ([future_padded], True),
+        ):
+            for entry in (
+                readback.build_simulated_manifest_receipt,
+                readback.build_simulated_snapshot_manifest,
+                readback.reconcile_simulated_dataset,
+            ):
+                with pytest.raises(
+                    readback.SimulatedDataValidationError, match="SCENARIO_CONTAMINATION_IN_ORDERS"
+                ):
+                    entry(spec, docs_nested_key, scenario_events=scenario_set, filter_future=filter_flag)
+
+    # Positive case: normalized padded event produces identical hashes to canonical event.
+    receipt_plain = readback.build_simulated_manifest_receipt(
+        spec, docs, scenario_events=[events[0]], filter_future=True, replay=True
+    )
+    receipt_padded = readback.build_simulated_manifest_receipt(
+        spec, docs, scenario_events=[padded_active], filter_future=True, replay=True
+    )
+    assert receipt_plain["scenario_content_sha256"] == receipt_padded["scenario_content_sha256"]
+    assert receipt_plain["manifest_version_sha256"] == receipt_padded["manifest_version_sha256"]
+
+
+def test_unsupported_transaction_and_unpinned_source_kinds_fail_closed() -> None:
+    readback = _load_readback()
+    spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=spec.as_of, seed=spec.seed)
+    place_ids = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+    first_order = docs[SourceKind.ORDERS][0]
+
+    # Finding 2: non-empty TRANSACTION (even with excluded event_id as transactionId or future-dated)
+    # must fail closed at every shared entrypoint.
+    docs_with_tx = deepcopy(docs)
+    docs_with_tx[SourceKind.TRANSACTION] = [
+        dict(
+            first_order,
+            _id="TX-1",
+            id="TX-1",
+            transactionId=events[0].event_id,
+            amountPaid=120,
+            payGateway="linepay",
+            status="succeeded",
+        )
+    ]
+    docs_with_future_tx = deepcopy(docs_with_tx)
+    docs_with_future_tx[SourceKind.TRANSACTION][0]["updatedAt"] = spec.as_of + timedelta(days=1)
+
+    for bad_docs in (docs_with_tx, docs_with_future_tx):
+        for filter_flag in (False, True):
+            with pytest.raises(readback.SimulatedDataValidationError, match="UNSUPPORTED_SOURCE_KIND"):
+                readback.build_simulated_manifest_receipt(
+                    spec, bad_docs, scenario_events=events, filter_future=filter_flag
+                )
+            with pytest.raises(readback.SimulatedDataValidationError, match="UNSUPPORTED_SOURCE_KIND"):
+                readback.build_simulated_snapshot_manifest(
+                    spec, bad_docs, scenario_events=events, filter_future=filter_flag
+                )
+            with pytest.raises(readback.SimulatedDataValidationError, match="UNSUPPORTED_SOURCE_KIND"):
+                readback.reconcile_simulated_dataset(
+                    spec, bad_docs, scenario_events=events, filter_future=filter_flag
+                )
+            with pytest.raises(readback.SimulatedDataValidationError, match="UNSUPPORTED_SOURCE_KIND"):
+                readback.prepare_point_in_time_simulated_inputs(
+                    spec, bad_docs, events, filter_future=filter_flag
+                )
+        for direct_fn in (
+            lambda d=bad_docs: readback.validate_source_identities(spec, d),
+            lambda d=bad_docs: readback.validate_and_separate_scenario_events(spec, d, events),
+            lambda d=bad_docs: readback.filter_point_in_time_documents(d, spec.as_of),
+            lambda d=bad_docs: readback.validate_no_future_leakage(d, spec.as_of),
+        ):
+            with pytest.raises(readback.SimulatedDataValidationError, match="UNSUPPORTED_SOURCE_KIND"):
+                direct_fn()
+
+    # Other source kinds never emitted by pinned 181f614275c2 generator also fail closed when non-empty.
+    for extra_kind in (SourceKind.TRADE, SourceKind.PRODUCT, SourceKind.AI_CONSUMER_KMEANS_V1):
+        docs_extra = deepcopy(docs)
+        docs_extra[extra_kind] = [dict(first_order, _id=f"{extra_kind.value}-1", id=f"{extra_kind.value}-1")]
+        with pytest.raises(readback.SimulatedDataValidationError, match="UNSUPPORTED_SOURCE_KIND"):
+            readback.build_simulated_manifest_receipt(spec, docs_extra)
+
+    # Positive case: empty collections for unpinned kinds remain harmless and absent from per_kind outputs.
+    docs_empty_extras = {
+        **docs,
+        SourceKind.TRANSACTION: [],
+        SourceKind.TRADE: [],
+    }
+    receipt = readback.build_simulated_manifest_receipt(
+        spec, docs_empty_extras, scenario_events=events, filter_future=True, replay=True
+    )
+    assert "transaction" not in receipt["per_kind_counts"]
+    assert "trade" not in receipt["per_kind_counts"]
+    assert "transaction" not in receipt["per_kind_sha256"]
+    assert receipt["reconciliation"]["reconciled"] is True
+
+
+def test_comparison_only_sitescore_and_extended_specs_cannot_materialize_or_claim_pinned_manifest() -> None:
+    readback = _load_readback()
+    forecast_spec = readback.forecast_simulated_spec(store_count=2)
+    docs = _build_fixture_documents(store_count=2, as_of=forecast_spec.as_of, seed=forecast_spec.seed)
+    sitescore_spec = readback.sitescore_1899_simulated_spec(store_count=2)
+
+    assert forecast_spec.is_comparison_only is False
+    assert sitescore_spec.is_comparison_only is True
+    assert set(sitescore_spec.unsupported_pinned_generator_fields()) == {
+        "opening_start",
+        "opening_end",
+        "opening_baseline_count",
+        "order_days_after_opening",
+        "order_step_days",
+        "site_driven_demand",
+        "requires_extended_generator_ref",
+    }
+
+    # Finding 3: sitescore_1899_simulated_spec cannot generate pinned kwargs or claim manifest/reconciliation.
+    sitescore_docs = _build_fixture_documents(
+        merchant_id=sitescore_spec.merchant_source_id,
+        store_count=2,
+        as_of=sitescore_spec.as_of,
+        seed=sitescore_spec.seed,
+    )
+    for bad_spec in (sitescore_spec, replace(sitescore_spec, requires_extended_generator_ref=None)):
+        with pytest.raises(readback.SimulatedDataValidationError, match="COMPARISON_ONLY_SPEC"):
+            bad_spec.to_synthetic_config_kwargs()
+        for entry in (
+            lambda s=bad_spec: readback.build_simulated_manifest_receipt(s, sitescore_docs, filter_future=True),
+            lambda s=bad_spec: readback.build_simulated_snapshot_manifest(s, sitescore_docs, filter_future=True),
+            lambda s=bad_spec: readback.reconcile_simulated_dataset(s, sitescore_docs, filter_future=True),
+            lambda s=bad_spec: readback.prepare_point_in_time_simulated_inputs(s, sitescore_docs),
+            lambda s=bad_spec: readback.validate_source_identities(s, sitescore_docs),
+            lambda s=bad_spec: readback.validate_and_separate_scenario_events(s, sitescore_docs, ()),
+        ):
+            with pytest.raises(readback.SimulatedDataValidationError, match="COMPARISON_ONLY_SPEC"):
+                entry()
+
+    # Setting any individual #1899 extended knob also marks the spec comparison-only.
+    extended_overrides = (
+        {"opening_start": sitescore_spec.opening_start},
+        {"opening_end": sitescore_spec.opening_end},
+        {"opening_baseline_count": 280},
+        {"order_days_after_opening": 90},
+        {"order_step_days": 14},
+        {"site_driven_demand": True},
+        {"requires_extended_generator_ref": "#1899@6d0e0d9f1"},
+    )
+    for override in extended_overrides:
+        ext_spec = replace(forecast_spec, **override)
+        assert ext_spec.is_comparison_only is True
+        with pytest.raises(readback.SimulatedDataValidationError, match="COMPARISON_ONLY_SPEC"):
+            ext_spec.to_synthetic_config_kwargs()
+        with pytest.raises(readback.SimulatedDataValidationError, match="COMPARISON_ONLY_SPEC"):
+            readback.build_simulated_manifest_receipt(ext_spec, docs, replay=False)
+
+    # Positive case: comparison-only specs remain valid as population comparison targets.
+    forecast_places = [doc["_id"] for doc in docs[SourceKind.PLACE]]
+    sitescore_places = readback.expected_store_source_ids(sitescore_spec.merchant_source_id, 2)
+    cmp_only = readback.compare_store_populations(
+        forecast_spec, forecast_places, sitescore_spec, sitescore_places
+    )
+    assert cmp_only["left"]["comparison_only"] is False
+    assert cmp_only["right"]["comparison_only"] is True
+    receipt = readback.build_simulated_manifest_receipt(
+        forecast_spec,
+        docs,
+        comparison_target_spec=sitescore_spec,
+        comparison_target_place_ids=sitescore_places,
+        replay=True,
+    )
+    assert receipt["config"]["comparison_only"] is False
+    assert receipt["store_population_comparison"]["left"]["comparison_only"] is False
+    assert receipt["store_population_comparison"]["right"]["comparison_only"] is True
