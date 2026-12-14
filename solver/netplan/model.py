@@ -884,6 +884,10 @@ def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
         period_key = str(raw_key or "").strip()
         if not period_key:
             raise ValueError(f"{field_name} keys must be non-empty period_key strings")
+        if period_key in normalized:
+            raise ValueError(
+                f"{field_name} contains conflicting period_key after normalization: {period_key!r}"
+            )
         if isinstance(raw_value, bool):
             raise ValueError(f"{field_name}[{period_key!r}] must be numeric, got bool")
         numeric = float(raw_value)

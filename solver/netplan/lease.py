@@ -577,6 +577,7 @@ class LeaseAdmissibilityChecker:
         evaluation_date: date,
         horizon_end: date,
         entity_id: str | None = None,
+        base_keep_cost: float = 0.0,
         base_improve_cost: float = 0.0,
     ) -> LeaseAdmissibilityResult:
         _validate_evaluation_window(evaluation_date, horizon_end)
@@ -625,7 +626,7 @@ class LeaseAdmissibilityChecker:
                     action=NetworkAction.KEEP,
                     status=LeaseAdmissibilityStatus.FEASIBLE,
                     fail_closed_triggered=False,
-                    adjusted_budget_cost=0.0,
+                    adjusted_budget_cost=round(float(base_keep_cost), 2),
                     overlap_window_days=None,
                     reason=(
                         f"Lease valid from {store.lease_start_date.isoformat()} through "
@@ -708,7 +709,7 @@ class LeaseAdmissibilityChecker:
                 action=NetworkAction.KEEP,
                 status=LeaseAdmissibilityStatus.FEASIBLE,
                 fail_closed_triggered=False,
-                adjusted_budget_cost=0.0,
+                adjusted_budget_cost=round(float(base_keep_cost), 2),
                 overlap_window_days=None,
                 reason=(
                     f"Renewal option available with landlord consent {store.landlord_consent_status.value} "

@@ -533,34 +533,44 @@ def _solve_ortools_cp_sat(
         if selected_variables:
             model.add(sum(selected_variables) <= len(selected_variables) - 1)
 
-    model.add(
-        sum(
-            variables[(entity_id, index)]
-            * round(_effective_budget_cost(option, scenario.constraints) * money_scale)
+    for period_key, ceiling in (
+        (None, scenario.constraints.max_budget),
+        *scenario.constraints.max_budget_by_period.items(),
+    ):
+        members = [
+            ((entity_id, index), _effective_budget_cost(option, scenario.constraints))
             for entity_id, options in scenario.options_by_entity.items()
             for index, option in enumerate(options)
+            if period_key is None or _normalized_period_key(option.period_key) == period_key
+        ]
+        *costs, integer_ceiling = _scaled_integer_values(
+            [*(value for _key, value in members), ceiling]
         )
-        <= round(scenario.constraints.max_budget * money_scale)
-    )
-    for period_key, cap in scenario.constraints.max_budget_by_period.items():
         model.add(
             sum(
-                variables[(entity_id, index)]
-                * round(_effective_budget_cost(option, scenario.constraints) * money_scale)
-                for entity_id, options in scenario.options_by_entity.items()
-                for index, option in enumerate(options)
-                if _normalized_period_key(option.period_key) == period_key
+                variables[key] * cost
+                for (key, _value), cost in zip(members, costs, strict=True)
             )
-            <= round(cap * money_scale)
+            <= integer_ceiling
         )
     if scenario.constraints.min_expected_gross_margin is not None:
+        members = [
+            ((entity_id, index), float(option.expected_gross_margin))
+            for entity_id, options in scenario.options_by_entity.items()
+            for index, option in enumerate(options)
+        ]
+        *margins, integer_floor = _scaled_integer_values(
+            [
+                *(value for _key, value in members),
+                scenario.constraints.min_expected_gross_margin,
+            ]
+        )
         model.add(
             sum(
-                variables[(entity_id, index)] * round(option.expected_gross_margin * money_scale)
-                for entity_id, options in scenario.options_by_entity.items()
-                for index, option in enumerate(options)
+                variables[key] * margin
+                for (key, _value), margin in zip(members, margins, strict=True)
             )
-            >= round(scenario.constraints.min_expected_gross_margin * money_scale)
+            >= integer_floor
         )
     if scenario.constraints.min_capacity_delta is not None:
         model.add(
@@ -645,14 +655,20 @@ def _solve_ortools_cp_sat(
         _require_declared_resource(
             scenario.options_by_entity, "coverage_delta", "min_coverage_delta"
         )
+        members = [
+            ((entity_id, index), float(option.coverage_delta))
+            for entity_id, options in scenario.options_by_entity.items()
+            for index, option in enumerate(options)
+        ]
+        *deltas, integer_floor = _scaled_integer_values(
+            [*(value for _key, value in members), scenario.constraints.min_coverage_delta]
+        )
         model.add(
             sum(
-                variables[(entity_id, index)]
-                * round(float(option.coverage_delta) * money_scale)
-                for entity_id, options in scenario.options_by_entity.items()
-                for index, option in enumerate(options)
+                variables[key] * delta
+                for (key, _value), delta in zip(members, deltas, strict=True)
             )
-            >= round(scenario.constraints.min_coverage_delta * money_scale)
+            >= integer_floor
         )
 
     if scenario.constraints.max_open_per_dilution_zone is not None:

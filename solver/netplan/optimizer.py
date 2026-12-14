@@ -65,21 +65,6 @@ class _IndependentSearchLimit(ValueError):
     pass
 
 
-def _require_bounded_independent_search(
-    options_by_entity: Mapping[str, Sequence[ActionOption]],
-) -> None:
-    combinations = 1
-    for groups in _entity_period_groups(options_by_entity).values():
-        for _period, members in groups:
-            combinations *= len(members)
-            if combinations > MAX_INDEPENDENT_DECISION_COMBINATIONS:
-                raise _IndependentSearchLimit(
-                    "independent NetPlan search exceeds "
-                    f"{MAX_INDEPENDENT_DECISION_COMBINATIONS} decision combinations; "
-                    "reduce scenario size for exhaustive verification"
-                )
-
-
 @dataclass(frozen=True)
 class NetworkPlanCandidate:
     actions: tuple[ActionOption, ...]
@@ -372,6 +357,22 @@ def _scaled_integer_values(values: Sequence[float]) -> tuple[int, ...]:
     return tuple(integers)
 
 
+def _decimal_value(value: float) -> Decimal:
+    return Decimal(str(value))
+
+
+def _decimal_sum(values: Sequence[float]) -> Decimal:
+    return sum((_decimal_value(value) for value in values), Decimal("0"))
+
+
+def _decimal_exceeds_cap(values: Sequence[float], cap: float) -> bool:
+    return _decimal_sum(values) > _decimal_value(cap)
+
+
+def _decimal_below_floor(values: Sequence[float], floor: float) -> bool:
+    return _decimal_sum(values) < _decimal_value(floor)
+
+
 def _normalized_period_key(period_key: str) -> str:
     return str(period_key or "").strip()
 
@@ -579,19 +580,129 @@ def _has_state_continuity_violation(
     return False
 
 
+def _filter_options_for_search(
+    options_by_entity: Mapping[str, tuple[ActionOption, ...]],
+    constraints: NetPlanConstraints,
+) -> dict[str, tuple[ActionOption, ...]]:
+    """Prune options that are provably impossible in any feasible portfolio."""
+    all_options = [opt for opts in options_by_entity.values() for opt in opts]
+    all_non_neg_budget = all(
+        _decimal_value(_effective_budget_cost(opt, constraints)) >= 0 for opt in all_options
+    )
+    period_non_neg_budget = {
+        pk: all(
+            _decimal_value(_effective_budget_cost(opt, constraints)) >= 0
+            for opt in all_options
+            if _normalized_period_key(opt.period_key) == pk
+        )
+        for pk in constraints.max_budget_by_period
+    }
+    resource_specs = (
+        ("construction_days", constraints.max_construction_days, constraints.max_construction_days_by_period),
+        ("equipment_units", constraints.max_equipment_units, constraints.max_equipment_units_by_period),
+        ("labour_headcount", constraints.max_labour_headcount, constraints.max_labour_headcount_by_period),
+    )
+    resource_non_neg_global = {
+        attr: all(
+            getattr(opt, attr) is None or _decimal_value(float(getattr(opt, attr))) >= 0
+            for opt in all_options
+        )
+        for attr, cap, _pcaps in resource_specs
+        if cap is not None
+    }
+    resource_non_neg_period = {
+        (attr, pk): all(
+            getattr(opt, attr) is None or _decimal_value(float(getattr(opt, attr))) >= 0
+            for opt in all_options
+            if _normalized_period_key(opt.period_key) == pk
+        )
+        for attr, _cap, pcaps in resource_specs
+        for pk in pcaps
+    }
+    max_budget_dec = _decimal_value(constraints.max_budget)
+    filtered: dict[str, tuple[ActionOption, ...]] = {}
+    for entity_id, options in options_by_entity.items():
+        kept: list[ActionOption] = []
+        for opt in options:
+            if constraints.lease_constraint_active and not _option_is_lease_admissible(opt, constraints):
+                continue
+            if constraints.max_action_counts.get(opt.action) == 0:
+                continue
+            if (
+                opt.action is NetworkAction.OPEN
+                and constraints.max_open_per_dilution_zone is not None
+                and (not opt.dilution_zone_id or constraints.max_open_per_dilution_zone <= 0)
+            ):
+                continue
+            if constraints.min_coverage_delta is not None and opt.coverage_delta is None:
+                continue
+            period_key = _normalized_period_key(opt.period_key)
+            eff_cost_dec = _decimal_value(_effective_budget_cost(opt, constraints))
+            if all_non_neg_budget and eff_cost_dec > max_budget_dec:
+                continue
+            if (
+                period_key in constraints.max_budget_by_period
+                and period_non_neg_budget[period_key]
+                and eff_cost_dec > _decimal_value(constraints.max_budget_by_period[period_key])
+            ):
+                continue
+            resource_blocked = False
+            for attr, cap, pcaps in resource_specs:
+                val = getattr(opt, attr)
+                if cap is not None:
+                    if val is None:
+                        resource_blocked = True
+                        break
+                    if resource_non_neg_global[attr] and _decimal_value(float(val)) > _decimal_value(cap):
+                        resource_blocked = True
+                        break
+                if period_key in pcaps:
+                    if val is None:
+                        resource_blocked = True
+                        break
+                    if (
+                        resource_non_neg_period[(attr, period_key)]
+                        and _decimal_value(float(val)) > _decimal_value(pcaps[period_key])
+                    ):
+                        resource_blocked = True
+                        break
+            if resource_blocked:
+                continue
+            kept.append(opt)
+        filtered[entity_id] = tuple(kept)
+    return filtered
+
+
 def _entity_trajectories(
     options: tuple[ActionOption, ...],
+    *,
+    full_options: tuple[ActionOption, ...] | None = None,
+    max_trajectories: int | None = None,
 ) -> list[tuple[ActionOption, ...]]:
+    ref_options = full_options if full_options is not None else options
+    ordered_periods = sorted(
+        {_normalized_period_key(option.period_key) for option in ref_options},
+        key=_period_sort_key,
+    )
     by_period: defaultdict[str, list[ActionOption]] = defaultdict(list)
     for option in options:
         by_period[_normalized_period_key(option.period_key)].append(option)
-    period_lists = [by_period[p] for p in sorted(by_period, key=_period_sort_key)]
-    is_candidate = _is_candidate_entity_options(options)
+    period_lists = [by_period.get(p, []) for p in ordered_periods]
+    is_candidate = _is_candidate_entity_options(ref_options)
     trajectories: list[tuple[ActionOption, ...]] = []
+
+    def _append_trajectory(traj: tuple[ActionOption, ...]) -> None:
+        trajectories.append(traj)
+        if max_trajectories is not None and len(trajectories) > max_trajectories:
+            raise _IndependentSearchLimit(
+                "independent NetPlan search exceeds "
+                f"{max_trajectories} decision combinations; "
+                "reduce scenario size for exhaustive verification"
+            )
 
     def _walk(idx: int, opened: bool, acc: list[ActionOption]) -> None:
         if idx >= len(period_lists):
-            trajectories.append(tuple(acc))
+            _append_trajectory(tuple(acc))
             return
         for opt in period_lists[idx]:
             if opt.action is NetworkAction.OPEN:
@@ -604,7 +715,7 @@ def _entity_trajectories(
                 if is_candidate and not opened:
                     continue
                 acc.append(opt)
-                trajectories.append(tuple(acc))
+                _append_trajectory(tuple(acc))
                 acc.pop()
             elif opt.action in {NetworkAction.IMPROVE, NetworkAction.MOVE}:
                 if is_candidate and not opened:
@@ -628,8 +739,8 @@ def _candidate_from_selected(
     *,
     decision_slot_count: int | None = None,
 ) -> NetworkPlanCandidate:
-    expected_gm = sum(option.expected_gross_margin for option in selected)
-    budget = sum(_effective_budget_cost(option, constraints) for option in selected)
+    expected_gm = float(_decimal_sum([option.expected_gross_margin for option in selected]))
+    budget = float(_decimal_sum([_effective_budget_cost(option, constraints) for option in selected]))
     divisor = decision_slot_count if decision_slot_count is not None else len(selected)
     average_risk = sum(option.risk_score for option in selected) / divisor if divisor else 0.0
     capacity = sum(option.capacity_delta for option in selected)
@@ -657,96 +768,48 @@ def _candidate_from_selected(
     )
 
 
-def _solve_network_plan_impl(
+def _solve_scip_reference_mip(
     *,
     options_by_entity: dict[str, tuple[ActionOption, ...]],
     constraints: NetPlanConstraints,
-    risk_penalty: float = 100_000.0,
-    alternative_limit: int = 3,
-) -> NetworkPlanSolveResult:
-    if alternative_limit < 0:
-        raise ValueError("alternative_limit must be non-negative")
-    _validate_option_domain(options_by_entity)
-    _require_sequencing_inputs(options_by_entity, constraints)
-    if constraints.lease_constraint_active:
-        _require_lease_admissibility(options_by_entity)
-
-    # Handle empty/missing inputs
-    if not options_by_entity or any(not options for options in options_by_entity.values()):
-        return NetworkPlanSolveResult(
-            modelled_constraint_classes=constraints.modelled_classes(),
-            unmodelled_constraint_classes=constraints.unmodelled_classes(),
-            solver_status=STATUS_INFEASIBLE,
-            objective_value=0.0,
-            selected_actions=(),
-            expected_gross_margin=0.0,
-            budget_usage=0.0,
-            average_risk=0.0,
-            capacity_delta=0,
-            action_counts={},
-            binding_constraints=(),
-            infeasible=True,
-            diagnostics=tuple(diagnose_infeasible(options_by_entity, constraints)),
-        )
-
-    # Initialize SCIP solver
+    risk_penalty: float,
+    exact_int_limit: int | None = None,
+) -> tuple[str, tuple[ActionOption, ...] | None]:
+    """Solve the NetPlan MILP with SCIP using exact scaled integer hard constraints."""
     solver = _pywraplp().Solver.CreateSolver("SCIP")
     if not solver:
-        # Fallback to exhaustive if SCIP is not available
-        candidates = build_feasible_candidates(
-            options_by_entity=options_by_entity,
-            constraints=constraints,
-            risk_penalty=risk_penalty,
-        )
-        if not candidates:
-            return NetworkPlanSolveResult(
-            modelled_constraint_classes=constraints.modelled_classes(),
-            unmodelled_constraint_classes=constraints.unmodelled_classes(),
-                solver_status=STATUS_INFEASIBLE,
-                objective_value=0.0,
-                selected_actions=(),
-                expected_gross_margin=0.0,
-                budget_usage=0.0,
-                average_risk=0.0,
-                capacity_delta=0,
-                action_counts={},
-                binding_constraints=(),
-                infeasible=True,
-                diagnostics=tuple(diagnose_infeasible(options_by_entity, constraints)),
-            )
-        ordered = _rank_feasible_candidates(candidates)
-        best = ordered[0]
-        alternatives = tuple(
-            candidate
-            for candidate in ordered[1:]
-            if candidate.action_signature != best.action_signature
-        )[:alternative_limit]
-        return NetworkPlanSolveResult(
-            modelled_constraint_classes=constraints.modelled_classes(),
-            unmodelled_constraint_classes=constraints.unmodelled_classes(),
-            solver_status=STATUS_OPTIMAL,
-            objective_value=best.objective_value,
-            selected_actions=best.actions,
-            expected_gross_margin=best.expected_gross_margin,
-            budget_usage=best.budget_usage,
-            average_risk=best.average_risk,
-            capacity_delta=best.capacity_delta,
-            action_counts=best.action_counts,
-            binding_constraints=best.binding_constraints,
-            alternatives=alternatives,
-        )
+        return "unavailable", None
 
-    # Create variables
-    x = {}
+    solver.SetTimeLimit(10_000)
+    solver.SetSolverSpecificParametersAsString("limits/gap = 0.0\n")
+
+    x: dict[str, list[Any]] = {}
     for entity_id, options in options_by_entity.items():
         x[entity_id] = []
         for j, _option in enumerate(options):
-            var = solver.BoolVar(f"x_{entity_id}_{j}")
-            x[entity_id].append(var)
+            x[entity_id].append(solver.BoolVar(f"x_{entity_id}_{j}"))
 
-    # Constraints
     entity_groups = _entity_period_groups(options_by_entity)
     slot_count = _decision_slot_count(options_by_entity)
+
+    def _scaled_terms(
+        members: Sequence[tuple[Any, float]],
+        rhs_value: float,
+    ) -> tuple[list[int], int] | None:
+        try:
+            *coeffs, integer_rhs = _scaled_integer_values(
+                [*(val for _var, val in members), rhs_value]
+            )
+        except ValueError:
+            if exact_int_limit is not None:
+                return None
+            raise
+        if exact_int_limit is not None and (
+            sum(abs(c) for c in coeffs) >= exact_int_limit
+            or abs(integer_rhs) >= exact_int_limit
+        ):
+            return None
+        return coeffs, integer_rhs
 
     # 1. Per-period selection with terminal EXIT state continuity.
     for entity_id, period_groups in entity_groups.items():
@@ -759,7 +822,6 @@ def _solve_network_plan_impl(
             ]
             solver.Add(sum(x[entity_id][j] for j, _ in members) + sum(prior_exits) == 1)
 
-        # Candidate site OPEN at-most-once and post-OPEN lifecycle continuity.
         open_vars = [
             x[entity_id][j]
             for _p, members in period_groups
@@ -784,24 +846,24 @@ def _solve_network_plan_impl(
                     ]
                     solver.Add(sum(post_open_vars) <= sum(prior_open_vars))
 
-    # 2. Budget constraint
-    solver.Add(
-        sum(
-            x[entity_id][j] * _effective_budget_cost(option, constraints)
+    # 2. Budget & per-period budget constraints (exact scaled integer coefficients)
+    for period_key, ceiling in (
+        (None, constraints.max_budget),
+        *constraints.max_budget_by_period.items(),
+    ):
+        members = [
+            (x[entity_id][j], _effective_budget_cost(option, constraints))
             for entity_id, options in options_by_entity.items()
             for j, option in enumerate(options)
-        )
-        <= constraints.max_budget
-    )
-    for period_key, cap in constraints.max_budget_by_period.items():
+            if period_key is None or _normalized_period_key(option.period_key) == period_key
+        ]
+        scaled = _scaled_terms(members, ceiling)
+        if scaled is None:
+            return "unproven", None
+        costs, integer_ceiling = scaled
         solver.Add(
-            sum(
-                x[entity_id][j] * _effective_budget_cost(option, constraints)
-                for entity_id, options in options_by_entity.items()
-                for j, option in enumerate(options)
-                if _normalized_period_key(option.period_key) == period_key
-            )
-            <= cap
+            sum(var * float(cost) for (var, _val), cost in zip(members, costs, strict=True))
+            <= float(integer_ceiling)
         )
 
     # 2b. Lease admissibility hard constraints (ODP-FR-NET-002 / D18)
@@ -811,25 +873,38 @@ def _solve_network_plan_impl(
                 if not _option_is_lease_admissible(option, constraints):
                     solver.Add(x[entity_id][j] == 0)
 
-    # 2c. Destination site single-occupancy mutual exclusion:
-    # A candidate site cannot be occupied simultaneously by OPEN and MOVE,
-    # or by multiple stores moving into the same site.
+    # 2c. Destination site single-occupancy mutual exclusion
     for _site_id, members in _destination_site_option_groups(options_by_entity).items():
         solver.Add(sum(x[entity_id][j] for entity_id, j in members) <= 1)
 
     # 3. Min expected gross margin
     if constraints.min_expected_gross_margin is not None:
+        members = [
+            (x[entity_id][j], float(option.expected_gross_margin))
+            for entity_id, options in options_by_entity.items()
+            for j, option in enumerate(options)
+        ]
+        scaled = _scaled_terms(members, constraints.min_expected_gross_margin)
+        if scaled is None:
+            return "unproven", None
+        margins, integer_floor = scaled
         solver.Add(
-            sum(
-                x[entity_id][j] * option.expected_gross_margin
-                for entity_id, options in options_by_entity.items()
-                for j, option in enumerate(options)
-            )
-            >= constraints.min_expected_gross_margin
+            sum(var * float(margin) for (var, _val), margin in zip(members, margins, strict=True))
+            >= float(integer_floor)
         )
 
     # 4. Min capacity delta
     if constraints.min_capacity_delta is not None:
+        cap_coeffs = [
+            abs(int(option.capacity_delta))
+            for options in options_by_entity.values()
+            for option in options
+        ]
+        if exact_int_limit is not None and (
+            sum(cap_coeffs) >= exact_int_limit
+            or abs(int(constraints.min_capacity_delta)) >= exact_int_limit
+        ):
+            return "unproven", None
         solver.Add(
             sum(
                 x[entity_id][j] * option.capacity_delta
@@ -852,12 +927,6 @@ def _solve_network_plan_impl(
         )
 
     # 6. Shared delivery resources (ODP-FR-NET-002)
-    #
-    # Same shape as the budget: each option consumes some of a fixed pool. A cap
-    # is only meaningful if every option says what it consumes, so a missing
-    # figure is refused rather than read as zero -- treating an undeclared cost
-    # as no cost is how a plan comes back feasible while consuming a resource
-    # nobody counted.
     for attribute, cap, label, period_caps in (
         (
             "construction_days",
@@ -880,44 +949,42 @@ def _solve_network_plan_impl(
     ):
         if cap is not None:
             _require_declared_resource(options_by_entity, attribute, label)
-            solver.Add(
-                sum(
-                    x[entity_id][j] * float(getattr(option, attribute))
-                    for entity_id, options in options_by_entity.items()
-                    for j, option in enumerate(options)
-                )
-                <= cap
-            )
-        for period_key, period_cap in period_caps.items():
-            solver.Add(
-                sum(
-                    x[entity_id][j] * float(getattr(option, attribute))
-                    for entity_id, options in options_by_entity.items()
-                    for j, option in enumerate(options)
-                    if _normalized_period_key(option.period_key) == period_key
-                )
-                <= period_cap
-            )
-
-    # 7. Coverage floor: the plan as a whole may not thin the network past this.
-    if constraints.min_coverage_delta is not None:
-        _require_declared_resource(options_by_entity, "coverage_delta", "min_coverage_delta")
-        solver.Add(
-            sum(
-                x[entity_id][j] * float(option.coverage_delta)
+        for period_key, ceiling in ((None, cap), *period_caps.items()):
+            if ceiling is None:
+                continue
+            members = [
+                (x[entity_id][j], float(getattr(option, attribute)))
                 for entity_id, options in options_by_entity.items()
                 for j, option in enumerate(options)
+                if period_key is None or _normalized_period_key(option.period_key) == period_key
+            ]
+            scaled = _scaled_terms(members, ceiling)
+            if scaled is None:
+                return "unproven", None
+            costs, integer_ceiling = scaled
+            solver.Add(
+                sum(var * float(cost) for (var, _val), cost in zip(members, costs, strict=True))
+                <= float(integer_ceiling)
             )
-            >= constraints.min_coverage_delta
+
+    # 7. Coverage floor
+    if constraints.min_coverage_delta is not None:
+        _require_declared_resource(options_by_entity, "coverage_delta", "min_coverage_delta")
+        members = [
+            (x[entity_id][j], float(option.coverage_delta))
+            for entity_id, options in options_by_entity.items()
+            for j, option in enumerate(options)
+        ]
+        scaled = _scaled_terms(members, constraints.min_coverage_delta)
+        if scaled is None:
+            return "unproven", None
+        deltas, integer_floor = scaled
+        solver.Add(
+            sum(var * float(delta) for (var, _val), delta in zip(members, deltas, strict=True))
+            >= float(integer_floor)
         )
 
     # 8. Dilution: cap openings per catchment.
-    #
-    # Cannibalisation is pairwise between sites and this model is linear, so the
-    # full effect cannot be expressed here. A per-catchment count carries the
-    # part that can be: it stops the plan opening several stores into the same
-    # demand. `ConstraintClass.DILUTION` records that this approximation, not
-    # the full effect, is what was applied.
     if constraints.max_open_per_dilution_zone is not None:
         _require_open_options_declare_zone(options_by_entity)
         zones = {
@@ -969,9 +1036,112 @@ def _solve_network_plan_impl(
             objective.SetCoefficient(x[entity_id][j], coef)
     objective.SetMaximization()
 
-    # Solve primary
     status = solver.Solve()
+    if status == _pywraplp().Solver.INFEASIBLE:
+        return "infeasible", None
     if status not in (_pywraplp().Solver.OPTIMAL, _pywraplp().Solver.FEASIBLE):
+        return "unproven", None
+
+    selected = tuple(
+        sorted(
+            (
+                option
+                for entity_id, options in options_by_entity.items()
+                for j, option in enumerate(options)
+                if x[entity_id][j].solution_value() > 0.5
+            ),
+            key=lambda option: (option.entity_id, _period_sort_key(option.period_key)),
+        )
+    )
+    return (
+        "optimal" if status == _pywraplp().Solver.OPTIMAL else "feasible",
+        selected,
+    )
+
+
+def _solve_network_plan_impl(
+    *,
+    options_by_entity: dict[str, tuple[ActionOption, ...]],
+    constraints: NetPlanConstraints,
+    risk_penalty: float = 100_000.0,
+    alternative_limit: int = 3,
+) -> NetworkPlanSolveResult:
+    if alternative_limit < 0:
+        raise ValueError("alternative_limit must be non-negative")
+    _validate_option_domain(options_by_entity)
+    _require_sequencing_inputs(options_by_entity, constraints)
+    if constraints.lease_constraint_active:
+        _require_lease_admissibility(options_by_entity)
+
+    # Handle empty/missing inputs
+    if not options_by_entity or any(not options for options in options_by_entity.values()):
+        return NetworkPlanSolveResult(
+            modelled_constraint_classes=constraints.modelled_classes(),
+            unmodelled_constraint_classes=constraints.unmodelled_classes(),
+            solver_status=STATUS_INFEASIBLE,
+            objective_value=0.0,
+            selected_actions=(),
+            expected_gross_margin=0.0,
+            budget_usage=0.0,
+            average_risk=0.0,
+            capacity_delta=0,
+            action_counts={},
+            binding_constraints=(),
+            infeasible=True,
+            diagnostics=tuple(diagnose_infeasible(options_by_entity, constraints)),
+        )
+
+    scip_status, _scip_selected = _solve_scip_reference_mip(
+        options_by_entity=options_by_entity,
+        constraints=constraints,
+        risk_penalty=risk_penalty,
+    )
+    if scip_status == "unavailable":
+        # Fallback to exhaustive if SCIP is not available
+        candidates = build_feasible_candidates(
+            options_by_entity=options_by_entity,
+            constraints=constraints,
+            risk_penalty=risk_penalty,
+        )
+        if not candidates:
+            return NetworkPlanSolveResult(
+                modelled_constraint_classes=constraints.modelled_classes(),
+                unmodelled_constraint_classes=constraints.unmodelled_classes(),
+                solver_status=STATUS_INFEASIBLE,
+                objective_value=0.0,
+                selected_actions=(),
+                expected_gross_margin=0.0,
+                budget_usage=0.0,
+                average_risk=0.0,
+                capacity_delta=0,
+                action_counts={},
+                binding_constraints=(),
+                infeasible=True,
+                diagnostics=tuple(diagnose_infeasible(options_by_entity, constraints)),
+            )
+        ordered = _rank_feasible_candidates(candidates)
+        best = ordered[0]
+        alternatives = tuple(
+            candidate
+            for candidate in ordered[1:]
+            if candidate.action_signature != best.action_signature
+        )[:alternative_limit]
+        return NetworkPlanSolveResult(
+            modelled_constraint_classes=constraints.modelled_classes(),
+            unmodelled_constraint_classes=constraints.unmodelled_classes(),
+            solver_status=STATUS_OPTIMAL,
+            objective_value=best.objective_value,
+            selected_actions=best.actions,
+            expected_gross_margin=best.expected_gross_margin,
+            budget_usage=best.budget_usage,
+            average_risk=best.average_risk,
+            capacity_delta=best.capacity_delta,
+            action_counts=best.action_counts,
+            binding_constraints=best.binding_constraints,
+            alternatives=alternatives,
+        )
+
+    if scip_status not in {"optimal", "feasible"}:
         return NetworkPlanSolveResult(
             modelled_constraint_classes=constraints.modelled_classes(),
             unmodelled_constraint_classes=constraints.unmodelled_classes(),
@@ -1023,8 +1193,8 @@ def _solve_network_plan_impl(
     ][:alternative_limit]
 
     return NetworkPlanSolveResult(
-            modelled_constraint_classes=constraints.modelled_classes(),
-            unmodelled_constraint_classes=constraints.unmodelled_classes(),
+        modelled_constraint_classes=constraints.modelled_classes(),
+        unmodelled_constraint_classes=constraints.unmodelled_classes(),
         solver_status=STATUS_OPTIMAL,
         objective_value=best_candidate.objective_value,
         selected_actions=best_candidate.actions,
@@ -1049,15 +1219,31 @@ def build_feasible_candidates(
     if not options_by_entity or any(not options for options in options_by_entity.values()):
         return []
 
-    _require_bounded_independent_search(options_by_entity)
+    filtered = _filter_options_for_search(options_by_entity, constraints)
+    if any(not options for options in filtered.values()):
+        return []
+
     candidates: list[NetworkPlanCandidate] = []
     entities = sorted(options_by_entity)
     slot_count = _decision_slot_count(options_by_entity)
-    trajectories_by_entity = [
-        _entity_trajectories(options_by_entity[entity]) for entity in entities
-    ]
-    if any(not trajs for trajs in trajectories_by_entity):
-        return []
+    trajectories_by_entity: list[list[tuple[ActionOption, ...]]] = []
+    combinations = 1
+    for entity in entities:
+        trajs = _entity_trajectories(
+            filtered[entity],
+            full_options=options_by_entity[entity],
+            max_trajectories=MAX_INDEPENDENT_DECISION_COMBINATIONS,
+        )
+        if not trajs:
+            return []
+        combinations *= len(trajs)
+        if combinations > MAX_INDEPENDENT_DECISION_COMBINATIONS:
+            raise _IndependentSearchLimit(
+                "independent NetPlan search exceeds "
+                f"{MAX_INDEPENDENT_DECISION_COMBINATIONS} decision combinations; "
+                "reduce scenario size for exhaustive verification"
+            )
+        trajectories_by_entity.append(trajs)
     for chosen_trajs in product(*trajectories_by_entity):
         selected = tuple(option for traj in chosen_trajs for option in traj)
         candidate = _candidate(
@@ -1253,11 +1439,11 @@ def diagnose_infeasible(
             for options in eval_options_by_entity.values()
             if options
         ]
-        min_budget = sum(
-            _effective_budget_cost(option, constraints) for option in cheapest_by_entity
+        min_budget = _decimal_sum(
+            [_effective_budget_cost(option, constraints) for option in cheapest_by_entity]
         )
-        min_base_budget = sum(
-            _base_budget_cost(option, constraints) for option in cheapest_base_by_entity
+        min_base_budget = _decimal_sum(
+            [_base_budget_cost(option, constraints) for option in cheapest_base_by_entity]
         )
         affected_budget_entities = tuple(
             sorted(option.entity_id for option in cheapest_by_entity)
@@ -1314,10 +1500,11 @@ def diagnose_infeasible(
         if min_required_base_budget is not None
         else min_base_budget
     )
-    if affected_budget_entities and budget_floor > constraints.max_budget:
+    max_budget_dec = _decimal_value(constraints.max_budget)
+    if affected_budget_entities and budget_floor > max_budget_dec:
         lease_penalty_triggered = (
             constraints.lease_constraint_active
-            and base_budget_floor <= constraints.max_budget < budget_floor
+            and base_budget_floor <= max_budget_dec < budget_floor
         )
         if lease_penalty_triggered:
             diagnostics.append(
@@ -1325,7 +1512,7 @@ def diagnose_infeasible(
                     violated_constraint="DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY",
                     affected_stores=affected_budget_entities,
                     required_relaxation=(
-                        f"increase budget by at least {round(budget_floor - constraints.max_budget, 4)} "
+                        f"increase budget by at least {round(float(budget_floor - max_budget_dec), 4)} "
                         "to cover measured lease penalties, restoration, or deposits"
                     ),
                     business_impact=(
@@ -1344,7 +1531,7 @@ def diagnose_infeasible(
                     violated_constraint="max_budget",
                     affected_stores=affected_budget_entities,
                     required_relaxation=(
-                        f"increase budget by at least {round(budget_floor - constraints.max_budget, 4)}"
+                        f"increase budget by at least {round(float(budget_floor - max_budget_dec), 4)}"
                     ),
                     business_impact="every complete action portfolio exceeds the budget ceiling",
                     suggested_action="raise scenario budget or allow lower-cost KEEP/EXIT actions",
@@ -1380,13 +1567,14 @@ def diagnose_infeasible(
                 period_key=period_key,
                 metric=metric,
             )
-            if period_min > period_cap:
+            period_cap_dec = _decimal_value(period_cap)
+            if period_min > period_cap_dec:
                 diagnostics.append(
                     InfeasibilityDiagnosis(
                         violated_constraint=f"{label}.{period_key}",
                         affected_stores=tuple(sorted(options_by_entity)),
                         required_relaxation=(
-                            f"increase {label} for {period_key} by at least {round(period_min - period_cap, 4)}"
+                            f"increase {label} for {period_key} by at least {round(float(period_min - period_cap_dec), 4)}"
                         ),
                         business_impact=(
                             f"minimum feasible resource consumption in {period_key} exceeds {label}"
@@ -1423,12 +1611,13 @@ def diagnose_infeasible(
                 lambda option, attr=attribute: float(getattr(option, attr)),
             )
         )
-        if min_resource > cap:
+        cap_dec = _decimal_value(cap)
+        if min_resource > cap_dec:
             diagnostics.append(
                 InfeasibilityDiagnosis(
                     violated_constraint=label,
                     affected_stores=tuple(sorted(options_by_entity)),
-                    required_relaxation=f"increase {label} by at least {round(min_resource - cap, 4)}",
+                    required_relaxation=f"increase {label} by at least {round(float(min_resource - cap_dec), 4)}",
                     business_impact=f"every complete portfolio exceeds {label}",
                     suggested_action=f"raise {label} or choose lower-consumption actions",
                 )
@@ -1449,12 +1638,13 @@ def diagnose_infeasible(
             if is_multiperiod
             else _max_metric(eval_options_by_entity, lambda option: float(option.coverage_delta or 0.0))
         )
-        if max_cov < constraints.min_coverage_delta:
+        min_cov_dec = _decimal_value(constraints.min_coverage_delta)
+        if max_cov < min_cov_dec:
             diagnostics.append(
                 InfeasibilityDiagnosis(
                     violated_constraint="min_coverage_delta",
                     affected_stores=tuple(sorted(options_by_entity)),
-                    required_relaxation=f"lower min_coverage_delta by at least {round(constraints.min_coverage_delta - max_cov, 4)}",
+                    required_relaxation=f"lower min_coverage_delta by at least {round(float(min_cov_dec - max_cov), 4)}",
                     business_impact="best-case portfolio cannot meet the network coverage floor",
                     suggested_action="avoid EXIT actions or lower min_coverage_delta",
                 )
@@ -1470,12 +1660,16 @@ def diagnose_infeasible(
         if is_multiperiod
         else _max_metric(eval_options_by_entity, lambda option: option.expected_gross_margin)
     )
-    if constraints.min_expected_gross_margin is not None and max_gm < constraints.min_expected_gross_margin:
+    if (
+        constraints.min_expected_gross_margin is not None
+        and max_gm < _decimal_value(constraints.min_expected_gross_margin)
+    ):
+        min_gm_dec = _decimal_value(constraints.min_expected_gross_margin)
         diagnostics.append(
             InfeasibilityDiagnosis(
                 violated_constraint="min_expected_gross_margin",
                 affected_stores=tuple(sorted(options_by_entity)),
-                required_relaxation=f"lower GM floor by at least {round(constraints.min_expected_gross_margin - max_gm, 4)}",
+                required_relaxation=f"lower GM floor by at least {round(float(min_gm_dec - max_gm), 4)}",
                 business_impact="best-case portfolio cannot reach the required network gross margin",
                 suggested_action="add higher-quality open/improve candidates or lower the GM floor",
             )
@@ -1505,11 +1699,13 @@ def diagnose_infeasible(
     slot_count = _decision_slot_count(options_by_entity)
     min_risk = (
         (
-            _sum_trajectory_bound(
-                eval_options_by_entity,
-                options_by_entity,
-                metric=lambda option: option.risk_score,
-                take_max=False,
+            float(
+                _sum_trajectory_bound(
+                    eval_options_by_entity,
+                    options_by_entity,
+                    metric=lambda option: option.risk_score,
+                    take_max=False,
+                )
             )
             / slot_count
             if slot_count
@@ -1603,8 +1799,8 @@ def _candidate(
     risk_penalty: float,
     decision_slot_count: int | None = None,
 ) -> NetworkPlanCandidate:
-    expected_gm = sum(option.expected_gross_margin for option in selected)
-    budget = sum(_effective_budget_cost(option, constraints) for option in selected)
+    expected_gm = float(_decimal_sum([option.expected_gross_margin for option in selected]))
+    budget = float(_decimal_sum([_effective_budget_cost(option, constraints) for option in selected]))
     divisor = decision_slot_count if decision_slot_count is not None else len(selected)
     average_risk = sum(option.risk_score for option in selected) / divisor if divisor else 0.0
     capacity = sum(option.capacity_delta for option in selected)
@@ -1648,19 +1844,27 @@ def _is_feasible(
         return False
     if _has_destination_site_conflict(candidate.actions):
         return False
-    if candidate.budget_usage > constraints.max_budget:
+    if _decimal_exceeds_cap(
+        [_effective_budget_cost(action_option, constraints) for action_option in candidate.actions],
+        constraints.max_budget,
+    ):
         return False
     for period_key, cap in constraints.max_budget_by_period.items():
-        period_budget = sum(
-            _effective_budget_cost(action_option, constraints)
-            for action_option in candidate.actions
-            if _normalized_period_key(action_option.period_key) == period_key
-        )
-        if period_budget > cap:
+        if _decimal_exceeds_cap(
+            [
+                _effective_budget_cost(action_option, constraints)
+                for action_option in candidate.actions
+                if _normalized_period_key(action_option.period_key) == period_key
+            ],
+            cap,
+        ):
             return False
     if (
         constraints.min_expected_gross_margin is not None
-        and candidate.expected_gross_margin < constraints.min_expected_gross_margin
+        and _decimal_below_floor(
+            [action_option.expected_gross_margin for action_option in candidate.actions],
+            constraints.min_expected_gross_margin,
+        )
     ):
         return False
     if (
@@ -1705,12 +1909,12 @@ def _is_feasible(
             if sum(costs) > ceiling:
                 return False
     if constraints.min_coverage_delta is not None:
-        total_coverage = 0.0
+        coverage_values: list[float] = []
         for action_option in candidate.actions:
             if action_option.coverage_delta is None:
                 return False
-            total_coverage += float(action_option.coverage_delta)
-        if total_coverage < constraints.min_coverage_delta:
+            coverage_values.append(float(action_option.coverage_delta))
+        if _decimal_below_floor(coverage_values, constraints.min_coverage_delta):
             return False
     if constraints.max_open_per_dilution_zone is not None:
         if any(
@@ -1744,10 +1948,14 @@ def _binding_constraints(
     if _near(budget, constraints.max_budget):
         bindings.append("max_budget")
     for period_key, period_cap in constraints.max_budget_by_period.items():
-        period_budget = sum(
-            _effective_budget_cost(action_option, constraints)
-            for action_option in selected
-            if _normalized_period_key(action_option.period_key) == period_key
+        period_budget = float(
+            _decimal_sum(
+                [
+                    _effective_budget_cost(action_option, constraints)
+                    for action_option in selected
+                    if _normalized_period_key(action_option.period_key) == period_key
+                ]
+            )
         )
         if _near(period_budget, period_cap):
             bindings.append(f"max_budget_by_period.{period_key}")
@@ -1864,55 +2072,51 @@ def _candidate_fields_match(
     )
 
 
-def _verify_solve_result(
+def _verify_infeasible_invariants(
+    *,
+    options_by_entity: dict[str, tuple[ActionOption, ...]],
+    constraints: NetPlanConstraints,
+    solve_result: NetworkPlanSolveResult,
+    expected_solver_version: str,
+) -> tuple[str, ...]:
+    violations: list[str] = []
+    if solve_result.solver_status != STATUS_INFEASIBLE:
+        violations.append("solve_status_mismatch")
+    if not solve_result.infeasible:
+        violations.append("solve_feasibility_flag_mismatch")
+    if solve_result.selected_actions:
+        violations.append("infeasible_result_has_selected_actions")
+    if solve_result.objective_value != 0.0:
+        violations.append("solve_objective_mismatch")
+    if any(
+        (
+            solve_result.expected_gross_margin != 0.0,
+            solve_result.budget_usage != 0.0,
+            solve_result.average_risk != 0.0,
+            solve_result.capacity_delta != 0,
+            bool(solve_result.action_counts),
+            bool(solve_result.binding_constraints),
+            bool(solve_result.alternatives),
+        )
+    ):
+        violations.append("infeasible_result_metrics_mismatch")
+    if solve_result.solver_version != expected_solver_version:
+        violations.append("solver_version_mismatch")
+    expected_diagnostics = tuple(diagnose_infeasible(options_by_entity, constraints))
+    if solve_result.diagnostics != expected_diagnostics:
+        violations.append("infeasibility_diagnosis_mismatch")
+    return tuple(violations)
+
+
+def _verify_feasible_invariants(
     *,
     options_by_entity: dict[str, tuple[ActionOption, ...]],
     constraints: NetPlanConstraints,
     solve_result: NetworkPlanSolveResult,
     risk_penalty: float,
-    alternative_limit: int | None,
-    expected_solver_version: str = SOLVER_VERSION,
-) -> tuple[tuple[str, ...], NetworkPlanCandidate | None]:
+    expected_solver_version: str,
+) -> tuple[list[str], NetworkPlanCandidate | None, int]:
     violations: list[str] = []
-    try:
-        feasible_candidates = build_feasible_candidates(
-            options_by_entity=options_by_entity,
-            constraints=constraints,
-            risk_penalty=risk_penalty,
-        )
-    except _IndependentSearchLimit:
-        # Missing independent proof can never enable approval/execution, even
-        # for a solver result that claims optimality. Do not hang that boundary.
-        return ("independent_verification_search_limit",), None
-
-    if not feasible_candidates:
-        if solve_result.solver_status != STATUS_INFEASIBLE:
-            violations.append("solve_status_mismatch")
-        if not solve_result.infeasible:
-            violations.append("solve_feasibility_flag_mismatch")
-        if solve_result.selected_actions:
-            violations.append("infeasible_result_has_selected_actions")
-        if solve_result.objective_value != 0.0:
-            violations.append("solve_objective_mismatch")
-        if any(
-            (
-                solve_result.expected_gross_margin != 0.0,
-                solve_result.budget_usage != 0.0,
-                solve_result.average_risk != 0.0,
-                solve_result.capacity_delta != 0,
-                bool(solve_result.action_counts),
-                bool(solve_result.binding_constraints),
-                bool(solve_result.alternatives),
-            )
-        ):
-            violations.append("infeasible_result_metrics_mismatch")
-        if solve_result.solver_version != expected_solver_version:
-            violations.append("solver_version_mismatch")
-        expected_diagnostics = tuple(diagnose_infeasible(options_by_entity, constraints))
-        if solve_result.diagnostics != expected_diagnostics:
-            violations.append("infeasibility_diagnosis_mismatch")
-        return tuple(violations), None
-
     if solve_result.solver_status != STATUS_OPTIMAL:
         violations.append("solve_status_mismatch")
     if solve_result.infeasible:
@@ -1945,10 +2149,10 @@ def _verify_solve_result(
     ):
         violations.append("selected_actions_continuity_violation")
         selection_integrity_failed = True
-    if selection_integrity_failed:
-        return tuple(dict.fromkeys(violations)), None
-
     slot_count = _decision_slot_count(options_by_entity)
+    if selection_integrity_failed:
+        return list(dict.fromkeys(violations)), None, slot_count
+
     sorted_selected = sorted(
         solve_result.selected_actions,
         key=lambda action: (action.entity_id, _period_sort_key(action.period_key)),
@@ -1975,22 +2179,20 @@ def _verify_solve_result(
         violations.append("solve_action_counts_mismatch")
     if solve_result.binding_constraints != recomputed.binding_constraints:
         violations.append("solve_binding_constraints_mismatch")
+    return violations, recomputed, slot_count
 
-    ranked_candidates = _rank_feasible_candidates(feasible_candidates)
-    best_objective = ranked_candidates[0].objective_value
-    if recomputed.objective_value != best_objective:
-        violations.append("optimality_claim_mismatch")
 
-    expected_alternatives: tuple[NetworkPlanCandidate, ...] | None = None
-    if alternative_limit is not None:
-        expected_alternatives = tuple(
-            candidate
-            for candidate in ranked_candidates
-            if candidate.action_signature != recomputed.action_signature
-        )[:alternative_limit]
-        if len(solve_result.alternatives) != len(expected_alternatives):
-            violations.append("alternative_count_mismatch")
-
+def _verify_alternatives_direct(
+    *,
+    options_by_entity: dict[str, tuple[ActionOption, ...]],
+    constraints: NetPlanConstraints,
+    solve_result: NetworkPlanSolveResult,
+    risk_penalty: float,
+    slot_count: int,
+    recomputed: NetworkPlanCandidate,
+    expected_alternatives: tuple[NetworkPlanCandidate, ...] | None,
+) -> list[str]:
+    violations: list[str] = []
     seen_signatures = {recomputed.action_signature}
     for position, alternative in enumerate(solve_result.alternatives):
         alternative_selected = list(alternative.actions)
@@ -2035,7 +2237,160 @@ def _verify_solve_result(
             or not _candidate_fields_match(alternative, expected_alternatives[position])
         ):
             violations.append("alternative_content_mismatch")
+    return violations
 
+
+def _verify_solve_result(
+    *,
+    options_by_entity: dict[str, tuple[ActionOption, ...]],
+    constraints: NetPlanConstraints,
+    solve_result: NetworkPlanSolveResult,
+    risk_penalty: float,
+    alternative_limit: int | None,
+    expected_solver_version: str = SOLVER_VERSION,
+) -> tuple[tuple[str, ...], NetworkPlanCandidate | None]:
+    try:
+        feasible_candidates = build_feasible_candidates(
+            options_by_entity=options_by_entity,
+            constraints=constraints,
+            risk_penalty=risk_penalty,
+        )
+    except _IndependentSearchLimit:
+        # When verifying an external solver (alternative_limit=None and distinct
+        # solver contract), fall back to an independent SCIP MILP optimality proof
+        # instead of rejecting valid larger portfolios outright. Still fail
+        # closed if SCIP cannot prove optimality/infeasibility within exact bounds.
+        if alternative_limit is not None or expected_solver_version == SOLVER_VERSION:
+            return ("independent_verification_search_limit",), None
+        scip_status, scip_selected = _solve_scip_reference_mip(
+            options_by_entity=options_by_entity,
+            constraints=constraints,
+            risk_penalty=risk_penalty,
+            exact_int_limit=1 << 50,
+        )
+        if scip_status in {"unavailable", "unproven", "feasible"}:
+            return ("independent_verification_search_limit",), None
+        if scip_status == "infeasible":
+            if solve_result.infeasible:
+                return (
+                    _verify_infeasible_invariants(
+                        options_by_entity=options_by_entity,
+                        constraints=constraints,
+                        solve_result=solve_result,
+                        expected_solver_version=expected_solver_version,
+                    ),
+                    None,
+                )
+            violations, recomputed, slot_count = _verify_feasible_invariants(
+                options_by_entity=options_by_entity,
+                constraints=constraints,
+                solve_result=solve_result,
+                risk_penalty=risk_penalty,
+                expected_solver_version=expected_solver_version,
+            )
+            if recomputed is not None and "selected_actions_infeasible" not in violations:
+                return ("independent_verification_search_limit",), None
+            violations.append("solve_status_mismatch")
+            if recomputed is not None:
+                violations.extend(
+                    _verify_alternatives_direct(
+                        options_by_entity=options_by_entity,
+                        constraints=constraints,
+                        solve_result=solve_result,
+                        risk_penalty=risk_penalty,
+                        slot_count=slot_count,
+                        recomputed=recomputed,
+                        expected_alternatives=None,
+                    )
+                )
+            return tuple(dict.fromkeys(violations)), recomputed
+
+        assert scip_selected is not None
+        slot_count = _decision_slot_count(options_by_entity)
+        scip_candidate = _candidate_from_selected(
+            list(scip_selected),
+            constraints,
+            risk_penalty,
+            decision_slot_count=slot_count,
+        )
+        if _has_state_continuity_violation(scip_selected, options_by_entity) or not _is_feasible(
+            scip_candidate, constraints, options_by_entity=options_by_entity
+        ):
+            return ("independent_verification_search_limit",), None
+
+        violations, recomputed, _slot_count = _verify_feasible_invariants(
+            options_by_entity=options_by_entity,
+            constraints=constraints,
+            solve_result=solve_result,
+            risk_penalty=risk_penalty,
+            expected_solver_version=expected_solver_version,
+        )
+        if recomputed is None:
+            return tuple(dict.fromkeys(violations)), None
+        if scip_candidate.objective_value > recomputed.objective_value + 1e-9:
+            violations.append("optimality_claim_mismatch")
+        elif scip_candidate.objective_value < recomputed.objective_value - 1e-6:
+            return ("independent_verification_search_limit",), None
+        violations.extend(
+            _verify_alternatives_direct(
+                options_by_entity=options_by_entity,
+                constraints=constraints,
+                solve_result=solve_result,
+                risk_penalty=risk_penalty,
+                slot_count=slot_count,
+                recomputed=recomputed,
+                expected_alternatives=None,
+            )
+        )
+        return tuple(dict.fromkeys(violations)), recomputed
+
+    if not feasible_candidates:
+        return (
+            _verify_infeasible_invariants(
+                options_by_entity=options_by_entity,
+                constraints=constraints,
+                solve_result=solve_result,
+                expected_solver_version=expected_solver_version,
+            ),
+            None,
+        )
+
+    violations, recomputed, slot_count = _verify_feasible_invariants(
+        options_by_entity=options_by_entity,
+        constraints=constraints,
+        solve_result=solve_result,
+        risk_penalty=risk_penalty,
+        expected_solver_version=expected_solver_version,
+    )
+    if recomputed is None:
+        return tuple(dict.fromkeys(violations)), None
+
+    ranked_candidates = _rank_feasible_candidates(feasible_candidates)
+    best_objective = ranked_candidates[0].objective_value
+    if recomputed.objective_value != best_objective:
+        violations.append("optimality_claim_mismatch")
+
+    expected_alternatives: tuple[NetworkPlanCandidate, ...] | None = None
+    if alternative_limit is not None:
+        expected_alternatives = tuple(
+            candidate
+            for candidate in ranked_candidates
+            if candidate.action_signature != recomputed.action_signature
+        )[:alternative_limit]
+        if len(solve_result.alternatives) != len(expected_alternatives):
+            violations.append("alternative_count_mismatch")
+
+    violations.extend(
+        _verify_alternatives_direct(
+            options_by_entity=options_by_entity,
+            constraints=constraints,
+            solve_result=solve_result,
+            risk_penalty=risk_penalty,
+            slot_count=slot_count,
+            recomputed=recomputed,
+            expected_alternatives=expected_alternatives,
+        )
+    )
     return tuple(dict.fromkeys(violations)), recomputed
 
 
@@ -2322,11 +2677,27 @@ def compare_solver_against_management_baseline(
 
     if not is_feasible:
         violations: list[str] = []
-        if baseline_candidate.budget_usage > constraints.max_budget:
+        if _decimal_exceeds_cap(
+            [_effective_budget_cost(opt, constraints) for opt in baseline_options],
+            constraints.max_budget,
+        ):
             violations.append("max_budget")
+        for period_key, period_cap in constraints.max_budget_by_period.items():
+            if _decimal_exceeds_cap(
+                [
+                    _effective_budget_cost(opt, constraints)
+                    for opt in baseline_options
+                    if _normalized_period_key(opt.period_key) == period_key
+                ],
+                period_cap,
+            ):
+                violations.append(f"max_budget_by_period.{period_key}")
         if (
             constraints.min_expected_gross_margin is not None
-            and baseline_candidate.expected_gross_margin < constraints.min_expected_gross_margin
+            and _decimal_below_floor(
+                [opt.expected_gross_margin for opt in baseline_options],
+                constraints.min_expected_gross_margin,
+            )
         ):
             violations.append("min_expected_gross_margin")
         if (
@@ -2385,7 +2756,7 @@ def _entity_trajectory_dp_bound(
     *,
     metric: Callable[[ActionOption], float],
     take_max: bool,
-) -> float | None:
+) -> Decimal | None:
     """Compute exact min or max metric over valid state-continuous trajectories for one entity."""
     by_period_all: defaultdict[str, list[ActionOption]] = defaultdict(list)
     for opt in full_options:
@@ -2400,15 +2771,17 @@ def _entity_trajectory_dp_bound(
     is_candidate = _is_candidate_entity_options(full_options)
     # States: "unopened", "opened", "exited"
     # Existing stores start in "opened" (active); candidates start in "unopened".
-    states: dict[str, float] = {"unopened": 0.0} if is_candidate else {"opened": 0.0}
+    states: dict[str, Decimal] = (
+        {"unopened": Decimal("0")} if is_candidate else {"opened": Decimal("0")}
+    )
     better = max if take_max else min
 
     for period in ordered_periods:
-        next_states: dict[str, float] = {}
+        next_states: dict[str, Decimal] = {}
         if "exited" in states:
             next_states["exited"] = states["exited"]
         for opt in by_period_eval.get(period, ()):
-            val = float(metric(opt))
+            val = _decimal_value(metric(opt))
             if opt.action is NetworkAction.OPEN:
                 if "unopened" in states:
                     cand = states["unopened"] + val
@@ -2464,8 +2837,8 @@ def _sum_trajectory_bound(
     *,
     metric: Callable[[ActionOption], float],
     take_max: bool,
-) -> float:
-    total = 0.0
+) -> Decimal:
+    total = Decimal("0")
     for entity_id, eval_opts in eval_options_by_entity.items():
         if not eval_opts:
             continue
@@ -2486,7 +2859,7 @@ def _sum_period_min_floor(
     *,
     period_key: str,
     metric: Callable[[ActionOption], float],
-) -> float:
+) -> Decimal:
     """Minimum sum across entities in `period_key` (0.0 if entity may exit earlier)."""
     return _sum_trajectory_bound(
         eval_options_by_entity,
@@ -2500,18 +2873,18 @@ def _sum_period_min_floor(
 
 def _min_sum_metric(
     options_by_entity: Mapping[str, tuple[ActionOption, ...]], metric: Any
-) -> float:
-    grouped: defaultdict[str, list[float]] = defaultdict(list)
+) -> Decimal:
+    grouped: defaultdict[str, list[Decimal]] = defaultdict(list)
     for entity, options in options_by_entity.items():
-        grouped[entity].extend(float(metric(option)) for option in options)
-    return sum(min(values) for values in grouped.values() if values)
+        grouped[entity].extend(_decimal_value(metric(option)) for option in options)
+    return sum((min(values) for values in grouped.values() if values), Decimal("0"))
 
 
-def _max_metric(options_by_entity: dict[str, tuple[ActionOption, ...]], metric: Any) -> float:
-    grouped: defaultdict[str, list[float]] = defaultdict(list)
+def _max_metric(options_by_entity: dict[str, tuple[ActionOption, ...]], metric: Any) -> Decimal:
+    grouped: defaultdict[str, list[Decimal]] = defaultdict(list)
     for entity, options in options_by_entity.items():
-        grouped[entity].extend(float(metric(option)) for option in options)
-    return sum(max(values) for values in grouped.values() if values)
+        grouped[entity].extend(_decimal_value(metric(option)) for option in options)
+    return sum((max(values) for values in grouped.values() if values), Decimal("0"))
 
 
 def _min_metric(options_by_entity: dict[str, tuple[ActionOption, ...]], metric: Any) -> float:
@@ -2526,31 +2899,55 @@ def _min_budget_floors_with_required_action_counts(
     constraints: NetPlanConstraints,
     *,
     full_options_by_entity: dict[str, tuple[ActionOption, ...]] | None = None,
-) -> tuple[float | None, float | None, bool]:
+) -> tuple[Decimal | None, Decimal | None, bool]:
     if not constraints.min_action_counts:
         return None, None, False
     if any(not options for options in options_by_entity.values()):
         return None, None, False
-    _require_bounded_independent_search(options_by_entity)
-    entities = sorted(options_by_entity)
-    trajectories_by_entity = []
-    for entity in entities:
-        trajs = _entity_trajectories(options_by_entity[entity])
-        if full_options_by_entity is not None and _is_multiperiod_domain(full_options_by_entity):
-            # Keep only trajectories that start at the entity's first full period
-            trajs = [
-                traj
-                for traj in trajs
-                if not _has_state_continuity_violation(
-                    traj, {entity: full_options_by_entity[entity]}
+    full_map = full_options_by_entity if full_options_by_entity is not None else options_by_entity
+    is_multiperiod = _is_multiperiod_domain(full_map)
+    for action, minimum in constraints.min_action_counts.items():
+        available = (
+            int(
+                _sum_trajectory_bound(
+                    options_by_entity,
+                    full_map,
+                    metric=lambda opt, target=action: 1.0 if opt.action is target else 0.0,
+                    take_max=True,
                 )
-            ]
+            )
+            if is_multiperiod
+            else sum(
+                1
+                for options in options_by_entity.values()
+                if any(o.action is action for o in options)
+            )
+        )
+        if available < minimum:
+            return None, None, False
+
+    entities = sorted(options_by_entity)
+    trajectories_by_entity: list[list[tuple[ActionOption, ...]]] = []
+    combinations = 1
+    for entity in entities:
+        trajs = _entity_trajectories(
+            options_by_entity[entity],
+            full_options=full_map[entity],
+            max_trajectories=MAX_INDEPENDENT_DECISION_COMBINATIONS,
+        )
         if not trajs:
             return None, None, False
+        combinations *= len(trajs)
+        if combinations > MAX_INDEPENDENT_DECISION_COMBINATIONS:
+            raise _IndependentSearchLimit(
+                "independent NetPlan search exceeds "
+                f"{MAX_INDEPENDENT_DECISION_COMBINATIONS} decision combinations; "
+                "reduce scenario size for exhaustive verification"
+            )
         trajectories_by_entity.append(trajs)
 
-    best_effective: float | None = None
-    best_base: float | None = None
+    best_effective: Decimal | None = None
+    best_base: Decimal | None = None
     found_ignoring_conflicts = False
     for chosen_trajs in product(*trajectories_by_entity):
         selected = tuple(option for traj in chosen_trajs for option in traj)
@@ -2563,8 +2960,8 @@ def _min_budget_floors_with_required_action_counts(
         found_ignoring_conflicts = True
         if _has_destination_site_conflict(selected):
             continue
-        effective = sum(_effective_budget_cost(option, constraints) for option in selected)
-        base = sum(_base_budget_cost(option, constraints) for option in selected)
+        effective = _decimal_sum([_effective_budget_cost(option, constraints) for option in selected])
+        base = _decimal_sum([_base_budget_cost(option, constraints) for option in selected])
         best_effective = effective if best_effective is None else min(best_effective, effective)
         best_base = base if best_base is None else min(best_base, base)
     return best_effective, best_base, (found_ignoring_conflicts and best_effective is None)
