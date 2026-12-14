@@ -748,51 +748,68 @@ class DataPlatformMarketIntelligenceRepository:
             details={"gap_id": gap_id},
         )
 
-    def list_acquisition_plans(
+    def _collect_acquisition_plans(
         self,
         *,
-        filters: AcquisitionPlanFilter | None = None,
-        tenant_id: str | None = None,
-        principal: Principal | None = None,
+        plan_id: str | None = None,
+        site_context_id: str | None = None,
+        effective_tenant: str | None = None,
     ) -> list[DataAcquisitionPlan]:
-        effective_tenant = _effective_tenant_id(tenant_id, principal)
         if effective_tenant is not None:
-            plans: list[DataAcquisitionPlan] = [
-                p for (t_id, _), p in self._local_plans.items() if t_id == effective_tenant
+            local_matches: list[DataAcquisitionPlan] = [
+                p
+                for (t_id, p_id), p in self._local_plans.items()
+                if t_id == effective_tenant and (plan_id is None or p_id == plan_id)
             ]
         else:
-            plans = list(self._local_plans.values())
-        plans_by_id: dict[str, DataAcquisitionPlan] = {p.plan_id: p for p in plans}
+            local_matches = [
+                p
+                for (_, p_id), p in self._local_plans.items()
+                if plan_id is None or p_id == plan_id
+            ]
+        plans_by_id: dict[str, DataAcquisitionPlan] = {}
+        plans: list[DataAcquisitionPlan] = []
+
+        def _merge_plan(candidate: DataAcquisitionPlan) -> None:
+            if plan_id is not None and candidate.plan_id != plan_id:
+                return
+            existing = plans_by_id.get(candidate.plan_id)
+            if existing is not None:
+                if existing != candidate:
+                    raise MarketIntelligenceValidationError(
+                        f"Ambiguous duplicate DataAcquisitionPlan for plan_id={candidate.plan_id}",
+                        details={
+                            "contract_id": "emgi.data-acquisition-plan.v1",
+                            "plan_id": candidate.plan_id,
+                            "integrity_violations": ["plans:ambiguous_target"],
+                        },
+                    )
+                return
+            plans_by_id[candidate.plan_id] = candidate
+            plans.append(candidate)
+
+        for local_plan in local_matches:
+            _merge_plan(local_plan)
+
         params: dict[str, Any] = {}
-        if filters and filters.site_context_id:
-            params["site_context_id"] = filters.site_context_id
+        if plan_id is not None:
+            params["plan_id"] = plan_id
+        if site_context_id:
+            params["site_context_id"] = site_context_id
         if effective_tenant:
             params["tenant_id"] = effective_tenant
 
         raw = _fetch_document_checked(
             self._transport,
             "emgi.data-acquisition-plan.v1",
+            document_id=plan_id,
             params=params if params else None,
         )
         if _require_unambiguous_tenant_scope(
             raw, effective_tenant, contract_id="emgi.data-acquisition-plan.v1"
         ):
             assert raw is not None
-            plan = _parse_acquisition_plan(raw)
-            existing = plans_by_id.get(plan.plan_id)
-            if existing is not None:
-                if existing != plan:
-                    raise MarketIntelligenceValidationError(
-                        f"Ambiguous duplicate DataAcquisitionPlan for plan_id={plan.plan_id}",
-                        details={
-                            "contract_id": "emgi.data-acquisition-plan.v1",
-                            "plan_id": plan.plan_id,
-                            "integrity_violations": ["plans:ambiguous_target"],
-                        },
-                    )
-            else:
-                plans_by_id[plan.plan_id] = plan
-                plans.append(plan)
+            _merge_plan(_parse_acquisition_plan(raw))
 
         records = self._transport.query_records(
             "emgi.data-acquisition-plan.v1", filter_params=params if params else None
@@ -802,21 +819,22 @@ class DataPlatformMarketIntelligenceRepository:
                 rec, effective_tenant, contract_id="emgi.data-acquisition-plan.v1"
             ):
                 continue
-            p = _parse_acquisition_plan(rec)
-            existing = plans_by_id.get(p.plan_id)
-            if existing is not None:
-                if existing != p:
-                    raise MarketIntelligenceValidationError(
-                        f"Ambiguous duplicate DataAcquisitionPlan for plan_id={p.plan_id}",
-                        details={
-                            "contract_id": "emgi.data-acquisition-plan.v1",
-                            "plan_id": p.plan_id,
-                            "integrity_violations": ["plans:ambiguous_target"],
-                        },
-                    )
-            else:
-                plans_by_id[p.plan_id] = p
-                plans.append(p)
+            _merge_plan(_parse_acquisition_plan(rec))
+
+        return plans
+
+    def list_acquisition_plans(
+        self,
+        *,
+        filters: AcquisitionPlanFilter | None = None,
+        tenant_id: str | None = None,
+        principal: Principal | None = None,
+    ) -> list[DataAcquisitionPlan]:
+        effective_tenant = _effective_tenant_id(tenant_id, principal)
+        plans = self._collect_acquisition_plans(
+            site_context_id=filters.site_context_id if filters else None,
+            effective_tenant=effective_tenant,
+        )
 
         if filters:
             if filters.status:
@@ -842,32 +860,27 @@ class DataPlatformMarketIntelligenceRepository:
         principal: Principal | None = None,
     ) -> DataAcquisitionPlan:
         effective_tenant = _effective_tenant_id(tenant_id, principal)
-        if (effective_tenant, plan_id) in self._local_plans:
-            return self._local_plans[(effective_tenant, plan_id)]
-        if effective_tenant is None:
-            for (_t_id, p_id), p in self._local_plans.items():
-                if p_id == plan_id:
-                    return p
-
-        raw = _fetch_document_checked(
-            self._transport,
-            "emgi.data-acquisition-plan.v1",
-            document_id=plan_id,
-            params={"plan_id": plan_id, "tenant_id": effective_tenant}
+        plans = self._collect_acquisition_plans(
+            plan_id=plan_id,
+            effective_tenant=effective_tenant,
+        )
+        if len(plans) > 1:
+            raise MarketIntelligenceValidationError(
+                f"Ambiguous duplicate DataAcquisitionPlan for plan_id={plan_id}",
+                details={
+                    "contract_id": "emgi.data-acquisition-plan.v1",
+                    "plan_id": plan_id,
+                    "integrity_violations": ["plans:ambiguous_target"],
+                },
+            )
+        if len(plans) == 1:
+            return plans[0]
+        raise MarketIntelligenceNotFoundError(
+            f"DataAcquisitionPlan not found: plan_id={plan_id}",
+            details={"plan_id": plan_id, "tenant_id": effective_tenant}
             if effective_tenant
             else {"plan_id": plan_id},
         )
-        if not _require_unambiguous_tenant_scope(
-            raw, effective_tenant, contract_id="emgi.data-acquisition-plan.v1"
-        ):
-            raise MarketIntelligenceNotFoundError(
-                f"DataAcquisitionPlan not found: plan_id={plan_id}",
-                details={"plan_id": plan_id, "tenant_id": effective_tenant}
-                if effective_tenant
-                else {"plan_id": plan_id},
-            )
-        assert raw is not None
-        return _parse_acquisition_plan(raw)
 
     def save_acquisition_plan(
         self,

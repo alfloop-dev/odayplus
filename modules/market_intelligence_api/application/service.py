@@ -524,6 +524,8 @@ class MarketIntelligenceService:
         readiness_breakdown: dict[str, str] = {}
         missing_domains_by_candidate: dict[str, list[str]] = {}
 
+        seen_candidates: dict[str, CandidateSiteSummary | CandidateCellSummary] = {}
+        deduped_candidates: list[CandidateSiteSummary | CandidateCellSummary] = []
         for c in candidates:
             cand_id = c.site_id if isinstance(c, CandidateSiteSummary) else c.cell_id
             if not isinstance(cand_id, str) or not cand_id.strip():
@@ -531,8 +533,22 @@ class MarketIntelligenceService:
                     "Candidate identifier must be a non-empty string",
                     details={"integrity_violations": ["candidate_id:invalid"]},
                 )
+            existing = seen_candidates.get(cand_id)
+            if existing is not None:
+                if existing != c:
+                    raise MarketIntelligenceValidationError(
+                        f"Ambiguous duplicate candidate identifier: {cand_id}",
+                        details={
+                            "candidate_id": cand_id,
+                            "integrity_violations": ["candidates:ambiguous_target"],
+                        },
+                    )
+                continue
+            seen_candidates[cand_id] = c
+            deduped_candidates.append(c)
             readiness_breakdown[cand_id] = c.overall_readiness
             missing_domains_by_candidate[cand_id] = list(c.missing_domains)
+        candidates = deduped_candidates
 
         # Demand delta (highest population)
         pop_values: dict[str, Any] = {}

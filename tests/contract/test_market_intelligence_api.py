@@ -3201,3 +3201,160 @@ def test_round9_data_gap_ambiguous_duplicate_records_rejected_order_independent(
                 detail = resp.json()["detail"]
                 assert detail["code"] == "market_intelligence_validation_error"
                 assert "gaps:ambiguous_target" in detail["details"]["integrity_violations"]
+
+
+def test_round10_coverage_evaluated_at_upper_bound_and_naive_timestamps(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """Coverage evaluation timestamps must reject cells newer than evaluated_at and naive ISO timestamps with 422."""
+    from packages.oday_data_product_contracts_client import load_release
+
+    cov_schema = load_release().schema_for(load_release().pin.contract("emgi.coverage-surface.v1"))
+    cov_validator = Draft202012Validator(cov_schema)
+
+    def _ready_surface() -> dict[str, Any]:
+        surf = json.loads(json.dumps(sample_coverage_surface_payload))
+        surf.pop("coverage_percentage", None)
+        surf.pop("overall_state", None)
+        surf["store_timezone"] = "Asia/Taipei"
+        surf["spatial_grain"] = "h3_cell"
+        surf["temporal_grain"] = "month"
+        surf["readiness"] = "ready"
+        surf["readiness_reasons"] = [
+            {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
+        ]
+        surf["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+        surf["freshness"].update(
+            {
+                "evaluated_at": "2026-08-14T00:00:00Z",
+                "max_age_seconds": 3600,
+                "sla_seconds": 4000,
+                "stale_cell_count": 0,
+                "unknown_cell_count": 0,
+            }
+        )
+        surf["cells"][0]["expected_count"] = 150
+        surf["cells"][0]["knowledge_as_of"] = "2026-08-13T23:00:00Z"
+        surf["cells"][0]["age_seconds"] = 3600
+        surf["state_breakdown"].update({"complete": 1, "partial": 0})
+        surf["search_completeness"].update({"complete": 1, "partial": 0})
+        surf["blockers"] = []
+        return surf
+
+    def _get_cov(payload: dict[str, Any]) -> Any:
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.coverage-surface.v1", "cov-surface-001", payload)
+        app = FastAPI()
+        app.include_router(
+            create_market_intelligence_router(facade=MarketDataFacade(transport=t)),
+            prefix="/api/v1",
+        )
+        with TestClient(app) as client:
+            return client.get(
+                "/api/v1/market-intelligence/coverage",
+                params={"surface_id": "cov-surface-001"},
+                headers=HEADERS_EXPANSION_ALPHA,
+            )
+
+    ok_surf = _ready_surface()
+    assert list(cov_validator.iter_errors(ok_surf)) == []
+    ok_resp = _get_cov(ok_surf)
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["readiness"] == "ready"
+
+    # Negative 1: evaluated_at earlier than cell knowledge_as_of even without newest_knowledge_as_of -> 422.
+    early_eval = _ready_surface()
+    early_eval["freshness"]["evaluated_at"] = "2026-08-13T22:00:00Z"
+    assert list(cov_validator.iter_errors(early_eval)) == []
+    early_resp = _get_cov(early_eval)
+    assert early_resp.status_code == 422, early_resp.text
+    assert "cells.knowledge_as_of:after_evaluated_at" in (
+        early_resp.json()["detail"]["details"]["integrity_violations"]
+    )
+
+    # Negative 2 & 3: timezone-naive cell or summary knowledge_as_of -> controlled 422 (never 500).
+    naive_cell = _ready_surface()
+    naive_cell["cells"][0]["knowledge_as_of"] = "2026-08-13T23:00:00"
+    naive_cell_resp = _get_cov(naive_cell)
+    assert naive_cell_resp.status_code == 422, naive_cell_resp.text
+    assert "cells.knowledge_as_of:format" in (
+        naive_cell_resp.json()["detail"]["details"]["integrity_violations"]
+    )
+
+    naive_oldest = _ready_surface()
+    naive_oldest["freshness"]["oldest_knowledge_as_of"] = "2026-08-13T23:00:00"
+    naive_oldest_resp = _get_cov(naive_oldest)
+    assert naive_oldest_resp.status_code == 422, naive_oldest_resp.text
+    assert "freshness.oldest_knowledge_as_of:format" in (
+        naive_oldest_resp.json()["detail"]["details"]["integrity_violations"]
+    )
+
+
+def test_round10_acquisition_plan_document_and_record_conflict_consistent(
+    sample_acquisition_plan_payload: dict[str, Any],
+) -> None:
+    """List and get-by-id acquisition-plan reads must share document+record conflict detection."""
+    from packages.oday_data_product_contracts_client import load_release
+
+    plan_schema = load_release().schema_for(
+        load_release().pin.contract("emgi.data-acquisition-plan.v1")
+    )
+    plan_validator = Draft202012Validator(plan_schema)
+
+    def _make_plan(status_value: str) -> dict[str, Any]:
+        plan = json.loads(json.dumps(sample_acquisition_plan_payload))
+        plan.pop("tenant_id", None)
+        plan["status"] = status_value
+        plan["metadata"] = {"created_by": "expansion_team", "tenant_id": TENANT_ALPHA}
+        plan["policy"] = {"tenant_id": TENANT_ALPHA, "max_budget_units": 345}
+        assert list(plan_validator.iter_errors(plan)) == []
+        return plan
+
+    plan_proposed = _make_plan("proposed")
+    plan_cancelled = _make_plan("cancelled")
+
+    for doc_payload, rec_payload in (
+        (plan_proposed, plan_cancelled),
+        (plan_cancelled, plan_proposed),
+    ):
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.data-acquisition-plan.v1", "doc-acq-001", doc_payload)
+        t.store_record("emgi.data-acquisition-plan.v1", rec_payload)
+        app = FastAPI()
+        app.include_router(
+            create_market_intelligence_router(facade=MarketDataFacade(transport=t)),
+            prefix="/api/v1",
+        )
+        with TestClient(app) as client:
+            for path in (
+                "/api/v1/market-intelligence/acquisition-plans",
+                "/api/v1/market-intelligence/acquisition-plans/plan-acq-001",
+            ):
+                resp = client.get(path, headers=HEADERS_EXPANSION_ALPHA)
+                assert resp.status_code == 422, (path, resp.text)
+                detail = resp.json()["detail"]
+                assert detail["code"] == "market_intelligence_validation_error"
+                assert "plans:ambiguous_target" in detail["details"]["integrity_violations"]
+
+    # Positive control: identical plan in both document and record succeeds consistently.
+    ok_t = InMemoryDataPlatformTransport()
+    ok_t.store_document("emgi.data-acquisition-plan.v1", "doc-acq-001", plan_proposed)
+    ok_t.store_record("emgi.data-acquisition-plan.v1", json.loads(json.dumps(plan_proposed)))
+    ok_app = FastAPI()
+    ok_app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=ok_t)),
+        prefix="/api/v1",
+    )
+    with TestClient(ok_app) as client:
+        resp_list = client.get(
+            "/api/v1/market-intelligence/acquisition-plans",
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+        assert resp_list.status_code == 200, resp_list.text
+        assert resp_list.json()["count"] == 1
+        resp_get = client.get(
+            "/api/v1/market-intelligence/acquisition-plans/plan-acq-001",
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+        assert resp_get.status_code == 200, resp_get.text
+        assert resp_get.json()["status"] == "proposed"

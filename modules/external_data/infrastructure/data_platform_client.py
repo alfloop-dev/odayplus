@@ -92,6 +92,8 @@ from packages.oday_data_product_contracts_client.models.market_cell_profile impo
     MarketZoneProfile,
 )
 from packages.oday_data_product_contracts_client.models.property_observation import (
+    ListingStatus,
+    ListingStatusHistory,
     PropertyEntity,
     PropertyListingObservation,
 )
@@ -826,6 +828,105 @@ def select_matching_property_entity(
     return properties[0] if allow_singleton_fallback and len(properties) == 1 else None
 
 
+WITHDRAWN_LISTING_STATUSES: frozenset[ListingStatus] = frozenset(
+    {
+        ListingStatus.REMOVED,
+        ListingStatus.EXPIRED,
+        ListingStatus.DELISTED,
+        ListingStatus.OFF_MARKET,
+        ListingStatus.RENTED,
+    }
+)
+
+
+def _latest_valid_timestamp(values: Sequence[Any]) -> datetime | None:
+    latest: datetime | None = None
+    for raw in values:
+        dt = _parse_iso_timestamp(raw) if raw is not None else None
+        if dt is None:
+            continue
+        if latest is None or _compare_ts(latest, dt):
+            latest = dt
+    return latest
+
+
+def select_matching_status_history(
+    histories: Sequence[ListingStatusHistory],
+    *,
+    listing_obs: PropertyListingObservation | None,
+    target_prop_id: str | None,
+    contract_id: str = "emgi.property-observation.v1",
+) -> ListingStatusHistory | None:
+    """Select a unique ListingStatusHistory for an observation or property, rejecting conflicts."""
+    if listing_obs is not None:
+        matched = [
+            hist
+            for hist in histories
+            if hist.listing_obs_id == listing_obs.listing_obs_id
+            and (target_prop_id is None or hist.property_id == target_prop_id)
+        ]
+    elif target_prop_id is not None:
+        matched = [hist for hist in histories if hist.property_id == target_prop_id]
+    else:
+        return histories[0] if len(histories) == 1 else None
+
+    distinct: list[ListingStatusHistory] = []
+    for hist in matched:
+        if not any(existing == hist for existing in distinct):
+            distinct.append(hist)
+    if len(distinct) > 1:
+        raise DataPlatformValidationError(
+            "ListingStatusHistory target match is ambiguous",
+            details={
+                "contract_id": contract_id,
+                "integrity_violations": ["status_histories:ambiguous_target"],
+            },
+        )
+    return distinct[0] if len(distinct) == 1 else None
+
+
+def resolve_effective_listing_status(
+    observation: PropertyListingObservation,
+    status_history: ListingStatusHistory | None,
+) -> ListingStatus:
+    """Resolve effective listing status, preventing active adoption of withdrawn history."""
+    if status_history is None or status_history.listing_obs_id != observation.listing_obs_id:
+        return observation.listing_status
+
+    obs_ts = _latest_valid_timestamp((observation.last_seen_at, observation.observed_at))
+    hist_ts = _latest_valid_timestamp(
+        (
+            status_history.last_seen_at,
+            *(tr.transition_time for tr in status_history.transitions),
+        )
+    )
+    if status_history.current_status in WITHDRAWN_LISTING_STATUSES and (
+        obs_ts is None or hist_ts is None or _compare_ts(obs_ts, hist_ts)
+    ):
+        return status_history.current_status
+
+    latest_tr_ts: datetime | None = None
+    latest_tr_statuses: list[ListingStatus] = []
+    for tr in status_history.transitions:
+        tr_dt = _parse_iso_timestamp(tr.transition_time)
+        if tr_dt is None:
+            continue
+        if latest_tr_ts is None or not _compare_ts(tr_dt, latest_tr_ts):
+            latest_tr_ts = tr_dt
+            latest_tr_statuses = [tr.to_status]
+        elif _compare_ts(tr_dt, latest_tr_ts) and _compare_ts(latest_tr_ts, tr_dt):
+            latest_tr_statuses.append(tr.to_status)
+
+    if latest_tr_statuses and (
+        obs_ts is None or latest_tr_ts is None or _compare_ts(obs_ts, latest_tr_ts)
+    ):
+        for status_val in latest_tr_statuses:
+            if status_val in WITHDRAWN_LISTING_STATUSES:
+                return status_val
+
+    return observation.listing_status
+
+
 def select_matching_site_market_context(
     contexts: Sequence[SiteMarketContext],
     *,
@@ -1124,46 +1225,92 @@ def _parse_finite_decimal(value: Any) -> float | None:
 
 
 def _parse_iso_timestamp(value: Any, *, allow_date_only: bool = False) -> datetime | None:
-    """Parse an ISO-8601 timestamp string without raising or leaking untrusted values."""
+    """Parse an ISO-8601 timestamp string without raising or leaking untrusted values.
+
+    Any timestamp carrying a time component must include an explicit timezone
+    designator so offset-naive/aware comparisons cannot crash downstream checks.
+    """
     if not isinstance(value, str):
         return None
     text = value.strip()
     if not text:
         return None
-    if not allow_date_only and "T" not in text and "t" not in text and " " not in text:
+    has_time = any(sep in text for sep in ("T", "t", " "))
+    if not allow_date_only and not has_time:
         return None
     normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
-        return datetime.fromisoformat(normalized)
+        parsed = datetime.fromisoformat(normalized)
     except ValueError:
         return None
+    if has_time and parsed.tzinfo is None:
+        return None
+    return parsed
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
 
 def _compare_ts(earlier: datetime, later: datetime) -> bool:
     """Return True when ``earlier <= later``, normalizing naive datetimes to UTC."""
-    if (earlier.tzinfo is None) != (later.tzinfo is None):
-        if earlier.tzinfo is None:
-            earlier = earlier.replace(tzinfo=UTC)
-        if later.tzinfo is None:
-            later = later.replace(tzinfo=UTC)
-    return earlier <= later
+    return _normalize_utc(earlier) <= _normalize_utc(later)
 
 
-def _validate_component_manifest_refs(refs: Sequence[Any], violations: list[str]) -> None:
+def _elapsed_seconds(earlier: datetime, later: datetime) -> float:
+    """Return ``(later - earlier).total_seconds()``, normalizing naive datetimes to UTC."""
+    return (_normalize_utc(later) - _normalize_utc(earlier)).total_seconds()
+
+
+def _validate_component_manifest_refs(
+    refs: Sequence[Any],
+    violations: list[str],
+    *,
+    seen_digests: dict[tuple[str, ...], str] | None = None,
+) -> None:
     """Verify component manifest reference identities, numeric bounds, and sha256 digests."""
+    digest_index = seen_digests if seen_digests is not None else {}
     for ref in refs:
         component_id = getattr(ref, "component_id", None)
-        if not isinstance(component_id, str) or not (1 <= len(component_id.strip()) <= 200):
+        valid_comp_id = isinstance(component_id, str) and (1 <= len(component_id.strip()) <= 200)
+        if not valid_comp_id:
             violations.append("component_manifest_refs.component_id:invalid")
         contract_id = getattr(ref, "contract_id", None)
-        if not isinstance(contract_id, str) or not (1 <= len(contract_id.strip()) <= 200):
+        valid_contract_id = isinstance(contract_id, str) and (1 <= len(contract_id.strip()) <= 200)
+        if not valid_contract_id:
             violations.append("component_manifest_refs.contract_id:invalid")
+        for opt_field in ("source_manifest_id", "feature_manifest_id", "storage_uri"):
+            opt_val = getattr(ref, opt_field, None)
+            if opt_val is not None and not isinstance(opt_val, str):
+                violations.append(f"component_manifest_refs.{opt_field}:type")
         sha256 = getattr(ref, "sha256", None)
-        if not isinstance(sha256, str) or _SHA256_HEX_RE.match(sha256) is None:
+        valid_sha = isinstance(sha256, str) and _SHA256_HEX_RE.match(sha256) is not None
+        if not valid_sha:
             violations.append("component_manifest_refs.sha256:pattern")
         _validate_numeric_bounds(
             ref, _COMPONENT_REF_BOUNDS, prefix="component_manifest_refs", violations=violations
         )
+        if valid_sha and valid_comp_id and valid_contract_id:
+            digest = sha256.strip().lower()
+            kind_raw = getattr(ref, "component_kind", None)
+            kind_str = str(getattr(kind_raw, "value", kind_raw)).strip().upper()
+            keys: list[tuple[str, ...]] = [
+                ("component", kind_str, component_id.strip(), contract_id.strip()),
+                ("component_contract", component_id.strip(), contract_id.strip()),
+            ]
+            for opt_field in ("source_manifest_id", "feature_manifest_id", "storage_uri"):
+                opt_val = getattr(ref, opt_field, None)
+                if isinstance(opt_val, str) and opt_val.strip():
+                    keys.append((opt_field, opt_val.strip()))
+            conflict = any(
+                key in digest_index and digest_index[key] != digest for key in keys
+            )
+            if conflict:
+                if "component_manifest_refs.sha256:conflict" not in violations:
+                    violations.append("component_manifest_refs.sha256:conflict")
+            else:
+                for key in keys:
+                    digest_index[key] = digest
 
 
 def _validate_raw_string_list(
@@ -1384,7 +1531,32 @@ def _validate_data_gap_item(
             violations.append(f"{prefix}time_window:inverted")
 
 
-def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) -> None:
+def _validate_raw_additional_properties(
+    raw_obj: Mapping[str, Any],
+    schema_def: Mapping[str, Any] | None,
+    *,
+    prefix: str,
+    violations: list[str],
+) -> None:
+    """Reject unknown fields when a pinned sub-schema sets ``additionalProperties: false``."""
+    if not isinstance(schema_def, Mapping) or schema_def.get("additionalProperties") is not False:
+        return
+    properties = schema_def.get("properties")
+    if not isinstance(properties, Mapping):
+        return
+    allowed = set(properties.keys())
+    for key in raw_obj:
+        if key not in allowed:
+            vkey = f"{prefix}.{key}" if prefix else str(key)
+            violations.append(f"{vkey}:additional_property")
+
+
+def _validate_raw_product_structure(
+    contract_id: str,
+    raw: Mapping[str, Any],
+    *,
+    contract_defs: Mapping[str, Any] | None = None,
+) -> None:
     """Validate raw nested ``source_support``, ``metadata``, coverage maps, and string-array types prior to ``from_dict``."""
     collection_spec: dict[str, tuple[str, tuple[str, ...]]] = {
         "emgi.site-market-context.v1": (
@@ -1400,8 +1572,25 @@ def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) ->
             ("demographics", "competitors", "rent", "mobility", "traffic"),
         ),
     }
+    coverage_def_names: dict[str, str] = {
+        "emgi.site-market-context.v1": "SiteCoverage",
+        "emgi.market-cell-profile.v1": "MarketCellCoverage",
+        "emgi.catchment-profile.v1": "CatchmentCoverage",
+    }
     if contract_id not in collection_spec and contract_id != "emgi.property-observation.v1":
         return
+
+    cov_schema_def: Mapping[str, Any] | None = None
+    cov_def_name = coverage_def_names.get(contract_id)
+    if cov_def_name and isinstance(contract_defs, Mapping):
+        candidate_def = contract_defs.get(cov_def_name)
+        if isinstance(candidate_def, Mapping):
+            cov_schema_def = candidate_def
+    cov_allows_blocked = (
+        isinstance(cov_schema_def, Mapping)
+        and isinstance(cov_schema_def.get("properties"), Mapping)
+        and "blocked_domains" in cov_schema_def["properties"]
+    )
 
     violations: list[str] = []
     _validate_raw_metadata(raw, prefix="", violations=violations)
@@ -1467,10 +1656,14 @@ def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) ->
                 if not isinstance(raw_cov, Mapping):
                     violations.append("coverage:type")
                 else:
-                    _validate_raw_coverage_map(raw_cov, prefix="coverage", violations=violations)
-                    _validate_raw_string_list(
-                        raw_cov, "blocked_domains", prefix="coverage", violations=violations
+                    _validate_raw_additional_properties(
+                        raw_cov, cov_schema_def, prefix="coverage", violations=violations
                     )
+                    _validate_raw_coverage_map(raw_cov, prefix="coverage", violations=violations)
+                    if cov_schema_def is None or cov_allows_blocked:
+                        _validate_raw_string_list(
+                            raw_cov, "blocked_domains", prefix="coverage", violations=violations
+                        )
                     if "source_support" in raw_cov:
                         _validate_raw_source_support(
                             raw_cov.get("source_support"),
@@ -1541,12 +1734,16 @@ def _validate_raw_product_structure(contract_id: str, raw: Mapping[str, Any]) ->
                     if not isinstance(raw_zcov, Mapping):
                         violations.append("zone_coverage:type")
                     else:
+                        _validate_raw_additional_properties(
+                            raw_zcov, cov_schema_def, prefix="zone_coverage", violations=violations
+                        )
                         _validate_raw_coverage_map(
                             raw_zcov, prefix="zone_coverage", violations=violations
                         )
-                        _validate_raw_string_list(
-                            raw_zcov, "blocked_domains", prefix="zone_coverage", violations=violations
-                        )
+                        if cov_schema_def is None or cov_allows_blocked:
+                            _validate_raw_string_list(
+                                raw_zcov, "blocked_domains", prefix="zone_coverage", violations=violations
+                            )
                         if "source_support" in raw_zcov:
                             _validate_raw_source_support(
                                 raw_zcov.get("source_support"),
@@ -1921,6 +2118,8 @@ class InMemoryDataPlatformTransport:
             violations.append("contexts:ambiguous_target")
         elif contract_id == "emgi.catchment-profile.v1" and params.get("catchment_id") is not None:
             violations.append("profiles:ambiguous_target")
+        elif contract_id == "emgi.data-acquisition-plan.v1":
+            violations.append("plans:ambiguous_target")
         elif contract_id == "emgi.property-observation.v1":
             if params.get("listing_id") is not None or params.get("source_listing_id") is not None:
                 violations.append("listing_observations:ambiguous_target")
@@ -1928,6 +2127,52 @@ class InMemoryDataPlatformTransport:
                 violations.append("properties:ambiguous_target")
         violations.append("document:ambiguous_target")
         return violations
+
+    def _matching_documents(
+        self,
+        contract_id: str,
+        *,
+        document_id: str | None,
+        query_params: Mapping[str, Any],
+    ) -> list[Mapping[str, Any]]:
+        matched_docs: list[Mapping[str, Any]] = []
+        if contract_id not in self._documents:
+            return matched_docs
+        for doc_key, doc in self._documents[contract_id].items():
+            if (
+                document_id
+                and doc_key != document_id
+                and doc.get("document_id") != document_id
+                and doc.get("profile_id") != document_id
+                and doc.get("plan_id") != document_id
+                and doc.get("surface_id") != document_id
+            ):
+                continue
+            if self._document_matches_params(contract_id, doc, query_params):
+                matched_docs.append(doc)
+        return matched_docs
+
+    def _matching_records(
+        self,
+        contract_id: str,
+        *,
+        document_id: str | None,
+        query_params: Mapping[str, Any],
+    ) -> list[Mapping[str, Any]]:
+        matched_recs: list[Mapping[str, Any]] = []
+        if contract_id not in self._records:
+            return matched_recs
+        for rec in self._records[contract_id]:
+            if document_id and (
+                rec.get("document_id") != document_id
+                and rec.get("profile_id") != document_id
+                and rec.get("plan_id") != document_id
+                and rec.get("surface_id") != document_id
+            ):
+                continue
+            if self._record_matches_params(contract_id, rec, query_params):
+                matched_recs.append(rec)
+        return matched_recs
 
     def fetch_document(
         self,
@@ -1938,24 +2183,41 @@ class InMemoryDataPlatformTransport:
     ) -> Mapping[str, Any] | None:
         query_params = dict(params) if params else {}
 
+        # Single-plan lookups must inspect both stored documents and stored records
+        # together so order or storage-bucket differences never mask a conflict.
+        if contract_id == "emgi.data-acquisition-plan.v1" and (
+            document_id is not None or "plan_id" in query_params
+        ):
+            matched_docs = self._matching_documents(
+                contract_id, document_id=document_id, query_params=query_params
+            )
+            matched_recs = self._matching_records(
+                contract_id, document_id=document_id, query_params=query_params
+            )
+            distinct = self._dedupe_mappings([*matched_docs, *matched_recs])
+            if len(distinct) == 1:
+                return distinct[0]
+            if len(distinct) > 1:
+                raise DataPlatformValidationError(
+                    f"{contract_id} query matched multiple distinct plans",
+                    details={
+                        "contract_id": contract_id,
+                        "document_id": document_id,
+                        "integrity_violations": self._ambiguous_document_violations(
+                            contract_id, query_params
+                        ),
+                    },
+                )
+            return None
+
         # 1. Search all stored documents matching document_id (if supplied) and
         #    query_params. Returning the first match silently makes readbacks
         #    order-dependent across documents, so multiple distinct matches
         #    must fail closed as ambiguous.
         if contract_id in self._documents:
-            matched_docs: list[Mapping[str, Any]] = []
-            for doc_key, doc in self._documents[contract_id].items():
-                if (
-                    document_id
-                    and doc_key != document_id
-                    and doc.get("document_id") != document_id
-                    and doc.get("profile_id") != document_id
-                    and doc.get("plan_id") != document_id
-                    and doc.get("surface_id") != document_id
-                ):
-                    continue
-                if self._document_matches_params(contract_id, doc, query_params):
-                    matched_docs.append(doc)
+            matched_docs = self._matching_documents(
+                contract_id, document_id=document_id, query_params=query_params
+            )
             distinct_docs = self._dedupe_mappings(matched_docs)
             if len(distinct_docs) == 1:
                 return distinct_docs[0]
@@ -1989,17 +2251,9 @@ class InMemoryDataPlatformTransport:
 
         # 2. Fallback to records for document-shaped contracts (e.g. DataAcquisitionPlan).
         if contract_id in self._records:
-            matched_recs: list[Mapping[str, Any]] = []
-            for rec in self._records[contract_id]:
-                if document_id and (
-                    rec.get("document_id") != document_id
-                    and rec.get("profile_id") != document_id
-                    and rec.get("plan_id") != document_id
-                    and rec.get("surface_id") != document_id
-                ):
-                    continue
-                if self._record_matches_params(contract_id, rec, query_params):
-                    matched_recs.append(rec)
+            matched_recs = self._matching_records(
+                contract_id, document_id=document_id, query_params=query_params
+            )
             distinct_recs = self._dedupe_mappings(matched_recs)
             if len(distinct_recs) == 1:
                 return distinct_recs[0]
@@ -2567,7 +2821,12 @@ class DataPlatformClient:
             if doc_knowledge_dt is not None:
                 doc_cutoffs.append(("knowledge_as_of", doc_knowledge_dt))
 
-            _validate_component_manifest_refs(doc.component_manifest_refs, violations)
+            seen_component_digests: dict[tuple[str, ...], str] = {}
+            _validate_component_manifest_refs(
+                doc.component_manifest_refs,
+                violations,
+                seen_digests=seen_component_digests,
+            )
             _validate_source_support(
                 doc.source_support,
                 cutoffs=doc_cutoffs,
@@ -2691,7 +2950,11 @@ class DataPlatformClient:
                         required_fields=("cutoff_seconds", "h3_resolution", "total_cells_count"),
                     )
 
-                _validate_component_manifest_refs(item.component_manifest_refs, violations)
+                _validate_component_manifest_refs(
+                    item.component_manifest_refs,
+                    violations,
+                    seen_digests=seen_component_digests,
+                )
                 _validate_source_support(
                     item.source_support,
                     cutoffs=item_cutoffs,
@@ -2749,7 +3012,11 @@ class DataPlatformClient:
                         violations.append("zone.period_grain:document_mismatch")
                     if zone.period_key != doc.period_key:
                         violations.append("zone.period_key:document_mismatch")
-                    _validate_component_manifest_refs(zone.component_manifest_refs, violations)
+                    _validate_component_manifest_refs(
+                        zone.component_manifest_refs,
+                        violations,
+                        seen_digests=seen_component_digests,
+                    )
                     _validate_source_support(
                         zone.source_support,
                         cutoffs=doc_cutoffs,
@@ -3483,7 +3750,7 @@ class DataPlatformClient:
             if (
                 oldest_dt is not None
                 and evaluated_dt is not None
-                and (evaluated_dt - oldest_dt).total_seconds() > sla_seconds
+                and _elapsed_seconds(oldest_dt, evaluated_dt) > sla_seconds
             ):
                 surface_exceeds_sla = True
         if surface_exceeds_sla:
@@ -3541,6 +3808,16 @@ class DataPlatformClient:
                         violations.append(
                             "cells.knowledge_as_of:after_surface_generated_at"
                         )
+                    if evaluated_dt is not None and not _compare_ts(cell_k_dt, evaluated_dt):
+                        violations.append("cells.knowledge_as_of:after_evaluated_at")
+                    if oldest_dt is not None and not _compare_ts(oldest_dt, cell_k_dt):
+                        violations.append(
+                            "cells.knowledge_as_of:before_oldest_knowledge_as_of"
+                        )
+                    if newest_dt is not None and not _compare_ts(cell_k_dt, newest_dt):
+                        violations.append(
+                            "cells.knowledge_as_of:after_newest_knowledge_as_of"
+                        )
 
             cell_exceeds_sla = False
             if sla_seconds is not None:
@@ -3553,7 +3830,7 @@ class DataPlatformClient:
                 if (
                     cell_k_dt is not None
                     and evaluated_dt is not None
-                    and (evaluated_dt - cell_k_dt).total_seconds() > sla_seconds
+                    and _elapsed_seconds(cell_k_dt, evaluated_dt) > sla_seconds
                 ):
                     cell_exceeds_sla = True
             if cell_exceeds_sla:
@@ -3744,7 +4021,17 @@ class DataPlatformClient:
     ) -> _ProductDocumentT:
         """Decode a fetched product document after its version envelope holds."""
         self.validate_product_version_envelope(contract_id, raw, model_name=model.__name__)
-        _validate_raw_product_structure(contract_id, raw)
+        release = self._verified_product_release()
+        contract_defs: Mapping[str, Any] | None = None
+        try:
+            pinned = release.pin.contract(contract_id)
+            schema = release.schema_for(pinned)
+            defs = schema.get("$defs")
+            if isinstance(defs, Mapping):
+                contract_defs = defs
+        except ProductClientError:
+            contract_defs = None
+        _validate_raw_product_structure(contract_id, raw, contract_defs=contract_defs)
         payload = self._preserve_missing_product_tenant(raw) if preserve_missing_tenant else raw
         try:
             doc = model.from_dict(payload)
@@ -4325,12 +4612,15 @@ __all__ = [
     "DataPlatformTransport",
     "DataPlatformValidationError",
     "InMemoryDataPlatformTransport",
+    "WITHDRAWN_LISTING_STATUSES",
     "extract_authoritative_envelope_tenants",
     "extract_envelope_tenants",
     "normalize_domain_key",
+    "resolve_effective_listing_status",
     "select_matching_catchment_profile",
     "select_matching_listing_observation",
     "select_matching_market_cell_profile",
     "select_matching_property_entity",
     "select_matching_site_market_context",
+    "select_matching_status_history",
 ]

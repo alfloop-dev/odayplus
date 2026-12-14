@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, NoReturn
 
@@ -30,11 +31,13 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformValidationError,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
+    resolve_effective_listing_status,
     select_matching_catchment_profile,
     select_matching_listing_observation,
     select_matching_market_cell_profile,
     select_matching_property_entity,
     select_matching_site_market_context,
+    select_matching_status_history,
     validate_property_entity_cutoffs,
 )
 from packages.oday_data_contracts_client.models import (
@@ -1289,6 +1292,14 @@ class MarketDataFacade:
                 doc.listing_observations, listing_id=listing_id
             )
             if obs is not None:
+                status_hist = select_matching_status_history(
+                    doc.status_histories,
+                    listing_obs=obs,
+                    target_prop_id=obs.property_id,
+                )
+                effective_status = resolve_effective_listing_status(obs, status_hist)
+                if effective_status != obs.listing_status:
+                    obs = replace(obs, listing_status=effective_status)
                 if pending_audit is not None:
                     resolved_tenant, decision = pending_audit
                     self._record_audit(
@@ -1332,6 +1343,7 @@ class MarketDataFacade:
         tenant_id: str | None = None,
         principal: Principal | None = None,
         waiver: TenantAccessWaiver | str | None = None,
+        max_as_of_cutoffs: Sequence[tuple[str, datetime]] | None = None,
     ) -> PropertyObservationDocument:
         """Authorized read of a complete PropertyObservationDocument."""
         effective_tenant_id = self._authorize_read(
@@ -1349,7 +1361,7 @@ class MarketDataFacade:
                 listing_id=listing_id,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "property_observation_document",
                 document_id or property_id or listing_id,
                 doc,
@@ -1357,6 +1369,34 @@ class MarketDataFacade:
                 principal=principal,
                 waiver=waiver,
             )
+            if property_id is not None and max_as_of_cutoffs:
+                prop = select_matching_property_entity(doc.properties, property_id=property_id)
+                if prop is not None:
+                    violations: list[str] = []
+                    validate_property_entity_cutoffs(
+                        prop,
+                        cutoffs=max_as_of_cutoffs,
+                        violations=violations,
+                        source_doc=doc,
+                    )
+                    if violations:
+                        raise DataPlatformValidationError(
+                            "PropertyEntity exceeds observation time cutoff",
+                            details={
+                                "contract_id": "emgi.property-observation.v1",
+                                "integrity_violations": violations,
+                            },
+                        )
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    "property_observation_document",
+                    document_id or property_id or listing_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
             return doc
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(

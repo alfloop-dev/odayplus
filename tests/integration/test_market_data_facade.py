@@ -5732,3 +5732,375 @@ def test_round9_ranking_non_string_reason_domain_and_invalid_cell_id(
                 principal=expansion_principal,
             )
         assert expected_violation in cmp_cell_exc.value.details["integrity_violations"]
+
+
+def test_round10_split_doc_withdrawn_listing_cannot_become_active_intake(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+):
+    """Split Listing/Property documents must preserve withdrawn status_histories across both query forms."""
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    for withdrawn_status in ("REMOVED", "EXPIRED"):
+        doc_a = copy.deepcopy(sample_property_observation_payload)
+        doc_a["properties"] = []
+        doc_a["knowledge_as_of"] = doc_a["created_at"]
+        doc_a["listing_observations"][0]["listing_status"] = "ACTIVE"
+        doc_a["listing_observations"][0]["monthly_rent"] = 65000
+        doc_a["status_histories"] = [
+            {
+                "listing_obs_id": "list-obs-001",
+                "property_id": "prop-tw-001",
+                "current_status": withdrawn_status,
+                "days_on_market": 13.0,
+                "first_seen_at": "2026-08-01T00:00:00Z",
+                "last_seen_at": "2026-08-14T00:00:00Z",
+                "transitions": [
+                    {
+                        "listing_obs_id": "list-obs-001",
+                        "property_id": "prop-tw-001",
+                        "transition_id": "tr-withdrawn-split-001",
+                        "transition_time": "2026-08-14T00:00:00Z",
+                        "from_status": "ACTIVE",
+                        "to_status": withdrawn_status,
+                    }
+                ],
+            }
+        ]
+        doc_b = copy.deepcopy(sample_property_observation_payload)
+        doc_b["listing_observations"] = []
+        assert _raw_schema_errors("emgi.property-observation.v1", doc_a) == []
+        assert _raw_schema_errors("emgi.property-observation.v1", doc_b) == []
+
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.property-observation.v1", "prop-split-a", doc_a)
+        t.store_document("emgi.property-observation.v1", "prop-split-b", doc_b)
+        facade = MarketDataFacade(transport=t, enforce_auth=True)
+        bridge = AssistedListingPlatformBridge(facade=facade)
+
+        direct_obs = facade.get_listing_observation(
+            "list-obs-001",
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        assert direct_obs.listing_status.value == withdrawn_status
+
+        for query_kwargs in (
+            {"listing_id": "list-obs-001"},
+            {"listing_id": "list-obs-001", "property_id": "prop-tw-001"},
+        ):
+            enrichment = bridge.reconcile_observation_for_listing(
+                **query_kwargs,
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+            assert enrichment is not None
+            assert enrichment.property_entity is not None
+            assert enrichment.property_entity.property_id == "prop-tw-001"
+            assert enrichment.status_history is not None
+            assert enrichment.status_history.current_status.value == withdrawn_status
+            assert enrichment.listing_observation is not None
+            assert enrichment.listing_observation.listing_status.value == withdrawn_status
+            assert enrichment.is_evidentiary is False
+            with pytest.raises(MarketDataValidationError) as exc:
+                bridge.create_evidentiary_intake_payload(
+                    enrichment.listing_observation,
+                    property_entity=enrichment.property_entity,
+                    status_history=enrichment.status_history,
+                    tenant_id="tenant-alpha",
+                )
+            assert "listing_status:withdrawn_or_inactive" in exc.value.details["integrity_violations"]
+
+    # Positive control: split documents without withdrawn history remain evidentiary across both lookups.
+    ok_a = copy.deepcopy(sample_property_observation_payload)
+    ok_a["properties"] = []
+    ok_a["knowledge_as_of"] = ok_a["created_at"]
+    ok_a["listing_observations"][0]["listing_status"] = "ACTIVE"
+    ok_a["listing_observations"][0]["monthly_rent"] = 65000
+    ok_b = copy.deepcopy(sample_property_observation_payload)
+    ok_b["listing_observations"] = []
+    assert _raw_schema_errors("emgi.property-observation.v1", ok_a) == []
+    assert _raw_schema_errors("emgi.property-observation.v1", ok_b) == []
+
+    ok_t = InMemoryDataPlatformTransport()
+    ok_t.store_document("emgi.property-observation.v1", "prop-ok-a", ok_a)
+    ok_t.store_document("emgi.property-observation.v1", "prop-ok-b", ok_b)
+    ok_bridge = AssistedListingPlatformBridge(facade=MarketDataFacade(transport=ok_t, enforce_auth=True))
+    for query_kwargs in (
+        {"listing_id": "list-obs-001"},
+        {"listing_id": "list-obs-001", "property_id": "prop-tw-001"},
+    ):
+        enrichment = ok_bridge.reconcile_observation_for_listing(
+            **query_kwargs,
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        assert enrichment is not None
+        assert enrichment.is_evidentiary is True
+        assert enrichment.property_entity is not None
+        intake = ok_bridge.create_evidentiary_intake_payload(
+            enrichment.listing_observation,
+            property_entity=enrichment.property_entity,
+            status_history=enrichment.status_history,
+            tenant_id="tenant-alpha",
+        )
+        assert intake["listing_status"] == "active"
+        assert intake["rent_amount"] == 65000.0
+
+
+def test_round10_conflicting_component_manifest_digest_and_cell_blocked_domains_rejected(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    expansion_principal,
+):
+    """Conflicting component_manifest_refs digests and extra MarketCellCoverage.blocked_domains must fail closed."""
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    complete_cov = {
+        "overall_readiness": "ready",
+        "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+        "domain_freshness": {"RENT": "fresh"},
+        "has_gaps": False,
+        "readiness_reasons": [],
+    }
+    site_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-3000",
+        mean_rent=3000.0,
+        coverage=dict(complete_cov),
+    )
+
+    def _make_site_2500(ctx_sha: str) -> dict[str, Any]:
+        payload = _make_compare_site_payload(
+            sample_site_context_payload,
+            site_id="site-2500",
+            mean_rent=2500.0,
+            coverage=dict(complete_cov),
+        )
+        ref_base = {
+            "component_id": "rent-001",
+            "component_kind": "RENT",
+            "contract_id": "emgi.rent.v1",
+            "source_manifest_id": "source-rent-001",
+            "storage_uri": "file:///synthetic/rent-001",
+            "sha256": "a" * 64,
+        }
+        payload["component_manifest_refs"] = [dict(ref_base)]
+        payload["contexts"][0]["component_manifest_refs"] = [
+            {**ref_base, "sha256": ctx_sha}
+        ]
+        assert _raw_schema_errors("emgi.site-market-context.v1", payload) == []
+        return payload
+
+    # Positive control: identical sha256 across doc and context succeeds and wins compare.
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+    ok_transport.store_document("emgi.site-market-context.v1", "doc-2500", _make_site_2500("a" * 64))
+    ok_facade = MarketDataFacade(transport=ok_transport, enforce_auth=True)
+    ok_svc = MarketIntelligenceService(facade=ok_facade, enforce_auth=True)
+    ok_ev = ok_svc.get_site_evidence(
+        "site-2500", period_grain="MONTHLY", period_key="2026-08", tenant_id="tenant-alpha", principal=expansion_principal
+    )
+    assert ok_ev.component_manifest_refs[0]["sha256"] == "a" * 64
+    ok_cmp = ok_svc.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-3000", "site-2500"],
+            cell_ids=[],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert ok_cmp.best_in_class["rent"] == "site-2500"
+
+    # Negative 1: doc sha256="a"*64 vs context sha256="b"*64 fails closed everywhere.
+    bad_transport = InMemoryDataPlatformTransport()
+    bad_transport.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+    bad_transport.store_document("emgi.site-market-context.v1", "doc-2500", _make_site_2500("b" * 64))
+    bad_client = DataPlatformClient(transport=bad_transport)
+    bad_facade = MarketDataFacade(client=bad_client, enforce_auth=True)
+    bad_svc = MarketIntelligenceService(facade=bad_facade, enforce_auth=True)
+
+    with pytest.raises(DataPlatformValidationError) as c_exc:
+        bad_client.get_site_market_context("site-2500", period_grain="MONTHLY", period_key="2026-08", tenant_id="tenant-alpha")
+    assert "component_manifest_refs.sha256:conflict" in c_exc.value.details["integrity_violations"]
+    with pytest.raises(MarketDataValidationError) as f_exc:
+        bad_facade.get_site_market_context(
+            "site-2500", period_grain="MONTHLY", period_key="2026-08", tenant_id="tenant-alpha", principal=expansion_principal
+        )
+    assert "component_manifest_refs.sha256:conflict" in f_exc.value.details["integrity_violations"]
+    with pytest.raises(MarketIntelligenceValidationError) as ev_exc:
+        bad_svc.get_site_evidence(
+            "site-2500", period_grain="MONTHLY", period_key="2026-08", tenant_id="tenant-alpha", principal=expansion_principal
+        )
+    assert "component_manifest_refs.sha256:conflict" in ev_exc.value.details["integrity_violations"]
+    with pytest.raises(MarketIntelligenceValidationError) as cmp_exc:
+        bad_svc.compare_candidates(
+            CandidateCompareRequest(
+                site_ids=["site-3000", "site-2500"],
+                cell_ids=[],
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            ),
+            principal=expansion_principal,
+        )
+    assert "component_manifest_refs.sha256:conflict" in cmp_exc.value.details["integrity_violations"]
+
+    # Negative 2: MarketCellCoverage forbids blocked_domains (additionalProperties: false); reject pre-decode.
+    cell_ok = copy.deepcopy(sample_cell_profile_payload)
+    cell_ok["cells"][0]["cell_id"] = "cell-2500"
+    cell_ok["cells"][0]["h3_index"] = "8928308280fffff"
+    cell_ok["cells"][0]["rent"]["mean_rent_per_ping"] = 2500.0
+    assert _raw_schema_errors("emgi.market-cell-profile.v1", cell_ok) == []
+
+    cell_ok_transport = InMemoryDataPlatformTransport()
+    cell_ok_transport.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+    cell_ok_transport.store_document("emgi.market-cell-profile.v1", "mcp-ok", cell_ok)
+    cell_ok_svc = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=cell_ok_transport, enforce_auth=True), enforce_auth=True
+    )
+    cell_ok_cmp = cell_ok_svc.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=["site-3000"],
+            cell_ids=["8928308280fffff"],
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=expansion_principal,
+    )
+    assert cell_ok_cmp.best_in_class["rent"] == "cell-2500"
+
+    cell_blocked = copy.deepcopy(cell_ok)
+    cell_blocked["cells"][0]["coverage"]["blocked_domains"] = ["RENT"]
+    assert _raw_schema_errors("emgi.market-cell-profile.v1", cell_blocked) != []
+
+    cell_bad_transport = InMemoryDataPlatformTransport()
+    cell_bad_transport.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+    cell_bad_transport.store_document("emgi.market-cell-profile.v1", "mcp-bad", cell_blocked)
+    cell_bad_client = DataPlatformClient(transport=cell_bad_transport)
+    cell_bad_facade = MarketDataFacade(client=cell_bad_client, enforce_auth=True)
+    cell_bad_svc = MarketIntelligenceService(facade=cell_bad_facade, enforce_auth=True)
+
+    with pytest.raises(DataPlatformValidationError) as cc_exc:
+        cell_bad_client.get_market_cell_profile(
+            "8928308280fffff", period_grain="MONTHLY", period_key="2026-08", tenant_id="tenant-alpha"
+        )
+    assert "coverage.blocked_domains:additional_property" in cc_exc.value.details["integrity_violations"]
+    with pytest.raises(MarketDataValidationError) as fc_exc:
+        cell_bad_facade.get_market_cell_profile(
+            "8928308280fffff",
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+            principal=expansion_principal,
+        )
+    assert "coverage.blocked_domains:additional_property" in fc_exc.value.details["integrity_violations"]
+    with pytest.raises(MarketIntelligenceValidationError) as cmp_cell_exc:
+        cell_bad_svc.compare_candidates(
+            CandidateCompareRequest(
+                site_ids=["site-3000"],
+                cell_ids=["8928308280fffff"],
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            ),
+            principal=expansion_principal,
+        )
+    assert "coverage.blocked_domains:additional_property" in cmp_cell_exc.value.details["integrity_violations"]
+
+
+def test_round10_compare_candidates_rejects_ambiguous_duplicate_cell_ids(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    expansion_principal,
+):
+    """Distinct MarketCellProfiles sharing cell_id across different H3 cells must fail comparison."""
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    site_3000 = _make_compare_site_payload(
+        sample_site_context_payload,
+        site_id="site-3000",
+        mean_rent=3000.0,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+    def _cell_doc(cell_id: str, h3_index: str, rent: float) -> dict[str, Any]:
+        doc = copy.deepcopy(sample_cell_profile_payload)
+        doc["cells"][0]["cell_id"] = cell_id
+        doc["cells"][0]["h3_index"] = h3_index
+        doc["cells"][0]["rent"]["mean_rent_per_ping"] = rent
+        assert _raw_schema_errors("emgi.market-cell-profile.v1", doc) == []
+        return doc
+
+    doc_a = _cell_doc("other-001", "8928308280fffff", 2500.0)
+    doc_b_dup = _cell_doc("other-001", "8928308280bffff", 4000.0)
+
+    t = InMemoryDataPlatformTransport()
+    t.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+    t.store_document("emgi.market-cell-profile.v1", "mcp-a", doc_a)
+    t.store_document("emgi.market-cell-profile.v1", "mcp-b", doc_b_dup)
+    svc = MarketIntelligenceService(facade=MarketDataFacade(transport=t, enforce_auth=True), enforce_auth=True)
+
+    for ordered_h3 in (
+        ["8928308280fffff", "8928308280bffff"],
+        ["8928308280bffff", "8928308280fffff"],
+    ):
+        with pytest.raises(MarketIntelligenceValidationError) as exc:
+            svc.compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=["site-3000"],
+                    cell_ids=ordered_h3,
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+        assert "candidates:ambiguous_target" in exc.value.details["integrity_violations"]
+
+    # Positive control: distinct cell_ids produce order-independent results.
+    doc_b_ok = _cell_doc("other-002", "8928308280bffff", 4000.0)
+    ok_t = InMemoryDataPlatformTransport()
+    ok_t.store_document("emgi.site-market-context.v1", "doc-3000", site_3000)
+    ok_t.store_document("emgi.market-cell-profile.v1", "mcp-a", doc_a)
+    ok_t.store_document("emgi.market-cell-profile.v1", "mcp-b", doc_b_ok)
+    ok_svc = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=ok_t, enforce_auth=True), enforce_auth=True
+    )
+    for ordered_h3 in (
+        ["8928308280fffff", "8928308280bffff"],
+        ["8928308280bffff", "8928308280fffff"],
+    ):
+        res = ok_svc.compare_candidates(
+            CandidateCompareRequest(
+                site_ids=["site-3000"],
+                cell_ids=ordered_h3,
+                period_grain="MONTHLY",
+                period_key="2026-08",
+                tenant_id="tenant-alpha",
+            ),
+            principal=expansion_principal,
+        )
+        assert res.best_in_class["rent"] == "other-001"
+        assert res.domain_comparisons["rent"].values_by_candidate == {
+            "site-3000": 3000.0,
+            "other-001": 2500.0,
+            "other-002": 4000.0,
+        }
