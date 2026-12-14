@@ -547,6 +547,7 @@ def sample_data_gap_payload() -> dict[str, Any]:
         "surface_id": "cov-surface-001",
         "gaps": [
             {
+                "contract_version": "emgi.data-gap.v1",
                 "blocking": False,
                 "dataset_id": "ds-rent-1",
                 "detail": "Sample count below statistical threshold in sub-district",
@@ -2023,7 +2024,10 @@ def test_malformed_upstream_document_never_returns_unvalidated_payload(
     if response.status_code == 422:
         detail = response.json()["detail"]
         assert detail["code"] == "market_intelligence_validation_error"
-        assert detail["details"] == {"contract_id": contract_id}
+        expected_details = {"contract_id": contract_id}
+        if contract_id == "emgi.data-gap.v1":
+            expected_details["version_envelope_violations"] = ["gaps:type"]
+        assert detail["details"] == expected_details
         assert TENANT_BETA not in response.text
 
 
@@ -2327,9 +2331,14 @@ def test_coverage_surface_blocker_tenant_version_target_and_cell_cutoff_enforced
     assert resp.json()["surface_id"] == "cov-surface-001"
 
 
-@pytest.mark.parametrize("entry", ["document", "records"])
 @pytest.mark.parametrize(
-    "invalid", ["root_version", "gap_version", "missing_root", "missing_gap", "malformed", None]
+    "entry,invalid",
+    [
+        (entry, invalid)
+        for entry in ("document", "records")
+        for invalid in ("root_version", "gap_version", "missing_root", "missing_gap", "malformed", None)
+        if entry == "document" or invalid not in ("root_version", "missing_root")
+    ],
 )
 def test_round6_data_gap_version_envelopes(
     test_setup, sample_data_gap_payload, monkeypatch, entry, invalid
@@ -2353,11 +2362,15 @@ def test_round6_data_gap_version_envelopes(
         gap.pop("dataset_id")
 
     if entry == "records":
-        if invalid in ("root_version", "missing_root"):
-            pytest.skip("record has a DataGap envelope, not a document root")
         # Force the existing records entry; do not let in-memory fetch return a record.
         monkeypatch.setattr(transport, "fetch_document", lambda *args, **kwargs: None)
         record = {**gap, "tenant_id": TENANT_ALPHA}
+        if invalid:
+            valid_record = {
+                **record, "contract_version": "emgi.data-gap.v1", "dataset_id": "ds-rent-1",
+                "gap_id": "gap-valid-before-invalid",
+            }
+            transport.store_record("emgi.data-gap.v1", valid_record)
         transport.store_record("emgi.data-gap.v1", record)
     else:
         transport.store_document("emgi.data-gap.v1", "gap-doc-001", payload)
@@ -2368,7 +2381,12 @@ def test_round6_data_gap_version_envelopes(
         )
         assert response.status_code == (422 if invalid else 200), response.text
         if invalid:
-            assert response.json()["detail"]["code"] == "market_intelligence_validation_error"
+            detail = response.json()["detail"]
+            assert detail["code"] == "market_intelligence_validation_error"
+            if invalid != "malformed":
+                field = "gaps.contract_version" if entry == "document" and "gap" in invalid else "contract_version"
+                keyword = "required" if invalid.startswith("missing") else "enum"
+                assert f"{field}:{keyword}" in detail["details"]["version_envelope_violations"]
             assert "emgi.data-gap.v2" not in response.text
         else:
             data = response.json()
@@ -2382,32 +2400,85 @@ def test_round6_data_gap_version_envelopes(
             assert foreign.json()["count"] == 0
 
 
-@pytest.mark.parametrize("invalid", ["reason", "cell_reason", "blocker", "surface_id"])
+@pytest.mark.parametrize("invalid", ["reason", "cell_reason", "blocker", "surface_id", "blocked", None])
 def test_round6_coverage_ready_conflicts_are_structured_errors(
     test_setup, sample_data_gap_payload, invalid
 ):
     client, _, transport = test_setup
     surface = transport.fetch_document("emgi.coverage-surface.v1", document_id="cov-surface-001")
     assert surface is not None
+    surface.pop("coverage_percentage", None)
+    surface.pop("overall_state", None)
+    surface.update(store_timezone="Asia/Taipei", spatial_grain="h3_cell", temporal_grain="month")
+    surface["readiness_reasons"] = [
+        {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
+    ]
     blocker = dict(sample_data_gap_payload["gaps"][0])
-    blocker.update(contract_version="emgi.data-gap.v1", blocking=True, surface_id=surface["surface_id"])
+    blocker.update(
+        contract_version="emgi.data-gap.v1", blocking=True, surface_id=surface["surface_id"],
+        gap_kind="partial", reason_code="partial_partition_coverage", remediation="manual_review",
+    )
     if invalid == "reason":
-        surface["readiness_reasons"][0]["severity"] = "blocking"
+        surface["readiness_reasons"] = [
+            {"code": "source_error", "severity": "blocking", "detail": "unavailable"}
+        ]
     elif invalid == "cell_reason":
         surface["cells"][0]["reasons"] = [
             {"code": "source_error", "severity": "blocking", "detail": "unavailable"}
         ]
-    else:
+    elif invalid is not None:
         if invalid == "surface_id":
             blocker["surface_id"] = 7
             blocker["blocking"] = False
+        elif invalid == "blocked":
+            surface["readiness"] = "blocked"
+            surface["readiness_reasons"][0]["severity"] = "blocking"
         surface["blockers"] = [blocker]
     response = client.get(
         "/api/v1/market-intelligence/coverage",
         params={"surface_id": "cov-surface-001"}, headers=HEADERS_EXPANSION_ALPHA,
     )
-    assert response.status_code == 422, response.text
-    assert response.json()["detail"]["code"] == "market_intelligence_validation_error"
+    if invalid in (None, "blocked"):
+        assert response.status_code == 200, response.text
+        assert response.json()["readiness"] == ("blocked" if invalid else "ready")
+        if invalid == "blocked":
+            assert response.json()["blockers"][0]["blocking"] is True
+    else:
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]
+        assert detail["code"] == "market_intelligence_validation_error"
+        assert detail["details"]["integrity_violations"]
+
+
+@pytest.mark.parametrize("entry", ["document", "records"])
+@pytest.mark.parametrize("owner", ["conflicting", "missing", "foreign"])
+def test_round6_data_gap_scope_precedes_decode(test_setup, monkeypatch, entry, owner):
+    client, _, transport = test_setup
+    payload = transport.fetch_document("emgi.data-gap.v1", document_id="gap-doc-001")
+    assert payload is not None
+    if entry == "records":
+        payload = {**payload["gaps"][0], "tenant_id": TENANT_ALPHA}
+        monkeypatch.setattr(transport, "fetch_document", lambda *args, **kwargs: None)
+        transport.store_record("emgi.data-gap.v1", payload)
+    if owner == "conflicting":
+        payload["metadata"] = {"tenant_id": TENANT_BETA}
+    elif owner == "missing":
+        payload.pop("tenant_id")
+    else:
+        payload["tenant_id"] = TENANT_BETA
+    # A foreign/unscoped wrong-version payload must not leak validation details.
+    payload["contract_version"] = "emgi.data-gap.private-marker"
+    response = client.get(
+        "/api/v1/market-intelligence/data-gaps", headers=HEADERS_EXPANSION_ALPHA
+    )
+    if owner == "conflicting":
+        assert response.status_code == 403, response.text
+        assert response.json()["detail"]["code"] == "cross_tenant_access_denied"
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json()["count"] == 0
+    assert TENANT_BETA not in response.text
+    assert "private-marker" not in response.text
 
 
 def test_compare_excludes_whitespace_padded_stale_domain_from_ranking_while_preserving_display(

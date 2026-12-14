@@ -4430,8 +4430,11 @@ def test_listing_ambiguous_target_explicit_criteria_inner_identity_and_required_
     "field,value",
     [
         ("days_on_market", None), ("days_on_market", True), ("days_on_market", "13"),
+        ("days_on_market", "missing"), ("days_on_market", -1),
+        ("days_on_market", float("nan")), ("days_on_market", float("inf")),
         ("listing_obs_id", []), ("listing_obs_id", {}), ("listing_obs_id", 7),
-        ("property_id", []), ("property_id", {}), ("property_id", 7),
+        ("listing_obs_id", None),
+        ("property_id", []), ("property_id", {}), ("property_id", 7), ("property_id", None),
         ("days_on_market", 0),
     ],
 )
@@ -4447,6 +4450,8 @@ def test_round6_listing_history_types_fail_before_evidence(
         "first_seen_at": "2026-08-01T00:00:00Z", "last_seen_at": "2026-08-14T00:00:00Z",
     }
     history[field] = value
+    if value == "missing":
+        history.pop(field)
     payload["status_histories"] = [history]
     transport = InMemoryDataPlatformTransport()
     transport.store_document("emgi.property-observation.v1", "prop-round6", payload)
@@ -4454,13 +4459,18 @@ def test_round6_listing_history_types_fail_before_evidence(
     client = DataPlatformClient(transport=transport)
     facade = MarketDataFacade(client=client, auth_engine=engine, enforce_auth=True)
     bridge = AssistedListingPlatformBridge(facade=facade)
-    read_client = lambda: client.get_listing_observation("list-obs-001", tenant_id="tenant-alpha")
-    read_facade = lambda: facade.get_listing_observation(
-        "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
-    )
-    read_bridge = lambda: bridge.reconcile_observation_for_listing(
-        listing_id="list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
-    )
+    def read_client():
+        return client.get_listing_observation("list-obs-001", tenant_id="tenant-alpha")
+
+    def read_facade():
+        return facade.get_listing_observation(
+            "list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
+
+    def read_bridge():
+        return bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+        )
     if field == "days_on_market" and value == 0:
         assert read_client() is not None
         assert read_facade() is not None
@@ -4468,7 +4478,11 @@ def test_round6_listing_history_types_fail_before_evidence(
     else:
         with pytest.raises(DataPlatformValidationError) as exc:
             read_client()
-        assert any(v.startswith(f"status_histories.{field}:") for v in exc.value.details["integrity_violations"])
+        if value != "missing":
+            assert any(
+                v.startswith(f"status_histories.{field}:")
+                for v in exc.value.details["integrity_violations"]
+            )
         with pytest.raises(MarketDataValidationError):
             read_facade()
         with pytest.raises(MarketDataValidationError):
