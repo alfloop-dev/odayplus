@@ -8485,6 +8485,12 @@ class TaskEventPersistenceTests(unittest.TestCase):
     OTHER_ID = "ODP-EVENT-002"
 
     def setUp(self) -> None:
+        # Pi is not in config.example.json. Register this fixture's owner
+        # explicitly, replacing (and later restoring) any worker extra roster.
+        # Keep native actor/owner/reviewer validation enabled for every command.
+        patch = mock.patch.dict(os.environ, {"AI_STATUS_EXTRA_AGENTS": "Pi"})
+        patch.start()
+        self.addCleanup(patch.stop)
         temp = tempfile.TemporaryDirectory(prefix="ai-status-task-events-")
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
