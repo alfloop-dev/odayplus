@@ -2940,3 +2940,310 @@ def test_mixed_population_receipt_precision_and_threshold_verification(monkeypat
     assert forged_verif.is_valid is False
     assert forged_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
     assert any("is_gate2_passed mismatch" in err for err in forged_verif.errors)
+
+
+def _forge_active_governed_receipt(
+    receipt: dict[str, Any],
+    model_card: ModelCard | dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    forged_receipt = copy.deepcopy(receipt)
+    forged_mc = copy.deepcopy(model_card.to_dict() if hasattr(model_card, "to_dict") else model_card)
+    summary = forged_receipt["benchmark_summary"]
+    handback = forged_receipt["handback"]
+
+    forged_receipt["gate_status"] = "PASSED"
+    forged_receipt["is_governed_disabled"] = False
+    summary["is_gate2_passed"] = True
+    summary["status"] = "ACTIVE"
+    summary["reason_code"] = "GATE2_CRITERIA_MET"
+    handback["handback_required"] = False
+    handback["governed_disabled"] = False
+    handback["reason_code"] = "GATE2_CRITERIA_MET"
+    handback["reasons"] = []
+    handback["handback_action"] = "SiteScore opening outcome M6/M12 coverage calibration benchmark passed Gate 2."
+    summary["handback_payload"] = copy.deepcopy(handback)
+
+    forged_mc["release_status"] = "DEV"
+    hb_hash = compute_handback_sha256(handback)
+    mc_hash = compute_model_card_sha256(forged_mc)
+    forged_receipt["artifact_hashes"]["handback_hash"] = hb_hash
+    forged_receipt["artifact_hashes"]["model_card_hash"] = mc_hash
+    forged_receipt["integrity"]["handback_hash"] = hb_hash
+    forged_receipt["integrity"]["model_card_hash"] = mc_hash
+    forged_receipt["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(forged_receipt)
+    return forged_receipt, forged_mc
+
+
+def test_horizon_prediction_coverage_and_mae_align_across_evaluator_handback_and_verifier(monkeypatch):
+    from tests.models.test_sitescore_prediction_source import _generate_valid_prediction_records
+
+    observed_dt = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    observed_at = observed_dt.isoformat().replace("+00:00", "Z")
+    _freeze_verifier_clock(monkeypatch, observed_dt)
+    immature_open_date = (observed_dt.date() - timedelta(days=120)).isoformat()
+
+    snap = "sitescore-snapshot-2026-07-31-v1"
+    ver = "candidate-site-view-v2"
+    lin = "sitescore-artifact-sha256-v1"
+
+    def _make_records(count: int = 200, *, with_immature_first: bool = True) -> list[dict[str, Any]]:
+        recs = _generate_valid_prediction_records(
+            count,
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            include_outcomes=True,
+        )
+        if with_immature_first:
+            recs[0]["store_age_days"] = 120
+            recs[0]["opened_on"] = immature_open_date
+            recs[0]["prediction_as_of"] = immature_open_date
+        return recs
+
+    def _run_governed(recs: list[dict[str, Any]]):
+        pred_receipt = build_sitescore_prediction_source_receipt(
+            recs,
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            observed_at=observed_at,
+        )
+        res = evaluate_sitescore_opening_outcome_benchmark(
+            recs,
+            prediction_receipt=pred_receipt,
+            provenance="authenticated_governed_records",
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            observed_at=observed_at,
+        )
+        mc = build_sitescore_opening_outcome_model_card(res, version=ver)
+        receipt = build_sitescore_gate2_receipt(
+            res,
+            inventory_version=ver,
+            model_card=mc,
+            prediction_receipt=pred_receipt,
+        )
+        verif = verify_sitescore_gate2_receipt(
+            receipt,
+            model_card_artifact=mc,
+            dataset_manifest=recs,
+        )
+        return res, mc, receipt, verif
+
+    # Control group: excluding record 0 leaves 199 mature M6/M12 labels, all predictions retained -> ACTIVE / PASSED
+    ctrl_recs = _make_records(200)
+    ctrl_res, ctrl_mc, ctrl_receipt, ctrl_verif = _run_governed(ctrl_recs)
+    assert (ctrl_res.mature_label_count, ctrl_res.m6_mature_count, ctrl_res.m12_mature_count) == (200, 199, 199)
+    assert ctrl_res.is_gate2_passed is True
+    assert ctrl_res.status == "ACTIVE"
+    assert ctrl_res.reason_code == "GATE2_CRITERIA_MET"
+    assert ctrl_receipt["gate_status"] == "PASSED"
+    assert ctrl_receipt["is_governed_disabled"] is False
+    assert ctrl_verif.is_valid is True, ctrl_verif.errors
+    assert ctrl_verif.reason_code == "RECEIPT_VALIDATED"
+
+    for horizon in ("m6", "m12"):
+        h_label = horizon.upper()
+        pred_key = f"predicted_{horizon}_revenue"
+        real_key = f"realized_{horizon}_net_revenue"
+
+        # Case 1a: Keep horizon predictions only on first 140 of 200; excluding record 0 yields 139/199 < 70%
+        cov_recs = _make_records(200)
+        for idx in range(140, 200):
+            cov_recs[idx].pop(pred_key, None)
+        cov_res, cov_mc, cov_receipt, cov_verif = _run_governed(cov_recs)
+        assert cov_res.calibration_summary[f"{horizon}_matched_prediction_count"] == 139
+        assert cov_res.is_prediction_coverage_passed is False
+        assert cov_res.is_gate2_passed is False
+        assert cov_res.status == "GOVERNED_DISABLED"
+        assert cov_res.reason_code == "PREDICTION_EVIDENCE_MISSING"
+        assert cov_receipt["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+        assert cov_res.handback_payload["reasons"] == [
+            f"{h_label} prediction coverage (69.8%) is below threshold (70.0%)"
+        ]
+        assert cov_verif.is_valid is True, cov_verif.errors
+        assert cov_verif.reason_code == "RECEIPT_VALIDATED"
+
+        # Case 1b: Horizon realized=10000, record 0 pred=10000, others pred=12510 -> normalized MAE 0.251 > 0.25
+        mae_hi_recs = _make_records(200)
+        for idx, rec in enumerate(mae_hi_recs):
+            rec[real_key] = 10000.0
+            rec[pred_key] = 10000.0 if idx == 0 else 12510.0
+        mae_hi_res, mae_hi_mc, mae_hi_receipt, mae_hi_verif = _run_governed(mae_hi_recs)
+        assert mae_hi_res.calibration_summary[f"{horizon}_normalized_mae"] == 0.251
+        assert mae_hi_res.is_mae_passed is False
+        assert mae_hi_res.is_gate2_passed is False
+        assert mae_hi_res.status == "GOVERNED_DISABLED"
+        assert mae_hi_res.reason_code == "NORMALIZED_MAE_EXCEEDED"
+        assert mae_hi_res.handback_payload["reasons"] == [
+            f"{h_label} normalized MAE (0.251) exceeds maximum threshold (0.250)"
+        ]
+        assert mae_hi_verif.is_valid is True, mae_hi_verif.errors
+        assert mae_hi_verif.reason_code == "RECEIPT_VALIDATED"
+
+        # Case 2: Horizon realized=10000, preds 12800, 12501, rest 12500 -> unrounded 497501/1990000 > 0.25 (rounds to 0.25)
+        mae_edge_recs = _make_records(200)
+        for idx, rec in enumerate(mae_edge_recs):
+            rec[real_key] = 10000.0
+            if idx == 0:
+                rec[pred_key] = 12800.0
+            elif idx == 1:
+                rec[pred_key] = 12501.0
+            else:
+                rec[pred_key] = 12500.0
+        mae_edge_res, mae_edge_mc, mae_edge_receipt, mae_edge_verif = _run_governed(mae_edge_recs)
+        assert mae_edge_res.calibration_summary[f"{horizon}_normalized_mae"] == 0.25
+        assert math.isclose(getattr(mae_edge_res, f"{horizon}_normalized_mae"), 497501 / 1990000, rel_tol=0.0, abs_tol=1e-12)
+        assert getattr(mae_edge_res, f"{horizon}_normalized_mae") > 0.25
+        assert mae_edge_res.is_mae_passed is False
+        assert mae_edge_res.is_gate2_passed is False
+        assert mae_edge_res.status == "GOVERNED_DISABLED"
+        assert mae_edge_res.reason_code == "NORMALIZED_MAE_EXCEEDED"
+        assert mae_edge_receipt["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+        assert mae_edge_res.handback_payload["reasons"] == [
+            f"{h_label} normalized MAE (0.250) exceeds maximum threshold (0.250)"
+        ]
+        assert mae_edge_verif.is_valid is True, mae_edge_verif.errors
+        assert mae_edge_verif.reason_code == "RECEIPT_VALIDATED"
+
+        forged_mae_receipt, forged_mae_mc = _forge_active_governed_receipt(mae_edge_receipt, mae_edge_mc)
+        forged_mae_verif = verify_sitescore_gate2_receipt(
+            forged_mae_receipt,
+            model_card_artifact=forged_mae_mc,
+            dataset_manifest=mae_edge_recs,
+        )
+        assert forged_mae_verif.is_valid is False
+        assert forged_mae_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+        assert any("is_gate2_passed mismatch" in err for err in forged_mae_verif.errors)
+
+        # Case 3: Horizon prediction coverage rounds to 0.70 from below (1402/2003 = 0.699950... < 0.70)
+        cov_edge_recs = _make_records(2004)
+        for idx in range(1403, 2004):
+            cov_edge_recs[idx].pop(pred_key, None)
+        cov_edge_res, cov_edge_mc, cov_edge_receipt, cov_edge_verif = _run_governed(cov_edge_recs)
+        assert cov_edge_res.calibration_summary[f"{horizon}_matched_prediction_count"] == 1402
+        assert cov_edge_res.calibration_summary[f"{horizon}_prediction_coverage_ratio"] == 0.7
+        assert getattr(cov_edge_res, f"{horizon}_prediction_coverage_ratio") == 1402 / 2003
+        assert cov_edge_res.is_prediction_coverage_passed is False
+        assert cov_edge_res.is_gate2_passed is False
+        assert cov_edge_res.reason_code == "PREDICTION_EVIDENCE_MISSING"
+        assert cov_edge_res.handback_payload["reasons"] == [
+            f"{h_label} prediction coverage (70.0%) is below threshold (70.0%)"
+        ]
+        assert cov_edge_verif.is_valid is True, cov_edge_verif.errors
+        assert cov_edge_verif.reason_code == "RECEIPT_VALIDATED"
+
+        forged_cov_receipt, forged_cov_mc = _forge_active_governed_receipt(cov_edge_receipt, cov_edge_mc)
+        forged_cov_verif = verify_sitescore_gate2_receipt(
+            forged_cov_receipt,
+            model_card_artifact=forged_cov_mc,
+            dataset_manifest=cov_edge_recs,
+        )
+        assert forged_cov_verif.is_valid is False
+        assert forged_cov_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+        assert any("is_gate2_passed mismatch" in err for err in forged_cov_verif.errors)
+
+        # No-manifest verifier path derives exact horizon prediction coverage from m6/m12_matched_prediction_count
+        no_manifest_res = SiteScoreOpeningOutcomeBenchmarkResult(
+            observed_count=2003,
+            eligible_count=2003,
+            mature_label_count=2003,
+            m6_coverage_ratio=1.0,
+            m12_coverage_ratio=1.0,
+            normalized_mae=0.1,
+            p80_coverage=1.0,
+            prediction_coverage_ratio=1.0,
+            interval_bounds_coverage_ratio=1.0,
+            matched_prediction_count=2003,
+            m6_mature_count=2003,
+            m12_mature_count=2003,
+            interval_bounds_count=2003,
+            in_p80_count=2003,
+            matched_mean_y=100.0,
+            unmatched_mean_y=0.0,
+            realized_revenue_sum=200_300.0,
+            mean_realized_revenue=100.0,
+            mature_population_digest="UNAVAILABLE",
+            population_aggregate_digest="UNAVAILABLE",
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            provenance="authenticated_governed_records",
+            prediction_source_verified=True,
+            prediction_receipt_hash="a" * 64,
+            segment_metrics=(
+                {
+                    "segment_name": "target_format_code",
+                    "segment_value": "CONVENIENCE_STANDARD",
+                    "record_count": 2003,
+                    "metrics": {
+                        "mae": 10.0,
+                        "m6_coverage": 1.0,
+                        "m12_coverage": 1.0,
+                        "prediction_coverage": 1.0,
+                    },
+                },
+            ),
+            calibration_summary={
+                "measured_90d_mae": 10.0,
+                "matched_prediction_count": 2003,
+                "matched_mean_realized_revenue": 100.0,
+                "unmatched_mean_realized_revenue": 0.0,
+                "prediction_coverage_ratio": 1.0,
+                "interval_bounds_coverage_ratio": 1.0,
+                "p80_coverage_ratio": 1.0,
+                "mean_realized_revenue": 100.0,
+                "m6_matched_prediction_count": 1402 if horizon == "m6" else 2003,
+                "m12_matched_prediction_count": 1402 if horizon == "m12" else 2003,
+                "m6_prediction_coverage_ratio": 0.7 if horizon == "m6" else 1.0,
+                "m12_prediction_coverage_ratio": 0.7 if horizon == "m12" else 1.0,
+                "m6_normalized_mae": 0.1,
+                "m12_normalized_mae": 0.1,
+            },
+            observed_at=observed_at,
+        )
+        assert no_manifest_res.is_prediction_coverage_passed is False
+        assert no_manifest_res.reason_code == "PREDICTION_EVIDENCE_MISSING"
+        no_manifest_mc = build_sitescore_opening_outcome_model_card(no_manifest_res, version=ver)
+        no_manifest_receipt = build_sitescore_gate2_receipt(
+            no_manifest_res,
+            inventory_version=ver,
+            model_card=no_manifest_mc,
+        )
+        no_manifest_verif = verify_sitescore_gate2_receipt(
+            no_manifest_receipt,
+            model_card_artifact=no_manifest_mc,
+        )
+        assert no_manifest_verif.is_valid is True, no_manifest_verif.errors
+        assert no_manifest_verif.reason_code == "RECEIPT_VALIDATED"
+
+        forged_no_manifest_receipt, forged_no_manifest_mc = _forge_active_governed_receipt(
+            no_manifest_receipt,
+            no_manifest_mc,
+        )
+        forged_no_manifest_verif = verify_sitescore_gate2_receipt(
+            forged_no_manifest_receipt,
+            model_card_artifact=forged_no_manifest_mc,
+        )
+        assert forged_no_manifest_verif.is_valid is False
+        assert forged_no_manifest_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+        assert any("is_gate2_passed mismatch" in err for err in forged_no_manifest_verif.errors)
+
+        # Case 4: Exact passing boundaries (140/200 == 0.70 coverage and 0.25 normalized MAE) pass Gate 2
+        pass_edge_recs = _make_records(200, with_immature_first=False)
+        for idx, rec in enumerate(pass_edge_recs):
+            rec[real_key] = 10000.0
+            if idx < 140:
+                rec[pred_key] = 12500.0
+            else:
+                rec.pop(pred_key, None)
+        pass_edge_res, _, pass_edge_receipt, pass_edge_verif = _run_governed(pass_edge_recs)
+        assert pass_edge_res.calibration_summary[f"{horizon}_prediction_coverage_ratio"] == 0.7
+        assert pass_edge_res.calibration_summary[f"{horizon}_normalized_mae"] == 0.25
+        assert pass_edge_res.is_gate2_passed is True
+        assert pass_edge_res.status == "ACTIVE"
+        assert pass_edge_res.reason_code == "GATE2_CRITERIA_MET"
+        assert pass_edge_receipt["gate_status"] == "PASSED"
+        assert pass_edge_verif.is_valid is True, pass_edge_verif.errors
+        assert pass_edge_verif.reason_code == "RECEIPT_VALIDATED"
