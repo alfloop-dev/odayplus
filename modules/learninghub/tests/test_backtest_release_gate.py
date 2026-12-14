@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from models.shared_ml import (
@@ -13,6 +16,7 @@ from models.shared_ml import (
     ModelAlias,
     ModelCardApproval,
     ValidationStatus,
+    run_rolling_backtest,
 )
 from modules.learninghub import (
     InMemoryLearningHubRepository,
@@ -1861,6 +1865,333 @@ def test_post_registration_horizon_mutation_is_isolated_consistently_across_back
         )
         assert full_decision.backtest_receipt_id == registered.receipt_id
         assert repo.get_alias(candidate.model_name, ModelAlias.PRODUCTION).version == candidate.version
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize(
+    "raw_pred",
+    [np.float32("nan"), np.float32("inf"), np.float32("-inf")],
+    ids=["float32-nan", "float32-inf", "float32-neg-inf"],
+)
+def test_rolling_backtest_non_finite_float32_horizon_metrics_record_failed_audit_and_block_release(
+    tmp_path, monkeypatch, durable, entry, raw_pred
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        previous = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert previous is not None and previous.passed
+
+        horizon_metrics = run_rolling_backtest(
+            lambda history, n: [raw_pred] * n,
+            [1.0] * 9,
+            [4],
+            5,
+        )
+        assert isinstance(horizon_metrics[4]["mape"], np.float32)
+        assert isinstance(horizon_metrics[4]["mae"], np.float32)
+
+        _wrap_strict_json_audit(monkeypatch, audit_log)
+        failed = _submit_backtest_via_entry(
+            service,
+            entry=entry,
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            horizon_metrics=horizon_metrics,
+            receipt_id="backtest-rolling-float32-non-finite",
+        )
+        assert failed.status is ValidationStatus.FAILED
+        assert not failed.passed
+        assert failed.receipt_id != previous.receipt_id
+
+        failed_rule_names = {rule.rule_name for rule in failed.failed_rules}
+        assert {
+            "backtest:horizon:4:mape",
+            "backtest:horizon:4:rmse",
+            "backtest:horizon:4:mae",
+        } <= failed_rule_names
+        for rule in failed.failed_rules:
+            if rule.rule_name.startswith("backtest:horizon:4:"):
+                assert "finite numeric value" in rule.message
+
+        # Preserve original evidence on the receipt object.
+        assert isinstance(failed.horizon_metrics[4]["mape"], np.float32)
+        assert isinstance(failed.horizon_metrics[4]["mae"], np.float32)
+        assert not math.isfinite(float(failed.horizon_metrics[4]["mape"]))
+
+        payload = failed.to_dict()
+        assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+        assert payload["horizon_metrics"] == {"4": {"mape": None, "rmse": None, "mae": None}}
+
+        events = audit_log.list_events(correlation_id=failed.receipt_id)
+        assert len(events) == 1
+        assert events[0].event_id == failed.audit_event_id
+        assert events[0].outcome == "failed"
+        assert (
+            json.loads(json.dumps(events[0].metadata, allow_nan=False))["horizon_metrics"]
+            == {"4": {"mape": None, "rmse": None, "mae": None}}
+        )
+
+        stored = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert stored is not None
+        assert stored.receipt_id == failed.receipt_id
+        assert stored.status is ValidationStatus.FAILED
+        assert stored.failed_rules == failed.failed_rules
+        assert stored.audit_event_id == failed.audit_event_id
+        assert stored.to_dict()["horizon_metrics"] == {"4": {"mape": None, "rmse": None, "mae": None}}
+        assert repo.get_backtest_receipt_by_id(previous.receipt_id).passed
+
+        for release_type, alias in (
+            (ReleaseType.FULL, ModelAlias.PRODUCTION),
+            (ReleaseType.CANARY, ModelAlias.CANARY),
+        ):
+            with pytest.raises(LearningHubError, match="backtest gate failed.*finite numeric value"):
+                _request_release(
+                    service,
+                    model_name=candidate.model_name,
+                    version=candidate.version,
+                    release_type=release_type,
+                    reason="reject float32 non-finite rolling backtest",
+                    approval_id=f"approval-rolling-f32-{release_type.value}",
+                    rollback_target=candidate.version,
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+            assert repo.get_alias(candidate.model_name, alias) is None
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+def test_rolling_backtest_finite_and_zero_numpy_and_decimal_numeric_types_preserve_evidence_and_strict_json(
+    tmp_path, monkeypatch, durable, entry
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        v1 = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        _wrap_strict_json_audit(monkeypatch, audit_log)
+
+        # Case A: Finite zero np.float32 values pass, preserve raw type, and serialize to 0.0.
+        zero_horizons = run_rolling_backtest(
+            lambda history, n: [np.float32(1.0)] * n,
+            [1.0] * 9,
+            [4],
+            5,
+        )
+        assert isinstance(zero_horizons[4]["mae"], np.float32)
+
+        zero_receipt = _submit_backtest_via_entry(
+            service,
+            entry=entry,
+            model_name=v1.model_name,
+            model_version=v1.version,
+            dataset_snapshot_id=v1.dataset_snapshot_id,
+            code_version=v1.git_sha,
+            decision_policy=policy,
+            horizon_metrics=zero_horizons,
+            receipt_id="backtest-rolling-float32-zero",
+        )
+        assert zero_receipt.status is ValidationStatus.PASSED
+        assert zero_receipt.passed
+        assert zero_receipt.failed_rules == ()
+        assert isinstance(zero_receipt.horizon_metrics[4]["mae"], np.float32)
+        assert float(zero_receipt.horizon_metrics[4]["mae"]) == 0.0
+
+        zero_payload = zero_receipt.to_dict()
+        assert json.loads(json.dumps(zero_payload, allow_nan=False)) == zero_payload
+        assert zero_payload["horizon_metrics"] == {"4": {"mape": 0.0, "rmse": 0.0, "mae": 0.0}}
+        for metric_val in zero_payload["horizon_metrics"]["4"].values():
+            assert type(metric_val) is float
+
+        zero_events = audit_log.list_events(correlation_id=zero_receipt.receipt_id)
+        assert len(zero_events) == 1
+        assert zero_events[0].outcome == "passed"
+        assert zero_events[0].metadata["horizon_metrics"] == {
+            "4": {"mape": 0.0, "rmse": 0.0, "mae": 0.0}
+        }
+
+        stored_zero = repo.get_backtest_receipt(v1.model_name, v1.version)
+        assert stored_zero is not None
+        assert stored_zero.receipt_id == zero_receipt.receipt_id
+        assert stored_zero.passed
+        assert stored_zero.to_dict()["horizon_metrics"] == {
+            "4": {"mape": 0.0, "rmse": 0.0, "mae": 0.0}
+        }
+
+        canary_decision = _request_release(
+            service,
+            model_name=v1.model_name,
+            version=v1.version,
+            release_type=ReleaseType.CANARY,
+            reason="promote canary with float32 zero horizon metrics",
+            approval_id="approval-rolling-f32-zero-canary",
+            rollback_target=v1.version,
+            monitoring_window="24h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+        )
+        assert canary_decision.backtest_receipt_id == zero_receipt.receipt_id
+        assert repo.get_alias(v1.model_name, ModelAlias.CANARY).version == v1.version
+
+        full_decision = _request_release(
+            service,
+            model_name=v1.model_name,
+            version=v1.version,
+            release_type=ReleaseType.FULL,
+            reason="promote full with float32 zero horizon metrics",
+            approval_id="approval-rolling-f32-zero-full",
+            rollback_target=v1.version,
+            monitoring_window="48h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+        )
+        assert full_decision.backtest_receipt_id == zero_receipt.receipt_id
+        assert repo.get_alias(v1.model_name, ModelAlias.PRODUCTION).version == v1.version
+
+        # Case B: Finite non-zero np.float32, Decimal, np.int64, and np.bool_ preserve evidence and strict JSON.
+        v2 = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        finite_horizons = run_rolling_backtest(
+            lambda history, n: [np.float32(1.25)] * n,
+            [1.0] * 9,
+            [np.int64(4)],
+            5,
+        )
+        combined_horizons = {
+            **finite_horizons,
+            8: {
+                "mae": Decimal("0.25"),
+                "zero": Decimal("0.0"),
+                "count": np.int64(5),
+            },
+        }
+        if entry == "evaluate_backtest":
+            finite_receipt = service.evaluate_backtest(
+                model_name=v2.model_name,
+                model_version=v2.version,
+                dataset_snapshot_id=v2.dataset_snapshot_id,
+                code_version=v2.git_sha,
+                metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+                baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+                decision_policy=policy,
+                horizon_metrics=combined_horizons,
+                calibration_summary={"ok": np.bool_(True), "bins": np.int32(10)},
+                receipt_id="backtest-rolling-mixed-finite",
+            )
+        else:
+            finite_receipt = service.register_backtest_receipt(
+                BacktestReceipt(
+                    receipt_id="backtest-rolling-mixed-finite",
+                    model_name=v2.model_name,
+                    model_version=v2.version,
+                    dataset_snapshot_id=v2.dataset_snapshot_id,
+                    code_version=v2.git_sha,
+                    decision_policy_version_id=policy.policy_version_id,
+                    status=ValidationStatus.PASSED,
+                    metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+                    baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+                    horizon_metrics=combined_horizons,
+                    calibration_summary={"ok": np.bool_(True), "bins": np.int32(10)},
+                )
+            )
+        assert finite_receipt.passed
+        assert finite_receipt.failed_rules == ()
+        assert isinstance(finite_receipt.horizon_metrics[np.int64(4)]["mae"], np.float32)
+        assert isinstance(finite_receipt.horizon_metrics[8]["mae"], Decimal)
+        assert isinstance(finite_receipt.horizon_metrics[8]["count"], np.int64)
+
+        finite_payload = finite_receipt.to_dict()
+        assert json.loads(json.dumps(finite_payload, allow_nan=False)) == finite_payload
+        assert finite_payload["horizon_metrics"] == {
+            "4": {"mape": 0.25, "rmse": 0.25, "mae": 0.25},
+            "8": {"mae": 0.25, "zero": 0.0, "count": 5},
+        }
+        assert finite_payload["calibration_summary"] == {"ok": True, "bins": 10}
+        assert type(finite_payload["calibration_summary"]["ok"]) is bool
+        assert type(finite_payload["calibration_summary"]["bins"]) is int
+
+        finite_events = audit_log.list_events(correlation_id=finite_receipt.receipt_id)
+        assert len(finite_events) == 1
+        assert finite_events[0].outcome == "passed"
+        assert finite_events[0].metadata["horizon_metrics"] == finite_payload["horizon_metrics"]
+
+        stored_finite = repo.get_backtest_receipt(v2.model_name, v2.version)
+        assert stored_finite is not None
+        assert stored_finite.receipt_id == finite_receipt.receipt_id
+        assert stored_finite.passed
+
+        # Case C: Mixed non-finite Decimal/float32 fails closed, preserves finite/zero values, and blocks promotion.
+        mixed_bad = _submit_backtest_via_entry(
+            service,
+            entry=entry,
+            model_name=v2.model_name,
+            model_version=v2.version,
+            dataset_snapshot_id=v2.dataset_snapshot_id,
+            code_version=v2.git_sha,
+            decision_policy=policy,
+            horizon_metrics={
+                4: {
+                    "mae": Decimal("NaN"),
+                    "rmse": np.float32("inf"),
+                    "zero": np.float32(0.0),
+                    "finite": np.float32(0.25),
+                }
+            },
+            receipt_id="backtest-rolling-mixed-bad",
+        )
+        assert mixed_bad.status is ValidationStatus.FAILED
+        assert not mixed_bad.passed
+        assert isinstance(mixed_bad.horizon_metrics[4]["mae"], Decimal)
+        assert isinstance(mixed_bad.horizon_metrics[4]["rmse"], np.float32)
+
+        mixed_payload = mixed_bad.to_dict()
+        assert json.loads(json.dumps(mixed_payload, allow_nan=False)) == mixed_payload
+        assert mixed_payload["horizon_metrics"] == {
+            "4": {"mae": None, "rmse": None, "zero": 0.0, "finite": 0.25}
+        }
+
+        mixed_events = audit_log.list_events(correlation_id=mixed_bad.receipt_id)
+        assert len(mixed_events) == 1
+        assert mixed_events[0].outcome == "failed"
+        assert mixed_events[0].metadata["horizon_metrics"] == {
+            "4": {"mae": None, "rmse": None, "zero": 0.0, "finite": 0.25}
+        }
+
+        for release_type, alias in (
+            (ReleaseType.FULL, ModelAlias.PRODUCTION),
+            (ReleaseType.CANARY, ModelAlias.CANARY),
+        ):
+            with pytest.raises(LearningHubError, match="backtest gate failed.*finite numeric value"):
+                _request_release(
+                    service,
+                    model_name=v2.model_name,
+                    version=v2.version,
+                    release_type=release_type,
+                    reason="reject mixed non-finite decimal/float32",
+                    approval_id=f"approval-mixed-bad-{release_type.value}",
+                    rollback_target=v1.version,
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+            assert repo.get_alias(v2.model_name, alias).version == v1.version
     finally:
         if engine is not None:
             engine.close()

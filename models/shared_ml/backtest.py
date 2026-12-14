@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import math
+import numbers
 from collections.abc import Callable
+from decimal import Decimal
 
 
 def calculate_mape(actuals: list[float], predictions: list[float]) -> float:
@@ -220,31 +222,68 @@ def _clone_backtest_value(value: Any) -> Any:
     return value
 
 
-def _backtest_json_value(value: Any) -> Any:
-    if isinstance(value, float) and not math.isfinite(value):
+def _is_bool_value(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    return type(value).__module__ == "numpy" and type(value).__name__ in {"bool", "bool_"}
+
+
+def _backtest_json_key(key: Any) -> Any:
+    if isinstance(key, str):
+        return key
+    if _is_bool_value(key):
+        return bool(key)
+    if isinstance(key, numbers.Integral):
+        return int(key)
+    if isinstance(key, (numbers.Real, Decimal)):
+        try:
+            numeric = float(key)
+        except (OverflowError, TypeError, ValueError):
+            return str(key)
+        return numeric if math.isfinite(numeric) else str(key)
+    if key is None:
         return None
+    return str(key)
+
+
+def _backtest_json_value(value: Any) -> Any:
+    if _is_bool_value(value):
+        return bool(value)
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, (numbers.Real, Decimal)):
+        try:
+            numeric = float(value)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        return numeric if math.isfinite(numeric) else None
+    if isinstance(value, numbers.Complex):
+        return str(value)
     if isinstance(value, Mapping):
-        return {key: _backtest_json_value(item) for key, item in value.items()}
+        return {
+            _backtest_json_key(key): _backtest_json_value(item)
+            for key, item in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_backtest_json_value(item) for item in value]
     return value
 
 
 def _coerce_finite_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
+    if value is None or _is_bool_value(value):
         return None
     try:
         numeric = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     return numeric if math.isfinite(numeric) else None
 
 
 def _canonical_horizon_key(raw_key: Any) -> tuple[str | None, str | None]:
-    if isinstance(raw_key, bool):
+    if _is_bool_value(raw_key):
         return None, f"horizon key {raw_key!r} is not a valid horizon identifier"
-    if isinstance(raw_key, int):
-        return str(raw_key), None
+    if isinstance(raw_key, numbers.Integral):
+        return str(int(raw_key)), None
     if isinstance(raw_key, str):
         canonical = raw_key.strip()
         if not canonical:
