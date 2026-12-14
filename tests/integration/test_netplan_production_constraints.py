@@ -63,12 +63,17 @@ def _option(
     )
 
 
-def _scenario(options: dict[str, tuple[ActionOption, ...]], constraints: NetPlanConstraints):
+def _scenario(
+    options: dict[str, tuple[ActionOption, ...]],
+    constraints: NetPlanConstraints,
+    *,
+    planning_horizon: str = "2026Q4",
+):
     return NetPlanScenario(
         scenario_id="scn-1",
         tenant_id="tenant-a",
         scenario_name="production constraint coverage",
-        planning_horizon="2026Q4",
+        planning_horizon=planning_horizon,
         options_by_entity=options,
         constraints=constraints,
         status=NetPlanScenarioStatus.DRAFT,
@@ -77,10 +82,15 @@ def _scenario(options: dict[str, tuple[ActionOption, ...]], constraints: NetPlan
     )
 
 
-def _solve(options, constraints):
+def _solve(
+    options,
+    constraints,
+    *,
+    planning_horizon: str = "2026Q4",
+):
     return (
         NetPlanProductionExecutor()
-        .execute(_scenario(options, constraints), alternative_limit=3)
+        .execute(_scenario(options, constraints, planning_horizon=planning_horizon), alternative_limit=3)
         .result
     )
 
@@ -239,6 +249,10 @@ class TestMultiPeriodProductionCpSat:
     """Multi-period CP-SAT sequencing, state continuity, and resource caps."""
 
     @staticmethod
+    def _solve_mp(options, constraints, *, planning_horizon: str = "2026-10-01..2027-03-31"):
+        return _solve(options, constraints, planning_horizon=planning_horizon)
+
+    @staticmethod
     def _mp_option(
         entity: str,
         action: NetworkAction,
@@ -324,7 +338,7 @@ class TestMultiPeriodProductionCpSat:
             max_equipment_units_by_period={"2026Q4": 5.0, "2027Q1": 4.0},
             max_labour_headcount_by_period={"2026Q4": 6.0, "2027Q1": 5.0},
         )
-        res = _solve(options, tight)
+        res = self._solve_mp(options, tight)
         assert res.solver_status == STATUS_OPTIMAL
         assert ConstraintClass.SEQUENCING in res.modelled_constraint_classes
         assert ConstraintClass.SEQUENCING not in res.unmodelled_constraint_classes
@@ -355,7 +369,7 @@ class TestMultiPeriodProductionCpSat:
             max_equipment_units_by_period={"2026Q4": 8.0, "2027Q1": 4.0},
             max_labour_headcount_by_period={"2026Q4": 10.0, "2027Q1": 5.0},
         )
-        res_relaxed = _solve(options, relaxed)
+        res_relaxed = self._solve_mp(options, relaxed)
         selected_relaxed = {
             (a.entity_id, a.period_key): a.action for a in res_relaxed.selected_actions
         }
@@ -380,7 +394,7 @@ class TestMultiPeriodProductionCpSat:
             ),
         }
         c = NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True)
-        res_keep = _solve(recovering, c)
+        res_keep = self._solve_mp(recovering, c)
         assert res_keep.solver_status == STATUS_OPTIMAL
         assert [(a.period_key, a.action) for a in res_keep.selected_actions] == [
             ("2026Q4", NetworkAction.KEEP),
@@ -402,7 +416,7 @@ class TestMultiPeriodProductionCpSat:
                 ),
             ),
         }
-        res_exit = _solve(chronic_loss, c)
+        res_exit = self._solve_mp(chronic_loss, c)
         assert res_exit.solver_status == STATUS_OPTIMAL
         assert [(a.period_key, a.action) for a in res_exit.selected_actions] == [
             ("2026Q4", NetworkAction.EXIT),
@@ -428,7 +442,7 @@ class TestMultiPeriodProductionCpSat:
                 self._mp_option("store-a", NetworkAction.KEEP, "2027Q1", gm=300_000.0, risk=0.1),
             ),
         }
-        res_inf = _solve(
+        res_inf = self._solve_mp(
             exit_then_keep,
             NetPlanConstraints(
                 max_budget=500_000.0,
@@ -474,7 +488,7 @@ class TestMultiPeriodProductionCpSat:
             ),
         }
         c = NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True)
-        res = _solve(options, c)
+        res = self._solve_mp(options, c)
         assert res.solver_status == STATUS_OPTIMAL
         selected_map = {(a.entity_id, a.period_key): a.action for a in res.selected_actions}
         assert selected_map[("site-b", "2026Q4")] is NetworkAction.KEEP
@@ -498,7 +512,7 @@ class TestMultiPeriodProductionCpSat:
                 ),
             ),
         }
-        res_single_open = _solve(double_open, c)
+        res_single_open = self._solve_mp(double_open, c)
         assert sum(1 for a in res_single_open.selected_actions if a.action is NetworkAction.OPEN) == 1
 
     def test_cumulative_and_per_period_overage_infeasible_reveals_violated_constraints(self) -> None:
@@ -517,7 +531,7 @@ class TestMultiPeriodProductionCpSat:
             ),
         }
         # Cumulative budget / construction / equipment / labour overage
-        res_cum = _solve(
+        res_cum = self._solve_mp(
             options,
             NetPlanConstraints(
                 max_budget=250_000.0,
@@ -536,7 +550,7 @@ class TestMultiPeriodProductionCpSat:
         }
 
         # Per-period cap overage in 2026Q4
-        res_period = _solve(
+        res_period = self._solve_mp(
             options,
             NetPlanConstraints(
                 max_budget=500_000.0,
@@ -571,7 +585,7 @@ class TestMultiPeriodProductionCpSat:
             ),
         }
         c = NetPlanConstraints(max_budget=250_000.0, enforce_multiperiod_sequencing=True)
-        res = _solve(options, c)
+        res = self._solve_mp(options, c)
         assert res.solver_status == STATUS_OPTIMAL
         assert len(res.alternatives) >= 2
         assert validate_network_plan_solve_result(
@@ -595,7 +609,7 @@ class TestMultiPeriodProductionCpSat:
             ),
         }
         with pytest.raises(NetPlanProductionInputError, match="period_key"):
-            _solve(mixed, NetPlanConstraints(max_budget=500_000.0))
+            self._solve_mp(mixed, NetPlanConstraints(max_budget=500_000.0))
 
         # 2. Duplicate (entity_id, period_key, action)
         dup = {
@@ -606,14 +620,14 @@ class TestMultiPeriodProductionCpSat:
             ),
         }
         with pytest.raises(NetPlanProductionInputError, match="duplicate"):
-            _solve(dup, NetPlanConstraints(max_budget=500_000.0))
+            self._solve_mp(dup, NetPlanConstraints(max_budget=500_000.0))
 
         # 3. enforce_multiperiod_sequencing with < 2 periods
         one_period = {
             "store-a": (self._mp_option("store-a", NetworkAction.KEEP, "2026Q4"),),
         }
         with pytest.raises(NetPlanProductionInputError, match="enforce_multiperiod_sequencing"):
-            _solve(one_period, NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True))
+            self._solve_mp(one_period, NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True))
 
         # 4. Unknown period_key in per-period cap
         two_period = {
@@ -623,7 +637,7 @@ class TestMultiPeriodProductionCpSat:
             ),
         }
         with pytest.raises(NetPlanProductionInputError, match="2028Q1"):
-            _solve(two_period, NetPlanConstraints(max_budget=500_000.0, max_budget_by_period={"2028Q1": 100.0}))
+            self._solve_mp(two_period, NetPlanConstraints(max_budget=500_000.0, max_budget_by_period={"2028Q1": 100.0}))
 
         # 5. Undeclared resource cost in capped period
         undeclared = {
@@ -633,10 +647,18 @@ class TestMultiPeriodProductionCpSat:
             ),
         }
         with pytest.raises(NetPlanProductionInputError, match="max_construction_days_by_period"):
-            _solve(
+            self._solve_mp(
                 undeclared,
                 NetPlanConstraints(
                     max_budget=500_000.0,
                     max_construction_days_by_period={"2026Q4": 10.0},
                 ),
+            )
+
+        # 6. Calendar period_key outside planning_horizon even with lease disabled
+        with pytest.raises(NetPlanProductionInputError, match="outside planning_horizon"):
+            self._solve_mp(
+                two_period,
+                NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True),
+                planning_horizon="2026Q4",
             )

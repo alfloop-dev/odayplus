@@ -43,6 +43,33 @@ class LandlordConsentStatus(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+def _parse_finite_float(
+    value: Any,
+    *,
+    field_name: str,
+    non_negative: bool = False,
+) -> float:
+    """Parse a finite float without raising OverflowError or coercing booleans."""
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{field_name} must be a finite number"
+            f"{' >= 0.0' if non_negative else ''}, got {type(value).__name__}"
+        )
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{field_name} must be a finite number"
+            f"{' >= 0.0' if non_negative else ''}, got {value!r}"
+        ) from exc
+    if not math.isfinite(numeric) or (non_negative and numeric < 0.0):
+        raise ValueError(
+            f"{field_name} must be a finite number"
+            f"{' >= 0.0' if non_negative else ''}, got {value!r}"
+        )
+    return numeric
+
+
 def _require_bool(value: Any, *, field_name: str) -> bool:
     """Require an explicit JSON/Python boolean; never coerce non-empty strings like 'false' to True."""
     if isinstance(value, bool):
@@ -117,18 +144,21 @@ class LeaseAdmissibilityResult:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> LeaseAdmissibilityResult:
-        adjusted_raw = data.get("adjusted_budget_cost")
-        adjusted = None if adjusted_raw is None else float(adjusted_raw)
-        if adjusted is not None and adjusted < 0.0:
-            raise ValueError(f"adjusted_budget_cost must be >= 0.0, got {adjusted}")
-        delta_raw = data.get("lease_cost_delta")
-        delta = None if delta_raw is None else float(delta_raw)
-        if delta is not None and delta < 0.0:
-            raise ValueError(f"lease_cost_delta must be >= 0.0, got {delta}")
-        base_raw = data.get("base_budget_cost")
-        base = None if base_raw is None else float(base_raw)
-        if base is not None and base < 0.0:
-            raise ValueError(f"base_budget_cost must be >= 0.0, got {base}")
+        adjusted = _optional_float(
+            data.get("adjusted_budget_cost"),
+            field_name="adjusted_budget_cost",
+            non_negative=True,
+        )
+        delta = _optional_float(
+            data.get("lease_cost_delta"),
+            field_name="lease_cost_delta",
+            non_negative=True,
+        )
+        base = _optional_float(
+            data.get("base_budget_cost"),
+            field_name="base_budget_cost",
+            non_negative=True,
+        )
         overlap_raw = data.get("overlap_window_days")
         overlap = None if overlap_raw is None else int(overlap_raw)
         if overlap is not None and overlap < 0:
@@ -275,14 +305,28 @@ class ActionOption:
         return cls(
             entity_id=str(data["entity_id"]),
             action=NetworkAction(str(data["action"]).upper()),
-            expected_gross_margin=float(data.get("expected_gross_margin", data.get("expected_gm", 0.0))),
-            budget_cost=float(data.get("budget_cost", data.get("cost", 0.0))),
+            expected_gross_margin=_parse_finite_float(
+                data.get("expected_gross_margin", data.get("expected_gm", 0.0)),
+                field_name="expected_gross_margin",
+            ),
+            budget_cost=_parse_finite_float(
+                data.get("budget_cost", data.get("cost", 0.0)),
+                field_name="budget_cost",
+            ),
             risk_score=_bounded(data.get("risk_score", data.get("risk", 0.0))),
             capacity_delta=int(data.get("capacity_delta", 0)),
-            construction_days=_optional_float(data.get("construction_days")),
-            equipment_units=_optional_float(data.get("equipment_units")),
-            labour_headcount=_optional_float(data.get("labour_headcount")),
-            coverage_delta=_optional_float(data.get("coverage_delta")),
+            construction_days=_optional_float(
+                data.get("construction_days"), field_name="construction_days"
+            ),
+            equipment_units=_optional_float(
+                data.get("equipment_units"), field_name="equipment_units"
+            ),
+            labour_headcount=_optional_float(
+                data.get("labour_headcount"), field_name="labour_headcount"
+            ),
+            coverage_delta=_optional_float(
+                data.get("coverage_delta"), field_name="coverage_delta"
+            ),
             dilution_zone_id=str(data.get("dilution_zone_id", "")),
             period_key=str(data.get("period_key", "")),
             source_snapshot_ids=tuple(str(v) for v in data.get("source_snapshot_ids", ())),
@@ -418,16 +462,30 @@ class NetPlanConstraints:
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> NetPlanConstraints:
         return cls(
-            max_budget=float(data["max_budget"]),
-            min_expected_gross_margin=_optional_float(data.get("min_expected_gross_margin", data.get("min_expected_gm"))),
+            max_budget=_parse_finite_float(data["max_budget"], field_name="max_budget"),
+            min_expected_gross_margin=_optional_float(
+                data.get("min_expected_gross_margin", data.get("min_expected_gm")),
+                field_name="min_expected_gross_margin",
+            ),
             min_capacity_delta=_optional_int(data.get("min_capacity_delta")),
-            max_average_risk=_optional_float(data.get("max_average_risk", data.get("max_risk"))),
+            max_average_risk=_optional_float(
+                data.get("max_average_risk", data.get("max_risk")),
+                field_name="max_average_risk",
+            ),
             min_action_counts=_action_count_mapping(data.get("min_action_counts", {})),
             max_action_counts=_action_count_mapping(data.get("max_action_counts", {})),
-            max_construction_days=_optional_float(data.get("max_construction_days")),
-            max_equipment_units=_optional_float(data.get("max_equipment_units")),
-            max_labour_headcount=_optional_float(data.get("max_labour_headcount")),
-            min_coverage_delta=_optional_float(data.get("min_coverage_delta")),
+            max_construction_days=_optional_float(
+                data.get("max_construction_days"), field_name="max_construction_days"
+            ),
+            max_equipment_units=_optional_float(
+                data.get("max_equipment_units"), field_name="max_equipment_units"
+            ),
+            max_labour_headcount=_optional_float(
+                data.get("max_labour_headcount"), field_name="max_labour_headcount"
+            ),
+            min_coverage_delta=_optional_float(
+                data.get("min_coverage_delta"), field_name="min_coverage_delta"
+            ),
             max_open_per_dilution_zone=_optional_int(data.get("max_open_per_dilution_zone")),
             enforce_lease_admissibility=_require_bool(
                 data.get("enforce_lease_admissibility", False),
@@ -866,12 +924,19 @@ class InfeasibilityDiagnosis:
 
 
 def _bounded(value: Any, *, minimum: float = 0.0, maximum: float = 1.0) -> float:
-    numeric = float(value)
+    numeric = _parse_finite_float(value, field_name="risk_score")
     return max(minimum, min(maximum, numeric))
 
 
-def _optional_float(value: Any) -> float | None:
-    return None if value is None else float(value)
+def _optional_float(
+    value: Any,
+    *,
+    field_name: str = "value",
+    non_negative: bool = False,
+) -> float | None:
+    if value is None:
+        return None
+    return _parse_finite_float(value, field_name=field_name, non_negative=non_negative)
 
 
 def _optional_int(value: Any) -> int | None:
@@ -917,21 +982,15 @@ def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
                 raise ValueError(
                     f"{field_name} contains period_key aliases {prior_key!r} and {period_key!r} for the same interval"
                 )
-        if isinstance(raw_value, bool) or raw_value is None:
+        if raw_value is None:
             raise ValueError(
                 f"{field_name}[{period_key!r}] must be numeric, got {type(raw_value).__name__}"
             )
-        try:
-            numeric = float(raw_value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"{field_name}[{period_key!r}] must be a finite number >= 0.0, got {raw_value!r}"
-            ) from exc
-        if not math.isfinite(numeric) or numeric < 0.0:
-            raise ValueError(
-                f"{field_name}[{period_key!r}] must be a finite number >= 0.0, got {raw_value!r}"
-            )
-        normalized[period_key] = numeric
+        normalized[period_key] = _parse_finite_float(
+            raw_value,
+            field_name=f"{field_name}[{period_key!r}]",
+            non_negative=True,
+        )
     if interval_keys and opaque_keys:
         raise ValueError(
             f"{field_name} mixes calendar and opaque period_key values; declare period_key consistently"

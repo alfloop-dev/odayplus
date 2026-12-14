@@ -30,6 +30,7 @@ from modules.netplan import (
     compute_solver_problem_hash,
     load_lease_dataset,
 )
+from modules.netplan.domain.planning import apply_lease_admissibility_to_options
 from shared.governance import (
     InMemoryDecisionPolicyRepository,
     default_netplan_disclosure_policy,
@@ -992,7 +993,7 @@ def test_single_period_nine_stores_four_options_solves_verifies_and_approves(
     # Suboptimal tampered result must still be rejected by independent SCIP proof.
     suboptimal_actions = tuple(options[f"STR-{i:02d}"][0] for i in range(9))
     suboptimal_candidate = optimizer._candidate_from_selected(
-        list(suboptimal_actions), constraints, 100_000.0, decision_slot_count=9
+        list(suboptimal_actions), constraints, 100_000.0
     )
     tampered = replace(
         executed,
@@ -2360,3 +2361,656 @@ def test_multiperiod_destination_site_exclusivity_diagnosis_surfaces_site_confli
         )
         == ()
     )
+
+
+def test_partial_and_full_update_scenario_preserve_mixed_candidate_store_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    repo = InMemoryNetPlanRepository()
+    svc = NetPlanService(repository=repo)
+
+    q4_candidate = {
+        "candidate_site_id": "C",
+        "period_key": "2026Q4",
+        "expected_gross_margin": 100.0,
+        "open_cost": 0.0,
+        "risk_score": 0.0,
+        "source_snapshot_ids": ["s4"],
+    }
+    q1_store = {
+        "store_id": "C",
+        "period_key": "2027Q1",
+        "baseline_gross_margin": 200.0,
+        "keep_risk": 0.0,
+        "source_snapshot_ids": ["s1"],
+    }
+    created = svc.create_scenario(
+        tenant_id="tenant-mixed",
+        scenario_name="mixed-lifecycle",
+        planning_horizon="2026-10-01..2027-03-31",
+        constraints={"max_budget": 100.0, "enforce_multiperiod_sequencing": True},
+        existing_stores=(q1_store,),
+        candidate_sites=(q4_candidate,),
+        correlation_id="corr-mixed-create",
+    )
+    solved_initial = svc.solve(created.scenario_id, alternative_limit=2)
+    assert solved_initial.result.solver_status == "optimal"
+    assert solved_initial.result.expected_gross_margin == 300.0
+    assert [a.action for a in solved_initial.result.selected_actions] == [
+        NetworkAction.OPEN,
+        NetworkAction.KEEP,
+    ]
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=created.options_by_entity,
+            constraints=created.constraints,
+            solve_result=solved_initial.result,
+            alternative_limit=None,
+            expected_solver_version=solved_initial.result.solver_version,
+        )
+        == ()
+    )
+
+    # Partial update on existing_stores only must preserve Q4 candidate options and update Q1 store.
+    q1_store_edited = {
+        "store_id": "C",
+        "period_key": "2027Q1",
+        "baseline_gross_margin": 500.0,
+        "keep_risk": 0.0,
+        "source_snapshot_ids": ["s1-edited"],
+    }
+    partial = svc.update_scenario(
+        created.scenario_id,
+        existing_stores=(q1_store_edited,),
+    )
+    assert len(partial.options_by_entity["C"]) == 6
+    assert [opt.period_key for opt in partial.options_by_entity["C"]] == [
+        "2027Q1",
+        "2027Q1",
+        "2027Q1",
+        "2027Q1",
+        "2026Q4",
+        "2026Q4",
+    ]
+    assert partial.options_by_entity["C"][0].expected_gross_margin == 500.0
+    assert partial.options_by_entity["C"][0].source_snapshot_ids == ("s1-edited",)
+    solved_partial = svc.solve(created.scenario_id, alternative_limit=2)
+    assert solved_partial.result.solver_status == "optimal"
+    assert solved_partial.result.expected_gross_margin == 600.0
+    assert [a.action for a in solved_partial.result.selected_actions] == [
+        NetworkAction.OPEN,
+        NetworkAction.KEEP,
+    ]
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=partial.options_by_entity,
+            constraints=partial.constraints,
+            solve_result=solved_partial.result,
+            alternative_limit=None,
+            expected_solver_version=solved_partial.result.solver_version,
+        )
+        == ()
+    )
+
+    # Full update supplying both existing_stores and candidate_sites must preserve both periods.
+    full = svc.update_scenario(
+        created.scenario_id,
+        existing_stores=(q1_store,),
+        candidate_sites=(q4_candidate,),
+    )
+    assert len(full.options_by_entity["C"]) == 6
+    solved_full = svc.solve(created.scenario_id, alternative_limit=2)
+    assert solved_full.result.solver_status == "optimal"
+    assert solved_full.result.expected_gross_margin == 300.0
+
+    # Unsupported mixed combinations (same period or existing before candidate) must fail closed.
+    with pytest.raises(ValueError, match="both candidate_sites and existing_stores"):
+        svc.create_scenario(
+            tenant_id="tenant-mixed",
+            scenario_name="mixed-overlap",
+            planning_horizon="2026-10-01..2027-03-31",
+            constraints={"max_budget": 100.0, "enforce_multiperiod_sequencing": True},
+            existing_stores=(
+                {
+                    "store_id": "C",
+                    "period_key": "2026Q4",
+                    "baseline_gross_margin": 200.0,
+                    "source_snapshot_ids": ["s4"],
+                },
+            ),
+            candidate_sites=(q4_candidate,),
+            correlation_id="corr-mixed-overlap",
+        )
+    with pytest.raises(ValueError, match="cannot transition from existing store"):
+        svc.update_scenario(
+            created.scenario_id,
+            existing_stores=(
+                {
+                    "store_id": "C",
+                    "period_key": "2026Q4",
+                    "baseline_gross_margin": 200.0,
+                    "source_snapshot_ids": ["s4"],
+                },
+            ),
+            candidate_sites=(
+                {
+                    "candidate_site_id": "C",
+                    "period_key": "2027Q1",
+                    "expected_gross_margin": 100.0,
+                    "open_cost": 0.0,
+                    "risk_score": 0.0,
+                    "source_snapshot_ids": ["s1"],
+                },
+            ),
+        )
+
+
+def test_per_action_resource_wiring_and_horizon_validation_without_leases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    repo = InMemoryNetPlanRepository()
+    svc = NetPlanService(repository=repo)
+
+    for cap_field, attr in (
+        ("max_construction_days_by_period", "construction_days"),
+        ("max_equipment_units_by_period", "equipment_units"),
+        ("max_labour_headcount_by_period", "labour_headcount"),
+    ):
+        scenario = svc.create_scenario(
+            tenant_id="tenant-res",
+            scenario_name=f"resource-{attr}",
+            planning_horizon="2026-10-01..2027-03-31",
+            constraints={
+                "max_budget": 100.0,
+                "enforce_multiperiod_sequencing": True,
+                cap_field: {"2026Q4": 10.0},
+            },
+            existing_stores=(
+                {
+                    "store_id": "A",
+                    "period_key": "2026Q4",
+                    "baseline_gross_margin": 100.0,
+                    "keep_risk": 0.0,
+                    "improve_risk": 0.0,
+                    "move_risk": 0.0,
+                    "exit_risk": 0.0,
+                    f"keep_{attr}": 1.0,
+                    f"improve_{attr}": 1.0,
+                    f"move_{attr}": 1.0,
+                    f"exit_{attr}": 1.0,
+                    "source_snapshot_ids": ["s4"],
+                },
+                {
+                    "store_id": "A",
+                    "period_key": "2027Q1",
+                    "baseline_gross_margin": 100.0,
+                    "keep_risk": 0.0,
+                    "improve_risk": 0.0,
+                    "move_risk": 0.0,
+                    "exit_risk": 0.0,
+                    attr: {"KEEP": 1.0, "IMPROVE": 1.0, "MOVE": 1.0, "EXIT": 1.0},
+                    "source_snapshot_ids": ["s1"],
+                },
+            ),
+            correlation_id=f"corr-{attr}",
+        )
+        assert all(getattr(opt, attr) == 1.0 for opt in scenario.options_by_entity["A"])
+        solved = svc.solve(scenario.scenario_id, alternative_limit=2)
+        assert solved.result.solver_status == "optimal"
+        assert (
+            validate_network_plan_solve_result(
+                options_by_entity=scenario.options_by_entity,
+                constraints=scenario.constraints,
+                solve_result=solved.result,
+                alternative_limit=None,
+                expected_solver_version=solved.result.solver_version,
+            )
+            == ()
+        )
+
+    # Ambiguous un-actioned scalar resource key must be rejected rather than defaulted or ignored.
+    with pytest.raises(ValueError, match="per-action mapping"):
+        svc.create_scenario(
+            tenant_id="tenant-res",
+            scenario_name="resource-scalar-rejected",
+            planning_horizon="2026Q4",
+            constraints={"max_budget": 100.0},
+            existing_stores=(
+                {
+                    "store_id": "A",
+                    "period_key": "2026Q4",
+                    "baseline_gross_margin": 100.0,
+                    "construction_days": 1.0,
+                    "source_snapshot_ids": ["s4"],
+                },
+            ),
+            correlation_id="corr-scalar",
+        )
+
+    # Omitted per-action resources remain None and fail closed when a cap is active.
+    partial_res = svc.create_scenario(
+        tenant_id="tenant-res",
+        scenario_name="resource-missing-action",
+        planning_horizon="2026Q4",
+        constraints={"max_budget": 100.0, "max_construction_days": 10.0},
+        existing_stores=(
+            {
+                "store_id": "A",
+                "period_key": "2026Q4",
+                "baseline_gross_margin": 100.0,
+                "keep_construction_days": 1.0,
+                "source_snapshot_ids": ["s4"],
+            },
+        ),
+        correlation_id="corr-partial-res",
+    )
+    assert partial_res.options_by_entity["A"][0].construction_days == 1.0
+    assert partial_res.options_by_entity["A"][1].construction_days is None
+    with pytest.raises(production.NetPlanProductionInputError, match="construction_days"):
+        svc.solve(partial_res.scenario_id, alternative_limit=2)
+
+    # Calendar period outside planning_horizon must fail closed even with lease disabled.
+    with pytest.raises(ValueError, match="outside planning_horizon"):
+        svc.create_scenario(
+            tenant_id="tenant-res",
+            scenario_name="horizon-oob",
+            planning_horizon="2026Q4",
+            constraints={"max_budget": 100.0, "enforce_multiperiod_sequencing": True},
+            existing_stores=(
+                {
+                    "store_id": "A",
+                    "period_key": "2026Q4",
+                    "baseline_gross_margin": 200.0,
+                    "source_snapshot_ids": ["s4"],
+                },
+                {
+                    "store_id": "A",
+                    "period_key": "2027Q1",
+                    "baseline_gross_margin": 200.0,
+                    "source_snapshot_ids": ["s1"],
+                },
+            ),
+            correlation_id="corr-horizon-oob",
+        )
+
+    valid_mp = svc.create_scenario(
+        tenant_id="tenant-res",
+        scenario_name="horizon-shrink-rejected",
+        planning_horizon="2026-10-01..2027-03-31",
+        constraints={"max_budget": 100.0, "enforce_multiperiod_sequencing": True},
+        existing_stores=(
+            {
+                "store_id": "A",
+                "period_key": "2026Q4",
+                "baseline_gross_margin": 200.0,
+                "source_snapshot_ids": ["s4"],
+            },
+            {
+                "store_id": "A",
+                "period_key": "2027Q1",
+                "baseline_gross_margin": 200.0,
+                "source_snapshot_ids": ["s1"],
+            },
+        ),
+        correlation_id="corr-horizon-valid",
+    )
+    with pytest.raises(ValueError, match="outside planning_horizon"):
+        svc.update_scenario(valid_mp.scenario_id, planning_horizon="2026Q4")
+
+
+def test_post_exit_empty_periods_do_not_dilute_average_risk_or_objective() -> None:
+    options = {
+        "A": (
+            ActionOption(
+                "A",
+                NetworkAction.EXIT,
+                0.0,
+                0.0,
+                0.8,
+                capacity_delta=-1,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                "A",
+                NetworkAction.KEEP,
+                100.0,
+                0.0,
+                0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    tight_constraints = NetPlanConstraints(
+        max_budget=100.0,
+        max_average_risk=0.5,
+        enforce_multiperiod_sequencing=True,
+    )
+    res_inf = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(options, tight_constraints), alternative_limit=2
+    ).result
+    assert res_inf.infeasible
+    assert any(d.violated_constraint == "max_average_risk" for d in res_inf.diagnostics)
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=tight_constraints,
+            solve_result=res_inf,
+            alternative_limit=None,
+            expected_solver_version=res_inf.solver_version,
+        )
+        == ()
+    )
+
+    relaxed_constraints = NetPlanConstraints(
+        max_budget=100.0,
+        max_average_risk=0.8,
+        enforce_multiperiod_sequencing=True,
+    )
+    res_opt = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(options, relaxed_constraints), alternative_limit=2
+    ).result
+    assert res_opt.solver_status == "optimal"
+    assert res_opt.average_risk == 0.8
+    assert res_opt.objective_value == -80_000.0
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=options,
+            constraints=relaxed_constraints,
+            solve_result=res_opt,
+            alternative_limit=None,
+            expected_solver_version=res_opt.solver_version,
+        )
+        == ()
+    )
+
+    # Multi-option branch where early EXIT (k=1) competes against KEEP->KEEP (k=2).
+    branching_options = {
+        "A": (
+            ActionOption(
+                "A",
+                NetworkAction.KEEP,
+                0.0,
+                0.0,
+                0.1,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                "A",
+                NetworkAction.EXIT,
+                0.0,
+                0.0,
+                0.6,
+                capacity_delta=-1,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                "A",
+                NetworkAction.KEEP,
+                20_000.0,
+                0.0,
+                0.1,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    branching_constraints = NetPlanConstraints(
+        max_budget=100.0,
+        max_average_risk=0.5,
+        enforce_multiperiod_sequencing=True,
+    )
+    branching_res = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(branching_options, branching_constraints), alternative_limit=2
+    ).result
+    assert branching_res.solver_status == "optimal"
+    assert [(a.period_key, a.action) for a in branching_res.selected_actions] == [
+        ("2026Q4", NetworkAction.KEEP),
+        ("2027Q1", NetworkAction.KEEP),
+    ]
+    assert branching_res.average_risk == 0.1
+    assert branching_res.objective_value == 10_000.0
+    # Q4 EXIT alone has average_risk=0.6 > max_average_risk=0.5 and must NOT appear as an alternative.
+    assert branching_res.alternatives == ()
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=branching_options,
+            constraints=branching_constraints,
+            solve_result=branching_res,
+            alternative_limit=None,
+            expected_solver_version=branching_res.solver_version,
+        )
+        == ()
+    )
+
+    # When ceiling allows EXIT (0.6), EXIT appears as a valid alternative with exact risk=0.6.
+    branching_relaxed = NetPlanConstraints(
+        max_budget=100.0,
+        max_average_risk=0.6,
+        enforce_multiperiod_sequencing=True,
+    )
+    branching_relaxed_res = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(branching_options, branching_relaxed), alternative_limit=2
+    ).result
+    assert branching_relaxed_res.solver_status == "optimal"
+    assert len(branching_relaxed_res.alternatives) == 1
+    assert branching_relaxed_res.alternatives[0].average_risk == 0.6
+    assert branching_relaxed_res.alternatives[0].objective_value == -60_000.0
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=branching_options,
+            constraints=branching_relaxed,
+            solve_result=branching_relaxed_res,
+            alternative_limit=None,
+            expected_solver_version=branching_relaxed_res.solver_version,
+        )
+        == ()
+    )
+
+
+def test_duplicate_normalized_lease_keys_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    dataset = _pilot_lease_dataset()
+    expired_key = "CND-KHH-EXPIRED-03"
+    expired_terms = dataset.candidates_by_id[expired_key]
+    override_terms = replace(
+        expired_terms,
+        signing_deadline=date(2026, 10, 20),
+        security_deposit=0.0,
+    )
+    options = {
+        expired_key: (
+            ActionOption(
+                expired_key,
+                NetworkAction.OPEN,
+                100.0,
+                0.0,
+                0.1,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                expired_key,
+                NetworkAction.OPEN,
+                100.0,
+                0.0,
+                0.1,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    for first_key, first_val, second_key, second_val in (
+        (expired_key, expired_terms, f" {expired_key}", override_terms),
+        (f" {expired_key}", override_terms, expired_key, expired_terms),
+    ):
+        with pytest.raises(ValueError, match="duplicate key after normalization"):
+            apply_lease_admissibility_to_options(
+                options,
+                candidate_leases={first_key: first_val, second_key: second_val},
+                planning_horizon="2026-10-01..2027-03-31",
+            )
+
+    store_key = "STR-KHH-002"
+    store_contract = dataset.stores_by_id[store_key]
+    with pytest.raises(ValueError, match="duplicate key after normalization"):
+        apply_lease_admissibility_to_options(
+            {
+                store_key: (
+                    ActionOption(
+                        store_key,
+                        NetworkAction.KEEP,
+                        100.0,
+                        0.0,
+                        0.1,
+                        period_key="2026Q4",
+                        source_snapshot_ids=("snap-q4",),
+                    ),
+                )
+            },
+            store_leases={store_key: store_contract, f" {store_key}": store_contract},
+            planning_horizon="2026Q4",
+        )
+
+
+def test_infeasibility_diagnostics_surface_dilution_zone_and_single_entity_move_conflicts() -> None:
+    dilution_options = {
+        entity_id: (
+            ActionOption(
+                entity_id,
+                NetworkAction.OPEN,
+                100.0,
+                0.0,
+                0.0,
+                dilution_zone_id="z",
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                entity_id,
+                NetworkAction.KEEP,
+                100.0,
+                0.0,
+                0.0,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+        for entity_id in ("A", "B")
+    }
+    dilution_tight = NetPlanConstraints(
+        max_budget=100.0,
+        max_open_per_dilution_zone=1,
+        enforce_multiperiod_sequencing=True,
+    )
+    dilution_inf = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(dilution_options, dilution_tight), alternative_limit=2
+    ).result
+    assert dilution_inf.infeasible
+    zone_diags = [
+        d for d in dilution_inf.diagnostics if d.violated_constraint == "max_open_per_dilution_zone.z"
+    ]
+    assert len(zone_diags) == 1
+    assert zone_diags[0].affected_stores == ("A", "B")
+    assert all(d.violated_constraint != "combined_constraints" for d in dilution_inf.diagnostics)
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=dilution_options,
+            constraints=dilution_tight,
+            solve_result=dilution_inf,
+            alternative_limit=None,
+            expected_solver_version=dilution_inf.solver_version,
+        )
+        == ()
+    )
+
+    dilution_relaxed = NetPlanConstraints(
+        max_budget=100.0,
+        max_open_per_dilution_zone=2,
+        enforce_multiperiod_sequencing=True,
+    )
+    dilution_opt = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(dilution_options, dilution_relaxed), alternative_limit=2
+    ).result
+    assert dilution_opt.solver_status == "optimal"
+    assert dilution_opt.expected_gross_margin == 400.0
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=dilution_options,
+            constraints=dilution_relaxed,
+            solve_result=dilution_opt,
+            alternative_limit=None,
+            expected_solver_version=dilution_opt.solver_version,
+        )
+        == ()
+    )
+
+    single_entity_move = {
+        "A": (
+            ActionOption(
+                "A",
+                NetworkAction.MOVE,
+                100.0,
+                0.0,
+                0.0,
+                period_key="2026Q4",
+                destination_site_id="S",
+                source_snapshot_ids=("snap-q4",),
+            ),
+            ActionOption(
+                "A",
+                NetworkAction.MOVE,
+                100.0,
+                0.0,
+                0.0,
+                period_key="2027Q1",
+                destination_site_id="S",
+                source_snapshot_ids=("snap-q1",),
+            ),
+        )
+    }
+    move_constraints = NetPlanConstraints(
+        max_budget=100.0,
+        enforce_multiperiod_sequencing=True,
+    )
+    move_inf = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(single_entity_move, move_constraints), alternative_limit=2
+    ).result
+    assert move_inf.infeasible
+    move_diags = [
+        d for d in move_inf.diagnostics if d.violated_constraint == "destination_site_exclusivity"
+    ]
+    assert len(move_diags) == 1
+    assert move_diags[0].affected_stores == ("A",)
+    assert "S" in move_diags[0].required_relaxation
+    assert all(d.violated_constraint != "combined_constraints" for d in move_inf.diagnostics)
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=single_entity_move,
+            constraints=move_constraints,
+            solve_result=move_inf,
+            alternative_limit=None,
+            expected_solver_version=move_inf.solver_version,
+        )
+        == ()
+    )
+
+
+def test_huge_integer_constraint_inputs_raise_value_error_not_overflow() -> None:
+    with pytest.raises(ValueError, match="finite number"):
+        NetPlanConstraints.from_mapping(
+            {"max_budget": 100.0, "max_budget_by_period": {"2026Q4": 10**400}}
+        )
+    with pytest.raises(ValueError, match="finite number"):
+        NetPlanConstraints.from_mapping({"max_budget": 10**400})
+    with pytest.raises(ValueError, match="finite number"):
+        NetPlanConstraints.from_mapping(
+            {"max_budget": 100.0, "max_construction_days_by_period": {"2026Q4": 10**400}}
+        )

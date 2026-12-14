@@ -3,11 +3,15 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from models.shared_ml.oss_capabilities import OssCapabilityUnavailable
-from modules.netplan.domain.planning import NetPlanScenario
+from modules.netplan.domain.planning import (
+    NetPlanScenario,
+    validate_periods_within_planning_horizon,
+)
 from solver.evolutionary.pareto import (
     EvolutionaryPortfolioOption,
     EvolutionaryPortfolioResult,
@@ -25,6 +29,7 @@ from solver.netplan import (
 from solver.netplan.optimizer import (
     _action_signature_for_actions,
     _candidate_from_selected,
+    _candidate_rank_key,
     _decimal_value,
     _decision_slot_count,
     _destination_site_option_groups,
@@ -46,6 +51,7 @@ from solver.netplan.optimizer import (
     _requires_prior_open_for_candidate,
     _scaled_integer_values,
     _scaled_integer_values_decimal,
+    _selected_action_count_bounds,
     _validate_option_domain,
     compute_solver_problem_hash,
     diagnose_infeasible,
@@ -428,7 +434,6 @@ def _solve_cp_sat_alternatives(
     """
     excluded = {_selected_action_signature(primary.selected_actions)}
     excluded_selections = {_selection_key_set(scenario.options_by_entity, primary.selected_actions)}
-    slot_count = _decision_slot_count(scenario.options_by_entity)
     alternatives: list[NetworkPlanCandidate] = []
     for _ in range(alternative_limit):
         candidate_result = _solve_ortools_cp_sat(
@@ -444,7 +449,6 @@ def _solve_cp_sat_alternatives(
             ),
             scenario.constraints,
             100_000.0,
-            decision_slot_count=slot_count,
         )
         if candidate.action_signature in excluded:
             break
@@ -477,10 +481,72 @@ def _solve_ortools_cp_sat(
     ):
         return _infeasible_primary(scenario)
     _validate_option_domain(dict(scenario.options_by_entity))
+    validate_periods_within_planning_horizon(
+        scenario.options_by_entity,
+        scenario.planning_horizon,
+        evaluation_date=scenario.evaluation_date,
+    )
     _require_sequencing_inputs(scenario.options_by_entity, scenario.constraints)
     if scenario.constraints.lease_constraint_active:
         _require_lease_admissibility(scenario.options_by_entity)
 
+    bounds = _selected_action_count_bounds(scenario.options_by_entity, scenario.constraints)
+    if bounds is None:
+        return _infeasible_primary(scenario)
+    min_k, max_k = bounds
+    constrain_count = min_k < max_k
+    best_candidate: NetworkPlanCandidate | None = None
+    saw_feasible_only = False
+    for target_count in range(min_k, max_k + 1):
+        status, selected = _solve_ortools_cp_sat_for_action_count(
+            cp_model,
+            scenario,
+            fixed_action_count=target_count,
+            constrain_count=constrain_count,
+            excluded_signatures=excluded_signatures,
+            excluded_selections=excluded_selections,
+        )
+        if status == cp_model.INFEASIBLE:
+            continue
+        if status not in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
+            raise NetPlanSolverUnavailableError(
+                f"OR-Tools CP-SAT returned unsupported status {status!r}"
+            )
+        if status == cp_model.FEASIBLE:
+            saw_feasible_only = True
+        assert selected is not None
+        candidate = _candidate_from_selected(selected, scenario.constraints, 100_000.0)
+        if best_candidate is None or _candidate_rank_key(
+            candidate, risk_penalty=100_000.0
+        ) < _candidate_rank_key(best_candidate, risk_penalty=100_000.0):
+            best_candidate = candidate
+    if best_candidate is None:
+        return _infeasible_primary(scenario)
+    return NetworkPlanSolveResult(
+        modelled_constraint_classes=scenario.constraints.modelled_classes(),
+        unmodelled_constraint_classes=scenario.constraints.unmodelled_classes(),
+        solver_status=(STATUS_FEASIBLE if saw_feasible_only else STATUS_OPTIMAL),
+        objective_value=best_candidate.objective_value,
+        selected_actions=best_candidate.actions,
+        expected_gross_margin=best_candidate.expected_gross_margin,
+        budget_usage=best_candidate.budget_usage,
+        average_risk=best_candidate.average_risk,
+        capacity_delta=best_candidate.capacity_delta,
+        action_counts=best_candidate.action_counts,
+        binding_constraints=best_candidate.binding_constraints,
+        solver_version=NETPLAN_PRODUCTION_SOLVER_VERSION,
+    )
+
+
+def _solve_ortools_cp_sat_for_action_count(
+    cp_model: Any,
+    scenario: NetPlanScenario,
+    *,
+    fixed_action_count: int,
+    constrain_count: bool,
+    excluded_signatures: set[tuple[tuple[str, str], ...]] | None = None,
+    excluded_selections: set[frozenset[tuple[str, int]]] | None = None,
+) -> tuple[Any, list[ActionOption] | None]:
     model = cp_model.CpModel()
     variables = {
         (entity_id, index): model.new_bool_var(f"action_{entity_id}_{index}")
@@ -488,8 +554,9 @@ def _solve_ortools_cp_sat(
         for index, _option in enumerate(options)
     }
     entity_groups = _entity_period_groups(scenario.options_by_entity)
-    slot_count = _decision_slot_count(scenario.options_by_entity)
     is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
+    if constrain_count:
+        model.add(sum(variables.values()) == fixed_action_count)
 
     # Per-period selection with terminal EXIT state continuity and candidate lifecycle.
     for entity_id, period_groups in entity_groups.items():
@@ -670,17 +737,15 @@ def _solve_ortools_cp_sat(
             )
             >= scenario.constraints.min_capacity_delta
         )
-    if scenario.constraints.max_average_risk is not None and slot_count:
+    if scenario.constraints.max_average_risk is not None:
+        max_risk_dec = _decimal_value(scenario.constraints.max_average_risk)
         risk_members = [
-            ((entity_id, index), _decimal_value(option.risk_score))
+            ((entity_id, index), _decimal_value(option.risk_score) - max_risk_dec)
             for entity_id, options in scenario.options_by_entity.items()
             for index, option in enumerate(options)
         ]
         *risk_costs, risk_ceiling = _scaled_integer_values_decimal(
-            [
-                *(value for _key, value in risk_members),
-                _decimal_value(scenario.constraints.max_average_risk) * slot_count,
-            ]
+            [*(value for _key, value in risk_members), Decimal("0")]
         )
         model.add(
             sum(
@@ -792,7 +857,7 @@ def _solve_ortools_cp_sat(
     obj_members = [
         (
             (entity_id, index),
-            _decimal_value(option.expected_gross_margin) * slot_count
+            _decimal_value(option.expected_gross_margin) * fixed_action_count
             - _decimal_value(100_000.0) * _decimal_value(option.risk_score),
         )
         for entity_id, options in scenario.options_by_entity.items()
@@ -809,12 +874,8 @@ def _solve_ortools_cp_sat(
     solver.parameters.num_search_workers = 1
     solver.parameters.random_seed = 42
     status = solver.solve(model)
-    if status == cp_model.INFEASIBLE:
-        return _infeasible_primary(scenario)
     if status not in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
-        raise NetPlanSolverUnavailableError(
-            f"OR-Tools CP-SAT returned unsupported status {status!r}"
-        )
+        return status, None
     selected = sorted(
         (
             option
@@ -824,26 +885,7 @@ def _solve_ortools_cp_sat(
         ),
         key=lambda option: (option.entity_id, _period_sort_key(option.period_key)),
     )
-    candidate = _candidate_from_selected(
-        selected,
-        scenario.constraints,
-        100_000.0,
-        decision_slot_count=slot_count,
-    )
-    return NetworkPlanSolveResult(
-        modelled_constraint_classes=scenario.constraints.modelled_classes(),
-        unmodelled_constraint_classes=scenario.constraints.unmodelled_classes(),
-        solver_status=(STATUS_OPTIMAL if status == cp_model.OPTIMAL else STATUS_FEASIBLE),
-        objective_value=candidate.objective_value,
-        selected_actions=candidate.actions,
-        expected_gross_margin=candidate.expected_gross_margin,
-        budget_usage=candidate.budget_usage,
-        average_risk=candidate.average_risk,
-        capacity_delta=candidate.capacity_delta,
-        action_counts=candidate.action_counts,
-        binding_constraints=candidate.binding_constraints,
-        solver_version=NETPLAN_PRODUCTION_SOLVER_VERSION,
-    )
+    return status, selected
 
 
 def _infeasible_primary(scenario: NetPlanScenario) -> NetworkPlanSolveResult:
