@@ -8533,6 +8533,9 @@ class TaskEventPersistenceTests(unittest.TestCase):
             state = self.run_command("Codex", "note", self.OTHER_ID, "Unrelated event")
         self.assertEqual(self.task(state)["task_event_version"], task_version)
         self.assertEqual(self.task(state)["note_history"], [original])
+        other = ai_status.get_task(state, self.OTHER_ID)["note_history"][0]
+        self.assertEqual(other["event_version"], original["event_version"])
+        self.assertNotEqual(other["event_id"], original["event_id"])
         self.assertTrue(list((ai_status.STATUS_ROOT / "archive" / "logs").glob("*.gz")))
         self.assertFalse(any(e.get("event_id") == original["event_id"] for e in ai_status.load_logs()))
         state = self.run_command("Codex", "note", self.TASK_ID, "Waiting for a decision")
@@ -8551,7 +8554,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
 
     def test_first_reviewer_reopen_links_history_handoff_and_log_without_progress_resolution(self) -> None:
         self.run_command("Pi", "re_review", self.TASK_ID, "Please review")
-        state = self.run_command("Codex", "reopen", self.TASK_ID, "First defect", "--reason=review_finding")
+        state = self.run_command("Codex", "reopen", self.TASK_ID, "First defect")
         task = self.task(state)
         event = task["last_task_event"]
         history = task["review_reopen_history"][0]
@@ -8568,6 +8571,14 @@ class TaskEventPersistenceTests(unittest.TestCase):
         self.assertTrue(all(h["status"] == "done" for h in state["handoffs"] if h["task_id"] == self.TASK_ID))
         # A completed routing handoff is not a reviewer decision or approval.
         self.assertNotIn("approved_head", self.task(state))
+        with (
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
+        ):
+            state = self.run_command("Codex", "note", self.OTHER_ID, "Rotate away the finding")
+        self.assertEqual(self.task(state)["review_reopen_history"][0], history)
+        self.assertFalse(any(e.get("event_id") == event["event_id"] for e in ai_status.load_logs()))
+        self.assertEqual(next(h for h in state["handoffs"] if h.get("event_id") == event["event_id"]), handoff)
         state = self.run_command("Codex", "reopen", self.TASK_ID, "Recovery only", "--reason=stale_review_sha")
         task = self.task(state)
         self.assertEqual(task["review_reopen_count"], 1)
@@ -8579,6 +8590,49 @@ class TaskEventPersistenceTests(unittest.TestCase):
         for _ in range(20):
             state = self.run_command("Codex", "reopen", self.TASK_ID, "Recovery only", "--reason=control_plane_recovery")
         self.assertEqual(self.task(state)["review_reopen_history"][0], history)
+        state = self.run_command("Pi", "reopen", self.TASK_ID, "Owner resumes")
+        self.assertEqual(self.task(state)["review_reopen_count"], 1)
+        self.assertEqual(self.task(state)["last_task_event"]["agent"], "Pi")
+        self.assertEqual(len(self.task(state)["review_reopen_history"]), 22)
+
+    def test_failed_save_is_not_durable_evidence_and_retry_has_a_distinct_identity(self) -> None:
+        state = self.run_command("Codex", "note", self.TASK_ID, "Original waiting event")
+        original = self.task(state)["note_history"][0]
+        with (
+            mock.patch.object(ai_status, "save_state", side_effect=OSError("Simulated disk failure")),
+            self.assertRaisesRegex(OSError, "Simulated disk failure"),
+        ):
+            self.run_command("Codex", "note", self.TASK_ID, "Uncommitted event")
+        orphan = ai_status.load_logs()[-1]
+        task = self.task()
+        self.assertEqual(task["note_history"], [original])
+        self.assertEqual(task["task_event_version"], 1)
+        self.assertNotEqual(orphan["event_id"], original["event_id"])
+        state = self.run_command("Codex", "note", self.TASK_ID, "Retry after failed save")
+        committed = self.task(state)["note_history"][-1]
+        # A log append is not a commit receipt: a retry can have the same
+        # per-task version, but it must never reuse the failed event identity.
+        self.assertEqual(committed["event_version"], orphan["event_version"])
+        self.assertNotEqual(committed["event_id"], orphan["event_id"])
+        self.assertNotIn(orphan, self.task(state)["note_history"])
+
+    def test_assignment_cannot_forge_or_reset_native_event_evidence(self) -> None:
+        self.run_command("Codex", "note", self.TASK_ID, "Existing event")
+        before = ai_status.STATUS_FILE.read_bytes()
+        log_before = ai_status.LOG_FILE.read_bytes()
+        for field, value in (
+            ("task_event_version", 0), ("last_task_event", {}),
+            ("note_history", []), ("review_reopen_history", []),
+        ):
+            for task_id in (self.TASK_ID, "ODP-EVENT-NEW"):
+                with (
+                    self.subTest(field=field, task_id=task_id),
+                    mock.patch.dict(os.environ, {"TASK_METADATA_JSON": json.dumps({field: value})}),
+                    self.assertRaisesRegex(SystemExit, "may not set review provenance"),
+                ):
+                    self.run_command("Pi", "assign", task_id, "Pi", "Codex")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log_before)
 
     def test_events_do_not_authorize_continuation_or_clear_independent_blockers(self) -> None:
         self.run_command("Pi", "blocker", self.TASK_ID, "Deployment requires a separate approval", "Human/Ops")
@@ -8596,6 +8650,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
             ("Claude", "progress", (self.TASK_ID, "Not the owner")),
             ("Claude", "reopen", (self.TASK_ID, "Not the reviewer")),
             ("Pi", "approve_continuation", (self.TASK_ID, "Not Human/Ops", "2099-01-01T00:00:00Z")),
+            ("Human/Ops", "approve_continuation", (self.TASK_ID, "Note is not a gate release", "2099-01-01T00:00:00Z")),
             ("Pi", "note", (self.TASK_ID, "Not adjudication", "--blocker-provenance={}")),
         ):
             with self.subTest(command=command), self.assertRaises(SystemExit):

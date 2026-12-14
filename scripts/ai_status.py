@@ -3889,6 +3889,12 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "pre_review",
         "review_submission",
         "last_reopened_by",
+        # Native event evidence must not be forged/reset through assignment
+        # metadata; only the corresponding command may advance its version.
+        "task_event_version",
+        "last_task_event",
+        "note_history",
+        "review_reopen_history",
     }
 )
 
@@ -6655,6 +6661,9 @@ _FORBIDDEN_OPTIONAL_PIN_CORRECTION_TASK_KEYS = (
     "human_continuation_approval_history",
     "blocker_provenance",
     "blocker_provenance_history",
+    "task_event_version",
+    "last_task_event",
+    "note_history",
     "review_reopen_history",
     "last_reopened_at",
     "last_reopened_by",
@@ -7873,8 +7882,10 @@ def task_command_event(
 
     Contract v1: event_id is opaque; event_version is monotonic *per task*,
     allocated under the canonical command lock, not a timestamp, log offset or
-    board write revision. Missing fields on legacy tasks mean unknown history,
-    not an adjudication. Only these commands advance task_event_version.
+    board write revision. Match task_id + event_id + event_version; an append
+    to the activity log alone does not prove the task write committed. Missing
+    fields on legacy tasks mean unknown history, not an adjudication. Only
+    these commands advance task_event_version.
 
     last_task_event is the latest observation, not a resolution marker. Notes
     live in note_history; reviewer reopens live in review_reopen_history and
@@ -7898,7 +7909,7 @@ def task_command_event(
         "message": message,
     }
     task["task_event_version"] = version + 1
-    task["last_task_event"] = deepcopy(event)
+    task["last_task_event"] = event
     return event
 
 
@@ -8186,8 +8197,10 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
             review_reopen_count = current_reopen_count
             task["review_reopen_count"] = current_reopen_count
 
-        raw_history = task.get("review_reopen_history")
-        review_reopen_history = list(raw_history) if isinstance(raw_history, list) else []
+        raw_history = task.get("review_reopen_history", [])
+        if not isinstance(raw_history, list):
+            raise SystemExit("Invalid review_reopen_history; refusing to overwrite event evidence")
+        review_reopen_history = list(raw_history)
         review_reopen_history.append(
             {
                 **event_ref,
@@ -8214,7 +8227,6 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
             }
         )
     event["review_reopen_count"] = task.get("review_reopen_count", 0)
-    task["last_task_event"] = deepcopy(event)
     append_log(event)
 
 
