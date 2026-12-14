@@ -576,7 +576,6 @@ class InterventionWorkflow:
     ) -> Intervention:
         intervention = self._require(intervention_id)
         self._require_status(intervention, {InterventionStatus.ELIGIBLE}, "propose action")
-        resolved_kind = InterventionKind(intervention.kind)
         self._guard_no_bandit_activation(action_spec)
         merged = {**intervention.action_spec, **action_spec}
         self._guard_no_bandit_activation(merged)

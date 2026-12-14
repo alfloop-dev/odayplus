@@ -518,3 +518,415 @@ def test_report_listing_survives_an_unassessable_report() -> None:
         "camp-readable",
         "camp-dark",
     }
+
+
+def _seed_adlift_store(engine, store_id: str, tenant_id: str) -> None:
+    brand_id = "00000000-0000-0000-0000-000000000002"
+    addr_id = "00000000-0000-0000-0000-000000000003"
+    engine.execute(
+        "INSERT OR IGNORE INTO tenants (tenant_id, tenant_name, status) VALUES (?, ?, ?)",
+        (tenant_id, f"Tenant {tenant_id}", "active"),
+    )
+    engine.execute(
+        "INSERT OR IGNORE INTO brands (brand_id, tenant_id, brand_code, brand_name) VALUES (?, ?, ?, ?)",
+        (brand_id, tenant_id, "BRAND-AD", "Brand Ad"),
+    )
+    engine.execute(
+        "INSERT OR IGNORE INTO address_locations (address_id, raw_address) VALUES (?, ?)",
+        (addr_id, "456 Ad Ave"),
+    )
+    engine.execute(
+        "INSERT OR IGNORE INTO stores (store_id, tenant_id, brand_id, store_name, address_id) VALUES (?, ?, ?, ?, ?)",
+        (store_id, tenant_id, brand_id, f"Store {store_id}", addr_id),
+    )
+
+
+def _open_and_execute_ad_case(
+    workflow,
+    *,
+    store_id: str,
+    campaign_id: str,
+    tenant_id: str,
+    executed_at: datetime,
+    dataset_version: str = "sim-v2026.12",
+):
+    from datetime import timedelta
+
+    from modules.intervention.domain.lifecycle import POLICY_VERSION, InterventionKind
+
+    planned_start = executed_at - timedelta(hours=1)
+    planned_end = executed_at + timedelta(days=14)
+    case = workflow.open_case(
+        store_id=store_id,
+        kind=InterventionKind.AD_CAMPAIGN,
+        trigger_ref=f"adlift:{campaign_id}",
+        expected_outcome="incremental gross margin lift",
+        planned_start=planned_start,
+        planned_end=planned_end,
+        created_by="mkt-creator",
+        action_spec={
+            "campaign_id": campaign_id,
+            "action_outcome_binding": {
+                "source_module": "adlift",
+                "action_ref": campaign_id,
+                "tenant_id": tenant_id,
+                "policy_version": POLICY_VERSION,
+                "dataset_version": dataset_version,
+                "external_delivery_executed": False,
+                "exploration_enabled": False,
+            },
+        },
+    )
+    workflow.check_eligibility(case.intervention_id, eligible=True, actor="mkt-creator")
+    workflow.propose_action(
+        case.intervention_id,
+        action_spec={"channel": "paid_search"},
+        actor="mkt-creator",
+    )
+    workflow.check_conflict(case.intervention_id, actor="mkt-creator")
+    workflow.submit_for_approval(case.intervention_id, actor="mkt-creator")
+    workflow.approve(case.intervention_id, actor="ops-manager", reason="approved ad test")
+    return workflow.execute(
+        case.intervention_id, executor="ops-runner", executed_at=executed_at
+    )
+
+
+def test_adlift_writeback_respects_maturity_and_reads_back_from_durable_repositories(
+    tmp_path,
+) -> None:
+    """AdLift report -> immature writeback -> mature sweep -> idempotent replay -> durable readback."""
+    from datetime import timedelta
+
+    import pytest
+
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from modules.intervention.domain.lifecycle import (
+        CALCULATION_VERSION,
+        POLICY_VERSION,
+        InterventionError,
+        InterventionStatus,
+    )
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import (
+        DurableAdLiftRepository,
+        DurableInterventionRepository,
+        DurableLabelRegistry,
+    )
+
+    engine = SqliteEngine(tmp_path / "adlift-writeback-durable.db")
+    try:
+        tenant_id = "00000000-0000-0000-0000-000000000001"
+        _seed_adlift_store(engine, "t1", tenant_id)
+        doc_store = SqliteDocumentStore(engine)
+        adlift_repo = DurableAdLiftRepository(doc_store)
+        intervention_repo = DurableInterventionRepository(doc_store)
+        label_registry = DurableLabelRegistry(doc_store)
+        audit_log = DurableAuditLog(engine)
+
+        workflow = InterventionWorkflow(
+            repository=intervention_repo,
+            audit_log=audit_log,
+            label_hooks=[label_registry],
+        )
+        service = AdLiftService(repository=adlift_repo, intervention_workflow=workflow)
+
+        observations = _flat_observations(
+            treatment_pre=1_000,
+            treatment_post=1_300,
+            control_pre=1_000,
+            control_post=1_100,
+        )
+        campaign = _campaign(observations, campaign_id="camp-durable-1")
+        evaluated = service.evaluate([campaign], generated_at=GENERATED_AT)
+        report = evaluated.reports[0]
+
+        exec_time = datetime(2026, 5, 11, 9, 0, tzinfo=UTC)
+        immature_time = exec_time + timedelta(days=5)
+        mature_time = exec_time + timedelta(days=22)
+
+        case = _open_and_execute_ad_case(
+            workflow,
+            store_id="t1",
+            campaign_id="camp-durable-1",
+            tenant_id=tenant_id,
+            executed_at=exec_time,
+        )
+
+        # Immature writeback stays in EVALUATING, disqualified, zeroed figures, no external delivery.
+        immature_wb = service.writeback_to_intervention(
+            case.intervention_id,
+            campaign_id="camp-durable-1",
+            actor="adlift-worker",
+            now=immature_time,
+            tenant_id=tenant_id,
+            dataset_version="sim-v2026.12",
+            correlation_id="corr-adlift-wb-1",
+        )
+        assert immature_wb.status == "EVALUATING"
+        assert immature_wb.observation_mature is False
+        assert immature_wb.outcome_qualified is False
+        assert immature_wb.external_delivery_executed is False
+        assert "observation_window_not_mature" in immature_wb.disqualification_reasons
+        assert workflow.get(case.intervention_id).effect.incremental_gross_margin == 0.0
+
+        # Mature sweep completes evaluation once and writes durable label + audit.
+        events_before = len(audit_log.list_events(tenant_id=tenant_id))
+        sweep = run_observation_sweep(
+            workflow,
+            job_id="sweep-ad-mature",
+            now=mature_time,
+            tenant_id=tenant_id,
+            adlift_repository=adlift_repo,
+            auto_evaluate=True,
+            expected_policy_version=POLICY_VERSION,
+            expected_dataset_version="sim-v2026.12",
+            correlation_id="corr-adlift-sweep-1",
+        )
+        assert sweep.matured_ids == (case.intervention_id,)
+        assert sweep.evaluated_ids == (case.intervention_id,)
+        assert sweep.qualified_ids == (case.intervention_id,)
+        assert len(audit_log.list_events(tenant_id=tenant_id)) == events_before + 1
+
+        # Idempotent writeback replay on COMPLETED returns replayed=True without duplicate writes.
+        replay = service.writeback_to_intervention(
+            case.intervention_id,
+            campaign_id="camp-durable-1",
+            actor="adlift-worker",
+            report=report,
+            now=mature_time,
+            tenant_id=tenant_id,
+            dataset_version="sim-v2026.12",
+        )
+        assert replay.replayed is True
+        assert replay.status == "COMPLETED"
+        assert replay.outcome_qualified is True
+        assert replay.external_delivery_executed is False
+        assert len(audit_log.list_events(tenant_id=tenant_id)) == events_before + 1
+
+        # A newer AdLift report version cannot overwrite an already COMPLETED intervention.
+        second_report = service.evaluate([campaign], generated_at=mature_time).reports[0]
+        assert second_report.report_version == 2
+        with pytest.raises(InterventionError, match="cannot write back"):
+            service.writeback_to_intervention(
+                case.intervention_id,
+                campaign_id="camp-durable-1",
+                actor="adlift-worker",
+                report=second_report,
+                now=mature_time,
+                tenant_id=tenant_id,
+                dataset_version="sim-v2026.12",
+            )
+
+        # Read back from existing durable repositories by action, snapshot, window, calc version & audit.
+        expected_calc = (
+            f"{CALCULATION_VERSION}|adlift:"
+            f"{report.model_version}:{report.feature_version}:{report.policy_version}"
+        )
+        readbacks = workflow.query_action_outcomes(
+            tenant_id=tenant_id,
+            action_ref="camp-durable-1",
+            action_version="report-v1",
+            snapshot_id="pos-store-t1-20260511",
+            observation_start=exec_time,
+            observation_end=mature_time,
+            calculation_version=expected_calc,
+            audit_event_id=replay.audit_event_id,
+            qualified_only=True,
+            mature_only=True,
+        )
+        assert len(readbacks) == 1
+        rb = readbacks[0]
+        assert rb.intervention.status is InterventionStatus.COMPLETED
+        assert rb.effect is not None
+        assert rb.effect.evidence_level is EvidenceLevel.L3_DID_VALIDATED
+        assert rb.effect.incremental_gross_margin == 2_000.0
+        assert rb.label is not None
+        assert rb.label.audit_event_id == rb.effect.audit_event_id
+        assert rb.label.control_store_ids == ("c1", "c2")
+        assert rb.label.external_delivery_executed is False
+    finally:
+        engine.close()
+
+
+def test_adlift_writeback_counterexamples_and_guards() -> None:
+    """AdLift writeback disqualifies no-control, contaminated, outage, and dark cases; rejects cross-tenant & drift."""
+    from datetime import timedelta
+
+    import pytest
+
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from modules.intervention.domain.lifecycle import (
+        ConfounderEvent,
+        InterventionError,
+    )
+    from modules.intervention.domain.lifecycle import (
+        Recommendation as InterventionRecommendation,
+    )
+    from modules.intervention.infrastructure.repositories import (
+        InMemoryInterventionRepository,
+        InMemoryLabelRegistry,
+    )
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+
+    exec_time = datetime(2026, 5, 11, 9, 0, tzinfo=UTC)
+    mature_time = exec_time + timedelta(days=22)
+
+    def _run_case(campaign: AdCampaign, *, extra_confounders=()):
+        adlift_repo = InMemoryAdLiftRepository()
+        label_reg = InMemoryLabelRegistry()
+        wf = InterventionWorkflow(
+            repository=InMemoryInterventionRepository(),
+            label_hooks=[label_reg],
+        )
+        svc = AdLiftService(repository=adlift_repo, intervention_workflow=wf)
+        svc.evaluate([campaign], generated_at=GENERATED_AT)
+        case = _open_and_execute_ad_case(
+            wf,
+            store_id="t1",
+            campaign_id=campaign.campaign_id,
+            tenant_id="tenant-a",
+            executed_at=exec_time,
+        )
+        wb = svc.writeback_to_intervention(
+            case.intervention_id,
+            campaign_id=campaign.campaign_id,
+            actor="adlift-worker",
+            now=mature_time,
+            tenant_id="tenant-a",
+            dataset_version="sim-v2026.12",
+            extra_confounders=extra_confounders,
+        )
+        return wf, label_reg, svc, case, wb
+
+    # 1. No control group -> disqualified, L1, INCONCLUSIVE.
+    no_ctrl_obs = [
+        _metric(store, day, 1_000 if day <= 10 else 1_300)
+        for store in ("t1", "t2")
+        for day in (*PRE_DAYS, *CAMPAIGN_DAYS)
+    ]
+    wf_nc, _, _, case_nc, wb_nc = _run_case(_campaign(no_ctrl_obs, control_stores=(), campaign_id="camp-nc"))
+    assert wb_nc.outcome_qualified is False
+    assert "no_control_group" in wb_nc.disqualification_reasons
+    assert wf_nc.get(case_nc.intervention_id).effect.can_claim_causal is False
+    assert wf_nc.get(case_nc.intervention_id).effect.recommendation is InterventionRecommendation.INCONCLUSIVE
+
+    # 2. Contamination (concurrent promotion) -> capped at L2, disqualified, INCONCLUSIVE.
+    contam_obs = _flat_observations(
+        treatment_pre=1_000,
+        treatment_post=1_300,
+        control_pre=1_000,
+        control_post=1_100,
+        contaminated_store="t1",
+        contaminating_intervention_id="promo-concurrent-1",
+    )
+    wf_ct, reg_ct, _, case_ct, wb_ct = _run_case(_campaign(contam_obs, campaign_id="camp-contam"))
+    assert wb_ct.outcome_qualified is False
+    assert "confounder:contamination" in wb_ct.disqualification_reasons
+    assert wf_ct.get(case_ct.intervention_id).effect.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert wf_ct.get(case_ct.intervention_id).effect.can_claim_causal is False
+    assert reg_ct.get(case_ct.intervention_id).confounders[0].source_ref == "promo-concurrent-1"
+
+    # 3. Equipment outage confounder -> capped at L2, disqualified, INCONCLUSIVE.
+    clean_obs = _flat_observations(
+        treatment_pre=1_000,
+        treatment_post=1_300,
+        control_pre=1_000,
+        control_post=1_100,
+    )
+    outage = ConfounderEvent(
+        event_id="outage-t1-1",
+        kind="equipment_outage",
+        store_id="t1",
+        started_at=exec_time + timedelta(days=2),
+        ended_at=exec_time + timedelta(days=3),
+    )
+    wf_out, _, _, case_out, wb_out = _run_case(
+        _campaign(clean_obs, campaign_id="camp-outage"),
+        extra_confounders=(outage,),
+    )
+    assert wb_out.outcome_qualified is False
+    assert "confounder:equipment_outage" in wb_out.disqualification_reasons
+    assert wf_out.get(case_out.intervention_id).effect.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert wf_out.get(case_out.intervention_id).effect.can_claim_causal is False
+
+    # 4. Unassessable (NO_TREATMENT_DATA) -> L0, cannot claim effect or causal, zeroed figures.
+    dark_obs = [
+        _metric(store, day, 1_000)
+        for store in ("t1", "t2", "c1", "c2")
+        for day in PRE_DAYS
+    ] + [
+        _metric(store, day, 1_100)
+        for store in ("c1", "c2")
+        for day in CAMPAIGN_DAYS
+    ]
+    wf_dk, _, _, case_dk, wb_dk = _run_case(_campaign(dark_obs, campaign_id="camp-dark-wb"))
+    assert wb_dk.outcome_qualified is False
+    assert "unassessable:NO_TREATMENT_DATA" in wb_dk.disqualification_reasons
+    dark_eff = wf_dk.get(case_dk.intervention_id).effect
+    assert dark_eff.evidence_level is EvidenceLevel.L0_ANECDOTAL
+    assert dark_eff.can_claim_effect is False
+    assert dark_eff.can_claim_causal is False
+    assert dark_eff.incremental_gross_margin == 0.0
+
+    # 5. Cross-tenant, version drift, and observation sweep auto-collection.
+    adlift_repo = InMemoryAdLiftRepository()
+    label_reg = InMemoryLabelRegistry()
+    wf = InterventionWorkflow(
+        repository=InMemoryInterventionRepository(),
+        label_hooks=[label_reg],
+    )
+    svc = AdLiftService(repository=adlift_repo, intervention_workflow=wf)
+    svc.evaluate([_campaign(clean_obs, campaign_id="camp-sweep-ad")], generated_at=GENERATED_AT)
+    case_sw = _open_and_execute_ad_case(
+        wf,
+        store_id="t1",
+        campaign_id="camp-sweep-ad",
+        tenant_id="tenant-a",
+        executed_at=exec_time,
+    )
+    with pytest.raises(InterventionError, match="cross-tenant"):
+        svc.writeback_to_intervention(
+            case_sw.intervention_id,
+            campaign_id="camp-sweep-ad",
+            actor="adlift-worker",
+            now=mature_time,
+            tenant_id="tenant-foreign",
+        )
+    with pytest.raises(InterventionError, match="version drift"):
+        svc.writeback_to_intervention(
+            case_sw.intervention_id,
+            campaign_id="camp-sweep-ad",
+            actor="adlift-worker",
+            now=mature_time,
+            tenant_id="tenant-a",
+            expected_dataset_version="ds-drifted",
+        )
+
+    sweep_res = run_observation_sweep(
+        wf,
+        job_id="sweep-ad-auto",
+        now=mature_time,
+        tenant_id="tenant-a",
+        adlift_repository=adlift_repo,
+        auto_evaluate=True,
+    )
+    assert sweep_res.collected_ids == (case_sw.intervention_id,)
+    assert sweep_res.evaluated_ids == (case_sw.intervention_id,)
+    assert sweep_res.qualified_ids == (case_sw.intervention_id,)
+    assert label_reg.get(case_sw.intervention_id).outcome_qualified is True
+    # Repeat sweep is idempotent (no-op).
+    assert (
+        run_observation_sweep(
+            wf,
+            job_id="sweep-ad-repeat",
+            now=mature_time,
+            tenant_id="tenant-a",
+            adlift_repository=adlift_repo,
+            auto_evaluate=True,
+        ).evaluated_ids
+        == ()
+    )
+

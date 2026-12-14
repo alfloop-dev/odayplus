@@ -3191,3 +3191,701 @@ def test_adjust_date_overflow_year_9999_returns_422_without_writes():
     assert response.status_code == 422, response.text
     assert workflow.get(case.intervention_id).to_dict() == before
     assert [event for event in app.state.audit_log.list_events() if event.event_type == "intervention.lifecycle.v1"] == audit_before
+
+
+def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp_path) -> None:
+    """PriceOps action -> Intervention approval/execution -> maturity sweep -> durable readback."""
+    from modules.intervention.domain.lifecycle import (
+        CALCULATION_VERSION,
+        POLICY_VERSION,
+        ControlGroupSpec,
+    )
+    from modules.priceops import (
+        PriceConstraints,
+        PriceElasticityEstimate,
+        PriceOpsService,
+        PricingPlanItem,
+    )
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.repositories import (
+        DurableLabelRegistry,
+        DurablePriceOpsRepository,
+    )
+
+    engine = SqliteEngine(tmp_path / "priceops-action-outcome.db")
+    try:
+        store_id = "store-priceops-durable"
+        tenant_id = "00000000-0000-0000-0000-000000000001"
+        _seed_store(engine, store_id=store_id)
+        doc_store = SqliteDocumentStore(engine)
+        intervention_repo = DurableInterventionRepository(doc_store)
+        label_registry = DurableLabelRegistry(doc_store)
+        audit_log = DurableAuditLog(engine)
+        priceops_repo = DurablePriceOpsRepository(doc_store)
+
+        workflow = InterventionWorkflow(
+            repository=intervention_repo,
+            audit_log=audit_log,
+            label_hooks=[label_registry],
+        )
+        priceops = PriceOpsService(repository=priceops_repo)
+
+        item = PricingPlanItem.create(
+            store_id=store_id,
+            machine_type="washer-20kg",
+            constraints=PriceConstraints(
+                unit_cost=3.0,
+                current_price=5.0,
+                margin_floor_ratio=0.2,
+                max_increase_pct=0.2,
+                max_decrease_pct=0.2,
+                price_ladder_step=0.5,
+            ),
+            baseline_demand=1000.0,
+            elasticity=PriceElasticityEstimate(
+                elasticity_value=-1.2,
+                confidence=0.85,
+                prediction_origin_time=START,
+            ),
+        )
+        plan = priceops.create_plan(
+            tenant_id=tenant_id,
+            items=[item],
+            correlation_id="corr-priceops-1",
+            created_at=START,
+            created_by="pricing-analyst",
+        )
+        sim = priceops.simulate(plan.plan_id, generated_at=START)
+        opt = priceops.optimize(plan.plan_id, optimized_at=START)
+        priceops.submit_for_approval(plan.plan_id, actor="pricing-analyst", occurred_at=START)
+        priceops.approve(
+            plan.plan_id,
+            actor_id="pricing-approver",
+            reason="margin guardrail verified",
+            approved_at=START,
+        )
+        activation = priceops.activate(
+            plan.plan_id,
+            executor="ops-runner",
+            correlation_id="corr-priceops-1",
+            executed_at=EXEC_TIME,
+        )
+        priceops.start_observation(plan.plan_id, start_time=EXEC_TIME)
+        eval_res = priceops.evaluate(
+            plan.plan_id,
+            actual_gross_margin=sim.expected_gross_margin + opt.total_incremental_gross_margin,
+            measurement_method="did",
+            evidence_level=EvidenceLevel.L3_DID_VALIDATED,
+            outcome_window=(EXEC_TIME, EXEC_TIME + timedelta(days=21)),
+            generated_at=MATURE_TIME,
+        )
+
+        # Consuming PriceOps handoff starts at CANDIDATE; approval cannot be bypassed.
+        case = workflow.open_case_from_priceops(
+            handoff=activation.handoff,
+            store_id=store_id,
+            created_by="pricing-analyst",
+            planned_start=START,
+            planned_end=END,
+            expected_outcome="lift store gross margin without constraint violation",
+            tenant_id=tenant_id,
+            dataset_version="sim-v2026.12",
+            source_snapshot_ids=("snap-pos-001", "snap-pos-002"),
+            action_version="price-plan-v1",
+            rollback_plan_id=activation.rollback_plan.rollback_plan_id,
+            idempotency_key="handoff-idem-1",
+        )
+        assert case.status is InterventionStatus.CANDIDATE
+        with pytest.raises(InterventionError, match="cannot execute"):
+            workflow.execute(case.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
+
+        # Standard approval & execution.
+        workflow.check_eligibility(case.intervention_id, eligible=True, actor="supervisor-a")
+        workflow.propose_action(
+            case.intervention_id,
+            action_spec={"rollback_plan": activation.rollback_plan.rollback_plan_id},
+            actor="pricing-analyst",
+        )
+        workflow.check_conflict(case.intervention_id, actor="pricing-analyst")
+        workflow.submit_for_approval(case.intervention_id, actor="pricing-analyst")
+        workflow.approve(case.intervention_id, actor="ops-manager", reason="approved price pilot")
+        observing = workflow.execute(
+            case.intervention_id,
+            executor="ops-runner",
+            executed_at=EXEC_TIME,
+            correlation_id="corr-exec-1",
+        )
+        assert observing.status is InterventionStatus.OBSERVING
+
+        # Collect PriceOps outcome with qualified matched controls.
+        collected = workflow.collect_priceops_outcome(
+            case.intervention_id,
+            evaluation=eval_res.evaluation,
+            actor="analyst-a",
+            incremental_revenue=25_000.0,
+            has_control_group=True,
+            pretrend_status=PretrendStatus.PASS,
+            treatment_store_ids=(store_id,),
+            control_store_ids=("store-ctrl-1", "store-ctrl-2"),
+            control_group=ControlGroupSpec(
+                control_store_ids=("store-ctrl-1", "store-ctrl-2"),
+                matched_pairs=((store_id, "store-ctrl-1"),),
+                matching_method="nearest_pre_average",
+                pretrend_status=PretrendStatus.PASS,
+            ),
+            source_snapshot_ids=("snap-pos-003",),
+            dataset_version="sim-v2026.12",
+            action_version="price-plan-v1",
+            tenant_id=tenant_id,
+            idempotency_key="outcome-priceops-1",
+            correlation_id="corr-outcome-1",
+        )
+        assert collected.outcome is not None
+        assert collected.outcome.action_ref == plan.plan_id
+        assert collected.outcome.action_version == "price-plan-v1"
+        assert collected.outcome.exposure is not None
+        assert collected.outcome.exposure.external_delivery_executed is False
+        assert collected.outcome.exposure.exploration_enabled is False
+
+        # Immature sweep does not evaluate or write a qualified label.
+        early_sweep = run_observation_sweep(
+            workflow,
+            job_id="sweep-early",
+            now=IMMATURE_TIME,
+            tenant_id=tenant_id,
+            auto_evaluate=True,
+        )
+        assert early_sweep.pending_ids == (case.intervention_id,)
+        assert early_sweep.evaluated_ids == ()
+        assert label_registry.get(case.intervention_id) is None
+
+        # Explicit immature evaluate stays in EVALUATING, disqualified, and cannot close.
+        immature_eval = workflow.evaluate_effect(
+            case.intervention_id,
+            actor="analyst-a",
+            now=IMMATURE_TIME,
+            tenant_id=tenant_id,
+            correlation_id="corr-immature-1",
+        )
+        assert immature_eval.intervention.status is InterventionStatus.EVALUATING
+        assert immature_eval.effect.observation_mature is False
+        assert immature_eval.effect.outcome_qualified is False
+        assert immature_eval.effect.can_claim_effect is False
+        assert immature_eval.effect.can_claim_causal is False
+        assert "observation_window_not_mature" in immature_eval.effect.disqualification_reasons
+
+        # Mature sweep finishes evaluation once and writes durable label & audit.
+        events_before_mature = len(audit_log.list_events(tenant_id=tenant_id))
+        mature_sweep = run_observation_sweep(
+            workflow,
+            job_id="sweep-mature",
+            now=MATURE_TIME,
+            tenant_id=tenant_id,
+            auto_evaluate=True,
+            expected_policy_version=POLICY_VERSION,
+            expected_dataset_version="sim-v2026.12",
+            correlation_id="corr-mature-1",
+        )
+        assert mature_sweep.matured_ids == (case.intervention_id,)
+        assert mature_sweep.evaluated_ids == (case.intervention_id,)
+        assert mature_sweep.qualified_ids == (case.intervention_id,)
+        assert mature_sweep.disqualified_ids == ()
+        events_after_mature = len(audit_log.list_events(tenant_id=tenant_id))
+        assert events_after_mature == events_before_mature + 1
+
+        # Repeat sweep is a strict no-op (result written once).
+        repeat_sweep = run_observation_sweep(
+            workflow,
+            job_id="sweep-repeat",
+            now=MATURE_TIME,
+            tenant_id=tenant_id,
+            auto_evaluate=True,
+        )
+        assert repeat_sweep.evaluated_ids == ()
+        assert len(audit_log.list_events(tenant_id=tenant_id)) == events_after_mature
+
+        # Read back from existing durable repositories by action, snapshot, window, calc version & audit.
+        expected_calc = f"{CALCULATION_VERSION}|priceops:did"
+        by_action = workflow.query_action_outcomes(
+            tenant_id=tenant_id,
+            action_ref=plan.plan_id,
+            action_version="price-plan-v1",
+            snapshot_id="snap-pos-001",
+            observation_start=EXEC_TIME,
+            observation_end=MATURE_TIME,
+            calculation_version=expected_calc,
+            qualified_only=True,
+            mature_only=True,
+        )
+        assert len(by_action) == 1
+        readback = by_action[0]
+        assert readback.intervention.status is InterventionStatus.COMPLETED
+        assert readback.effect is not None and readback.effect.outcome_qualified is True
+        assert readback.effect.evidence_level is EvidenceLevel.L3_DID_VALIDATED
+        assert readback.label is not None
+        assert readback.label.audit_event_id == readback.effect.audit_event_id
+        assert readback.label.external_delivery_executed is False
+        assert readback.label.source_snapshot_ids == (
+            "snap-pos-001",
+            "snap-pos-002",
+            "snap-pos-003",
+        )
+
+        by_audit = workflow.query_action_outcomes(
+            tenant_id=tenant_id,
+            audit_event_id=readback.effect.audit_event_id,
+        )
+        assert len(by_audit) == 1
+        assert by_audit[0].intervention.intervention_id == case.intervention_id
+
+        # Cross-tenant readback returns empty.
+        assert (
+            workflow.query_action_outcomes(
+                tenant_id="00000000-0000-0000-0000-000000000099",
+                action_ref=plan.plan_id,
+            )
+            == []
+        )
+    finally:
+        engine.close()
+
+
+def test_action_outcome_counterexamples_disqualify_and_block_causal_claims() -> None:
+    """Counterexamples: no control, control overlap, concurrent promotion, and equipment outage."""
+    from modules.intervention.domain.lifecycle import ConfounderEvent, ControlGroupSpec
+
+    # 1. No control group -> disqualified, L1, INCONCLUSIVE.
+    wf1, reg1 = _new_workflow()
+    c_no_ctrl = _open_case(wf1, store_id="store-no-ctrl-ce")
+    _drive_to_approved(wf1, c_no_ctrl.intervention_id)
+    wf1.execute(c_no_ctrl.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
+    wf1.collect_outcome(
+        c_no_ctrl.intervention_id,
+        actor="analyst-a",
+        incremental_revenue=15_000.0,
+        incremental_gross_margin=6_000.0,
+        has_control_group=False,
+        pretrend_status=PretrendStatus.INCONCLUSIVE,
+        treatment_store_count=1,
+        control_store_count=0,
+        evaluation_method=EvaluationMethod.BEFORE_AFTER,
+    )
+    res_no_ctrl = wf1.evaluate_effect(c_no_ctrl.intervention_id, actor="analyst-a", now=MATURE_TIME)
+    assert res_no_ctrl.effect.outcome_qualified is False
+    assert res_no_ctrl.effect.can_claim_causal is False
+    assert res_no_ctrl.effect.recommendation is Recommendation.INCONCLUSIVE
+    assert "no_control_group" in res_no_ctrl.effect.disqualification_reasons
+    assert reg1.get(c_no_ctrl.intervention_id).outcome_qualified is False
+
+    # 2. Control group overlaps treatment store -> disqualified, L1, INCONCLUSIVE.
+    wf2, _ = _new_workflow()
+    c_overlap = _open_case(wf2, store_id="store-ctrl-overlap")
+    _drive_to_approved(wf2, c_overlap.intervention_id)
+    wf2.execute(c_overlap.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
+    wf2.collect_outcome(
+        c_overlap.intervention_id,
+        actor="analyst-a",
+        incremental_revenue=15_000.0,
+        incremental_gross_margin=6_000.0,
+        has_control_group=True,
+        pretrend_status=PretrendStatus.PASS,
+        treatment_store_count=1,
+        control_store_count=1,
+        evaluation_method=EvaluationMethod.DID,
+        treatment_store_ids=("store-ctrl-overlap",),
+        control_store_ids=("store-ctrl-overlap",),
+        control_group=ControlGroupSpec(
+            control_store_ids=("store-ctrl-overlap",),
+            pretrend_status=PretrendStatus.PASS,
+        ),
+    )
+    res_overlap = wf2.evaluate_effect(c_overlap.intervention_id, actor="analyst-a", now=MATURE_TIME)
+    assert res_overlap.effect.outcome_qualified is False
+    assert res_overlap.effect.can_claim_causal is False
+    assert res_overlap.effect.evidence_level is EvidenceLevel.L1_BEFORE_AFTER
+    assert res_overlap.effect.recommendation is Recommendation.INCONCLUSIVE
+    assert "control_overlaps_treatment" in res_overlap.effect.disqualification_reasons
+
+    # 3. Concurrent promotion confounder -> capped at L2, disqualified, INCONCLUSIVE.
+    wf3, reg3 = _new_workflow()
+    c_promo = _open_case(wf3, store_id="store-promo-conf")
+    _drive_to_approved(wf3, c_promo.intervention_id)
+    wf3.execute(c_promo.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
+    wf3.collect_outcome(
+        c_promo.intervention_id,
+        actor="analyst-a",
+        incremental_revenue=45_000.0,
+        incremental_gross_margin=18_000.0,
+        has_control_group=True,
+        pretrend_status=PretrendStatus.PASS,
+        treatment_store_count=1,
+        control_store_count=2,
+        evaluation_method=EvaluationMethod.DID,
+        treatment_store_ids=("store-promo-conf",),
+        control_store_ids=("store-ctrl-a", "store-ctrl-b"),
+        confounders=(
+            ConfounderEvent(
+                event_id="conf-promo-1",
+                kind="concurrent_promotion",
+                store_id="store-promo-conf",
+                started_at=EXEC_TIME + timedelta(days=2),
+                ended_at=EXEC_TIME + timedelta(days=5),
+                description="weekend flash discount",
+            ),
+        ),
+    )
+    res_promo = wf3.evaluate_effect(c_promo.intervention_id, actor="analyst-a", now=MATURE_TIME)
+    assert res_promo.effect.outcome_qualified is False
+    assert res_promo.effect.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert res_promo.effect.can_claim_causal is False
+    assert res_promo.effect.recommendation is Recommendation.INCONCLUSIVE
+    assert "confounder:concurrent_promotion" in res_promo.effect.disqualification_reasons
+    assert reg3.get(c_promo.intervention_id).confounders[0].event_id == "conf-promo-1"
+
+    # 4. Overlapping executed PROMOTION intervention auto-detected as confounder.
+    wf4, _ = _new_workflow()
+    target = _open_case(wf4, store_id="store-overlap-promo")
+    _drive_to_approved(wf4, target.intervention_id)
+    wf4.execute(target.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
+    wf4.collect_outcome(
+        target.intervention_id,
+        actor="analyst-a",
+        incremental_revenue=30_000.0,
+        incremental_gross_margin=12_000.0,
+        has_control_group=True,
+        pretrend_status=PretrendStatus.PASS,
+        treatment_store_count=1,
+        control_store_count=2,
+        evaluation_method=EvaluationMethod.DID,
+        treatment_store_ids=("store-overlap-promo",),
+        control_store_ids=("store-ctrl-x", "store-ctrl-y"),
+    )
+    other_promo = wf4.open_case(
+        store_id="store-overlap-promo",
+        kind=InterventionKind.PROMOTION,
+        trigger_ref="promo-overlap",
+        expected_outcome="promo lift",
+        planned_start=START,
+        planned_end=END,
+        created_by="mkt-a",
+    )
+    wf4.check_eligibility(other_promo.intervention_id, eligible=True, actor="mkt-a")
+    wf4.propose_action(other_promo.intervention_id, action_spec={}, actor="mkt-a")
+    wf4.check_conflict(
+        other_promo.intervention_id,
+        actor="ops-manager",
+        allow_overlap=True,
+        reason="overlap test",
+    )
+    wf4.submit_for_approval(other_promo.intervention_id, actor="mkt-a")
+    wf4.approve(other_promo.intervention_id, actor="ops-manager", reason="approved")
+    wf4.execute(
+        other_promo.intervention_id,
+        executor="ops-runner",
+        executed_at=EXEC_TIME + timedelta(days=1),
+    )
+    res_auto_promo = wf4.evaluate_effect(
+        target.intervention_id, actor="analyst-a", now=MATURE_TIME
+    )
+    assert res_auto_promo.effect.outcome_qualified is False
+    assert res_auto_promo.effect.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert res_auto_promo.effect.can_claim_causal is False
+    assert "confounder:concurrent_promotion" in res_auto_promo.effect.disqualification_reasons
+
+    # 5. Equipment outage confounder -> capped at L2, disqualified, INCONCLUSIVE.
+    wf5, _ = _new_workflow()
+    c_outage = _open_case(wf5, store_id="store-outage")
+    _drive_to_approved(wf5, c_outage.intervention_id)
+    wf5.execute(c_outage.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
+    wf5.collect_outcome(
+        c_outage.intervention_id,
+        actor="analyst-a",
+        incremental_revenue=10_000.0,
+        incremental_gross_margin=4_000.0,
+        has_control_group=True,
+        pretrend_status=PretrendStatus.PASS,
+        treatment_store_count=1,
+        control_store_count=2,
+        evaluation_method=EvaluationMethod.DID,
+        treatment_store_ids=("store-outage",),
+        control_store_ids=("store-ctrl-1", "store-ctrl-2"),
+    )
+    res_outage = wf5.evaluate_effect(
+        c_outage.intervention_id,
+        actor="analyst-a",
+        now=MATURE_TIME,
+        extra_confounders=(
+            ConfounderEvent(
+                event_id="outage-washer-3",
+                kind="equipment_outage",
+                store_id="store-outage",
+                started_at=EXEC_TIME + timedelta(days=4),
+                ended_at=EXEC_TIME + timedelta(days=6),
+                description="27kg washer compressor outage",
+            ),
+        ),
+    )
+    assert res_outage.effect.outcome_qualified is False
+    assert res_outage.effect.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert res_outage.effect.can_claim_causal is False
+    assert res_outage.effect.recommendation is Recommendation.INCONCLUSIVE
+    assert "confounder:equipment_outage" in res_outage.effect.disqualification_reasons
+
+
+def test_action_outcome_guards_idempotency_tenant_version_drift_and_no_bandit() -> None:
+    """Reject bandit activation, cross-tenant, version drift, and conflicting replays."""
+    from modules.intervention.domain.lifecycle import ActionExposure
+
+    workflow, registry = _new_workflow()
+
+    # Bandit activation is prohibited at handoff, open_case, propose_action, and outcome exposure.
+    handoff = {
+        "plan_id": "plan-bandit-1",
+        "handoff_id": "handoff-bandit-1",
+        "execution_id": "exec-bandit-1",
+        "treatments": (),
+        "label_registry_entry_id": "lbl-1",
+        "correlation_id": "corr-1",
+    }
+    with pytest.raises(InterventionError, match="bandit exploration"):
+        workflow.open_case_from_priceops(
+            handoff=handoff,
+            store_id="store-guard",
+            created_by="creator-a",
+            planned_start=START,
+            planned_end=END,
+            expected_outcome="test",
+            exploration_enabled=True,
+        )
+    with pytest.raises(InterventionError, match="bandit exploration"):
+        workflow.open_case(
+            store_id="store-guard",
+            kind=InterventionKind.PRICE_CHANGE,
+            trigger_ref="t1",
+            expected_outcome="test",
+            planned_start=START,
+            planned_end=END,
+            created_by="creator-a",
+            action_spec={"exploration_enabled": True},
+        )
+
+    # Idempotent PriceOps handoff replay & conflict rejection.
+    case = workflow.open_case_from_priceops(
+        handoff=handoff,
+        store_id="store-guard",
+        created_by="creator-a",
+        planned_start=START,
+        planned_end=END,
+        expected_outcome="lift margin",
+        tenant_id="tenant-alpha",
+        dataset_version="ds-v1",
+        source_snapshot_ids=("snap-1",),
+        action_version="act-v1",
+        idempotency_key="priceops-handoff-key",
+    )
+    replay_case = workflow.open_case_from_priceops(
+        handoff=handoff,
+        store_id="store-guard",
+        created_by="creator-a",
+        planned_start=START,
+        planned_end=END,
+        expected_outcome="lift margin",
+        tenant_id="tenant-alpha",
+        dataset_version="ds-v1",
+        source_snapshot_ids=("snap-1",),
+        action_version="act-v1",
+        idempotency_key="priceops-handoff-key",
+    )
+    assert replay_case.intervention_id == case.intervention_id
+    assert len(workflow.list_by_store("store-guard")) == 1
+
+    with pytest.raises(InterventionError, match="idempotency conflict"):
+        workflow.open_case_from_priceops(
+            handoff=handoff,
+            store_id="store-guard",
+            created_by="creator-a",
+            planned_start=START,
+            planned_end=END,
+            expected_outcome="lift margin",
+            tenant_id="tenant-alpha",
+            dataset_version="ds-v2-changed",
+            source_snapshot_ids=("snap-1",),
+            action_version="act-v1",
+            idempotency_key="priceops-handoff-key",
+        )
+
+    _drive_to_approved(workflow, case.intervention_id)
+    workflow.execute(case.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
+
+    # Bandit exposure rejected.
+    with pytest.raises(InterventionError, match="bandit exploration"):
+        workflow.collect_outcome(
+            case.intervention_id,
+            actor="analyst-a",
+            incremental_revenue=1000.0,
+            incremental_gross_margin=400.0,
+            has_control_group=True,
+            pretrend_status=PretrendStatus.PASS,
+            treatment_store_count=1,
+            control_store_count=1,
+            evaluation_method=EvaluationMethod.DID,
+            exposure=ActionExposure(
+                source_module="priceops",
+                action_ref="plan-bandit-1",
+                action_version="act-v1",
+                execution_id="exec-bandit-1",
+                exploration_enabled=True,
+            ),
+        )
+
+    # Cross-tenant collect rejected.
+    with pytest.raises(InterventionError, match="cross-tenant"):
+        workflow.collect_outcome(
+            case.intervention_id,
+            actor="analyst-a",
+            incremental_revenue=1000.0,
+            incremental_gross_margin=400.0,
+            has_control_group=True,
+            pretrend_status=PretrendStatus.PASS,
+            treatment_store_count=1,
+            control_store_count=1,
+            evaluation_method=EvaluationMethod.DID,
+            tenant_id="tenant-beta",
+        )
+
+    # Version drift rejections (policy, action_version, dataset_version, snapshot_ids).
+    for kwargs in (
+        {"expected_policy_version": "policy-drifted"},
+        {"expected_action_version": "act-drifted"},
+        {"expected_dataset_version": "ds-drifted"},
+        {"expected_snapshot_ids": ("snap-different",)},
+    ):
+        with pytest.raises(InterventionError, match="version drift"):
+            workflow.collect_outcome(
+                case.intervention_id,
+                actor="analyst-a",
+                incremental_revenue=1000.0,
+                incremental_gross_margin=400.0,
+                has_control_group=True,
+                pretrend_status=PretrendStatus.PASS,
+                treatment_store_count=1,
+                control_store_count=1,
+                evaluation_method=EvaluationMethod.DID,
+                tenant_id="tenant-alpha",
+                **kwargs,
+            )
+
+    # Valid collect + idempotent replay + conflicting replay.
+    collected = workflow.collect_outcome(
+        case.intervention_id,
+        actor="analyst-a",
+        incremental_revenue=20_000.0,
+        incremental_gross_margin=8_000.0,
+        has_control_group=True,
+        pretrend_status=PretrendStatus.PASS,
+        treatment_store_count=1,
+        control_store_count=2,
+        evaluation_method=EvaluationMethod.DID,
+        treatment_store_ids=("store-guard",),
+        control_store_ids=("ctrl-1", "ctrl-2"),
+        tenant_id="tenant-alpha",
+        idempotency_key="collect-idem-1",
+    )
+    events_after_collect = len(workflow.audit_log.list_events())
+    replay_collect = workflow.collect_outcome(
+        case.intervention_id,
+        actor="analyst-a",
+        incremental_revenue=20_000.0,
+        incremental_gross_margin=8_000.0,
+        has_control_group=True,
+        pretrend_status=PretrendStatus.PASS,
+        treatment_store_count=1,
+        control_store_count=2,
+        evaluation_method=EvaluationMethod.DID,
+        treatment_store_ids=("store-guard",),
+        control_store_ids=("ctrl-1", "ctrl-2"),
+        tenant_id="tenant-alpha",
+        idempotency_key="collect-idem-1",
+    )
+    assert replay_collect == collected
+    assert len(workflow.audit_log.list_events()) == events_after_collect
+
+    with pytest.raises(InterventionError, match="idempotency conflict"):
+        workflow.collect_outcome(
+            case.intervention_id,
+            actor="analyst-a",
+            incremental_revenue=99_999.0,
+            incremental_gross_margin=8_000.0,
+            has_control_group=True,
+            pretrend_status=PretrendStatus.PASS,
+            treatment_store_count=1,
+            control_store_count=2,
+            evaluation_method=EvaluationMethod.DID,
+            treatment_store_ids=("store-guard",),
+            control_store_ids=("ctrl-1", "ctrl-2"),
+            tenant_id="tenant-alpha",
+            idempotency_key="collect-idem-1",
+        )
+
+    # Cross-tenant & version-drift evaluate rejected.
+    with pytest.raises(InterventionError, match="cross-tenant"):
+        workflow.evaluate_effect(
+            case.intervention_id,
+            actor="analyst-a",
+            now=MATURE_TIME,
+            tenant_id="tenant-beta",
+        )
+    with pytest.raises(InterventionError, match="version drift"):
+        workflow.evaluate_effect(
+            case.intervention_id,
+            actor="analyst-a",
+            now=MATURE_TIME,
+            tenant_id="tenant-alpha",
+            expected_dataset_version="ds-drifted",
+        )
+
+    # Observation sweep skips foreign tenant with explicit reason, then evaluates matching tenant.
+    foreign_sweep = run_observation_sweep(
+        workflow,
+        job_id="sweep-foreign",
+        now=MATURE_TIME,
+        tenant_id="tenant-beta",
+        auto_evaluate=True,
+    )
+    assert foreign_sweep.evaluated_ids == ()
+    assert case.intervention_id in foreign_sweep.skipped_ids
+    assert foreign_sweep.skip_reasons[case.intervention_id] == "cross_tenant"
+
+    ok_eval = workflow.evaluate_effect(
+        case.intervention_id,
+        actor="analyst-a",
+        now=MATURE_TIME,
+        tenant_id="tenant-alpha",
+    )
+    assert ok_eval.intervention.status is InterventionStatus.COMPLETED
+    assert ok_eval.effect.outcome_qualified is True
+    assert registry.get(case.intervention_id).outcome_qualified is True
+
+    # Post-COMPLETED re-evaluation or new outcome writeback is rejected.
+    with pytest.raises(InterventionError, match="cannot evaluate effect"):
+        workflow.evaluate_effect(
+            case.intervention_id,
+            actor="analyst-a",
+            now=MATURE_TIME,
+            tenant_id="tenant-alpha",
+        )
+    with pytest.raises(InterventionError, match="cannot collect outcome"):
+        workflow.collect_outcome(
+            case.intervention_id,
+            actor="analyst-a",
+            incremental_revenue=25_000.0,
+            incremental_gross_margin=9_000.0,
+            has_control_group=True,
+            pretrend_status=PretrendStatus.PASS,
+            treatment_store_count=1,
+            control_store_count=2,
+            evaluation_method=EvaluationMethod.DID,
+            tenant_id="tenant-alpha",
+            idempotency_key="collect-idem-2",
+        )
+
