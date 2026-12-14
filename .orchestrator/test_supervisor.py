@@ -12013,6 +12013,8 @@ class WorkerReassignmentTests(unittest.TestCase):
             {"next": "Awaiting human approval before continuing"},
             {"review_reopen_history": [{"is_churn": True, "message": "Operator sign-off still required"}],
              "next": "stale provider note"},
+            {"review_reopen_history": [{"message": "Operator sign-off still required"},
+                                       {"reason": "control_plane_recovery", "message": "provider restored"}]},
         ):
             status = self._churn_status(12)
             status["tasks"][0].update(change)
@@ -12136,11 +12138,26 @@ class WorkerReassignmentTests(unittest.TestCase):
             source.return_value.agents = {"Claude", "Codex", "Antigravity"}
             source.return_value.pools = set()
             self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, {}, status))
-        self.assertEqual(persist.call_args.kwargs["new_status"], "blocked")
-        self.assertEqual(persist.call_args.kwargs["new_waiting_for"], "Antigravity")
+        # Keep the existing actors/status, not a new synthetic Human/Ops wait.
+        # Repair planning is not permission to submit/execute an invalid review.
+        self.assertIsNone(persist.call_args.kwargs["new_status"])
+        self.assertIsNone(persist.call_args.kwargs["new_waiting_for"])
         self.assertEqual(persist.call_args.kwargs["new_owner"], "Antigravity")
         self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Claude")
+        self.assertIn("repair reviewer eligibility before review submission", persist.call_args.kwargs["message"])
         self.assertIs(persist.call_args.kwargs["status_snapshot"], status)
+
+    def test_review_churn_leaves_live_or_pending_worker_custody_untouched(self) -> None:
+        status = self._churn_status(12)
+        status["tasks"][0]["branch"] = "task/P3-ESCALATE"
+        state = {"workers": {"run": {"task_id": "P3-ESCALATE", "status": "running", "workspace_path": "/tmp/existing"}}}
+        before = deepcopy((status, state))
+        with mock.patch.object(supervisor, "persist_task_reassignment") as persist:
+            self.assertFalse(supervisor.reassign_tasks_after_review_churn(
+                self._escalation_config(), state, status, skip_task_ids={"P3-ESCALATE"},
+            ))
+        persist.assert_not_called()
+        self.assertEqual((status, state), before)
 
     def test_review_churn_reassignment_is_idempotent_until_two_more_reopens(self) -> None:
         status = {

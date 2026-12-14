@@ -3448,10 +3448,12 @@ def reassign_tasks_after_review_churn(
                 role=ROLE_REVIEWER,
             ):
                 continue
-            # Keep work and actors intact; a plan is not proof of independence.
-            # Native assignment repair can restore a legal reviewer later.
+            # Do not rotate into an unreviewable pair or invent another wait
+            # state. Keep the original actors/status for engineering repair;
+            # native reviewer assignment/submission/dispatch still require
+            # proof of source independence before any review can execute.
             recovery_reason = f"no independent reviewer is configured for proposed owner {new_owner}"
-            recovery_status = "blocked"
+            recovery_status = None
             new_owner, new_reviewer = owner, reviewer
 
         message = (
@@ -3468,8 +3470,8 @@ def reassign_tasks_after_review_churn(
                 "run the task's declared verification and related regressions, then submit the exact new head "
                 "for independent review. Preserve existing commits, review history and external acceptance."
             )
-            if recovery_status == "blocked":
-                message += " Supervisor must repair reviewer eligibility before dispatch; no review independence is waived."
+            if recovery_status is None:
+                message += " Supervisor must repair reviewer eligibility before review submission; no review independence is waived."
         if not persist_task_reassignment(
             config,
             task_id=task_id,
@@ -3477,8 +3479,8 @@ def reassign_tasks_after_review_churn(
             new_reviewer=new_reviewer,
             message=message,
             new_status=recovery_status,
-            new_waiting_for=owner if recovery_status == "blocked" else None,
-            handoff_to=new_owner if recovery_status == "todo" else None,
+            new_waiting_for=None,
+            handoff_to=new_owner,
             handoff_from=owner,
             task_updates={
                 "review_churn_reassigned_at_count": reopen_count,
