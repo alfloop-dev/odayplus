@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -8,6 +9,7 @@ import pytest
 
 from models.shared_ml import (
     BacktestReceipt,
+    MetricThreshold,
     ModelAlias,
     ModelCardApproval,
     ValidationStatus,
@@ -24,6 +26,7 @@ from shared.governance import (
     default_model_performance_drift_policy,
 )
 from shared.infrastructure.persistence import (
+    DurableAuditLog,
     DurableLearningHubRepository,
     SqliteDocumentStore,
     SqliteEngine,
@@ -36,9 +39,9 @@ from tests.integration._learninghub_fixtures import (
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 
 
-def _setup_service(repo=None):
+def _setup_service(repo=None, *, audit_log=None):
     repository = repo or InMemoryLearningHubRepository()
-    audit_log = InMemoryAuditLog()
+    audit_log = audit_log or InMemoryAuditLog()
     service = LearningHubService(
         repository=repository,
         registry=MlflowRegistryAdapter(repository),
@@ -91,6 +94,118 @@ def test_backtest_receipt_validation_and_serialization():
             code_version="git-sha-abc",
             decision_policy_version_id="policy-v1:tenant-001",
         )
+
+
+def test_backtest_receipt_serializes_nested_non_finite_values_without_changing_inputs():
+    receipt = BacktestReceipt(
+        receipt_id="backtest-non-finite",
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.0",
+        dataset_snapshot_id="snapshot-001",
+        code_version="git-sha-abc",
+        decision_policy_version_id="policy-v1:tenant-001",
+        status=ValidationStatus.FAILED,
+        metrics={"normalized_mae": float("nan"), "zero": 0.0},
+        baseline_metrics={"normalized_mae": float("inf"), "zero": 0.0},
+        horizon_metrics={4: {"mae": float("-inf"), "zero": 0.0}},
+        calibration_summary={"bins": [{"coverage": float("nan"), "count": 0}]},
+    )
+
+    payload = receipt.to_dict()
+    assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+    assert payload["metrics"] == {"normalized_mae": None, "zero": 0.0}
+    assert payload["baseline_metrics"] == {"normalized_mae": None, "zero": 0.0}
+    assert payload["horizon_metrics"] == {"4": {"mae": None, "zero": 0.0}}
+    assert payload["calibration_summary"] == {"bins": [{"coverage": None, "count": 0}]}
+    assert receipt.baseline_metrics["normalized_mae"] == float("inf")
+    assert receipt.horizon_metrics[4]["mae"] == float("-inf")
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("source", ["metrics", "baseline_metrics"])
+@pytest.mark.parametrize("invalid_value", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "negative-inf"])
+def test_non_finite_backtest_replaces_passing_receipt_and_blocks_release(
+    tmp_path, monkeypatch, durable, source, invalid_value
+):
+    engine = SqliteEngine(str(tmp_path / "backtest.db")) if durable else None
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(engine)) if durable else None
+        audit_log = DurableAuditLog(engine) if durable else InMemoryAuditLog()
+        service, repo = _setup_service(repository, audit_log=audit_log)
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        previous = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert previous.passed
+
+        # Reject non-standard JSON before recording, matching PostgreSQL JSONB admission.
+        original_record = audit_log.record
+
+        def record_strict_json(event):
+            json.dumps(event.metadata, allow_nan=False)
+            return original_record(event)
+
+        monkeypatch.setattr(audit_log, "record", record_strict_json)
+        inputs = {
+            "metrics": {"normalized_mae": 0.0, "p80_coverage": 0.82},
+            "baseline_metrics": {"normalized_mae": 0.0, "p80_coverage": 0.78},
+        }
+        inputs[source]["normalized_mae"] = invalid_value
+        failed = service.evaluate_backtest(
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            **inputs,
+        )
+        assert failed.status is ValidationStatus.FAILED
+        assert not failed.passed
+        assert failed.receipt_id != previous.receipt_id
+        assert failed.failed_rules[0].rule_name == "backtest:normalized_mae"
+        assert "finite numeric value" in failed.failed_rules[0].message
+        if source == "baseline_metrics":
+            assert "baseline" in failed.failed_rules[0].message
+        payload = failed.to_dict()
+        assert payload[source]["normalized_mae"] is None
+        other_source = "baseline_metrics" if source == "metrics" else "metrics"
+        assert payload[other_source]["normalized_mae"] == 0.0
+        assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+
+        events = audit_log.list_events(correlation_id=failed.receipt_id)
+        assert len(events) == 1
+        assert events[0].event_id == failed.audit_event_id
+        assert events[0].outcome == "failed"
+        assert json.loads(json.dumps(events[0].metadata, allow_nan=False))[source]["normalized_mae"] is None
+        stored = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert stored.receipt_id == failed.receipt_id
+        assert stored.status is ValidationStatus.FAILED
+        assert stored.failed_rules == failed.failed_rules
+        assert repo.get_backtest_receipt_by_id(previous.receipt_id).passed
+        assert repo.get_backtest_receipt_by_id(failed.receipt_id).status is ValidationStatus.FAILED
+
+        for release_type, alias in (
+            (ReleaseType.FULL, ModelAlias.PRODUCTION),
+            (ReleaseType.CANARY, ModelAlias.CANARY),
+        ):
+            with pytest.raises(LearningHubError, match="backtest gate failed.*finite numeric value"):
+                _request_release(
+                    service,
+                    model_name=candidate.model_name,
+                    version=candidate.version,
+                    release_type=release_type,
+                    reason="reject non-finite backtest",
+                    approval_id=f"approval-non-finite-{release_type.value}",
+                    rollback_target=candidate.version,
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+            assert repo.get_alias(candidate.model_name, alias) is None
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 def test_in_memory_and_durable_repository_backtest_storage():
@@ -562,3 +677,383 @@ def test_shadow_and_rollback_release_behavior():
     )
     assert rollback_decision.release_type is ReleaseType.ROLLBACK
     assert repo.get_alias(v1.model_name, ModelAlias.PRODUCTION).version == "1.0.0"
+
+
+def test_evaluate_backtest_fails_closed_on_missing_required_baseline_and_preserves_policy_priority():
+    policy = default_model_performance_drift_policy("tenant-test")
+    service, _ = _setup_service()
+    snapshot = service.register_dataset_snapshot(
+        dataset_rows(), dataset_snapshot_id="snapshot-missing-baseline"
+    )
+
+    # Case A: Missing baseline for normalized_mae even when caller passes a looser threshold
+    missing_one_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.0",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.20, "p80_coverage": 0.80},
+        baseline_metrics={"p80_coverage": 0.78},
+        thresholds=(MetricThreshold("normalized_mae", max_value=0.50),),
+        decision_policy=policy,
+    )
+    assert missing_one_receipt.status is ValidationStatus.FAILED
+    assert not missing_one_receipt.passed
+    mae_failures = [
+        rule for rule in missing_one_receipt.failed_rules if rule.rule_name == "backtest:normalized_mae"
+    ]
+    assert len(mae_failures) == 1
+    assert mae_failures[0].severity is ValidationStatus.FAILED
+    assert "normalized_mae" in mae_failures[0].message
+    assert "baseline" in mae_failures[0].message.lower()
+
+    # Case B: baseline_metrics=None fails both governed metrics that require degradation comparison
+    none_baseline_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.1",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.20, "p80_coverage": 0.80},
+        baseline_metrics=None,
+        decision_policy=policy,
+    )
+    assert none_baseline_receipt.status is ValidationStatus.FAILED
+    assert not none_baseline_receipt.passed
+    failed_names = {rule.rule_name for rule in none_baseline_receipt.failed_rules}
+    assert failed_names == {"backtest:normalized_mae", "backtest:p80_coverage"}
+
+    # Case C: Non-finite baseline fails closed with traceable reason
+    nan_baseline_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.2",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.20, "p80_coverage": 0.80},
+        baseline_metrics={"normalized_mae": float("nan"), "p80_coverage": 0.78},
+        decision_policy=policy,
+    )
+    assert nan_baseline_receipt.status is ValidationStatus.FAILED
+    assert not nan_baseline_receipt.passed
+    nan_failures = [
+        rule for rule in nan_baseline_receipt.failed_rules if rule.rule_name == "backtest:normalized_mae"
+    ]
+    assert len(nan_failures) == 1
+    assert nan_failures[0].severity is ValidationStatus.FAILED
+    assert "baseline" in nan_failures[0].message.lower()
+    assert "finite" in nan_failures[0].message.lower()
+
+    # Case D: Warning absolute breach must not mask missing hard degradation baseline
+    warning_not_downgrade_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.3",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.20, "p80_coverage": 0.80},
+        baseline_metrics={"p80_coverage": 0.78},
+        thresholds=(MetricThreshold("normalized_mae", warning_max_value=0.15),),
+        decision_policy=policy,
+    )
+    assert warning_not_downgrade_receipt.status is ValidationStatus.FAILED
+    assert not warning_not_downgrade_receipt.passed
+    downgrade_failures = [
+        rule
+        for rule in warning_not_downgrade_receipt.failed_rules
+        if rule.rule_name == "backtest:normalized_mae"
+    ]
+    assert len(downgrade_failures) == 1
+    assert downgrade_failures[0].severity is ValidationStatus.FAILED
+
+
+def test_evaluate_backtest_fails_closed_on_zero_relative_degradation_baseline():
+    policy = default_model_performance_drift_policy("tenant-test")
+    service, _ = _setup_service()
+    snapshot = service.register_dataset_snapshot(
+        dataset_rows(), dataset_snapshot_id="snapshot-zero-rel-baseline"
+    )
+
+    # Case A: Candidate passes max_value and max_degradation, but relative denominator is 0.0
+    zero_rel_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.0",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.02, "p80_coverage": 0.80},
+        baseline_metrics={"normalized_mae": 0.0, "p80_coverage": 0.78},
+        thresholds=(
+            MetricThreshold("normalized_mae", max_relative_degradation=0.10, higher_is_better=False),
+        ),
+        decision_policy=policy,
+    )
+    assert zero_rel_receipt.status is ValidationStatus.FAILED
+    assert not zero_rel_receipt.passed
+    rel_failures = [
+        rule for rule in zero_rel_receipt.failed_rules if rule.rule_name == "backtest:normalized_mae"
+    ]
+    assert len(rel_failures) == 1
+    assert rel_failures[0].severity is ValidationStatus.FAILED
+    assert "zero" in rel_failures[0].message.lower()
+    assert "relative" in rel_failures[0].message.lower()
+
+    # Case B: Candidate is also 0.0 -> 0/0 denominator is still undefined and must fail closed
+    zero_zero_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.1",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.0, "p80_coverage": 0.80},
+        baseline_metrics={"normalized_mae": 0.0, "p80_coverage": 0.78},
+        thresholds=(
+            MetricThreshold("normalized_mae", max_relative_degradation=0.10, higher_is_better=False),
+        ),
+        decision_policy=policy,
+    )
+    assert zero_zero_receipt.status is ValidationStatus.FAILED
+    assert not zero_zero_receipt.passed
+    assert any(
+        rule.rule_name == "backtest:normalized_mae" and rule.severity is ValidationStatus.FAILED
+        for rule in zero_zero_receipt.failed_rules
+    )
+
+
+def test_evaluate_backtest_distinguishes_warning_degradation_pure_absolute_and_zero_non_relative_baseline():
+    policy = default_model_performance_drift_policy("tenant-test")
+    service, _ = _setup_service()
+    snapshot = service.register_dataset_snapshot(
+        dataset_rows(), dataset_snapshot_id="snapshot-distinguish-modes"
+    )
+
+    # Case A1: Pure absolute threshold in policy (avm_liquidity.observed_event_rate has min_value only)
+    abs_policy_receipt = service.evaluate_backtest(
+        model_name="avm_liquidity",
+        model_version="1.0.0",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.20, "observed_event_rate": 0.05},
+        baseline_metrics={"normalized_mae": 0.22},
+        decision_policy=policy,
+    )
+    assert abs_policy_receipt.status is ValidationStatus.PASSED
+    assert abs_policy_receipt.passed
+    assert abs_policy_receipt.failed_rules == ()
+
+    # Case A2: Extra caller pure-absolute threshold without baseline passes
+    abs_caller_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.1",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.20, "p80_coverage": 0.80, "w4_smape": 0.12},
+        baseline_metrics={"normalized_mae": 0.22, "p80_coverage": 0.78},
+        thresholds=(MetricThreshold("w4_smape", max_value=0.20),),
+        decision_policy=policy,
+    )
+    assert abs_caller_receipt.status is ValidationStatus.PASSED
+    assert abs_caller_receipt.passed
+    assert abs_caller_receipt.failed_rules == ()
+
+    # Case B: Zero baseline is valid for non-relative degradation bounds
+    zero_non_rel_pass = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.2",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.03, "p80_coverage": 0.80},
+        baseline_metrics={"normalized_mae": 0.0, "p80_coverage": 0.78},
+        decision_policy=policy,
+    )
+    assert zero_non_rel_pass.status is ValidationStatus.PASSED
+    assert zero_non_rel_pass.passed
+    assert zero_non_rel_pass.failed_rules == ()
+
+    zero_non_rel_fail = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.3",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.08, "p80_coverage": 0.80},
+        baseline_metrics={"normalized_mae": 0.0, "p80_coverage": 0.78},
+        decision_policy=policy,
+    )
+    assert zero_non_rel_fail.status is ValidationStatus.FAILED
+    assert not zero_non_rel_fail.passed
+    assert any(
+        rule.rule_name == "backtest:normalized_mae"
+        and rule.severity is ValidationStatus.FAILED
+        and "exceeds maximum allowed 0.05" in rule.message
+        for rule in zero_non_rel_fail.failed_rules
+    )
+
+    # Case C1: Warning-only degradation missing baseline produces WARNING with traceable reason
+    warn_missing_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.4",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.20, "p80_coverage": 0.80, "w4_smape": 0.12},
+        baseline_metrics={"normalized_mae": 0.22, "p80_coverage": 0.78},
+        thresholds=(
+            MetricThreshold(
+                "w4_smape",
+                max_value=0.20,
+                warning_max_degradation=0.02,
+                higher_is_better=False,
+            ),
+        ),
+        decision_policy=policy,
+    )
+    assert warn_missing_receipt.status is ValidationStatus.WARNING
+    assert not warn_missing_receipt.passed
+    warn_missing_rules = [
+        rule for rule in warn_missing_receipt.failed_rules if rule.rule_name == "backtest:w4_smape"
+    ]
+    assert len(warn_missing_rules) == 1
+    assert warn_missing_rules[0].severity is ValidationStatus.WARNING
+    assert "baseline" in warn_missing_rules[0].message.lower()
+
+    # Case C2: Warning-only relative degradation with zero baseline produces WARNING with traceable reason
+    warn_zero_rel_receipt = service.evaluate_backtest(
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.5",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="git-sha-abc",
+        metrics={"normalized_mae": 0.20, "p80_coverage": 0.80, "w4_smape": 0.12},
+        baseline_metrics={"normalized_mae": 0.22, "p80_coverage": 0.78, "w4_smape": 0.0},
+        thresholds=(
+            MetricThreshold(
+                "w4_smape",
+                max_value=0.20,
+                warning_max_relative_degradation=0.10,
+                higher_is_better=False,
+            ),
+        ),
+        decision_policy=policy,
+    )
+    assert warn_zero_rel_receipt.status is ValidationStatus.WARNING
+    assert not warn_zero_rel_receipt.passed
+    warn_zero_rules = [
+        rule for rule in warn_zero_rel_receipt.failed_rules if rule.rule_name == "backtest:w4_smape"
+    ]
+    assert len(warn_zero_rules) == 1
+    assert warn_zero_rules[0].severity is ValidationStatus.WARNING
+    assert "zero" in warn_zero_rules[0].message.lower()
+    assert "relative" in warn_zero_rules[0].message.lower()
+
+
+def test_release_gate_rejects_backtest_receipt_from_missing_baseline_or_zero_relative_denominator():
+    policy = default_model_performance_drift_policy()
+    service, repo = _setup_service()
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+
+    # Missing normalized_mae baseline produces FAILED receipt and blocks FULL and CANARY
+    missing_receipt = service.evaluate_backtest(
+        model_name=candidate.model_name,
+        model_version=candidate.version,
+        dataset_snapshot_id=candidate.dataset_snapshot_id,
+        code_version=candidate.git_sha,
+        metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        decision_policy=policy,
+        calibration_summary={"p80_coverage": 0.82},
+    )
+    assert missing_receipt.status is ValidationStatus.FAILED
+
+    with pytest.raises(LearningHubError, match="backtest gate failed.*normalized_mae.*baseline"):
+        _request_release(
+            service,
+            model_name=candidate.model_name,
+            version=candidate.version,
+            release_type=ReleaseType.FULL,
+            reason="reject missing baseline backtest receipt",
+            approval_id="approval-missing-baseline-full",
+            rollback_target="1.0.0",
+            monitoring_window="48h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+            correlation_id="corr-missing-baseline-full",
+        )
+    assert repo.get_alias(candidate.model_name, ModelAlias.PRODUCTION) is None
+
+    with pytest.raises(LearningHubError, match="backtest gate failed.*normalized_mae.*baseline"):
+        _request_release(
+            service,
+            model_name=candidate.model_name,
+            version=candidate.version,
+            release_type=ReleaseType.CANARY,
+            reason="reject missing baseline backtest receipt canary",
+            approval_id="approval-missing-baseline-canary",
+            rollback_target="1.0.0",
+            monitoring_window="24h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+            correlation_id="corr-missing-baseline-canary",
+        )
+    assert repo.get_alias(candidate.model_name, ModelAlias.CANARY) is None
+
+    # Zero relative denominator produces FAILED receipt and blocks FULL
+    zero_rel_receipt = service.evaluate_backtest(
+        model_name=candidate.model_name,
+        model_version=candidate.version,
+        dataset_snapshot_id=candidate.dataset_snapshot_id,
+        code_version=candidate.git_sha,
+        metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.02},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.0},
+        thresholds=(
+            MetricThreshold("normalized_mae", max_relative_degradation=0.10, higher_is_better=False),
+        ),
+        decision_policy=policy,
+        calibration_summary={"p80_coverage": 0.82},
+    )
+    assert zero_rel_receipt.status is ValidationStatus.FAILED
+
+    with pytest.raises(LearningHubError, match="backtest gate failed.*zero.*relative"):
+        _request_release(
+            service,
+            model_name=candidate.model_name,
+            version=candidate.version,
+            release_type=ReleaseType.FULL,
+            reason="reject zero relative denominator backtest receipt",
+            approval_id="approval-zero-rel-full",
+            rollback_target="1.0.0",
+            monitoring_window="48h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+            correlation_id="corr-zero-rel-full",
+        )
+    assert repo.get_alias(candidate.model_name, ModelAlias.PRODUCTION) is None
+
+    # Valid non-zero baseline produces PASSED receipt and allows FULL promotion
+    valid_receipt = service.evaluate_backtest(
+        model_name=candidate.model_name,
+        model_version=candidate.version,
+        dataset_snapshot_id=candidate.dataset_snapshot_id,
+        code_version=candidate.git_sha,
+        metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+        thresholds=(
+            MetricThreshold("normalized_mae", max_relative_degradation=0.10, higher_is_better=False),
+        ),
+        decision_policy=policy,
+        calibration_summary={"p80_coverage": 0.82},
+    )
+    assert valid_receipt.passed
+
+    decision = _request_release(
+        service,
+        model_name=candidate.model_name,
+        version=candidate.version,
+        release_type=ReleaseType.FULL,
+        reason="promote after valid backtest receipt",
+        approval_id="approval-valid-after-failure",
+        rollback_target="1.0.0",
+        monitoring_window="48h",
+        success_criteria=("low error",),
+        fail_criteria=("drift",),
+        affected_modules=("ForecastOps",),
+        correlation_id="corr-valid-after-failure",
+    )
+    assert decision.backtest_receipt_id == valid_receipt.receipt_id
+    assert repo.get_alias(candidate.model_name, ModelAlias.PRODUCTION).version == "1.0.0"
