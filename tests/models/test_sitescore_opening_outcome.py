@@ -3247,3 +3247,104 @@ def test_horizon_prediction_coverage_and_mae_align_across_evaluator_handback_and
         assert pass_edge_receipt["gate_status"] == "PASSED"
         assert pass_edge_verif.is_valid is True, pass_edge_verif.errors
         assert pass_edge_verif.reason_code == "RECEIPT_VALIDATED"
+
+        # Case 5: Decimal monetary amounts yielding exact 0.25 normalized MAE (1000000.08 vs 1250000.10) pass Gate 2
+        dec_eq_recs = _make_records(200)
+        for rec in dec_eq_recs:
+            rec[real_key] = 1000000.08
+            rec[pred_key] = 1250000.10
+        dec_eq_res, _, dec_eq_receipt, dec_eq_verif = _run_governed(dec_eq_recs)
+        assert (dec_eq_res.mature_label_count, dec_eq_res.m6_mature_count, dec_eq_res.m12_mature_count) == (200, 199, 199)
+        assert dec_eq_res.calibration_summary[f"{horizon}_matched_prediction_count"] == 199
+        assert dec_eq_res.calibration_summary[f"measured_{horizon}_mae"] == 250000.02
+        assert dec_eq_res.calibration_summary[f"{horizon}_normalized_mae"] == 0.25
+        assert getattr(dec_eq_res, f"{horizon}_normalized_mae") == 0.25
+        assert dec_eq_res.is_mae_passed is True
+        assert dec_eq_res.is_gate2_passed is True
+        assert dec_eq_res.status == "ACTIVE"
+        assert dec_eq_res.reason_code == "GATE2_CRITERIA_MET"
+        assert dec_eq_receipt["gate_status"] == "PASSED"
+        assert dec_eq_receipt["is_governed_disabled"] is False
+        assert dec_eq_verif.is_valid is True, dec_eq_verif.errors
+        assert dec_eq_verif.reason_code == "RECEIPT_VALIDATED"
+
+        # Case 6: Decimal monetary amounts slightly over 0.25 (1000000.08 vs 1250000.11) still fail Gate 2
+        dec_over_recs = _make_records(200)
+        for rec in dec_over_recs:
+            rec[real_key] = 1000000.08
+            rec[pred_key] = 1250000.11
+        dec_over_res, dec_over_mc, dec_over_receipt, dec_over_verif = _run_governed(dec_over_recs)
+        assert (dec_over_res.mature_label_count, dec_over_res.m6_mature_count, dec_over_res.m12_mature_count) == (200, 199, 199)
+        assert dec_over_res.calibration_summary[f"{horizon}_matched_prediction_count"] == 199
+        assert dec_over_res.calibration_summary[f"measured_{horizon}_mae"] == 250000.03
+        assert dec_over_res.calibration_summary[f"{horizon}_normalized_mae"] == 0.25
+        assert getattr(dec_over_res, f"{horizon}_normalized_mae") > 0.25
+        assert dec_over_res.is_mae_passed is False
+        assert dec_over_res.is_gate2_passed is False
+        assert dec_over_res.status == "GOVERNED_DISABLED"
+        assert dec_over_res.reason_code == "NORMALIZED_MAE_EXCEEDED"
+        assert dec_over_receipt["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+        assert dec_over_receipt["is_governed_disabled"] is True
+        assert dec_over_res.handback_payload["reasons"] == [
+            f"{h_label} normalized MAE (0.250) exceeds maximum threshold (0.250)"
+        ]
+        assert dec_over_verif.is_valid is True, dec_over_verif.errors
+        assert dec_over_verif.reason_code == "RECEIPT_VALIDATED"
+
+        forged_dec_over_receipt, forged_dec_over_mc = _forge_active_governed_receipt(dec_over_receipt, dec_over_mc)
+        forged_dec_over_verif = verify_sitescore_gate2_receipt(
+            forged_dec_over_receipt,
+            model_card_artifact=forged_dec_over_mc,
+            dataset_manifest=dec_over_recs,
+        )
+        assert forged_dec_over_verif.is_valid is False
+        assert forged_dec_over_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+        assert any("is_gate2_passed mismatch" in err for err in forged_dec_over_verif.errors)
+
+    # 90d decimal exact-boundary check (1000000.08 vs 1250000.10 passes; 1000000.08 vs 1250000.11 fails)
+    d90_eq_recs = _make_records(200)
+    for rec in d90_eq_recs:
+        rec["realized_90d_net_revenue"] = 1000000.08
+        rec["predicted_revenue"] = 1250000.10
+        rec["p10"] = 900000.0
+        rec["p50"] = 1250000.10
+        rec["p90"] = 1300000.0
+    d90_eq_res, _, d90_eq_receipt, d90_eq_verif = _run_governed(d90_eq_recs)
+    assert d90_eq_res.calibration_summary["measured_90d_mae"] == 250000.02
+    assert d90_eq_res.normalized_mae == 0.25
+    assert d90_eq_res.is_mae_passed is True
+    assert d90_eq_res.is_gate2_passed is True
+    assert d90_eq_res.reason_code == "GATE2_CRITERIA_MET"
+    assert d90_eq_receipt["gate_status"] == "PASSED"
+    assert d90_eq_verif.is_valid is True, d90_eq_verif.errors
+    assert d90_eq_verif.reason_code == "RECEIPT_VALIDATED"
+
+    d90_over_recs = _make_records(200)
+    for rec in d90_over_recs:
+        rec["realized_90d_net_revenue"] = 1000000.08
+        rec["predicted_revenue"] = 1250000.11
+        rec["p10"] = 900000.0
+        rec["p50"] = 1250000.11
+        rec["p90"] = 1300000.0
+    d90_over_res, d90_over_mc, d90_over_receipt, d90_over_verif = _run_governed(d90_over_recs)
+    assert d90_over_res.calibration_summary["measured_90d_mae"] == 250000.03
+    assert d90_over_res.normalized_mae > 0.25
+    assert d90_over_res.is_mae_passed is False
+    assert d90_over_res.is_gate2_passed is False
+    assert d90_over_res.reason_code == "NORMALIZED_MAE_EXCEEDED"
+    assert d90_over_receipt["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert d90_over_res.handback_payload["reasons"] == [
+        "Normalized MAE (0.250) exceeds maximum threshold (0.250)"
+    ]
+    assert d90_over_verif.is_valid is True, d90_over_verif.errors
+    assert d90_over_verif.reason_code == "RECEIPT_VALIDATED"
+
+    forged_d90_receipt, forged_d90_mc = _forge_active_governed_receipt(d90_over_receipt, d90_over_mc)
+    forged_d90_verif = verify_sitescore_gate2_receipt(
+        forged_d90_receipt,
+        model_card_artifact=forged_d90_mc,
+        dataset_manifest=d90_over_recs,
+    )
+    assert forged_d90_verif.is_valid is False
+    assert forged_d90_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("is_gate2_passed mismatch" in err for err in forged_d90_verif.errors)
