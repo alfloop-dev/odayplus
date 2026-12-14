@@ -15,6 +15,7 @@ from typing import Any, NamedTuple
 from adapters.base import DeliveryRequest
 from common import (
     claude_model_selection_args,
+    config_path,
     load_json,
     parse_iso_timestamp,
     protected_execution_paths,
@@ -2468,6 +2469,7 @@ def agent_can_take_task(
     *,
     role: str | None = None,
     allow_pending_review_churn: bool = False,
+    status: dict[str, Any] | None = None,
 ) -> bool:
     name = str(agent_name or "").strip()
     if not name:
@@ -2500,6 +2502,8 @@ def agent_can_take_task(
         or bool(task.get("non_dispatchable"))
     ):
         return False
+    has_open_blocker = False
+    has_pending_non_worker_handoff = False
     if str(task.get("status") or "").strip().lower() in {"todo", "in_progress"}:
         waiting_for = str(task.get("waiting_for") or "").strip()
         if task.get("human_continuation_approval") is not None or (
@@ -2510,12 +2514,28 @@ def agent_can_take_task(
             )
         ):
             return False
-    # A task whose substantive review churn or unresolved ambiguous wait has
+        has_open_blocker, has_pending_non_worker_handoff = _task_active_board_obligations(
+            config,
+            task,
+            status=status,
+        )
+        if has_open_blocker or has_pending_non_worker_handoff:
+            return False
+    # A task whose substantive review churn or unadjudicated note/update has
     # not yet been handed off (e.g. deferred on CAS conflict or temporary
     # candidate saturation) must not be dispatched back to its failing owner
     # or a helper while awaiting handoff. Alternative candidate selection opts
     # in via `allow_pending_review_churn=True`.
-    if not allow_pending_review_churn and _review_churn_task_state(config, task).pending_handoff:
+    if (
+        not allow_pending_review_churn
+        and _review_churn_task_state(
+            config,
+            task,
+            open_blockers=has_open_blocker,
+            pending_non_worker_handoff=has_pending_non_worker_handoff,
+            status=status,
+        ).pending_handoff
+    ):
         return False
     failed_owners = _active_review_churn_epoch_failed_owners(config, task)
     if (
@@ -2974,6 +2994,7 @@ def first_viable_agent(
                 task,
                 role=role,
                 allow_pending_review_churn=allow_pending_review_churn,
+                status=status,
             ):
                 continue
             # The pool exclusions above are the caller's; whether this name may
@@ -3021,6 +3042,7 @@ def has_configured_reassignment_candidates(
     exclude_pools: set[str] | None = None,
     role: str = "owner",
     allow_pending_review_churn: bool = False,
+    status: dict[str, Any] | None = None,
 ) -> bool:
     """Whether any *role-eligible* alternative is configured for this search.
 
@@ -3050,6 +3072,7 @@ def has_configured_reassignment_candidates(
                 task,
                 role=role,
                 allow_pending_review_churn=allow_pending_review_churn,
+                status=status,
             ):
                 continue
             if task is not None and role == "reviewer" and review_source_block_reason(config, task, name):
@@ -3322,90 +3345,314 @@ def persist_task_reassignment(
     return committed
 
 
-_CONTINUATION_CONSUMED_NEXT_MESSAGE = (
-    "Human/Ops continuation approval consumed for review-churn recovery; "
-    "owner returned to the normal dispatch path."
+_ADJUDICATING_ACTIVITY_TYPES = frozenset(
+    {
+        "assign",
+        "start",
+        "progress",
+        "reopen",
+        "handoff",
+        "re_review",
+        "review_submission",
+        "review_approved",
+        "restore_approved",
+        "done",
+        "done_tooling",
+        "superseded",
+        "human_continuation_approval_consumed",
+        "review_churn_reassigned",
+        "review_churn_supervisor_recovery",
+        "review_churn_supervisor_decision_wait",
+        "task_reassigned",
+        "task_owner_reassigned",
+        "task_reviewer_reassigned",
+        "task_dispatch_synced",
+    }
 )
 
-_REOPENED_BLOCKED_SUFFIX = " No unresolved dependency or human/external gate remains."
-
-_AMBIGUOUS_OBLIGATION_CUE_RE = re.compile(
-    r"\bpending_human\b"
-    r"|\bhuman_gate\b"
-    r"|\bsign-?off\b"
-    r"|\b(?:human|operator|manual|external|credentials?|approval|business|deployment|production)\s+gate\b"
-    r"|\b(?:human(?:/ops)?|operator|manual|external)\s+"
-    r"(?:(?:production|deployment|live|release)\s+)?"
-    r"(?:approval|intervention|authorization|acceptance|action|wait)\b"
-    r"|\b(?:awaiting|waiting\s+(?:for|on)|pending|blocked\s+on)\s+"
-    r"(?:(?:explicit\s+)?(?:human(?:/ops)?|operator|manual|external)\s+"
-    r"(?:(?:production|deployment|live|release)\s+)?"
-    r"(?:approval|sign-?off|intervention|authorization|acceptance|action|gate)"
-    r"|approval|sign-?off)\b"
-    r"|\bapproval\s+(?:required|pending|needed|missing|unresolved)\b"
-    r"|(?:人工|維運|操作員|外部).{0,6}(?:核准|簽核|介入|處置|授權|審批|確認|等待|義務|作業)"
-    r"|(?:等待|仍待|需要|須經|交由|轉交).{0,4}(?:human/ops|人工|維運|操作員|簽核|核准)",
-    re.IGNORECASE,
-)
+_ACTIVITY_LOG_NOTE_CACHE: dict[
+    str,
+    tuple[
+        tuple[int, int, int],
+        dict[str, tuple[int, str, str, str]],
+        dict[str, tuple[int, str, str]],
+    ],
+] = {}
 
 
-def _is_consumed_continuation_next_receipt(task: dict[str, Any]) -> bool:
-    """Return True only when ``next`` is still the untouched continuation receipt."""
-    consumed_at = str(task.get("review_churn_continuation_consumed_at") or "").strip()
-    if not consumed_at:
+_RECENT_BOARD_SNAPSHOTS: dict[
+    str,
+    tuple[tuple[int, int, int] | None, dict[str, Any]],
+] = {}
+
+
+def _status_file_stamp(
+    config: dict[str, Any],
+) -> tuple[str, tuple[int, int, int] | None] | None:
+    paths = config.get("paths")
+    if not isinstance(paths, dict) or not paths.get("status_file"):
+        return None
+    try:
+        path = config_path(config, "status_file")
+    except (KeyError, TypeError, ValueError):
+        return None
+    try:
+        st = path.stat()
+        return str(path), (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return str(path), None
+
+
+def _remember_board_snapshot(
+    config: dict[str, Any],
+    board: dict[str, Any] | None,
+) -> None:
+    if not isinstance(board, dict):
+        return
+    stamped = _status_file_stamp(config)
+    if stamped is None:
+        return
+    key, stamp = stamped
+    _RECENT_BOARD_SNAPSHOTS[key] = (stamp, board)
+    if len(_RECENT_BOARD_SNAPSHOTS) > 32:
+        _RECENT_BOARD_SNAPSHOTS.pop(next(iter(_RECENT_BOARD_SNAPSHOTS)))
+
+
+def _board_snapshot_for_task_gates(
+    config: dict[str, Any],
+    *,
+    task: dict[str, Any] | None = None,
+    status: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if isinstance(status, dict):
+        _remember_board_snapshot(config, status)
+        return status
+    stamped = _status_file_stamp(config)
+    if stamped is None:
+        return None
+    key, stamp = stamped
+    if isinstance(task, dict):
+        cached = _RECENT_BOARD_SNAPSHOTS.get(key)
+        if cached is not None and cached[0] == stamp:
+            tasks_path = str((config.get("schema") or {}).get("tasks_path") or "tasks")
+            if any(item is task for item in (cached[1].get(tasks_path) or ())):
+                return cached[1]
+    loaded = load_status(config)
+    if isinstance(loaded, dict):
+        _RECENT_BOARD_SNAPSHOTS[key] = (stamp, loaded)
+        if len(_RECENT_BOARD_SNAPSHOTS) > 32:
+            _RECENT_BOARD_SNAPSHOTS.pop(next(iter(_RECENT_BOARD_SNAPSHOTS)))
+        return loaded
+    return {}
+
+
+def _blocker_is_active_obligation(
+    config: dict[str, Any],
+    blocker: dict[str, Any],
+    *,
+    known_worker_names: set[str] | None = None,
+) -> bool:
+    if str(blocker.get("status") or "").strip().lower() == "resolved":
         return False
-    history = task.get("human_continuation_approval_history")
-    if not isinstance(history, list) or not any(
-        isinstance(item, dict) and str(item.get("status") or "").strip().lower() == "consumed"
-        for item in history
-    ):
-        return False
-    if str(task.get("next") or "").strip() != _CONTINUATION_CONSUMED_NEXT_MESSAGE:
-        return False
-    last_update = str(task.get("last_update") or "").strip()
-    if last_update:
+    if runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker):
+        return True
+    if str(blocker.get("kind") or "").strip():
+        return True
+    waiting_for = str(blocker.get("waiting_for") or "").strip()
+    if not waiting_for:
+        return True
+    if is_human_gate_agent(waiting_for) or waiting_for in runtime_ai_status.NON_WORKER_ACTORS:
+        return True
+    workers = (
+        known_worker_names
+        if known_worker_names is not None
+        else {item.casefold() for item in known_agent_display_names(config)}
+    )
+    return waiting_for.casefold() not in workers
+
+
+def _task_active_board_obligations(
+    config: dict[str, Any],
+    task: dict[str, Any] | None,
+    *,
+    status: dict[str, Any] | None = None,
+) -> tuple[bool, bool]:
+    if not isinstance(task, dict):
+        return False, False
+    schema = config.get("schema", {}) or {}
+    task_id_field = str(schema.get("task_id_field") or "id")
+    task_id = str(task.get(task_id_field) or task.get("id") or "").strip()
+    if not task_id:
+        return False, False
+    board = _board_snapshot_for_task_gates(config, task=task, status=status)
+    if not isinstance(board, dict):
+        return False, False
+    known_worker_names = {item.casefold() for item in known_agent_display_names(config)}
+    has_open_blocker = any(
+        str(blocker.get("task_id") or "").strip() == task_id
+        and _blocker_is_active_obligation(
+            config,
+            blocker,
+            known_worker_names=known_worker_names,
+        )
+        for blocker in (board.get("blockers") or [])
+        if isinstance(blocker, dict)
+    )
+    has_pending_non_worker_handoff = any(
+        str(handoff.get("task_id") or "").strip() == task_id
+        and str(handoff.get("status") or "").strip().lower() != "done"
+        and (
+            is_human_gate_agent(str(handoff.get("to") or ""))
+            or str(handoff.get("to") or "").strip() in runtime_ai_status.NON_WORKER_ACTORS
+        )
+        for handoff in (board.get("handoffs") or [])
+        if isinstance(handoff, dict)
+    )
+    return has_open_blocker, has_pending_non_worker_handoff
+
+
+def _load_activity_log_note_index(
+    config: dict[str, Any],
+) -> tuple[dict[str, tuple[int, str, str, str]], dict[str, tuple[int, str, str]]]:
+    paths = config.get("paths")
+    if not isinstance(paths, dict) or not paths.get("activity_log"):
+        return {}, {}
+    try:
+        log_path = config_path(config, "activity_log")
+        st = log_path.stat()
+    except (KeyError, TypeError, ValueError, OSError):
+        return {}, {}
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    cache_key = str(log_path)
+    cached = _ACTIVITY_LOG_NOTE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1], cached[2]
+    pending_notes: dict[str, tuple[int, str, str, str]] = {}
+    last_adjudicating: dict[str, tuple[int, str, str]] = {}
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line_idx, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                tid = str(entry.get("task_id") or "").strip()
+                if not tid:
+                    continue
+                ev_type = str(entry.get("type") or "").strip()
+                ev_agent = str(entry.get("agent") or "").strip()
+                ev_ts = str(entry.get("ts") or "").strip()
+                if ev_type == "note" and ev_agent != "Orchestrator":
+                    pending_notes[tid] = (
+                        line_idx,
+                        ev_ts,
+                        ev_agent,
+                        str(entry.get("message") or "").strip(),
+                    )
+                elif (ev_type == "note" and ev_agent == "Orchestrator") or ev_type in _ADJUDICATING_ACTIVITY_TYPES:
+                    pending_notes.pop(tid, None)
+                    last_adjudicating[tid] = (line_idx, ev_ts, ev_type)
+    except OSError:
+        return {}, {}
+    _ACTIVITY_LOG_NOTE_CACHE[cache_key] = (stamp, pending_notes, last_adjudicating)
+    return pending_notes, last_adjudicating
+
+
+def _latest_orchestrator_resolution_dt(
+    config: dict[str, Any],
+    task_id: str,
+    *,
+    task: dict[str, Any] | None = None,
+    status: dict[str, Any] | None = None,
+) -> datetime | None:
+    board = _board_snapshot_for_task_gates(config, task=task, status=status)
+    if not isinstance(board, dict):
+        return None
+    latest: datetime | None = None
+    for blocker in board.get("blockers") or []:
+        if not isinstance(blocker, dict):
+            continue
+        if (
+            str(blocker.get("task_id") or "").strip() == task_id
+            and str(blocker.get("status") or "").strip().lower() == "resolved"
+            and str(blocker.get("waiting_for") or "").strip() == "Orchestrator"
+        ):
+            dt = parse_iso_timestamp(str(blocker.get("resolved_at") or "").strip())
+            if dt is not None and (latest is None or dt > latest):
+                latest = dt
+    for handoff in board.get("handoffs") or []:
+        if not isinstance(handoff, dict):
+            continue
+        if (
+            str(handoff.get("task_id") or "").strip() == task_id
+            and str(handoff.get("status") or "").strip().lower() == "done"
+            and str(handoff.get("to") or "").strip() == "Orchestrator"
+        ):
+            dt = parse_iso_timestamp(str(handoff.get("resolved_at") or "").strip())
+            if dt is not None and (latest is None or dt > latest):
+                latest = dt
+    return latest
+
+
+def _unadjudicated_task_note_event(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    status: dict[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """Return ``(event_key, source, evidence)`` for an unadjudicated note or post-continuation update."""
+    schema = config.get("schema", {}) or {}
+    task_id_field = str(schema.get("task_id_field") or "id")
+    task_id = str(task.get(task_id_field) or task.get("id") or "").strip()
+    if not task_id:
+        return "", "", ""
+
+    pending_notes, last_adjudicating = _load_activity_log_note_index(config)
+    recorded_key = str(task.get("review_churn_decision_event_key") or "").strip()
+
+    pending = pending_notes.get(task_id)
+    if pending is not None:
+        line_idx, note_ts, _note_agent, note_msg = pending
+        event_key = f"note:{line_idx}:{note_ts}"
+        if recorded_key == event_key:
+            return "", "", ""
+        resolved_dt = _latest_orchestrator_resolution_dt(config, task_id, task=task, status=status)
+        note_dt = parse_iso_timestamp(note_ts)
+        if resolved_dt is not None and note_dt is not None and resolved_dt > note_dt:
+            return "", "", ""
+        return event_key, "note", note_msg or str(task.get("next") or "").strip()
+
+    if str(task.get("status") or "").strip().lower() == "todo":
+        consumed_at = str(task.get("review_churn_continuation_consumed_at") or "").strip()
+        last_update = str(task.get("last_update") or "").strip()
         consumed_dt = parse_iso_timestamp(consumed_at)
         last_dt = parse_iso_timestamp(last_update)
         if consumed_dt is not None and last_dt is not None and last_dt > consumed_dt:
-            return False
-    return True
+            event_key = f"post_continuation:{last_update}"
+            if recorded_key == event_key:
+                return "", "", ""
+            for ts_field in ("review_churn_decision_at", "review_churn_last_reassigned_at"):
+                field_dt = parse_iso_timestamp(str(task.get(ts_field) or "").strip())
+                if field_dt is not None and field_dt >= last_dt:
+                    return "", "", ""
+            last_adj = last_adjudicating.get(task_id)
+            if last_adj is not None:
+                _adj_line, adj_ts, adj_type = last_adj
+                if adj_type != "human_continuation_approval_consumed":
+                    adj_dt = parse_iso_timestamp(adj_ts)
+                    if adj_dt is not None and adj_dt >= last_dt:
+                        return "", "", ""
+            resolved_dt = _latest_orchestrator_resolution_dt(config, task_id, task=task, status=status)
+            if resolved_dt is not None and resolved_dt >= last_dt:
+                return "", "", ""
+            return event_key, "post_continuation_update", str(task.get("next") or "").strip()
 
-
-def _is_canonical_scheduler_next_receipt(task: dict[str, Any]) -> bool:
-    """Return True when ``next`` is an untouched scheduler-generated transition receipt."""
-    if _is_consumed_continuation_next_receipt(task):
-        return True
-    task_id = str(task.get("id") or "").strip()
-    next_msg = str(task.get("next") or "").strip()
-    assignment_note = str(task.get("assignment_note") or "").strip()
-    if not task_id or not next_msg or next_msg != assignment_note:
-        return False
-    if not next_msg.endswith(_REOPENED_BLOCKED_SUFFIX):
-        return False
-    return (
-        next_msg.startswith(f"Reopened stale blocked task {task_id} for automatic dispatch.")
-        or next_msg.startswith(f"Auto-reassigned {task_id} away from unavailable lane ")
-    )
-
-
-def _has_ambiguous_obligation_cue(task: dict[str, Any], raw_text: str) -> bool:
-    """Return True when prose references a human/external wait cue requiring Supervisor judgment."""
-    text = str(raw_text or "").strip()
-    if not text:
-        return False
-    identifiers = [str(task.get("id") or "")]
-    identifiers.extend(str(dep) for dep in (task.get("depends_on") or []))
-    masked = text
-    for identifier in identifiers:
-        token = identifier.strip()
-        if token:
-            masked = re.sub(
-                r"(?<![\w./~+\-])" + re.escape(token) + r"(?![\w./~+\-])",
-                " ",
-                masked,
-                flags=re.IGNORECASE,
-            )
-    return bool(_AMBIGUOUS_OBLIGATION_CUE_RE.search(masked))
+    return "", "", ""
 
 
 def _active_review_churn_epoch_failed_owners(
@@ -3440,12 +3687,14 @@ class _ReviewChurnTaskState(NamedTuple):
     reopen_count: int
     raw_last_reassigned: int
     last_reassigned_count: int
+    raw_decision_count: int
     is_reset: bool
     churn_due: bool
     has_unhandled_reopen: bool
     evidence: str
-    ambiguity_evidence: str
-    ambiguity_source: str
+    decision_event_key: str
+    decision_evidence: str
+    decision_source: str
     pending_handoff: bool
 
 
@@ -3454,12 +3703,14 @@ _INERT_REVIEW_CHURN_TASK_STATE = _ReviewChurnTaskState(
     reopen_count=0,
     raw_last_reassigned=0,
     last_reassigned_count=0,
+    raw_decision_count=0,
     is_reset=False,
     churn_due=False,
     has_unhandled_reopen=False,
     evidence="",
-    ambiguity_evidence="",
-    ambiguity_source="",
+    decision_event_key="",
+    decision_evidence="",
+    decision_source="",
     pending_handoff=False,
 )
 
@@ -3468,16 +3719,28 @@ def _review_churn_task_state(
     config: dict[str, Any],
     task: dict[str, Any] | None,
     *,
-    open_blockers: bool = False,
-    pending_non_worker_handoff: bool = False,
+    open_blockers: bool | None = None,
+    pending_non_worker_handoff: bool | None = None,
+    status: dict[str, Any] | None = None,
 ) -> _ReviewChurnTaskState:
     """Evaluate shared review-churn epoch and pending-handoff state for a task."""
+    _remember_board_snapshot(config, status)
     settings = review_churn_settings(config)
     if not settings.get("enabled", True) or not isinstance(task, dict):
         return _INERT_REVIEW_CHURN_TASK_STATE
     eligible_statuses = {str(value).strip().lower() for value in settings.get("eligible_statuses", [])}
     if str(task.get("status") or "").strip().lower() not in eligible_statuses:
         return _INERT_REVIEW_CHURN_TASK_STATE
+    if open_blockers is None or pending_non_worker_handoff is None:
+        board_open_blocker, board_pending_handoff = _task_active_board_obligations(
+            config,
+            task,
+            status=status,
+        )
+        if open_blockers is None:
+            open_blockers = board_open_blocker
+        if pending_non_worker_handoff is None:
+            pending_non_worker_handoff = board_pending_handoff
     # This policy is not authority to release any existing wait or permit.
     if (
         task_is_human_gate(task)
@@ -3505,7 +3768,12 @@ def _review_churn_task_state(
     except (TypeError, ValueError):
         return _INERT_REVIEW_CHURN_TASK_STATE
 
-    is_reset = raw_last_reassigned > reopen_count or reopen_count == 0
+    last_handled_count = max(last_reassigned_count, decision_reopen_count)
+    is_reset = (
+        raw_last_reassigned > reopen_count
+        or raw_decision_count > reopen_count
+        or reopen_count == 0
+    )
     # Prefer the most recent substantive finding over a later routing note.
     history = task.get("review_reopen_history")
     finding = next(
@@ -3520,43 +3788,28 @@ def _review_churn_task_state(
     finding_message = str(finding.get("message") or "").strip()
     next_message = str(task.get("next") or "").strip()
     evidence = finding_message or next_message
-    churn_due = reopen_count >= threshold and reopen_count - last_reassigned_count >= threshold
-    has_unhandled_reopen = reopen_count > last_reassigned_count
-    has_unadjudicated_reopen = reopen_count > max(last_reassigned_count, decision_reopen_count)
-
-    # Do not infer personnel authorization from prose (negations, test citations,
-    # or completion narratives). Evaluate `next` regardless of prior reopen count
-    # (except the untouched continuation-consumed receipt), and evaluate the latest
-    # substantive finding only while the current reopen event is unadjudicated.
-    ambiguity_evidence = ""
-    ambiguity_source = ""
-    if (
-        next_message
-        and not _is_canonical_scheduler_next_receipt(task)
-        and _has_ambiguous_obligation_cue(task, next_message)
-    ):
-        ambiguity_evidence = next_message
-        ambiguity_source = "next"
-    elif (
-        has_unadjudicated_reopen
-        and finding_message
-        and _has_ambiguous_obligation_cue(task, finding_message)
-    ):
-        ambiguity_evidence = finding_message
-        ambiguity_source = "review_reopen_history"
+    churn_due = reopen_count >= threshold and reopen_count - last_handled_count >= threshold
+    has_unhandled_reopen = reopen_count > last_handled_count
+    decision_event_key, decision_source, decision_evidence = _unadjudicated_task_note_event(
+        config,
+        task,
+        status=status,
+    )
 
     return _ReviewChurnTaskState(
         eligible=True,
         reopen_count=reopen_count,
         raw_last_reassigned=raw_last_reassigned,
         last_reassigned_count=last_reassigned_count,
+        raw_decision_count=raw_decision_count,
         is_reset=is_reset,
         churn_due=churn_due,
         has_unhandled_reopen=has_unhandled_reopen,
         evidence=evidence,
-        ambiguity_evidence=ambiguity_evidence,
-        ambiguity_source=ambiguity_source,
-        pending_handoff=bool(churn_due or ambiguity_evidence),
+        decision_event_key=decision_event_key,
+        decision_evidence=decision_evidence,
+        decision_source=decision_source,
+        pending_handoff=bool(churn_due or decision_event_key),
     )
 
 
@@ -3586,6 +3839,7 @@ def reassign_tasks_after_review_churn(
     a failed owner. The same epoch checkpoint makes the handoff one-shot;
     independence and existing external waits still fail closed.
     """
+    _remember_board_snapshot(config, status)
     settings = review_churn_settings(config)
     if not settings.get("enabled", True):
         return False
@@ -3667,26 +3921,17 @@ def reassign_tasks_after_review_churn(
             )
             if snapshot is None:
                 break
-            has_open_blocker = any(
-                blocker.get("task_id") == task_id and blocker.get("status") != "resolved"
-                for blocker in (status.get("blockers") or [])
-                if isinstance(blocker, dict)
-            )
-            has_pending_non_worker_handoff = any(
-                handoff.get("task_id") == task_id
-                and str(handoff.get("status") or "").strip().lower() != "done"
-                and (
-                    is_human_gate_agent(str(handoff.get("to") or ""))
-                    or str(handoff.get("to") or "").strip() in runtime_ai_status.NON_WORKER_ACTORS
-                )
-                for handoff in (status.get("handoffs") or [])
-                if isinstance(handoff, dict)
+            has_open_blocker, has_pending_non_worker_handoff = _task_active_board_obligations(
+                config,
+                snapshot,
+                status=status,
             )
             churn_state = _review_churn_task_state(
                 config,
                 snapshot,
                 open_blockers=has_open_blocker,
                 pending_non_worker_handoff=has_pending_non_worker_handoff,
+                status=status,
             )
             if not churn_state.eligible:
                 break
@@ -3695,57 +3940,14 @@ def reassign_tasks_after_review_churn(
             is_reset = churn_state.is_reset
             owner = str(snapshot.get("owner") or "").strip()
             reviewer = str(snapshot.get("reviewer") or "").strip()
-
-            # Collect failed owners in the current review churn epoch to avoid bouncing.
-            # An explicit reset (e.g. reopen_count < raw_last_reassigned or reopen_count == 0) resets epoch history.
-            if is_reset and (
-                raw_last_reassigned > 0
-                or bool(snapshot.get("review_churn_previous_owner"))
-                or bool(snapshot.get("review_churn_last_reassigned_at"))
-                or bool(snapshot.get("review_churn_epoch_failed_owners"))
-                or bool(snapshot.get("review_churn_decision_reopen_count"))
-                or bool(snapshot.get("review_churn_decision_at"))
-            ):
-                if reopen_count < threshold:
-                    pre_cas_task, pre_cas_blockers = _task_and_blockers(status, task_id)
-                    if persist_task_reassignment(
-                        config,
-                        task_id=task_id,
-                        new_owner=owner,
-                        new_reviewer=reviewer,
-                        message=str(snapshot.get("assignment_note") or snapshot.get("next") or ""),
-                        task_updates={
-                            "review_churn_reassigned_at_count": 0,
-                            "review_churn_previous_owner": None,
-                            "review_churn_last_reassigned_at": None,
-                            "review_churn_epoch_failed_owners": [],
-                            "review_churn_decision_reopen_count": 0,
-                            "review_churn_decision_at": None,
-                        },
-                        status_snapshot=status,
-                    ):
-                        clear_task_failure_streaks_for_task(state, task_id)
-                        changed = True
-                        break
-                    if (
-                        pre_cas_task is not None
-                        and _handle_cas_conflict(
-                            attempt,
-                            task_id,
-                            pre_cas_task,
-                            pre_cas_blockers,
-                        )
-                    ):
-                        continue
-                    break
-
             evidence = churn_state.evidence
             churn_due = churn_state.churn_due
-            ambiguity_evidence = churn_state.ambiguity_evidence
+            decision_event_key = churn_state.decision_event_key
 
-            if ambiguity_evidence:
-                ambiguity_message = (
-                    f"Supervisor decision required on unresolved or ambiguous wait evidence: {ambiguity_evidence}. "
+            if decision_event_key:
+                decision_message = (
+                    f"Supervisor decision required on recorded task note/update ({churn_state.decision_source}): "
+                    f"{churn_state.decision_evidence or 'consult the latest task note and board history'}. "
                     "Awaiting Orchestrator decision on the original task; no automatic dispatch is authorized until decided."
                 )
                 pre_cas_task, pre_cas_blockers = _task_and_blockers(status, task_id)
@@ -3754,7 +3956,7 @@ def reassign_tasks_after_review_churn(
                     task_id=task_id,
                     new_owner=owner,
                     new_reviewer=reviewer,
-                    message=ambiguity_message,
+                    message=decision_message,
                     new_status="blocked",
                     new_waiting_for="Orchestrator",
                     handoff_to="Orchestrator",
@@ -3762,6 +3964,7 @@ def reassign_tasks_after_review_churn(
                     task_updates={
                         "review_churn_decision_reopen_count": reopen_count,
                         "review_churn_decision_at": utc_now(),
+                        "review_churn_decision_event_key": decision_event_key,
                     },
                     status_snapshot=status,
                 ):
@@ -3770,8 +3973,9 @@ def reassign_tasks_after_review_churn(
                         {
                             "type": "review_churn_supervisor_decision_wait",
                             "task_id": task_id,
-                            "message": ambiguity_message,
-                            "source": churn_state.ambiguity_source,
+                            "message": decision_message,
+                            "source": churn_state.decision_source,
+                            "event_key": decision_event_key,
                             "review_reopen_count": reopen_count,
                             "owner": owner,
                             "reviewer": reviewer,
@@ -3791,6 +3995,49 @@ def reassign_tasks_after_review_churn(
                 ):
                     continue
                 break
+
+            # Collect failed owners in the current review churn epoch to avoid bouncing.
+            # An explicit reset (e.g. reopen_count < raw_last_reassigned or reopen_count == 0) resets epoch history.
+            if is_reset and (
+                raw_last_reassigned > 0
+                or churn_state.raw_decision_count > 0
+                or bool(snapshot.get("review_churn_previous_owner"))
+                or bool(snapshot.get("review_churn_last_reassigned_at"))
+                or bool(snapshot.get("review_churn_epoch_failed_owners"))
+            ):
+                if reopen_count < threshold:
+                    pre_cas_task, pre_cas_blockers = _task_and_blockers(status, task_id)
+                    if persist_task_reassignment(
+                        config,
+                        task_id=task_id,
+                        new_owner=owner,
+                        new_reviewer=reviewer,
+                        message=str(snapshot.get("assignment_note") or snapshot.get("next") or ""),
+                        task_updates={
+                            "review_churn_reassigned_at_count": 0,
+                            "review_churn_previous_owner": None,
+                            "review_churn_last_reassigned_at": None,
+                            "review_churn_epoch_failed_owners": [],
+                            "review_churn_decision_reopen_count": 0,
+                            "review_churn_decision_at": None,
+                            "review_churn_decision_event_key": None,
+                        },
+                        status_snapshot=status,
+                    ):
+                        clear_task_failure_streaks_for_task(state, task_id)
+                        changed = True
+                        break
+                    if (
+                        pre_cas_task is not None
+                        and _handle_cas_conflict(
+                            attempt,
+                            task_id,
+                            pre_cas_task,
+                            pre_cas_blockers,
+                        )
+                    ):
+                        continue
+                    break
 
             if not churn_due:
                 break
@@ -3836,6 +4083,7 @@ def reassign_tasks_after_review_churn(
                     exclude_pools=excluded_pools,
                     role=ROLE_OWNER,
                     allow_pending_review_churn=True,
+                    status=status,
                 ):
                     break
                 recovery_reason = "no independent alternative owner remains in this review epoch"
@@ -3900,6 +4148,7 @@ def reassign_tasks_after_review_churn(
                     exclude_pools=reviewer_pool_exclusions,
                     role=ROLE_REVIEWER,
                     allow_pending_review_churn=True,
+                    status=status,
                 ):
                     break
                 recovery_reason = recovery_reason or f"no independent reviewer is configured for proposed owner {new_owner}"
@@ -4828,7 +5077,8 @@ def _execution_authority_refusal(config: dict[str, Any], worker: dict[str, Any])
     lineage may have pushed itself, and a retry must keep its budget through that.
     Every role in the key is still compared, against the snapshot being relaunched.
     """
-    task_map = task_index_from_status(config, load_status(config))
+    board = load_status(config)
+    task_map = task_index_from_status(config, board)
     if worker_is_discussion_planning(worker) or worker_is_coordination_dispatch(worker):
         return None
     if worker_slot_left_logical_pool(config, worker):
@@ -4852,7 +5102,7 @@ def _execution_authority_refusal(config: dict[str, Any], worker: dict[str, Any])
         ):
             return f"task {field} changed since this run was dispatched"
     target = display_name_for(config, worker_logical_dispatch_agent_id(config, worker))
-    if not agent_can_take_task(config, target, task, role=dispatch_reason_role(reason)):
+    if not agent_can_take_task(config, target, task, role=dispatch_reason_role(reason), status=board):
         return f"{target} may no longer take this task"
     return stale_dispatch_skip_message(
         config,

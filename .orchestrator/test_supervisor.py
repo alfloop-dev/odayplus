@@ -12019,33 +12019,95 @@ class WorkerReassignmentTests(unittest.TestCase):
         for structural in ({"requires_human_approval": True}, {"external_data_gate": True}):
             task = {**self._churn_status(12)["tasks"][0], **structural}
             self.assertFalse(supervisor.agent_can_take_task(self._escalation_config(), task["owner"], task, role="owner"))
-        for change, expected_source in (
-            ({"next": "Awaiting human approval before continuing"}, "next"),
-            ({"review_reopen_history": [{"is_churn": True, "message": "Operator sign-off still required"}],
-              "next": "stale provider note"}, "review_reopen_history"),
-            ({"review_reopen_history": [{"message": "Operator sign-off still required"},
-                                        {"reason": "control_plane_recovery", "message": "provider restored"}]},
-             "review_reopen_history"),
-        ):
-            status = self._churn_status(12)
-            status["tasks"][0].update(change)
-            with (
-                self.subTest(change=change),
-                mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-                mock.patch.object(supervisor, "write_activity_log") as activity,
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log_path = root / "activity.jsonl"
+            status_path = root / "ai-status.json"
+            cfg = self._escalation_config()
+            cfg["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+            cfg["paths"] = {"status_file": str(status_path), "activity_log": str(log_path)}
+
+            blocker_board = {
+                "tasks": [{
+                    "id": "GATE-SHARED-1", "status": "todo", "owner": "Antigravity", "reviewer": "Claude",
+                    "task_class": "implementation", "review_reopen_count": 0,
+                }],
+                "blockers": [{
+                    "task_id": "GATE-SHARED-1", "owner": "Antigravity", "waiting_for": "Human/Ops",
+                    "kind": "deployment", "status": "open", "message": "Deployment gate open",
+                }],
+                "handoffs": [],
+            }
+            status_path.write_text(json.dumps(blocker_board))
+            self.assertFalse(supervisor.agent_can_take_task(cfg, "Antigravity", blocker_board["tasks"][0], role="owner"))
+            self.assertFalse(supervisor.agent_can_take_task(cfg, "Pi", blocker_board["tasks"][0], role="helper"))
+            self.assertFalse(supervisor.agent_can_take_task(cfg, "Pi", blocker_board["tasks"][0], role="helper", status=blocker_board))
+
+            handoff_board = {
+                "tasks": blocker_board["tasks"],
+                "blockers": [],
+                "handoffs": [{
+                    "task_id": "GATE-SHARED-1", "from": "Antigravity", "to": "Human/Ops",
+                    "status": "pending", "message": "Awaiting operator",
+                }],
+            }
+            status_path.write_text(json.dumps(handoff_board))
+            self.assertFalse(supervisor.agent_can_take_task(cfg, "Antigravity", handoff_board["tasks"][0], role="owner"))
+            self.assertFalse(supervisor.agent_can_take_task(cfg, "Pi", handoff_board["tasks"][0], role="helper"))
+
+            resolved_board = {"tasks": blocker_board["tasks"], "blockers": [], "handoffs": []}
+            status_path.write_text(json.dumps(resolved_board))
+            self.assertTrue(supervisor.agent_can_take_task(cfg, "Antigravity", resolved_board["tasks"][0], role="owner"))
+            self.assertTrue(supervisor.agent_can_take_task(cfg, "Pi", resolved_board["tasks"][0], role="helper"))
+
+            for note_agent, note_msg in (
+                ("Antigravity", "請暫停派工，等客戶書面同意後再繼續"),
+                ("Antigravity", "Provider heartbeat note"),
             ):
-                self.assertTrue(supervisor.reassign_tasks_after_review_churn(self._escalation_config(), {}, status))
-                kwargs = persist.call_args.kwargs
-                self.assertEqual(kwargs["new_status"], "blocked")
-                self.assertEqual(kwargs["new_waiting_for"], "Orchestrator")
-                self.assertEqual(kwargs["handoff_to"], "Orchestrator")
-                self.assertEqual(kwargs["new_owner"], "Antigravity")
-                self.assertEqual(kwargs["new_reviewer"], "Claude")
-                self.assertEqual(kwargs["task_updates"]["review_churn_decision_reopen_count"], 12)
-                self.assertTrue(kwargs["task_updates"]["review_churn_decision_at"])
-                self.assertNotIn("review_churn_reassigned_at_count", kwargs["task_updates"])
-                self.assertEqual(activity.call_args.args[1]["type"], "review_churn_supervisor_decision_wait")
-                self.assertEqual(activity.call_args.args[1]["source"], expected_source)
+                log_path.write_text(
+                    json.dumps({
+                        "ts": "2026-12-14T12:00:00Z",
+                        "agent": note_agent,
+                        "type": "note",
+                        "task_id": "P3-ESCALATE",
+                        "message": note_msg,
+                    }) + "\n"
+                )
+                status = self._churn_status(12)
+                status["tasks"][0]["next"] = note_msg
+                with (
+                    self.subTest(note_msg=note_msg),
+                    mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
+                    mock.patch.object(supervisor, "write_activity_log") as activity,
+                ):
+                    self.assertTrue(supervisor.reassign_tasks_after_review_churn(cfg, {}, status))
+                    kwargs = persist.call_args.kwargs
+                    self.assertEqual(kwargs["new_status"], "blocked")
+                    self.assertEqual(kwargs["new_waiting_for"], "Orchestrator")
+                    self.assertEqual(kwargs["handoff_to"], "Orchestrator")
+                    self.assertEqual(kwargs["new_owner"], "Antigravity")
+                    self.assertEqual(kwargs["new_reviewer"], "Claude")
+                    self.assertEqual(kwargs["task_updates"]["review_churn_decision_reopen_count"], 12)
+                    self.assertTrue(kwargs["task_updates"]["review_churn_decision_at"])
+                    self.assertEqual(kwargs["task_updates"]["review_churn_decision_event_key"], "note:1:2026-12-14T12:00:00Z")
+                    self.assertNotIn("review_churn_reassigned_at_count", kwargs["task_updates"])
+                    self.assertEqual(activity.call_args.args[1]["type"], "review_churn_supervisor_decision_wait")
+                    self.assertEqual(activity.call_args.args[1]["source"], "note")
+
+            log_path.write_text(
+                json.dumps({
+                    "ts": "2026-12-14T12:00:00Z",
+                    "agent": "Orchestrator",
+                    "type": "note",
+                    "task_id": "P3-ESCALATE",
+                    "message": "Orchestrator guidance note",
+                }) + "\n"
+            )
+            orch_note_status = self._churn_status(1)
+            with mock.patch.object(supervisor, "persist_task_reassignment") as persist:
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(cfg, {}, orch_note_status))
+                persist.assert_not_called()
+
         status = self._churn_status(12)
         status["blockers"] = [{"task_id": "P3-ESCALATE", "status": "open", "message": "External acceptance pending"}]
         with mock.patch.object(supervisor, "persist_task_reassignment") as persist:
@@ -13063,28 +13125,33 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(saved["owner"], "Antigravity")
 
     def test_review_churn_ambiguous_wait_prose_routes_to_supervisor_bidirectional(self) -> None:
-        ambiguous_cases = (
+        note_cases = (
             (
-                "completed_then_signoff_required",
+                "non_wordlist_zh_reopen1",
+                "請暫停派工，等客戶書面同意後再繼續",
                 {
                     "review_reopen_count": 1,
                     "review_reopen_history": [{"is_churn": True, "message": "Fix unit test flake"}],
-                    "next": "Fix completed, but operator sign-off still required",
                 },
-                "next",
-                False,
+            ),
+            (
+                "completed_then_signoff_required",
+                "Fix completed, but operator sign-off still required",
+                {
+                    "review_reopen_count": 1,
+                    "review_reopen_history": [{"is_churn": True, "message": "Fix unit test flake"}],
+                },
             ),
             (
                 "negated_human_approval",
+                "No human approval required",
                 {
                     "review_reopen_count": 1,
-                    "next": "No human approval required",
                 },
-                "next",
-                False,
             ),
             (
-                "test_citation_in_unadjudicated_finding",
+                "reopen4_reassigned2_test_citation",
+                "請暫停派工，等客戶書面同意後再繼續",
                 {
                     "review_reopen_count": 4,
                     "review_churn_reassigned_at_count": 2,
@@ -13092,34 +13159,10 @@ class WorkerReassignmentTests(unittest.TestCase):
                         "is_churn": True,
                         "message": "test_supervisor.py:12008–12028 的 Operator sign-off still required 加後續普通 note 仍是 in_progress，agent_can_take_task:2496 與上述派工入口未讀此歷史，仍能重派。",
                     }],
-                    "next": "Address latest review comment",
                 },
-                "review_reopen_history",
-                False,
-            ),
-            (
-                "history_plus_note",
-                {
-                    "review_reopen_count": 12,
-                    "review_reopen_history": [{"is_churn": True, "message": "Operator sign-off still required"}],
-                    "next": "Operator sign-off still required",
-                },
-                "review_reopen_history",
-                True,
-            ),
-            (
-                "engineering_history_plus_next_human_wait",
-                {
-                    "review_reopen_count": 4,
-                    "review_churn_reassigned_at_count": 2,
-                    "review_reopen_history": [{"is_churn": True, "message": "Fix unit test flake"}],
-                    "next": "Awaiting human approval before continuing",
-                },
-                "next",
-                False,
             ),
         )
-        for case_name, task_overrides, expected_source, run_pre_note in ambiguous_cases:
+        for case_name, note_text, task_overrides in note_cases:
             with self.subTest(case_name=case_name), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
                 root = Path(directory)
                 task_id = f"AMBIG-WAIT-{case_name.upper()}"
@@ -13132,12 +13175,15 @@ class WorkerReassignmentTests(unittest.TestCase):
                 config, path, _events, state = self._enter_isolated_dispatch_harness(
                     stack, root, status, real_event_queue=True, helper_lease_enabled=True,
                 )
-                if run_pre_note:
-                    with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
-                        self.assertEqual(ai_status.main(["ai_status.py", "note", task_id, "Provider heartbeat note"]), 0)
-                    self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "in_progress")
+                config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+                config["providers"]["pi"] = {}
+                with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
+                    self.assertEqual(ai_status.main(["ai_status.py", "note", task_id, note_text]), 0)
+                self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "in_progress")
 
-                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                supervisor.dispatch_ready_tasks(
+                    config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"]
+                )
                 self.assertEqual(supervisor.load_event_queue(config), [])
                 saved = json.loads(path.read_text())
                 saved_task = saved["tasks"][0]
@@ -13146,6 +13192,11 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(saved_task["owner"], "Antigravity")
                 self.assertEqual(saved_task["reviewer"], "Claude")
                 self.assertEqual(saved_task["review_churn_decision_reopen_count"], task_overrides["review_reopen_count"])
+                self.assertEqual(
+                    saved_task.get("review_churn_reassigned_at_count"),
+                    task_overrides.get("review_churn_reassigned_at_count"),
+                )
+                self.assertTrue(str(saved_task.get("review_churn_decision_event_key") or "").startswith("note:"))
                 self.assertNotIn("Revised repair plan", saved_task["next"])
                 self.assertEqual(len(saved["blockers"]), 1)
                 self.assertEqual(saved["blockers"][0]["waiting_for"], "Orchestrator")
@@ -13154,13 +13205,15 @@ class WorkerReassignmentTests(unittest.TestCase):
                 activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
                 decision_events = [ev for ev in activities if ev["type"] == "review_churn_supervisor_decision_wait"]
                 self.assertEqual(len(decision_events), 1)
-                self.assertEqual(decision_events[0]["source"], expected_source)
+                self.assertEqual(decision_events[0]["source"], "note")
 
                 # Subsequent note while blocked keeps zero dispatch and does not duplicate handoff.
                 with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
                     self.assertEqual(ai_status.main(["ai_status.py", "note", task_id, "Follow-up ordinary note"]), 0)
                 for _ in range(3):
-                    supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                    supervisor.dispatch_ready_tasks(
+                        config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"]
+                    )
                 after = json.loads(path.read_text())
                 self.assertEqual(after["tasks"][0]["status"], "blocked")
                 self.assertEqual(after["tasks"][0]["waiting_for"], "Orchestrator")
@@ -13168,51 +13221,75 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(len(after["handoffs"]), 1)
                 self.assertEqual(supervisor.load_event_queue(config), [])
 
-        # Post-adjudication check: once Orchestrator resolves the blocker and clears `next`,
-        # the already-adjudicated historical test citation in review_reopen_history does not re-trigger.
-        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
-            root = Path(directory)
-            adjudicated_task = {
-                "id": "AMBIG-ADJUDICATED-1",
-                "status": "in_progress",
-                "owner": "Antigravity",
-                "reviewer": "Pi",
-                "task_class": "implementation",
-                "priority": "P1",
-                "branch": "task/AMBIG-ADJUDICATED-1",
-                "review_reopen_count": 4,
-                "review_churn_reassigned_at_count": 4,
-                "review_churn_decision_reopen_count": 4,
-                "review_reopen_history": [{
-                    "is_churn": True,
-                    "message": "test_supervisor.py:12008–12028 的 Operator sign-off still required",
-                }],
-                "next": "Supervisor confirmed this was a test citation; proceed with fix.",
-            }
-            status = {
-                "tasks": [adjudicated_task],
-                "blockers": [{
-                    "task_id": "AMBIG-ADJUDICATED-1", "owner": "Antigravity", "waiting_for": "Orchestrator",
-                    "message": "Awaiting Orchestrator decision", "status": "resolved",
-                    "created_at": "2026-12-14T12:00:00Z", "resolved_at": "2026-12-14T12:05:00Z",
-                }],
-                "handoffs": [{
-                    "task_id": "AMBIG-ADJUDICATED-1", "from": "Antigravity", "to": "Orchestrator",
-                    "message": "Awaiting Orchestrator decision", "status": "done",
-                    "created_at": "2026-12-14T12:00:00Z",
-                }],
-                "_status_write_revision": "adjudicated",
-            }
-            config, path, _events, state = self._enter_isolated_dispatch_harness(
-                stack, root, status, real_event_queue=True,
-            )
-            config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
-            config["providers"]["pi"] = {}
-            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"])
-            queued = supervisor.load_event_queue(config)
-            self.assertEqual([(ev["task_id"], ev["target_agent"], ev["reason"]) for ev in queued], [
-                ("AMBIG-ADJUDICATED-1", "antigravity", "owned_in_progress_dispatch"),
-            ])
+                # Actual unblock transaction for the 4/2 case without pre-filling reassigned=4:
+                if task_overrides.get("review_reopen_count") == 4:
+                    plan = "Supervisor adjudicated citation; proceed with regression fix"
+                    verification = ["pytest existing.py"]
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            "AI_NAME": "Orchestrator",
+                            "TASK_SUMMARY_ZH": plan,
+                            "TASK_METADATA_JSON": json.dumps({"verification": verification}),
+                        },
+                    ):
+                        self.assertEqual(ai_status.main(["ai_status.py", "assign", task_id, "Antigravity", "Pi"]), 0)
+                    supervisor.dispatch_ready_tasks(
+                        config, state, {}, agent_ids_override=["codex", "antigravity", "claude", "pi"]
+                    )
+                    self.assertEqual(supervisor.load_event_queue(config), [])
+
+                    with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
+                        self.assertEqual(
+                            ai_status.main([
+                                "ai_status.py",
+                                "reopen",
+                                task_id,
+                                "Supervisor verified citation; resume repair",
+                                "--reason=control_plane_recovery",
+                            ]),
+                            0,
+                        )
+                    with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}):
+                        self.assertEqual(
+                            ai_status.main(["ai_status.py", "note", task_id, "Orchestrator guidance recorded"]),
+                            0,
+                        )
+                    unblocked = json.loads(path.read_text())
+                    unblocked_task = unblocked["tasks"][0]
+                    self.assertEqual(unblocked_task["status"], "in_progress")
+                    self.assertNotIn("waiting_for", unblocked_task)
+                    self.assertEqual(unblocked_task["review_reopen_count"], 4)
+                    self.assertEqual(unblocked_task["review_churn_reassigned_at_count"], 2)
+                    self.assertEqual(unblocked_task["review_churn_decision_reopen_count"], 4)
+                    self.assertEqual(unblocked["blockers"][0]["status"], "resolved")
+                    self.assertEqual(unblocked["handoffs"][0]["status"], "done")
+
+                    for _ in range(3):
+                        supervisor.dispatch_ready_tasks(
+                            config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"]
+                        )
+                    queued = supervisor.load_event_queue(config)
+                    self.assertEqual(
+                        [(ev["task_id"], ev["target_agent"], ev["reason"]) for ev in queued],
+                        [(task_id, "antigravity", "owned_in_progress_dispatch")],
+                    )
+
+                    # A subsequent non-Orchestrator note after unblock stops dispatch again.
+                    Path(config["paths"]["event_queue"]).write_text("")
+                    state["workers"] = {}
+                    with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
+                        self.assertEqual(
+                            ai_status.main(["ai_status.py", "note", task_id, "New customer consent needed"]),
+                            0,
+                        )
+                    supervisor.dispatch_ready_tasks(
+                        config, state, {}, agent_ids_override=["codex", "antigravity", "claude", "pi"]
+                    )
+                    self.assertEqual(supervisor.load_event_queue(config), [])
+                    reblocked = json.loads(path.read_text())["tasks"][0]
+                    self.assertEqual(reblocked["status"], "blocked")
+                    self.assertEqual(reblocked["waiting_for"], "Orchestrator")
 
         # Structural native gates remain untouched and undispatched.
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
@@ -13417,6 +13494,147 @@ class WorkerReassignmentTests(unittest.TestCase):
                 )
             )
 
+    def test_review_churn_legacy_continuation_preserves_independent_deployment_blocker_zero_dispatch_until_resolved(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            legacy_task = {
+                "id": "LEGACY-CONT-1",
+                "status": "blocked",
+                "waiting_for": "Human/Ops",
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                "task_class": "implementation",
+                "priority": "P1",
+                "branch": "task/LEGACY-CONT-1",
+                "review_reopen_count": 6,
+                "review_churn_escalated_at_count": 6,
+                "review_churn_escalated_at": "2026-08-30T00:00:00Z",
+                "next": "Escalated to Human/Ops after repeated review churn.",
+            }
+            replay_target = {
+                "id": "LEGACY-CONT-2",
+                "status": "blocked",
+                "waiting_for": "Human/Ops",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "task_class": "implementation",
+                "priority": "P1",
+                "branch": "task/LEGACY-CONT-2",
+                "review_reopen_count": 6,
+                "review_churn_escalated_at_count": 6,
+                "review_churn_escalated_at": "2026-08-30T00:00:00Z",
+                "next": "Escalated to Human/Ops after repeated review churn.",
+            }
+            status = {
+                "tasks": [legacy_task, replay_target],
+                "blockers": [
+                    {
+                        "task_id": "LEGACY-CONT-1",
+                        "owner": "Antigravity",
+                        "waiting_for": "Human/Ops",
+                        "kind": "review_churn",
+                        "message": "Escalated to Human/Ops after repeated review churn.",
+                        "status": "open",
+                        "created_at": "2026-08-30T00:00:00Z",
+                    },
+                    {
+                        "task_id": "LEGACY-CONT-1",
+                        "owner": "Antigravity",
+                        "waiting_for": "Human/Ops",
+                        "kind": "deployment",
+                        "message": "Independent deployment gate still open",
+                        "status": "open",
+                        "created_at": "2026-08-30T00:05:00Z",
+                    },
+                ],
+                "handoffs": [],
+                "_status_write_revision": "initial",
+            }
+            config, path, _events, state = self._enter_isolated_dispatch_harness(
+                stack, root, status, real_event_queue=True, helper_lease_enabled=True,
+            )
+            config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+            config["providers"]["pi"] = {}
+
+            with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}):
+                self.assertEqual(
+                    ai_status.main([
+                        "ai_status.py",
+                        "approve_continuation",
+                        "LEGACY-CONT-1",
+                        "Approved single continuation pass",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-independent-blocker",
+                    ]),
+                    0,
+                )
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+
+            board = json.loads(path.read_text())
+            resumed = next(item for item in board["tasks"] if item["id"] == "LEGACY-CONT-1")
+            self.assertEqual(resumed["status"], "todo")
+            self.assertNotIn("waiting_for", resumed)
+            self.assertNotIn("human_continuation_approval", resumed)
+            self.assertEqual(len(resumed["human_continuation_approval_history"]), 1)
+            self.assertEqual(resumed["human_continuation_approval_history"][0]["status"], "consumed")
+            churn_blocker = next(
+                b for b in board["blockers"] if b["task_id"] == "LEGACY-CONT-1" and b["kind"] == "review_churn"
+            )
+            deploy_blocker = next(
+                b for b in board["blockers"] if b["task_id"] == "LEGACY-CONT-1" and b["kind"] == "deployment"
+            )
+            self.assertEqual(churn_blocker["status"], "resolved")
+            self.assertEqual(deploy_blocker["status"], "open")
+
+            self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", resumed, role="owner"))
+            self.assertFalse(supervisor.agent_can_take_task(config, "Codex", resumed, role="helper"))
+            self.assertFalse(supervisor.agent_can_take_task(config, "Pi", resumed, role="helper"))
+
+            for _ in range(3):
+                supervisor.dispatch_ready_tasks(
+                    config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"]
+                )
+            self.assertEqual(supervisor.load_event_queue(config), [])
+            after_blocked = json.loads(path.read_text())
+            task_after_blocked = next(item for item in after_blocked["tasks"] if item["id"] == "LEGACY-CONT-1")
+            self.assertEqual(task_after_blocked["owner"], "Antigravity")
+            self.assertEqual(task_after_blocked["status"], "todo")
+            self.assertIsNone(task_after_blocked.get("helper_execution_lease"))
+
+            with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}):
+                with self.assertRaisesRegex(SystemExit, "already been used"):
+                    ai_status.main([
+                        "ai_status.py",
+                        "approve_continuation",
+                        "LEGACY-CONT-2",
+                        "Replay attempt",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-independent-blocker",
+                    ])
+
+            # Legitimate resolution of the independent deployment blocker unblocks one dispatch to owner.
+            unblocked_board = json.loads(path.read_text())
+            for b in unblocked_board["blockers"]:
+                if b["task_id"] == "LEGACY-CONT-1" and b["kind"] == "deployment":
+                    b["status"] = "resolved"
+                    b["resolved_at"] = "2026-12-14T12:10:00Z"
+                    b["resolution_ref"] = "ops:deployment-approved"
+            unblocked_board["_status_write_revision"] = "deployment-blocker-resolved"
+            path.write_text(json.dumps(unblocked_board))
+
+            for _ in range(3):
+                supervisor.dispatch_ready_tasks(
+                    config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"]
+                )
+            queued = supervisor.load_event_queue(config)
+            self.assertEqual(
+                [(ev["task_id"], ev["target_agent"], ev["reason"]) for ev in queued],
+                [("LEGACY-CONT-1", "antigravity", "owned_ready_dispatch")],
+            )
+
     def test_review_churn_post_continuation_note_wait_stops_dispatch_and_blocks_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             root = Path(directory)
@@ -13467,6 +13685,8 @@ class WorkerReassignmentTests(unittest.TestCase):
             config, path, _events, state = self._enter_isolated_dispatch_harness(
                 stack, root, status, real_event_queue=True, helper_lease_enabled=True,
             )
+            config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+            config["providers"]["pi"] = {}
             with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}):
                 self.assertEqual(
                     ai_status.main([
@@ -13487,7 +13707,7 @@ class WorkerReassignmentTests(unittest.TestCase):
             # Before first dispatch, native `note` records a new wait without changing review_reopen_count.
             with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
                 self.assertEqual(
-                    ai_status.main(["ai_status.py", "note", "LEGACY-CONT-1", "Awaiting human approval before continuing"]),
+                    ai_status.main(["ai_status.py", "note", "LEGACY-CONT-1", "請暫停派工，等客戶書面同意後再繼續"]),
                     0,
                 )
             noted_task = next(item for item in json.loads(path.read_text())["tasks"] if item["id"] == "LEGACY-CONT-1")
@@ -13495,7 +13715,9 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(noted_task["review_churn_reassigned_at_count"], 6)
 
             for _ in range(3):
-                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                supervisor.dispatch_ready_tasks(
+                    config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"]
+                )
             self.assertEqual(supervisor.load_event_queue(config), [])
             after = json.loads(path.read_text())
             stopped_task = next(item for item in after["tasks"] if item["id"] == "LEGACY-CONT-1")
@@ -13541,6 +13763,37 @@ class WorkerReassignmentTests(unittest.TestCase):
             second_card["human_continuation_approval"] = replayed_approval
             path.write_text(json.dumps(tampered_board))
             self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+
+            # After Orchestrator adjudication and actual unblock, the card resumes once in the same round.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AI_NAME": "Orchestrator",
+                    "TASK_SUMMARY_ZH": "Customer written consent verified; resume repair",
+                    "TASK_METADATA_JSON": json.dumps({"verification": ["pytest existing.py"]}),
+                },
+            ):
+                self.assertEqual(ai_status.main(["ai_status.py", "assign", "LEGACY-CONT-1", "Antigravity", "Pi"]), 0)
+            with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
+                self.assertEqual(
+                    ai_status.main([
+                        "ai_status.py",
+                        "reopen",
+                        "LEGACY-CONT-1",
+                        "Customer written consent received; resume",
+                        "--reason=control_plane_recovery",
+                    ]),
+                    0,
+                )
+            for _ in range(3):
+                supervisor.dispatch_ready_tasks(
+                    config, state, {}, agent_ids_override=["antigravity", "codex", "claude", "pi"]
+                )
+            queued = supervisor.load_event_queue(config)
+            self.assertEqual(
+                [(ev["task_id"], ev["target_agent"], ev["reason"]) for ev in queued],
+                [("LEGACY-CONT-1", "antigravity", "owned_in_progress_dispatch")],
+            )
 
     def test_review_churn_no_independent_reviewer_waits_for_a_decision(self) -> None:
         config = self._escalation_config()
