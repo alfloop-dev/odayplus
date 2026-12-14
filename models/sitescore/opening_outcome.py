@@ -1078,7 +1078,6 @@ def evaluate_sitescore_opening_outcome_benchmark(
 
     # B2 fix: Compute mean_y and MAE over the exact same matched population!
     mae_opt, matched_mean_y, normalized_mae, normalized_mae_exact = _compute_exact_mae_metrics(matched_90d_pairs)
-    mae = mae_opt if mae_opt is not None else 0.0
 
     # B1 fix: Compute mean_y for unmatched mature population and reconcile overall realized_revenue_sum
     unmatched_records = [r for r in mature_records if not _is_finite_float(r.get("predicted_revenue"))]
