@@ -6104,3 +6104,275 @@ def test_round10_compare_candidates_rejects_ambiguous_duplicate_cell_ids(
             "other-001": 2500.0,
             "other-002": 4000.0,
         }
+
+
+def test_round11_joint_property_listing_query_rejects_withdrawn_split_ambiguity(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+):
+    """Joint property_id + listing_id lookup must preserve ambiguity and withdrawn history checks."""
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    for withdrawn_status in ("REMOVED", "EXPIRED"):
+        doc_a = copy.deepcopy(sample_property_observation_payload)
+        doc_a["properties"] = []
+        doc_a["knowledge_as_of"] = doc_a["created_at"]
+        doc_a["listing_observations"][0]["listing_status"] = "ACTIVE"
+        doc_a["listing_observations"][0]["monthly_rent"] = 65000
+        doc_a["status_histories"] = [
+            {
+                "listing_obs_id": "list-obs-001",
+                "property_id": "prop-tw-001",
+                "current_status": withdrawn_status,
+                "days_on_market": 13.0,
+                "first_seen_at": "2026-08-01T00:00:00Z",
+                "last_seen_at": "2026-08-14T00:00:00Z",
+                "transitions": [
+                    {
+                        "listing_obs_id": "list-obs-001",
+                        "property_id": "prop-tw-001",
+                        "transition_id": "tr-withdrawn-r11-001",
+                        "transition_time": "2026-08-14T00:00:00Z",
+                        "from_status": "ACTIVE",
+                        "to_status": withdrawn_status,
+                    }
+                ],
+            }
+        ]
+        doc_b = copy.deepcopy(sample_property_observation_payload)
+        assert _raw_schema_errors("emgi.property-observation.v1", doc_a) == []
+        assert _raw_schema_errors("emgi.property-observation.v1", doc_b) == []
+
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.property-observation.v1", "prop-r11-a", doc_a)
+        t.store_document("emgi.property-observation.v1", "prop-r11-b", doc_b)
+        engine = AuthorizationEngine()
+        facade = MarketDataFacade(transport=t, auth_engine=engine, enforce_auth=True)
+        bridge = AssistedListingPlatformBridge(facade=facade)
+
+        with pytest.raises(MarketDataValidationError) as doc_exc:
+            facade.get_property_observation_document(
+                property_id="prop-tw-001",
+                listing_id="list-obs-001",
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+        assert "listing_observations:ambiguous_target" in doc_exc.value.details["integrity_violations"]
+
+        for query_kwargs in (
+            {"listing_id": "list-obs-001"},
+            {"listing_id": "list-obs-001", "property_id": "prop-tw-001"},
+        ):
+            with pytest.raises(MarketDataValidationError) as bridge_exc:
+                bridge.reconcile_observation_for_listing(
+                    **query_kwargs,
+                    tenant_id="tenant-alpha",
+                    principal=site_reviewer_principal,
+                )
+            assert (
+                "listing_observations:ambiguous_target"
+                in bridge_exc.value.details["integrity_violations"]
+            )
+        assert [ev for ev in engine.audit_log.list_events() if ev.outcome == "allow"] == []
+
+    # Positive control: cleanly split Doc A (listing only) + Doc B (property only) succeeds across both lookups.
+    ok_a = copy.deepcopy(sample_property_observation_payload)
+    ok_a["properties"] = []
+    ok_a["knowledge_as_of"] = ok_a["created_at"]
+    ok_a["listing_observations"][0]["listing_status"] = "ACTIVE"
+    ok_a["listing_observations"][0]["monthly_rent"] = 65000
+    ok_b = copy.deepcopy(sample_property_observation_payload)
+    ok_b["listing_observations"] = []
+    assert _raw_schema_errors("emgi.property-observation.v1", ok_a) == []
+    assert _raw_schema_errors("emgi.property-observation.v1", ok_b) == []
+
+    ok_t = InMemoryDataPlatformTransport()
+    ok_t.store_document("emgi.property-observation.v1", "prop-r11-ok-a", ok_a)
+    ok_t.store_document("emgi.property-observation.v1", "prop-r11-ok-b", ok_b)
+    ok_bridge = AssistedListingPlatformBridge(
+        facade=MarketDataFacade(transport=ok_t, enforce_auth=True)
+    )
+    for query_kwargs in (
+        {"listing_id": "list-obs-001"},
+        {"listing_id": "list-obs-001", "property_id": "prop-tw-001"},
+    ):
+        enrichment = ok_bridge.reconcile_observation_for_listing(
+            **query_kwargs,
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        assert enrichment is not None
+        assert enrichment.is_evidentiary is True
+        intake = ok_bridge.create_evidentiary_intake_payload(
+            enrichment.listing_observation,
+            property_entity=enrichment.property_entity,
+            status_history=enrichment.status_history,
+            tenant_id="tenant-alpha",
+        )
+        assert intake["listing_status"] == "active"
+        assert intake["rent_amount"] == 65000.0
+
+
+def test_round11_split_doc_future_status_history_cannot_override_cutoff_withdrawal(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+):
+    """Split property doc status_histories and transitions must obey observation cutoffs."""
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    doc_a = copy.deepcopy(sample_property_observation_payload)
+    doc_a["properties"] = []
+    doc_a["knowledge_as_of"] = doc_a["created_at"]
+    doc_a["listing_observations"][0]["listing_status"] = "ACTIVE"
+    doc_a["listing_observations"][0]["monthly_rent"] = 65000
+    doc_a["status_histories"] = []
+
+    doc_b_future = copy.deepcopy(sample_property_observation_payload)
+    doc_b_future["listing_observations"] = []
+    doc_b_future["created_at"] = "2026-08-15T00:00:00Z"
+    doc_b_future["properties"][0]["updated_at"] = "2026-08-14T00:00:00Z"
+    doc_b_future["status_histories"] = [
+        {
+            "listing_obs_id": "list-obs-001",
+            "property_id": "prop-tw-001",
+            "current_status": "ACTIVE",
+            "days_on_market": 14.0,
+            "first_seen_at": "2026-08-01T00:00:00Z",
+            "last_seen_at": "2026-08-15T00:00:00Z",
+            "transitions": [
+                {
+                    "listing_obs_id": "list-obs-001",
+                    "property_id": "prop-tw-001",
+                    "transition_id": "tr-r11-removed",
+                    "transition_time": "2026-08-14T00:00:00Z",
+                    "from_status": "ACTIVE",
+                    "to_status": "REMOVED",
+                },
+                {
+                    "listing_obs_id": "list-obs-001",
+                    "property_id": "prop-tw-001",
+                    "transition_id": "tr-r11-relisted",
+                    "transition_time": "2026-08-15T00:00:00Z",
+                    "from_status": "REMOVED",
+                    "to_status": "ACTIVE",
+                },
+            ],
+        }
+    ]
+    assert _raw_schema_errors("emgi.property-observation.v1", doc_a) == []
+    assert _raw_schema_errors("emgi.property-observation.v1", doc_b_future) == []
+
+    for query_kwargs in (
+        {"listing_id": "list-obs-001"},
+        {"listing_id": "list-obs-001", "property_id": "prop-tw-001"},
+    ):
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.property-observation.v1", "prop-fut-a", doc_a)
+        t.store_document("emgi.property-observation.v1", "prop-fut-b", doc_b_future)
+        engine = AuthorizationEngine()
+        bridge = AssistedListingPlatformBridge(
+            facade=MarketDataFacade(transport=t, auth_engine=engine, enforce_auth=True)
+        )
+        with pytest.raises(MarketDataValidationError) as exc:
+            bridge.reconcile_observation_for_listing(
+                **query_kwargs,
+                tenant_id="tenant-alpha",
+                principal=site_reviewer_principal,
+            )
+        violations = exc.value.details["integrity_violations"]
+        assert "status_histories.last_seen_at:after_created_at" in violations
+        assert "status_histories.last_seen_at:after_knowledge_as_of" in violations
+        assert "status_histories.transitions.transition_time:after_created_at" in violations
+        assert "status_histories.transitions.transition_time:after_knowledge_as_of" in violations
+        assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+
+    # Control 1: 8/14 withdrawn history placed on Doc B is rejected from active intake.
+    doc_b_withdrawn = copy.deepcopy(sample_property_observation_payload)
+    doc_b_withdrawn["listing_observations"] = []
+    doc_b_withdrawn["status_histories"] = [
+        {
+            "listing_obs_id": "list-obs-001",
+            "property_id": "prop-tw-001",
+            "current_status": "REMOVED",
+            "days_on_market": 13.0,
+            "first_seen_at": "2026-08-01T00:00:00Z",
+            "last_seen_at": "2026-08-14T00:00:00Z",
+            "transitions": [
+                {
+                    "listing_obs_id": "list-obs-001",
+                    "property_id": "prop-tw-001",
+                    "transition_id": "tr-r11-removed-814",
+                    "transition_time": "2026-08-14T00:00:00Z",
+                    "from_status": "ACTIVE",
+                    "to_status": "REMOVED",
+                }
+            ],
+        }
+    ]
+    assert _raw_schema_errors("emgi.property-observation.v1", doc_b_withdrawn) == []
+    w_t = InMemoryDataPlatformTransport()
+    w_t.store_document("emgi.property-observation.v1", "prop-w-a", doc_a)
+    w_t.store_document("emgi.property-observation.v1", "prop-w-b", doc_b_withdrawn)
+    w_bridge = AssistedListingPlatformBridge(
+        facade=MarketDataFacade(transport=w_t, enforce_auth=True)
+    )
+    for query_kwargs in (
+        {"listing_id": "list-obs-001"},
+        {"listing_id": "list-obs-001", "property_id": "prop-tw-001"},
+    ):
+        enrichment = w_bridge.reconcile_observation_for_listing(
+            **query_kwargs,
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        assert enrichment is not None
+        assert enrichment.is_evidentiary is False
+        with pytest.raises(MarketDataValidationError) as w_exc:
+            w_bridge.create_evidentiary_intake_payload(
+                enrichment.listing_observation,
+                property_entity=enrichment.property_entity,
+                status_history=enrichment.status_history,
+                tenant_id="tenant-alpha",
+            )
+        assert "listing_status:withdrawn_or_inactive" in w_exc.value.details["integrity_violations"]
+
+    # Control 2: 8/14 active history on Doc B succeeds across both query forms.
+    doc_b_active = copy.deepcopy(sample_property_observation_payload)
+    doc_b_active["listing_observations"] = []
+    doc_b_active["status_histories"] = [
+        {
+            "listing_obs_id": "list-obs-001",
+            "property_id": "prop-tw-001",
+            "current_status": "ACTIVE",
+            "days_on_market": 13.0,
+            "first_seen_at": "2026-08-01T00:00:00Z",
+            "last_seen_at": "2026-08-14T00:00:00Z",
+            "transitions": [],
+        }
+    ]
+    assert _raw_schema_errors("emgi.property-observation.v1", doc_b_active) == []
+    a_t = InMemoryDataPlatformTransport()
+    a_t.store_document("emgi.property-observation.v1", "prop-a-a", doc_a)
+    a_t.store_document("emgi.property-observation.v1", "prop-a-b", doc_b_active)
+    a_bridge = AssistedListingPlatformBridge(
+        facade=MarketDataFacade(transport=a_t, enforce_auth=True)
+    )
+    for query_kwargs in (
+        {"listing_id": "list-obs-001"},
+        {"listing_id": "list-obs-001", "property_id": "prop-tw-001"},
+    ):
+        enrichment = a_bridge.reconcile_observation_for_listing(
+            **query_kwargs,
+            tenant_id="tenant-alpha",
+            principal=site_reviewer_principal,
+        )
+        assert enrichment is not None
+        assert enrichment.is_evidentiary is True
+        intake = a_bridge.create_evidentiary_intake_payload(
+            enrichment.listing_observation,
+            property_entity=enrichment.property_entity,
+            status_history=enrichment.status_history,
+            tenant_id="tenant-alpha",
+        )
+        assert intake["listing_status"] == "active"
+        assert intake["rent_amount"] == 65000.0

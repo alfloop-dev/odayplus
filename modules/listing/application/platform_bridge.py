@@ -43,6 +43,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     select_matching_listing_observation,
     select_matching_property_entity,
     select_matching_status_history,
+    validate_status_history_cutoffs,
 )
 from modules.listing.domain.identity_graph import (
     IdentityGraph,
@@ -235,25 +236,35 @@ class AssistedListingPlatformBridge:
         status_hist: ListingStatusHistory | None = None
         obs_doc: PropertyObservationDocument | None = None
 
-        # 1. Try querying document by property_id + listing_id first.
+        # 1. When querying by listing identity, look up by listing_id first so
+        #    cross-document ambiguity and withdrawn status_histories are always
+        #    surfaced even when property_id is also supplied across split docs.
         has_listing_filter = listing_id is not None or source_listing_id is not None
         target_listing_query = listing_id if listing_id is not None else source_listing_id
-        try:
-            obs_doc = self._facade.get_property_observation_document(
-                property_id=property_id,
-                listing_id=target_listing_query,
-                tenant_id=tenant_id,
-                principal=principal,
-            )
-        except MarketDataNotFoundError:
-            pass
-
-        # 2. If joint property+listing query missed (split documents), fetch the full
-        #    listing observation document so status_histories and cutoffs are preserved.
-        if obs_doc is None and property_id is not None and target_listing_query is not None:
+        if target_listing_query is not None:
             try:
                 obs_doc = self._facade.get_property_observation_document(
                     listing_id=target_listing_query,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                )
+            except MarketDataNotFoundError:
+                pass
+            if obs_doc is None and property_id is not None:
+                try:
+                    obs_doc = self._facade.get_property_observation_document(
+                        property_id=property_id,
+                        listing_id=target_listing_query,
+                        tenant_id=tenant_id,
+                        principal=principal,
+                    )
+                except MarketDataNotFoundError:
+                    pass
+        else:
+            try:
+                obs_doc = self._facade.get_property_observation_document(
+                    property_id=property_id,
+                    listing_id=None,
                     tenant_id=tenant_id,
                     principal=principal,
                 )
@@ -321,6 +332,9 @@ class AssistedListingPlatformBridge:
                     tenant_id=tenant_id,
                     principal=principal,
                     max_as_of_cutoffs=obs_cutoffs or None,
+                    cutoff_listing_obs_id=listing_obs.listing_obs_id
+                    if listing_obs is not None
+                    else None,
                 )
                 prop_entity = _select_matching_property(
                     prop_doc.properties,
@@ -333,6 +347,21 @@ class AssistedListingPlatformBridge:
                     target_prop_id=target_prop_id,
                 )
                 if prop_status_hist is not None:
+                    if obs_cutoffs:
+                        hist_violations: list[str] = []
+                        validate_status_history_cutoffs(
+                            prop_status_hist,
+                            cutoffs=obs_cutoffs,
+                            violations=hist_violations,
+                        )
+                        if hist_violations:
+                            raise MarketDataValidationError(
+                                "ListingStatusHistory exceeds observation time cutoff",
+                                details={
+                                    "contract_id": "emgi.property-observation.v1",
+                                    "integrity_violations": hist_violations,
+                                },
+                            )
                     if status_hist is None:
                         status_hist = prop_status_hist
                     elif status_hist != prop_status_hist:

@@ -670,6 +670,9 @@ def _collect_tenants_recursive(value: Any, tenants: set[str], seen: set[int]) ->
         _collect_tenants_recursive(getattr(value, "metadata", None), tenants, seen)
 
 
+_COVERAGE_ENVELOPE_TENANT_CONTRACTS = frozenset({"oday.store-coverage.v1"})
+
+
 def _collect_direct_item_tenants(
     item: Any, tenants: set[str], *, include_direct_metadata: bool
 ) -> None:
@@ -677,7 +680,6 @@ def _collect_direct_item_tenants(
         return
     if isinstance(item, Mapping):
         _add_tenant_value(item.get("tenant_id"), tenants)
-        _add_tenant_value(item.get("tenantId"), tenants)
         if include_direct_metadata:
             meta = item.get("metadata")
             if isinstance(meta, Mapping):
@@ -686,7 +688,6 @@ def _collect_direct_item_tenants(
         return
 
     _add_tenant_value(getattr(item, "tenant_id", None), tenants)
-    _add_tenant_value(getattr(item, "tenantId", None), tenants)
     if include_direct_metadata:
         meta = getattr(item, "metadata", None)
         if isinstance(meta, Mapping):
@@ -694,13 +695,19 @@ def _collect_direct_item_tenants(
             _add_tenant_value(meta.get("tenantId"), tenants)
 
 
-def extract_authoritative_envelope_tenants(envelope: Any) -> set[str]:
+def extract_authoritative_envelope_tenants(
+    envelope: Any,
+    *,
+    contract_id: str | None = None,
+) -> set[str]:
     """Collect tenant identifiers from authoritative current-ownership fields only.
 
-    Only direct document-level ownership fields (and direct ``coverage``
-    tenant fields) prove current ownership. Child items (``properties``,
-    ``listing_observations``) and nested structures (e.g.
-    ``metadata["previous_owner"]``, ``status_histories``) are scanned by
+    Only direct declared document-level ownership fields (and direct
+    ``coverage`` tenant fields on contracts that declare ``coverage`` as an
+    ownership envelope, i.e. ``oday.store-coverage.v1`` / ``StoreDayCoverage``)
+    prove current ownership. Child items (``properties``,
+    ``listing_observations``), undeclared wrapper fields, and nested structures
+    (e.g. ``metadata["previous_owner"]``, ``status_histories``) are scanned by
     ``extract_envelope_tenants`` for conflict detection, never as proof of
     document or sibling-target ownership.
     """
@@ -709,13 +716,16 @@ def extract_authoritative_envelope_tenants(envelope: Any) -> set[str]:
     tenants: set[str] = set()
     _collect_direct_item_tenants(envelope, tenants, include_direct_metadata=True)
 
-    coverage = (
-        envelope.get("coverage")
-        if isinstance(envelope, Mapping)
-        else getattr(envelope, "coverage", None)
-    )
-    if coverage is not None:
-        _collect_direct_item_tenants(coverage, tenants, include_direct_metadata=False)
+    if isinstance(envelope, StoreDayCoverage) or (
+        contract_id is not None and contract_id in _COVERAGE_ENVELOPE_TENANT_CONTRACTS
+    ):
+        coverage = (
+            envelope.get("coverage")
+            if isinstance(envelope, Mapping)
+            else getattr(envelope, "coverage", None)
+        )
+        if coverage is not None:
+            _collect_direct_item_tenants(coverage, tenants, include_direct_metadata=False)
 
     return tenants
 
@@ -729,12 +739,12 @@ def extract_envelope_tenants(envelope: Any) -> set[str]:
     return tenants
 
 
-def _check_raw_tenant_integrity(contract_id: str, raw: Mapping[str, Any], doc: Any) -> None:
+def check_raw_tenant_integrity(contract_id: str, raw: Mapping[str, Any], doc: Any) -> None:
     """Reject conflicting or dropped tenant identifiers before decoded models lose them."""
     raw_tenants = extract_envelope_tenants(raw)
     decoded_tenants = extract_envelope_tenants(doc)
-    raw_auth = extract_authoritative_envelope_tenants(raw)
-    decoded_auth = extract_authoritative_envelope_tenants(doc)
+    raw_auth = extract_authoritative_envelope_tenants(raw, contract_id=contract_id)
+    decoded_auth = extract_authoritative_envelope_tenants(doc, contract_id=contract_id)
     if len(raw_tenants) > 1:
         raise DataPlatformTenantConflictError(
             "Document payload contains conflicting tenant identifiers",
@@ -753,6 +763,9 @@ def _check_raw_tenant_integrity(contract_id: str, raw: Mapping[str, Any], doc: A
                 "integrity_violations": ["tenant_id:dropped"],
             },
         )
+
+
+_check_raw_tenant_integrity = check_raw_tenant_integrity
 
 
 def normalize_domain_key(key: Any) -> str:
@@ -1058,6 +1071,30 @@ def validate_property_entity_cutoffs(
             for cutoff_label, cutoff_dt in cutoffs:
                 if not _compare_ts(doc_k_dt, cutoff_dt):
                     violations.append(f"knowledge_as_of:after_{cutoff_label}")
+
+
+def validate_status_history_cutoffs(
+    hist: ListingStatusHistory,
+    *,
+    cutoffs: Sequence[tuple[str, datetime]],
+    violations: list[str],
+) -> None:
+    """Verify a ListingStatusHistory and its transitions do not post-date observation cutoffs."""
+    first_dt = _parse_iso_timestamp(hist.first_seen_at)
+    last_dt = _parse_iso_timestamp(hist.last_seen_at)
+    for cutoff_label, cutoff_dt in cutoffs:
+        if first_dt is not None and not _compare_ts(first_dt, cutoff_dt):
+            violations.append(f"status_histories.first_seen_at:after_{cutoff_label}")
+        if last_dt is not None and not _compare_ts(last_dt, cutoff_dt):
+            violations.append(f"status_histories.last_seen_at:after_{cutoff_label}")
+    for tr in hist.transitions:
+        tr_dt = _parse_iso_timestamp(tr.transition_time)
+        if tr_dt is not None:
+            for cutoff_label, cutoff_dt in cutoffs:
+                if not _compare_ts(tr_dt, cutoff_dt):
+                    violations.append(
+                        f"status_histories.transitions.transition_time:after_{cutoff_label}"
+                    )
 
 
 def _validate_bool_field(
@@ -2342,16 +2379,48 @@ class InMemoryDataPlatformTransport:
             return True
 
         if contract_id == "emgi.property-observation.v1":
+            if "listing_id" in params:
+                target_listing_id = params["listing_id"]
+                matched_listings = [
+                    obs
+                    for obs in doc.get("listing_observations", [])
+                    if isinstance(obs, Mapping)
+                    and (
+                        obs.get("listing_obs_id") == target_listing_id
+                        or obs.get("source_listing_id") == target_listing_id
+                    )
+                ]
+                if not matched_listings:
+                    return False
+                if "property_id" in params:
+                    target_prop_id = params["property_id"]
+                    props = doc.get("properties", [])
+                    matched_obs_ids = {
+                        obs.get("listing_obs_id")
+                        for obs in matched_listings
+                        if obs.get("listing_obs_id") is not None
+                    }
+                    has_prop = any(
+                        isinstance(p, Mapping) and p.get("property_id") == target_prop_id
+                        for p in props
+                    )
+                    has_listing_prop = any(
+                        obs.get("property_id") == target_prop_id for obs in matched_listings
+                    )
+                    has_hist_prop = any(
+                        isinstance(h, Mapping)
+                        and h.get("property_id") == target_prop_id
+                        and h.get("listing_obs_id") in matched_obs_ids
+                        for h in doc.get("status_histories", [])
+                    )
+                    if not (has_prop or has_listing_prop or has_hist_prop):
+                        return False
+                return True
             if "property_id" in params:
                 props = doc.get("properties", [])
-                if not any(p.get("property_id") == params["property_id"] for p in props):
-                    return False
-            if "listing_id" in params:
-                listings = doc.get("listing_observations", [])
                 if not any(
-                    obs.get("listing_obs_id") == params["listing_id"]
-                    or obs.get("source_listing_id") == params["listing_id"]
-                    for obs in listings
+                    isinstance(p, Mapping) and p.get("property_id") == params["property_id"]
+                    for p in props
                 ):
                     return False
             return True
@@ -2475,7 +2544,9 @@ class InMemoryDataPlatformTransport:
         for k, v in params.items():
             if k == "tenant_id":
                 requested = str(v).strip()
-                if requested not in extract_authoritative_envelope_tenants(rec):
+                if requested not in extract_authoritative_envelope_tenants(
+                    rec, contract_id=contract_id
+                ):
                     return False
             elif k not in rec or str(rec[k]) != str(v):
                 return False
@@ -3234,11 +3305,6 @@ class DataPlatformClient:
                     first_dt, last_dt
                 ):
                     violations.append("status_histories.seen_window:inverted")
-                for cutoff_label, cutoff_dt in obs_cutoffs:
-                    if first_dt is not None and not _compare_ts(first_dt, cutoff_dt):
-                        violations.append(f"status_histories.first_seen_at:after_{cutoff_label}")
-                    if last_dt is not None and not _compare_ts(last_dt, cutoff_dt):
-                        violations.append(f"status_histories.last_seen_at:after_{cutoff_label}")
                 for tr in hist.transitions:
                     _validate_required_string(
                         tr,
@@ -3281,12 +3347,9 @@ class DataPlatformClient:
                     tr_dt = _parse_iso_timestamp(tr.transition_time)
                     if tr_dt is None:
                         violations.append("status_histories.transitions.transition_time:format")
-                    else:
-                        for cutoff_label, cutoff_dt in obs_cutoffs:
-                            if not _compare_ts(tr_dt, cutoff_dt):
-                                violations.append(
-                                    f"status_histories.transitions.transition_time:after_{cutoff_label}"
-                                )
+                validate_status_history_cutoffs(
+                    hist, cutoffs=obs_cutoffs, violations=violations
+                )
 
         if violations:
             raise DataPlatformValidationError(
@@ -3740,6 +3803,7 @@ class DataPlatformClient:
             else None
         )
         surface_exceeds_sla = False
+        newest_exceeds_sla = False
         if sla_seconds is not None:
             if (
                 isinstance(freshness.max_age_seconds, int)
@@ -3752,6 +3816,13 @@ class DataPlatformClient:
                 and evaluated_dt is not None
                 and _elapsed_seconds(oldest_dt, evaluated_dt) > sla_seconds
             ):
+                surface_exceeds_sla = True
+            if (
+                newest_dt is not None
+                and evaluated_dt is not None
+                and _elapsed_seconds(newest_dt, evaluated_dt) > sla_seconds
+            ):
+                newest_exceeds_sla = True
                 surface_exceeds_sla = True
         if surface_exceeds_sla:
             if freshness_state == "fresh":
@@ -3832,6 +3903,8 @@ class DataPlatformClient:
                     and evaluated_dt is not None
                     and _elapsed_seconds(cell_k_dt, evaluated_dt) > sla_seconds
                 ):
+                    cell_exceeds_sla = True
+                if newest_exceeds_sla and cell_freshness != "not_applicable":
                     cell_exceeds_sla = True
             if cell_exceeds_sla:
                 if cell_freshness != "stale":
@@ -4613,6 +4686,7 @@ __all__ = [
     "DataPlatformValidationError",
     "InMemoryDataPlatformTransport",
     "WITHDRAWN_LISTING_STATUSES",
+    "check_raw_tenant_integrity",
     "extract_authoritative_envelope_tenants",
     "extract_envelope_tenants",
     "normalize_domain_key",
@@ -4623,4 +4697,5 @@ __all__ = [
     "select_matching_property_entity",
     "select_matching_site_market_context",
     "select_matching_status_history",
+    "validate_status_history_cutoffs",
 ]

@@ -23,6 +23,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformTenantConflictError,
     DataPlatformTransport,
     DataPlatformValidationError,
+    check_raw_tenant_integrity,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
 )
@@ -71,6 +72,8 @@ def _effective_tenant_id(
 def _payload_is_in_tenant_scope(
     payload: Mapping[str, Any] | None,
     tenant_id: str | None,
+    *,
+    contract_id: str | None = None,
 ) -> bool:
     """Fail closed when a raw payload cannot prove unambiguous tenant ownership."""
     if payload is None:
@@ -80,7 +83,9 @@ def _payload_is_in_tenant_scope(
         return False
     if tenant_id is None:
         return True
-    return tenant_id in extract_authoritative_envelope_tenants(payload)
+    return tenant_id in extract_authoritative_envelope_tenants(
+        payload, contract_id=contract_id
+    )
 
 
 def _require_unambiguous_tenant_scope(
@@ -101,7 +106,9 @@ def _require_unambiguous_tenant_scope(
                 details={"contract_id": contract_id},
             )
         return True
-    auth_tenants = extract_authoritative_envelope_tenants(payload)
+    auth_tenants = extract_authoritative_envelope_tenants(
+        payload, contract_id=contract_id
+    )
     if tenant_id not in auth_tenants:
         return False
     if len(all_tenants) > 1:
@@ -617,6 +624,14 @@ class DataPlatformMarketIntelligenceRepository:
             raise MarketIntelligenceValidationError(
                 "Failed to parse CoverageSurface",
                 details={"contract_id": "emgi.coverage-surface.v1"},
+            ) from err
+        try:
+            check_raw_tenant_integrity("emgi.coverage-surface.v1", raw, surface)
+        except DataPlatformTenantConflictError as err:
+            raise MarketIntelligenceAuthorizationError(
+                str(err),
+                code="cross_tenant_access_denied",
+                details=err.details,
             ) from err
         try:
             self._facade.client.validate_coverage_surface(surface, requested_surface_id=surface_id)

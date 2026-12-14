@@ -3407,3 +3407,151 @@ def test_round10_acquisition_plan_document_and_record_conflict_consistent(
         )
         assert resp_get.status_code == 200, resp_get.text
         assert resp_get.json()["status"] == "proposed"
+
+
+def test_round11_coverage_newest_knowledge_as_of_exceeds_sla_and_undeclared_coverage_tenant(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """CoverageSurface must fail closed when newest_knowledge_as_of exceeds SLA or tenant comes from undeclared fields."""
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceAuthorizationError,
+    )
+    from packages.oday_data_product_contracts_client import load_release
+    from shared.auth import Principal, Scope
+
+    cov_schema = load_release().schema_for(load_release().pin.contract("emgi.coverage-surface.v1"))
+    cov_validator = Draft202012Validator(cov_schema)
+
+    def _ready_surface(*, keep_optional_ages: bool = False) -> dict[str, Any]:
+        surf = json.loads(json.dumps(sample_coverage_surface_payload))
+        surf.pop("coverage_percentage", None)
+        surf.pop("overall_state", None)
+        surf["store_timezone"] = "Asia/Taipei"
+        surf["spatial_grain"] = "h3_cell"
+        surf["temporal_grain"] = "month"
+        surf["readiness"] = "ready"
+        surf["readiness_reasons"] = [
+            {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
+        ]
+        surf["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+        surf["freshness"].update(
+            {
+                "evaluated_at": "2026-08-14T00:00:00Z",
+                "sla_seconds": 4000,
+                "stale_cell_count": 0,
+                "unknown_cell_count": 0,
+                "newest_knowledge_as_of": "2026-08-13T23:00:00Z",
+            }
+        )
+        surf["cells"][0]["expected_count"] = 150
+        if not keep_optional_ages:
+            surf["freshness"].pop("max_age_seconds", None)
+            surf["cells"][0].pop("knowledge_as_of", None)
+            surf["cells"][0].pop("age_seconds", None)
+        else:
+            surf["freshness"]["max_age_seconds"] = 3600
+            surf["cells"][0]["knowledge_as_of"] = "2026-08-13T23:00:00Z"
+            surf["cells"][0]["age_seconds"] = 3600
+        surf["state_breakdown"].update({"complete": 1, "partial": 0})
+        surf["search_completeness"].update({"complete": 1, "partial": 0})
+        surf["blockers"] = []
+        return surf
+
+    def _get_cov(payload: dict[str, Any]) -> Any:
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.coverage-surface.v1", "cov-surface-001", payload)
+        app = FastAPI()
+        app.include_router(
+            create_market_intelligence_router(facade=MarketDataFacade(transport=t)),
+            prefix="/api/v1",
+        )
+        with TestClient(app) as client:
+            return client.get(
+                "/api/v1/market-intelligence/coverage",
+                params={"surface_id": "cov-surface-001"},
+                headers=HEADERS_EXPANSION_ALPHA,
+            )
+
+    # Finding 3a: newest_knowledge_as_of within SLA (3600s <= 4000s) -> passes pin and returns 200 ready/fresh.
+    ok_surf = _ready_surface()
+    assert list(cov_validator.iter_errors(ok_surf)) == []
+    ok_resp = _get_cov(ok_surf)
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["readiness"] == "ready"
+    assert ok_resp.json()["freshness"]["state"] == "fresh"
+
+    # Finding 3b: newest_knowledge_as_of exceeds SLA (7200s > 4000s) without oldest_knowledge_as_of -> 422 exceeds_sla.
+    expired_newest = _ready_surface()
+    expired_newest["freshness"]["newest_knowledge_as_of"] = "2026-08-13T22:00:00Z"
+    assert list(cov_validator.iter_errors(expired_newest)) == []
+    expired_resp = _get_cov(expired_newest)
+    assert expired_resp.status_code == 422, expired_resp.text
+    expired_violations = expired_resp.json()["detail"]["details"]["integrity_violations"]
+    assert "freshness.state:exceeds_sla" in expired_violations
+    assert "readiness:exceeds_sla" in expired_violations
+    assert "cells.freshness_state:exceeds_sla" in expired_violations
+    assert "cells.readiness:exceeds_sla" in expired_violations
+    assert "freshness.stale_cell_count:understates_stale_cells" in expired_violations
+
+    # Finding 3c: newest + oldest both 22:00Z -> also 422 exceeds_sla.
+    expired_both = _ready_surface()
+    expired_both["freshness"]["newest_knowledge_as_of"] = "2026-08-13T22:00:00Z"
+    expired_both["freshness"]["oldest_knowledge_as_of"] = "2026-08-13T22:00:00Z"
+    assert list(cov_validator.iter_errors(expired_both)) == []
+    both_resp = _get_cov(expired_both)
+    assert both_resp.status_code == 422, both_resp.text
+    assert "readiness:exceeds_sla" in both_resp.json()["detail"]["details"]["integrity_violations"]
+
+    # Finding 3d: stale control marked stale/usable_with_gaps passes pin and returns 200.
+    stale_ok = _ready_surface()
+    stale_ok["readiness"] = "usable_with_gaps"
+    stale_ok["freshness"]["newest_knowledge_as_of"] = "2026-08-13T22:00:00Z"
+    stale_ok["freshness"]["state"] = "stale"
+    stale_ok["freshness"]["stale_cell_count"] = 1
+    stale_ok["cells"][0]["freshness_state"] = "stale"
+    stale_ok["cells"][0]["readiness"] = "usable_with_gaps"
+    assert list(cov_validator.iter_errors(stale_ok)) == []
+    stale_resp = _get_cov(stale_ok)
+    assert stale_resp.status_code == 200, stale_resp.text
+    assert stale_resp.json()["readiness"] == "usable_with_gaps"
+
+    # Finding 4: CoverageSurface tenant ownership must rely only on contract-declared tenant fields.
+    full_ok = _ready_surface(keep_optional_ages=True)
+    assert list(cov_validator.iter_errors(full_ok)) == []
+    full_ok_resp = _get_cov(full_ok)
+    assert full_ok_resp.status_code == 200, full_ok_resp.text
+    assert full_ok_resp.json()["tenant_id"] == TENANT_ALPHA
+
+    unscoped = _ready_surface(keep_optional_ages=True)
+    unscoped.pop("tenant_id", None)
+    assert _get_cov(unscoped).status_code == 404
+
+    undeclared_cov_tenant = _ready_surface(keep_optional_ages=True)
+    undeclared_cov_tenant.pop("tenant_id", None)
+    undeclared_cov_tenant["coverage"] = {"tenant_id": TENANT_ALPHA}
+    assert list(cov_validator.iter_errors(undeclared_cov_tenant)) != []
+    assert _get_cov(undeclared_cov_tenant).status_code == 404
+
+    admin_t = InMemoryDataPlatformTransport()
+    admin_t.store_document("emgi.coverage-surface.v1", "cov-surface-001", undeclared_cov_tenant)
+    admin_repo = DataPlatformMarketIntelligenceRepository(facade=MarketDataFacade(transport=admin_t))
+    platform_admin = Principal(
+        subject_id="platform-admin-1",
+        roles=frozenset({Role.PLATFORM_ADMIN}),
+        scope=Scope(),
+        authenticated=True,
+    )
+    with pytest.raises(MarketIntelligenceAuthorizationError) as admin_exc:
+        admin_repo.get_coverage_surface("cov-surface-001", principal=platform_admin)
+    assert admin_exc.value.code == "cross_tenant_access_denied"
+
+    undeclared_camel = _ready_surface(keep_optional_ages=True)
+    undeclared_camel.pop("tenant_id", None)
+    undeclared_camel["tenantId"] = TENANT_ALPHA
+    assert _get_cov(undeclared_camel).status_code == 404
+
+    conflicting_cov_tenant = _ready_surface(keep_optional_ages=True)
+    conflicting_cov_tenant["coverage"] = {"tenant_id": TENANT_BETA}
+    conflict_resp = _get_cov(conflicting_cov_tenant)
+    assert conflict_resp.status_code == 403, conflict_resp.text
+    assert conflict_resp.json()["detail"]["code"] == "cross_tenant_access_denied"

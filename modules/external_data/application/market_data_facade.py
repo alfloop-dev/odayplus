@@ -29,6 +29,8 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformTenantConflictError,
     DataPlatformTransport,
     DataPlatformValidationError,
+    _compare_ts,
+    _parse_iso_timestamp,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
     resolve_effective_listing_status,
@@ -39,6 +41,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     select_matching_site_market_context,
     select_matching_status_history,
     validate_property_entity_cutoffs,
+    validate_status_history_cutoffs,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -1344,6 +1347,7 @@ class MarketDataFacade:
         principal: Principal | None = None,
         waiver: TenantAccessWaiver | str | None = None,
         max_as_of_cutoffs: Sequence[tuple[str, datetime]] | None = None,
+        cutoff_listing_obs_id: str | None = None,
     ) -> PropertyObservationDocument:
         """Authorized read of a complete PropertyObservationDocument."""
         effective_tenant_id = self._authorize_read(
@@ -1369,24 +1373,55 @@ class MarketDataFacade:
                 principal=principal,
                 waiver=waiver,
             )
-            if property_id is not None and max_as_of_cutoffs:
-                prop = select_matching_property_entity(doc.properties, property_id=property_id)
-                if prop is not None:
-                    violations: list[str] = []
-                    validate_property_entity_cutoffs(
-                        prop,
+            if max_as_of_cutoffs:
+                violations: list[str] = []
+                checked_doc_knowledge = False
+                if property_id is not None:
+                    prop = select_matching_property_entity(
+                        doc.properties, property_id=property_id
+                    )
+                    if prop is not None:
+                        validate_property_entity_cutoffs(
+                            prop,
+                            cutoffs=max_as_of_cutoffs,
+                            violations=violations,
+                            source_doc=doc,
+                        )
+                        checked_doc_knowledge = True
+                target_hist_listing_id = cutoff_listing_obs_id or listing_id
+                matched_histories = [
+                    hist
+                    for hist in doc.status_histories
+                    if (
+                        target_hist_listing_id is None
+                        or hist.listing_obs_id == target_hist_listing_id
+                    )
+                    and (property_id is None or hist.property_id == property_id)
+                ]
+                for hist in matched_histories:
+                    validate_status_history_cutoffs(
+                        hist,
                         cutoffs=max_as_of_cutoffs,
                         violations=violations,
-                        source_doc=doc,
                     )
-                    if violations:
-                        raise DataPlatformValidationError(
-                            "PropertyEntity exceeds observation time cutoff",
-                            details={
-                                "contract_id": "emgi.property-observation.v1",
-                                "integrity_violations": violations,
-                            },
-                        )
+                if (
+                    not checked_doc_knowledge
+                    and matched_histories
+                    and doc.knowledge_as_of is not None
+                ):
+                    doc_k_dt = _parse_iso_timestamp(doc.knowledge_as_of)
+                    if doc_k_dt is not None:
+                        for cutoff_label, cutoff_dt in max_as_of_cutoffs:
+                            if not _compare_ts(doc_k_dt, cutoff_dt):
+                                violations.append(f"knowledge_as_of:after_{cutoff_label}")
+                if violations:
+                    raise DataPlatformValidationError(
+                        "PropertyObservationDocument exceeds observation time cutoff",
+                        details={
+                            "contract_id": "emgi.property-observation.v1",
+                            "integrity_violations": violations,
+                        },
+                    )
             if pending_audit is not None:
                 resolved_tenant, decision = pending_audit
                 self._record_audit(
