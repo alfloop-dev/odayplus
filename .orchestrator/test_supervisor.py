@@ -1454,20 +1454,8 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
     def test_no_viable_alternative_owner_churn_block_refuses_notification_until_consumed_then_resumes(
         self,
     ) -> None:
-        # Produce the Human/Ops block with the original review-churn policy itself:
-        # Antigravity already failed this epoch, so Claude has no viable alternative.
-        producer_config = {
-            "worker_reassignment": {
-                "enabled": True,
-                "review_churn": {"enabled": True, "reassign_after_reopens": 2, "require_different_account_pool": True},
-                "owner_fallbacks": {"Claude": ["Antigravity"], "Antigravity": ["Claude"]},
-            },
-            "agents": {
-                "antigravity": {"display_name": "Antigravity", "provider": "antigravity", "account_pool": "agy"},
-                "claude": {"display_name": "Claude", "provider": "claude", "account_pool": "claude_main"},
-                "codex": {"display_name": "Codex", "provider": "codex", "account_pool": "codex_main"},
-            },
-        }
+        # Retained receipt from the retired producer: rollout must not release
+        # an existing Human/Ops wait or bypass its one-use continuation consumer.
         before = {
             "id": "T-CUSTODY",
             "title": "Custody",
@@ -1482,31 +1470,15 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
             "review_churn_last_reassigned_at": "2026-11-07T09:00:00Z",
             "review_churn_epoch_failed_owners": ["Antigravity"],
         }
-        with (
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log") as write_activity_log,
-        ):
-            self.assertTrue(
-                supervisor.reassign_tasks_after_review_churn(
-                    producer_config, {}, {"tasks": [json.loads(json.dumps(before))]}
-                )
-            )
-        produced = persist.call_args.kwargs
-        self.assertEqual(write_activity_log.call_args.args[1]["type"], "review_churn_blocked")
-        self.assertEqual(produced["new_owner"], "Claude")
-        self.assertEqual(produced["new_status"], "blocked")
-        self.assertEqual(produced["new_waiting_for"], "Human/Ops")
-        self.assertNotIn("review_churn_escalated_at_count", produced["task_updates"])
-        self.assertEqual(produced["task_updates"]["review_churn_previous_owner"], "Claude")
-        self.assertEqual(produced["task_updates"]["review_churn_reassigned_at_count"], 4)
         blocked_task = {
             **before,
-            **produced["task_updates"],
-            "owner": produced["new_owner"],
-            "reviewer": produced["new_reviewer"],
-            "status": produced["new_status"],
-            "waiting_for": produced["new_waiting_for"],
-            "next": produced["message"],
+            "status": "blocked",
+            "waiting_for": "Human/Ops",
+            "next": "Review churn fail-closed: no viable alternative owner available after 4 reviewer reopens. Task marked blocked for human intervention.",
+            "review_churn_previous_owner": "Claude",
+            "review_churn_reassigned_at_count": 4,
+            "review_churn_last_reassigned_at": "2026-11-07T11:00:00Z",
+            "review_churn_epoch_failed_owners": ["Antigravity", "Claude"],
         }
         # The original continuation gate treats this shape as review-churn recovery,
         # so only its sole consumer may release it.
@@ -12018,57 +11990,157 @@ class WorkerReassignmentTests(unittest.TestCase):
             ]
         }
 
-    def test_repeated_reopens_escalate_to_a_human_instead_of_rotating_again(self) -> None:
-        """Owner rotation has to terminate.
+    def test_review_churn_count_never_creates_a_human_obligation(self) -> None:
+        for count in (2, 6, 12, 99):
+            with (
+                self.subTest(count=count),
+                mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+            ):
+                self.assertTrue(supervisor.reassign_tasks_after_review_churn(
+                    self._escalation_config(), {}, self._churn_status(count)
+                ))
+                self.assertEqual(persist.call_args.kwargs["new_status"], "todo")
+                self.assertIsNone(persist.call_args.kwargs["new_waiting_for"])
+                self.assertNotIn("review_churn_escalated_at_count", persist.call_args.kwargs["task_updates"])
+                self.assertEqual(activity.call_args.args[1]["type"], "review_churn_reassigned")
 
-        Rotating answers "this agent could not pass review"; it cannot answer
-        "no agent can pass review from here". A live task reached 8 reopens and
-        20 dispatches cycling owners against a gate that needed an authorized
-        human action, because nothing in the loop ever stopped rotating.
-        """
-        with (
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log") as write_activity_log,
+    def test_review_churn_preserves_native_waits_and_recent_human_evidence(self) -> None:
+        for change in (
+            {"status": "blocked", "waiting_for": "Human/Ops", "review_churn_escalated_at_count": 6},
+            {"requires_human_approval": True}, {"external_data_gate": True},
+            {"human_continuation_approval": {}}, {"waiting_for": "Claude"},
+            {"next": "Awaiting human approval before continuing"},
+            {"review_reopen_history": [{"is_churn": True, "message": "Operator sign-off still required"}],
+             "next": "stale provider note"},
         ):
-            changed = supervisor.reassign_tasks_after_review_churn(
-                self._escalation_config(escalate_to_human_after_reopens=6), {}, self._churn_status(6)
+            status = self._churn_status(12)
+            status["tasks"][0].update(change)
+            with self.subTest(change=change), mock.patch.object(supervisor, "persist_task_reassignment") as persist:
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(self._escalation_config(), {}, status))
+                persist.assert_not_called()
+        status = self._churn_status(12)
+        status["blockers"] = [{"task_id": "P3-ESCALATE", "status": "open", "message": "External acceptance pending"}]
+        with mock.patch.object(supervisor, "persist_task_reassignment") as persist:
+            self.assertFalse(supervisor.reassign_tasks_after_review_churn(self._escalation_config(), {}, status))
+            persist.assert_not_called()
+
+    def test_review_churn_supervisor_plan_is_one_shot_and_preserves_work(self) -> None:
+        for task_id, count in (("RECOVERY-A", 4), ("RECOVERY-B", 12), ("RECOVERY-C", 98)):
+            config = self._escalation_config()
+            status = self._churn_status(count)
+            task = status["tasks"][0]
+            task.update({
+                "id": task_id, "branch": f"task/{task_id}",
+                "title": "Repair deployment and dataset validation code",
+                "review_churn_epoch_failed_owners": ["Codex"],
+                "review_churn_reassigned_at_count": count - 2,
+                "review_reopen_history": [
+                    {"is_churn": True, "message": "Missing regression for stale revision race"},
+                    {"is_churn": False, "message": "worktree lease recovered"},
+                ],
+                "artifacts": ["existing.py"], "verification": ["pytest existing.py"],
+            })
+            original = json.loads(json.dumps(task))
+            with (
+                self.subTest(task_id=task_id, count=count),
+                mock.patch.object(supervisor, "load_status", return_value=status),
+                mock.patch.object(supervisor, "commit_canonical_task_transition",
+                                  side_effect=lambda _cfg, st, board=status: board.update(st) or True),
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+            ):
+                status[supervisor.STATUS_WRITE_REVISION_FIELD] = "recovery-revision"
+                # Exercise the real reassignment writer, not a test-only plan store.
+                self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, {}, status))
+                task = status["tasks"][0]
+                self.assertEqual(task["status"], "todo")
+                self.assertEqual(task["owner"], original["owner"])
+                self.assertEqual(task["reviewer"], original["reviewer"])
+                for field in ("branch", "artifacts", "verification", "review_reopen_history", "review_reopen_count"):
+                    self.assertEqual(task[field], original[field])
+                self.assertIn("Missing regression for stale revision race", task["next"])
+                self.assertNotIn("worktree lease recovered", task["next"])
+                self.assertIn("Revised repair plan", task["next"])
+                self.assertEqual(task["review_churn_epoch_failed_owners"], ["Codex", "Antigravity"])
+                self.assertEqual(len(status["handoffs"]), 1)
+                self.assertEqual(activity.call_args.args[1]["type"], "review_churn_supervisor_recovery")
+                self.assertTrue(supervisor.agent_can_take_task(config, task["owner"], task, role="owner"))
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, {}, status))
+                self.assertEqual(len(status["handoffs"]), 1)
+                self.assertNotIn("waiting_for", task)
+
+    def test_review_churn_recovery_reaches_native_dispatch_with_real_cas(self) -> None:
+        import dispatch_engine
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            config = self._escalation_config()
+            config["paths"] = {key: str(root / key) for key in ("status_file", "activity_log", "event_queue")}
+            config["schema"] = {
+                "tasks_path": "tasks", "task_id_field": "id",
+                "assignee_field": "owner", "reviewer_field": "reviewer",
+            }
+            config["providers"] = {name: {} for name in ("antigravity", "codex", "claude")}
+            config["ready_dispatcher"] = {"helper_execution_lease": {"enabled": False}}
+            status = self._churn_status(12)
+            status.update(blockers=[], handoffs=[], _status_write_revision="initial")
+            task = status["tasks"][0]
+            task.update(
+                branch="task/P3-ESCALATE", task_class="implementation", priority="P1",
+                review_churn_epoch_failed_owners=["Codex"],
+                next="Missing regression for stale revision race",
             )
+            path = Path(config["paths"]["status_file"])
+            path.write_text(json.dumps(status))
+            Path(config["paths"]["event_queue"]).write_text("")
+            stack.enter_context(mock.patch.dict(os.environ, PANTHEON_STATUS_ROOT=str(root), ORCH_STATUS_ROOT=str(root)))
+            for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks", "normalize_task_assignment_integrity"):
+                stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
+            for name in ("reassign_unavailable_reviewers", "advance_approved_prs_to_merge", "recover_conflicted_review_prs",
+                         "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
+                stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
+            stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
+            stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
+            stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
+            stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
+            events = []
+            stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=lambda _cfg, event: events.append(event) or True))
+            state = {"workers": {}, "queue": {"events": {}}}
+            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity"])
+            saved = json.loads(path.read_text())
+            self.assertNotEqual(saved["_status_write_revision"], "initial")
+            self.assertEqual(saved["tasks"][0]["status"], "todo")
+            self.assertEqual(saved["tasks"][0]["branch"], task["branch"])
+            self.assertEqual(len(saved["handoffs"]), 1)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["reason"], "owned_ready_dispatch")
+            self.assertEqual(events[0]["target_agent"], "Antigravity")
+            self.assertIn("Missing regression for stale revision race", saved["tasks"][0]["next"])
+            # A stale decision cannot overwrite a later wait, nor even replay
+            # the same handoff against the now-advanced board revision.
+            before = path.read_text()
+            self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, status))
+            self.assertEqual(path.read_text(), before)
 
-        self.assertTrue(changed)
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["new_status"], "blocked")
-        self.assertEqual(kwargs["new_waiting_for"], "Human/Ops")
-        # The owner is kept: escalation is a handoff to a human, not one more
-        # rotation, and a reader needs to see who last held it.
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["task_updates"]["review_churn_escalated_at_count"], 6)
-        self.assertEqual(
-            write_activity_log.call_args.args[1]["type"], "review_churn_escalated_to_human"
-        )
-
-    def test_below_the_escalation_threshold_still_rotates_owners(self) -> None:
+    def test_review_churn_never_waives_source_independence_for_a_repair_plan(self) -> None:
+        config = self._escalation_config()
+        config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Antigravity", "Codex"]}
+        status = self._churn_status(12)
+        status["tasks"][0]["review_churn_epoch_failed_owners"] = ["Codex"]
         with (
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log") as write_activity_log,
-        ):
-            supervisor.reassign_tasks_after_review_churn(
-                self._escalation_config(escalate_to_human_after_reopens=6), {}, self._churn_status(2)
-            )
-
-        self.assertEqual(persist.call_args.kwargs["new_status"], "todo")
-        self.assertEqual(write_activity_log.call_args.args[1]["type"], "review_churn_reassigned")
-
-    def test_escalation_can_be_disabled_with_zero(self) -> None:
-        """Zero opts a deployment out; rotation then keeps its old behaviour."""
-        with (
+            mock.patch.object(worker_failure_policy, "task_review_source_identity") as source,
             mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
             mock.patch.object(supervisor, "write_activity_log"),
         ):
-            supervisor.reassign_tasks_after_review_churn(
-                self._escalation_config(escalate_to_human_after_reopens=0), {}, self._churn_status(99)
-            )
-
-        self.assertEqual(persist.call_args.kwargs["new_status"], "todo")
+            source.return_value.error = None
+            source.return_value.agents = {"Claude", "Codex", "Antigravity"}
+            source.return_value.pools = set()
+            self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, {}, status))
+        self.assertEqual(persist.call_args.kwargs["new_status"], "blocked")
+        self.assertEqual(persist.call_args.kwargs["new_waiting_for"], "Antigravity")
+        self.assertEqual(persist.call_args.kwargs["new_owner"], "Antigravity")
+        self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Claude")
+        self.assertIs(persist.call_args.kwargs["status_snapshot"], status)
 
     def test_review_churn_reassignment_is_idempotent_until_two_more_reopens(self) -> None:
         status = {
@@ -12171,7 +12243,7 @@ class WorkerReassignmentTests(unittest.TestCase):
         self.assertEqual(event["to_owner"], "Claude2")
         self.assertEqual(event["epoch_failed_owners"], ["Antigravity", "Codex2"])
 
-    def test_review_churn_fails_closed_when_no_other_healthy_owner_available(self) -> None:
+    def test_review_churn_supervisor_recovers_when_no_other_healthy_owner_available(self) -> None:
         config = {
             "worker_reassignment": {
                 "enabled": True,
@@ -12226,18 +12298,19 @@ class WorkerReassignmentTests(unittest.TestCase):
 
         self.assertTrue(changed)
         kwargs = persist.call_args.kwargs
-        # Fails closed to blocked with Human/Ops
-        self.assertEqual(kwargs["new_status"], "blocked")
-        self.assertEqual(kwargs["new_waiting_for"], "Human/Ops")
-        self.assertIn("Review churn fail-closed", kwargs["message"])
+        # The native Supervisor revises the plan on the same branch and owner.
+        self.assertEqual(kwargs["new_status"], "todo")
+        self.assertIsNone(kwargs["new_waiting_for"])
+        self.assertEqual(kwargs["new_owner"], "Codex2")
+        self.assertIn("Supervisor review recovery", kwargs["message"])
         self.assertIn("Antigravity, Codex2", kwargs["message"])
         self.assertEqual(
             kwargs["task_updates"]["review_churn_epoch_failed_owners"],
             ["Antigravity", "Codex2"],
         )
         event = write_activity_log.call_args.args[1]
-        self.assertEqual(event["type"], "review_churn_blocked")
-        self.assertEqual(event["failed_owners"], ["Antigravity", "Codex2"])
+        self.assertEqual(event["type"], "review_churn_supervisor_recovery")
+        self.assertEqual(event["epoch_failed_owners"], ["Antigravity", "Codex2"])
 
     def test_review_churn_epoch_history_cleared_immediately_on_reset_count_zero(self) -> None:
         config = {
@@ -16495,15 +16568,7 @@ class PruneOrphanWorktreeAccountingTests(PruneOrphanWorktreesTests):
 
 
 class RuntimeSettingsAreReachableFromConfigTests(unittest.TestCase):
-    """A knob the schema rejects is a knob that does not exist.
-
-    `config.schema.json` is enforced on every config load and these objects are
-    `additionalProperties: false`, so a setting the code reads but the schema
-    never declares cannot be set -- and, worse, cannot be turned off.
-    `escalate_to_human_after_reopens` shipped that way: the code documented 0 as
-    the opt-out and the schema made writing 0 a hard ConfigError, leaving a
-    fleet-wide escalation threshold with no way to change or disable it.
-    """
+    """Schema and runtime readers expose exactly the same supported settings."""
 
     SCHEMA = json.loads((THIS_DIR / "config.schema.json").read_text(encoding="utf-8"))
 
@@ -16512,9 +16577,11 @@ class RuntimeSettingsAreReachableFromConfigTests(unittest.TestCase):
 
         validate_config(config, source="<test>")
 
-    def test_review_churn_escalation_threshold_is_settable_and_disablable(self) -> None:
+    def test_removed_count_based_human_escalation_setting_is_rejected(self) -> None:
+        from common import ConfigError
+
         for value in (0, 6, 12):
-            with self.subTest(value=value):
+            with self.subTest(value=value), self.assertRaises(ConfigError):
                 self._validate(
                     {"worker_reassignment": {"review_churn": {"escalate_to_human_after_reopens": value}}}
                 )

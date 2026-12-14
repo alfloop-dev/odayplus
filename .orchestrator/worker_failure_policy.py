@@ -3294,7 +3294,8 @@ def reassign_tasks_after_review_churn(
         history = snapshot.get("review_reopen_history")
         finding = next((
             item for item in reversed(history if isinstance(history, list) else [])
-            if isinstance(item, dict) and item.get("is_churn") is True
+            if isinstance(item, dict)
+            and substantive_review_reopen_count({"review_reopen_history": [item]})
         ), {})
         evidence = str(finding.get("message") or snapshot.get("next") or "").strip()
         evidence_context = blocked_task_prose_context(

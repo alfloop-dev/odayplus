@@ -3853,9 +3853,14 @@ class TaskScopedRoleProviderTests(unittest.TestCase):
 
         churning = {"status": "in_progress", "review_reopen_count": 2}
         persist = churn(_scoped_config(*_TARGET_CLAUDE_AND_CODEX), _scoped_task(**churning))
-        # Nobody else is named, so the rotation holds the owner and fails closed.
+        # Nobody else is named: Supervisor retains the permitted owner and
+        # revises the repair plan instead of inventing a human obligation or
+        # escaping the task-scoped role/provider boundary.
         assert persist.call_args.kwargs["new_owner"] == "Claude"
-        assert persist.call_args.kwargs["new_status"] == "blocked"
+        assert persist.call_args.kwargs["new_reviewer"] == "Codex"
+        assert persist.call_args.kwargs["new_status"] == "todo"
+        assert persist.call_args.kwargs["new_waiting_for"] is None
+        assert "Supervisor review recovery" in persist.call_args.kwargs["message"]
 
         persist = churn(
             _scoped_config(
