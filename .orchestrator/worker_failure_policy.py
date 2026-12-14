@@ -3182,6 +3182,25 @@ def persist_task_reassignment(
     if task is None:
         return False
 
+    # A durable internal/human blocker names a decision maker, not a worker
+    # slot. Assignment normalization must not redirect that wait to the owner
+    # just because the recipient is deliberately not dispatchable. The native
+    # decision transaction, not scheduler metadata repair, owns its resolution.
+    if (
+        task.get("status") == "blocked"
+        and new_waiting_for
+        and new_waiting_for != task.get("waiting_for")
+        and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
+        and any(
+            blocker.get("task_id") == task_id
+            and blocker.get("status") == "open"
+            and blocker.get("waiting_for") == task.get("waiting_for")
+            for blocker in status.get("blockers", []) or []
+            if isinstance(blocker, dict)
+        )
+    ):
+        return False
+
     old_owner = str(task.get("owner") or "")
     old_reviewer = str(task.get("reviewer") or "")
     task["owner"] = new_owner
@@ -3218,6 +3237,21 @@ def persist_task_reassignment(
         if target in {old_owner, old_reviewer} and target not in {new_owner, new_reviewer}:
             handoff["status"] = "done"
             handoff["resolved_at"] = timestamp
+
+    if new_status == "blocked" and new_waiting_for:
+        # Use the native blocker shape in the same version-checked transaction
+        # as the task and handoff. A task-only blocked label is not sufficient
+        # for the existing decision manager to identify the outstanding wait.
+        status.setdefault("blockers", []).append(
+            {
+                "task_id": task_id,
+                "owner": old_owner,
+                "waiting_for": new_waiting_for,
+                "message": message,
+                "status": "open",
+                "created_at": timestamp,
+            }
+        )
 
     if handoff_to:
         status.setdefault("handoffs", []).append(

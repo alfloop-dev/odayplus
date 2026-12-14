@@ -12107,7 +12107,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                 path.write_text(json.dumps(status))
                 Path(config["paths"]["event_queue"]).write_text("")
                 stack.enter_context(mock.patch.dict(os.environ, PANTHEON_STATUS_ROOT=str(root), ORCH_STATUS_ROOT=str(root)))
-                for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks", "normalize_task_assignment_integrity"):
+                for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks"):
                     stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
                 for name in ("reassign_unavailable_reviewers", "advance_approved_prs_to_merge", "recover_conflicted_review_prs",
                              "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
@@ -12180,21 +12180,9 @@ class WorkerReassignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "Only the owner.*or reviewer.*can reopen"):
                     ai_status.main(["ai_status.py", "reopen", task["id"], plan, "--reason=control_plane_recovery"])
                 self.assertEqual(path.read_text(), before)
-                # A genuine owner can use the existing transaction. This is a
-                # boundary regression, not permission for the decision layer
-                # to impersonate that owner; Orchestrator resume is still owed.
-                with mock.patch.dict(os.environ, AI_NAME="Antigravity"):
-                    self.assertEqual(ai_status.main([
-                        "ai_status.py", "reopen", task["id"], plan, "--reason=control_plane_recovery",
-                    ]), 0)
-                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity"])
-                resumed = json.loads(path.read_text())
-                self.assertEqual(resumed["tasks"][0]["status"], "in_progress")
-                self.assertNotIn("waiting_for", resumed["tasks"][0])
-                self.assertEqual(len(resumed["handoffs"]), 1)
-                self.assertEqual(len(events), 1)
-                self.assertEqual(events[0]["reason"], "owned_in_progress_dispatch")
-                self.assertEqual(events[0]["target_agent"], "Antigravity")
+                # Do not replace the missing deployed resume transaction with
+                # owner impersonation. Decision-layer release remains unverified.
+                self.assertEqual(events, [])
 
     def test_review_churn_no_independent_reviewer_waits_for_a_decision(self) -> None:
         config = self._escalation_config()
