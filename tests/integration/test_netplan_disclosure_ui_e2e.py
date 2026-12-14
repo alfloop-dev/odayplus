@@ -41,6 +41,7 @@ from shared.infrastructure.persistence import DurableNetPlanRepository
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from solver.netplan import NetPlanConstraints
+from solver.netplan.optimizer import _action_signature_for_actions
 
 TENANT_ID = "tenant-e2e-disclosure"
 MOMENT = datetime(2026, 9, 3, 12, 0, 0, tzinfo=UTC)
@@ -193,7 +194,8 @@ def _build_verifier(
         index = int(candidate_id[len(prefix) :]) - 1
         selected_actions = tuple(solve.result.alternatives[index].actions)
     actions_by_entity = {
-        action.entity_id: action.action for action in selected_actions
+        entity_id: NetworkAction(action)
+        for entity_id, action in _action_signature_for_actions(selected_actions)
     }
     source_snapshot_ids = tuple(
         sorted(
@@ -212,7 +214,7 @@ def _build_verifier(
         approval_receipt_id=receipt_id,
         source_snapshot_ids=source_snapshot_ids,
         scope=f"tenant:{TENANT_ID}",
-        release_id="2026Q3",
+        release_id=scenario.planning_horizon,
     )
     receipt = ManagementApprovalReceipt(
         receipt_id=receipt_id,
@@ -975,6 +977,7 @@ def _canonical_surface(
     constraints: NetPlanConstraints,
     *,
     database_path: Path | None = None,
+    scenario: NetPlanScenario | None = None,
 ) -> tuple[NetPlanScenario, Any, NetPlanService, NetworkRebalanceService, Any | None]:
     engine = SqliteEngine(database_path) if database_path is not None else None
     repo = (
@@ -985,7 +988,7 @@ def _canonical_surface(
     policy_repo = InMemoryDecisionPolicyRepository(
         [default_netplan_disclosure_policy(tenant_id=TENANT_ID)]
     )
-    scenario = _build_scenario(scenario_id=scenario_id, constraints=constraints)
+    scenario = scenario or _build_scenario(scenario_id=scenario_id, constraints=constraints)
     repo.save_scenario(scenario)
 
     executor = NetPlanProductionExecutor()
@@ -1332,6 +1335,147 @@ def test_e2e_selected_alternative_uses_one_approval_subject_end_to_end(
         assert tuple(
             sorted((action.entity_id, action.action.value) for action in execution.actions)
         ) == decision.selected_action_signature
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("period_keys", [("",), ("2026Q3", "2026Q4")], ids=["single", "multi"])
+@pytest.mark.parametrize("candidate_index", [0, 1], ids=["primary", "alternative"])
+@pytest.mark.parametrize("tamper_period", [False, True], ids=["intact", "tampered-period"])
+def test_e2e_period_bound_candidate_disclosure_over_http(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    period_keys: tuple[str, ...],
+    candidate_index: int,
+    tamper_period: bool,
+) -> None:
+    """The CP-SAT candidate, console plan and durable approval bind the same periods.
+
+    Repeated STORE-101 actions used to produce period-qualified NetPlan receipts
+    but unqualified OpsBoard signatures, rejecting an otherwise valid submit.
+    Single-period receipts must retain their legacy unqualified spelling.
+    """
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    constraints = _fully_modelled_constraints(
+        min_coverage_delta=0.0,
+        enforce_multiperiod_sequencing=len(period_keys) > 1,
+    )
+    scenario = replace(
+        _build_scenario(scenario_id="SCENARIO-E2E-PERIODS", constraints=constraints),
+        planning_horizon="2026-07-01..2026-12-31",
+        options_by_entity={
+            "STORE-101": tuple(
+                replace(option, period_key=period)
+                for period in period_keys
+                for option in _options()["STORE-101"]
+            )
+        },
+    )
+    scenario, repo, netplan_service, rebalance_service, engine = _canonical_surface(
+        scenario.scenario_id,
+        constraints,
+        scenario=scenario,
+        database_path=tmp_path / "netplan-period-disclosure.sqlite3",
+    )
+    assert engine is not None
+    try:
+        client = _mount_operator_api(rebalance_service)
+        solved = client.post(
+            "/api/v1/operator/network-rebalance/stores/STORE-101/netplan/solve",
+            headers={"Idempotency-Key": "idem-period-solve"},
+            json={"actorRoleId": "expansionManager"},
+        )
+        assert solved.status_code == 200, solved.text
+        solve = repo.get_solve(scenario.scenario_id)
+        assert solve is not None
+        assert solve.result.solver_version == "netplan-ortools-cp-sat-v3"
+        row = solved.json()["store"]["netPlanScenarios"][candidate_index]
+        assert row["disclosureUndeclared"] is False
+        assert len(row["actions"]) == len(period_keys)
+        assert {action["entity_id"] for action in row["actions"]} == {"STORE-101"}
+        assert {action["period_key"] for action in row["actions"]} == set(period_keys)
+        expected_signature = sorted(
+            [
+                f"STORE-101@{action['period_key']}" if len(period_keys) > 1 else "STORE-101",
+                action["action"],
+            ]
+            for action in row["actions"]
+        )
+        selected = client.post(
+            f"/api/v1/operator/network-rebalance/stores/STORE-101/scenarios/{row['id']}/select",
+            headers={"Idempotency-Key": "idem-period-select"},
+            json={"actorRoleId": "expansionManager"},
+        )
+        assert selected.status_code == 200, selected.text
+        rebalance_service.netplan_approval_verifier = _attach_verifier(
+            netplan_service, scenario, solve, selected_candidate_id=row["id"],
+        )
+        if tamper_period:
+            projection = rebalance_service._scenario(rebalance_service._store("STORE-101"), row["id"])
+            # Keep candidate id, action types, economics and disclosure intact.
+            projection["actions"][0]["period_key"] = "2027Q1"
+
+        submitted = client.post(
+            "/api/v1/operator/network-rebalance/stores/STORE-101/submit-review",
+            headers={"Idempotency-Key": "idem-period-submit"},
+            json={
+                "actorRoleId": "expansionManager",
+                "reason": "Submit the selected period-bound candidate for Govern review",
+                "acknowledgedClasses": row["acknowledgeableConstraintClasses"],
+                "acknowledgementReason": "Unmodelled lease and scheduling exposure accepted by authority",
+                "acknowledgementActorId": APPROVAL_PRINCIPAL,
+                "approvalReceiptId": RECEIPT_ID,
+            },
+        )
+        if tamper_period:
+            assert submitted.status_code == 422, submitted.text
+            assert "actions do not match the canonical candidate" in submitted.text
+            assert repo.list_disclosure_acknowledgements(scenario.scenario_id) == []
+            assert repo.get_scenario(scenario.scenario_id).status is NetPlanScenarioStatus.SOLVED
+            store = rebalance_service._store("STORE-101")
+            assert store["status"] == "netplanreview"
+            assert not store.get("relatedApprovalId")
+            snapshot = client.get("/api/v1/operator/network-rebalance")
+            assert snapshot.status_code == 200, snapshot.text
+            projected = next(
+                item for item in snapshot.json()["stores"][0]["netPlanScenarios"]
+                if item["id"] == row["id"]
+            )
+            assert projected["disclosureUndeclared"] is True
+            assert projected["modelledConstraintClasses"] == []
+            return
+
+        assert submitted.status_code == 200, submitted.text
+        approval = submitted.json()["governApproval"]
+        assert approval["selectedCandidateId"] == row["id"]
+        assert approval["selectedActions"] == row["actions"]
+        assert approval["selectedActionSignature"] == expected_signature
+        assert approval["disclosureAcknowledgedByRole"] == AUTHORISED_ROLE
+        assert approval["disclosureAcknowledgedBy"] == APPROVAL_PRINCIPAL
+        assert approval["disclosureApprovalReceiptId"] == RECEIPT_ID
+        acknowledgements = repo.list_disclosure_acknowledgements(scenario.scenario_id)
+        assert len(acknowledgements) == 1
+        acknowledgement = acknowledgements[0]
+        assert acknowledgement.selected_candidate_id == row["id"]
+        assert [list(item) for item in acknowledgement.selected_action_signature] == expected_signature
+        assert acknowledgement.solver_problem_hash == solve.problem_hash
+        assert approval["disclosureSolverProblemHash"] == solve.problem_hash
+        assert approval["disclosureBaselineContentHash"] == acknowledgement.selected_baseline_content_hash
+        assert approval["disclosureAcknowledgementId"] == acknowledgement.acknowledgement_id
+        assert acknowledgement.integrity_verified is True
+        assert acknowledgement.receipt_hash == acknowledgement.compute_receipt_hash()
+        decision = netplan_service.decide(
+            scenario.scenario_id,
+            actor_id=APPROVAL_PRINCIPAL,
+            reason="Approve the same candidate and periods as the disclosure receipt",
+            approval_receipt_id=RECEIPT_ID,
+            decided_at=MOMENT,
+        )
+        assert decision.authentic_approval_verified is True
+        assert decision.selected_candidate_id == row["id"]
+        assert [list(item) for item in decision.selected_action_signature] == expected_signature
+        assert decision.selected_baseline_content_hash == acknowledgement.selected_baseline_content_hash
+        assert decision.disclosure_acknowledgement_id == acknowledgement.acknowledgement_id
     finally:
         engine.close()
 
