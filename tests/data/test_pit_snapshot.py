@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -201,6 +201,83 @@ def test_future_label_maturity_rejected_after_training_cutoff() -> None:
                 )
             ]
         )
+
+
+@pytest.fixture(params=[
+    ("candidate_site_view", "candidate-site-view-v2", "realized_90d_net_revenue", 90),
+    ("heatzone_training_view", "heatzone-training-view-v2", "realized_28d_cell_net_revenue", 28),
+])
+def geographic_row(request) -> dict[str, object]:
+    view, version, label, days = request.param
+    origin = datetime(2025, 4, 1, tzinfo=UTC)
+    return {
+        "view_name": view,
+        "view_version": version,
+        "entity_id": "tenant:store-or-cell:2025-04-01",
+        "feature_snapshot_time": origin - timedelta(microseconds=1),
+        "prediction_origin_time": origin,
+        "label_maturity_time": origin + timedelta(days=days),
+        "training_as_of_time": origin + timedelta(days=days + 2),
+        "source_snapshot_ids": ["canonical-orders", "canonical-place"],
+        "data_quality_score": 1.0,
+        "confidence": 1.0,
+        "labels": {label: 900.0},
+        "features": {"tenant_id": "tenant"},
+    }
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+@pytest.mark.parametrize("settlement_delay", [0, 1])
+def test_geographic_window_and_actual_late_settlement_are_admitted(
+    geographic_row, qualified, settlement_delay,
+) -> None:
+    row = dict(geographic_row)
+    if qualified:
+        row["view_name"] = f"model_ready.{row['view_name']}"
+    row["label_maturity_time"] += timedelta(days=settlement_delay)
+    record = build_dataset_snapshot([row]).records[0]
+    assert record.label_maturity_time == row["label_maturity_time"]
+    assert record.training_as_of_time == row["training_as_of_time"]
+    assert "horizon_weeks" not in record.features
+
+
+@pytest.mark.parametrize("damage", [
+    "short_window", "maturity_at_feature", "missing_maturity", "after_cutoff",
+    "missing_cutoff", "future_origin", "wrong_version", "wrong_label",
+    "future_feature", "future_available_from",
+])
+def test_geographic_snapshot_rejects_ten_leakage_and_contract_counterexamples(
+    geographic_row, damage,
+) -> None:
+    row = dict(geographic_row)
+    if damage == "short_window":
+        row["label_maturity_time"] -= timedelta(microseconds=1)
+    elif damage == "maturity_at_feature":
+        row["label_maturity_time"] = row["feature_snapshot_time"]
+    elif damage == "missing_maturity":
+        row["label_maturity_time"] = None
+    elif damage == "after_cutoff":
+        row["training_as_of_time"] = row["label_maturity_time"] - timedelta(microseconds=1)
+    elif damage == "missing_cutoff":
+        row["training_as_of_time"] = None
+    elif damage == "future_origin":
+        row["prediction_origin_time"] = row["training_as_of_time"] + timedelta(days=1)
+    elif damage == "wrong_version":
+        row["view_version"] = "v1"
+        row["features"] = {"horizon_weeks": 52}  # cannot escape via Forecast's gate
+    elif damage == "wrong_label":
+        row["labels"] = {"other_target": 900.0}
+    elif damage == "future_feature":
+        row["feature_snapshot_time"] = row["prediction_origin_time"] + timedelta(seconds=1)
+    else:
+        row["features"] = {"available_from": row["prediction_origin_time"]}
+    with pytest.raises(PointInTimeViolation):
+        build_dataset_snapshot([row])
+
+
+def test_unknown_future_maturity_contract_stays_rejected(geographic_row) -> None:
+    with pytest.raises(PointInTimeViolation, match="label_maturity_time"):
+        build_dataset_snapshot([{**geographic_row, "view_name": "unknown_training_view"}])
 
 
 def test_point_in_time_validation_rejects_late_available_feature() -> None:

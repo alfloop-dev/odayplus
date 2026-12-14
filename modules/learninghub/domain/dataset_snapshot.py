@@ -232,7 +232,14 @@ def validate_point_in_time(
                     "feature_snapshot_time",
                 )
             )
-        if record.label_maturity_time and record.label_maturity_time > record.feature_snapshot_time:
+        geographic_label = (
+            record.view_name.removeprefix("model_ready.")
+            in {"candidate_site_view", "heatzone_training_view"}
+            and bool(record.labels or record.label_maturity_time)
+        )
+        if geographic_label or (
+            record.label_maturity_time and record.label_maturity_time > record.feature_snapshot_time
+        ):
             issues.extend(_future_label_maturity_issues(record, row_index))
         for field_name in ("event_time", "observation_time", "available_from"):
             value = record.features.get(field_name)
@@ -280,6 +287,56 @@ def _future_label_maturity_issues(
     label had matured before it entered training. Rows without both pieces of
     evidence keep the strict point-in-time rejection.
     """
+    # Geographic v2 labels observe a complete post-origin window, unlike
+    # Forecast's bounded horizon maturity. Late settlement is valid evidence:
+    # never clamp it back to the window end or to the feature snapshot.
+    geographic_contracts = {
+        "candidate_site_view": ("candidate-site-view-v2", "realized_90d_net_revenue", 90),
+        "heatzone_training_view": ("heatzone-training-view-v2", "realized_28d_cell_net_revenue", 28),
+    }
+    contract = geographic_contracts.get(record.view_name.removeprefix("model_ready."))
+    if contract is not None:
+        version, label, days = contract
+        issues: list[PointInTimeIssue] = []
+        if record.view_version != version or set(record.labels) != {label}:
+            issues.append(PointInTimeIssue(
+                "label_window_contract_mismatch",
+                "future geographic label requires the declared v2 view and matching label",
+                row_index,
+                "labels",
+            ))
+        window_end = record.prediction_origin_time + timedelta(days=days)
+        if record.label_maturity_time is None or record.label_maturity_time < window_end:
+            issues.append(PointInTimeIssue(
+                "label_maturity_before_complete_window",
+                f"label_maturity_time must cover the complete {days}-day observation window",
+                row_index,
+                "label_maturity_time",
+            ))
+        if record.training_as_of_time is None:
+            issues.append(PointInTimeIssue(
+                "label_missing_training_cutoff_evidence",
+                "future-maturing label requires training_as_of_time cutoff evidence",
+                row_index,
+                "training_as_of_time",
+            ))
+        else:
+            if record.prediction_origin_time > record.training_as_of_time:
+                issues.append(PointInTimeIssue(
+                    "prediction_origin_after_training_cutoff",
+                    "prediction_origin_time must not be after training_as_of_time",
+                    row_index,
+                    "prediction_origin_time",
+                ))
+            if record.label_maturity_time and record.label_maturity_time > record.training_as_of_time:
+                issues.append(PointInTimeIssue(
+                    "label_not_mature_at_training_cutoff",
+                    "label_maturity_time must not be after training_as_of_time",
+                    row_index,
+                    "label_maturity_time",
+                ))
+        return tuple(issues)
+
     horizon_raw = record.features.get("horizon_weeks")
     try:
         horizon_weeks = float(horizon_raw) if horizon_raw not in (None, "") else None
