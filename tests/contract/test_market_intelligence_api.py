@@ -2327,6 +2327,89 @@ def test_coverage_surface_blocker_tenant_version_target_and_cell_cutoff_enforced
     assert resp.json()["surface_id"] == "cov-surface-001"
 
 
+@pytest.mark.parametrize("entry", ["document", "records"])
+@pytest.mark.parametrize(
+    "invalid", ["root_version", "gap_version", "missing_root", "missing_gap", "malformed", None]
+)
+def test_round6_data_gap_version_envelopes(
+    test_setup, sample_data_gap_payload, monkeypatch, entry, invalid
+):
+    client, _, transport = test_setup
+    payload = json.loads(json.dumps(sample_data_gap_payload))
+    gap = payload["gaps"][0]
+    gap.update(
+        contract_version="emgi.data-gap.v1", gap_kind="partial",
+        reason_code="partial_partition_coverage", remediation="manual_review",
+    )
+    if invalid == "root_version":
+        payload["contract_version"] = "emgi.data-gap.v2"
+    elif invalid == "gap_version":
+        gap["contract_version"] = "emgi.data-gap.v2"
+    elif invalid == "missing_root":
+        payload.pop("contract_version")
+    elif invalid == "missing_gap":
+        gap.pop("contract_version")
+    elif invalid == "malformed":
+        gap.pop("dataset_id")
+
+    if entry == "records":
+        if invalid in ("root_version", "missing_root"):
+            pytest.skip("record has a DataGap envelope, not a document root")
+        # Force the existing records entry; do not let in-memory fetch return a record.
+        monkeypatch.setattr(transport, "fetch_document", lambda *args, **kwargs: None)
+        record = {**gap, "tenant_id": TENANT_ALPHA}
+        transport.store_record("emgi.data-gap.v1", record)
+    else:
+        transport.store_document("emgi.data-gap.v1", "gap-doc-001", payload)
+
+    for path in ("/data-gaps", "/data-gaps/gap-rent-xinyi-01"):
+        response = client.get(
+            "/api/v1/market-intelligence" + path, headers=HEADERS_EXPANSION_ALPHA
+        )
+        assert response.status_code == (422 if invalid else 200), response.text
+        if invalid:
+            assert response.json()["detail"]["code"] == "market_intelligence_validation_error"
+            assert "emgi.data-gap.v2" not in response.text
+        else:
+            data = response.json()
+            item = data["items"][0] if path == "/data-gaps" else data
+            assert item["contract_version"] == "emgi.data-gap.v1"
+        foreign = client.get(
+            "/api/v1/market-intelligence" + path, headers=HEADERS_EXPANSION_BETA
+        )
+        assert foreign.status_code == (200 if path == "/data-gaps" else 404)
+        if path == "/data-gaps":
+            assert foreign.json()["count"] == 0
+
+
+@pytest.mark.parametrize("invalid", ["reason", "cell_reason", "blocker", "surface_id"])
+def test_round6_coverage_ready_conflicts_are_structured_errors(
+    test_setup, sample_data_gap_payload, invalid
+):
+    client, _, transport = test_setup
+    surface = transport.fetch_document("emgi.coverage-surface.v1", document_id="cov-surface-001")
+    assert surface is not None
+    blocker = dict(sample_data_gap_payload["gaps"][0])
+    blocker.update(contract_version="emgi.data-gap.v1", blocking=True, surface_id=surface["surface_id"])
+    if invalid == "reason":
+        surface["readiness_reasons"][0]["severity"] = "blocking"
+    elif invalid == "cell_reason":
+        surface["cells"][0]["reasons"] = [
+            {"code": "source_error", "severity": "blocking", "detail": "unavailable"}
+        ]
+    else:
+        if invalid == "surface_id":
+            blocker["surface_id"] = 7
+            blocker["blocking"] = False
+        surface["blockers"] = [blocker]
+    response = client.get(
+        "/api/v1/market-intelligence/coverage",
+        params={"surface_id": "cov-surface-001"}, headers=HEADERS_EXPANSION_ALPHA,
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "market_intelligence_validation_error"
+
+
 def test_compare_excludes_whitespace_padded_stale_domain_from_ranking_while_preserving_display(
     sample_site_context_payload: dict[str, Any],
 ) -> None:
