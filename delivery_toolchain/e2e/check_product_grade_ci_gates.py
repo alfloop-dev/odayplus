@@ -107,7 +107,8 @@ def validate_remote_visual_approval(path, *, expected_release_sha):
 
     Each screenshots entry binds route, viewport, release_sha, path and sha256.
     Paths are relative to the receipt directory and must stay within it. Original
-    PNGs must be distinct, decodable and captured at the declared CSS width
+    PNGs must have distinct decoded pixels, be complete and decodable, and
+    be captured at the declared CSS width
     (device scale factor 1). Named operating-role/session evidence, VDC-001–005
     and independent signoff remain manual requirements of original task #1433.
     """
@@ -166,6 +167,7 @@ def validate_remote_visual_approval(path, *, expected_release_sha):
     seen_pairs = set()
     seen_paths = set()
     seen_hashes = set()
+    seen_pixels = set()
     evidence_root = path.parent.resolve()
     for index, screenshot in enumerate(screenshots):
         label = f"remote visual screenshots[{index}]"
@@ -203,12 +205,26 @@ def validate_remote_visual_approval(path, *, expected_release_sha):
             if actual_hash in seen_hashes:
                 errors.append(f"{label} reuses screenshot content")
             seen_hashes.add(actual_hash)
-            with Image.open(image_path) as image:
-                if image.format != "PNG" or image.width != viewport:
-                    errors.append(f"{label} must be a PNG with width matching its viewport")
-                image.verify()
+            with image_path.open("rb") as source:
+                with Image.open(source) as image:
+                    if image.format != "PNG" or image.width != viewport:
+                        errors.append(f"{label} must be a PNG with width matching its viewport")
+                    image.verify()
+                    if image.format == "PNG":
+                        # Pillow verifies preceding chunks but stops just after
+                        # the IEND header, before its CRC. Check that exact chunk
+                        # (zero length + type + CRC + EOF), not merely a suffix.
+                        source.seek(-8, os.SEEK_CUR)
+                        if source.read(13) != b"\x00\x00\x00\x00IEND\xae\x42\x60\x82":
+                            raise ValueError("PNG must end with a complete, valid IEND chunk")
             with Image.open(image_path) as image:
                 image.load()
+                # Normalize color modes so palette/RGB/RGBA encodings of the
+                # same decoded screenshot cannot substitute for another slot.
+                pixels = (image.size, hashlib.sha256(image.convert("RGBA").tobytes()).digest())
+                if pixels in seen_pixels:
+                    errors.append(f"{label} reuses screenshot pixels")
+                seen_pixels.add(pixels)
         except (OSError, ValueError, SyntaxError, RuntimeError, Image.DecompressionBombError) as exc:
             errors.append(f"{label} original screenshot is unreadable or invalid: {exc}")
     if seen_pairs != required_pairs:

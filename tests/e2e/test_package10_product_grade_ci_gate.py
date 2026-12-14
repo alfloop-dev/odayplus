@@ -150,6 +150,73 @@ def test_remote_visual_approval_rejects_wrong_screenshot_binding(
     assert any(expected in error for error in check_payload(evidence, payload))
 
 
+@pytest.mark.parametrize("encoding", ["compression", "palette", "rgba"])
+def test_remote_visual_approval_rejects_reencoded_duplicate_pixels(
+    tmp_path: Path, encoding: str,
+) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    first, replacement = payload["screenshots"][0], payload["screenshots"][3]
+    original_path = tmp_path / first["path"]
+    replacement_path = tmp_path / replacement["path"]
+    assert first["viewport"] == replacement["viewport"]
+    with Image.open(original_path) as image:
+        if encoding == "compression":
+            image.save(replacement_path, compress_level=0)
+        elif encoding == "palette":
+            image.quantize().save(replacement_path)
+        else:
+            image.convert("RGBA").save(replacement_path)
+    replacement["sha256"] = hashlib.sha256(replacement_path.read_bytes()).hexdigest()
+    assert replacement["sha256"] != first["sha256"]
+    with Image.open(original_path) as original, Image.open(replacement_path) as duplicate:
+        assert original.size == duplicate.size
+        assert original.convert("RGBA").tobytes() == duplicate.convert("RGBA").tobytes()
+    errors = check_payload(tmp_path, payload)
+    assert any("reuses screenshot pixels" in error for error in errors), errors
+
+
+def test_remote_visual_approval_pixel_identity_includes_dimensions(tmp_path: Path) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    first, second = payload["screenshots"][:2]
+    for entry, height in [(first, second["viewport"]), (second, first["viewport"])]:
+        image_path = tmp_path / entry["path"]
+        Image.new("RGB", (entry["viewport"], height), (0, 0, 0)).save(image_path)
+        entry["sha256"] = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    assert check_payload(tmp_path, payload) == []
+
+
+@pytest.mark.parametrize("missing_bytes", range(1, 13))
+def test_remote_visual_approval_rejects_truncated_iend(
+    tmp_path: Path, missing_bytes: int,
+) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    first = payload["screenshots"][0]
+    image_path = tmp_path / first["path"]
+    image_path.write_bytes(image_path.read_bytes()[:-missing_bytes])
+    first["sha256"] = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    errors = check_payload(tmp_path, payload)
+    assert any("unreadable or invalid" in error for error in errors), errors
+
+
+@pytest.mark.parametrize("defect", ["crc", "length", "trailing-chunk"])
+def test_remote_visual_approval_rejects_malformed_iend(tmp_path: Path, defect: str) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    first = payload["screenshots"][0]
+    image_path = tmp_path / first["path"]
+    content = image_path.read_bytes()
+    if defect == "crc":
+        content = content[:-1] + bytes([content[-1] ^ 1])
+    elif defect == "length":
+        content = content[:-12] + b"\x00\x00\x00\x01" + content[-8:]
+    else:
+        # A second, valid IEND must not hide an incomplete first IEND.
+        content = content[:-4] + content[-12:]
+    image_path.write_bytes(content)
+    first["sha256"] = hashlib.sha256(content).hexdigest()
+    errors = check_payload(tmp_path, payload)
+    assert any("unreadable or invalid" in error for error in errors), errors
+
+
 @pytest.mark.parametrize("field,value,expected", [
     ("status", "pending", "status must be approved"),
     ("authenticated", False, "authenticated"),
