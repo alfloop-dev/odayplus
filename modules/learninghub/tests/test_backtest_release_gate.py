@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -25,6 +26,7 @@ from shared.governance import (
     default_model_performance_drift_policy,
 )
 from shared.infrastructure.persistence import (
+    DurableAuditLog,
     DurableLearningHubRepository,
     SqliteDocumentStore,
     SqliteEngine,
@@ -37,9 +39,9 @@ from tests.integration._learninghub_fixtures import (
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 
 
-def _setup_service(repo=None):
+def _setup_service(repo=None, *, audit_log=None):
     repository = repo or InMemoryLearningHubRepository()
-    audit_log = InMemoryAuditLog()
+    audit_log = audit_log or InMemoryAuditLog()
     service = LearningHubService(
         repository=repository,
         registry=MlflowRegistryAdapter(repository),
@@ -92,6 +94,118 @@ def test_backtest_receipt_validation_and_serialization():
             code_version="git-sha-abc",
             decision_policy_version_id="policy-v1:tenant-001",
         )
+
+
+def test_backtest_receipt_serializes_nested_non_finite_values_without_changing_inputs():
+    receipt = BacktestReceipt(
+        receipt_id="backtest-non-finite",
+        model_name=DEFAULT_MODEL_NAME,
+        model_version="1.0.0",
+        dataset_snapshot_id="snapshot-001",
+        code_version="git-sha-abc",
+        decision_policy_version_id="policy-v1:tenant-001",
+        status=ValidationStatus.FAILED,
+        metrics={"normalized_mae": float("nan"), "zero": 0.0},
+        baseline_metrics={"normalized_mae": float("inf"), "zero": 0.0},
+        horizon_metrics={4: {"mae": float("-inf"), "zero": 0.0}},
+        calibration_summary={"bins": [{"coverage": float("nan"), "count": 0}]},
+    )
+
+    payload = receipt.to_dict()
+    assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+    assert payload["metrics"] == {"normalized_mae": None, "zero": 0.0}
+    assert payload["baseline_metrics"] == {"normalized_mae": None, "zero": 0.0}
+    assert payload["horizon_metrics"] == {"4": {"mae": None, "zero": 0.0}}
+    assert payload["calibration_summary"] == {"bins": [{"coverage": None, "count": 0}]}
+    assert receipt.baseline_metrics["normalized_mae"] == float("inf")
+    assert receipt.horizon_metrics[4]["mae"] == float("-inf")
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("source", ["metrics", "baseline_metrics"])
+@pytest.mark.parametrize("invalid_value", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "negative-inf"])
+def test_non_finite_backtest_replaces_passing_receipt_and_blocks_release(
+    tmp_path, monkeypatch, durable, source, invalid_value
+):
+    engine = SqliteEngine(str(tmp_path / "backtest.db")) if durable else None
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(engine)) if durable else None
+        audit_log = DurableAuditLog(engine) if durable else InMemoryAuditLog()
+        service, repo = _setup_service(repository, audit_log=audit_log)
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        previous = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert previous.passed
+
+        # Reject non-standard JSON before recording, matching PostgreSQL JSONB admission.
+        original_record = audit_log.record
+
+        def record_strict_json(event):
+            json.dumps(event.metadata, allow_nan=False)
+            return original_record(event)
+
+        monkeypatch.setattr(audit_log, "record", record_strict_json)
+        inputs = {
+            "metrics": {"normalized_mae": 0.0, "p80_coverage": 0.82},
+            "baseline_metrics": {"normalized_mae": 0.0, "p80_coverage": 0.78},
+        }
+        inputs[source]["normalized_mae"] = invalid_value
+        failed = service.evaluate_backtest(
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            **inputs,
+        )
+        assert failed.status is ValidationStatus.FAILED
+        assert not failed.passed
+        assert failed.receipt_id != previous.receipt_id
+        assert failed.failed_rules[0].rule_name == "backtest:normalized_mae"
+        assert "finite numeric value" in failed.failed_rules[0].message
+        if source == "baseline_metrics":
+            assert "baseline" in failed.failed_rules[0].message
+        payload = failed.to_dict()
+        assert payload[source]["normalized_mae"] is None
+        other_source = "baseline_metrics" if source == "metrics" else "metrics"
+        assert payload[other_source]["normalized_mae"] == 0.0
+        assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+
+        events = audit_log.list_events(correlation_id=failed.receipt_id)
+        assert len(events) == 1
+        assert events[0].event_id == failed.audit_event_id
+        assert events[0].outcome == "failed"
+        assert json.loads(json.dumps(events[0].metadata, allow_nan=False))[source]["normalized_mae"] is None
+        stored = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert stored.receipt_id == failed.receipt_id
+        assert stored.status is ValidationStatus.FAILED
+        assert stored.failed_rules == failed.failed_rules
+        assert repo.get_backtest_receipt_by_id(previous.receipt_id).passed
+        assert repo.get_backtest_receipt_by_id(failed.receipt_id).status is ValidationStatus.FAILED
+
+        for release_type, alias in (
+            (ReleaseType.FULL, ModelAlias.PRODUCTION),
+            (ReleaseType.CANARY, ModelAlias.CANARY),
+        ):
+            with pytest.raises(LearningHubError, match="backtest gate failed.*finite numeric value"):
+                _request_release(
+                    service,
+                    model_name=candidate.model_name,
+                    version=candidate.version,
+                    release_type=release_type,
+                    reason="reject non-finite backtest",
+                    approval_id=f"approval-non-finite-{release_type.value}",
+                    rollback_target=candidate.version,
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+            assert repo.get_alias(candidate.model_name, alias) is None
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 def test_in_memory_and_durable_repository_backtest_storage():

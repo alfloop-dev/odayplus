@@ -189,7 +189,20 @@ class BacktestReceipt:
             data["report_artifact_uri"] = self.report_artifact_uri
         if self.report_sha256 is not None:
             data["report_sha256"] = self.report_sha256
-        return data
+        # Evaluation uses the original inputs; only the audit/API representation
+        # replaces non-finite floats with JSON null. failed_rules retains the reason,
+        # and finite values (including zero) are never changed.
+        return _backtest_json_value(data)
+
+
+def _backtest_json_value(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Mapping):
+        return {key: _backtest_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_backtest_json_value(item) for item in value]
+    return value
 
 
 def _coerce_finite_float(value: Any) -> float | None:
