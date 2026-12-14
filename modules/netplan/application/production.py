@@ -159,7 +159,7 @@ def require_production_input_lineage(
     _require_source_lineage(lineage)
 
 
-NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v2"
+NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v3"
 
 
 @dataclass(frozen=True)

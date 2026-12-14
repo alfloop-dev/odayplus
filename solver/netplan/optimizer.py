@@ -51,11 +51,33 @@ def _pywraplp():  # noqa: D401
     return pywraplp
 
 
-SOLVER_VERSION = "netplan-ortools-mip-v1"
+SOLVER_VERSION = "netplan-ortools-mip-v2"
 STATUS_OPTIMAL = "optimal"
 STATUS_FEASIBLE = "feasible"
 STATUS_INFEASIBLE = "infeasible"
 DEFAULT_ALTERNATIVE_LIMIT = 3
+# Technical safety bound for the existing exhaustive reference/independent
+# checker, not a business feasibility constraint. CP-SAT solves are not capped.
+MAX_INDEPENDENT_DECISION_COMBINATIONS = 100_000
+
+
+class _IndependentSearchLimit(ValueError):
+    pass
+
+
+def _require_bounded_independent_search(
+    options_by_entity: Mapping[str, Sequence[ActionOption]],
+) -> None:
+    combinations = 1
+    for groups in _entity_period_groups(options_by_entity).values():
+        for _period, members in groups:
+            combinations *= len(members)
+            if combinations > MAX_INDEPENDENT_DECISION_COMBINATIONS:
+                raise _IndependentSearchLimit(
+                    "independent NetPlan search exceeds "
+                    f"{MAX_INDEPENDENT_DECISION_COMBINATIONS} decision combinations; "
+                    "reduce scenario size for exhaustive verification"
+                )
 
 
 @dataclass(frozen=True)
@@ -1027,6 +1049,7 @@ def build_feasible_candidates(
     if not options_by_entity or any(not options for options in options_by_entity.values()):
         return []
 
+    _require_bounded_independent_search(options_by_entity)
     candidates: list[NetworkPlanCandidate] = []
     entities = sorted(options_by_entity)
     slot_count = _decision_slot_count(options_by_entity)
@@ -1239,13 +1262,29 @@ def diagnose_infeasible(
         affected_budget_entities = tuple(
             sorted(option.entity_id for option in cheapest_by_entity)
         )
-    (
-        min_required_budget,
-        min_required_base_budget,
-        required_actions_site_conflict,
-    ) = _min_budget_floors_with_required_action_counts(
-        eval_options_by_entity, constraints, full_options_by_entity=options_by_entity
-    )
+    try:
+        (
+            min_required_budget,
+            min_required_base_budget,
+            required_actions_site_conflict,
+        ) = _min_budget_floors_with_required_action_counts(
+            eval_options_by_entity, constraints, full_options_by_entity=options_by_entity
+        )
+    except _IndependentSearchLimit as exc:
+        min_required_budget = min_required_base_budget = None
+        required_actions_site_conflict = False
+        diagnostics.append(
+            InfeasibilityDiagnosis(
+                violated_constraint="diagnostic_search_limit",
+                affected_stores=tuple(sorted(options_by_entity)),
+                required_relaxation=str(exc),
+                business_impact=(
+                    "required-action budget and destination-conflict diagnosis is incomplete; "
+                    "this is not a proof of a business constraint violation"
+                ),
+                suggested_action="reduce scenario size to obtain exhaustive required-action diagnostics",
+            )
+        )
     if required_actions_site_conflict:
         contested_entities = sorted(
             {
@@ -1835,11 +1874,16 @@ def _verify_solve_result(
     expected_solver_version: str = SOLVER_VERSION,
 ) -> tuple[tuple[str, ...], NetworkPlanCandidate | None]:
     violations: list[str] = []
-    feasible_candidates = build_feasible_candidates(
-        options_by_entity=options_by_entity,
-        constraints=constraints,
-        risk_penalty=risk_penalty,
-    )
+    try:
+        feasible_candidates = build_feasible_candidates(
+            options_by_entity=options_by_entity,
+            constraints=constraints,
+            risk_penalty=risk_penalty,
+        )
+    except _IndependentSearchLimit:
+        # Missing independent proof can never enable approval/execution, even
+        # for a solver result that claims optimality. Do not hang that boundary.
+        return ("independent_verification_search_limit",), None
 
     if not feasible_candidates:
         if solve_result.solver_status != STATUS_INFEASIBLE:
@@ -2487,6 +2531,7 @@ def _min_budget_floors_with_required_action_counts(
         return None, None, False
     if any(not options for options in options_by_entity.values()):
         return None, None, False
+    _require_bounded_independent_search(options_by_entity)
     entities = sorted(options_by_entity)
     trajectories_by_entity = []
     for entity in entities:

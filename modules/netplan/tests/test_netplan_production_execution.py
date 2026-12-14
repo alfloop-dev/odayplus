@@ -454,8 +454,75 @@ def test_update_scenario_evaluates_each_lease_period_and_replays(monkeypatch) ->
     assert first.problem_hash == second.problem_hash
     assert first.result.to_dict() == second.result.to_dict()
     assert first.execution_metadata["lease_admissibility"]["simulated_data_only"]
+    with pytest.raises(ValueError, match="evaluation_date is after period_key"):
+        service.update_scenario(
+            scenario.scenario_id, evaluation_date=date(2027, 1, 1),
+            store_leases={contract.store_id: contract},
+        )
+    with pytest.raises(ValueError, match="outside planning_horizon"):
+        service.update_scenario(
+            scenario.scenario_id, planning_horizon="2026Q4",
+            store_leases={contract.store_id: contract},
+        )
     assert validate_network_plan_solve_result(
         options_by_entity=updated.options_by_entity, constraints=constraints,
         solve_result=first.result, alternative_limit=None,
         expected_solver_version=first.result.solver_version,
     ) == ()
+
+
+def test_precision_applies_to_alternatives_and_exact_boundary() -> None:
+    options = {"A": (
+        ActionOption("A", NetworkAction.KEEP, 100, 0, 0, construction_days=0.004,
+                     period_key="2026Q4", source_snapshot_ids=("simulated-precision",)),
+        ActionOption("A", NetworkAction.IMPROVE, 200, 0, 0, construction_days=1.004,
+                     period_key="2026Q4", source_snapshot_ids=("simulated-precision",)),
+        ActionOption("A", NetworkAction.EXIT, 0, 0, 0, construction_days=0,
+                     period_key="2026Q4", source_snapshot_ids=("simulated-precision",)),
+        ActionOption("A", NetworkAction.KEEP, 100, 0, 0, construction_days=0.996,
+                     period_key="2027Q1", source_snapshot_ids=("simulated-precision",)),
+    )}
+    constraints = NetPlanConstraints(
+        max_budget=100, enforce_multiperiod_sequencing=True,
+        max_construction_days=1, max_construction_days_by_period={"2026Q4": 1},
+    )
+    result = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(options, constraints), alternative_limit=3
+    ).result
+    assert [a.action for a in result.selected_actions] == [NetworkAction.KEEP, NetworkAction.KEEP]
+    assert result.alternatives
+    assert all(
+        a.action is not NetworkAction.IMPROVE
+        for candidate in result.alternatives for a in candidate.actions
+    )
+    assert validate_network_plan_solve_result(
+        options_by_entity=options, constraints=constraints, solve_result=result,
+        alternative_limit=None, expected_solver_version=result.solver_version,
+    ) == ()
+
+
+def test_large_independent_search_is_bounded_and_cannot_enable_approval() -> None:
+    # 2**20 combinations used to be eagerly enumerated during diagnosis and
+    # approval. The production CP-SAT path remains executable; independent
+    # verification must explicitly fail closed rather than trust its claim.
+    options = {str(i): tuple(
+        ActionOption(str(i), action, gm, 0, 0,
+                     source_snapshot_ids=("simulated-search-bound",))
+        for action, gm in ((NetworkAction.KEEP, 100), (NetworkAction.EXIT, 0))
+    ) for i in range(20)}
+    constraints = NetPlanConstraints(max_budget=100)
+    scenario = _multiperiod_scenario(options, constraints)
+    result = production.NetPlanProductionExecutor().execute(scenario, alternative_limit=0).result
+    assert result.solver_status == "optimal"
+    assert validate_network_plan_solve_result(
+        options_by_entity=options, constraints=constraints, solve_result=result,
+        alternative_limit=None, expected_solver_version=result.solver_version,
+    ) == ("independent_verification_search_limit",)
+    impossible = replace(
+        scenario, constraints=replace(constraints, min_action_counts={NetworkAction.KEEP: 21})
+    )
+    infeasible = production.NetPlanProductionExecutor().execute(impossible, alternative_limit=0).result
+    assert infeasible.infeasible
+    assert {d.violated_constraint for d in infeasible.diagnostics} >= {
+        "diagnostic_search_limit", "min_action_counts.KEEP",
+    }
