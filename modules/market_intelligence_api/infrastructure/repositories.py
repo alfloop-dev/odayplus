@@ -19,7 +19,10 @@ from modules.external_data.application.market_data_facade import (
 )
 from modules.external_data.infrastructure.data_platform_client import (
     COVERAGE_CELL_PARAMS,
+    DataPlatformIntegrityError,
     DataPlatformTransport,
+    DataPlatformValidationError,
+    extract_envelope_tenants,
 )
 from modules.market_intelligence_api.application.auth import (
     MarketIntelligenceAuthorizationError,
@@ -527,6 +530,20 @@ class DataPlatformMarketIntelligenceRepository:
                 f"CoverageSurface not found (surface_id={surface_id}, params={params})",
                 details={"surface_id": surface_id, "params": params},
             )
+        if len(extract_envelope_tenants(raw)) > 1:
+            raise MarketIntelligenceAuthorizationError(
+                "CoverageSurface envelope contains conflicting tenant identifiers",
+                code="cross_tenant_access_denied",
+                details={"contract_id": "emgi.coverage-surface.v1"},
+            )
+        try:
+            self._facade.client.validate_product_version_envelope(
+                "emgi.coverage-surface.v1", raw, model_name="CoverageSurface"
+            )
+        except DataPlatformValidationError as err:
+            raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+        except DataPlatformIntegrityError as err:
+            raise MarketIntelligenceError(str(err), code=err.code, details=err.details) from err
         try:
             surface = CoverageSurface.from_dict(raw)
         except Exception as err:
@@ -534,6 +551,10 @@ class DataPlatformMarketIntelligenceRepository:
                 "Failed to parse CoverageSurface",
                 details={"contract_id": "emgi.coverage-surface.v1"},
             ) from err
+        try:
+            self._facade.client.validate_coverage_surface(surface, requested_surface_id=surface_id)
+        except DataPlatformValidationError as err:
+            raise MarketIntelligenceValidationError(str(err), details=err.details) from err
         return _project_coverage_surface(
             surface,
             predicates=predicates,
@@ -555,9 +576,22 @@ class DataPlatformMarketIntelligenceRepository:
         raw = self._transport.fetch_document("emgi.data-gap.v1", params=params if params else None)
         gaps: list[DataGap] = []
         if _payload_is_in_tenant_scope(raw, effective_tenant):
+            if len(extract_envelope_tenants(raw)) > 1:
+                raise MarketIntelligenceAuthorizationError(
+                    "DataGapDocument envelope contains conflicting tenant identifiers",
+                    code="cross_tenant_access_denied",
+                    details={"contract_id": "emgi.data-gap.v1"},
+                )
             try:
+                self._facade.client.validate_product_version_envelope(
+                    "emgi.data-gap.v1", raw, model_name="DataGapDocument"
+                )
                 doc = DataGapDocument.from_dict(raw)
                 gaps = list(doc.gaps)
+            except DataPlatformValidationError as err:
+                raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+            except DataPlatformIntegrityError as err:
+                raise MarketIntelligenceError(str(err), code=err.code, details=err.details) from err
             except Exception as err:
                 raise MarketIntelligenceValidationError(
                     "Failed to parse DataGapDocument",
@@ -571,10 +605,26 @@ class DataPlatformMarketIntelligenceRepository:
             for rec in records:
                 if not _payload_is_in_tenant_scope(rec, effective_tenant):
                     continue
+                if len(extract_envelope_tenants(rec)) > 1:
+                    raise MarketIntelligenceAuthorizationError(
+                        "DataGap envelope contains conflicting tenant identifiers",
+                        code="cross_tenant_access_denied",
+                        details={"contract_id": "emgi.data-gap.v1"},
+                    )
                 try:
+                    self._facade.client.validate_product_version_envelope(
+                        "emgi.data-gap.v1", rec, model_name="DataGap", schema_model="DataGap"
+                    )
                     gaps.append(DataGap.from_dict(rec))
-                except Exception:
-                    pass
+                except DataPlatformValidationError as err:
+                    raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+                except DataPlatformIntegrityError as err:
+                    raise MarketIntelligenceError(str(err), code=err.code, details=err.details) from err
+                except Exception as err:
+                    raise MarketIntelligenceValidationError(
+                        "Failed to parse DataGap",
+                        details={"contract_id": "emgi.data-gap.v1"},
+                    ) from err
 
         # Apply filters
         if filters:
