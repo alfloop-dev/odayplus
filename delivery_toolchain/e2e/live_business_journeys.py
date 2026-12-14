@@ -1422,7 +1422,11 @@ def parse_scope(
     # Old full scopes predate this label. A SIMULATED collection requires an
     # explicit matching scope; a LIVE caller cannot relabel that authorization.
     # This metadata is not proof of isolation, tenant approval or invitations.
-    if document.get("evidence_class", EVIDENCE_LIVE) != evidence_class:
+    raw_class = document.get("evidence_class", EVIDENCE_LIVE)
+    scope_class = raw_class if type(raw_class) is str and raw_class in EVIDENCE_CLASSES else None
+    if scope_class is None:
+        errors.append("scope evidence_class must be LIVE or SIMULATED")
+    elif scope_class != evidence_class:
         errors.append("scope evidence_class differs from the requested evidence class")
     if document.get("kind") != SCOPE_KIND:
         errors.append(f"scope kind must be {SCOPE_KIND!r}")
@@ -1440,7 +1444,7 @@ def parse_scope(
         errors.append("scope authorization has no journeys")
         journeys = {}
     header = {
-        "evidence_class": document.get("evidence_class", EVIDENCE_LIVE),
+        "evidence_class": scope_class,
         "authorized_by": str(document.get("authorized_by") or "") or None,
         "authorization_ref": str(document.get("authorization_ref") or "") or None,
     }
@@ -3192,7 +3196,8 @@ def run_journeys(
     )
 
     shared: list[tuple[str, str, str]] = []
-    if evidence_class not in EVIDENCE_CLASSES:
+    valid_evidence_class = type(evidence_class) is str and evidence_class in EVIDENCE_CLASSES
+    if not valid_evidence_class:
         shared.append(("evidence:class", "scope-authorization", "unknown evidence class"))
     if command_evidence_class(command) != evidence_class:
         shared.append((
@@ -3318,7 +3323,7 @@ def run_journeys(
         "kind": RECEIPT_KIND,
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "generated_at": now,
-        "evidence_class": evidence_class if evidence_class in EVIDENCE_CLASSES else None,
+        "evidence_class": evidence_class if valid_evidence_class else None,
         "runner": runner_identity(),
         "run_id": run_id,
         "source_sha": binding.release_sha,
@@ -3668,6 +3673,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         problems.append("business write count below the journey's writes")
     if entry.get("blockers"):
         problems.append("journey recorded blockers")
+    if "first_failure" not in entry:
+        problems.append("journey missing first_failure")
+    elif entry["first_failure"] is not None:
+        problems.append("journey recorded first_failure")
     return problems
 
 

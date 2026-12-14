@@ -9,6 +9,8 @@ verdict must still reject missing evidence even when those claims say PASSED.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests.e2e import test_live_business_journeys as fixtures
@@ -262,3 +264,109 @@ def test_mixed_journey_statuses_keep_precise_blockers_and_overall_verdict(
         "business_journeys:complete_selection",
         *(f"business_journey:{key}" for key, status in expected.items() if status != "PASSED"),
     }
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["audit_report", "simulated_isolation", "empty_object", "missing_key"],
+)
+def test_passed_journey_with_first_failure_is_rejected_by_evaluate_gate(case: str) -> None:
+    receipt, _, _ = fixtures.run()
+    if case == "audit_report":
+        web = fixtures.BusinessWeb()
+        web.drop_audit.add("franchise")
+        bad, _, _ = fixtures.run(web)
+        failure = bad["journeys"]["franchise"]["first_failure"]
+        assert failure["check"] == "audit:report"
+        receipt["journeys"]["franchise"]["first_failure"] = failure
+    elif case == "simulated_isolation":
+        sim_scope = fixtures.scope_document()
+        sim_scope["evidence_class"] = "SIMULATED"
+        sim, _, _ = fixtures.run(scope=sim_scope, evidence_class="SIMULATED")
+        failure = sim["journeys"]["franchise"]["first_failure"]
+        assert failure["check"] == "preflight:simulated_isolation"
+        receipt["journeys"]["franchise"]["first_failure"] = failure
+    elif case == "empty_object":
+        receipt["journeys"]["franchise"]["first_failure"] = {}
+    else:
+        receipt["journeys"]["franchise"].pop("first_failure")
+
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:franchise"}
+    report = fixtures.gate_report(receipt)
+    assert report["ok"] is True
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+    assert {b["check"] for b in report["full_acceptance"]["blockers"]} == {
+        "business_journey:franchise"
+    }
+    assert "first_failure" in report["full_acceptance"]["blockers"][0]["detail"]
+
+
+@pytest.mark.parametrize(
+    "bad_class,requested_class",
+    [
+        ({"label": "LIVE", "note": "raw-note", "password": "secret-val"}, "LIVE"),
+        ({"label": "SIMULATED", "note": "raw-note"}, "SIMULATED"),
+        (["LIVE"], "LIVE"),
+        (123, "LIVE"),
+        (True, "LIVE"),
+        (None, "LIVE"),
+        ("UNKNOWN", "LIVE"),
+    ],
+)
+def test_invalid_scope_evidence_class_is_rejected_and_clamped_to_null(
+    bad_class: object, requested_class: str
+) -> None:
+    scope = fixtures.scope_document()
+    scope["evidence_class"] = bad_class
+    receipt, web, api = fixtures.run(scope=scope, evidence_class=requested_class)
+
+    assert web.calls == api.calls == []
+    assert receipt["summary"]["status"] == "BLOCKED"
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    assert receipt["command"]["exit_code"] == 1
+    assert receipt["scope_authorization"]["evidence_class"] is None
+    assert fixtures.bj._forbidden_keys(receipt) == []
+    if isinstance(bad_class, dict):
+        dumped = json.dumps(receipt)
+        assert "raw-note" not in dumped
+        assert "secret-val" not in dumped
+        assert "label" not in dumped
+    for row in receipt["journeys"].values():
+        assert row["status"] == "BLOCKED"
+        assert row["first_failure"]["check"] == "scope:authorization"
+        assert "evidence_class" in row["first_failure"]["detail"]
+        assert row["requests"]["business_writes"] == 0
+
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+    assert "business_journeys:evidence_class" in {
+        b["check"] for b in report["full_acceptance"]["blockers"]
+    }
+
+
+def test_omitted_scope_evidence_class_keeps_live_default_and_blocks_simulated() -> None:
+    scope = fixtures.scope_document()
+    assert "evidence_class" not in scope
+
+    live_receipt, _, _ = fixtures.run(scope=scope, evidence_class="LIVE")
+    assert live_receipt["scope_authorization"]["evidence_class"] == "LIVE"
+    assert live_receipt["summary"]["status"] == "PASSED"
+    assert fixtures.failing_checks(live_receipt) == set()
+    assert fixtures.gate_report(live_receipt)["full_acceptance"]["status"] == "PASSED"
+
+    sim_receipt, web, api = fixtures.run(scope=scope, evidence_class="SIMULATED")
+    assert web.calls == api.calls == []
+    assert sim_receipt["scope_authorization"]["evidence_class"] == "LIVE"
+    assert sim_receipt["summary"]["status"] == "BLOCKED"
+    for row in sim_receipt["journeys"].values():
+        assert row["first_failure"]["check"] == "scope:authorization"
+        assert "differs" in row["first_failure"]["detail"]
+        assert {
+            "preflight:simulated_isolation",
+            "preflight:simulated_tenant",
+            "preflight:business_invitation",
+            "preflight:business_store_scope",
+        } <= {b["check"] for b in row["blockers"]}
