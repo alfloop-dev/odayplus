@@ -23,7 +23,7 @@ Architectural Invariants (ODP-LISTING-001):
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -37,6 +37,8 @@ from modules.external_data.application.market_data_facade import (
 )
 from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformValidationError,
+    _compare_ts,
+    _parse_iso_timestamp,
     extract_property_observation_cutoffs,
     select_matching_listing_observation,
     select_matching_property_entity,
@@ -59,6 +61,69 @@ from shared.auth import Principal
 
 BRIDGE_CONTRACT = "odayplus.assisted-listing-platform-bridge.v2"
 BRIDGE_VERSION = "2.0.0"
+
+_WITHDRAWN_LISTING_STATUSES: frozenset[ListingStatus] = frozenset(
+    {
+        ListingStatus.REMOVED,
+        ListingStatus.EXPIRED,
+        ListingStatus.DELISTED,
+        ListingStatus.OFF_MARKET,
+        ListingStatus.RENTED,
+    }
+)
+
+
+def _latest_valid_timestamp(values: Sequence[Any]) -> datetime | None:
+    latest: datetime | None = None
+    for raw in values:
+        dt = _parse_iso_timestamp(raw) if raw is not None else None
+        if dt is None:
+            continue
+        if latest is None or _compare_ts(latest, dt):
+            latest = dt
+    return latest
+
+
+def _resolve_effective_listing_status(
+    observation: PropertyListingObservation,
+    status_history: ListingStatusHistory | None,
+) -> ListingStatus:
+    """Resolve effective listing status, preventing active adoption of withdrawn history."""
+    if status_history is None or status_history.listing_obs_id != observation.listing_obs_id:
+        return observation.listing_status
+
+    obs_ts = _latest_valid_timestamp((observation.last_seen_at, observation.observed_at))
+    hist_ts = _latest_valid_timestamp(
+        (
+            status_history.last_seen_at,
+            *(tr.transition_time for tr in status_history.transitions),
+        )
+    )
+    if status_history.current_status in _WITHDRAWN_LISTING_STATUSES and (
+        obs_ts is None or hist_ts is None or _compare_ts(obs_ts, hist_ts)
+    ):
+        return status_history.current_status
+
+    latest_tr_ts: datetime | None = None
+    latest_tr_statuses: list[ListingStatus] = []
+    for tr in status_history.transitions:
+        tr_dt = _parse_iso_timestamp(tr.transition_time)
+        if tr_dt is None:
+            continue
+        if latest_tr_ts is None or not _compare_ts(tr_dt, latest_tr_ts):
+            latest_tr_ts = tr_dt
+            latest_tr_statuses = [tr.to_status]
+        elif _compare_ts(tr_dt, latest_tr_ts) and _compare_ts(latest_tr_ts, tr_dt):
+            latest_tr_statuses.append(tr.to_status)
+
+    if latest_tr_statuses and (
+        obs_ts is None or latest_tr_ts is None or _compare_ts(obs_ts, latest_tr_ts)
+    ):
+        for status_val in latest_tr_statuses:
+            if status_val in _WITHDRAWN_LISTING_STATUSES:
+                return status_val
+
+    return observation.listing_status
 
 
 @dataclass(frozen=True)
@@ -321,13 +386,20 @@ class AssistedListingPlatformBridge:
             if target_listing_query is not None or property_id is not None or obs_doc is None:
                 return None
 
+        is_evidentiary = True
+        if listing_obs is not None:
+            effective_status = _resolve_effective_listing_status(listing_obs, status_hist)
+            if effective_status != listing_obs.listing_status:
+                listing_obs = replace(listing_obs, listing_status=effective_status)
+            is_evidentiary = effective_status not in _WITHDRAWN_LISTING_STATUSES
+
         return ObservationEnrichment(
             property_entity=prop_entity,
             listing_observation=listing_obs,
             status_history=status_hist,
             observation_document=obs_doc,
             source_url=canonical_url,
-            is_evidentiary=True,
+            is_evidentiary=is_evidentiary,
         )
 
     def reconcile_and_bind_identity(
@@ -364,6 +436,21 @@ class AssistedListingPlatformBridge:
         enrichment: ObservationEnrichment,
     ) -> CandidateSiteDraft:
         """Enrich a candidate site draft with platform observation metadata and rent benchmarks."""
+        if not enrichment.is_evidentiary or (
+            enrichment.listing_observation is not None
+            and _resolve_effective_listing_status(
+                enrichment.listing_observation, enrichment.status_history
+            )
+            in _WITHDRAWN_LISTING_STATUSES
+        ):
+            raise MarketDataValidationError(
+                "Cannot enrich candidate site from withdrawn or non-evidentiary listing observation",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "listing_obs_id": enrichment.listing_obs_id,
+                    "integrity_violations": ["listing_status:withdrawn_or_inactive"],
+                },
+            )
         if enrichment.property_id:
             draft.property_entity_id = enrichment.property_id
         if enrichment.listing_obs_id:
@@ -393,6 +480,7 @@ class AssistedListingPlatformBridge:
         *,
         property_entity: PropertyEntity | None = None,
         benchmark: RentBenchmark | None = None,
+        status_history: ListingStatusHistory | None = None,
         source_id: str = "platform.property_observation",
         tenant_id: str = "tenant-default",
     ) -> dict[str, Any]:
@@ -401,6 +489,43 @@ class AssistedListingPlatformBridge:
         Maintains Single Listing Authority: this produces an evidentiary intake record
         subject to normal odayplus intake validation, review, and promotion.
         """
+        violations: list[str] = []
+        for req_field in ("listing_obs_id", "property_id", "channel"):
+            val = getattr(observation, req_field, None)
+            if not isinstance(val, str):
+                violations.append(f"listing_observations.{req_field}:type")
+            elif not val.strip():
+                violations.append(f"listing_observations.{req_field}:minLength")
+        for opt_field in (
+            "target_floor",
+            "source_listing_id",
+            "source_entity_id",
+            "raw_observation_id",
+        ):
+            val = getattr(observation, opt_field, None)
+            if val is not None and not isinstance(val, str):
+                violations.append(f"listing_observations.{opt_field}:type")
+        if violations:
+            raise MarketDataValidationError(
+                "PropertyListingObservation failed intake payload field validation",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "integrity_violations": violations,
+                },
+            )
+
+        effective_status = _resolve_effective_listing_status(observation, status_history)
+        if effective_status in _WITHDRAWN_LISTING_STATUSES:
+            raise MarketDataValidationError(
+                "Cannot create evidentiary intake payload from withdrawn or inactive listing observation",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "listing_obs_id": observation.listing_obs_id,
+                    "effective_status": effective_status.value,
+                    "integrity_violations": ["listing_status:withdrawn_or_inactive"],
+                },
+            )
+
         raw_address = (
             property_entity.normalized_address
             if property_entity
@@ -425,7 +550,7 @@ class AssistedListingPlatformBridge:
             "rent_amount": rent_amount,
             "area_ping": area_ping,
             "floor": floor,
-            "listing_status": "active" if observation.listing_status == ListingStatus.ACTIVE else str(observation.listing_status.value).lower(),
+            "listing_status": "active" if effective_status == ListingStatus.ACTIVE else str(effective_status.value).lower(),
             "currency": "TWD",
             "is_evidentiary": True,
             "platform_property_id": observation.property_id,

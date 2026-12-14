@@ -20,6 +20,7 @@ from modules.external_data.application.market_data_facade import (
 from modules.external_data.infrastructure.data_platform_client import (
     COVERAGE_CELL_PARAMS,
     DataPlatformIntegrityError,
+    DataPlatformTenantConflictError,
     DataPlatformTransport,
     DataPlatformValidationError,
     extract_authoritative_envelope_tenants,
@@ -113,15 +114,16 @@ def _require_unambiguous_tenant_scope(
 
 
 def _parse_acquisition_plan(raw: Mapping[str, Any]) -> DataAcquisitionPlan:
-    """Validate raw acquisition-plan metadata type and decode the pinned model."""
-    if "metadata" in raw and not isinstance(raw["metadata"], Mapping):
-        raise MarketIntelligenceValidationError(
-            "emgi.data-acquisition-plan.v1 failed contract integrity validation",
-            details={
-                "contract_id": "emgi.data-acquisition-plan.v1",
-                "integrity_violations": ["metadata:type"],
-            },
-        )
+    """Validate raw acquisition-plan metadata/policy types and decode the pinned model."""
+    for dict_field in ("metadata", "policy"):
+        if dict_field in raw and not isinstance(raw[dict_field], Mapping):
+            raise MarketIntelligenceValidationError(
+                "emgi.data-acquisition-plan.v1 failed contract integrity validation",
+                details={
+                    "contract_id": "emgi.data-acquisition-plan.v1",
+                    "integrity_violations": [f"{dict_field}:type"],
+                },
+            )
     try:
         return DataAcquisitionPlan.from_dict(raw)
     except Exception as err:
@@ -129,6 +131,26 @@ def _parse_acquisition_plan(raw: Mapping[str, Any]) -> DataAcquisitionPlan:
             "Failed to parse DataAcquisitionPlan",
             details={"contract_id": "emgi.data-acquisition-plan.v1"},
         ) from err
+
+
+def _fetch_document_checked(
+    transport: DataPlatformTransport,
+    contract_id: str,
+    *,
+    document_id: str | None = None,
+    params: Mapping[str, Any] | None = None,
+) -> Mapping[str, Any] | None:
+    """Fetch a raw document and translate data-platform conflict/validation errors."""
+    try:
+        return transport.fetch_document(contract_id, document_id=document_id, params=params)
+    except DataPlatformTenantConflictError as err:
+        raise MarketIntelligenceAuthorizationError(
+            str(err),
+            code="cross_tenant_access_denied",
+            details=err.details,
+        ) from err
+    except DataPlatformValidationError as err:
+        raise MarketIntelligenceValidationError(str(err), details=err.details) from err
 
 
 def _product_read_params(
@@ -164,7 +186,9 @@ def _require_scoped_product_document(
     resource_id: str | None,
 ) -> None:
     """Require raw product evidence before returning a facade projection."""
-    raw = transport.fetch_document(contract_id, document_id=document_id, params=params)
+    raw = _fetch_document_checked(
+        transport, contract_id, document_id=document_id, params=params
+    )
     if not _require_unambiguous_tenant_scope(raw, tenant_id, contract_id=contract_id):
         raise MarketIntelligenceNotFoundError(
             f"Unscoped {contract_id} read rejected (resource_id={resource_id})",
@@ -566,7 +590,8 @@ class DataPlatformMarketIntelligenceRepository:
         if effective_tenant:
             params["tenant_id"] = effective_tenant
 
-        raw = self._transport.fetch_document(
+        raw = _fetch_document_checked(
+            self._transport,
             "emgi.coverage-surface.v1",
             document_id=surface_id,
             params=params if params else None,
@@ -615,7 +640,9 @@ class DataPlatformMarketIntelligenceRepository:
         effective_tenant = _effective_tenant_id(tenant_id, principal)
         if effective_tenant:
             params["tenant_id"] = effective_tenant
-        raw = self._transport.fetch_document("emgi.data-gap.v1", params=params if params else None)
+        raw = _fetch_document_checked(
+            self._transport, "emgi.data-gap.v1", params=params if params else None
+        )
         gaps: list[DataGap] = []
         if _require_unambiguous_tenant_scope(
             raw, effective_tenant, contract_id="emgi.data-gap.v1"
@@ -663,6 +690,23 @@ class DataPlatformMarketIntelligenceRepository:
                         details={"contract_id": "emgi.data-gap.v1"},
                     ) from err
 
+        by_gap_id: dict[str, DataGap] = {}
+        for g in gaps:
+            existing = by_gap_id.get(g.gap_id)
+            if existing is not None:
+                if existing != g:
+                    raise MarketIntelligenceValidationError(
+                        f"Ambiguous duplicate DataGap records for gap_id={g.gap_id}",
+                        details={
+                            "contract_id": "emgi.data-gap.v1",
+                            "gap_id": g.gap_id,
+                            "integrity_violations": ["gaps:ambiguous_target"],
+                        },
+                    )
+                continue
+            by_gap_id[g.gap_id] = g
+        gaps = list(by_gap_id.values())
+
         # Apply filters
         if filters:
             if filters.domain:
@@ -684,9 +728,21 @@ class DataPlatformMarketIntelligenceRepository:
         principal: Principal | None = None,
     ) -> DataGap:
         all_gaps = self.list_data_gaps(tenant_id=tenant_id, principal=principal)
+        distinct: list[DataGap] = []
         for g in all_gaps:
-            if g.gap_id == gap_id:
-                return g
+            if g.gap_id == gap_id and not any(existing == g for existing in distinct):
+                distinct.append(g)
+        if len(distinct) > 1:
+            raise MarketIntelligenceValidationError(
+                f"Ambiguous duplicate DataGap records for gap_id={gap_id}",
+                details={
+                    "contract_id": "emgi.data-gap.v1",
+                    "gap_id": gap_id,
+                    "integrity_violations": ["gaps:ambiguous_target"],
+                },
+            )
+        if len(distinct) == 1:
+            return distinct[0]
         raise MarketIntelligenceNotFoundError(
             f"Data gap not found: gap_id={gap_id}",
             details={"gap_id": gap_id},
@@ -706,21 +762,36 @@ class DataPlatformMarketIntelligenceRepository:
             ]
         else:
             plans = list(self._local_plans.values())
+        plans_by_id: dict[str, DataAcquisitionPlan] = {p.plan_id: p for p in plans}
         params: dict[str, Any] = {}
         if filters and filters.site_context_id:
             params["site_context_id"] = filters.site_context_id
         if effective_tenant:
             params["tenant_id"] = effective_tenant
 
-        raw = self._transport.fetch_document(
-            "emgi.data-acquisition-plan.v1", params=params if params else None
+        raw = _fetch_document_checked(
+            self._transport,
+            "emgi.data-acquisition-plan.v1",
+            params=params if params else None,
         )
         if _require_unambiguous_tenant_scope(
             raw, effective_tenant, contract_id="emgi.data-acquisition-plan.v1"
         ):
             assert raw is not None
             plan = _parse_acquisition_plan(raw)
-            if plan.plan_id not in [p.plan_id for p in plans]:
+            existing = plans_by_id.get(plan.plan_id)
+            if existing is not None:
+                if existing != plan:
+                    raise MarketIntelligenceValidationError(
+                        f"Ambiguous duplicate DataAcquisitionPlan for plan_id={plan.plan_id}",
+                        details={
+                            "contract_id": "emgi.data-acquisition-plan.v1",
+                            "plan_id": plan.plan_id,
+                            "integrity_violations": ["plans:ambiguous_target"],
+                        },
+                    )
+            else:
+                plans_by_id[plan.plan_id] = plan
                 plans.append(plan)
 
         records = self._transport.query_records(
@@ -732,7 +803,19 @@ class DataPlatformMarketIntelligenceRepository:
             ):
                 continue
             p = _parse_acquisition_plan(rec)
-            if p.plan_id not in [existing.plan_id for existing in plans]:
+            existing = plans_by_id.get(p.plan_id)
+            if existing is not None:
+                if existing != p:
+                    raise MarketIntelligenceValidationError(
+                        f"Ambiguous duplicate DataAcquisitionPlan for plan_id={p.plan_id}",
+                        details={
+                            "contract_id": "emgi.data-acquisition-plan.v1",
+                            "plan_id": p.plan_id,
+                            "integrity_violations": ["plans:ambiguous_target"],
+                        },
+                    )
+            else:
+                plans_by_id[p.plan_id] = p
                 plans.append(p)
 
         if filters:
@@ -766,7 +849,8 @@ class DataPlatformMarketIntelligenceRepository:
                 if p_id == plan_id:
                     return p
 
-        raw = self._transport.fetch_document(
+        raw = _fetch_document_checked(
+            self._transport,
             "emgi.data-acquisition-plan.v1",
             document_id=plan_id,
             params={"plan_id": plan_id, "tenant_id": effective_tenant}

@@ -2027,6 +2027,8 @@ def test_malformed_upstream_document_never_returns_unvalidated_payload(
         expected_details = {"contract_id": contract_id}
         if contract_id == "emgi.data-gap.v1":
             expected_details["version_envelope_violations"] = ["gaps:type"]
+        elif contract_id == "emgi.coverage-surface.v1":
+            expected_details["version_envelope_violations"] = ["cells:type"]
         assert detail["details"] == expected_details
         assert TENANT_BETA not in response.text
 
@@ -2494,11 +2496,13 @@ def test_compare_excludes_whitespace_padded_stale_domain_from_ranking_while_pres
 ) -> None:
     """Whitespace-padded domain_freshness keys must disqualify stale domains from ranking."""
     site1 = json.loads(json.dumps(sample_site_context_payload))
+    site1["contexts"] = [site1["contexts"][0]]
     site1["contexts"][0]["mobility"]["activity_population"] = 15000
     site1["contexts"][0]["coverage"]["domain_freshness"] = {" TRANSPORT ": "stale"}
 
     site2 = json.loads(json.dumps(sample_site_context_payload))
     site2["document_id"] = "smc-doc-002"
+    site2["contexts"] = [site2["contexts"][0]]
     site2["contexts"][0]["context_id"] = "smc-ctx-002"
     site2["contexts"][0]["identity"]["site_id"] = "site-taipei-002"
     site2["contexts"][0]["mobility"]["activity_population"] = 10000
@@ -2923,3 +2927,277 @@ def test_round8_coverage_surface_stale_freshness_oldest_cutoff_dataset_ids_and_a
     gap_resp = _get_cov(valid_stale_gap)
     assert gap_resp.status_code == 200, gap_resp.text
     assert gap_resp.json()["readiness"] == "usable_with_gaps"
+
+
+def test_round9_coverage_sla_quarantine_required_fields_and_types(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """Reject SLA-breached/quarantined ready cells and missing/malformed coverage fields pre-decode."""
+    from packages.oday_data_product_contracts_client import load_release
+
+    def _ready_sla_surface() -> dict[str, Any]:
+        surf = json.loads(json.dumps(sample_coverage_surface_payload))
+        surf.pop("coverage_percentage", None)
+        surf.pop("overall_state", None)
+        surf["store_timezone"] = "Asia/Taipei"
+        surf["spatial_grain"] = "h3_cell"
+        surf["temporal_grain"] = "month"
+        surf["readiness"] = "ready"
+        surf["readiness_reasons"] = [
+            {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
+        ]
+        surf["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+        surf["freshness"].update(
+            {
+                "evaluated_at": "2026-08-14T00:00:00Z",
+                "max_age_seconds": 3600,
+                "sla_seconds": 4000,
+                "stale_cell_count": 0,
+                "unknown_cell_count": 0,
+            }
+        )
+        surf["cells"][0]["expected_count"] = 150
+        surf["cells"][0]["knowledge_as_of"] = "2026-08-13T23:00:00Z"
+        surf["cells"][0]["age_seconds"] = 3600
+        surf["state_breakdown"].update({"complete": 1, "partial": 0})
+        surf["search_completeness"].update({"complete": 1, "partial": 0})
+        surf["blockers"] = []
+        return surf
+
+    cov_schema = load_release().schema_for(load_release().pin.contract("emgi.coverage-surface.v1"))
+    cov_validator = Draft202012Validator(cov_schema)
+
+    def _get_cov(payload: dict[str, Any]) -> Any:
+        t = InMemoryDataPlatformTransport()
+        t.store_document("emgi.coverage-surface.v1", "cov-surface-001", payload)
+        app = FastAPI()
+        app.include_router(
+            create_market_intelligence_router(facade=MarketDataFacade(transport=t)),
+            prefix="/api/v1",
+        )
+        with TestClient(app) as client:
+            return client.get(
+                "/api/v1/market-intelligence/coverage",
+                params={"surface_id": "cov-surface-001"},
+                headers=HEADERS_EXPANSION_ALPHA,
+            )
+
+    # Positive control: within SLA (3600 <= 4000) returns 200 ready.
+    ok_ready = _ready_sla_surface()
+    assert list(cov_validator.iter_errors(ok_ready)) == []
+    ok_resp = _get_cov(ok_ready)
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["readiness"] == "ready"
+
+    # Negative 1 & 2: schema-valid SLA breach and quarantined cell marked ready/complete -> 422.
+    sla_breach_ready = _ready_sla_surface()
+    sla_breach_ready["freshness"]["sla_seconds"] = 60
+
+    quarantined_ready = _ready_sla_surface()
+    quarantined_ready["cells"][0]["quarantine_reason"] = "authorization revoked"
+
+    for schema_valid_bad in (sla_breach_ready, quarantined_ready):
+        assert list(cov_validator.iter_errors(schema_valid_bad)) == []
+        resp = _get_cov(schema_valid_bad)
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["detail"]["code"] == "market_intelligence_validation_error"
+
+    # Negative 3..6: deleting required CoverageCell / FreshnessSummary fields fails 422 pre-decode.
+    missing_cell_fresh = _ready_sla_surface()
+    del missing_cell_fresh["cells"][0]["freshness_state"]
+
+    missing_cell_obs = _ready_sla_surface()
+    del missing_cell_obs["cells"][0]["observed_count"]
+
+    missing_stale_cnt = _ready_sla_surface()
+    del missing_stale_cnt["freshness"]["stale_cell_count"]
+
+    missing_unknown_cnt = _ready_sla_surface()
+    del missing_unknown_cnt["freshness"]["unknown_cell_count"]
+
+    for missing_payload, expected_violation in (
+        (missing_cell_fresh, "cells.freshness_state:required"),
+        (missing_cell_obs, "cells.observed_count:required"),
+        (missing_stale_cnt, "freshness.stale_cell_count:required"),
+        (missing_unknown_cnt, "freshness.unknown_cell_count:required"),
+    ):
+        resp = _get_cov(missing_payload)
+        assert resp.status_code == 422, resp.text
+        detail = resp.json()["detail"]
+        assert detail["code"] == "market_intelligence_validation_error"
+        assert expected_violation in detail["details"]["version_envelope_violations"]
+
+    # Negative 7..9: list values in state/readiness return 422 (never 500 unhashable list).
+    bad_cell_state = _ready_sla_surface()
+    bad_cell_state["cells"][0]["state"] = []
+
+    bad_cell_readiness = _ready_sla_surface()
+    bad_cell_readiness["cells"][0]["readiness"] = []
+
+    bad_surf_readiness = _ready_sla_surface()
+    bad_surf_readiness["readiness"] = []
+
+    for list_payload, expected_violation in (
+        (bad_cell_state, "cells.state:type"),
+        (bad_cell_readiness, "cells.readiness:type"),
+        (bad_surf_readiness, "readiness:type"),
+    ):
+        resp = _get_cov(list_payload)
+        assert resp.status_code == 422, resp.text
+        detail = resp.json()["detail"]
+        assert detail["code"] == "market_intelligence_validation_error"
+        assert expected_violation in detail["details"]["version_envelope_violations"]
+
+    # Positive gap controls: accurate SLA-stale and quarantined blocked surfaces return 200.
+    valid_sla_gap = _ready_sla_surface()
+    valid_sla_gap["readiness"] = "blocked"
+    valid_sla_gap["readiness_reasons"] = [
+        {"code": "stale_beyond_sla", "severity": "blocking", "detail": "beyond SLA"}
+    ]
+    valid_sla_gap["freshness"].update({"sla_seconds": 60, "state": "stale", "stale_cell_count": 1})
+    valid_sla_gap["cells"][0].update({"freshness_state": "stale", "readiness": "blocked"})
+    assert list(cov_validator.iter_errors(valid_sla_gap)) == []
+    sla_gap_resp = _get_cov(valid_sla_gap)
+    assert sla_gap_resp.status_code == 200, sla_gap_resp.text
+    assert sla_gap_resp.json()["readiness"] == "blocked"
+
+    valid_quarantine_gap = _ready_sla_surface()
+    valid_quarantine_gap["readiness"] = "blocked"
+    valid_quarantine_gap["readiness_reasons"] = [
+        {"code": "quarantined_partition", "severity": "blocking", "detail": "authorization revoked"}
+    ]
+    valid_quarantine_gap["cells"][0].update(
+        {
+            "state": "source_error",
+            "is_complete": False,
+            "negative_evidence_valid": False,
+            "readiness": "blocked",
+            "quarantine_reason": "authorization revoked",
+        }
+    )
+    valid_quarantine_gap["state_breakdown"].update({"complete": 0, "source_error": 1})
+    valid_quarantine_gap["search_completeness"].update({"complete": 0, "source_error": 1})
+    assert list(cov_validator.iter_errors(valid_quarantine_gap)) == []
+    q_gap_resp = _get_cov(valid_quarantine_gap)
+    assert q_gap_resp.status_code == 200, q_gap_resp.text
+    assert q_gap_resp.json()["readiness"] == "blocked"
+
+
+def test_round9_acquisition_plan_nested_policy_tenant_conflict(
+    sample_acquisition_plan_payload: dict[str, Any],
+) -> None:
+    """Nested policy.tenant_id conflicting with metadata.tenant_id must fail 403 across list and get-by-id."""
+    from packages.oday_data_product_contracts_client import load_release
+
+    plan_schema = load_release().schema_for(
+        load_release().pin.contract("emgi.data-acquisition-plan.v1")
+    )
+    plan_validator = Draft202012Validator(plan_schema)
+
+    def _make_plan(*, policy_tenant: str) -> dict[str, Any]:
+        plan = json.loads(json.dumps(sample_acquisition_plan_payload))
+        plan.pop("tenant_id", None)
+        plan["metadata"] = {"created_by": "expansion_team", "tenant_id": TENANT_ALPHA}
+        plan["policy"] = {"tenant_id": policy_tenant, "max_budget_units": 345}
+        return plan
+
+    bad_plan = _make_plan(policy_tenant=TENANT_BETA)
+    assert list(plan_validator.iter_errors(bad_plan)) == []
+
+    bad_transport = InMemoryDataPlatformTransport()
+    bad_transport.store_record("emgi.data-acquisition-plan.v1", bad_plan)
+    bad_app = FastAPI()
+    bad_app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=bad_transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(bad_app) as client:
+        for path in (
+            "/api/v1/market-intelligence/acquisition-plans",
+            "/api/v1/market-intelligence/acquisition-plans/plan-acq-001",
+        ):
+            resp = client.get(path, headers=HEADERS_EXPANSION_ALPHA)
+            assert resp.status_code == 403, (path, resp.text)
+            assert resp.json()["detail"]["code"] == "cross_tenant_access_denied"
+            assert TENANT_BETA not in resp.text
+            assert "345" not in resp.text
+
+    ok_plan = _make_plan(policy_tenant=TENANT_ALPHA)
+    assert list(plan_validator.iter_errors(ok_plan)) == []
+    ok_transport = InMemoryDataPlatformTransport()
+    ok_transport.store_record("emgi.data-acquisition-plan.v1", ok_plan)
+    ok_app = FastAPI()
+    ok_app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=ok_transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(ok_app) as client:
+        ok_list = client.get(
+            "/api/v1/market-intelligence/acquisition-plans",
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+        assert ok_list.status_code == 200, ok_list.text
+        assert ok_list.json()["count"] == 1
+        ok_get = client.get(
+            "/api/v1/market-intelligence/acquisition-plans/plan-acq-001",
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+        assert ok_get.status_code == 200, ok_get.text
+        assert ok_get.json()["policy"]["max_budget_units"] == 345
+
+
+def test_round9_data_gap_ambiguous_duplicate_records_rejected_order_independent(
+    sample_data_gap_payload: dict[str, Any],
+) -> None:
+    """Conflicting DataGap records sharing gap_id must fail 422 regardless of insertion order."""
+    from packages.oday_data_product_contracts_client import load_release
+
+    cov_schema = load_release().schema_for(load_release().pin.contract("emgi.coverage-surface.v1"))
+    cov_defs = cov_schema.get("$defs", {})
+    gap_validator = Draft202012Validator({**cov_defs["DataGap"], "$defs": cov_defs})
+
+    gap_false = json.loads(json.dumps(sample_data_gap_payload["gaps"][0]))
+    gap_false.update(
+        metadata={"tenant_id": TENANT_ALPHA},
+        gap_kind="stale",
+        reason_code="stale_beyond_sla",
+        remediation="await_scheduled_refresh",
+        blocking=False,
+    )
+    gap_true = json.loads(json.dumps(gap_false))
+    gap_true.update(blocking=True, detail="blocking")
+
+    assert list(gap_validator.iter_errors(gap_false)) == []
+    assert list(gap_validator.iter_errors(gap_true)) == []
+
+    gap_false_top = {
+        k: v for k, v in gap_false.items() if k != "metadata"
+    } | {"tenant_id": TENANT_ALPHA}
+    gap_true_top = {
+        k: v for k, v in gap_true.items() if k != "metadata"
+    } | {"tenant_id": TENANT_ALPHA}
+
+    for ordered_records in (
+        [gap_false, gap_true],
+        [gap_true, gap_false],
+        [gap_false_top, gap_true_top],
+        [gap_true_top, gap_false_top],
+    ):
+        t = InMemoryDataPlatformTransport()
+        for rec in ordered_records:
+            t.store_record("emgi.data-gap.v1", rec)
+        app = FastAPI()
+        app.include_router(
+            create_market_intelligence_router(facade=MarketDataFacade(transport=t)),
+            prefix="/api/v1",
+        )
+        with TestClient(app) as client:
+            for path in (
+                "/api/v1/market-intelligence/data-gaps/gap-rent-xinyi-01",
+                "/api/v1/market-intelligence/data-gaps",
+            ):
+                resp = client.get(path, headers=HEADERS_EXPANSION_ALPHA)
+                assert resp.status_code == 422, (path, resp.text)
+                detail = resp.json()["detail"]
+                assert detail["code"] == "market_intelligence_validation_error"
+                assert "gaps:ambiguous_target" in detail["details"]["integrity_violations"]

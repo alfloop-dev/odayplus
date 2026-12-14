@@ -20,6 +20,7 @@ from modules.external_data.infrastructure.data_platform_client import (
 from modules.market_intelligence_api.application.auth import (
     MarketIntelligenceError,
     MarketIntelligenceNotFoundError,
+    MarketIntelligenceValidationError,
     authorize_market_intelligence,
 )
 from modules.market_intelligence_api.domain.contracts import (
@@ -133,14 +134,19 @@ def _domain_is_rankable(
     wanted = set(_CANONICAL_DOMAIN_ALIASES.get(norm_domain, (norm_domain,)))
 
     for blocked in getattr(coverage, "blocked_domains", None) or ():
+        if not isinstance(blocked, str):
+            return False
         if normalize_domain_key(blocked) in wanted:
             return False
 
     for reason in getattr(coverage, "readiness_reasons", None) or ():
         sev = getattr(reason, "severity", None)
-        if getattr(sev, "value", sev) == "blocking":
+        sev_val = getattr(sev, "value", sev)
+        if not isinstance(sev_val, str):
+            return False
+        if sev_val == "blocking":
             reason_dom = getattr(reason, "domain", None)
-            if reason_dom is None or not str(reason_dom).strip():
+            if not isinstance(reason_dom, str) or not reason_dom.strip():
                 return False
             if normalize_domain_key(reason_dom) in wanted:
                 return False
@@ -148,8 +154,13 @@ def _domain_is_rankable(
     domain_cov = getattr(coverage, "domain_coverage", None)
     if isinstance(domain_cov, Mapping):
         for key, state in domain_cov.items():
+            if not isinstance(key, str):
+                return False
+            state_raw = getattr(state, "value", state)
+            if not isinstance(state_raw, str):
+                return False
             if normalize_domain_key(key) in wanted:
-                state_val = str(getattr(state, "value", state)).strip().casefold()
+                state_val = state_raw.strip().casefold()
                 if state_val in _UNUSABLE_RANKING_COVERAGE_STATES:
                     return False
     return True
@@ -515,6 +526,11 @@ class MarketIntelligenceService:
 
         for c in candidates:
             cand_id = c.site_id if isinstance(c, CandidateSiteSummary) else c.cell_id
+            if not isinstance(cand_id, str) or not cand_id.strip():
+                raise MarketIntelligenceValidationError(
+                    "Candidate identifier must be a non-empty string",
+                    details={"integrity_violations": ["candidate_id:invalid"]},
+                )
             readiness_breakdown[cand_id] = c.overall_readiness
             missing_domains_by_candidate[cand_id] = list(c.missing_domains)
 
