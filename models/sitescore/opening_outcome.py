@@ -160,6 +160,35 @@ def _compute_exact_mae_metrics(pairs: Sequence[tuple[Any, Any]]) -> _ExactMaeMet
     )
 
 
+def _no_manifest_90d_mae_bounds(
+    norm_mae_val: float | None,
+    matched_mean_y_val: float | None,
+    *,
+    max_mae_threshold: float | None = None,
+) -> tuple[Fraction, Fraction] | None:
+    """Compute exact decimal interval bounds for measured_90d_mae without a dataset manifest."""
+    if norm_mae_val is None or matched_mean_y_val is None:
+        return None
+    norm_exact = _to_exact_decimal_fraction(norm_mae_val)
+    mean_exact = _to_exact_decimal_fraction(matched_mean_y_val)
+    if norm_exact is None or mean_exact is None or norm_exact < 0 or mean_exact < 0:
+        return None
+    if mean_exact == 0 and norm_exact == Fraction(999):
+        return None
+    if mean_exact == 0 and norm_exact == 0:
+        return (Fraction(0), Fraction(0))
+
+    mean_lo = max(Fraction(0), mean_exact - Fraction(1, 200))
+    mean_hi = mean_exact + Fraction(1, 200)
+    norm_lo = max(Fraction(0), norm_exact - Fraction(1, 20000))
+    norm_hi = norm_exact + Fraction(1, 20000)
+    if max_mae_threshold is not None:
+        thresh_exact = _to_exact_decimal_fraction(max_mae_threshold)
+        if thresh_exact is not None and norm_exact <= thresh_exact and norm_hi > thresh_exact:
+            norm_hi = thresh_exact
+    return (norm_lo * mean_lo, norm_hi * mean_hi)
+
+
 def _is_strictly_eligible(r: dict[str, Any]) -> bool:
     """Check if record is strictly eligible (is_training_eligible or eligible is strictly boolean True).
 
@@ -945,6 +974,14 @@ def evaluate_sitescore_opening_outcome_benchmark(
             auth_records = None
             if prediction_receipt and isinstance(prediction_receipt.get("records"), list):
                 auth_records = prediction_receipt["records"]
+            elif (
+                prediction_receipt is None
+                and records
+                and isinstance(records[0], dict)
+                and isinstance(records[0].get("_prediction_receipt"), dict)
+                and isinstance(records[0]["_prediction_receipt"].get("records"), list)
+            ):
+                auth_records = records[0]["_prediction_receipt"]["records"]
             elif model_registry_evidence:
                 auth_records = (
                     getattr(model_registry_evidence, "prediction_records", None)
@@ -977,13 +1014,19 @@ def evaluate_sitescore_opening_outcome_benchmark(
                     matched_rec = rec_lookup.get((eid, as_of, ver, hor)) or rec_lookup.get((sid, as_of, ver, hor))
                     if matched_rec is not None:
                         r_copy["predicted_revenue"] = matched_rec.get("predicted_revenue")
-                        if matched_rec.get("predicted_m6_revenue") is not None:
-                            r_copy["predicted_m6_revenue"] = matched_rec.get("predicted_m6_revenue")
-                        if matched_rec.get("predicted_m12_revenue") is not None:
-                            r_copy["predicted_m12_revenue"] = matched_rec.get("predicted_m12_revenue")
+                        r_copy["predicted_m6_revenue"] = matched_rec.get("predicted_m6_revenue")
+                        r_copy["predicted_m12_revenue"] = matched_rec.get("predicted_m12_revenue")
+                        r_copy["horizon_code"] = str(matched_rec.get("horizon_code") or hor)
                         r_copy["p10"] = matched_rec.get("p10")
                         r_copy["p90"] = matched_rec.get("p90")
                         r_copy["p50"] = matched_rec.get("p50")
+                    else:
+                        r_copy["predicted_revenue"] = None
+                        r_copy["predicted_m6_revenue"] = None
+                        r_copy["predicted_m12_revenue"] = None
+                        r_copy["p10"] = None
+                        r_copy["p90"] = None
+                        r_copy["p50"] = None
                     bound_records.append(r_copy)
                 records = bound_records
 
@@ -2501,37 +2544,28 @@ def verify_sitescore_gate2_receipt(
                                                 f"{location_name}.measured_90d_mae ({flt}) with zero matched_mean_y requires fail-closed normalized_mae 999.0 (got {norm_mae})"
                                             )
                             elif sum_matched_mean_y is not None and norm_mae is not None:
-                                if sum_matched_mean_y == 0.0:
-                                    if norm_mae == 0.0:
-                                        if flt != 0.0:
-                                            errors.append(f"{location_name}.measured_90d_mae ({flt}) must be 0.0 when matched_mean_y is 0.0")
-                                    elif norm_mae != 999.0:
-                                        norm_exact = _to_exact_decimal_fraction(norm_mae)
-                                        if norm_exact is not None:
-                                            max_possible_mae_2d = _round_exact_decimal((norm_exact + Fraction(1, 20000)) * Fraction(1, 200), 2)
-                                            if flt > max_possible_mae_2d:
-                                                errors.append(
-                                                    f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({max_possible_mae_2d}) derived from normalized_mae and matched_mean_y"
-                                                )
-                                elif sum_matched_mean_y > 0:
-                                    norm_exact = _to_exact_decimal_fraction(norm_mae)
-                                    mean_exact = _to_exact_decimal_fraction(sum_matched_mean_y)
-                                    expected_mae = norm_mae * sum_matched_mean_y
-                                    in_rounding_bounds = False
-                                    if norm_exact is not None and mean_exact is not None:
-                                        min_mae_2d = _round_exact_decimal(
-                                            max(Fraction(0), norm_exact - Fraction(1, 20000)) * max(Fraction(0), mean_exact - Fraction(1, 200)),
-                                            2,
-                                        )
-                                        max_mae_2d = _round_exact_decimal(
-                                            (norm_exact + Fraction(1, 20000)) * (mean_exact + Fraction(1, 200)),
-                                            2,
-                                        )
-                                        in_rounding_bounds = min_mae_2d <= flt <= max_mae_2d
-                                    if not in_rounding_bounds and abs(flt - expected_mae) > max(0.05, 0.02 * expected_mae):
-                                        errors.append(
-                                            f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({round(expected_mae, 2)}) derived from normalized_mae and matched_mean_y"
-                                        )
+                                if sum_matched_mean_y == 0.0 and norm_mae == 0.0:
+                                    if flt != 0.0:
+                                        errors.append(f"{location_name}.measured_90d_mae ({flt}) must be 0.0 when matched_mean_y is 0.0")
+                                else:
+                                    mae_bounds = _no_manifest_90d_mae_bounds(
+                                        norm_mae,
+                                        sum_matched_mean_y,
+                                        max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
+                                    )
+                                    if mae_bounds is not None:
+                                        min_mae_exact, max_mae_exact = mae_bounds
+                                        min_mae_2d = _round_exact_decimal(min_mae_exact, 2)
+                                        max_mae_2d = _round_exact_decimal(max_mae_exact, 2)
+                                        if not (min_mae_2d <= flt <= max_mae_2d):
+                                            exp_mae_2d = _round_exact_decimal(
+                                                (_to_exact_decimal_fraction(norm_mae) or Fraction(0))
+                                                * (_to_exact_decimal_fraction(sum_matched_mean_y) or Fraction(0)),
+                                                2,
+                                            )
+                                            errors.append(
+                                                f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({exp_mae_2d}) derived from normalized_mae and matched_mean_y"
+                                            )
                 elif k == "matched_prediction_count":
                     cal_cnt = _check_strict_int(v, f"{location_name}.{k}")
                     if cal_cnt is not None and match_cnt is not None and cal_cnt != match_cnt:
@@ -2702,20 +2736,46 @@ def verify_sitescore_gate2_receipt(
                                         f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({exp_main_mae_2d})"
                                     )
                         else:
+                            active_seg_count = sum(1 for c in seg_matched_counts if c > 0)
+                            max_seg_rc = max((int(s.get("record_count", 0)) for s in segs), default=0)
+                            mae_bounds = _no_manifest_90d_mae_bounds(
+                                norm_mae,
+                                sum_matched_mean_y,
+                                max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
+                            )
+                            if mae_bounds is not None:
+                                min_mae_exact, max_mae_exact = mae_bounds
+                                exp_mae_2d = _round_exact_decimal(
+                                    (_to_exact_decimal_fraction(norm_mae) or Fraction(0))
+                                    * (_to_exact_decimal_fraction(sum_matched_mean_y) or Fraction(0)),
+                                    2,
+                                )
+                                if active_seg_count == 1:
+                                    min_seg_2d = _round_exact_decimal(min_mae_exact, 2)
+                                    max_seg_2d = _round_exact_decimal(max_mae_exact, 2)
+                                    if not (min_seg_2d <= w_mae_2d <= max_seg_2d):
+                                        errors.append(
+                                            f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({exp_mae_2d})"
+                                        )
+                                else:
+                                    seg_tol = Fraction(1, 200) if max_seg_rc < 10000 else Fraction(5, 100)
+                                    seg_min = max(Fraction(0), min_mae_exact - seg_tol)
+                                    seg_max = max_mae_exact + seg_tol
+                                    if not (seg_min <= w_mae_exact <= seg_max):
+                                        errors.append(
+                                            f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({exp_mae_2d})"
+                                        )
+
                             cal_summary_obj = summary.get("calibration_summary")
                             cal_mae_raw = cal_summary_obj.get("measured_90d_mae") if isinstance(cal_summary_obj, dict) else None
                             if not isinstance(cal_mae_raw, bool) and _is_finite_float(cal_mae_raw):
                                 cal_mae_exact = _to_exact_decimal_fraction(cal_mae_raw)
-                                if cal_mae_exact is not None and abs(w_mae_exact - cal_mae_exact) > Fraction(5, 100):
-                                    errors.append(
-                                        f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({_round_exact_decimal(cal_mae_exact, 2)})"
-                                    )
-                            else:
-                                exp_main_mae = (norm_mae * sum_matched_mean_y) if (norm_mae is not None and sum_matched_mean_y is not None) else 0.0
-                                if abs(w_mae_2d - round(exp_main_mae, 2)) > 0.05:
-                                    errors.append(
-                                        f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({round(exp_main_mae, 2)})"
-                                    )
+                                if cal_mae_exact is not None:
+                                    cal_tol = Fraction(0) if active_seg_count == 1 else (Fraction(1, 100) if max_seg_rc < 10000 else Fraction(5, 100))
+                                    if abs(w_mae_exact - cal_mae_exact) > cal_tol:
+                                        errors.append(
+                                            f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({_round_exact_decimal(cal_mae_exact, 2)})"
+                                        )
                     else:
                         for s in segs:
                             if s.get("metrics", {}).get("mae") != 0.0:

@@ -3931,3 +3931,379 @@ def test_exact_90d_mae_zero_denominator_and_segment_mae_receipt_verification(mon
     )
     assert forged_passed_verif.is_valid is False
     assert forged_passed_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+
+
+def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
+    observed_dt = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    observed_at = observed_dt.isoformat().replace("+00:00", "Z")
+    _freeze_verifier_clock(monkeypatch, observed_dt)
+
+    snap = "sitescore-snapshot-2026-07-31-v1"
+    ver = "candidate-site-view-v2"
+    lin = "sitescore-artifact-sha256-v1"
+
+    def _build_no_manifest_roundtrip(
+        *,
+        matched_mean_y: float,
+        realized_revenue_sum: float,
+        mean_realized_revenue: float,
+        normalized_mae: float,
+        measured_90d_mae: float,
+        segment_mae: float,
+        mature_count: int = 2003,
+        matched_count: int = 2003,
+        m6_mature_count: int = 2003,
+        m12_mature_count: int = 2003,
+        m6_matched_count: int = 2003,
+        m12_matched_count: int = 2003,
+        provenance: str = "authenticated_governed_records",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        res = SiteScoreOpeningOutcomeBenchmarkResult(
+            observed_count=mature_count,
+            eligible_count=mature_count,
+            mature_label_count=mature_count,
+            m6_coverage_ratio=m6_mature_count / mature_count,
+            m12_coverage_ratio=m12_mature_count / mature_count,
+            normalized_mae=normalized_mae,
+            p80_coverage=1.0,
+            prediction_coverage_ratio=matched_count / mature_count,
+            interval_bounds_coverage_ratio=1.0,
+            matched_prediction_count=matched_count,
+            m6_mature_count=m6_mature_count,
+            m12_mature_count=m12_mature_count,
+            interval_bounds_count=matched_count,
+            in_p80_count=matched_count,
+            matched_mean_y=matched_mean_y,
+            unmatched_mean_y=0.0,
+            realized_revenue_sum=realized_revenue_sum,
+            mean_realized_revenue=mean_realized_revenue,
+            mature_population_digest="UNAVAILABLE",
+            population_aggregate_digest="UNAVAILABLE",
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            provenance=provenance,
+            prediction_source_verified=True,
+            prediction_receipt_hash="a" * 64,
+            segment_metrics=(
+                {
+                    "segment_name": "target_format_code",
+                    "segment_value": "CONVENIENCE_STANDARD",
+                    "record_count": mature_count,
+                    "metrics": {
+                        "mae": segment_mae,
+                        "m6_coverage": m6_mature_count / mature_count,
+                        "m12_coverage": m12_mature_count / mature_count,
+                        "prediction_coverage": matched_count / mature_count,
+                    },
+                },
+            ),
+            calibration_summary={
+                "measured_90d_mae": measured_90d_mae,
+                "matched_prediction_count": matched_count,
+                "matched_mean_realized_revenue": matched_mean_y,
+                "unmatched_mean_realized_revenue": 0.0,
+                "prediction_coverage_ratio": matched_count / mature_count,
+                "interval_bounds_coverage_ratio": 1.0,
+                "p80_coverage_ratio": 1.0,
+                "mean_realized_revenue": mean_realized_revenue,
+                "m6_matched_prediction_count": m6_matched_count,
+                "m12_matched_prediction_count": m12_matched_count,
+                "m6_prediction_coverage_ratio": m6_matched_count / m6_mature_count,
+                "m12_prediction_coverage_ratio": m12_matched_count / m12_mature_count,
+                "m6_normalized_mae": normalized_mae,
+                "m12_normalized_mae": normalized_mae,
+            },
+            observed_at=observed_at,
+        )
+        mc = build_sitescore_opening_outcome_model_card(res, version=ver)
+        receipt = build_sitescore_gate2_receipt(res, inventory_version=ver, model_card=mc)
+        receipt_rt = json.loads(json.dumps(receipt))
+        mc_rt = json.loads(json.dumps(mc.to_dict()))
+        return receipt_rt, mc_rt
+
+    # 1. Reopen Finding 1: 25.10 with matched_mean_y=100, normalized_mae=0.25 must be rejected without manifest
+    bad_2510_rec, bad_2510_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=100.0,
+        realized_revenue_sum=200_300.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.25,
+        measured_90d_mae=25.10,
+        segment_mae=25.10,
+    )
+    assert bad_2510_rec["gate_status"] == "PASSED"
+    verif_2510 = verify_sitescore_gate2_receipt(bad_2510_rec, model_card_artifact=bad_2510_mc)
+    assert verif_2510.is_valid is False
+    assert verif_2510.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in verif_2510.errors)
+    assert any("weighted segment MAE" in err for err in verif_2510.errors)
+
+    # 2. PASSED boundary: 25.01 with normalized_mae=0.25 and matched_mean_y=100 exceeds max_mae_threshold=0.25
+    bad_2501_rec, bad_2501_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=100.0,
+        realized_revenue_sum=200_300.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.25,
+        measured_90d_mae=25.01,
+        segment_mae=25.01,
+    )
+    assert bad_2501_rec["gate_status"] == "PASSED"
+    verif_2501 = verify_sitescore_gate2_receipt(bad_2501_rec, model_card_artifact=bad_2501_mc)
+    assert verif_2501.is_valid is False
+    assert verif_2501.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in verif_2501.errors)
+    assert any("weighted segment MAE" in err for err in verif_2501.errors)
+
+    # 3. Valid control: 25.00 validates cleanly without manifest
+    ok_2500_rec, ok_2500_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=100.0,
+        realized_revenue_sum=200_300.0,
+        mean_realized_revenue=100.0,
+        normalized_mae=0.25,
+        measured_90d_mae=25.00,
+        segment_mae=25.00,
+    )
+    assert ok_2500_rec["gate_status"] == "PASSED"
+    verif_2500 = verify_sitescore_gate2_receipt(ok_2500_rec, model_card_artifact=ok_2500_mc)
+    assert verif_2500.is_valid is True, verif_2500.errors
+    assert verif_2500.reason_code == "RECEIPT_VALIDATED"
+
+    # 4. No-manifest 0.005 matched_mean_y case: 0.01 validates, 0.02 rejected
+    tiny_ok_rec, tiny_ok_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=0.0,
+        realized_revenue_sum=0.01,
+        mean_realized_revenue=0.0,
+        normalized_mae=2.0,
+        measured_90d_mae=0.01,
+        segment_mae=0.01,
+        mature_count=2,
+        matched_count=2,
+        m6_mature_count=1,
+        m12_mature_count=1,
+        m6_matched_count=0,
+        m12_matched_count=0,
+    )
+    tiny_no_manifest_verif = verify_sitescore_gate2_receipt(tiny_ok_rec, model_card_artifact=tiny_ok_mc)
+    assert tiny_no_manifest_verif.is_valid is True, tiny_no_manifest_verif.errors
+    assert tiny_no_manifest_verif.reason_code == "RECEIPT_VALIDATED"
+
+    tiny_bad_rec, tiny_bad_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=0.0,
+        realized_revenue_sum=0.01,
+        mean_realized_revenue=0.0,
+        normalized_mae=2.0,
+        measured_90d_mae=0.02,
+        segment_mae=0.02,
+        mature_count=2,
+        matched_count=2,
+        m6_mature_count=1,
+        m12_mature_count=1,
+        m6_matched_count=0,
+        m12_matched_count=0,
+    )
+    tiny_bad_verif = verify_sitescore_gate2_receipt(tiny_bad_rec, model_card_artifact=tiny_bad_mc)
+    assert tiny_bad_verif.is_valid is False
+    assert tiny_bad_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in tiny_bad_verif.errors)
+    assert any("weighted segment MAE" in err for err in tiny_bad_verif.errors)
+
+    # 5. No-manifest 10000.0 rounding case: 2000.06 passes, 2040.00 (within old 2% fallback) rejected
+    ok_2000_rec, ok_2000_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=10000.0,
+        realized_revenue_sum=20_030_000.0,
+        mean_realized_revenue=10000.0,
+        normalized_mae=0.2,
+        measured_90d_mae=2000.06,
+        segment_mae=2000.06,
+    )
+    verif_2000 = verify_sitescore_gate2_receipt(ok_2000_rec, model_card_artifact=ok_2000_mc)
+    assert verif_2000.is_valid is True, verif_2000.errors
+
+    bad_2040_rec, bad_2040_mc = _build_no_manifest_roundtrip(
+        matched_mean_y=10000.0,
+        realized_revenue_sum=20_030_000.0,
+        mean_realized_revenue=10000.0,
+        normalized_mae=0.2,
+        measured_90d_mae=2040.00,
+        segment_mae=2040.00,
+    )
+    verif_2040 = verify_sitescore_gate2_receipt(bad_2040_rec, model_card_artifact=bad_2040_mc)
+    assert verif_2040.is_valid is False
+    assert verif_2040.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    assert any("measured_90d_mae" in err for err in verif_2040.errors)
+    assert any("weighted segment MAE" in err for err in verif_2040.errors)
+
+
+def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrunk_population(monkeypatch):
+    from tests.models.test_sitescore_prediction_source import _generate_valid_prediction_records
+
+    observed_dt = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    observed_at = observed_dt.isoformat().replace("+00:00", "Z")
+    _freeze_verifier_clock(monkeypatch, observed_dt)
+    immature_date = (observed_dt.date() - timedelta(days=120)).isoformat()
+
+    snap = "sitescore-snapshot-2026-07-31-v1"
+    ver = "candidate-site-view-v2"
+    lin = "sitescore-artifact-sha256-v1"
+
+    def _make_200_records() -> list[dict[str, Any]]:
+        recs = _generate_valid_prediction_records(
+            200,
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            include_outcomes=True,
+        )
+        for idx, rec in enumerate(recs):
+            rec["horizon_code"] = "90d"
+            rec["m6_days"] = 200
+            rec["m12_days"] = 380
+            if idx < 2:
+                rec["store_age_days"] = 120
+                rec["opened_on"] = immature_date
+                rec["prediction_as_of"] = immature_date
+        return recs
+
+    def _run_and_verify(
+        caller_records: list[dict[str, Any]],
+        source_records: list[dict[str, Any]],
+    ):
+        pred_receipt = build_sitescore_prediction_source_receipt(
+            source_records,
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            observed_at=observed_at,
+        )
+        res = evaluate_sitescore_opening_outcome_benchmark(
+            caller_records,
+            prediction_receipt=pred_receipt,
+            provenance="authenticated_governed_records",
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            observed_at=observed_at,
+        )
+        mc = build_sitescore_opening_outcome_model_card(res, version=ver)
+        receipt = build_sitescore_gate2_receipt(
+            res,
+            inventory_version=ver,
+            model_card=mc,
+            prediction_receipt=pred_receipt,
+        )
+        receipt_rt = json.loads(json.dumps(receipt))
+        mc_rt = json.loads(json.dumps(mc.to_dict()))
+        verif = verify_sitescore_gate2_receipt(
+            receipt_rt,
+            model_card_artifact=mc_rt,
+            dataset_manifest=caller_records,
+        )
+        return res, receipt_rt, verif
+
+    # Case A: Source receipt only provides M6/M12 predictions on indices 2..139 (138/198 < 70%);
+    # caller retains an unverified extra index 140 (which would falsely reach 139/198 >= 70%).
+    source_138 = _make_200_records()
+    caller_139 = _make_200_records()
+    for idx, rec in enumerate(source_138):
+        if not (2 <= idx <= 139):
+            rec.pop("predicted_m6_revenue", None)
+            rec.pop("predicted_m12_revenue", None)
+    for idx, rec in enumerate(caller_139):
+        if not (2 <= idx <= 140):
+            rec.pop("predicted_m6_revenue", None)
+            rec.pop("predicted_m12_revenue", None)
+
+    res_a, receipt_a, verif_a = _run_and_verify(caller_139, source_138)
+    assert res_a.mature_label_count == 200
+    assert (res_a.m6_mature_count, res_a.m12_mature_count) == (198, 198)
+    assert res_a.calibration_summary["m6_matched_prediction_count"] == 138
+    assert res_a.calibration_summary["m12_matched_prediction_count"] == 138
+    assert res_a.is_prediction_coverage_passed is False
+    assert res_a.is_gate2_passed is False
+    assert res_a.status == "GOVERNED_DISABLED"
+    assert res_a.reason_code == "PREDICTION_EVIDENCE_MISSING"
+    assert receipt_a["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert verif_a.is_valid is True, verif_a.errors
+    assert verif_a.reason_code == "RECEIPT_VALIDATED"
+
+    # Case B: Control where caller removes the extra index 140 -> identical disabled outcome
+    caller_138 = _make_200_records()
+    for idx, rec in enumerate(caller_138):
+        if not (2 <= idx <= 139):
+            rec.pop("predicted_m6_revenue", None)
+            rec.pop("predicted_m12_revenue", None)
+    res_b, receipt_b, verif_b = _run_and_verify(caller_138, source_138)
+    assert res_b.calibration_summary["m6_matched_prediction_count"] == 138
+    assert res_b.calibration_summary["m12_matched_prediction_count"] == 138
+    assert res_b.is_gate2_passed is False
+    assert res_b.status == "GOVERNED_DISABLED"
+    assert receipt_b["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert verif_b.is_valid is True, verif_b.errors
+    assert verif_b.reason_code == "RECEIPT_VALIDATED"
+
+    # Case C: Source omits M6/M12 predictions on all 200 records while caller supplies 139 records
+    source_0 = _make_200_records()
+    for rec in source_0:
+        rec.pop("predicted_m6_revenue", None)
+        rec.pop("predicted_m12_revenue", None)
+    res_c, receipt_c, verif_c = _run_and_verify(caller_139, source_0)
+    assert res_c.calibration_summary["m6_matched_prediction_count"] == 0
+    assert res_c.calibration_summary["m12_matched_prediction_count"] == 0
+    assert res_c.is_prediction_coverage_passed is False
+    assert res_c.is_gate2_passed is False
+    assert res_c.status == "GOVERNED_DISABLED"
+    assert receipt_c["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert verif_c.is_valid is True, verif_c.errors
+    assert verif_c.reason_code == "RECEIPT_VALIDATED"
+
+    # Case D: Positive control where authoritative source genuinely provides 139/198 (> 70%)
+    source_139 = _make_200_records()
+    for idx, rec in enumerate(source_139):
+        if not (2 <= idx <= 140):
+            rec.pop("predicted_m6_revenue", None)
+            rec.pop("predicted_m12_revenue", None)
+    res_d, receipt_d, verif_d = _run_and_verify(caller_139, source_139)
+    assert res_d.calibration_summary["m6_matched_prediction_count"] == 139
+    assert res_d.calibration_summary["m12_matched_prediction_count"] == 139
+    assert res_d.is_prediction_coverage_passed is True
+    assert res_d.is_gate2_passed is True
+    assert res_d.status == "ACTIVE"
+    assert receipt_d["gate_status"] == "PASSED"
+    assert verif_d.is_valid is True, verif_d.errors
+    assert verif_d.reason_code == "RECEIPT_VALIDATED"
+
+    # Case E: Legitimate same-horizon sources (horizon_code M6 / M12) remain preserved while unverified cross-horizon caller fields are cleared
+    m6_source = _make_200_records()
+    m6_caller = _make_200_records()
+    for rec in m6_source:
+        rec["horizon_code"] = "M6"
+        rec["predicted_revenue"] = rec["predicted_m6_revenue"]
+        rec.pop("predicted_m6_revenue", None)
+        rec.pop("predicted_m12_revenue", None)
+    for rec in m6_caller:
+        rec["horizon_code"] = "M6"
+        rec.pop("predicted_m6_revenue", None)
+        # Caller injects unverified predicted_m12_revenue absent from source
+    res_e_m6, _, verif_e_m6 = _run_and_verify(m6_caller, m6_source)
+    assert res_e_m6.calibration_summary["m6_matched_prediction_count"] == 198
+    assert res_e_m6.calibration_summary["m12_matched_prediction_count"] == 0
+    assert res_e_m6.is_gate2_passed is False
+    assert verif_e_m6.is_valid is True, verif_e_m6.errors
+
+    m12_source = _make_200_records()
+    m12_caller = _make_200_records()
+    for rec in m12_source:
+        rec["horizon_code"] = "M12"
+        rec["predicted_revenue"] = rec["predicted_m12_revenue"]
+        rec.pop("predicted_m6_revenue", None)
+        rec.pop("predicted_m12_revenue", None)
+    for rec in m12_caller:
+        rec["horizon_code"] = "M12"
+        rec.pop("predicted_m12_revenue", None)
+        # Caller injects unverified predicted_m6_revenue absent from source
+    res_e_m12, _, verif_e_m12 = _run_and_verify(m12_caller, m12_source)
+    assert res_e_m12.calibration_summary["m12_matched_prediction_count"] == 198
+    assert res_e_m12.calibration_summary["m6_matched_prediction_count"] == 0
+    assert res_e_m12.is_gate2_passed is False
+    assert verif_e_m12.is_valid is True, verif_e_m12.errors
+
