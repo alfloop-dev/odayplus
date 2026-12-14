@@ -37,6 +37,7 @@ from product_ops.modeling.install_views import (
 from product_ops.modeling.release import (
     BoundedModelTrainingRelease,
     _model_card,
+    _regression_metrics,
     _temporal_split,
     _validate_regression_temporally,
     _validate_survival_temporally,
@@ -1708,9 +1709,26 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
     )
     prepared = prepare_model_rows(spec, loaded)
     training, holdout = _temporal_split(prepared, holdout_fraction=spec.holdout_fraction)
+    cutoff = min(row.temporal_value for row in holdout)
+    pre_cutoff_count = sum(1 for row in prepared if row.temporal_value < cutoff)
+    assert len(training) < pre_cutoff_count
+    assert all(row.deal_outcome.outcome_id != "outcome-0127" for row in training)
+    assert all(
+        row.label_maturity_time is not None and row.label_maturity_time <= cutoff
+        for row in training
+    )
+    assert all(
+        row.deal_outcome.settlement_date < cutoff.date()
+        for row in training
+        if row.deal_outcome is not None and row.deal_outcome.sold
+    )
 
     report = _validate_survival_temporally(spec, training, holdout)
     assert report.passed
+    assert (
+        report.evaluation_evidence["max_training_label_maturity_time"]
+        <= report.evaluation_evidence["training_label_maturity_cutoff"]
+    )
     assert report.metrics["observed_event_rate"] > 0.0
     assert report.metrics["p80_coverage"] is None
     assert (
@@ -1878,6 +1896,288 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
     serialized_ne_card = json.loads(json.dumps(ne_card.to_dict(), allow_nan=False))
     assert serialized_ne_card["calibration_summary"]["comparison"] == serialized_ne_report["comparison"]
     assert serialized_ne_card["segment_metrics"] == serialized_ne_report["segments"]
+
+
+def test_survival_maturity_excludes_post_cutoff_settlements_and_isolates_future_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = MODEL_SPECS["avm-liquidity"]
+    base_rows = _raw_liquidity_rows()
+    loaded = LoadedModelReadyRows(
+        rows=tuple(base_rows),
+        relation=spec.relation,
+        bounds=DataBounds(
+            datetime(2026, 1, 1, tzinfo=UTC),
+            datetime(2026, 7, 1, tzinfo=UTC),
+            1000,
+        ),
+        query_sha256="d" * 64,
+        as_of_time=datetime(2027, 1, 1, tzinfo=UTC),
+    )
+
+    # 1. prepare_model_rows rejects survival rows settling after as_of_time or sold without settlement_date.
+    immature_as_of_loaded = replace(
+        loaded,
+        as_of_time=datetime(2026, 3, 25, tzinfo=UTC),
+    )
+    with pytest.raises(ModelReadyDataError, match="not mature at training as_of_time"):
+        prepare_model_rows(spec, immature_as_of_loaded)
+
+    missing_settlement_rows = list(base_rows)
+    sold_index = next(i for i, row in enumerate(missing_settlement_rows) if row["sold"])
+    missing_settlement_rows[sold_index] = {
+        **missing_settlement_rows[sold_index],
+        "settlement_date": None,
+    }
+    with pytest.raises(ModelReadyDataError, match="settlement_date"):
+        prepare_model_rows(spec, replace(loaded, rows=tuple(missing_settlement_rows)))
+
+    # 2. Direct _validate_survival_temporally rejects an injected post-cutoff-settling row
+    # even if its cached label_maturity_time was reset to observation_date.
+    prepared = prepare_model_rows(spec, loaded)
+    training, holdout = _temporal_split(prepared, holdout_fraction=spec.holdout_fraction)
+    cutoff = min(row.temporal_value for row in holdout)
+    immature_row = next(
+        row
+        for row in prepared
+        if row.deal_outcome is not None and row.deal_outcome.outcome_id == "outcome-0127"
+    )
+    spoofed_immature_row = replace(
+        immature_row,
+        label_maturity_time=immature_row.temporal_value,
+        mapping={
+            **dict(immature_row.mapping),
+            "label_maturity_time": immature_row.temporal_value,
+        },
+    )
+    with pytest.raises(ModelReadyDataError, match="not mature by holdout cutoff"):
+        _validate_survival_temporally(spec, (*training, spoofed_immature_row), holdout)
+
+    # 3. Short survival window where all pre-cutoff rows mature after cutoff fails closed.
+    short_loaded = replace(loaded, rows=tuple(base_rows[:40]))
+    short_prepared = prepare_model_rows(spec, short_loaded)
+    with pytest.raises(ModelReadyDataError, match="immature row"):
+        _temporal_split(short_prepared, holdout_fraction=spec.holdout_fraction)
+
+    # 4. Mutating rows that settle/mature on or after cutoff leaves training & baseline unchanged.
+    captured_records: list[list[tuple[str | None, float, bool]]] = []
+
+    class CapturingSurvivalAdapter:
+        def __init__(self, *, model_version: str = "avm-liquidity-coxph-v1", **_kwargs: Any) -> None:
+            self.model_version = model_version
+            self._mean_duration = 0.0
+
+        def fit(self, records: Any) -> Any:
+            items = list(records)
+            captured_records.append(
+                [(item.valuation_id, item.duration_days, item.sold) for item in items]
+            )
+            self._mean_duration = sum(r.duration_days for r in items) / len(items)
+            return self
+
+        def predict(self, _features: dict[str, float]) -> Any:
+            return SimpleNamespace(expected_days=max(1.0, self._mean_duration - 2.0))
+
+    monkeypatch.setattr(
+        "product_ops.modeling.release.LifelinesLiquiditySurvivalAdapter",
+        CapturingSurvivalAdapter,
+    )
+
+    cutoff_date = cutoff.date()
+    mutated_rows: list[dict[str, Any]] = []
+    for row in base_rows:
+        obs_date = row["observation_date"]
+        dur_days = int(row["duration_days"])
+        if obs_date >= cutoff_date or (obs_date + timedelta(days=dur_days)) >= cutoff_date:
+            new_dur = float(dur_days + 50)
+            if row["sold"]:
+                mutated_rows.append(
+                    {
+                        **row,
+                        "duration_days": new_dur,
+                        "settlement_price": float(row["settlement_price"]) * 2.0,
+                        "settlement_date": obs_date + timedelta(days=int(new_dur)),
+                    }
+                )
+            elif obs_date < cutoff_date:
+                mutated_rows.append(
+                    {
+                        **row,
+                        "sold": True,
+                        "duration_days": new_dur,
+                        "settlement_price": 2_000_000.0,
+                        "settlement_date": obs_date + timedelta(days=int(new_dur)),
+                        "no_deal_reason_code": None,
+                    }
+                )
+            else:
+                mutated_rows.append(
+                    {
+                        **row,
+                        "duration_days": new_dur,
+                    }
+                )
+        else:
+            mutated_rows.append(row)
+
+    mutated_loaded = replace(loaded, rows=tuple(mutated_rows))
+    mutated_prepared = prepare_model_rows(spec, mutated_loaded)
+    m_training, m_holdout = _temporal_split(
+        mutated_prepared,
+        holdout_fraction=spec.holdout_fraction,
+    )
+
+    base_report = _validate_survival_temporally(spec, training, holdout)
+    mutated_report = _validate_survival_temporally(spec, m_training, m_holdout)
+
+    assert base_report.cutoff == mutated_report.cutoff
+    assert base_report.training_rows == mutated_report.training_rows
+    assert captured_records[0] == captured_records[1]
+    assert base_report.evaluation_evidence["baseline"]["prediction_sum"] == pytest.approx(
+        mutated_report.evaluation_evidence["baseline"]["prediction_sum"]
+    )
+    assert (
+        mutated_report.evaluation_evidence["actual_sum"]
+        > base_report.evaluation_evidence["actual_sum"]
+    )
+
+
+def test_regression_metrics_and_temporal_validation_preserve_tiny_positive_normalized_mae_semantics() -> None:
+    import numpy as np
+
+    tiny_labels = np.full(7, 1e-10, dtype=float)
+    zero_preds = np.zeros(7, dtype=float)
+    tiny_metrics, tiny_evidence = _regression_metrics(tiny_labels, zero_preds)
+    assert tiny_metrics["mae"] == pytest.approx(1e-10)
+    assert tiny_metrics["wape"] == pytest.approx(1.0)
+    assert tiny_metrics["normalized_mae"] == pytest.approx(0.1)
+    assert tiny_evidence["wape_available"] is True
+    assert tiny_evidence["wape_unavailable_reason"] is None
+
+    zero_labels = np.zeros(7, dtype=float)
+    zero_metrics, zero_evidence = _regression_metrics(zero_labels, zero_preds)
+    assert zero_metrics["mae"] == 0.0
+    assert zero_metrics["wape"] is None
+    assert zero_metrics["normalized_mae"] is None
+    assert zero_evidence["wape_available"] is False
+    assert zero_evidence["wape_unavailable_reason"] == "zero_actual_denominator"
+
+    spec = MODEL_SPECS["forecastops"]
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(200)))
+    training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
+
+    def _with_label(row: Any, value: float) -> Any:
+        return replace(
+            row,
+            mapping={
+                **dict(row.mapping),
+                "labels": {**dict(row.mapping["labels"]), spec.label_name: value},
+            },
+        )
+
+    class ConstantEstimator:
+        def __init__(self, prediction: float) -> None:
+            self._prediction = prediction
+
+        def predict(self, rows: list[dict[str, Any]]) -> tuple[float, ...]:
+            return tuple(self._prediction for _ in rows)
+
+        def predict_interval(
+            self,
+            rows: list[dict[str, Any]],
+        ) -> tuple[tuple[float, ...], tuple[float, ...]]:
+            return tuple(-1e-9 for _ in rows), tuple(1e-9 for _ in rows)
+
+    tiny_holdout = tuple(_with_label(row, 1e-10) for row in holdout)
+    pass_report = _validate_regression_temporally(
+        spec,
+        training,
+        tiny_holdout,
+        trainer=lambda **_kwargs: SimpleNamespace(
+            estimator=ConstantEstimator(0.0),
+            resolved_algorithm="lightgbm_quantile",
+        ),
+    )
+    assert pass_report.passed
+    assert pass_report.metrics["wape"] == pytest.approx(1.0)
+    assert pass_report.metrics["normalized_mae"] == pytest.approx(0.1)
+    assert pass_report.comparison["wape_comparable"] is True
+    for seg in pass_report.segments:
+        assert seg["metrics"]["wape"] == pytest.approx(1.0)
+        assert seg["metrics"]["normalized_mae"] == pytest.approx(0.1)
+        assert seg["comparison"]["wape_comparable"] is True
+
+    fail_report = _validate_regression_temporally(
+        spec,
+        training,
+        tiny_holdout,
+        trainer=lambda **_kwargs: SimpleNamespace(
+            estimator=ConstantEstimator(5e-10),
+            resolved_algorithm="lightgbm_quantile",
+        ),
+    )
+    assert not fail_report.passed
+    assert fail_report.metrics["wape"] == pytest.approx(4.0)
+    assert fail_report.metrics["normalized_mae"] == pytest.approx(0.4)
+    assert any("temporal normalized_mae 0.400000 exceeds 0.350000" in rule for rule in fail_report.failed_rules)
+
+    # Segment-level boundary: store-1 normal positive actuals, store-2 tiny positive actuals (1e-10)
+    mixed_tiny_holdout = tuple(
+        _with_label(row, 1e-10) if row.segment_value == "store-2" else row
+        for row in holdout
+    )
+
+    class SegmentBoundaryEstimator:
+        def __init__(self, store2_pred: float) -> None:
+            self._store2_pred = store2_pred
+
+        def predict(self, rows: list[dict[str, Any]]) -> tuple[float, ...]:
+            return tuple(
+                self._store2_pred
+                if row["store_id"] == "store-2"
+                else float(row["revenue_lag_1"]) + 35.0 * float(row["horizon_weeks"])
+                for row in rows
+            )
+
+        def predict_interval(
+            self,
+            rows: list[dict[str, Any]],
+        ) -> tuple[tuple[float, ...], tuple[float, ...]]:
+            point = self.predict(rows)
+            return tuple(v - 10.0 for v in point), tuple(v + 10.0 for v in point)
+
+    seg_pass_report = _validate_regression_temporally(
+        spec,
+        training,
+        mixed_tiny_holdout,
+        trainer=lambda **_kwargs: SimpleNamespace(
+            estimator=SegmentBoundaryEstimator(0.0),
+            resolved_algorithm="lightgbm_quantile",
+        ),
+    )
+    assert seg_pass_report.passed
+    by_seg_pass = {seg["segment_value"]: seg for seg in seg_pass_report.segments}
+    assert by_seg_pass["store-2"]["metrics"]["wape"] == pytest.approx(1.0)
+    assert by_seg_pass["store-2"]["metrics"]["normalized_mae"] == pytest.approx(0.1)
+    assert by_seg_pass["store-2"]["comparison"]["wape_comparable"] is True
+
+    seg_fail_report = _validate_regression_temporally(
+        spec,
+        training,
+        mixed_tiny_holdout,
+        trainer=lambda **_kwargs: SimpleNamespace(
+            estimator=SegmentBoundaryEstimator(5e-10),
+            resolved_algorithm="lightgbm_quantile",
+        ),
+    )
+    assert not seg_fail_report.passed
+    by_seg_fail = {seg["segment_value"]: seg for seg in seg_fail_report.segments}
+    assert by_seg_fail["store-2"]["metrics"]["wape"] == pytest.approx(4.0)
+    assert by_seg_fail["store-2"]["metrics"]["normalized_mae"] == pytest.approx(0.4)
+    assert any(
+        "store_id=store-2 normalized_mae 0.400000 exceeds 0.350000" in rule
+        for rule in seg_fail_report.failed_rules
+    )
 
 
 def test_non_forecast_sitescore_and_end_to_end_train_persist_traceable_evidence() -> None:

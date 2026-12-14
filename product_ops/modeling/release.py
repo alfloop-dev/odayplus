@@ -87,6 +87,7 @@ class PreparedRow:
     temporal_value: datetime
     segment_value: str
     deal_outcome: DealOutcome | None = None
+    label_maturity_time: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -888,16 +889,25 @@ def prepare_model_rows(
             continue
         feature_snapshot_time = _timestamp(raw["feature_snapshot_time"])
         prediction_origin_time = _timestamp(raw["prediction_origin_time"])
-        label_maturity_time = (
+        snapshot_maturity_time = (
             _timestamp(raw[spec.label_maturity_column])
             if spec.label_maturity_column
             else _label_maturity_time(temporal_value)
+        )
+        effective_maturity_time = (
+            _survival_label_maturity_time(
+                base_maturity_time=snapshot_maturity_time,
+                temporal_value=temporal_value,
+                deal_outcome=deal_outcome,
+            )
+            if deal_outcome is not None
+            else snapshot_maturity_time
         )
         if feature_snapshot_time >= prediction_origin_time:
             raise ModelReadyDataError(
                 f"{spec.key}: feature_snapshot_time must precede prediction_origin_time"
             )
-        if label_maturity_time > loaded.as_of_time:
+        if effective_maturity_time > loaded.as_of_time:
             raise ModelReadyDataError(f"{spec.key}: label is not mature at training as_of_time")
         labels: dict[str, Any] = {
             spec.label_name: deal_outcome.duration_days if deal_outcome else label
@@ -939,7 +949,9 @@ def prepare_model_rows(
             "exclusion_reason": "",
             "features": feature_values,
             "labels": labels,
-            "label_maturity_time": label_maturity_time,
+            # DatasetSnapshot PIT gate only allows post-snapshot maturity for horizon_weeks views;
+            # keep the view-declared maturity in mapping and enforce settlement maturity via PreparedRow.
+            "label_maturity_time": snapshot_maturity_time,
             "training_as_of_time": loaded.as_of_time,
         }
         prepared.append(
@@ -948,6 +960,7 @@ def prepare_model_rows(
                 temporal_value=temporal_value,
                 segment_value=segment_value,
                 deal_outcome=deal_outcome,
+                label_maturity_time=effective_maturity_time,
             )
         )
     if not prepared:
@@ -1205,9 +1218,64 @@ def _row_prediction_origin_time(row: PreparedRow) -> datetime:
     return _timestamp(value) if value is not None else row.temporal_value
 
 
+def _survival_label_maturity_time(
+    *,
+    base_maturity_time: datetime,
+    temporal_value: datetime,
+    deal_outcome: DealOutcome,
+) -> datetime:
+    """Return the earliest UTC timestamp when a canonical survival outcome is mature."""
+    if deal_outcome.sold and deal_outcome.settlement_date is None:
+        raise ModelReadyDataError(
+            "survival sold outcome requires canonical settlement_date for maturity validation"
+        )
+    candidates = [base_maturity_time]
+    duration_end = temporal_value + timedelta(days=float(deal_outcome.duration_days))
+    if temporal_value.time() == time.min and duration_end.time() == time.min:
+        candidates.append(_label_maturity_time(duration_end))
+    else:
+        candidates.append(duration_end)
+    if deal_outcome.settlement_date is not None:
+        try:
+            if isinstance(deal_outcome.settlement_date, datetime):
+                settlement_maturity = _timestamp(deal_outcome.settlement_date)
+            elif isinstance(deal_outcome.settlement_date, date):
+                settlement_maturity = _label_maturity_time(
+                    _timestamp(deal_outcome.settlement_date)
+                )
+            else:
+                raw_text = str(deal_outcome.settlement_date).strip()
+                parsed = _timestamp(raw_text)
+                settlement_maturity = (
+                    _label_maturity_time(parsed)
+                    if "T" not in raw_text
+                    and " " not in raw_text
+                    and parsed.time() == time.min
+                    else parsed
+                )
+        except (TypeError, ValueError) as exc:
+            raise ModelReadyDataError(
+                "survival row has invalid canonical settlement_date"
+            ) from exc
+        candidates.append(settlement_maturity)
+    return max(candidates)
+
+
 def _row_label_maturity_time(row: PreparedRow) -> datetime:
-    value = row.mapping.get("label_maturity_time")
-    return _timestamp(value) if value is not None else _label_maturity_time(row.temporal_value)
+    if row.label_maturity_time is not None:
+        maturity_time = _timestamp(row.label_maturity_time)
+    else:
+        value = row.mapping.get("label_maturity_time")
+        maturity_time = (
+            _timestamp(value) if value is not None else _label_maturity_time(row.temporal_value)
+        )
+    if row.deal_outcome is not None:
+        maturity_time = _survival_label_maturity_time(
+            base_maturity_time=maturity_time,
+            temporal_value=row.temporal_value,
+            deal_outcome=row.deal_outcome,
+        )
+    return maturity_time
 
 
 def _holdout_maturity_cutoff(holdout_rows: Sequence[PreparedRow]) -> datetime:
@@ -1617,6 +1685,10 @@ def _regression_metrics(
     wape_available = abs_actual_sum > 0.0
     wape = float(abs_error_sum / abs_actual_sum) if wape_available else None
     wape_unavailable_reason = None if wape_available else "zero_actual_denominator"
+    normalized_mae: float | None = None
+    if wape_available:
+        mean_abs_actual = float(np.mean(np.abs(labels_arr)))
+        normalized_mae = float(mae / max(mean_abs_actual, 1e-9))
 
     p80_coverage: float | None = None
     interval_available = False
@@ -1648,7 +1720,7 @@ def _regression_metrics(
     metrics: dict[str, float | None] = {
         "mae": mae,
         "wape": wape,
-        "normalized_mae": wape,
+        "normalized_mae": normalized_mae,
         "bias": bias,
         "rmse": rmse,
         "p80_coverage": p80_coverage,
