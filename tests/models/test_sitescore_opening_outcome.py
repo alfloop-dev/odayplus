@@ -4306,4 +4306,3 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     assert res_e_m12.calibration_summary["m6_matched_prediction_count"] == 0
     assert res_e_m12.is_gate2_passed is False
     assert verif_e_m12.is_valid is True, verif_e_m12.errors
-
