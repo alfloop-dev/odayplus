@@ -1253,8 +1253,6 @@ def apply_lease_admissibility_to_options(
                         if defer_site_lease is not None
                         else None,
                     )
-                    next_structural.update(structural_sites)
-                    next_admissible.update(admissible_sites)
                     expanded_by_index[orig_idx].append(
                         replace(
                             opt,

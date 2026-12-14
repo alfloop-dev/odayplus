@@ -30,6 +30,7 @@ from solver.netplan.optimizer import (
     _action_signature_for_actions,
     _candidate_from_selected,
     _candidate_rank_key,
+    _canonical_options_by_entity,
     _decimal_value,
     _decision_slot_count,
     _destination_site_option_groups,
@@ -412,7 +413,7 @@ def _selection_key_set(
     selected_set = set(selected_actions)
     return frozenset(
         (entity_id, index)
-        for entity_id, options in options_by_entity.items()
+        for entity_id, options in _canonical_options_by_entity(options_by_entity).items()
         for index, option in enumerate(options)
         if option in selected_set
     )
@@ -548,13 +549,14 @@ def _solve_ortools_cp_sat_for_action_count(
     excluded_selections: set[frozenset[tuple[str, int]]] | None = None,
 ) -> tuple[Any, list[ActionOption] | None]:
     model = cp_model.CpModel()
+    canonical_options = _canonical_options_by_entity(scenario.options_by_entity)
     variables = {
         (entity_id, index): model.new_bool_var(f"action_{entity_id}_{index}")
-        for entity_id, options in scenario.options_by_entity.items()
+        for entity_id, options in canonical_options.items()
         for index, _option in enumerate(options)
     }
-    entity_groups = _entity_period_groups(scenario.options_by_entity)
-    is_multiperiod = _is_multiperiod_domain(scenario.options_by_entity)
+    entity_groups = _entity_period_groups(canonical_options)
+    is_multiperiod = _is_multiperiod_domain(canonical_options)
     if constrain_count:
         model.add(sum(variables.values()) == fixed_action_count)
 
@@ -579,23 +581,30 @@ def _solve_ortools_cp_sat_for_action_count(
         ]
         if len(open_vars) > 1:
             model.add(sum(open_vars) <= 1)
-        if _is_candidate_entity_options(scenario.options_by_entity[entity_id]):
+        if _is_candidate_entity_options(canonical_options[entity_id]):
             for period_idx, (_period_key, members) in enumerate(period_groups):
+                prior_open_vars = [
+                    variables[(entity_id, idx)]
+                    for prev_idx in range(period_idx)
+                    for idx, opt in period_groups[prev_idx][1]
+                    if opt.action is NetworkAction.OPEN
+                ]
                 post_open_vars = [
                     variables[(entity_id, idx)]
                     for idx, opt in members
                     if _requires_prior_open_for_candidate(opt, is_multiperiod=is_multiperiod)
                 ]
                 if post_open_vars:
-                    prior_open_vars = [
-                        variables[(entity_id, idx)]
-                        for prev_idx in range(period_idx)
-                        for idx, opt in period_groups[prev_idx][1]
-                        if opt.action is NetworkAction.OPEN
-                    ]
                     model.add(sum(post_open_vars) <= sum(prior_open_vars))
+                defer_vars = [
+                    variables[(entity_id, idx)]
+                    for idx, opt in members
+                    if _is_candidate_defer_option(opt)
+                ]
+                if defer_vars and prior_open_vars:
+                    model.add(sum(defer_vars) + sum(prior_open_vars) <= 1)
         if scenario.constraints.lease_constraint_active:
-            entity_is_candidate = _is_candidate_entity_options(scenario.options_by_entity[entity_id])
+            entity_is_candidate = _is_candidate_entity_options(canonical_options[entity_id])
             site_ids = sorted(
                 (set() if entity_is_candidate else {entity_id})
                 | {
@@ -653,27 +662,25 @@ def _solve_ortools_cp_sat_for_action_count(
                         )
 
     if scenario.constraints.lease_constraint_active:
-        for entity_id, options in scenario.options_by_entity.items():
+        for entity_id, options in canonical_options.items():
             for index, option in enumerate(options):
                 if not _option_is_lease_admissible(option, scenario.constraints):
                     model.add(variables[(entity_id, index)] == 0)
-    for _site_id, members in _destination_site_option_groups(
-        scenario.options_by_entity
-    ).items():
+    for _site_id, members in _destination_site_option_groups(canonical_options).items():
         model.add(sum(variables[(entity_id, index)] for entity_id, index in members) <= 1)
 
     all_var_keys = list(variables)
-    for selection in excluded_selections or set():
+    for selection in sorted(excluded_selections or (), key=lambda sel: sorted(sel)):
         model.add(
-            sum(1 - variables[key] for key in selection)
+            sum(1 - variables[key] for key in sorted(selection))
             + sum(variables[key] for key in all_var_keys if key not in selection)
             >= 1
         )
-    for signature in excluded_signatures or set():
+    for signature in sorted(excluded_signatures or ()):
         matched_groups = [
             [
                 variables[(entity_id, index)]
-                for index, option in enumerate(scenario.options_by_entity[entity_id])
+                for index, option in enumerate(canonical_options[entity_id])
                 if option.action.value == action
                 and (
                     "@" not in key
@@ -682,7 +689,7 @@ def _solve_ortools_cp_sat_for_action_count(
             ]
             for key, action in signature
             for entity_id in (key.rsplit("@", 1)[0] if "@" in key else key,)
-            if entity_id in scenario.options_by_entity
+            if entity_id in canonical_options
         ]
         if len(matched_groups) == len(signature) and all(matched_groups):
             selected_variables = [var for group in matched_groups for var in group]
@@ -691,11 +698,14 @@ def _solve_ortools_cp_sat_for_action_count(
 
     for period_key, ceiling in (
         (None, scenario.constraints.max_budget),
-        *scenario.constraints.max_budget_by_period.items(),
+        *sorted(
+            scenario.constraints.max_budget_by_period.items(),
+            key=lambda item: _period_sort_key(item[0]),
+        ),
     ):
         members = [
             ((entity_id, index), _effective_budget_cost(option, scenario.constraints))
-            for entity_id, options in scenario.options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for index, option in enumerate(options)
             if period_key is None or _normalized_period_key(option.period_key) == period_key
         ]
@@ -712,7 +722,7 @@ def _solve_ortools_cp_sat_for_action_count(
     if scenario.constraints.min_expected_gross_margin is not None:
         members = [
             ((entity_id, index), float(option.expected_gross_margin))
-            for entity_id, options in scenario.options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for index, option in enumerate(options)
         ]
         *margins, integer_floor = _scaled_integer_values(
@@ -732,7 +742,7 @@ def _solve_ortools_cp_sat_for_action_count(
         model.add(
             sum(
                 variables[(entity_id, index)] * option.capacity_delta
-                for entity_id, options in scenario.options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for index, option in enumerate(options)
             )
             >= scenario.constraints.min_capacity_delta
@@ -741,7 +751,7 @@ def _solve_ortools_cp_sat_for_action_count(
         max_risk_dec = _decimal_value(scenario.constraints.max_average_risk)
         risk_members = [
             ((entity_id, index), _decimal_value(option.risk_score) - max_risk_dec)
-            for entity_id, options in scenario.options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for index, option in enumerate(options)
         ]
         *risk_costs, risk_ceiling = _scaled_integer_values_decimal(
@@ -754,21 +764,27 @@ def _solve_ortools_cp_sat_for_action_count(
             )
             <= risk_ceiling
         )
-    for action, minimum in scenario.constraints.min_action_counts.items():
+    for action, minimum in sorted(
+        scenario.constraints.min_action_counts.items(),
+        key=lambda item: item[0].value,
+    ):
         model.add(
             sum(
                 variables[(entity_id, index)]
-                for entity_id, options in scenario.options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for index, option in enumerate(options)
                 if option.action is action
             )
             >= minimum
         )
-    for action, maximum in scenario.constraints.max_action_counts.items():
+    for action, maximum in sorted(
+        scenario.constraints.max_action_counts.items(),
+        key=lambda item: item[0].value,
+    ):
         model.add(
             sum(
                 variables[(entity_id, index)]
-                for entity_id, options in scenario.options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for index, option in enumerate(options)
                 if option.action is action
             )
@@ -797,13 +813,16 @@ def _solve_ortools_cp_sat_for_action_count(
         ),
     ):
         if cap is not None:
-            _require_declared_resource(scenario.options_by_entity, attribute, label)
-        for period_key, ceiling in ((None, cap), *period_caps.items()):
+            _require_declared_resource(canonical_options, attribute, label)
+        for period_key, ceiling in (
+            (None, cap),
+            *sorted(period_caps.items(), key=lambda item: _period_sort_key(item[0])),
+        ):
             if ceiling is None:
                 continue
             members = [
                 ((entity_id, index), float(getattr(option, attribute)))
-                for entity_id, options in scenario.options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for index, option in enumerate(options)
                 if period_key is None or _normalized_period_key(option.period_key) == period_key
             ]
@@ -817,11 +836,11 @@ def _solve_ortools_cp_sat_for_action_count(
 
     if scenario.constraints.min_coverage_delta is not None:
         _require_declared_resource(
-            scenario.options_by_entity, "coverage_delta", "min_coverage_delta"
+            canonical_options, "coverage_delta", "min_coverage_delta"
         )
         members = [
             ((entity_id, index), float(option.coverage_delta))
-            for entity_id, options in scenario.options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for index, option in enumerate(options)
         ]
         *deltas, integer_floor = _scaled_integer_values(
@@ -836,10 +855,10 @@ def _solve_ortools_cp_sat_for_action_count(
         )
 
     if scenario.constraints.max_open_per_dilution_zone is not None:
-        _require_open_options_declare_zone(scenario.options_by_entity)
+        _require_open_options_declare_zone(canonical_options)
         zones = {
             option.dilution_zone_id
-            for options in scenario.options_by_entity.values()
+            for options in canonical_options.values()
             for option in options
             if option.action is NetworkAction.OPEN
         }
@@ -847,7 +866,7 @@ def _solve_ortools_cp_sat_for_action_count(
             model.add(
                 sum(
                     variables[(entity_id, index)]
-                    for entity_id, options in scenario.options_by_entity.items()
+                    for entity_id, options in canonical_options.items()
                     for index, option in enumerate(options)
                     if option.action is NetworkAction.OPEN
                     and option.dilution_zone_id == zone
@@ -860,7 +879,7 @@ def _solve_ortools_cp_sat_for_action_count(
             _decimal_value(option.expected_gross_margin) * fixed_action_count
             - _decimal_value(100_000.0) * _decimal_value(option.risk_score),
         )
-        for entity_id, options in scenario.options_by_entity.items()
+        for entity_id, options in canonical_options.items()
         for index, option in enumerate(options)
     ]
     obj_coeffs = _scaled_integer_values_decimal([value for _key, value in obj_members])
@@ -879,7 +898,7 @@ def _solve_ortools_cp_sat_for_action_count(
     selected = sorted(
         (
             option
-            for entity_id, options in scenario.options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for index, option in enumerate(options)
             if solver.value(variables[(entity_id, index)])
         ),
@@ -967,8 +986,18 @@ def _run_robust_contract(scenario: NetPlanScenario) -> Any:
             min_value_by_scenario=minimums,
             min_capacity_delta=scenario.constraints.min_capacity_delta,
             max_average_risk=scenario.constraints.max_average_risk,
-            min_action_counts=scenario.constraints.min_action_counts,
-            max_action_counts=scenario.constraints.max_action_counts,
+            min_action_counts=dict(
+                sorted(
+                    scenario.constraints.min_action_counts.items(),
+                    key=lambda item: item[0].value,
+                )
+            ),
+            max_action_counts=dict(
+                sorted(
+                    scenario.constraints.max_action_counts.items(),
+                    key=lambda item: item[0].value,
+                )
+            ),
         ),
         objective=RobustObjective.CVAR,
         downside_weight=0.5,

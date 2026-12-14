@@ -316,14 +316,8 @@ class TestMultiPeriodProductionCpSat:
                     gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
                 ),
                 self._mp_option(
-                    "site-b", NetworkAction.OPEN, "2027Q1",
-                    gm=360_000.0, cost=150_000.0, capacity_delta=1,
-                    construction_days=30.0, equipment_units=5.0, labour_headcount=6.0,
-                    dilution_zone_id="hz-1",
-                ),
-                self._mp_option(
                     "site-b", NetworkAction.KEEP, "2027Q1",
-                    gm=0.0, cost=0.0, risk=0.0, notes=("defer_candidate_site",),
+                    gm=180_000.0, cost=0.0, risk=0.1,
                 ),
             ),
         }
@@ -595,6 +589,23 @@ class TestMultiPeriodProductionCpSat:
             alternative_limit=None,
             expected_solver_version=NETPLAN_PRODUCTION_SOLVER_VERSION,
         ) == ()
+        for candidate_actions in (
+            res.selected_actions,
+            *(alt.actions for alt in res.alternatives),
+        ):
+            site_actions = sorted(
+                (a for a in candidate_actions if a.entity_id == "site-b"),
+                key=lambda a: a.period_key,
+            )
+            open_idx = next(
+                (i for i, a in enumerate(site_actions) if a.action is NetworkAction.OPEN),
+                None,
+            )
+            if open_idx is not None:
+                assert all(
+                    "defer_candidate_site" not in a.notes
+                    for a in site_actions[open_idx + 1 :]
+                )
         for alt in res.alternatives:
             store_actions = [a for a in alt.actions if a.entity_id == "store-a"]
             if any(a.action is NetworkAction.EXIT and a.period_key == "2026Q4" for a in store_actions):

@@ -447,6 +447,16 @@ def _is_multiperiod_domain(
     )
 
 
+def _canonical_options_by_entity(
+    options_by_entity: Mapping[str, Sequence[ActionOption]],
+) -> dict[str, tuple[ActionOption, ...]]:
+    """Return entity options in the canonical sorted-entity order used by problem_hash."""
+    return {
+        entity_id: tuple(options_by_entity[entity_id])
+        for entity_id in sorted(options_by_entity)
+    }
+
+
 def _entity_period_groups(
     options_by_entity: Mapping[str, Sequence[ActionOption]],
 ) -> dict[str, tuple[tuple[str, tuple[tuple[int, ActionOption], ...]], ...]]:
@@ -677,6 +687,8 @@ def _has_state_continuity_violation(
                     return True
                 active_site = dest_site
             elif is_candidate and _is_candidate_defer_option(action):
+                if opened:
+                    return True
                 continue
             elif action.action is NetworkAction.MOVE:
                 dest_site = _occupied_destination_site_id(action)
@@ -867,6 +879,8 @@ def _entity_trajectories(
                 return False, False, None
             return True, True, None
         if is_candidate and _is_candidate_defer_option(opt):
+            if opened:
+                return False, False, None
             return True, False, (opened, active_site)
         if opt.action is NetworkAction.MOVE:
             if lease_active:
@@ -1108,13 +1122,14 @@ def _solve_scip_for_action_count(
     solver.SetTimeLimit(10_000)
     solver.SetSolverSpecificParametersAsString("limits/gap = 0.0\n")
 
+    canonical_options = _canonical_options_by_entity(options_by_entity)
     x: dict[str, list[Any]] = {}
-    for entity_id, options in options_by_entity.items():
+    for entity_id, options in canonical_options.items():
         x[entity_id] = []
         for j, _option in enumerate(options):
             x[entity_id].append(solver.BoolVar(f"x_{entity_id}_{j}"))
 
-    entity_groups = _entity_period_groups(options_by_entity)
+    entity_groups = _entity_period_groups(canonical_options)
     N = fixed_action_count
     if constrain_count:
         solver.Add(
@@ -1149,7 +1164,7 @@ def _solve_scip_for_action_count(
             _decimal_value(rhs_value),
         )
 
-    is_multiperiod = _is_multiperiod_domain(options_by_entity)
+    is_multiperiod = _is_multiperiod_domain(canonical_options)
     # 1. Per-period selection with terminal EXIT state continuity.
     for entity_id, period_groups in entity_groups.items():
         for period_idx, (_period_key, members) in enumerate(period_groups):
@@ -1169,23 +1184,30 @@ def _solve_scip_for_action_count(
         ]
         if len(open_vars) > 1:
             solver.Add(sum(open_vars) <= 1)
-        if _is_candidate_entity_options(options_by_entity[entity_id]):
+        if _is_candidate_entity_options(canonical_options[entity_id]):
             for period_idx, (_period_key, members) in enumerate(period_groups):
+                prior_open_vars = [
+                    x[entity_id][j]
+                    for prev_idx in range(period_idx)
+                    for j, opt in period_groups[prev_idx][1]
+                    if opt.action is NetworkAction.OPEN
+                ]
                 post_open_vars = [
                     x[entity_id][j]
                     for j, opt in members
                     if _requires_prior_open_for_candidate(opt, is_multiperiod=is_multiperiod)
                 ]
                 if post_open_vars:
-                    prior_open_vars = [
-                        x[entity_id][j]
-                        for prev_idx in range(period_idx)
-                        for j, opt in period_groups[prev_idx][1]
-                        if opt.action is NetworkAction.OPEN
-                    ]
                     solver.Add(sum(post_open_vars) <= sum(prior_open_vars))
+                defer_vars = [
+                    x[entity_id][j]
+                    for j, opt in members
+                    if _is_candidate_defer_option(opt)
+                ]
+                if defer_vars and prior_open_vars:
+                    solver.Add(sum(defer_vars) + sum(prior_open_vars) <= 1)
         if constraints.lease_constraint_active:
-            entity_is_candidate = _is_candidate_entity_options(options_by_entity[entity_id])
+            entity_is_candidate = _is_candidate_entity_options(canonical_options[entity_id])
             site_ids = sorted(
                 (set() if entity_is_candidate else {entity_id})
                 | {
@@ -1245,11 +1267,14 @@ def _solve_scip_for_action_count(
     # 2. Budget & per-period budget constraints (exact scaled integer coefficients)
     for period_key, ceiling in (
         (None, constraints.max_budget),
-        *constraints.max_budget_by_period.items(),
+        *sorted(
+            constraints.max_budget_by_period.items(),
+            key=lambda item: _period_sort_key(item[0]),
+        ),
     ):
         members = [
             (x[entity_id][j], _effective_budget_cost(option, constraints))
-            for entity_id, options in options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for j, option in enumerate(options)
             if period_key is None or _normalized_period_key(option.period_key) == period_key
         ]
@@ -1264,20 +1289,20 @@ def _solve_scip_for_action_count(
 
     # 2b. Lease admissibility hard constraints (ODP-FR-NET-002 / D18)
     if constraints.lease_constraint_active:
-        for entity_id, options in options_by_entity.items():
+        for entity_id, options in canonical_options.items():
             for j, option in enumerate(options):
                 if not _option_is_lease_admissible(option, constraints):
                     solver.Add(x[entity_id][j] == 0)
 
     # 2c. Destination site single-occupancy mutual exclusion
-    for _site_id, members in _destination_site_option_groups(options_by_entity).items():
+    for _site_id, members in _destination_site_option_groups(canonical_options).items():
         solver.Add(sum(x[entity_id][j] for entity_id, j in members) <= 1)
 
     # 3. Min expected gross margin
     if constraints.min_expected_gross_margin is not None:
         members = [
             (x[entity_id][j], float(option.expected_gross_margin))
-            for entity_id, options in options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for j, option in enumerate(options)
         ]
         scaled = _scaled_terms(members, constraints.min_expected_gross_margin)
@@ -1293,7 +1318,7 @@ def _solve_scip_for_action_count(
     if constraints.min_capacity_delta is not None:
         cap_coeffs = [
             abs(int(option.capacity_delta))
-            for options in options_by_entity.values()
+            for options in canonical_options.values()
             for option in options
         ]
         if exact_int_limit is not None and (
@@ -1304,7 +1329,7 @@ def _solve_scip_for_action_count(
         solver.Add(
             sum(
                 x[entity_id][j] * option.capacity_delta
-                for entity_id, options in options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for j, option in enumerate(options)
             )
             >= constraints.min_capacity_delta
@@ -1315,7 +1340,7 @@ def _solve_scip_for_action_count(
         max_risk_dec = _decimal_value(constraints.max_average_risk)
         risk_members = [
             (x[entity_id][j], _decimal_value(option.risk_score) - max_risk_dec)
-            for entity_id, options in options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for j, option in enumerate(options)
         ]
         scaled_risk = _scaled_terms_decimal(risk_members, Decimal("0"))
@@ -1352,13 +1377,16 @@ def _solve_scip_for_action_count(
         ),
     ):
         if cap is not None:
-            _require_declared_resource(options_by_entity, attribute, label)
-        for period_key, ceiling in ((None, cap), *period_caps.items()):
+            _require_declared_resource(canonical_options, attribute, label)
+        for period_key, ceiling in (
+            (None, cap),
+            *sorted(period_caps.items(), key=lambda item: _period_sort_key(item[0])),
+        ):
             if ceiling is None:
                 continue
             members = [
                 (x[entity_id][j], float(getattr(option, attribute)))
-                for entity_id, options in options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for j, option in enumerate(options)
                 if period_key is None or _normalized_period_key(option.period_key) == period_key
             ]
@@ -1373,10 +1401,10 @@ def _solve_scip_for_action_count(
 
     # 7. Coverage floor
     if constraints.min_coverage_delta is not None:
-        _require_declared_resource(options_by_entity, "coverage_delta", "min_coverage_delta")
+        _require_declared_resource(canonical_options, "coverage_delta", "min_coverage_delta")
         members = [
             (x[entity_id][j], float(option.coverage_delta))
-            for entity_id, options in options_by_entity.items()
+            for entity_id, options in canonical_options.items()
             for j, option in enumerate(options)
         ]
         scaled = _scaled_terms(members, constraints.min_coverage_delta)
@@ -1390,10 +1418,10 @@ def _solve_scip_for_action_count(
 
     # 8. Dilution: cap openings per catchment.
     if constraints.max_open_per_dilution_zone is not None:
-        _require_open_options_declare_zone(options_by_entity)
+        _require_open_options_declare_zone(canonical_options)
         zones = {
             option.dilution_zone_id
-            for options in options_by_entity.values()
+            for options in canonical_options.values()
             for option in options
             if option.action is NetworkAction.OPEN
         }
@@ -1401,7 +1429,7 @@ def _solve_scip_for_action_count(
             solver.Add(
                 sum(
                     x[entity_id][j]
-                    for entity_id, options in options_by_entity.items()
+                    for entity_id, options in canonical_options.items()
                     for j, option in enumerate(options)
                     if option.action is NetworkAction.OPEN
                     and option.dilution_zone_id == zone
@@ -1410,22 +1438,28 @@ def _solve_scip_for_action_count(
             )
 
     # 9. Action count constraints
-    for action, minimum in constraints.min_action_counts.items():
+    for action, minimum in sorted(
+        constraints.min_action_counts.items(),
+        key=lambda item: item[0].value,
+    ):
         solver.Add(
             sum(
                 x[entity_id][j]
-                for entity_id, options in options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for j, option in enumerate(options)
                 if option.action == action
             )
             >= minimum
         )
 
-    for action, maximum in constraints.max_action_counts.items():
+    for action, maximum in sorted(
+        constraints.max_action_counts.items(),
+        key=lambda item: item[0].value,
+    ):
         solver.Add(
             sum(
                 x[entity_id][j]
-                for entity_id, options in options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for j, option in enumerate(options)
                 if option.action == action
             )
@@ -1436,7 +1470,7 @@ def _solve_scip_for_action_count(
     objective = solver.Objective()
     obj_vars: list[Any] = []
     obj_decs: list[Decimal] = []
-    for entity_id, options in options_by_entity.items():
+    for entity_id, options in canonical_options.items():
         for j, option in enumerate(options):
             coef_dec = (
                 _decimal_value(option.expected_gross_margin) * Decimal(N)
@@ -1469,7 +1503,7 @@ def _solve_scip_for_action_count(
         sorted(
             (
                 option
-                for entity_id, options in options_by_entity.items()
+                for entity_id, options in canonical_options.items()
                 for j, option in enumerate(options)
                 if x[entity_id][j].solution_value() > 0.5
             ),
@@ -1743,11 +1777,20 @@ def diagnose_infeasible(
                 continue
             if not admissible_by_entity[entity]:
                 lease_blocked_entities.append(entity)
-            elif is_multiperiod and not _entity_has_valid_trajectory(
-                admissible_by_entity[entity],
-                full_options=options,
-                constraints=constraints,
-                is_multiperiod=is_multiperiod,
+            elif (
+                is_multiperiod
+                and _entity_has_valid_trajectory(
+                    options,
+                    full_options=options,
+                    constraints=None,
+                    is_multiperiod=is_multiperiod,
+                )
+                and not _entity_has_valid_trajectory(
+                    admissible_by_entity[entity],
+                    full_options=options,
+                    constraints=constraints,
+                    is_multiperiod=is_multiperiod,
+                )
             ):
                 lease_blocked_entities.append(entity)
         lease_blocked = tuple(lease_blocked_entities)
@@ -2218,7 +2261,10 @@ def diagnose_infeasible(
                     )
                 )
 
-    for action, minimum in constraints.min_action_counts.items():
+    for action, minimum in sorted(
+        constraints.min_action_counts.items(),
+        key=lambda item: item[0].value,
+    ):
         available = (
             int(
                 _sum_trajectory_bound(
@@ -2248,7 +2294,10 @@ def diagnose_infeasible(
                 )
             )
 
-    for action, maximum in constraints.max_action_counts.items():
+    for action, maximum in sorted(
+        constraints.max_action_counts.items(),
+        key=lambda item: item[0].value,
+    ):
         forced = (
             int(
                 _sum_trajectory_bound(
@@ -2524,7 +2573,10 @@ def _binding_constraints(
     bindings: list[str] = []
     if _near(budget, constraints.max_budget):
         bindings.append("max_budget")
-    for period_key, period_cap in constraints.max_budget_by_period.items():
+    for period_key, period_cap in sorted(
+        constraints.max_budget_by_period.items(),
+        key=lambda item: _period_sort_key(item[0]),
+    ):
         period_budget = float(
             _decimal_sum(
                 [
@@ -2542,10 +2594,16 @@ def _binding_constraints(
         bindings.append("max_average_risk")
     if constraints.min_capacity_delta is not None and capacity == constraints.min_capacity_delta:
         bindings.append("min_capacity_delta")
-    for action, minimum in constraints.min_action_counts.items():
+    for action, minimum in sorted(
+        constraints.min_action_counts.items(),
+        key=lambda item: item[0].value,
+    ):
         if counts.get(action, 0) == minimum:
             bindings.append(f"min_action_counts.{action.value}")
-    for action, maximum in constraints.max_action_counts.items():
+    for action, maximum in sorted(
+        constraints.max_action_counts.items(),
+        key=lambda item: item[0].value,
+    ):
         if counts.get(action, 0) == maximum:
             bindings.append(f"max_action_counts.{action.value}")
     return tuple(bindings)
@@ -2560,12 +2618,13 @@ def compute_solver_problem_hash(
 ) -> str:
     if alternative_limit < 0:
         raise ValueError("alternative_limit must be non-negative")
-    _validate_option_domain(options_by_entity)
+    canonical = _canonical_options_by_entity(options_by_entity)
+    _validate_option_domain(canonical)
     payload = {
-        "entities": sorted(options_by_entity.keys()),
+        "entities": list(canonical.keys()),
         "options": {
             k: [opt.to_dict() for opt in options]
-            for k, options in sorted(options_by_entity.items())
+            for k, options in canonical.items()
         },
         "constraints": constraints.to_dict(),
         "risk_penalty": float(risk_penalty),
@@ -3456,10 +3515,8 @@ def _entity_trajectory_dp_bound(
                         continue
                     _update(next_states, ("exited", None), prev_val + val)
             elif is_candidate and _is_candidate_defer_option(opt):
-                for (phase, active_site), prev_val in states.items():
-                    if phase == "exited":
-                        continue
-                    _update(next_states, (phase, active_site), prev_val + val)
+                if ("unopened", None) in states:
+                    _update(next_states, ("unopened", None), states[("unopened", None)] + val)
             elif opt.action is NetworkAction.MOVE:
                 for (phase, active_site), prev_val in states.items():
                     if phase == "exited" or (requires_open and phase != "opened"):

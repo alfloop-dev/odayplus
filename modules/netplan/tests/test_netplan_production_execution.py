@@ -3014,3 +3014,488 @@ def test_huge_integer_constraint_inputs_raise_value_error_not_overflow() -> None
         NetPlanConstraints.from_mapping(
             {"max_budget": 100.0, "max_construction_days_by_period": {"2026Q4": 10**400}}
         )
+
+
+def test_multiperiod_canonical_order_replays_identical_primary_and_alternatives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+
+    def _store_rows(store_id: str) -> list[dict[str, object]]:
+        return [
+            {
+                "store_id": store_id,
+                "period_key": "2026Q4",
+                "baseline_gross_margin": 100.0,
+                "improve_gross_margin_uplift": 50.0,
+                "improve_cost": 1.0,
+                "keep_risk": 0.0,
+                "improve_risk": 0.0,
+                "source_snapshot_ids": [f"sim-{store_id}-2026Q4"],
+            },
+            {
+                "store_id": store_id,
+                "period_key": "2027Q1",
+                "baseline_gross_margin": 100.0,
+                "improve_gross_margin_uplift": 0.0,
+                "improve_cost": 1.0,
+                "keep_risk": 0.0,
+                "improve_risk": 0.0,
+                "source_snapshot_ids": [f"sim-{store_id}-2027Q1"],
+            },
+        ]
+
+    a_q4, a_q1 = _store_rows("A")
+    b_q4, b_q1 = _store_rows("B")
+    orderings = (
+        [a_q4, a_q1, b_q4, b_q1],
+        [b_q4, b_q1, a_q4, a_q1],
+        [b_q4, a_q4, b_q1, a_q1],
+    )
+    constraints = NetPlanConstraints(
+        max_budget=1.0,
+        enforce_multiperiod_sequencing=True,
+    )
+    solves = []
+    for existing_stores in orderings:
+        repo = InMemoryNetPlanRepository()
+        service = NetPlanService(repository=repo)
+        scenario = service.create_scenario(
+            tenant_id="tenant-replay",
+            scenario_name="canonical-order-replay",
+            planning_horizon="2026-10-01..2027-03-31",
+            constraints=constraints,
+            existing_stores=existing_stores,
+            correlation_id="corr-replay",
+        )
+        solve = service.solve(scenario.scenario_id, alternative_limit=2)
+        assert solve.result.solver_status == "optimal"
+        assert solve.result.objective_value == 450.0
+        assert len(solve.result.alternatives) == 2
+        assert (
+            validate_network_plan_solve_result(
+                options_by_entity=scenario.options_by_entity,
+                constraints=constraints,
+                solve_result=solve.result,
+                alternative_limit=None,
+                expected_solver_version=solve.result.solver_version,
+            )
+            == ()
+        )
+        solves.append(solve)
+
+    baseline = solves[0]
+    for other in solves[1:]:
+        assert other.problem_hash == baseline.problem_hash
+        assert other.result.selected_actions == baseline.result.selected_actions
+        assert other.result.alternatives == baseline.result.alternatives
+        assert other.result.to_dict() == baseline.result.to_dict()
+
+    # Reversed dict insertion orders in constraints must also replay identically.
+    constraints_fwd = NetPlanConstraints(
+        max_budget=1.0,
+        enforce_multiperiod_sequencing=True,
+        max_budget_by_period={"2026Q4": 1.0, "2027Q1": 1.0},
+        min_action_counts={NetworkAction.IMPROVE: 1, NetworkAction.KEEP: 2},
+        max_action_counts={NetworkAction.EXIT: 0, NetworkAction.IMPROVE: 2},
+    )
+    constraints_rev = NetPlanConstraints(
+        max_budget=1.0,
+        enforce_multiperiod_sequencing=True,
+        max_budget_by_period={"2027Q1": 1.0, "2026Q4": 1.0},
+        min_action_counts={NetworkAction.KEEP: 2, NetworkAction.IMPROVE: 1},
+        max_action_counts={NetworkAction.IMPROVE: 2, NetworkAction.EXIT: 0},
+    )
+    dict_solves = []
+    for c_order, store_order in (
+        (constraints_fwd, [a_q4, a_q1, b_q4, b_q1]),
+        (constraints_rev, [b_q4, b_q1, a_q4, a_q1]),
+    ):
+        repo = InMemoryNetPlanRepository()
+        service = NetPlanService(repository=repo)
+        scenario = service.create_scenario(
+            tenant_id="tenant-replay-dicts",
+            scenario_name="canonical-dict-order",
+            planning_horizon="2026-10-01..2027-03-31",
+            constraints=c_order,
+            existing_stores=store_order,
+            correlation_id="corr-replay-dicts",
+        )
+        solve = service.solve(scenario.scenario_id, alternative_limit=2)
+        assert (
+            validate_network_plan_solve_result(
+                options_by_entity=scenario.options_by_entity,
+                constraints=c_order,
+                solve_result=solve.result,
+                alternative_limit=None,
+                expected_solver_version=solve.result.solver_version,
+            )
+            == ()
+        )
+        dict_solves.append(solve)
+
+    assert dict_solves[0].problem_hash == dict_solves[1].problem_hash
+    assert dict_solves[0].result.to_dict() == dict_solves[1].result.to_dict()
+
+
+def test_candidate_cannot_defer_after_open_and_requires_operating_store_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    dataset = load_lease_dataset(
+        Path(__file__).resolve().parents[3]
+        / "docs/evidence/human-decisions/"
+        / "ODP-NET002-LEASE-IMPLEMENTATION-001/pilot_simulated_leases.json"
+    )
+    site_id = "CND-TXG-CENTRAL-02"
+    pilot_terms = dataset.candidates_by_id[site_id]
+    valid_store_lease = replace(
+        dataset.stores_by_id["STR-KHH-002"],
+        store_id=site_id,
+        lease_expiry_date=date(2028, 12, 31),
+        alteration_permitted=True,
+        landlord_consent_status=LandlordConsentStatus.APPROVED,
+    )
+
+    def _run_service(
+        *,
+        existing_stores: list[dict[str, object]],
+        candidate_sites: list[dict[str, object]],
+        constraints: NetPlanConstraints,
+        store_leases: dict[str, object],
+        candidate_leases: dict[str, object],
+        planning_horizon: str = "2026-10-01..2027-03-31",
+    ):
+        repo = InMemoryNetPlanRepository()
+        service = NetPlanService(repository=repo)
+        scenario = service.create_scenario(
+            tenant_id="tenant-post-open",
+            scenario_name="post-open-defer-guard",
+            planning_horizon=planning_horizon,
+            constraints=constraints,
+            existing_stores=existing_stores,
+            candidate_sites=candidate_sites,
+            store_leases=store_leases,
+            candidate_leases=candidate_leases,
+            correlation_id="corr-post-open",
+        )
+        solve = service.solve(scenario.scenario_id, alternative_limit=2)
+        exec_res = production.NetPlanProductionExecutor().execute(
+            scenario, alternative_limit=2
+        ).result
+        assert solve.result.to_dict() == exec_res.to_dict()
+        assert (
+            validate_network_plan_solve_result(
+                options_by_entity=scenario.options_by_entity,
+                constraints=constraints,
+                solve_result=solve.result,
+                alternative_limit=None,
+                expected_solver_version=solve.result.solver_version,
+            )
+            == ()
+        )
+        mip_res = planning.solve_network_plan(
+            options_by_entity=scenario.options_by_entity,
+            constraints=constraints,
+            alternative_limit=2,
+        )
+        return scenario, solve, mip_res
+
+    # Case A: Exact review #6 counterexample -- candidate_sites in Q4 + Q1 with
+    # Q1 signing deadline expired and store_leases={}. Post-OPEN defer must be
+    # forbidden, making OPEN in Q4 unable to continue into Q1 -> INFEASIBLE.
+    constraints_a = NetPlanConstraints(
+        max_budget=10.0,
+        max_average_risk=0.5,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+        min_action_counts={NetworkAction.OPEN: 1},
+    )
+    cand_q4_q1 = [
+        {
+            "candidate_site_id": site_id,
+            "period_key": period_key,
+            "expected_gross_margin": 100_000.0,
+            "open_cost": 10.0,
+            "risk_score": 0.8,
+            "source_snapshot_ids": [f"sim-{period_key}"],
+        }
+        for period_key in ("2026Q4", "2027Q1")
+    ]
+    _scn_a, solve_a, mip_a = _run_service(
+        existing_stores=[],
+        candidate_sites=cand_q4_q1,
+        constraints=constraints_a,
+        store_leases={},
+        candidate_leases={site_id: pilot_terms},
+    )
+    assert solve_a.result.infeasible is True
+    assert mip_a.infeasible is True
+    assert any(
+        d.violated_constraint == "min_action_counts.OPEN"
+        for d in solve_a.result.diagnostics
+    )
+
+    # Case B: Post-OPEN operating actions supplied for Q1, but store_leases={}
+    # must fail closed with DIAG_LEASE_INADMISSIBLE.
+    cand_q4_only = [
+        {
+            "candidate_site_id": site_id,
+            "period_key": "2026Q4",
+            "expected_gross_margin": 100_000.0,
+            "open_cost": 10.0,
+            "risk_score": 0.8,
+            "source_snapshot_ids": ["sim-2026Q4"],
+        }
+    ]
+    store_q1_high_risk = [
+        {
+            "store_id": site_id,
+            "period_key": "2027Q1",
+            "baseline_gross_margin": 100_000.0,
+            "keep_risk": 0.8,
+            "improve_risk": 0.8,
+            "move_risk": 0.8,
+            "exit_risk": 0.8,
+            "source_snapshot_ids": ["sim-2027Q1"],
+        }
+    ]
+    _scn_b, solve_b, mip_b = _run_service(
+        existing_stores=store_q1_high_risk,
+        candidate_sites=cand_q4_only,
+        constraints=constraints_a,
+        store_leases={},
+        candidate_leases={site_id: pilot_terms},
+    )
+    assert solve_b.result.infeasible is True
+    assert mip_b.infeasible is True
+    assert any(
+        d.violated_constraint == "DIAG_LEASE_INADMISSIBLE"
+        for d in solve_b.result.diagnostics
+    )
+
+    # Case C1: Valid store_leases supplied, high operating risk (0.8) exceeds
+    # max_average_risk=0.5 -> INFEASIBLE (no defer risk dilution).
+    _scn_c1, solve_c1, mip_c1 = _run_service(
+        existing_stores=store_q1_high_risk,
+        candidate_sites=cand_q4_only,
+        constraints=constraints_a,
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: pilot_terms},
+    )
+    assert solve_c1.result.infeasible is True
+    assert mip_c1.infeasible is True
+    assert any(
+        d.violated_constraint == "max_average_risk"
+        for d in solve_c1.result.diagnostics
+    )
+
+    # Case C2: Valid store_leases with low operating risk -> OPTIMAL, Q1 uses
+    # real operating action with store lease provenance (never defer_candidate_site).
+    store_q1_low_risk = [
+        {
+            "store_id": site_id,
+            "period_key": "2027Q1",
+            "baseline_gross_margin": 100_000.0,
+            "improve_gross_margin_uplift": 10_000.0,
+            "improve_cost": 0.0,
+            "keep_risk": 0.2,
+            "improve_risk": 0.25,
+            "exit_risk": 0.1,
+            "source_snapshot_ids": ["sim-2027Q1"],
+        }
+    ]
+    constraints_c2 = NetPlanConstraints(
+        max_budget=10.0,
+        max_average_risk=0.55,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+        min_action_counts={NetworkAction.OPEN: 1},
+    )
+    _scn_c2, solve_c2, mip_c2 = _run_service(
+        existing_stores=store_q1_low_risk,
+        candidate_sites=cand_q4_only,
+        constraints=constraints_c2,
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: pilot_terms},
+    )
+    assert solve_c2.result.solver_status == "optimal"
+    assert mip_c2.solver_status == "optimal"
+    assert solve_c2.result.selected_actions == mip_c2.selected_actions
+    assert [(a.period_key, a.action) for a in solve_c2.result.selected_actions] == [
+        ("2026Q4", NetworkAction.OPEN),
+        ("2027Q1", NetworkAction.IMPROVE),
+    ]
+    q1_selected = solve_c2.result.selected_actions[1]
+    assert "defer_candidate_site" not in q1_selected.notes
+    assert q1_selected.lease_admissibility is not None
+    assert q1_selected.lease_admissibility.entity_id == site_id
+    assert (
+        q1_selected.lease_admissibility.evidence_snapshot_id
+        == valid_store_lease.source_snapshot_id
+    )
+    for alt in solve_c2.result.alternatives:
+        assert all("defer_candidate_site" not in a.notes for a in alt.actions)
+
+    # Case D: Defer-then-OPEN is preserved when candidate is admissible in both
+    # Q4 and Q1, while Q4 OPEN -> Q1 defer is blocked despite higher Q4 GM.
+    both_periods_admissible = replace(pilot_terms, signing_deadline=date(2027, 2, 15))
+    constraints_d = NetPlanConstraints(
+        max_budget=10.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+    )
+    cand_q4_higher = [
+        {
+            "candidate_site_id": site_id,
+            "period_key": "2026Q4",
+            "expected_gross_margin": 200_000.0,
+            "open_cost": 5.0,
+            "risk_score": 0.1,
+            "source_snapshot_ids": ["sim-2026Q4"],
+        },
+        {
+            "candidate_site_id": site_id,
+            "period_key": "2027Q1",
+            "expected_gross_margin": 100_000.0,
+            "open_cost": 5.0,
+            "risk_score": 0.1,
+            "source_snapshot_ids": ["sim-2027Q1"],
+        },
+    ]
+    _scn_d, solve_d, mip_d = _run_service(
+        existing_stores=[],
+        candidate_sites=cand_q4_higher,
+        constraints=constraints_d,
+        store_leases={},
+        candidate_leases={site_id: both_periods_admissible},
+    )
+    assert solve_d.result.solver_status == "optimal"
+    assert [(a.period_key, a.action) for a in solve_d.result.selected_actions] == [
+        ("2026Q4", NetworkAction.KEEP),
+        ("2027Q1", NetworkAction.OPEN),
+    ]
+    assert "defer_candidate_site" in solve_d.result.selected_actions[0].notes
+    assert len(solve_d.result.alternatives) == 1
+    assert [
+        (a.period_key, a.action, "defer_candidate_site" in a.notes)
+        for a in solve_d.result.alternatives[0].actions
+    ] == [
+        ("2026Q4", NetworkAction.KEEP, True),
+        ("2027Q1", NetworkAction.KEEP, True),
+    ]
+    assert solve_d.result.selected_actions == mip_d.selected_actions
+    assert solve_d.result.alternatives == mip_d.alternatives
+
+    # Case E: Independent validator rejects a forged Q4 OPEN -> Q1 defer result.
+    forged_q4_open = next(
+        o
+        for o in _scn_d.options_by_entity[site_id]
+        if o.period_key == "2026Q4" and o.action is NetworkAction.OPEN
+    )
+    forged_q1_defer = next(
+        o
+        for o in _scn_d.options_by_entity[site_id]
+        if o.period_key == "2027Q1" and "defer_candidate_site" in o.notes
+    )
+    forged_candidate = optimizer._candidate_from_selected(
+        (forged_q4_open, forged_q1_defer),
+        constraints_d,
+        100_000.0,
+    )
+    forged_result = replace(
+        solve_d.result,
+        objective_value=forged_candidate.objective_value,
+        selected_actions=forged_candidate.actions,
+        expected_gross_margin=forged_candidate.expected_gross_margin,
+        budget_usage=forged_candidate.budget_usage,
+        average_risk=forged_candidate.average_risk,
+        capacity_delta=forged_candidate.capacity_delta,
+        action_counts=forged_candidate.action_counts,
+        binding_constraints=forged_candidate.binding_constraints,
+        alternatives=(),
+    )
+    forged_violations = validate_network_plan_solve_result(
+        options_by_entity=_scn_d.options_by_entity,
+        constraints=constraints_d,
+        solve_result=forged_result,
+        alternative_limit=None,
+        expected_solver_version=forged_result.solver_version,
+    )
+    assert "selected_actions_continuity_violation" in forged_violations
+
+    # Case F: 3-period mixed lifecycle (Q4 candidate -> Q1 candidate -> Q2 existing).
+    # Q4 OPEN -> Q1 defer -> Q2 KEEP must not bypass Q1 admissibility or be chosen.
+    store_q2 = [
+        {
+            "store_id": site_id,
+            "period_key": "2027Q2",
+            "baseline_gross_margin": 100_000.0,
+            "improve_cost": 5.0,
+            "move_cost": 5.0,
+            "keep_risk": 0.1,
+            "improve_risk": 0.2,
+            "move_risk": 0.2,
+            "exit_risk": 0.2,
+            "source_snapshot_ids": ["sim-2027Q2"],
+        }
+    ]
+    constraints_f = NetPlanConstraints(
+        max_budget=10.0,
+        enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+        min_action_counts={NetworkAction.OPEN: 1},
+    )
+    scn_f_blocked, solve_f_blocked, mip_f_blocked = _run_service(
+        existing_stores=store_q2,
+        candidate_sites=cand_q4_higher,
+        constraints=constraints_f,
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: pilot_terms},
+        planning_horizon="2026-10-01..2027-06-30",
+    )
+    assert solve_f_blocked.result.infeasible is True
+    assert mip_f_blocked.infeasible is True
+    # Confirm apply_lease_admissibility_to_options does not propagate Q4 OPEN across Q1 defer into Q2.
+    q4_open_opt = next(
+        o
+        for o in scn_f_blocked.options_by_entity[site_id]
+        if o.period_key == "2026Q4" and o.action is NetworkAction.OPEN
+    )
+    q1_defer_opt = next(
+        o
+        for o in scn_f_blocked.options_by_entity[site_id]
+        if o.period_key == "2027Q1" and "defer_candidate_site" in o.notes
+    )
+    q2_keep_opt = next(
+        o
+        for o in scn_f_blocked.options_by_entity[site_id]
+        if o.period_key == "2027Q2" and o.action is NetworkAction.KEEP
+    )
+    propagated_check = apply_lease_admissibility_to_options(
+        {site_id: (q4_open_opt, q1_defer_opt, q2_keep_opt)},
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: pilot_terms},
+        planning_horizon="2026-10-01..2027-06-30",
+    )
+    q2_keep_blocked = propagated_check[site_id][2]
+    assert q2_keep_blocked.lease_admissibility is not None
+    assert q2_keep_blocked.lease_admissibility.status is LeaseAdmissibilityStatus.UNMEASURED
+
+    _scn_f_ok, solve_f_ok, mip_f_ok = _run_service(
+        existing_stores=store_q2,
+        candidate_sites=cand_q4_higher,
+        constraints=constraints_f,
+        store_leases={site_id: valid_store_lease},
+        candidate_leases={site_id: both_periods_admissible},
+        planning_horizon="2026-10-01..2027-06-30",
+    )
+    assert solve_f_ok.result.solver_status == "optimal"
+    assert solve_f_ok.result.selected_actions == mip_f_ok.selected_actions
+    assert [(a.period_key, a.action) for a in solve_f_ok.result.selected_actions] == [
+        ("2026Q4", NetworkAction.KEEP),
+        ("2027Q1", NetworkAction.OPEN),
+        ("2027Q2", NetworkAction.KEEP),
+    ]
+    assert "defer_candidate_site" in solve_f_ok.result.selected_actions[0].notes
+    assert "defer_candidate_site" not in solve_f_ok.result.selected_actions[2].notes
