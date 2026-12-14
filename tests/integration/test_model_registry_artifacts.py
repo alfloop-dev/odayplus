@@ -43,6 +43,11 @@ from modules.learninghub import (
     ReleaseType,
     run_learninghub_release,
 )
+from modules.learninghub.infrastructure.mlflow_adapter import (
+    MlflowAliasSynchronizationError,
+    release_governance_values,
+)
+from product_ops.modeling.contracts import MODEL_SPECS
 from shared.governance import default_model_performance_drift_policy
 from shared.infrastructure.persistence import (
     DurableArtifactStore,
@@ -480,3 +485,306 @@ def test_registry_evidence_manifest_is_audit_complete(db_path) -> None:
     assert entry["artifacts"][0]["content_digest"] == compute_content_digest(
         _artifact_bytes("1.0.0")
     )
+
+
+def _prepare_spec_candidate(
+    service: LearningHubService,
+    artifact_store: DurableArtifactStore,
+    *,
+    model_key: str,
+    version: str,
+    dataset_snapshot_id: str,
+) -> tuple[ModelVersion, object]:
+    spec = MODEL_SPECS[model_key]
+    rows = [
+        {
+            "view_name": spec.relation,
+            "view_version": spec.expected_view_version,
+            "entity_id": f"{model_key}-store-{idx:03d}",
+            "feature_snapshot_time": SNAPSHOT_TIME.isoformat(),
+            "prediction_origin_time": PREDICTION_TIME.isoformat(),
+            "source_snapshot_ids": [dataset_snapshot_id],
+            "data_quality_score": 0.99,
+            "confidence": 0.96,
+            "labels": {spec.label_column: 250_000 + idx * 15_000},
+            "label_maturity_time": SNAPSHOT_TIME.isoformat(),
+            "features": {"event_time": SNAPSHOT_TIME.isoformat(), "prior_90d_cell_store_count": 3},
+        }
+        for idx in (1, 2)
+    ]
+    snapshot = service.register_dataset_snapshot(rows, dataset_snapshot_id=dataset_snapshot_id)
+    policy = default_model_performance_drift_policy()
+    metrics = {"normalized_mae": 0.14, "p80_coverage": 0.80}
+    baseline_metrics = {"normalized_mae": 0.22, "p80_coverage": 0.72}
+    thresholds = (
+        MetricThreshold("normalized_mae", max_value=spec.max_normalized_mae),
+        MetricThreshold("p80_coverage", min_value=spec.min_p80_coverage),
+    )
+    validation = service.validate_candidate(
+        model_name=spec.model_name,
+        model_version=version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics=metrics,
+        baseline_metrics=baseline_metrics,
+        thresholds=thresholds,
+        segment_metrics=(
+            SegmentMetric(
+                segment_name=spec.segment_column,
+                segment_value="standard",
+                metrics={"normalized_mae": 0.14},
+                record_count=spec.minimum_segment_rows,
+            ),
+        ),
+        calibration_summary={"p80_coverage": 0.80},
+        decision_policy=policy,
+    )
+    assert validation.passed
+    service.evaluate_backtest(
+        model_name=spec.model_name,
+        model_version=version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="sha-sitescore-seed-001",
+        metrics=metrics,
+        baseline_metrics=baseline_metrics,
+        thresholds=thresholds,
+        decision_policy=policy,
+        calibration_summary={"p80_coverage": 0.80},
+    )
+    payload = f"{spec.model_name}::{version}::{dataset_snapshot_id}".encode()
+    record = artifact_store.put_artifact(
+        model_name=spec.model_name,
+        version=version,
+        kind=ArtifactKind.MODEL,
+        data=payload,
+        content_type="application/octet-stream",
+        metadata={"dataset_snapshot_id": snapshot.dataset_snapshot_id},
+    )
+    card = ModelCard(
+        model_name=spec.model_name,
+        model_version=version,
+        owner="ml-platform",
+        risk_level=ModelRiskLevel.R4,
+        intended_use=spec.intended_use,
+        not_intended_use=spec.not_intended_use,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        validation_run_id=validation.validation_run_id,
+        feature_set_id=spec.feature_set_id,
+        label_set_id=spec.label_set_id,
+        training_period="2025-12-20/2026-07-15",
+        validation_period="2026-07-16/2026-10-14",
+        algorithm=spec.algorithm,
+        baseline="temporal_training_mean",
+        metrics_summary=metrics,
+        segment_metrics=({"segment_name": spec.segment_column, "segment_value": "standard", "normalized_mae": 0.14},),
+        calibration_summary={"p80_coverage": 0.80},
+        explainability_method="model-native-feature-attribution",
+        limitations=("SIMULATED 360-store local verification only",),
+        known_biases=("small sample simulated cohort",),
+        rollback_conditions=("normalized_mae exceeds threshold",),
+        approvals=(ModelCardApproval(approver="reviewer-a", role="model-review-board"),),
+    )
+    mv = ModelVersion(
+        model_name=spec.model_name,
+        version=version,
+        artifact_uri=record.uri,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        feature_schema_version=spec.feature_schema_version,
+        label_version=spec.label_version,
+        metrics=metrics,
+        run_id=f"sim-run-{model_key}-{version}",
+        git_sha="sha-sitescore-seed-001",
+        monitoring_config={"artifact_sha256": record.content_digest},
+    )
+    registered = service.register_model_version(
+        model_version=mv,
+        model_card=card,
+        validation_run=validation,
+    )
+    return registered, record
+
+
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
+    db_path: str,
+    model_key: str,
+) -> None:
+    spec = MODEL_SPECS[model_key]
+    version = "sim-202612-v1"
+    snapshot_id = "sim-sitescore-360-snapshot-v1"
+
+    engine1, service1, artifacts1 = _build_durable(db_path)
+    try:
+        registered, record = _prepare_spec_candidate(
+            service1,
+            artifacts1,
+            model_key=model_key,
+            version=version,
+            dataset_snapshot_id=snapshot_id,
+        )
+        assert registered.stage is ModelStage.DEV
+        assert not registered.aliases
+    finally:
+        engine1.close()
+
+    # Simulated restart: reopen durable SQLite + local MLflow SQLite backend.
+    engine2, service2, artifacts2 = _build_durable(db_path)
+    try:
+        repo = service2.repository
+        registry = service2.registry
+        assert isinstance(registry, MlflowRegistryAdapter)
+
+        durable = repo.get_model_version(spec.model_name, version)
+        match = registry._find_model_version(spec.model_name, version)
+        card = repo.get_model_card(spec.model_name, version)
+        assert durable is not None and match is not None and card is not None
+
+        validation = repo.get_validation_run(card.validation_run_id)
+        assert validation is not None and validation.passed
+        assert (
+            validation.model_name,
+            validation.model_version,
+            validation.dataset_snapshot_id,
+        ) == (spec.model_name, version, snapshot_id)
+
+        raw = registry._require_client().get_model_version(spec.model_name, str(match.version))
+        remote = registry._to_domain(raw)
+        assert durable.stage == remote.stage == ModelStage.DEV
+        assert raw.status == "READY"
+        assert raw.current_stage == "None"
+        assert not raw.aliases and not durable.aliases
+        for field in (
+            "model_id",
+            "artifact_uri",
+            "dataset_snapshot_id",
+            "feature_schema_version",
+            "label_version",
+            "metrics",
+            "run_id",
+            "git_sha",
+        ):
+            assert getattr(durable, field) == getattr(remote, field)
+        assert raw.source == durable.artifact_uri
+        assert raw.tags[registry._tag("artifact_sha256")] == record.content_digest
+        assert raw.run_id and raw.run_id == raw.tags[registry._tag("mlflow_run_id")]
+        assert card.is_complete and card.dataset_snapshot_id == durable.dataset_snapshot_id
+        assert artifacts2.verify(record.artifact_id)
+    finally:
+        engine2.close()
+
+
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
+    db_path: str,
+    model_key: str,
+) -> None:
+    spec = MODEL_SPECS[model_key]
+    engine, service, artifacts = _build_durable(db_path)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    try:
+        v1, record1 = _prepare_spec_candidate(
+            service,
+            artifacts,
+            model_key=model_key,
+            version="sim-202612-v1",
+            dataset_snapshot_id="sim-sitescore-360-snapshot-v1",
+        )
+        v2, _record2 = _prepare_spec_candidate(
+            service,
+            artifacts,
+            model_key=model_key,
+            version="sim-202612-v2",
+            dataset_snapshot_id="sim-sitescore-360-snapshot-v2",
+        )
+        _release(
+            service,
+            model_name=spec.model_name,
+            version=v1.version,
+            release_type=ReleaseType.FULL,
+            reason="promote validated v1",
+            approval_id=f"approval-{model_key}-v1",
+            rollback_target=v1.version,
+            monitoring_window="48h",
+            success_criteria=("mae within threshold",),
+            fail_criteria=("mae regresses",),
+            correlation_id=f"corr-{model_key}-v1",
+        )
+
+        repo = service.repository
+        registry = service.registry
+        assert isinstance(registry, MlflowRegistryAdapter)
+        promoted_v1 = repo.get_model_version(spec.model_name, v1.version)
+        assert promoted_v1 is not None
+        expected_v1 = release_governance_values(promoted_v1)
+
+        # Positive control: governed production alias resolves to v1.
+        registry.assert_release_governance(
+            model_name=spec.model_name,
+            version=v1.version,
+            expected=expected_v1,
+            alias=ModelAlias.PRODUCTION,
+        )
+
+        # Negative 1: unpromoted v2 fails governance / wrong-version alias checks.
+        with pytest.raises(MlflowAliasSynchronizationError, match="missing required release governance tags"):
+            registry.assert_release_governance(
+                model_name=spec.model_name,
+                version=v2.version,
+                expected=expected_v1,
+                alias=ModelAlias.PRODUCTION,
+            )
+
+        # Shadow-promote v2 (still not PRODUCTION); asserting alias=PRODUCTION against v2 must fail.
+        _release(
+            service,
+            model_name=spec.model_name,
+            version=v2.version,
+            release_type=ReleaseType.SHADOW,
+            reason="shadow v2",
+            approval_id=f"approval-{model_key}-v2-shadow",
+            rollback_target=None,
+            monitoring_window="24h",
+            success_criteria=("shadow parity",),
+            fail_criteria=("drift",),
+            correlation_id=f"corr-{model_key}-v2-shadow",
+        )
+        shadow_v2 = repo.get_model_version(spec.model_name, v2.version)
+        assert shadow_v2 is not None
+        with pytest.raises(MlflowAliasSynchronizationError, match="does not resolve to the governed release version"):
+            registry.assert_release_governance(
+                model_name=spec.model_name,
+                version=v2.version,
+                expected=release_governance_values(shadow_v2),
+                alias=ModelAlias.PRODUCTION,
+            )
+
+        # Negative 2: MLflow alias drifted to wrong version (v2) while durable points to v1.
+        client = registry._require_client()
+        raw_v2 = registry._find_model_version(spec.model_name, v2.version)
+        assert raw_v2 is not None
+        client.set_registered_model_alias(
+            spec.model_name, ModelAlias.PRODUCTION.value, str(raw_v2.version)
+        )
+        remote_alias = registry.get_by_alias(model_name=spec.model_name, alias=ModelAlias.PRODUCTION)
+        durable_alias = repo.get_alias(spec.model_name, ModelAlias.PRODUCTION)
+        assert remote_alias is not None and durable_alias is not None
+        assert remote_alias.version == v2.version
+        assert durable_alias.version == v1.version
+
+        with pytest.raises(MlflowAliasSynchronizationError, match="alias precondition mismatch"):
+            registry.set_alias(
+                model_name=spec.model_name, alias=ModelAlias.PRODUCTION, version=v2.version
+            )
+        with pytest.raises(MlflowAliasSynchronizationError, match="alias precondition mismatch"):
+            registry.clear_alias(model_name=spec.model_name, alias=ModelAlias.PRODUCTION)
+
+        # Negative 3: governance metadata mismatch & tampered artifact bytes fail closed.
+        with pytest.raises(MlflowAliasSynchronizationError, match="disagree"):
+            registry.assert_release_governance(
+                model_name=spec.model_name,
+                version=v1.version,
+                expected={**expected_v1, "validation_run_id": "wrong-validation-run"},
+            )
+        artifacts._store.put(DurableArtifactStore._BLOBS, record1.content_digest, b"tampered-bytes")
+        assert not artifacts.verify(record1.artifact_id)
+    finally:
+        engine.close()
