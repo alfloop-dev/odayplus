@@ -481,7 +481,8 @@ class LearningHubService:
             )
         )
         persisted = replace(receipt, audit_event_id=audit_event.event_id)
-        return self.repository.save_backtest_receipt(persisted)
+        saved = self.repository.save_backtest_receipt(persisted)
+        return replace(saved)
 
     def evaluate_backtest(
         self,

@@ -151,6 +151,14 @@ class BacktestReceipt:
         missing = [k for k, v in required.items() if not str(v or "").strip()]
         if missing:
             raise ValueError(f"backtest receipt requires {', '.join(missing)}")
+        object.__setattr__(self, "metrics", _clone_backtest_value(self.metrics))
+        object.__setattr__(self, "baseline_metrics", _clone_backtest_value(self.baseline_metrics))
+        if isinstance(self.thresholds, Sequence) and not isinstance(self.thresholds, (str, bytes)):
+            object.__setattr__(self, "thresholds", tuple(self.thresholds))
+        if isinstance(self.failed_rules, Sequence) and not isinstance(self.failed_rules, (str, bytes)):
+            object.__setattr__(self, "failed_rules", tuple(self.failed_rules))
+        object.__setattr__(self, "horizon_metrics", _clone_backtest_value(self.horizon_metrics))
+        object.__setattr__(self, "calibration_summary", _clone_backtest_value(self.calibration_summary))
         horizon_failures = _collect_horizon_metric_failures(self.horizon_metrics)
         if horizon_failures:
             existing = tuple(self.failed_rules)
@@ -197,6 +205,19 @@ class BacktestReceipt:
         # replaces non-finite floats with JSON null. failed_rules retains the reason,
         # and finite values (including zero) are never changed.
         return _backtest_json_value(data)
+
+
+def _clone_backtest_value(value: Any) -> Any:
+    """Deep-clone mutable containers with pickle-safe builtins to isolate receipts."""
+    if isinstance(value, Mapping):
+        return {key: _clone_backtest_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_backtest_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_backtest_value(item) for item in value)
+    if isinstance(value, set):
+        return {_clone_backtest_value(item) for item in value}
+    return value
 
 
 def _backtest_json_value(value: Any) -> Any:
@@ -319,6 +340,22 @@ def _collect_horizon_metric_failures(
     return tuple(failures)
 
 
+def _allocate_unique_horizon_key(
+    candidate: str,
+    *,
+    reserved_keys: set[str],
+    used_keys: set[str],
+) -> str:
+    if candidate not in reserved_keys and candidate not in used_keys:
+        return candidate
+    suffix = 1
+    while True:
+        suffixed = f"{candidate}#{suffix}"
+        if suffixed not in reserved_keys and suffixed not in used_keys:
+            return suffixed
+        suffix += 1
+
+
 def _serialize_horizon_metrics(horizon_metrics: Any) -> Any:
     """Serialize horizon_metrics safely for audit/API without silently overwriting colliding keys."""
     if not isinstance(horizon_metrics, Mapping):
@@ -332,13 +369,20 @@ def _serialize_horizon_metrics(horizon_metrics: Any) -> Any:
         counts[base_key] = counts.get(base_key, 0) + 1
         entries.append((raw_key, base_key, raw_metrics))
 
+    reserved_keys = set(counts)
     serialized: dict[str, Any] = {}
-    for idx, (raw_key, base_key, raw_metrics) in enumerate(entries):
+    used_keys: set[str] = set()
+    for raw_key, base_key, raw_metrics in entries:
         if counts[base_key] == 1:
             out_key = base_key
         else:
             candidate = f"{base_key} ({type(raw_key).__name__}:{raw_key!r})"
-            out_key = candidate if candidate not in serialized else f"{candidate}#{idx}"
+            out_key = _allocate_unique_horizon_key(
+                candidate,
+                reserved_keys=reserved_keys,
+                used_keys=used_keys,
+            )
+        used_keys.add(out_key)
         value = dict(raw_metrics) if isinstance(raw_metrics, Mapping) else raw_metrics
         serialized[out_key] = _backtest_json_value(value)
     return serialized
@@ -496,12 +540,12 @@ def evaluate_backtest_run(
         code_version=code_version,
         decision_policy_version_id=policy_version_id,
         status=worst_status,
-        metrics=dict(metrics),
-        baseline_metrics=baseline,
+        metrics=_clone_backtest_value(metrics),
+        baseline_metrics=_clone_backtest_value(baseline),
         thresholds=tuple(effective),
         failed_rules=tuple(failures),
-        horizon_metrics=dict(horizon_metrics or {}),
-        calibration_summary=dict(calibration_summary or {}),
+        horizon_metrics=_clone_backtest_value(horizon_metrics) if horizon_metrics is not None else {},
+        calibration_summary=_clone_backtest_value(calibration_summary) if calibration_summary is not None else {},
         requested_by=requested_by,
         report_artifact_uri=report_artifact_uri,
         report_sha256=report_sha256,

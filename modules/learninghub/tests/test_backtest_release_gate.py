@@ -1646,3 +1646,221 @@ def test_isolated_rollback_with_invalid_and_valid_horizon_receipts(tmp_path, dur
     finally:
         if engine is not None:
             engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize(
+    ("horizon_metrics", "expected_serialized"),
+    [
+        (
+            {4: {"mae": float("nan")}, "4": {"mae": 0.12}, "4 (int:4)": {"mae": 0.09}},
+            {
+                "4 (int:4)#1": {"mae": None},
+                "4 (str:'4')": {"mae": 0.12},
+                "4 (int:4)": {"mae": 0.09},
+            },
+        ),
+        (
+            {"4 (int:4)": {"mae": 0.09}, "4": {"mae": 0.12}, 4: {"mae": float("nan")}},
+            {
+                "4 (int:4)": {"mae": 0.09},
+                "4 (str:'4')": {"mae": 0.12},
+                "4 (int:4)#1": {"mae": None},
+            },
+        ),
+        (
+            {
+                4: {"mae": float("nan")},
+                "4": {"mae": 0.12},
+                "4 (int:4)": {"mae": 0.09},
+                "4 (int:4)#1": {"mae": 0.07},
+            },
+            {
+                "4 (int:4)#2": {"mae": None},
+                "4 (str:'4')": {"mae": 0.12},
+                "4 (int:4)": {"mae": 0.09},
+                "4 (int:4)#1": {"mae": 0.07},
+            },
+        ),
+        (
+            {
+                "4 (int:4)#1": {"mae": 0.07},
+                "4 (int:4)": {"mae": 0.09},
+                "4": {"mae": 0.12},
+                4: {"mae": float("nan")},
+            },
+            {
+                "4 (int:4)#1": {"mae": 0.07},
+                "4 (int:4)": {"mae": 0.09},
+                "4 (str:'4')": {"mae": 0.12},
+                "4 (int:4)#2": {"mae": None},
+            },
+        ),
+    ],
+    ids=[
+        "3-key-forward",
+        "3-key-reverse",
+        "4-key-suffixed-forward",
+        "4-key-suffixed-reverse",
+    ],
+)
+def test_colliding_horizon_keys_preserve_disambiguated_and_suffixed_keys_in_forward_and_reverse_order(
+    tmp_path, monkeypatch, durable, entry, horizon_metrics, expected_serialized
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        previous = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert previous is not None and previous.passed
+
+        _wrap_strict_json_audit(monkeypatch, audit_log)
+        failed = _submit_backtest_via_entry(
+            service,
+            entry=entry,
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            horizon_metrics=horizon_metrics,
+            receipt_id="backtest-colliding-reserved-keys",
+        )
+        assert failed.status is ValidationStatus.FAILED
+        assert not failed.passed
+
+        collision_rules = [
+            rule for rule in failed.failed_rules if rule.rule_name == "backtest:horizon:4"
+        ]
+        non_finite_rules = [
+            rule for rule in failed.failed_rules if rule.rule_name == "backtest:horizon:4:mae"
+        ]
+        assert len(collision_rules) == 1
+        assert "colliding keys" in collision_rules[0].message
+        assert len(non_finite_rules) == 1
+        assert "finite numeric value" in non_finite_rules[0].message
+
+        assert len(failed.horizon_metrics) == len(expected_serialized)
+        payload = failed.to_dict()
+        assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+        assert payload["horizon_metrics"] == expected_serialized
+
+        events = audit_log.list_events(correlation_id=failed.receipt_id)
+        assert len(events) == 1
+        assert events[0].outcome == "failed"
+        assert events[0].metadata["horizon_metrics"] == expected_serialized
+
+        stored = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert stored is not None
+        assert len(stored.horizon_metrics) == len(expected_serialized)
+        assert stored.to_dict()["horizon_metrics"] == expected_serialized
+        assert stored.failed_rules == failed.failed_rules
+
+        for release_type, alias in (
+            (ReleaseType.FULL, ModelAlias.PRODUCTION),
+            (ReleaseType.CANARY, ModelAlias.CANARY),
+        ):
+            with pytest.raises(LearningHubError, match="backtest gate failed.*colliding keys"):
+                _request_release(
+                    service,
+                    model_name=candidate.model_name,
+                    version=candidate.version,
+                    release_type=release_type,
+                    reason="reject colliding reserved horizon keys",
+                    approval_id=f"approval-colliding-reserved-{release_type.value}",
+                    rollback_target=candidate.version,
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+            assert repo.get_alias(candidate.model_name, alias) is None
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+def test_post_registration_horizon_mutation_is_isolated_consistently_across_backends(
+    tmp_path, monkeypatch, durable, entry
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+
+        _wrap_strict_json_audit(monkeypatch, audit_log)
+        caller_horizons: dict[str | int, dict[str, float]] = {4: {"mae": 0.1}}
+        registered = _submit_backtest_via_entry(
+            service,
+            entry=entry,
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            horizon_metrics=caller_horizons,
+            receipt_id="backtest-isolated-mutation",
+        )
+        assert registered.passed
+        assert registered.status is ValidationStatus.PASSED
+
+        # Mutate both caller input and returned receipt nested containers after registration.
+        caller_horizons[4]["mae"] = float("nan")
+        caller_horizons[8] = {"mae": float("inf")}
+        registered.horizon_metrics[4]["mae"] = float("nan")
+        registered.horizon_metrics[12] = {"mae": float("-inf")}
+
+        events = audit_log.list_events(correlation_id=registered.receipt_id)
+        assert len(events) == 1
+        assert events[0].outcome == "passed"
+        assert events[0].metadata["horizon_metrics"] == {"4": {"mae": 0.1}}
+
+        stored = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert stored is not None
+        assert stored.passed is True
+        assert stored.status is ValidationStatus.PASSED
+        assert stored.failed_rules == ()
+        assert stored.horizon_metrics == {4: {"mae": 0.1}}
+        assert stored.to_dict()["horizon_metrics"] == {"4": {"mae": 0.1}}
+
+        canary_decision = _request_release(
+            service,
+            model_name=candidate.model_name,
+            version=candidate.version,
+            release_type=ReleaseType.CANARY,
+            reason="promote canary despite caller mutation",
+            approval_id="approval-isolated-mutation-canary",
+            rollback_target=candidate.version,
+            monitoring_window="24h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+            correlation_id="corr-isolated-mutation-canary",
+        )
+        assert canary_decision.backtest_receipt_id == registered.receipt_id
+        assert repo.get_alias(candidate.model_name, ModelAlias.CANARY).version == candidate.version
+
+        full_decision = _request_release(
+            service,
+            model_name=candidate.model_name,
+            version=candidate.version,
+            release_type=ReleaseType.FULL,
+            reason="promote full despite caller mutation",
+            approval_id="approval-isolated-mutation-full",
+            rollback_target=candidate.version,
+            monitoring_window="48h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+            correlation_id="corr-isolated-mutation-full",
+        )
+        assert full_decision.backtest_receipt_id == registered.receipt_id
+        assert repo.get_alias(candidate.model_name, ModelAlias.PRODUCTION).version == candidate.version
+    finally:
+        if engine is not None:
+            engine.close()
