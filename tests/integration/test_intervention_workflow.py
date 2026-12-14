@@ -628,7 +628,8 @@ def test_evidence_level_table() -> None:
     assert can_claim_causal(EvidenceLevel.L3_DID_VALIDATED) is True
 
 
-def test_observation_sweep_matures_and_auto_evaluates() -> None:
+@pytest.mark.parametrize("retry", [False, True])
+def test_observation_sweep_matures_and_auto_evaluates(retry: bool) -> None:
     workflow, registry = _new_workflow()
 
     mature_case = _open_case(workflow, store_id="store-mature")
@@ -651,13 +652,93 @@ def test_observation_sweep_matures_and_auto_evaluates() -> None:
     _drive_to_approved(workflow, pending_case.intervention_id)
     workflow.execute(pending_case.intervention_id, executor="ops-runner", executed_at=MATURE_TIME)
 
+    missing = _open_case(workflow, store_id="store-missing").intervention_id
+    _drive_to_approved(workflow, missing)
+    workflow.execute(missing, executor="ops-runner", executed_at=EXEC_TIME)
+
+    iid = mature_case.intervention_id
+    if retry:
+        first = workflow.evaluate_effect(iid, actor="analyst-a", now=IMMATURE_TIME)
+        assert first.intervention.status is InterventionStatus.EVALUATING
+        initial_label = registry.get(iid)
+        assert initial_label is not None and not initial_label.is_mature
+
+    before = workflow.audit_log.list_events()
+    early = run_observation_sweep(workflow, job_id="early", now=IMMATURE_TIME, auto_evaluate=True)
+    assert early.evaluated_ids == ()
+    preview = run_observation_sweep(workflow, job_id="preview", now=MATURE_TIME)
+    assert iid in preview.matured_ids
+    assert iid in early.pending_ids
+    assert preview.evaluated_ids == ()
+    assert workflow.audit_log.list_events() == before
+
     result = run_observation_sweep(workflow, job_id="sweep-1", now=MATURE_TIME, auto_evaluate=True)
-    assert mature_case.intervention_id in result.matured_ids
-    assert pending_case.intervention_id not in result.matured_ids
-    assert pending_case.intervention_id in result.pending_ids
-    assert mature_case.intervention_id in result.evaluated_ids
-    assert registry.get(mature_case.intervention_id) is not None
-    assert workflow.get(mature_case.intervention_id).status is InterventionStatus.COMPLETED
+    assert set(result.matured_ids) == {iid, missing}
+    assert result.pending_ids == (pending_case.intervention_id,)
+    assert result.evaluated_ids == (iid,)
+    assert workflow.get(missing).status is InterventionStatus.OBSERVING
+    assert registry.get(missing) is None
+    label = registry.get(iid)
+    assert label is not None and label.is_mature
+    assert workflow.get(iid).status is InterventionStatus.COMPLETED
+    after = workflow.audit_log.list_events()
+    assert len(after) == len(before) + 1
+    assert any(
+        event.resource == f"intervention/{iid}"
+        and event.action == "evaluate_effect"
+        and event.outcome == "completed"
+        for event in after
+    )
+
+    repeat = run_observation_sweep(workflow, job_id="repeat", now=MATURE_TIME, auto_evaluate=True)
+    assert repeat.evaluated_ids == ()
+    assert iid not in repeat.matured_ids
+    assert workflow.audit_log.list_events() == after
+
+
+def test_observation_sweep_mature_retry_preserves_no_control_guardrail() -> None:
+    workflow, registry = _new_workflow()
+    case = _open_case(workflow, store_id="store-no-ctrl")
+    _drive_to_approved(workflow, case.intervention_id)
+    workflow.execute(case.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
+    workflow.collect_outcome(
+        case.intervention_id,
+        actor="analyst-a",
+        incremental_revenue=50_000.0,
+        incremental_gross_margin=20_000.0,
+        has_control_group=False,
+        pretrend_status=PretrendStatus.INCONCLUSIVE,
+        treatment_store_count=1,
+        control_store_count=0,
+        evaluation_method=EvaluationMethod.BEFORE_AFTER,
+    )
+
+    first = workflow.evaluate_effect(case.intervention_id, actor="analyst-a", now=IMMATURE_TIME)
+    assert first.intervention.status is InterventionStatus.EVALUATING
+    assert first.effect.evidence_level is EvidenceLevel.L0_ANECDOTAL
+    assert first.effect.can_claim_effect is False
+    assert first.effect.can_claim_causal is False
+
+    result = run_observation_sweep(
+        workflow, job_id="sweep-no-ctrl", now=MATURE_TIME, auto_evaluate=True
+    )
+    assert case.intervention_id in result.matured_ids
+    assert result.evaluated_ids == (case.intervention_id,)
+
+    updated = workflow.get(case.intervention_id)
+    assert updated.status is InterventionStatus.COMPLETED
+    assert updated.effect is not None
+    assert updated.effect.evidence_level is EvidenceLevel.L1_BEFORE_AFTER
+    assert updated.effect.can_claim_effect is True
+    assert updated.effect.can_claim_causal is False
+    assert "no_control_group" in updated.effect.limitations
+
+    label = registry.get(case.intervention_id)
+    assert label is not None
+    assert label.is_mature is True
+    assert label.evidence_level is EvidenceLevel.L1_BEFORE_AFTER
+    assert label.can_claim_effect is True
+    assert label.can_claim_causal is False
 
 
 def test_api_drives_full_lifecycle_with_conflict_and_label() -> None:
