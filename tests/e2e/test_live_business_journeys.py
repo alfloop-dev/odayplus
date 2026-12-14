@@ -943,6 +943,7 @@ def run(
     environ: dict[str, str] | None = None,
     caller_profile: str = "",
     evidence_class: str = bj.EVIDENCE_LIVE,
+    command: list[str] | None = None,
     api: Any = _DEFAULT,
     ui: Any = _DEFAULT,
 ) -> tuple[dict[str, Any], BusinessWeb, Any]:
@@ -963,7 +964,10 @@ def run(
         web_origin=WEB_ORIGIN,
         api=api,
         environ=credential_env() if environ is None else environ,
-        command=[bj.RUNNER_PATH, *(f"--journey={j}" for j in selection or [])],
+        command=command if command is not None else [
+            bj.RUNNER_PATH, "--evidence-class", evidence_class,
+            *(f"--journey={j}" for j in selection or []),
+        ],
         now=NOW,
         evidence_class=evidence_class,
         run_id="journey-bbbbbbbbbbbb-1",
@@ -1906,6 +1910,42 @@ def test_cli_simulated_without_runtime_keeps_all_six_not_run(
         assert row["requests"]["business_writes"] == 0
         assert row["ui_checks"] == row["audit_refs"] == []
     assert "Business journeys [SIMULATED]: BLOCKED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("option", [["--evidence-class", "SIMULATED"], ["--evidence-class=SIMULATED"]])
+def test_cli_full_manifest_does_not_admit_relabelled_simulated_scope(
+    clean_env: Any, tmp_path: Path, option: list[str],
+) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST))
+    scope = scope_document()
+    scope["evidence_class"] = "SIMULATED"
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope))
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+    output = tmp_path / "simulated.json"
+    argv = [
+        *option, "--release-manifest", str(manifest_path),
+        "--expected-sha", SHA, "--expected-manifest-digest", DIGEST,
+        "--scope", str(scope_path), "--web-url", WEB_ORIGIN,
+        "--api-url", "https://api.invalid", "--output", str(output),
+    ]
+    # _NoNetworkGate raises on ANY request, including anonymous identity reads.
+    assert bj.main(argv) == 1
+    receipt = json.loads(output.read_text())
+    assert receipt["command"]["argv"] == [bj.RUNNER_PATH, *argv]
+    assert receipt["command"]["exit_code"] == 1
+    assert receipt["summary"]["statuses"] == {j: "BLOCKED" for j in bj.JOURNEY_IDS}
+    for row in receipt["journeys"].values():
+        assert row["first_failure"]["check"] == "preflight:simulated_isolation"
+        assert row["requests"]["business_writes"] == row["requests"]["worker_or_provider_triggers"] == 0
+
+
+def test_cli_rejects_abbreviated_evidence_option() -> None:
+    with pytest.raises(SystemExit) as error:
+        bj.parse_args(["--evidence-cl", "SIMULATED"])
+    assert error.value.code == 2
 
 
 def test_cli_dev_admin_manifest_with_caller_full_is_not_admitted(

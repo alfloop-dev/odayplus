@@ -68,13 +68,14 @@ execution belongs to ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001 once its admission
 actually exists. Offline regressions live in
 ``tests/e2e/test_live_business_journeys.py`` and are not live acceptance.
 
-``--evidence-class SIMULATED`` labels diagnostic collections explicitly. It
-confers no admission: the same manifest, role, data, browser and audit checks
-still apply, including refusal of dev-admin and surrogate data. This is not a
-SIMULATED runtime admission mechanism. A SIMULATED receipt is never eligible
-for full acceptance, even if all six producer statuses say PASSED. Missing
-same-version API/Web, scope or credentials remains a per-journey blocker; the
-first failure and runner source digest are retained without rewriting inputs.
+``--evidence-class SIMULATED`` requests diagnostic evidence, not admission.
+SIMULATED execution is currently BLOCKED before any network/UI activity: this
+runner has no trusted isolated-environment or approved simulation-tenant readback,
+nor business-role invitation/acceptance and store-scope provenance. Scope labels
+and caller-supplied assertions cannot supply those facts. The shared identity
+invitation predicate remains pure-admin-only; business support must come through
+the existing invitation owner, not a second verifier here. LIVE behavior and
+dev-admin refusal remain unchanged. SIMULATED can never claim full acceptance.
 
 Secrets come from named environment variables and are never written: no
 password, bearer token, cookie or session value appears in the receipt.
@@ -1420,6 +1421,7 @@ def parse_scope(
     errors: list[str] = []
     # Old full scopes predate this label. A SIMULATED collection requires an
     # explicit matching scope; a LIVE caller cannot relabel that authorization.
+    # This metadata is not proof of isolation, tenant approval or invitations.
     if document.get("evidence_class", EVIDENCE_LIVE) != evidence_class:
         errors.append("scope evidence_class differs from the requested evidence class")
     if document.get("kind") != SCOPE_KIND:
@@ -3135,6 +3137,29 @@ def runner_identity() -> dict[str, str]:
     }
 
 
+def command_evidence_class(command: Sequence[str]) -> str | None:
+    """Read the exact class option for producer/verifier consistency.
+
+    Absence means the CLI's LIVE default. Duplicate (including conflicting),
+    missing-value or unknown class options are not an unambiguous invocation.
+    This only binds command metadata; it grants no execution admission.
+    """
+    if (not isinstance(command, (list, tuple)) or not command
+            or not all(isinstance(part, str) for part in command)):
+        return None
+    values: list[str] = []
+    for index, part in enumerate(command[1:], 1):
+        if part == "--evidence-class":
+            if index + 1 >= len(command):
+                return None
+            values.append(command[index + 1])
+        elif part.startswith("--evidence-class="):
+            values.append(part.partition("=")[2])
+    if not values:
+        return EVIDENCE_LIVE
+    return values[0] if len(values) == 1 and values[0] in EVIDENCE_CLASSES else None
+
+
 def run_journeys(
     *,
     binding: ReleaseBinding,
@@ -3169,6 +3194,11 @@ def run_journeys(
     shared: list[tuple[str, str, str]] = []
     if evidence_class not in EVIDENCE_CLASSES:
         shared.append(("evidence:class", "scope-authorization", "unknown evidence class"))
+    if command_evidence_class(command) != evidence_class:
+        shared.append((
+            "evidence:command_class", "scope-authorization",
+            "command evidence class is ambiguous or differs from requested evidence class",
+        ))
     if unknown:
         shared.append(("selection", "scope-authorization", f"unknown journeys={unknown}"))
     for error in binding.errors:
@@ -3181,6 +3211,23 @@ def run_journeys(
             scope_document, binding=binding, evidence_class=evidence_class
         )
         shared.extend(("scope:authorization", "scope-authorization", e) for e in scope_errors)
+        if evidence_class == EVIDENCE_SIMULATED:
+            # No trusted readback is wired for these prerequisites. Do not let
+            # a full manifest plus a relabelled scope arm JourneyRunner writes.
+            # Keep each missing boundary visible; never trust uploaded claims
+            # or weaken shared.identity.invitation_provenance's admin predicate.
+            shared.extend([
+                ("preflight:simulated_isolation", "release",
+                 "trusted isolated simulation-environment readback is unavailable"),
+                ("preflight:simulated_tenant", "scope-authorization",
+                 "trusted approval readback for the bounded SIMULATED tenant is unavailable"),
+                ("preflight:business_invitation", "business-role",
+                 "business-role invitation/acceptance readback is unavailable; "
+                 "shared.identity.invitation_provenance supports pure administrators only; "
+                 "extend through the existing invitation owner before enabling SIMULATED"),
+                ("preflight:business_store_scope", "scope-authorization",
+                 "trusted invited business-actor tenant/store-scope readback is unavailable"),
+            ])
         if not shared:
             shared.extend(runtime_preflight(api, binding))
         if web is None:
@@ -3666,9 +3713,11 @@ def verify_receipt(
     )
     add(
         receipt.get("evidence_class") == EVIDENCE_LIVE
-        and _as_dict(receipt.get("scope_authorization")).get("evidence_class") == EVIDENCE_LIVE,
+        and _as_dict(receipt.get("scope_authorization")).get("evidence_class") == EVIDENCE_LIVE
+        and command_evidence_class(_as_dict(receipt.get("command")).get("argv", [])) == EVIDENCE_LIVE,
         "business_journeys:evidence_class",
-        "full acceptance requires LIVE evidence and matching scope, never SIMULATED/unknown",
+        "full acceptance requires matching LIVE receipt, scope and command evidence class; "
+        "SIMULATED, ambiguous or conflicting argv is refused even after resealing",
         "data-binding",
     )
     add(
@@ -3779,7 +3828,9 @@ def _env_path(name: str) -> Path | None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n\n", 1)[0], allow_abbrev=False,
+    )
     parser.add_argument("--api-url", default=os.environ.get(API_URL_ENV, ""))
     parser.add_argument("--web-url", default=os.environ.get(WEB_URL_ENV, ""))
     parser.add_argument("--expected-sha", default=os.environ.get(EXPECTED_SHA_ENV, ""))

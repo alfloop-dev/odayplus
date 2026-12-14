@@ -14,24 +14,103 @@ import pytest
 from tests.e2e import test_live_business_journeys as fixtures
 
 
-def test_simulated_producer_success_cannot_be_upgraded_to_full_acceptance() -> None:
+@pytest.mark.parametrize("asserted_proof", [None, "isolation", "tenant", "invitation", "store_scope", "all"])
+def test_relabelled_full_scope_cannot_arm_simulated_execution(asserted_proof: str | None) -> None:
     scope = fixtures.scope_document()
     scope["evidence_class"] = "SIMULATED"
-    receipt, _, _ = fixtures.run(scope=scope, evidence_class="SIMULATED")
-    # These are still offline doubles, not a new SIMULATED integration run.
-    assert set(receipt["summary"]["statuses"].values()) == {"PASSED"}
-    assert receipt["command"]["exit_code"] == 0
+    # Uploaded flags/records are not authenticated observations, even when all
+    # four missing trust boundaries are claimed by the caller.
+    for key in ("isolation", "tenant", "invitation", "store_scope"):
+        if asserted_proof in (key, "all"):
+            scope[key] = {"verified": True, "approved": True, "evidence_ref": "caller-claim"}
+    receipt, web, api = fixtures.run(scope=scope, evidence_class="SIMULATED")
+    assert set(receipt["summary"]["statuses"].values()) == {"BLOCKED"}
+    assert receipt["command"]["argv"][1:3] == ["--evidence-class", "SIMULATED"]
+    assert receipt["command"]["exit_code"] == 1
     assert receipt["summary"]["full_acceptance_eligible"] is False
-    assert all(row["first_failure"] is None for row in receipt["journeys"].values())
-    # Even an optimistic re-sealed producer claim cannot change evidence class.
-    receipt["summary"]["full_acceptance_eligible"] = True
+    assert web.calls == api.calls == []
+    for row in receipt["journeys"].values():
+        assert row["first_failure"]["check"] == "preflight:simulated_isolation"
+        assert row["preflight_passed"] is False
+        assert row["requests"]["business_writes"] == row["requests"]["worker_or_provider_triggers"] == 0
+        assert row["ui_checks"] == row["audit_refs"] == []
+        assert {b["check"] for b in row["blockers"]} == {
+            "preflight:simulated_isolation", "preflight:simulated_tenant",
+            "preflight:business_invitation", "preflight:business_store_scope",
+        }
+        assert "pure administrators only" in row["blockers"][2]["detail"]
+    report = fixtures.gate_report(receipt)
+    assert report["ok"] is True  # Offline platform fixture, not business proof.
+    assert report["full_acceptance"]["evidence_class"] == "SIMULATED"
+    assert report["full_acceptance"]["journeys"] == {j: "BLOCKED" for j in fixtures.bj.JOURNEY_IDS}
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("option", [
+    ["--evidence-class", "SIMULATED"],
+    ["--evidence-class=SIMULATED"],
+    ["--evidence-class", "LIVE", "--evidence-class=SIMULATED"],
+    ["--evidence-class=SIMULATED", "--evidence-class", "LIVE"],
+    ["--evidence-class", "LIVE", "--evidence-class=LIVE"],
+    ["--evidence-class"],
+    ["--evidence-class="],
+    ["--evidence-class", "unknown"],
+])
+def test_argv_conflicts_cannot_upgrade_resealed_success_through_evaluate_gate(option: list[str]) -> None:
+    # Keep complete successful per-write/readback/audit fixtures, falsely claim
+    # LIVE in both metadata fields, then reseal. The argv boundary alone fails.
+    receipt, _, _ = fixtures.run()
+    receipt["command"]["argv"] = [fixtures.bj.RUNNER_PATH, *option]
     fixtures.reseal(receipt)
+    assert receipt["evidence_class"] == receipt["scope_authorization"]["evidence_class"] == "LIVE"
+    assert receipt["summary"]["full_acceptance_eligible"] is True
     assert fixtures.failing_checks(receipt) == {"business_journeys:evidence_class"}
     report = fixtures.gate_report(receipt)
     assert report["ok"] is True
-    assert report["full_acceptance"]["evidence_class"] == "SIMULATED"
+    assert {b["check"] for b in report["full_acceptance"]["blockers"]} == {"business_journeys:evidence_class"}
     assert report["full_acceptance"]["status"] == "BLOCKED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("option", [[], ["--evidence-class", "LIVE"], ["--evidence-class=LIVE"]])
+def test_unambiguous_live_command_still_passes_full_gate(option: list[str]) -> None:
+    receipt, _, _ = fixtures.run(command=[fixtures.bj.RUNNER_PATH, *option])
+    assert fixtures.failing_checks(receipt) == set()
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "PASSED"
+
+
+@pytest.mark.parametrize("evidence_class,option", [
+    ("LIVE", ["--evidence-class=SIMULATED"]),
+    ("SIMULATED", []),
+    ("SIMULATED", ["--evidence-class=LIVE"]),
+    ("LIVE", ["--evidence-class=SIMULATED", "--evidence-class=LIVE"]),
+])
+def test_producer_class_argv_mismatch_refuses_before_network(evidence_class: str, option: list[str]) -> None:
+    scope = fixtures.scope_document()
+    scope["evidence_class"] = evidence_class
+    receipt, web, api = fixtures.run(
+        scope=scope, evidence_class=evidence_class,
+        command=[fixtures.bj.RUNNER_PATH, *option],
+    )
+    assert receipt["summary"]["status"] == "BLOCKED"
+    assert web.calls == api.calls == []
+    assert all(row["first_failure"]["check"] == "evidence:command_class"
+               for row in receipt["journeys"].values())
+
+
+@pytest.mark.parametrize("option", [["--evidence-class", "SIMULATED"], ["--evidence-class=SIMULATED"]])
+def test_explicit_simulated_scope_and_argv_cannot_be_relabelled_live(option: list[str]) -> None:
+    receipt, _, _ = fixtures.run()
+    receipt["command"]["argv"] = [fixtures.bj.RUNNER_PATH, *option]
+    receipt["evidence_class"] = receipt["scope_authorization"]["evidence_class"] = "SIMULATED"
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journeys:evidence_class"}
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+    receipt["evidence_class"] = receipt["scope_authorization"]["evidence_class"] = "LIVE"
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journeys:evidence_class"}
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
 
 
 def test_old_receipt_schema_cannot_claim_the_new_evidence_contract() -> None:

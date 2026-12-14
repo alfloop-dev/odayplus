@@ -3390,7 +3390,8 @@ def evaluate_full_acceptance(
 
     PASSED only when the sealed profile is full, the runtime gate passed, and
     every receipt requirement (release SHA, manifest digest, sealed profile,
-    six PASSED journeys, LIVE evidence class, matching runner, no secrets)
+    six PASSED journeys, matching LIVE receipt/scope/command evidence class,
+    matching runner, no secrets)
     holds. SIMULATED is diagnostic evidence only. A narrowed profile is
     NOT_ADMITTED; anything else is BLOCKED with the named dependency.
     """
