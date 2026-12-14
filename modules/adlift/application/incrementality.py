@@ -149,6 +149,13 @@ class AdLiftService:
             raise InterventionError(
                 f"unpersisted AdLift report {active_report.report_id!r} v{active_report.report_version}"
             )
+        if len(persisted_matches) != 1 or persisted_matches[0] != active_report:
+            raise InterventionError(
+                f"AdLift report content differs from persisted report {active_report.report_id!r} v{active_report.report_version}"
+            )
+        # Identity alone cannot authorize caller-supplied estimates or erase
+        # persisted contamination, including on the completed replay path.
+        active_report = persisted_matches[0]
 
         effective_idem_key = (
             idempotency_key

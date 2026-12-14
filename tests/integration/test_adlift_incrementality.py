@@ -751,6 +751,58 @@ def test_adlift_writeback_respects_maturity_and_reads_back_from_durable_reposito
         engine.close()
 
 
+def test_adlift_writeback_rejects_same_version_changed_report_before_and_after_completion() -> None:
+    from dataclasses import replace
+    from datetime import timedelta
+
+    import pytest
+
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from modules.intervention.domain.lifecycle import InterventionError
+    from modules.intervention.infrastructure.repositories import InMemoryLabelRegistry
+
+    registry = InMemoryLabelRegistry()
+    workflow = InterventionWorkflow(label_hooks=[registry])
+    service = AdLiftService(intervention_workflow=workflow)
+    campaign = _campaign(_flat_observations(
+        treatment_pre=1_000, treatment_post=1_300, control_pre=1_000, control_post=1_100,
+        contaminated_store="t1",
+    ), campaign_id="camp-contam")
+    report = service.evaluate([campaign], generated_at=GENERATED_AT).reports[0]
+    assert report.contamination
+    exec_time = datetime(2026, 5, 11, 9, 0, tzinfo=UTC)
+    case = _open_and_execute_ad_case(
+        workflow, store_id="t1", campaign_id=campaign.campaign_id,
+        tenant_id="tenant-a", executed_at=exec_time,
+    )
+    kwargs = dict(
+        campaign_id=campaign.campaign_id, actor="adlift-worker", tenant_id="tenant-a",
+        dataset_version="sim-v2026.12", now=exec_time + timedelta(days=22),
+    )
+    for completed in (False, True):
+        before = workflow.get(case.intervention_id)
+        label_before = registry.get(case.intervention_id)
+        events_before = len(workflow.audit_log.list_events())
+        for forged in (
+            replace(report, contamination=()),
+            replace(report, incremental_revenue=report.incremental_revenue + 100.0),
+            replace(report, source_snapshot_ids=("different-source",)),
+        ):
+            with pytest.raises(InterventionError, match="report content differs"):
+                service.writeback_to_intervention(case.intervention_id, report=forged, **kwargs)
+            assert workflow.get(case.intervention_id) == before
+            assert registry.get(case.intervention_id) == label_before
+            assert len(workflow.audit_log.list_events()) == events_before
+        # An exact copy of the persisted report is valid; a completed replay is read-only.
+        valid = service.writeback_to_intervention(case.intervention_id, report=replace(report), **kwargs)
+        assert valid.replayed is completed
+        assert not valid.outcome_qualified
+        assert "confounder:contamination" in valid.disqualification_reasons
+        assert not workflow.get(case.intervention_id).effect.can_claim_causal
+        if completed:
+            assert len(workflow.audit_log.list_events()) == events_before
+
+
 def test_adlift_writeback_counterexamples_and_guards() -> None:
     """AdLift writeback disqualifies no-control, contaminated, outage, and dark cases; rejects cross-tenant & drift."""
     from datetime import timedelta
