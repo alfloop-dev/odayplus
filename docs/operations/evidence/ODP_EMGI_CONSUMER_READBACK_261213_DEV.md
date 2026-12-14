@@ -1,7 +1,9 @@
 # EMGI readback 第六輪離線開發收據
 
-Task: `ODP-EMGI-CONSUMER-READBACK-261213-DEV`  
-Owner: Pi / Reviewer: Codex2  
+Task: `ODP-EMGI-CONSUMER-READBACK-261213-DEV`
+
+Owner: Pi / Reviewer: Codex2
+
 原卡：`ODP-EMGI-CONSUMER-READBACK-261213`
 
 ## 基準及獨立差異
