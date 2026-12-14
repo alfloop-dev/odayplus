@@ -7,8 +7,20 @@ import re
 import sys
 from pathlib import Path
 
+from PIL import Image
+
 # Paths
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from delivery_toolchain.e2e.check_release_gate_registry import (
+    REGISTRY_PATH,
+    RegistryLoadError,
+    load_registry,
+    validate_release,
+)
+
 ZIP_PATH = ROOT / "docs_archive/00_source_zips/operator_console/r7-20260720-package-10/Oday Plus 營運管理後台 (10).zip"
 HTML_PATH = ROOT / "docs_archive/00_source_zips/operator_console/r7-20260720-package-10/extracted/Oday Plus Operator Console.dc.html"
 RELEASE_GO_PATH = ROOT / "docs/evidence/PRODUCT_RELEASE_GO_NO_GO.md"
@@ -90,7 +102,16 @@ def evaluate_release_go_decision(text):
     return True, f"decision status '{status_match.group(1).strip()}', final decision '{final}'"
 
 
-def validate_remote_visual_approval(path):
+def validate_remote_visual_approval(path, *, expected_release_sha):
+    """Check receipt integrity, not capture identity, VDC outcomes or human approval.
+
+    Each screenshots entry binds route, viewport, release_sha, path and sha256.
+    Paths are relative to the receipt directory and must stay within it. Original
+    PNGs must have distinct decoded pixels, be complete and decodable, and
+    be captured at the declared CSS width
+    (device scale factor 1). Named operating-role/session evidence, VDC-001–005
+    and independent signoff remain manual requirements of original task #1433.
+    """
     if not path.exists():
         return ["remote visual approval artifact is missing"]
     try:
@@ -98,7 +119,14 @@ def validate_remote_visual_approval(path):
     except (OSError, json.JSONDecodeError) as exc:
         return [f"remote visual approval artifact is invalid: {exc}"]
 
+    if not isinstance(payload, dict):
+        return ["remote visual approval artifact must be an object"]
+
     errors = []
+    if not isinstance(expected_release_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", expected_release_sha):
+        errors.append("remote visual expected candidate must be a full 40-character SHA")
+    if payload.get("release_sha") != expected_release_sha:
+        errors.append("remote visual release_sha must match the canonical release candidate")
     if payload.get("status") != "approved":
         errors.append("remote visual approval status must be approved")
     if payload.get("authenticated") is not True:
@@ -112,19 +140,95 @@ def validate_remote_visual_approval(path):
         errors.append("remote visual web_release_sha must match release_sha")
     if payload.get("api_release_sha") != release_sha:
         errors.append("remote visual api_release_sha must match release_sha")
-    if payload.get("production_fixture_count") != 0:
+    if type(payload.get("production_fixture_count")) is not int or payload["production_fixture_count"] != 0:
         errors.append("remote visual run must prove zero production fixtures")
 
+    viewport_values = payload.get("viewports")
     viewports = {
-        value for value in payload.get("viewports", []) if isinstance(value, int)
-    }
+        value for value in viewport_values if type(value) is int
+    } if isinstance(viewport_values, list) else set()
     if not REQUIRED_VISUAL_VIEWPORTS.issubset(viewports):
         errors.append("remote visual run is missing a required viewport")
+    route_values = payload.get("routes")
     routes = {
-        value for value in payload.get("routes", []) if isinstance(value, str)
-    }
+        value for value in route_values if isinstance(value, str)
+    } if isinstance(route_values, list) else set()
     if not REQUIRED_VISUAL_ROUTES.issubset(routes):
         errors.append("remote visual run is missing a required route")
+
+    required_pairs = {
+        (route, viewport)
+        for route in REQUIRED_VISUAL_ROUTES
+        for viewport in REQUIRED_VISUAL_VIEWPORTS
+    }
+    screenshots = payload.get("screenshots")
+    if not isinstance(screenshots, list):
+        return errors + ["remote visual screenshots must contain all 21 route/viewport pairs"]
+    seen_pairs = set()
+    seen_paths = set()
+    seen_hashes = set()
+    seen_pixels = set()
+    evidence_root = path.parent.resolve()
+    for index, screenshot in enumerate(screenshots):
+        label = f"remote visual screenshots[{index}]"
+        if not isinstance(screenshot, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        route, viewport = screenshot.get("route"), screenshot.get("viewport")
+        if not isinstance(route, str) or type(viewport) is not int or (route, viewport) not in required_pairs:
+            errors.append(f"{label} has an invalid route/viewport pair")
+            continue
+        pair = (route, viewport)
+        if pair in seen_pairs:
+            errors.append(f"{label} duplicates a route/viewport pair")
+        seen_pairs.add(pair)
+        if screenshot.get("release_sha") != expected_release_sha:
+            errors.append(f"{label} release_sha must match the canonical release candidate")
+        ref = screenshot.get("path")
+        if not isinstance(ref, str) or not ref.strip() or Path(ref).is_absolute() or ".." in Path(ref).parts:
+            errors.append(f"{label} path must stay inside the approval directory")
+            continue
+        try:
+            image_path = (evidence_root / ref).resolve()
+            if not image_path.is_relative_to(evidence_root):
+                errors.append(f"{label} path must stay inside the approval directory")
+                continue
+            if image_path in seen_paths:
+                errors.append(f"{label} reuses a screenshot path")
+            seen_paths.add(image_path)
+            actual_hash = get_sha256(image_path)
+            if actual_hash is None:
+                errors.append(f"{label} original screenshot is missing")
+                continue
+            if screenshot.get("sha256") != actual_hash:
+                errors.append(f"{label} screenshot sha256 mismatch")
+            if actual_hash in seen_hashes:
+                errors.append(f"{label} reuses screenshot content")
+            seen_hashes.add(actual_hash)
+            with image_path.open("rb") as source:
+                with Image.open(source) as image:
+                    if image.format != "PNG" or image.width != viewport:
+                        errors.append(f"{label} must be a PNG with width matching its viewport")
+                    image.verify()
+                    if image.format == "PNG":
+                        # Pillow verifies preceding chunks but stops just after
+                        # the IEND header, before its CRC. Check that exact chunk
+                        # (zero length + type + CRC + EOF), not merely a suffix.
+                        source.seek(-8, os.SEEK_CUR)
+                        if source.read(13) != b"\x00\x00\x00\x00IEND\xae\x42\x60\x82":
+                            raise ValueError("PNG must end with a complete, valid IEND chunk")
+            with Image.open(image_path) as image:
+                image.load()
+                # Normalize color modes so palette/RGB/RGBA encodings of the
+                # same decoded screenshot cannot substitute for another slot.
+                pixels = (image.size, hashlib.sha256(image.convert("RGBA").tobytes()).digest())
+                if pixels in seen_pixels:
+                    errors.append(f"{label} reuses screenshot pixels")
+                seen_pixels.add(pixels)
+        except (OSError, ValueError, SyntaxError, RuntimeError, Image.DecompressionBombError) as exc:
+            errors.append(f"{label} original screenshot is unreadable or invalid: {exc}")
+    if seen_pairs != required_pairs:
+        errors.append("remote visual screenshots are missing a required route/viewport pair")
     return errors
 
 
@@ -132,6 +236,7 @@ def main():
     parser = argparse.ArgumentParser(description="Product-grade CI release gate validator.")
     parser.add_argument("--require-go", action="store_true", help="Enforce go/no-go release authorization presence.")
     parser.add_argument("--report", action="store_true", help="Print verification report.")
+    parser.add_argument("--expected-sha", help="Additionally require this SHA to equal the canonical registry candidate (never overrides it).")
     args = parser.parse_args()
 
     success = True
@@ -216,7 +321,20 @@ def main():
         else:
             report_lines.append("[FAIL] --require-go specified but PRODUCT_RELEASE_GO_NO_GO.md is missing.")
             success = False
-        visual_errors = validate_remote_visual_approval(REMOTE_VISUAL_APPROVAL_PATH)
+        # Use the existing registry/manifest owner; a self-consistent stale
+        # receipt (or a caller-supplied SHA) must not choose its own candidate.
+        candidate_errors = []
+        candidate_sha = None
+        try:
+            registry = load_registry(REGISTRY_PATH)
+            candidate_sha = validate_release(registry.get("release"), candidate_errors, ROOT)
+        except (OSError, ValueError, RegistryLoadError) as exc:
+            candidate_errors.append(f"canonical release registry is invalid: {exc}")
+        if args.expected_sha is not None and args.expected_sha != candidate_sha:
+            candidate_errors.append("--expected-sha must match the canonical release candidate")
+        visual_errors = candidate_errors + validate_remote_visual_approval(
+            REMOTE_VISUAL_APPROVAL_PATH, expected_release_sha=candidate_sha
+        )
         if visual_errors:
             report_lines.append("[FAIL] Package 10 authenticated remote visual approval is incomplete:")
             report_lines.extend(f"  - {error}" for error in visual_errors)
