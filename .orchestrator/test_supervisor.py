@@ -12010,6 +12010,16 @@ class WorkerReassignmentTests(unittest.TestCase):
             {"status": "blocked", "waiting_for": "Human/Ops", "review_churn_escalated_at_count": 6},
             {"requires_human_approval": True}, {"external_data_gate": True},
             {"human_continuation_approval": {}}, {"waiting_for": "Claude"},
+        ):
+            status = self._churn_status(12)
+            status["tasks"][0].update(change)
+            with self.subTest(change=change), mock.patch.object(supervisor, "persist_task_reassignment") as persist:
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(self._escalation_config(), {}, status))
+                persist.assert_not_called()
+        for structural in ({"requires_human_approval": True}, {"external_data_gate": True}):
+            task = {**self._churn_status(12)["tasks"][0], **structural}
+            self.assertFalse(supervisor.agent_can_take_task(self._escalation_config(), task["owner"], task, role="owner"))
+        for change in (
             {"next": "Awaiting human approval before continuing"},
             {"review_reopen_history": [{"is_churn": True, "message": "Operator sign-off still required"}],
              "next": "stale provider note"},
@@ -12018,9 +12028,20 @@ class WorkerReassignmentTests(unittest.TestCase):
         ):
             status = self._churn_status(12)
             status["tasks"][0].update(change)
-            with self.subTest(change=change), mock.patch.object(supervisor, "persist_task_reassignment") as persist:
-                self.assertFalse(supervisor.reassign_tasks_after_review_churn(self._escalation_config(), {}, status))
-                persist.assert_not_called()
+            with (
+                self.subTest(change=change),
+                mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
+                mock.patch.object(supervisor, "write_activity_log") as activity,
+            ):
+                self.assertTrue(supervisor.reassign_tasks_after_review_churn(self._escalation_config(), {}, status))
+                kwargs = persist.call_args.kwargs
+                self.assertEqual(kwargs["new_status"], "blocked")
+                self.assertEqual(kwargs["new_waiting_for"], "Human/Ops")
+                self.assertEqual(kwargs["handoff_to"], "Human/Ops")
+                self.assertEqual(kwargs["new_owner"], "Antigravity")
+                self.assertEqual(kwargs["new_reviewer"], "Claude")
+                self.assertIsNone(kwargs.get("task_updates"))
+                self.assertEqual(activity.call_args.args[1]["type"], "review_churn_human_gate_wait")
         status = self._churn_status(12)
         status["blockers"] = [{"task_id": "P3-ESCALATE", "status": "open", "message": "External acceptance pending"}]
         with mock.patch.object(supervisor, "persist_task_reassignment") as persist:
@@ -12251,6 +12272,253 @@ class WorkerReassignmentTests(unittest.TestCase):
                     self.assertEqual(path.read_text(), before)
                     sync.assert_not_called()
                     self.assertEqual([call.args[1]["type"] for call in activity.call_args_list], ["stale_status_write_rejected"])
+
+    def _enter_isolated_dispatch_harness(
+        self,
+        stack: contextlib.ExitStack,
+        root: Path,
+        status: dict[str, Any],
+        *,
+        reviewer_fallbacks: dict[str, list[str]] | None = None,
+    ) -> tuple[dict[str, Any], Path, list[dict[str, Any]], dict[str, Any]]:
+        import dispatch_engine
+
+        config = self._escalation_config()
+        config["paths"] = {key: str(root / key) for key in ("status_file", "activity_log", "event_queue")}
+        config["schema"] = {
+            "tasks_path": "tasks", "task_id_field": "id",
+            "assignee_field": "owner", "reviewer_field": "reviewer",
+        }
+        config["providers"] = {name: {} for name in ("antigravity", "codex", "claude")}
+        config["ready_dispatcher"] = {"helper_execution_lease": {"enabled": False}}
+        if reviewer_fallbacks:
+            config["worker_reassignment"]["reviewer_fallbacks"] = reviewer_fallbacks
+        path = Path(config["paths"]["status_file"])
+        path.write_text(json.dumps(status))
+        Path(config["paths"]["event_queue"]).write_text("")
+        stack.enter_context(mock.patch.dict(os.environ, PANTHEON_STATUS_ROOT=str(root), ORCH_STATUS_ROOT=str(root)))
+        for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks"):
+            stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
+        for name in ("reassign_unavailable_reviewers", "advance_approved_prs_to_merge", "recover_conflicted_review_prs",
+                     "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
+            stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
+        stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
+        stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
+        stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
+        stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
+        events: list[dict[str, Any]] = []
+        stack.enter_context(mock.patch.object(
+            supervisor, "queue_delivery_event",
+            side_effect=lambda _cfg, event, queued=events: queued.append(event) or True,
+        ))
+        for name, value in (
+            ("STATUS_ROOT", root), ("STATUS_FILE", path),
+            ("LOG_FILE", Path(config["paths"]["activity_log"])),
+        ):
+            stack.enter_context(mock.patch.object(ai_status, name, value))
+        stack.enter_context(mock.patch.object(ai_status, "merged_orchestrator_config", return_value=config))
+        stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=ai_status.save_state))
+        stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=None))
+        stack.enter_context(mock.patch.object(ai_status, "reconcile_status_check_outbox"))
+        state = {"workers": {}, "queue": {"events": {}}}
+        return config, path, events, state
+
+    def test_review_churn_two_exhausted_tasks_same_tick_each_handoff_once_zero_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            task1 = {
+                "id": "RECOVERY-MULTI-1", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                "task_class": "implementation", "priority": "P1", "branch": "task/RECOVERY-MULTI-1",
+                "artifacts": ["a.py"], "verification": ["pytest a.py"],
+                "review_reopen_count": 4, "review_churn_reassigned_at_count": 2,
+                "review_churn_epoch_failed_owners": ["Codex"], "next": "Missing regression A",
+            }
+            task2 = {
+                "id": "RECOVERY-MULTI-2", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                "task_class": "implementation", "priority": "P1", "branch": "task/RECOVERY-MULTI-2",
+                "artifacts": ["b.py"], "verification": ["pytest b.py"],
+                "review_reopen_count": 4, "review_churn_reassigned_at_count": 2,
+                "review_churn_epoch_failed_owners": [], "next": "Missing regression B",
+                "review_submission": {
+                    "remote_sha": "a" * 40, "source_head": "a" * 40, "source_base": "b" * 40,
+                    "source_authors": ["Antigravity", "Claude"], "submitted_by": "Antigravity",
+                },
+            }
+            status = {"tasks": [task1, task2], "blockers": [], "handoffs": [], "_status_write_revision": "initial"}
+            config, path, events, state = self._enter_isolated_dispatch_harness(
+                stack, root, status, reviewer_fallbacks={"Claude": ["Antigravity", "Codex"]},
+            )
+            for _ in range(3):
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                saved = json.loads(path.read_text())
+                self.assertEqual(events, [])
+                self.assertEqual([t["status"] for t in saved["tasks"]], ["blocked", "blocked"])
+                self.assertEqual([t["waiting_for"] for t in saved["tasks"]], ["Orchestrator", "Orchestrator"])
+                self.assertEqual([t["owner"] for t in saved["tasks"]], ["Antigravity", "Antigravity"])
+                self.assertEqual([t["reviewer"] for t in saved["tasks"]], ["Claude", "Claude"])
+                self.assertEqual(saved["tasks"][0]["branch"], "task/RECOVERY-MULTI-1")
+                self.assertEqual(saved["tasks"][1]["branch"], "task/RECOVERY-MULTI-2")
+                self.assertEqual(saved["tasks"][1]["review_submission"], task2["review_submission"])
+                self.assertEqual(len(saved["blockers"]), 2)
+                self.assertEqual({b["task_id"] for b in saved["blockers"]}, {"RECOVERY-MULTI-1", "RECOVERY-MULTI-2"})
+                self.assertTrue(all(b["status"] == "open" and b["waiting_for"] == "Orchestrator" for b in saved["blockers"]))
+                self.assertEqual(len(saved["handoffs"]), 2)
+                self.assertEqual({h["task_id"] for h in saved["handoffs"]}, {"RECOVERY-MULTI-1", "RECOVERY-MULTI-2"})
+                self.assertTrue(all(h["to"] == "Orchestrator" for h in saved["handoffs"]))
+            activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+            self.assertEqual(sum(event["type"] == "review_churn_supervisor_recovery" for event in activities), 2)
+            self.assertEqual(sum(event["type"] == "stale_status_write_rejected" for event in activities), 0)
+
+    def test_review_churn_mid_loop_concurrent_writer_rejudges_second_task(self) -> None:
+        for race_kind in ("external_blocker", "unrelated_task_update"):
+            with self.subTest(race_kind=race_kind), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                root = Path(directory)
+                tasks = [
+                    {
+                        "id": "CONCURRENT-1", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                        "task_class": "implementation", "priority": "P1", "review_reopen_count": 4,
+                        "review_churn_reassigned_at_count": 2, "review_churn_epoch_failed_owners": ["Codex"],
+                        "next": "Missing regression 1",
+                    },
+                    {
+                        "id": "CONCURRENT-2", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                        "task_class": "implementation", "priority": "P1", "review_reopen_count": 4,
+                        "review_churn_reassigned_at_count": 2, "review_churn_epoch_failed_owners": ["Codex"],
+                        "next": "Missing regression 2",
+                    },
+                ]
+                if race_kind == "unrelated_task_update":
+                    tasks.append({
+                        "id": "CONCURRENT-3", "status": "blocked", "waiting_for": "Human/Ops",
+                        "owner": "Antigravity", "reviewer": "Claude", "task_class": "human_gate",
+                        "priority": "P1", "next": "Initial wait",
+                    })
+                status = {"tasks": tasks, "blockers": [], "handoffs": [], "_status_write_revision": "initial"}
+                config, path, events, state = self._enter_isolated_dispatch_harness(stack, root, status)
+                real_cas = supervisor.write_status_snapshot_if_current
+                cas_calls = {"count": 0}
+
+                def racing_cas(cfg, snap, counter=cas_calls, board_path=path, kind=race_kind, cas_fn=real_cas):
+                    counter["count"] += 1
+                    if counter["count"] == 2:
+                        latest = json.loads(board_path.read_text())
+                        if kind == "external_blocker":
+                            latest["tasks"][1]["status"] = "blocked"
+                            latest["tasks"][1]["waiting_for"] = "Human/Ops"
+                            latest["tasks"][1]["next"] = "External approval added mid-loop"
+                            latest.setdefault("blockers", []).append({
+                                "task_id": "CONCURRENT-2", "owner": "Antigravity",
+                                "waiting_for": "Human/Ops", "message": "External approval added mid-loop",
+                                "status": "open", "created_at": "2026-12-14T10:00:00Z",
+                            })
+                            latest["_status_write_revision"] = "concurrent-human-gate"
+                        else:
+                            latest["tasks"][2]["next"] = "Concurrent operator update"
+                            latest["_status_write_revision"] = "concurrent-unrelated"
+                        board_path.write_text(json.dumps(latest))
+                    return cas_fn(cfg, snap)
+
+                stack.enter_context(mock.patch.object(supervisor, "write_status_snapshot_if_current", side_effect=racing_cas))
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                self.assertEqual(events, [])
+                saved = json.loads(path.read_text())
+                activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+                self.assertEqual(sum(event["type"] == "stale_status_write_rejected" for event in activities), 1)
+                self.assertEqual(saved["tasks"][0]["status"], "blocked")
+                self.assertEqual(saved["tasks"][0]["waiting_for"], "Orchestrator")
+                if race_kind == "external_blocker":
+                    self.assertEqual(saved["tasks"][1]["status"], "blocked")
+                    self.assertEqual(saved["tasks"][1]["waiting_for"], "Human/Ops")
+                    self.assertEqual(len(saved["blockers"]), 2)
+                    blocker_2 = next(b for b in saved["blockers"] if b["task_id"] == "CONCURRENT-2")
+                    self.assertEqual(blocker_2["waiting_for"], "Human/Ops")
+                    self.assertEqual(len(saved["handoffs"]), 1)
+                    supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                    self.assertEqual(events, [])
+                else:
+                    self.assertEqual(saved["tasks"][1]["status"], "blocked")
+                    self.assertEqual(saved["tasks"][1]["waiting_for"], "Orchestrator")
+                    self.assertEqual(saved["tasks"][2]["next"], "Concurrent operator update")
+                    self.assertEqual(len(saved["handoffs"]), 2)
+
+    def test_review_churn_explicit_human_obligation_full_dispatch_zero_redispatch_after_note(self) -> None:
+        for case_name, task_overrides, run_pre_note in (
+            (
+                "history_plus_note",
+                {
+                    "review_reopen_count": 12,
+                    "review_reopen_history": [{"is_churn": True, "message": "Operator sign-off still required"}],
+                    "next": "Operator sign-off still required",
+                },
+                True,
+            ),
+            (
+                "next_human_approval",
+                {
+                    "review_reopen_count": 12,
+                    "next": "Awaiting human approval before continuing",
+                },
+                False,
+            ),
+        ):
+            with self.subTest(case_name=case_name), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                root = Path(directory)
+                task_id = f"HUMAN-WAIT-{case_name.upper()}"
+                task = {
+                    "id": task_id, "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                    "task_class": "implementation", "priority": "P1", "branch": f"task/{task_id}",
+                    **task_overrides,
+                }
+                status = {"tasks": [task], "blockers": [], "handoffs": [], "_status_write_revision": "initial"}
+                config, path, events, state = self._enter_isolated_dispatch_harness(stack, root, status)
+                if run_pre_note:
+                    with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
+                        self.assertEqual(ai_status.main(["ai_status.py", "note", task_id, "Provider heartbeat note"]), 0)
+                    self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "in_progress")
+
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                self.assertEqual(events, [])
+                saved = json.loads(path.read_text())
+                self.assertEqual(saved["tasks"][0]["status"], "blocked")
+                self.assertEqual(saved["tasks"][0]["waiting_for"], "Human/Ops")
+                self.assertEqual(len(saved["blockers"]), 1)
+                self.assertEqual(saved["blockers"][0]["waiting_for"], "Human/Ops")
+                self.assertEqual(len(saved["handoffs"]), 1)
+                self.assertEqual(saved["handoffs"][0]["to"], "Human/Ops")
+                self.assertIsNotNone(ai_status.continuation_approval_gate_error(saved["tasks"][0]))
+
+                with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
+                    self.assertEqual(ai_status.main(["ai_status.py", "note", task_id, "Follow-up ordinary note"]), 0)
+                for _ in range(3):
+                    supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                after = json.loads(path.read_text())
+                self.assertEqual(after["tasks"][0]["status"], "blocked")
+                self.assertEqual(after["tasks"][0]["waiting_for"], "Human/Ops")
+                self.assertEqual(len(after["blockers"]), 1)
+                self.assertEqual(len(after["handoffs"]), 1)
+                self.assertEqual(events, [])
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            status = {
+                "tasks": [
+                    {
+                        "id": "STRUCT-GATE-1", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                        "task_class": "implementation", "priority": "P1", "requires_human_approval": True,
+                        "review_reopen_count": 12, "next": "Waiting on signoff",
+                    },
+                    {
+                        "id": "STRUCT-GATE-2", "status": "in_progress", "owner": "Antigravity", "reviewer": "Claude",
+                        "task_class": "implementation", "priority": "P1", "external_data_gate": True,
+                        "review_reopen_count": 12, "next": "Waiting on external feed",
+                    },
+                ],
+                "blockers": [], "handoffs": [], "_status_write_revision": "initial",
+            }
+            config, path, events, state = self._enter_isolated_dispatch_harness(stack, root, status)
+            for _ in range(3):
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+            self.assertEqual(events, [])
 
     def test_review_churn_no_independent_reviewer_waits_for_a_decision(self) -> None:
         config = self._escalation_config()
