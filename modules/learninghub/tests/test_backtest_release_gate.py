@@ -22,6 +22,7 @@ from models.shared_ml import (
 )
 from modules.learninghub import (
     InMemoryLearningHubRepository,
+    LearningHubConflictError,
     LearningHubError,
     LearningHubService,
     MlflowRegistryAdapter,
@@ -2382,6 +2383,122 @@ def test_receipt_registration_waits_until_release_effects_complete(
                 rollback_target=version, monitoring_window="48h",
                 success_criteria=("low error",), fail_criteria=("drift",),
             )
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
+def test_replayed_old_passing_receipt_cannot_supersede_failed_backtest(
+    tmp_path, durable, entry, release_type
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        old = repo.get_backtest_receipt(name, version)
+        assert old.passed
+        inputs = dict(
+            entry=entry,
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+        )
+        failed = _submit_backtest_via_entry(
+            service, **inputs, receipt_id="failed-1", horizon_metrics={4: {"mae": math.nan}}
+        )
+        assert failed.status is ValidationStatus.FAILED
+        if entry == "register_backtest_receipt":
+            # Exact replays (with or without the server-assigned audit ID) are idempotent.
+            assert service.register_backtest_receipt(old) == old
+            assert service.register_backtest_receipt(replace(old, audit_event_id=None)) == old
+            failed_replay = replace(failed, audit_event_id=None)
+            assert service.register_backtest_receipt(failed_replay).receipt_id == failed.receipt_id
+        else:
+            # A fresh evaluation under a historical ID is different evidence.
+            with pytest.raises(LearningHubConflictError, match="different evidence"):
+                _submit_backtest_via_entry(
+                    service, **inputs, receipt_id=old.receipt_id,
+                    horizon_metrics=dict(old.horizon_metrics),
+                )
+        with pytest.raises(LearningHubConflictError, match="different evidence"):
+            service.register_backtest_receipt(replace(old, code_version="different"))
+        with pytest.raises(LearningHubConflictError, match="different evidence"):
+            service.register_backtest_receipt(replace(old, audit_event_id="forged-audit"))
+
+        release = dict(
+            model_name=name,
+            version=version,
+            release_type=release_type,
+            reason="check latest backtest",
+            approval_id="approval-replay",
+            rollback_target=version,
+            monitoring_window="48h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+        )
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            _request_release(service, **release)
+        assert len(audit_log.list_events(correlation_id=old.receipt_id)) == 1
+        assert len(audit_log.list_events(correlation_id=failed.receipt_id)) == 1
+        assert repo.get_backtest_receipt_by_id(old.receipt_id) == old
+        latest = repo.get_backtest_receipt(name, version)
+        assert latest.receipt_id == failed.receipt_id and not latest.passed
+
+        fresh = _submit_backtest_via_entry(
+            service, **inputs, receipt_id="fresh-2", horizon_metrics={4: {"mae": 0.1}}
+        )
+        assert fresh.passed
+        decision = _request_release(service, **release)
+        assert decision.backtest_receipt_id == fresh.receipt_id
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_registration_uses_snapshot_when_horizon_metrics_mutate_while_waiting_for_lock(
+    tmp_path, monkeypatch, durable
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        receipt = BacktestReceipt(
+            receipt_id="waiting",
+            model_name=DEFAULT_MODEL_NAME,
+            model_version="1.1.0",
+            dataset_snapshot_id="snapshot",
+            code_version="abc",
+            decision_policy_version_id="v1",
+            horizon_metrics={4: {"mae": 0.1}},
+        )
+        waiting = Event()
+        guard = repo.release_recovery_guard
+
+        def observed_guard(model_name):
+            waiting.set()
+            return guard(model_name)
+
+        monkeypatch.setattr(repo, "release_recovery_guard", observed_guard)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with guard(receipt.model_name):
+                future = pool.submit(service.register_backtest_receipt, receipt)
+                assert waiting.wait(5)
+                receipt.horizon_metrics[4]["mae"] = math.nan
+            saved = future.result(timeout=5)
+        (event,) = audit_log.list_events(correlation_id=receipt.receipt_id)
+        assert event.event_id == saved.audit_event_id
+        assert event.outcome == "passed" and saved.passed
+        assert event.metadata["horizon_metrics"] == {"4": {"mae": 0.1}}
+        assert saved.horizon_metrics == {4: {"mae": 0.1}}
+        assert repo.get_backtest_receipt_by_id(saved.receipt_id) == saved
+        assert repo.get_backtest_receipt(saved.model_name, saved.model_version) == saved
     finally:
         if engine is not None:
             engine.close()

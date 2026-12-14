@@ -468,10 +468,26 @@ class LearningHubService:
         if not receipt.decision_policy_version_id:
             raise LearningHubError("backtest receipt requires decision_policy_version_id")
 
-        receipt = enforce_backtest_receipt_horizon_rules(receipt)
+        # BacktestReceipt.__post_init__ deep-copies nested inputs and applies the
+        # shared horizon rules, so validation, audit, storage and the returned
+        # value all derive from this private snapshot, never the caller's object.
+        receipt = replace(receipt)
         # Share the model writer key with release execution, including audit:
         # a completed registration must never slip between the gate and aliases.
         with self.repository.release_recovery_guard(receipt.model_name):
+            existing = self.repository.get_backtest_receipt_by_id(receipt.receipt_id)
+            if existing is not None:
+                # Replaying a historical receipt must not move the latest pointer
+                # (re-promoting a superseded pass) or record another audit event.
+                if receipt.audit_event_id is None:
+                    receipt = replace(receipt, audit_event_id=existing.audit_event_id)
+                # Compare the audited canonical form: durable readback does not
+                # keep NaN identity, so dataclass equality would misreport replays.
+                if receipt.to_dict() != existing.to_dict():
+                    raise LearningHubConflictError(
+                        f"backtest receipt {receipt.receipt_id!r} already registered with different evidence"
+                    )
+                return replace(existing)
             audit_event = self.audit_log.record(
                 AuditEvent(
                     event_type="learninghub.backtest_receipt.v1",
