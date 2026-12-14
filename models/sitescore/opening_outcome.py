@@ -317,6 +317,11 @@ def _to_utc_date(val: Any) -> date | None:
     return None
 
 
+def _is_missing_opened_on(val: Any) -> bool:
+    """Return True when opened_on is absent or canonical empty-string missing."""
+    return val is None or (isinstance(val, str) and val == "")
+
+
 def _to_calendar_date(val: Any) -> date | None:
     """Extract the authoritative calendar date without shifting timezone-aware inputs."""
     if isinstance(val, _DATETIME_TYPE):
@@ -1077,7 +1082,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
                     if matched_rec is not None:
                         matched_opened = matched_rec.get("opened_on")
                         matched_opened_str = str(matched_opened).strip() if matched_opened is not None else ""
-                        if matched_opened_str and r_copy.get("opened_on") is None:
+                        if matched_opened_str and _is_missing_opened_on(r_copy.get("opened_on")):
                             matched_as_of_str = str(matched_rec.get("prediction_as_of") or "").strip()
                             caller_as_of_str = str(r_copy.get("prediction_as_of") or "").strip()
                             if (
@@ -1152,7 +1157,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
                     return None
                 bounds.append(int(value))
         opened = r.get("opened_on")
-        if opened is not None:
+        if not _is_missing_opened_on(opened):
             opened_date = _to_calendar_date(opened)
             if opened_date is None:
                 return None

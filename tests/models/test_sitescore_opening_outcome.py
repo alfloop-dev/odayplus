@@ -2625,11 +2625,34 @@ def test_opening_date_caps_reported_age_at_observation():
             )
             assert (result.m6_mature_count, result.m12_mature_count) == expected
 
-    for opened, as_of in [("invalid", observed), ("2024-01-01", "invalid")]:
+    for opened, as_of in [
+        ("invalid", observed),
+        ("   ", observed),
+        (0, observed),
+        (False, observed),
+        ("2024-01-01", "invalid"),
+    ]:
         result = evaluate_sitescore_opening_outcome_benchmark(
             [dict(row, store_age_days=400, opened_on=opened)], observed_at=as_of,
         )
         assert (result.m6_mature_count, result.m12_mature_count) == (0, 0)
+
+    immature_as_of = (observed - timedelta(days=120)).date().isoformat()
+    empty_opened_with_age = evaluate_sitescore_opening_outcome_benchmark(
+        [dict(row, store_age_days=400, opened_on="", prediction_as_of=immature_as_of)],
+        observed_at=observed.isoformat(),
+    )
+    assert (empty_opened_with_age.m6_mature_count, empty_opened_with_age.m12_mature_count) == (1, 1)
+
+    empty_opened_no_age_row = dict(row, opened_on="", prediction_as_of="2024-01-01")
+    empty_opened_no_age_row.pop("m6_days", None)
+    empty_opened_no_age_row.pop("m12_days", None)
+    empty_opened_no_age_row.pop("store_age_days", None)
+    empty_opened_no_age = evaluate_sitescore_opening_outcome_benchmark(
+        [empty_opened_no_age_row],
+        observed_at=observed.isoformat(),
+    )
+    assert (empty_opened_no_age.m6_mature_count, empty_opened_no_age.m12_mature_count) == (0, 0)
 
 
 def test_timezone_aware_observed_at_uses_utc_date_across_day_boundary(monkeypatch):
@@ -4679,3 +4702,127 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     assert receipt_g_zero["gate_status"] == "PASSED"
     assert verif_g_zero.is_valid is True, verif_g_zero.errors
     assert verif_g_zero.reason_code == "RECEIPT_VALIDATED"
+
+    # Case H: Canonical empty-string opened_on ("") emitted by prediction_source receipts
+    # must be treated identically to missing None in source binding and get_days_elapsed.
+    def _eval_and_verify_with_receipt(
+        caller_records: list[dict[str, Any]],
+        pred_receipt: dict[str, Any],
+    ):
+        res = evaluate_sitescore_opening_outcome_benchmark(
+            caller_records,
+            prediction_receipt=pred_receipt,
+            provenance="authenticated_governed_records",
+            dataset_snapshot_id=snap,
+            model_version=ver,
+            artifact_lineage_id=lin,
+            observed_at=observed_at,
+        )
+        mc = build_sitescore_opening_outcome_model_card(res, version=ver)
+        receipt = build_sitescore_gate2_receipt(
+            res,
+            inventory_version=ver,
+            model_card=mc,
+            prediction_receipt=pred_receipt,
+        )
+        receipt_rt = json.loads(json.dumps(receipt))
+        mc_rt = json.loads(json.dumps(mc.to_dict()))
+        verif = verify_sitescore_gate2_receipt(
+            receipt_rt,
+            model_card_artifact=mc_rt,
+            dataset_manifest=caller_records,
+        )
+        return res, receipt_rt, verif
+
+    # H1: Missing opened_on on 2 mature records with store_age_days=365 and prediction_as_of=2025-01-01.
+    # Receipt records serialize missing opened_on as "", which must preserve 200 mature count and stay GOVERNED_DISABLED.
+    missing_opened_orig = _generate_valid_prediction_records(
+        200,
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        include_outcomes=True,
+    )
+    for idx, rec in enumerate(missing_opened_orig):
+        rec["horizon_code"] = "90d"
+        rec["store_age_days"] = 365
+        if idx >= 139:
+            rec.pop("predicted_m6_revenue", None)
+            rec.pop("predicted_m12_revenue", None)
+        if idx in (198, 199):
+            rec.pop("opened_on", None)
+
+    pred_receipt_h1 = build_sitescore_prediction_source_receipt(
+        missing_opened_orig,
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        observed_at=observed_at,
+    )
+    assert pred_receipt_h1["records"][198]["opened_on"] == ""
+    assert pred_receipt_h1["records"][199]["opened_on"] == ""
+
+    res_h1_orig, receipt_h1_orig, verif_h1_orig = _eval_and_verify_with_receipt(
+        missing_opened_orig, pred_receipt_h1,
+    )
+    res_h1_rec, receipt_h1_rec, verif_h1_rec = _eval_and_verify_with_receipt(
+        copy.deepcopy(pred_receipt_h1["records"]), pred_receipt_h1,
+    )
+    for res_h1, receipt_h1, verif_h1 in [
+        (res_h1_orig, receipt_h1_orig, verif_h1_orig),
+        (res_h1_rec, receipt_h1_rec, verif_h1_rec),
+    ]:
+        assert res_h1.prediction_source_verified is True
+        assert (res_h1.m6_mature_count, res_h1.m12_mature_count) == (200, 200)
+        assert res_h1.calibration_summary["m6_matched_prediction_count"] == 139
+        assert res_h1.calibration_summary["m12_matched_prediction_count"] == 139
+        assert res_h1.is_prediction_coverage_passed is False
+        assert res_h1.is_gate2_passed is False
+        assert res_h1.status == "GOVERNED_DISABLED"
+        assert res_h1.reason_code == "PREDICTION_EVIDENCE_MISSING"
+        assert receipt_h1["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+        assert verif_h1.is_valid is True, verif_h1.errors
+        assert verif_h1.reason_code == "RECEIPT_VALIDATED"
+    assert res_h1_rec.mature_population_digest == res_h1_orig.mature_population_digest
+    assert res_h1_rec.population_aggregate_digest == res_h1_orig.population_aggregate_digest
+
+    # H2: Reverse control on source_truly_missing — using pred_receipt["records"] (opened_on="")
+    # must still preserve 140 mature count and never infer prediction_as_of as opened_on.
+    pred_receipt_h2 = build_sitescore_prediction_source_receipt(
+        source_truly_missing,
+        dataset_snapshot_id=snap,
+        model_version=ver,
+        artifact_lineage_id=lin,
+        observed_at=observed_at,
+    )
+    h2_rec_idx139 = next(
+        rec for rec in pred_receipt_h2["records"] if rec.get("store_id") == "store-0139"
+    )
+    assert h2_rec_idx139["opened_on"] == ""
+    assert h2_rec_idx139["prediction_as_of"] == immature_date
+
+    res_h2, receipt_h2, verif_h2 = _eval_and_verify_with_receipt(
+        copy.deepcopy(pred_receipt_h2["records"]), pred_receipt_h2,
+    )
+    assert res_h2.prediction_source_verified is True
+    assert (res_h2.m6_mature_count, res_h2.m12_mature_count) == (140, 140)
+    assert res_h2.is_gate2_passed is True
+    assert res_h2.status == "ACTIVE"
+    assert receipt_h2["gate_status"] == "PASSED"
+    assert verif_h2.is_valid is True, verif_h2.errors
+    assert verif_h2.reason_code == "RECEIPT_VALIDATED"
+    assert res_h2.mature_population_digest == res_f_missing.mature_population_digest
+    assert res_h2.population_aggregate_digest == res_f_missing.population_aggregate_digest
+
+    # H3: Authoritative opened_on binds onto caller when caller provides canonical opened_on="".
+    caller_empty_opened = _make_source_opened_on_200_records()
+    caller_empty_opened[139]["opened_on"] = ""
+    res_h3, receipt_h3, verif_h3 = _run_and_verify(caller_empty_opened, source_opened_full)
+    assert res_h3.prediction_source_verified is True
+    assert (res_h3.m6_mature_count, res_h3.m12_mature_count) == (139, 139)
+    assert res_h3.is_gate2_passed is False
+    assert res_h3.status == "GOVERNED_DISABLED"
+    assert res_h3.reason_code == "M6_M12_COVERAGE_INSUFFICIENT"
+    assert receipt_h3["gate_status"] == "REJECTED_GOVERNED_DISABLED"
+    assert verif_h3.is_valid is True, verif_h3.errors
+    assert verif_h3.reason_code == "RECEIPT_VALIDATED"
