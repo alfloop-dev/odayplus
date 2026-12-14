@@ -483,7 +483,7 @@ def _solve_ortools_cp_sat(
         ]
         if len(open_vars) > 1:
             model.add(sum(open_vars) <= 1)
-        if _is_candidate_entity_options(scenario.options_by_entity[entity_id]) and len(period_groups) > 1:
+        if _is_candidate_entity_options(scenario.options_by_entity[entity_id]):
             for period_idx, (_period_key, members) in enumerate(period_groups):
                 post_open_vars = [
                     variables[(entity_id, idx)]

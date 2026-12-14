@@ -293,3 +293,47 @@ def test_production_netplan_multiperiod_executes_all_engines_and_is_replayable(
         )
         != expected_hash
     )
+
+
+@pytest.mark.parametrize("engine", ["production", "library"])
+def test_candidate_in_last_period_must_open_before_improving(engine: str) -> None:
+    options = {
+        "A": (
+            ActionOption("A", NetworkAction.KEEP, 100, 0, 0, period_key="2026Q4"),
+            ActionOption("A", NetworkAction.KEEP, 100, 0, 0, period_key="2027Q1"),
+        ),
+        "B": (
+            ActionOption("B", NetworkAction.OPEN, 10, 0, 0, period_key="2027Q1"),
+            ActionOption("B", NetworkAction.IMPROVE, 100, 0, 0, period_key="2027Q1"),
+        ),
+    }
+    constraints = NetPlanConstraints(max_budget=100, enforce_multiperiod_sequencing=True)
+    if engine == "production":
+        scenario = NetPlanScenario(
+            scenario_id="late-candidate",
+            tenant_id="tenant-a",
+            scenario_name="late candidate",
+            planning_horizon="2026-10-01..2027-03-31",
+            options_by_entity=options,
+            constraints=constraints,
+            status=NetPlanScenarioStatus.DRAFT,
+            created_at=datetime(2026, 10, 1, tzinfo=UTC),
+            correlation_id="late-candidate",
+        )
+        result = production._solve_ortools_cp_sat(scenario)
+    else:
+        result = planning.solve_network_plan(
+            options_by_entity=options, constraints=constraints, isolate_process=False
+        )
+
+    assert [a.action for a in result.selected_actions if a.entity_id == "B"] == [
+        NetworkAction.OPEN
+    ]
+    assert result.objective_value == 210
+    assert validate_network_plan_solve_result(
+        options_by_entity=options,
+        constraints=constraints,
+        solve_result=result,
+        alternative_limit=None,
+        expected_solver_version=result.solver_version,
+    ) == ()
