@@ -1657,8 +1657,8 @@ def test_write_that_does_not_survive_readback_fails(journey_id: str) -> None:
     expected = {
         "expansion": "write:solve", "intake": "readback:intake_decision_outcome",
         "operations": "readback:transition_outcome", "franchise": "readback:written_record_identity",
-        "governance": "readback:governance_written_decision",
-    }.get(journey_id, "readback:durable_state_change")
+        "governance": "readback:governance_written_decision", "growth": "readback:price_action_outcome",
+    }[journey_id]
     assert expected in blockers(receipt, journey_id)
 
 
