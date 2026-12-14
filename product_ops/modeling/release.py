@@ -962,7 +962,9 @@ def _validate_regression_temporally(
     *,
     trainer: RegressionTrainer = train_oss_estimator,
 ) -> TemporalValidationReport:
-    cutoff = _validate_temporal_partition(training_rows, holdout_rows)
+    cutoff, maturity_cutoff, max_training_maturity = _validate_temporal_partition(
+        training_rows, holdout_rows
+    )
     feature_rows = [row.mapping["features"] for row in training_rows]
     labels = [float(row.mapping["labels"][spec.label_name]) for row in training_rows]
     training_labels = np.asarray(labels, dtype=float)
@@ -1005,6 +1007,11 @@ def _validate_regression_temporally(
         labels=holdout_labels,
         candidate_evidence=candidate_evidence,
         baseline_evidence=baseline_evidence,
+        maturity_evidence={
+            "training_label_maturity_cutoff": maturity_cutoff.isoformat(),
+            "max_training_label_maturity_time": max_training_maturity.isoformat(),
+            "training_labels_mature_at_cutoff": True,
+        },
     )
     comparison = _compare_metric_evidence(
         candidate_metrics=metrics,
@@ -1065,7 +1072,9 @@ def _validate_survival_temporally(
     training_rows: Sequence[PreparedRow],
     holdout_rows: Sequence[PreparedRow],
 ) -> TemporalValidationReport:
-    cutoff = _validate_temporal_partition(training_rows, holdout_rows)
+    cutoff, maturity_cutoff, max_training_maturity = _validate_temporal_partition(
+        training_rows, holdout_rows
+    )
     records = [
         _liquidity_training_record(row, spec)
         for row in training_rows
@@ -1098,9 +1107,8 @@ def _validate_survival_temporally(
         None,
         interval_unavailable_reason="survival_prediction_interval_unavailable",
     )
-    metrics["observed_event_rate"] = float(
-        np.mean([bool(row.mapping["labels"]["event_observed"]) for row in holdout_rows])
-    )
+    event_evidence = _survival_event_evidence(holdout_rows)
+    metrics["observed_event_rate"] = event_evidence["observed_event_rate"]
     baseline_metrics, baseline_evidence = _regression_metrics(
         labels,
         baseline,
@@ -1112,12 +1120,19 @@ def _validate_survival_temporally(
         labels=labels,
         candidate_evidence=candidate_evidence,
         baseline_evidence=baseline_evidence,
+        event_evidence=event_evidence,
+        maturity_evidence={
+            "training_label_maturity_cutoff": maturity_cutoff.isoformat(),
+            "max_training_label_maturity_time": max_training_maturity.isoformat(),
+            "training_labels_mature_at_cutoff": True,
+        },
     )
     comparison = _compare_metric_evidence(
         candidate_metrics=metrics,
         baseline_metrics=baseline_metrics,
         candidate_evidence=candidate_evidence,
         baseline_evidence=baseline_evidence,
+        event_evidence=event_evidence,
     )
     segments, excluded_segments, segment_failures = _segment_validation(
         spec,
@@ -1185,6 +1200,22 @@ def _backtest_groups(
     ]
 
 
+def _row_prediction_origin_time(row: PreparedRow) -> datetime:
+    value = row.mapping.get("prediction_origin_time")
+    return _timestamp(value) if value is not None else row.temporal_value
+
+
+def _row_label_maturity_time(row: PreparedRow) -> datetime:
+    value = row.mapping.get("label_maturity_time")
+    return _timestamp(value) if value is not None else _label_maturity_time(row.temporal_value)
+
+
+def _holdout_maturity_cutoff(holdout_rows: Sequence[PreparedRow]) -> datetime:
+    min_holdout_time = min(row.temporal_value for row in holdout_rows)
+    first_holdout_prediction_time = min(_row_prediction_origin_time(row) for row in holdout_rows)
+    return min(min_holdout_time, first_holdout_prediction_time)
+
+
 def _temporal_split(
     rows: Sequence[PreparedRow],
     *,
@@ -1199,9 +1230,21 @@ def _temporal_split(
         1, min(len(unique_times) - 1, int(len(unique_times) * (1 - holdout_fraction)))
     )
     cutoff = unique_times[split_index]
-    training = tuple(row for row in rows if row.temporal_value < cutoff)
     holdout = tuple(row for row in rows if row.temporal_value >= cutoff)
-    if len(training) < 2 or len(holdout) < 1:
+    if len(holdout) < 1:
+        raise ModelReadyDataError("temporal split produced an empty or undersized partition")
+    maturity_cutoff = _holdout_maturity_cutoff(holdout)
+    pre_cutoff = tuple(row for row in rows if row.temporal_value < cutoff)
+    training = tuple(
+        row for row in pre_cutoff if _row_label_maturity_time(row) <= maturity_cutoff
+    )
+    if len(training) < 2:
+        if len(training) < len(pre_cutoff):
+            raise ModelReadyDataError(
+                "temporal split produced an undersized mature training partition "
+                f"({len(training)} mature row(s), {len(pre_cutoff) - len(training)} "
+                f"immature row(s) excluded at holdout cutoff {maturity_cutoff.isoformat()})"
+            )
         raise ModelReadyDataError("temporal split produced an empty or undersized partition")
     return training, holdout
 
@@ -1209,11 +1252,11 @@ def _temporal_split(
 def _validate_temporal_partition(
     training_rows: Sequence[PreparedRow],
     holdout_rows: Sequence[PreparedRow],
-) -> datetime:
-    """Verify training rows strictly precede holdout rows and return cutoff."""
-    if not training_rows or not holdout_rows:
+) -> tuple[datetime, datetime, datetime]:
+    """Verify training rows strictly precede holdout and are mature by cutoff."""
+    if len(training_rows) < 2 or not holdout_rows:
         raise ModelReadyDataError(
-            "temporal validation requires non-empty training and holdout partitions"
+            "temporal validation requires non-empty training (>=2) and holdout partitions"
         )
     max_training_time = max(row.temporal_value for row in training_rows)
     min_holdout_time = min(row.temporal_value for row in holdout_rows)
@@ -1221,7 +1264,15 @@ def _validate_temporal_partition(
         raise ModelReadyDataError(
             "temporal validation requires all training rows to precede holdout cutoff"
         )
-    return min_holdout_time
+    maturity_cutoff = _holdout_maturity_cutoff(holdout_rows)
+    training_maturities = tuple(_row_label_maturity_time(row) for row in training_rows)
+    immature_count = sum(1 for ts in training_maturities if ts > maturity_cutoff)
+    if immature_count > 0:
+        raise ModelReadyDataError(
+            f"temporal validation rejected {immature_count} training row(s) whose "
+            f"labels are not mature by holdout cutoff {maturity_cutoff.isoformat()}"
+        )
+    return min_holdout_time, maturity_cutoff, max(training_maturities)
 
 
 def _extract_prediction_interval(
@@ -1256,14 +1307,33 @@ def _extract_prediction_interval(
     return lower, upper, "prediction_interval_unavailable"
 
 
+def _survival_event_evidence(rows: Sequence[PreparedRow]) -> dict[str, Any]:
+    """Summarize observed survival events and comparability for a holdout slice."""
+    event_count = sum(
+        1 for row in rows if bool(row.mapping["labels"]["event_observed"])
+    )
+    event_rate = float(event_count / len(rows)) if rows else 0.0
+    events_available = event_count > 0
+    return {
+        "observed_event_count": event_count,
+        "observed_event_rate": event_rate,
+        "observed_events_available": events_available,
+        "observed_events_unavailable_reason": (
+            None if events_available else "no_observed_events"
+        ),
+    }
+
+
 def _pair_evaluation_evidence(
     *,
     labels: np.ndarray,
     candidate_evidence: Mapping[str, Any],
     baseline_evidence: Mapping[str, Any],
+    event_evidence: Mapping[str, Any] | None = None,
+    maturity_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bundle same-index candidate and baseline error evidence."""
-    return {
+    payload: dict[str, Any] = {
         "record_count": int(labels.size),
         "actual_sum": float(np.sum(labels)),
         "abs_actual_sum": float(np.sum(np.abs(labels))),
@@ -1271,6 +1341,11 @@ def _pair_evaluation_evidence(
         "candidate": dict(candidate_evidence),
         "baseline": dict(baseline_evidence),
     }
+    if event_evidence is not None:
+        payload.update(dict(event_evidence))
+    if maturity_evidence is not None:
+        payload.update(dict(maturity_evidence))
+    return payload
 
 
 def _compare_metric_evidence(
@@ -1279,21 +1354,47 @@ def _compare_metric_evidence(
     baseline_metrics: Mapping[str, float | None],
     candidate_evidence: Mapping[str, Any],
     baseline_evidence: Mapping[str, Any],
+    event_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare candidate and baseline metrics with explicit comparability guards."""
-    wape_comparable = (
+    events_available = (
+        True
+        if event_evidence is None
+        else bool(event_evidence.get("observed_events_available"))
+    )
+    events_unavailable_reason = (
+        None
+        if events_available
+        else str(
+            event_evidence.get("observed_events_unavailable_reason")
+            or "no_observed_events"
+        )
+    )
+    wape_inputs_available = (
         bool(candidate_evidence.get("wape_available"))
         and bool(baseline_evidence.get("wape_available"))
         and candidate_metrics.get("wape") is not None
         and baseline_metrics.get("wape") is not None
     )
-    wape_non_comparable_reason = None
-    if not wape_comparable:
-        wape_non_comparable_reason = (
+    wape_input_reason: str | None = None
+    if not wape_inputs_available:
+        wape_input_reason = str(
             candidate_evidence.get("wape_unavailable_reason")
             or baseline_evidence.get("wape_unavailable_reason")
             or "wape_unavailable"
         )
+    non_comparable_reasons = [
+        reason
+        for reason in (wape_input_reason, events_unavailable_reason)
+        if reason
+    ]
+    wape_comparable = wape_inputs_available and events_available
+    point_metrics_comparable = wape_comparable
+    wape_non_comparable_reason = (
+        None
+        if wape_comparable
+        else ";".join(dict.fromkeys(non_comparable_reasons))
+    )
     cand_cov_avail = (
         bool(candidate_evidence.get("interval_available"))
         and candidate_metrics.get("p80_coverage") is not None
@@ -1302,7 +1403,7 @@ def _compare_metric_evidence(
         bool(baseline_evidence.get("interval_available"))
         and baseline_metrics.get("p80_coverage") is not None
     )
-    interval_coverage_comparable = cand_cov_avail and base_cov_avail
+    interval_coverage_comparable = cand_cov_avail and base_cov_avail and events_available
     interval_reasons: list[str] = []
     if not cand_cov_avail:
         interval_reasons.append(
@@ -1318,18 +1419,28 @@ def _compare_metric_evidence(
                 or "baseline_prediction_interval_unavailable"
             )
         )
+    if not events_available and events_unavailable_reason is not None:
+        interval_reasons.append(events_unavailable_reason)
     return {
-        "point_metrics_comparable": wape_comparable,
+        "point_metrics_comparable": point_metrics_comparable,
         "point_metrics_non_comparable_reason": wape_non_comparable_reason,
         "wape_comparable": wape_comparable,
         "wape_non_comparable_reason": wape_non_comparable_reason,
-        "mae_delta": float(candidate_metrics["mae"]) - float(baseline_metrics["mae"]),
+        "mae_delta": (
+            float(candidate_metrics["mae"]) - float(baseline_metrics["mae"])
+            if point_metrics_comparable
+            else None
+        ),
         "wape_delta": (
             float(candidate_metrics["wape"]) - float(baseline_metrics["wape"])
             if wape_comparable
             else None
         ),
-        "bias_delta": float(candidate_metrics["bias"]) - float(baseline_metrics["bias"]),
+        "bias_delta": (
+            float(candidate_metrics["bias"]) - float(baseline_metrics["bias"])
+            if point_metrics_comparable
+            else None
+        ),
         "interval_coverage_comparable": interval_coverage_comparable,
         "interval_coverage_non_comparable_reason": (
             None
@@ -1422,16 +1533,23 @@ def _segment_validation(
             baseline_upper[selected] if baseline_upper is not None else None,
             interval_unavailable_reason=baseline_interval_unavailable_reason,
         )
+        seg_event_evidence: dict[str, Any] | None = None
+        if spec.kind is ModelKind.SURVIVAL:
+            seg_rows = [rows[index] for index in segment_indexes]
+            seg_event_evidence = _survival_event_evidence(seg_rows)
+            candidate_metrics["observed_event_rate"] = seg_event_evidence["observed_event_rate"]
         evidence = _pair_evaluation_evidence(
             labels=seg_labels,
             candidate_evidence=candidate_evidence,
             baseline_evidence=baseline_evidence,
+            event_evidence=seg_event_evidence,
         )
         comparison = _compare_metric_evidence(
             candidate_metrics=candidate_metrics,
             baseline_metrics=baseline_metrics,
             candidate_evidence=candidate_evidence,
             baseline_evidence=baseline_evidence,
+            event_evidence=seg_event_evidence,
         )
         segments.append(
             {

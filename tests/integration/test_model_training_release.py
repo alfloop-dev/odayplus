@@ -1005,10 +1005,13 @@ def test_prepare_rows_rejects_labels_not_mature_at_training_as_of() -> None:
 def test_temporal_validation_uses_future_holdout_and_segment_gates() -> None:
     prepared = prepare_model_rows(
         MODEL_SPECS["forecastops"],
-        _loaded(_raw_forecast_rows(120)),
+        _loaded(_raw_forecast_rows(200)),
     )
     training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
     assert max(row.temporal_value for row in training) < min(row.temporal_value for row in holdout)
+    assert max(row.mapping["label_maturity_time"] for row in training) <= min(
+        row.temporal_value for row in holdout
+    )
 
     class PerfectEstimator:
         def predict(self, rows: list[dict[str, Any]]) -> tuple[float, ...]:
@@ -1057,11 +1060,13 @@ def test_forecast_binding_executes_actual_lightgbm_temporal_training() -> None:
         max_normalized_mae=2.0,
         min_p80_coverage=0.0,
     )
-    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(120)))
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(200)))
     training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
     report = _validate_regression_temporally(spec, training, holdout)
     assert report.algorithm == "lightgbm_regressor"
-    assert report.training_rows + report.holdout_rows == 76
+    assert report.training_rows == len(training)
+    assert report.holdout_rows == len(holdout)
+    assert report.training_rows + report.holdout_rows < len(prepared)
     assert report.passed
     assert np_is_finite(report.metrics["normalized_mae"])
 
@@ -1070,7 +1075,7 @@ def test_forecast_temporal_validation_backtests_by_store_group() -> None:
     """Overlapping horizon rows of one store must share a backtest fold."""
     spec = MODEL_SPECS["forecastops"]
     assert spec.backtest_group_columns == ("tenant_id", "store_id")
-    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(120)))
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(200)))
     training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
     captured: dict[str, Any] = {}
 
@@ -1101,7 +1106,7 @@ def test_forecast_temporal_validation_backtests_by_store_group() -> None:
 
 def test_segment_validation_fails_when_holdout_has_no_sufficient_segment() -> None:
     spec = replace(MODEL_SPECS["forecastops"], minimum_segment_rows=100)
-    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(120)))
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(200)))
     training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
 
     class Estimator:
@@ -1133,8 +1138,16 @@ def test_segment_validation_fails_when_holdout_has_no_sufficient_segment() -> No
 
 def test_temporal_validation_records_same_index_baseline_and_model_card_evidence() -> None:
     spec = MODEL_SPECS["forecastops"]
-    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(120)))
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(200)))
     training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
+    first_holdout_time = min(row.temporal_value for row in holdout)
+    first_holdout_prediction_origin = min(
+        row.mapping["prediction_origin_time"] for row in holdout
+    )
+    assert all(
+        row.mapping["label_maturity_time"] <= min(first_holdout_time, first_holdout_prediction_origin)
+        for row in training
+    )
     training_mean = sum(
         float(row.mapping["labels"][spec.label_name]) for row in training
     ) / len(training)
@@ -1188,6 +1201,7 @@ def test_temporal_validation_records_same_index_baseline_and_model_card_evidence
     assert report.baseline_metrics["p80_coverage"] is None
 
     assert report.evaluation_evidence["same_holdout_index"] is True
+    assert report.evaluation_evidence["training_labels_mature_at_cutoff"] is True
     assert report.evaluation_evidence["record_count"] == len(holdout)
     assert report.evaluation_evidence["baseline"]["prediction_sum"] == pytest.approx(
         training_mean * len(holdout)
@@ -1267,7 +1281,7 @@ def test_temporal_validation_records_same_index_baseline_and_model_card_evidence
 
 def test_temporal_validation_fails_closed_on_zero_denominator_overall_and_segment() -> None:
     spec = MODEL_SPECS["forecastops"]
-    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(120)))
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(200)))
     training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
 
     def _zero_label_row(row: Any) -> Any:
@@ -1382,7 +1396,7 @@ def test_temporal_validation_marks_missing_or_invalid_intervals_unavailable(
     expected_reason: str,
 ) -> None:
     spec = MODEL_SPECS["forecastops"]
-    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(120)))
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(200)))
     training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
 
     class PointOnlyEstimator:
@@ -1438,7 +1452,7 @@ def test_temporal_validation_marks_missing_or_invalid_intervals_unavailable(
 
 def test_temporal_validation_rejects_empty_or_leaked_partitions_and_records_excluded_segments() -> None:
     spec = MODEL_SPECS["forecastops"]
-    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(120)))
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(200)))
     training, holdout = _temporal_split(prepared, holdout_fraction=0.20)
 
     class Estimator:
@@ -1471,6 +1485,20 @@ def test_temporal_validation_rejects_empty_or_leaked_partitions_and_records_excl
             holdout[1:],
             trainer=trainer,
         )
+    immature_pre_cutoff = tuple(
+        row
+        for row in prepared
+        if row.temporal_value < min(row_h.temporal_value for row_h in holdout)
+        and row.mapping["label_maturity_time"] > min(row_h.temporal_value for row_h in holdout)
+    )
+    assert immature_pre_cutoff
+    with pytest.raises(ModelReadyDataError, match="not mature by holdout cutoff"):
+        _validate_regression_temporally(
+            spec,
+            (*training, immature_pre_cutoff[0]),
+            holdout,
+            trainer=trainer,
+        )
 
     store1_holdout = [row for row in holdout if row.segment_value == "store-1"]
     store2_holdout = [row for row in holdout if row.segment_value == "store-2"][:2]
@@ -1495,9 +1523,103 @@ def test_temporal_validation_rejects_empty_or_leaked_partitions_and_records_excl
     )
 
 
+def test_forecast_short_window_rejects_immature_training_labels_and_post_cutoff_revenue_is_isolated() -> None:
+    spec = MODEL_SPECS["forecastops"]
+
+    # 1. Short window (60 days -> cutoff day 26): all pre-cutoff training horizons mature after cutoff.
+    short_prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(120)))
+    with pytest.raises(ModelReadyDataError, match="immature row"):
+        _temporal_split(short_prepared, holdout_fraction=0.20)
+
+    # Single mature training row (below minimum 2) also fails closed.
+    long_prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(240)))
+    long_training, long_holdout = _temporal_split(long_prepared, holdout_fraction=0.20)
+    with pytest.raises(ModelReadyDataError, match="non-empty"):
+        _validate_regression_temporally(
+            spec,
+            long_training[:1],
+            long_holdout,
+            trainer=lambda **_kwargs: None,
+        )
+
+    # 2. Long window (120 days): mutating daily_net_revenue ONLY on/after holdout cutoff
+    # must leave training labels and baseline predictions completely unchanged.
+    cutoff_date = min(row.temporal_value for row in long_holdout).date()
+    first_holdout_prediction_origin = min(
+        row.mapping["prediction_origin_time"] for row in long_holdout
+    )
+    assert all(
+        row.mapping["label_maturity_time"] <= min(row.temporal_value for row in long_holdout)
+        and row.mapping["label_maturity_time"] <= first_holdout_prediction_origin
+        for row in long_training
+    )
+
+    base_rows = _raw_forecast_rows(240)
+    mutated_rows = [
+        {
+            **row,
+            "daily_net_revenue": (
+                float(row["daily_net_revenue"]) + 50_000.0
+                if row["date"] >= cutoff_date
+                else float(row["daily_net_revenue"])
+            ),
+        }
+        for row in base_rows
+    ]
+
+    class MeanCapturingEstimator:
+        def __init__(self, mean_label: float) -> None:
+            self._mean = mean_label
+
+        def predict(self, rows: list[dict[str, Any]]) -> tuple[float, ...]:
+            return tuple(self._mean for _ in rows)
+
+        def predict_interval(
+            self,
+            rows: list[dict[str, Any]],
+        ) -> tuple[tuple[float, ...], tuple[float, ...]]:
+            return tuple(self._mean - 10.0 for _ in rows), tuple(self._mean + 10.0 for _ in rows)
+
+    captured_labels: list[list[float]] = []
+
+    def capturing_trainer(*, labels: list[float], **_kwargs: Any) -> Any:
+        captured_labels.append(list(labels))
+        mean_val = sum(labels) / len(labels)
+        return SimpleNamespace(
+            estimator=MeanCapturingEstimator(mean_val),
+            resolved_algorithm="lightgbm_quantile",
+        )
+
+    base_prepared = prepare_model_rows(spec, _loaded(base_rows))
+    base_train, base_holdout = _temporal_split(base_prepared, holdout_fraction=0.20)
+    base_report = _validate_regression_temporally(
+        spec,
+        base_train,
+        base_holdout,
+        trainer=capturing_trainer,
+    )
+
+    mutated_prepared = prepare_model_rows(spec, _loaded(mutated_rows))
+    mutated_train, mutated_holdout = _temporal_split(mutated_prepared, holdout_fraction=0.20)
+    mutated_report = _validate_regression_temporally(
+        spec,
+        mutated_train,
+        mutated_holdout,
+        trainer=capturing_trainer,
+    )
+
+    assert base_report.cutoff == mutated_report.cutoff
+    assert captured_labels[0] == pytest.approx(captured_labels[1])
+    assert base_report.evaluation_evidence["baseline"]["prediction_sum"] == pytest.approx(
+        mutated_report.evaluation_evidence["baseline"]["prediction_sum"]
+    )
+    assert mutated_report.evaluation_evidence["actual_sum"] > base_report.evaluation_evidence["actual_sum"]
+
+
 def _raw_liquidity_rows(
     *,
     zero_holdout_durations: bool = False,
+    censored_holdout_segments: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     start = datetime(2026, 1, 1, tzinfo=UTC)
     rows: list[dict[str, Any]] = []
@@ -1506,6 +1628,8 @@ def _raw_liquidity_rows(
         store_id = str(index % 4 + 1)
         segment = "prime" if index % 2 == 0 else "secondary"
         sold = index % 3 != 0
+        if censored_holdout_segments and index >= 120 and segment in censored_holdout_segments:
+            sold = False
         duration = 0.0 if (zero_holdout_durations and index >= 120) else float(20 + (index % 15))
         rows.append(
             {
@@ -1638,13 +1762,130 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
     assert zero_report.metrics["normalized_mae"] is None
     assert any("zero actual denominator" in rule for rule in zero_report.failed_rules)
 
+    # Mixed survival segments: secondary has positive durations but 0 observed events,
+    # prime has observed events. Approval gate (overall event rate + normalized_mae)
+    # still passes, while secondary suppresses deltas and marks no_observed_events.
+    mixed_loaded = replace(
+        loaded,
+        rows=tuple(_raw_liquidity_rows(censored_holdout_segments={"secondary"})),
+    )
+    mixed_prepared = prepare_model_rows(spec, mixed_loaded)
+    m_train, m_holdout = _temporal_split(mixed_prepared, holdout_fraction=spec.holdout_fraction)
+    mixed_report = _validate_survival_temporally(spec, m_train, m_holdout)
+    assert mixed_report.passed
+    assert mixed_report.metrics["observed_event_rate"] > 0.0
+    assert mixed_report.evaluation_evidence["observed_events_available"] is True
+    assert mixed_report.evaluation_evidence["observed_event_count"] > 0
+    assert mixed_report.comparison["point_metrics_comparable"] is True
+    assert mixed_report.comparison["wape_comparable"] is True
+    assert mixed_report.comparison["mae_delta"] is not None
+
+    by_segment = {seg["segment_value"]: seg for seg in mixed_report.segments}
+    assert by_segment["prime"]["metrics"]["observed_event_rate"] > 0.0
+    assert by_segment["prime"]["evidence"]["observed_events_available"] is True
+    assert by_segment["prime"]["comparison"]["point_metrics_comparable"] is True
+    assert by_segment["prime"]["comparison"]["wape_comparable"] is True
+    assert by_segment["prime"]["comparison"]["mae_delta"] is not None
+
+    sec_seg = by_segment["secondary"]
+    assert isinstance(sec_seg["metrics"]["normalized_mae"], float)
+    assert sec_seg["metrics"]["observed_event_rate"] == 0.0
+    assert sec_seg["evidence"]["observed_event_count"] == 0
+    assert sec_seg["evidence"]["observed_events_available"] is False
+    assert sec_seg["evidence"]["observed_events_unavailable_reason"] == "no_observed_events"
+    assert sec_seg["comparison"]["point_metrics_comparable"] is False
+    assert sec_seg["comparison"]["point_metrics_non_comparable_reason"] == "no_observed_events"
+    assert sec_seg["comparison"]["wape_comparable"] is False
+    assert sec_seg["comparison"]["wape_non_comparable_reason"] == "no_observed_events"
+    assert sec_seg["comparison"]["mae_delta"] is None
+    assert sec_seg["comparison"]["wape_delta"] is None
+    assert sec_seg["comparison"]["bias_delta"] is None
+    assert sec_seg["comparison"]["p80_coverage_delta"] is None
+    assert "no_observed_events" in sec_seg["comparison"]["interval_coverage_non_comparable_reason"]
+
+    mixed_repo = InMemoryLearningHubRepository()
+    mixed_service = LearningHubService(repository=mixed_repo)
+    mixed_app = BoundedModelTrainingRelease(
+        source=SimpleNamespace(inventory=lambda _s: None, load=lambda _s, _b: mixed_loaded),
+        service=mixed_service,
+        artifact_store=GcsArtifactStore("gs://oday-model-artifacts/production", FakeGcsTransport()),
+        git_sha="abc1234",
+        actor="ml-training-operator",
+        decision_policy=policy,
+    )
+    mixed_result = mixed_app.train(
+        spec=spec,
+        version="2026.07.24.2",
+        bounds=mixed_loaded.bounds,
+    )
+    mixed_report_json = json.loads(
+        json.dumps(mixed_result.temporal_validation.to_dict(), allow_nan=False)
+    )
+    mixed_card = mixed_repo.get_model_card(spec.model_name, "2026.07.24.2")
+    assert mixed_card is not None
+    mixed_card_json = json.loads(json.dumps(mixed_card.to_dict(), allow_nan=False))
+    assert mixed_card_json["segment_metrics"] == mixed_report_json["segments"]
+    sec_card_seg = next(
+        seg for seg in mixed_card_json["segment_metrics"] if seg["segment_value"] == "secondary"
+    )
+    assert sec_card_seg["comparison"]["wape_comparable"] is False
+    assert sec_card_seg["comparison"]["mae_delta"] is None
+    assert sec_card_seg["comparison"]["wape_delta"] is None
+    assert sec_card_seg["comparison"]["bias_delta"] is None
+
+    # All-no-events survival holdout: fails closed and marks overall + every segment
+    # as non-comparable with no_observed_events and suppressed deltas.
+    no_event_loaded = replace(
+        loaded,
+        rows=tuple(_raw_liquidity_rows(censored_holdout_segments={"prime", "secondary"})),
+    )
+    no_event_prepared = prepare_model_rows(spec, no_event_loaded)
+    ne_train, ne_holdout = _temporal_split(no_event_prepared, holdout_fraction=spec.holdout_fraction)
+    no_event_report = _validate_survival_temporally(spec, ne_train, ne_holdout)
+    assert not no_event_report.passed
+    assert "temporal holdout has no observed survival events" in no_event_report.failed_rules
+    assert isinstance(no_event_report.metrics["normalized_mae"], float)
+    assert no_event_report.metrics["observed_event_rate"] == 0.0
+    assert no_event_report.evaluation_evidence["observed_event_count"] == 0
+    assert no_event_report.evaluation_evidence["observed_events_available"] is False
+    assert no_event_report.evaluation_evidence["observed_events_unavailable_reason"] == "no_observed_events"
+    assert no_event_report.comparison["point_metrics_comparable"] is False
+    assert no_event_report.comparison["point_metrics_non_comparable_reason"] == "no_observed_events"
+    assert no_event_report.comparison["wape_comparable"] is False
+    assert no_event_report.comparison["wape_non_comparable_reason"] == "no_observed_events"
+    assert no_event_report.comparison["mae_delta"] is None
+    assert no_event_report.comparison["wape_delta"] is None
+    assert no_event_report.comparison["bias_delta"] is None
+    assert no_event_report.comparison["p80_coverage_delta"] is None
+    for seg in no_event_report.segments:
+        assert seg["evidence"]["observed_events_available"] is False
+        assert seg["evidence"]["observed_events_unavailable_reason"] == "no_observed_events"
+        assert seg["comparison"]["wape_comparable"] is False
+        assert seg["comparison"]["wape_non_comparable_reason"] == "no_observed_events"
+        assert seg["comparison"]["mae_delta"] is None
+        assert seg["comparison"]["wape_delta"] is None
+        assert seg["comparison"]["bias_delta"] is None
+    serialized_ne_report = json.loads(json.dumps(no_event_report.to_dict(), allow_nan=False))
+    ne_card = _model_card(
+        spec=spec,
+        version="2026.07.24.3",
+        dataset_snapshot_id="ds-ne",
+        validation_run_id="val-ne",
+        temporal=no_event_report,
+        metrics=no_event_report.metrics,
+        bounds=(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 1, tzinfo=UTC)),
+    )
+    serialized_ne_card = json.loads(json.dumps(ne_card.to_dict(), allow_nan=False))
+    assert serialized_ne_card["calibration_summary"]["comparison"] == serialized_ne_report["comparison"]
+    assert serialized_ne_card["segment_metrics"] == serialized_ne_report["segments"]
+
 
 def test_non_forecast_sitescore_and_end_to_end_train_persist_traceable_evidence() -> None:
     # 1. Non-Forecast regression model (sitescore)
     sitescore_spec = MODEL_SPECS["sitescore"]
     start = datetime(2026, 1, 1, tzinfo=UTC)
     sitescore_rows = []
-    for index in range(210):
+    for index in range(300):
         opened = start + timedelta(days=index // 2)
         fmt = "flagship" if index % 2 == 0 else "express"
         prior_rev = 500_000.0 + index * 1000.0
@@ -1675,7 +1916,7 @@ def test_non_forecast_sitescore_and_end_to_end_train_persist_traceable_evidence(
     sitescore_loaded = LoadedModelReadyRows(
         rows=tuple(sitescore_rows),
         relation=sitescore_spec.relation,
-        bounds=DataBounds(start, datetime(2026, 6, 1, tzinfo=UTC), 1000),
+        bounds=DataBounds(start, datetime(2026, 7, 1, tzinfo=UTC), 1000),
         query_sha256="c" * 64,
         as_of_time=datetime(2026, 10, 1, tzinfo=UTC),
     )
@@ -1709,7 +1950,7 @@ def test_non_forecast_sitescore_and_end_to_end_train_persist_traceable_evidence(
     # 2. End-to-end Forecast BoundedModelTrainingRelease.train() artifact + ModelCard wiring
     pytest.importorskip("lightgbm")
     forecast_spec = MODEL_SPECS["forecastops"]
-    loaded_forecast = _loaded(_raw_forecast_rows(160))
+    loaded_forecast = _loaded(_raw_forecast_rows(200))
     policy = DecisionPolicy(
         policy_version_id="test-forecast-policy-v1:tenant-1",
         policy_label="test-forecast-policy-v1",
