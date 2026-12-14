@@ -12027,7 +12027,7 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertFalse(supervisor.reassign_tasks_after_review_churn(self._escalation_config(), {}, status))
             persist.assert_not_called()
 
-    def test_review_churn_supervisor_plan_is_one_shot_and_preserves_work(self) -> None:
+    def test_review_churn_decision_wait_is_one_shot_and_preserves_work(self) -> None:
         for task_id, count in (("RECOVERY-A", 4), ("RECOVERY-B", 12), ("RECOVERY-C", 98)):
             config = self._escalation_config()
             status = self._churn_status(count)
@@ -12055,80 +12055,151 @@ class WorkerReassignmentTests(unittest.TestCase):
                 # Exercise the real reassignment writer, not a test-only plan store.
                 self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, {}, status))
                 task = status["tasks"][0]
-                self.assertEqual(task["status"], "todo")
+                self.assertEqual(task["status"], "blocked")
                 self.assertEqual(task["owner"], original["owner"])
                 self.assertEqual(task["reviewer"], original["reviewer"])
                 for field in ("branch", "artifacts", "verification", "review_reopen_history", "review_reopen_count"):
                     self.assertEqual(task[field], original[field])
                 self.assertIn("Missing regression for stale revision race", task["next"])
                 self.assertNotIn("worktree lease recovered", task["next"])
-                self.assertIn("Revised repair plan", task["next"])
+                self.assertIn("Awaiting Orchestrator decision", task["next"])
+                self.assertNotIn("Revised repair plan", task["next"])
                 self.assertEqual(task["review_churn_epoch_failed_owners"], ["Codex", "Antigravity"])
                 self.assertEqual(len(status["handoffs"]), 1)
                 self.assertEqual(activity.call_args.args[1]["type"], "review_churn_supervisor_recovery")
                 self.assertTrue(supervisor.agent_can_take_task(config, task["owner"], task, role="owner"))
                 self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, {}, status))
                 self.assertEqual(len(status["handoffs"]), 1)
-                self.assertNotIn("waiting_for", task)
+                self.assertEqual(task["waiting_for"], "Orchestrator")
+                self.assertEqual(status["handoffs"][0]["to"], "Orchestrator")
+                self.assertNotEqual(status["handoffs"][0]["from"], status["handoffs"][0]["to"])
 
-    def test_review_churn_recovery_reaches_native_dispatch_with_real_cas(self) -> None:
+    def test_review_churn_waits_for_authorized_resume_after_orchestrator_plan(self) -> None:
         import dispatch_engine
 
-        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
-            root = Path(directory)
-            config = self._escalation_config()
-            config["paths"] = {key: str(root / key) for key in ("status_file", "activity_log", "event_queue")}
-            config["schema"] = {
-                "tasks_path": "tasks", "task_id_field": "id",
-                "assignee_field": "owner", "reviewer_field": "reviewer",
-            }
-            config["providers"] = {name: {} for name in ("antigravity", "codex", "claude")}
-            config["ready_dispatcher"] = {"helper_execution_lease": {"enabled": False}}
-            status = self._churn_status(12)
-            status.update(blockers=[], handoffs=[], _status_write_revision="initial")
-            task = status["tasks"][0]
-            task.update(
-                branch="task/P3-ESCALATE", task_class="implementation", priority="P1",
-                review_churn_epoch_failed_owners=["Codex"],
-                next="Missing regression for stale revision race",
-            )
-            path = Path(config["paths"]["status_file"])
-            path.write_text(json.dumps(status))
-            Path(config["paths"]["event_queue"]).write_text("")
-            stack.enter_context(mock.patch.dict(os.environ, PANTHEON_STATUS_ROOT=str(root), ORCH_STATUS_ROOT=str(root)))
-            for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks", "normalize_task_assignment_integrity"):
-                stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
-            for name in ("reassign_unavailable_reviewers", "advance_approved_prs_to_merge", "recover_conflicted_review_prs",
-                         "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
-                stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
-            stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
-            stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
-            stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
-            stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
-            events = []
-            stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=lambda _cfg, event: events.append(event) or True))
-            state = {"workers": {}, "queue": {"events": {}}}
-            supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity"])
-            saved = json.loads(path.read_text())
-            self.assertNotEqual(saved["_status_write_revision"], "initial")
-            self.assertEqual(saved["tasks"][0]["status"], "todo")
-            self.assertEqual(saved["tasks"][0]["branch"], task["branch"])
-            self.assertEqual(len(saved["handoffs"]), 1)
-            self.assertEqual(len(events), 1)
-            self.assertEqual(events[0]["reason"], "owned_ready_dispatch")
-            self.assertEqual(events[0]["target_agent"], "Antigravity")
-            self.assertIn("Missing regression for stale revision race", saved["tasks"][0]["next"])
-            # A stale decision cannot overwrite a later wait, nor even replay
-            # the same handoff against the now-advanced board revision.
-            before = path.read_text()
-            self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, status))
-            self.assertEqual(path.read_text(), before)
+        for exhausted in ("owners", "reviewers"):
+            with self.subTest(exhausted=exhausted), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                root = Path(directory)
+                config = self._escalation_config()
+                config["paths"] = {key: str(root / key) for key in ("status_file", "activity_log", "event_queue")}
+                config["schema"] = {
+                    "tasks_path": "tasks", "task_id_field": "id",
+                    "assignee_field": "owner", "reviewer_field": "reviewer",
+                }
+                config["providers"] = {name: {} for name in ("antigravity", "codex", "claude")}
+                config["ready_dispatcher"] = {"helper_execution_lease": {"enabled": False}}
+                status = self._churn_status(12)
+                status.update(blockers=[], handoffs=[], _status_write_revision="initial")
+                task = status["tasks"][0]
+                task.update(
+                    branch="task/P3-ESCALATE", task_class="implementation", priority="P1",
+                    artifacts=["existing.py"], verification=["pytest existing.py"],
+                    review_churn_epoch_failed_owners=["Codex"] if exhausted == "owners" else [],
+                    next="Missing regression for stale revision race",
+                )
+                if exhausted == "reviewers":
+                    config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Antigravity", "Codex"]}
+                    task["review_submission"] = {
+                        "remote_sha": "a" * 40, "source_head": "a" * 40, "source_base": "b" * 40,
+                        "source_authors": ["Antigravity", "Claude"], "submitted_by": "Antigravity",
+                    }
+                path = Path(config["paths"]["status_file"])
+                path.write_text(json.dumps(status))
+                Path(config["paths"]["event_queue"]).write_text("")
+                stack.enter_context(mock.patch.dict(os.environ, PANTHEON_STATUS_ROOT=str(root), ORCH_STATUS_ROOT=str(root)))
+                for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks", "normalize_task_assignment_integrity"):
+                    stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
+                for name in ("reassign_unavailable_reviewers", "advance_approved_prs_to_merge", "recover_conflicted_review_prs",
+                             "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
+                    stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
+                stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
+                stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
+                stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
+                stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
+                events = []
+                stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=lambda _cfg, event: events.append(event) or True))
+                state = {"workers": {}, "queue": {"events": {}}}
+                for _ in range(3):
+                    # Includes the real mainline blocked-task recovery guard.
+                    supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity", "codex", "claude"])
+                    saved = json.loads(path.read_text())
+                    self.assertNotEqual(saved["_status_write_revision"], "initial")
+                    self.assertEqual(saved["tasks"][0]["status"], "blocked")
+                    self.assertEqual(saved["tasks"][0]["waiting_for"], "Orchestrator")
+                    self.assertEqual(saved["tasks"][0]["owner"], "Antigravity")
+                    self.assertEqual(saved["tasks"][0]["reviewer"], "Claude")
+                    self.assertEqual(len(saved["handoffs"]), 1)
+                    self.assertEqual(saved["handoffs"][0]["to"], "Orchestrator")
+                    self.assertEqual(events, [])
+                activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+                self.assertEqual(sum(event["type"] == "review_churn_supervisor_recovery" for event in activities), 1)
+                # A stale decision cannot replay the handoff or overwrite the wait.
+                before = path.read_text()
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, status))
+                self.assertEqual(path.read_text(), before)
 
-    def test_review_churn_never_waives_source_independence_for_a_repair_plan(self) -> None:
+                # Exercise the deployed actor's actual assign transaction on the
+                # isolated board. Only dashboard generation and remote probes
+                # are stubbed, not actor, assignment, source or dispatch policy.
+                config["agents"]["pi"] = {"display_name": "Pi", "provider": "pi"}
+                config["providers"]["pi"] = {}
+                for name, value in (
+                    ("STATUS_ROOT", root), ("STATUS_FILE", path),
+                    ("LOG_FILE", Path(config["paths"]["activity_log"])),
+                ):
+                    stack.enter_context(mock.patch.object(ai_status, name, value))
+                stack.enter_context(mock.patch.object(ai_status, "merged_orchestrator_config", return_value=config))
+                stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=ai_status.save_state))
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=None))
+                stack.enter_context(mock.patch.object(ai_status, "reconcile_status_check_outbox"))
+                plan = "Investigate the stale revision race with a competing-writer regression before repair"
+                verification = ["pytest existing.py race_regression.py"]
+                stack.enter_context(mock.patch.dict(os.environ, {
+                    "AI_NAME": "Orchestrator", "TASK_SUMMARY_ZH": plan,
+                    "TASK_METADATA_JSON": json.dumps({"verification": verification}),
+                }))
+                self.assertEqual(ai_status.main(["ai_status.py", "assign", task["id"], "Antigravity", "Pi"]), 0)
+                decided = json.loads(path.read_text())["tasks"][0]
+                self.assertEqual(decided["summary_zh"], plan)
+                self.assertEqual(decided["verification"], verification)
+                self.assertEqual(decided["reviewer"], "Pi")
+                self.assertIsNone(dispatch_policy.review_source_block_reason(config, decided, "Pi"))
+                for field in ("branch", "artifacts", "review_reopen_count", "review_submission"):
+                    self.assertEqual(decided.get(field), task.get(field))
+                self.assertEqual(decided["review_churn_epoch_failed_owners"], saved["tasks"][0]["review_churn_epoch_failed_owners"])
+                activities = [json.loads(line) for line in Path(config["paths"]["activity_log"]).read_text().splitlines()]
+                self.assertTrue(any(event["type"] == "assign" and event["agent"] == "Orchestrator" for event in activities))
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity"])
+                self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
+                self.assertEqual(events, [])
+                # Current native CLI boundary: Orchestrator can change the plan
+                # and actors, but cannot resume another actor's card. Do not
+                # hide this missing integration with a mocked status write or
+                # by making the dispatch layer invent its own release rule.
+                before = path.read_text()
+                with self.assertRaisesRegex(SystemExit, "Only the owner.*or reviewer.*can reopen"):
+                    ai_status.main(["ai_status.py", "reopen", task["id"], plan, "--reason=control_plane_recovery"])
+                self.assertEqual(path.read_text(), before)
+                # A genuine owner can use the existing transaction. This is a
+                # boundary regression, not permission for the decision layer
+                # to impersonate that owner; Orchestrator resume is still owed.
+                with mock.patch.dict(os.environ, AI_NAME="Antigravity"):
+                    self.assertEqual(ai_status.main([
+                        "ai_status.py", "reopen", task["id"], plan, "--reason=control_plane_recovery",
+                    ]), 0)
+                supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=["antigravity"])
+                resumed = json.loads(path.read_text())
+                self.assertEqual(resumed["tasks"][0]["status"], "in_progress")
+                self.assertNotIn("waiting_for", resumed["tasks"][0])
+                self.assertEqual(len(resumed["handoffs"]), 1)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["reason"], "owned_in_progress_dispatch")
+                self.assertEqual(events[0]["target_agent"], "Antigravity")
+
+    def test_review_churn_no_independent_reviewer_waits_for_a_decision(self) -> None:
         config = self._escalation_config()
         config["worker_reassignment"]["reviewer_fallbacks"] = {"Claude": ["Antigravity", "Codex"]}
         status = self._churn_status(12)
-        status["tasks"][0]["review_churn_epoch_failed_owners"] = ["Codex"]
         with (
             mock.patch.object(worker_failure_policy, "task_review_source_identity") as source,
             mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
@@ -12138,13 +12209,15 @@ class WorkerReassignmentTests(unittest.TestCase):
             source.return_value.agents = {"Claude", "Codex", "Antigravity"}
             source.return_value.pools = set()
             self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, {}, status))
-        # Keep the existing actors/status, not a new synthetic Human/Ops wait.
-        # Repair planning is not permission to submit/execute an invalid review.
-        self.assertIsNone(persist.call_args.kwargs["new_status"])
-        self.assertIsNone(persist.call_args.kwargs["new_waiting_for"])
+        # Keep the existing actors blocked, not a new synthetic Human/Ops wait.
+        # Only an Orchestrator decision can restore execution eligibility.
+        self.assertEqual(persist.call_args.kwargs["new_status"], "blocked")
+        self.assertEqual(persist.call_args.kwargs["new_waiting_for"], "Orchestrator")
+        self.assertEqual(persist.call_args.kwargs["handoff_to"], "Orchestrator")
         self.assertEqual(persist.call_args.kwargs["new_owner"], "Antigravity")
         self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Claude")
-        self.assertIn("repair reviewer eligibility before review submission", persist.call_args.kwargs["message"])
+        self.assertIn("no independent reviewer is configured", persist.call_args.kwargs["message"])
+        self.assertIn("Awaiting Orchestrator decision", persist.call_args.kwargs["message"])
         self.assertIs(persist.call_args.kwargs["status_snapshot"], status)
 
     def test_review_churn_leaves_live_or_pending_worker_custody_untouched(self) -> None:
@@ -12315,9 +12388,10 @@ class WorkerReassignmentTests(unittest.TestCase):
 
         self.assertTrue(changed)
         kwargs = persist.call_args.kwargs
-        # The native Supervisor revises the plan on the same branch and owner.
-        self.assertEqual(kwargs["new_status"], "todo")
-        self.assertIsNone(kwargs["new_waiting_for"])
+        # The original card waits for a decision; the policy does not make one.
+        self.assertEqual(kwargs["new_status"], "blocked")
+        self.assertEqual(kwargs["new_waiting_for"], "Orchestrator")
+        self.assertEqual(kwargs["handoff_to"], "Orchestrator")
         self.assertEqual(kwargs["new_owner"], "Codex2")
         self.assertIn("Supervisor review recovery", kwargs["message"])
         self.assertIn("Antigravity, Codex2", kwargs["message"])
