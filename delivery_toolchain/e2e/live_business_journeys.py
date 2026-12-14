@@ -1182,7 +1182,13 @@ def operations_expected_state(
         expected["issue.status"] = "waitingevidence" if body.get("checklistStatus") == "blocked" else "observing"
     elif action == "outcome":
         outcome = body.get("outcome")
-        expected["issue.status"] = "closed" if outcome == "effective" and body.get("closeIssue") else "escalated" if outcome in {"ineffective", "inconclusive"} else "outcomeready"
+        expected["issue.status"] = (
+            "closed"
+            if outcome == "effective" and body.get("closeIssue")
+            else "escalated"
+            if isinstance(outcome, str) and outcome in {"ineffective", "inconclusive"}
+            else "outcomeready"
+        )
     elif action == "escalate":
         expected["issue.status"] = "escalated"
         if body.get("target") == "growth":
@@ -1371,6 +1377,10 @@ class JourneyScope:
     approval_ref: str = ""
 
     def as_receipt(self) -> dict[str, Any]:
+        price_act = str(_as_dict(self.writes.get("price_action")).get("action") or "")
+        price_body = _as_dict(_as_dict(self.writes.get("price_action")).get("body"))
+        adlift_reason = _as_dict(_as_dict(self.writes.get("adlift_job")).get("body")).get("reason")
+        solve_reason = _as_dict(_as_dict(self.writes.get("solve")).get("body")).get("reason")
         return {
             "tenant_id": self.tenant_id,
             "actors": dict(self.actors),
@@ -1390,6 +1400,19 @@ class JourneyScope:
                 "report_reason_digest": outcome_content_digest({
                     "reason": str(_as_dict(_as_dict(self.writes.get("report")).get("body")).get("message") or "").strip()
                 }) if self.journey_id == "franchise" else None,
+                "solve_reason_digest": (
+                    outcome_content_digest({"reason": solve_reason.strip()})
+                    if self.journey_id == "expansion"
+                    and isinstance(solve_reason, str)
+                    and solve_reason.strip()
+                    else None
+                ),
+                "submit_reason_digest": outcome_content_digest({
+                    "reason": str(
+                        _as_dict(_as_dict(self.writes.get("submit")).get("body")).get("reason")
+                        or "submitted for network planning approval"
+                    ).strip()
+                }) if self.journey_id == "expansion" else None,
                 "approval_reason_digest": outcome_content_digest({
                     "reason": _as_dict(_as_dict(self.writes.get("decide")).get("body")).get("reason")
                 }) if self.journey_id == "expansion" else None,
@@ -1401,12 +1424,19 @@ class JourneyScope:
                 if self.journey_id == "operations" else None,
                 "price_action_reason": (
                     str(
-                        _as_dict(_as_dict(self.writes.get("price_action")).get("body")).get("reason")
-                        or _as_dict(_as_dict(self.writes.get("price_action")).get("body")).get("comment")
-                        or ""
+                        price_body.get("reason")
+                        or price_body.get("comment")
+                        or ("submitted for pilot approval" if price_act == "submit" else f"PriceOps {price_act}")
                     ).strip()
                     or None
                 ) if self.journey_id == "growth" else None,
+                "adlift_job_reason_digest": (
+                    outcome_content_digest({"reason": adlift_reason.strip()})
+                    if self.journey_id == "growth"
+                    and isinstance(adlift_reason, str)
+                    and adlift_reason.strip()
+                    else None
+                ),
                 "price_action_decision": (
                     str(_as_dict(_as_dict(self.writes.get("price_action")).get("body")).get("decision") or "").strip()
                     or None
@@ -1420,6 +1450,9 @@ class JourneyScope:
                     "original_url_digest": outcome_content_digest({
                         "original_url": _as_dict(_as_dict(self.writes.get("policy_probe")).get("body")).get("original_url")}),
                     "submission_body_digest": outcome_content_digest(_as_dict(_as_dict(self.writes.get("policy_probe")).get("body"))),
+                    "reason_digest": outcome_content_digest({
+                        "reason": str(_as_dict(_as_dict(self.writes.get("policy_probe")).get("body")).get("reason") or "").strip()
+                    }),
                 } if self.journey_id == "intake" else None,
             },
         }
@@ -1522,7 +1555,8 @@ def journey_scope(
     writes = {str(k): v for k, v in _as_dict(entry.get("writes")).items() if isinstance(v, Mapping)}
     for key, allowed in spec.writes_allowed.items():
         write = _as_dict(writes.get(key))
-        action = str(write.get("action") or "")
+        raw_action = write.get("action")
+        action = raw_action if isinstance(raw_action, str) else ""
         if action not in allowed:
             blockers.append(
                 (
@@ -1632,7 +1666,8 @@ def journey_scope(
                        for value in _as_dict(operation_scope).values())):
             blockers.append(("scope-authorization", "writes.policy_probe.body requires authored native URL input, reason and all four explicit scope axes"))
         decision = _as_dict(writes.get("decide"))
-        if decision.get("action") in {"revise", "duplicate"}:
+        decision_action = decision.get("action")
+        if isinstance(decision_action, str) and decision_action in {"revise", "duplicate"}:
             target = records.get("target_listing_id")
             if not target or _as_dict(decision.get("body")).get("targetListingId") != target:
                 blockers.append(
@@ -2965,6 +3000,91 @@ class JourneyRunner:
                 )
                 and ok
             )
+        if self.spec.policy is not None:
+            policy_outcome = _as_dict(self.result.policy_outcome)
+            submitted = _as_dict(policy_outcome.get("submission"))
+            if submitted:
+                policy_step = self.spec.policy.submit
+                request_corr = str(policy_outcome.get("correlation_id") or "")
+                native_corr = str(submitted.get("correlation_id") or "")
+                auth_response, auth_events = self.audit_events(policy_step.actor, request_corr)
+                authorization = next(
+                    (
+                        event
+                        for event in auth_events
+                        if event.get("event_type") == SECURITY_EVENT_TYPE
+                        and str(event.get("outcome") or event.get("result") or "").lower() == "allow"
+                        and _present(event.get("event_id"))
+                        and event.get("actor") == self.scope.account_ids.get(policy_step.actor)
+                        and _canonical_uuid(_as_dict(event.get("metadata")).get("tenant_id"))
+                        == self.scope.tenant_id
+                    ),
+                    None,
+                )
+                if native_corr == request_corr:
+                    biz_response, biz_events = auth_response, auth_events
+                else:
+                    biz_response, biz_events = self.audit_events(policy_step.actor, native_corr)
+                expected = expected_audit_binding(
+                    self.spec,
+                    policy_step,
+                    scope_receipt,
+                    self.captured,
+                    self.result.correlation_ids,
+                    policy_outcome=policy_outcome,
+                )
+                matched_ref = None
+                if authorization is not None:
+                    for event in biz_events:
+                        if event.get("event_type") == SECURITY_EVENT_TYPE:
+                            continue
+                        meta = _as_dict(event.get("metadata"))
+                        if _canonical_uuid(meta.get("tenant_id")) != self.scope.tenant_id:
+                            continue
+                        reason_val = ""
+                        for key in ("reason", "note", "comment", "message"):
+                            raw_reason = meta.get(key)
+                            if isinstance(raw_reason, str) and raw_reason.strip():
+                                reason_val = raw_reason.strip()
+                                break
+                        if not reason_val:
+                            raw_reason = event.get("reason")
+                            if isinstance(raw_reason, str) and raw_reason.strip():
+                                reason_val = raw_reason.strip()
+                        candidate = {
+                            "write": policy_step.name,
+                            "correlation_id": event.get("correlation_id"),
+                            "event_id": event.get("event_id"),
+                            "event_type": event.get("event_type"),
+                            "source": "platform",
+                            "actor": event.get("actor"),
+                            "action": event.get("action"),
+                            "entity": event.get("resource"),
+                            "reason_digest": (
+                                outcome_content_digest({"reason": reason_val}) if reason_val else ""
+                            ),
+                            "authorization_event_id": authorization["event_id"],
+                            "authorization_correlation_id": request_corr,
+                        }
+                        if audit_ref_matches_binding(candidate, expected):
+                            matched_ref = candidate
+                            break
+                if matched_ref is not None:
+                    self.result.audit_refs.append(matched_ref)
+                ok = (
+                    self.result.check(
+                        matched_ref is not None and authorization is not None,
+                        f"audit:{policy_step.name}",
+                        (
+                            f"authStatus={auth_response.status} bizStatus={biz_response.status} "
+                            f"source={expected.source} "
+                            f"businessEvent={'found' if matched_ref is not None else 'missing'} "
+                            f"authorizationEvent={'found' if authorization else 'missing'}"
+                        ),
+                        "audit",
+                    )
+                    and ok
+                )
         return ok
 
     def _domain_audits(self) -> tuple[DomainAuditSpec, ...]:
@@ -2975,6 +3095,7 @@ class JourneyRunner:
         if policy is None:
             return True
         response, correlation_id = self.send(policy.submit, label="policy")
+        self.result.correlation_ids[policy.submit.name] = correlation_id
         # The original native admission owner creates a SUBMITTED graph. It
         # does not synchronously evaluate source policy or return legacy READY.
         submitted = response.payload
@@ -3000,7 +3121,8 @@ class JourneyRunner:
             while True:
                 readback, _ = self.send(Step("policy_readback", "GET", policy.readback_path), label="policy-readback")
                 if (readback.failed or readback.status != 200
-                        or readback.payload.get("processing_state") not in {
+                        or not isinstance(readback.payload.get("processing_state"), str)
+                        or readback.payload["processing_state"] not in {
                             "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY"}
                         or self.monotonic() >= deadline):
                     break
@@ -3045,7 +3167,8 @@ class JourneyRunner:
                 and row.get("submitted_at") == submitted["submitted_at"]
                 and row.get("correlation_id") == submitted["correlation_id"]
                 and row.get("processing_state") == policy.quarantine_stage
-                and source.get("recorded_policy_state") in policy.blocked_policies
+                and isinstance(source.get("recorded_policy_state"), str)
+                and source["recorded_policy_state"] in policy.blocked_policies
                 and source.get("source_id") == authorized.get("source_id")
                 and original.get("masked") is False
                 and outcome["original_url_digest"] == authorized.get("original_url_digest")
@@ -3148,8 +3271,8 @@ class JourneyRunner:
             return
         if not self.readback(before):
             return
-        self.verify_audit()
         self.verify_policy()
+        self.verify_audit()
 
 
 # ---------------------------------------------------------------------------
@@ -3488,6 +3611,11 @@ class ExpectedAuditBinding:
     event_type_prefix: str = ""
     reason_exact: str | None = None
     reason_digest: str | None = None
+    event_id_exact: str | None = None
+    require_reason_exact: bool = False
+    require_reason_digest: bool = False
+    reason_as_digest_only: bool = False
+    authorization_correlation_id: str | None = None
 
 
 def expected_audit_binding(
@@ -3496,6 +3624,8 @@ def expected_audit_binding(
     scope_receipt: Mapping[str, Any],
     captured: Mapping[str, Any],
     correlation_ids: Mapping[str, Any],
+    *,
+    policy_outcome: Mapping[str, Any] | None = None,
 ) -> ExpectedAuditBinding:
     """Return the authoritative actor/action/entity/reason/correlation contract for one write."""
 
@@ -3538,6 +3668,7 @@ def expected_audit_binding(
             correlation_id=corr,
             event_type_exact=PRICEOPS_AUDIT_EVENTS.get(price_act),
             reason_exact=str(outcomes.get("price_action_reason") or "").strip() or None,
+            require_reason_exact=True,
         )
     if spec.journey_id == "growth" and step.name == "adlift_job":
         job_id = captured.get("adlift_job_id")
@@ -3548,6 +3679,7 @@ def expected_audit_binding(
             entity=f"adlift/incrementality-job/{job_id}" if _present(job_id) else None,
             correlation_id=corr,
             event_type_prefix="adlift.incrementality_evaluated",
+            reason_digest=str(outcomes.get("adlift_job_reason_digest") or "") or None,
         )
     if spec.journey_id == "expansion" and step.name == "solve":
         store_id = records.get("rebalance_store_id")
@@ -3558,6 +3690,7 @@ def expected_audit_binding(
             entity=f"operator/network-rebalance/stores/{store_id}" if _present(store_id) else None,
             correlation_id=corr,
             event_type_prefix="rebalance.netplan.solved",
+            reason_digest=str(outcomes.get("solve_reason_digest") or "") or None,
         )
     if spec.journey_id == "expansion" and step.name == "submit":
         scenario_id = records.get("scenario_id")
@@ -3568,6 +3701,8 @@ def expected_audit_binding(
             entity=f"netplan/scenarios/{scenario_id}/submit" if _present(scenario_id) else None,
             correlation_id=corr,
             event_type_prefix="netplan.submitted",
+            reason_digest=str(outcomes.get("submit_reason_digest") or "") or None,
+            require_reason_digest=True,
         )
     if spec.journey_id == "expansion" and step.name == "decide":
         scenario_id = records.get("scenario_id")
@@ -3579,6 +3714,7 @@ def expected_audit_binding(
             correlation_id=corr,
             event_type_prefix="netplan.approved",
             reason_digest=str(outcomes.get("approval_reason_digest") or "") or None,
+            require_reason_digest=True,
         )
     if spec.journey_id == "governance" and step.name == "decision":
         gov = _as_dict(outcomes.get("governance"))
@@ -3591,6 +3727,7 @@ def expected_audit_binding(
             correlation_id=corr,
             event_type_exact="operator.governance.decision",
             reason_exact=str(gov.get("audit_reason") or "").strip() or None,
+            require_reason_exact=True,
         )
     if spec.journey_id == "franchise" and step.name == "report":
         report_id = captured.get("report_id")
@@ -3602,6 +3739,7 @@ def expected_audit_binding(
             correlation_id=corr,
             event_type_prefix="operator.shell.franchisee.report",
             reason_digest=str(outcomes.get("report_reason_digest") or "") or None,
+            require_reason_digest=True,
         )
     if spec.journey_id == "intake" and step.name == "decide":
         decide_act = str(actions.get("decide") or "")
@@ -3614,6 +3752,28 @@ def expected_audit_binding(
             correlation_id=corr,
             event_type_exact="network_listings.intake.decided",
             reason_digest=str(outcomes.get("intake_reason_digest") or "") or None,
+            require_reason_digest=True,
+        )
+    if spec.policy is not None and step.name == spec.policy.submit.name:
+        policy_data = _as_dict(policy_outcome)
+        submitted = _as_dict(policy_data.get("submission"))
+        authorized_probe = _as_dict(outcomes.get("policy_probe"))
+        intake_id = _canonical_uuid(submitted.get("intake_id"))
+        native_corr = _canonical_uuid(submitted.get("correlation_id"))
+        audit_event_id = _canonical_uuid(submitted.get("audit_event_id"))
+        auth_corr = policy_data.get("correlation_id")
+        return ExpectedAuditBinding(
+            source="platform",
+            actor=actor,
+            action="intake.create",
+            entity=f"canonical-intakes/{intake_id}" if intake_id else None,
+            correlation_id=native_corr,
+            event_type_exact="intake.submitted",
+            event_id_exact=audit_event_id,
+            reason_digest=str(authorized_probe.get("reason_digest") or "") or None,
+            require_reason_digest=True,
+            reason_as_digest_only=True,
+            authorization_correlation_id=str(auth_corr) if _present(auth_corr) else None,
         )
     return ExpectedAuditBinding(
         source="platform",
@@ -3626,12 +3786,31 @@ def expected_audit_binding(
 
 
 def audit_ref_matches_binding(ref: Mapping[str, Any], binding: ExpectedAuditBinding) -> bool:
-    if ref.get("source") not in DURABLE_AUDIT_SOURCES or ref.get("source") != binding.source:
+    source = ref.get("source")
+    if (
+        not isinstance(source, str)
+        or source not in DURABLE_AUDIT_SOURCES
+        or source != binding.source
+    ):
         return False
-    if not _present(ref.get("event_id")) or not _present(ref.get("authorization_event_id")):
+    event_id = ref.get("event_id")
+    auth_event_id = ref.get("authorization_event_id")
+    if (
+        not isinstance(event_id, str)
+        or not event_id.strip()
+        or not isinstance(auth_event_id, str)
+        or not auth_event_id.strip()
+        or event_id.strip() == auth_event_id.strip()
+    ):
+        return False
+    if binding.event_id_exact is not None and event_id != binding.event_id_exact:
         return False
     if binding.correlation_id is None or ref.get("correlation_id") != binding.correlation_id:
         return False
+    if binding.authorization_correlation_id is not None:
+        auth_corr = ref.get("authorization_correlation_id")
+        if not isinstance(auth_corr, str) or auth_corr != binding.authorization_correlation_id:
+            return False
     event_type = ref.get("event_type")
     if binding.event_type_exact is not None:
         if event_type != binding.event_type_exact:
@@ -3644,12 +3823,35 @@ def audit_ref_matches_binding(ref: Mapping[str, Any], binding: ExpectedAuditBind
         return False
     if not _present(binding.entity) or ref.get("entity") != binding.entity:
         return False
+    if binding.reason_as_digest_only:
+        raw_reason = ref.get("reason")
+        if raw_reason is not None and str(raw_reason).strip():
+            return False
+        ref_digest = ref.get("reason_digest")
+        if (
+            binding.reason_digest is None
+            or not DIGEST_PATTERN.fullmatch(binding.reason_digest)
+            or not isinstance(ref_digest, str)
+            or ref_digest != binding.reason_digest
+        ):
+            return False
+        return True
     reason = ref.get("reason")
     if not isinstance(reason, str) or not reason.strip() or reason != reason.strip():
         return False
-    if binding.reason_exact is not None and reason != binding.reason_exact:
+    if binding.require_reason_exact:
+        if binding.reason_exact is None or reason != binding.reason_exact:
+            return False
+    elif binding.reason_exact is not None and reason != binding.reason_exact:
         return False
-    if binding.reason_digest is not None and (
+    if binding.require_reason_digest:
+        if (
+            binding.reason_digest is None
+            or not DIGEST_PATTERN.fullmatch(binding.reason_digest)
+            or outcome_content_digest({"reason": reason}) != binding.reason_digest
+        ):
+            return False
+    elif binding.reason_digest is not None and (
         not DIGEST_PATTERN.fullmatch(binding.reason_digest)
         or outcome_content_digest({"reason": reason}) != binding.reason_digest
     ):
@@ -3706,6 +3908,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         problems.append("before/after record identity missing or different")
     elif before.get("state") == after.get("state"):
         problems.append("record state unchanged")
+    raw_audit_refs = entry.get("audit_refs")
+    audit_refs = [ref for ref in raw_audit_refs if isinstance(ref, dict)] if isinstance(raw_audit_refs, list) else []
     captures = _as_dict(entry.get("captured"))
     outcomes = _as_dict(scope.get("authorized_outcomes"))
     if spec.journey_id == "intake":
@@ -3744,8 +3948,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and bool(DIGEST_PATTERN.fullmatch(expected_reason_digest))
             and outcome_content_digest({"reason": audit_reason}) == expected_reason_digest
             and any(
-                isinstance(ref, dict) and ref.get("write") == "decide" and ref.get("event_id") == audit_id
-                for ref in entry.get("audit_refs") or []
+                ref.get("write") == "decide" and ref.get("event_id") == audit_id
+                for ref in audit_refs
             )
         )
         if not audit_bound:
@@ -3789,7 +3993,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and audit_row.get("entityRef") == captures.get("governance_entity_ref")
             and audit_row.get("correlationId") == _as_dict(entry.get("correlation_ids")).get("decision")
             and str(audit_row.get("reason") or "") == authorized.get("audit_reason")
-            and any(isinstance(ref, dict) and ref.get("write") == "decision" and ref.get("event_id") == audit_id for ref in entry.get("audit_refs") or [])
+            and authorized.get("audit_reason") == authorized.get("reason")
+            and any(ref.get("write") == "decision" and ref.get("event_id") == audit_id for ref in audit_refs)
         )
         if not fresh or not bound or not audit_bound:
             problems.append("durable governance decision/action/actor/audit binding missing")
@@ -3833,6 +4038,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and isinstance(row.get("unmodelled_constraint_classes"), list)
                 and records.get("unmodelled_class") in row["unmodelled_constraint_classes"]
                 and _present(row.get("decided_at")) and _present(row.get("reason"))
+                and bool(DIGEST_PATTERN.fullmatch(str(outcomes.get("submit_reason_digest") or "")))
+                and bool(DIGEST_PATTERN.fullmatch(str(outcomes.get("approval_reason_digest") or "")))
                 and outcome_content_digest({"reason": row.get("reason")}) == outcomes.get("approval_reason_digest")
             )
         else:
@@ -3842,10 +4049,12 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and row.get("storeId") == records.get("store_id")
                 and row.get("status") == "received"
                 and _present(row.get("createdAt"))
-                and _present(row.get("category")) and _present(row.get("message"))
+                and _present(row.get("category")) and isinstance(row.get("message"), str) and bool(row["message"].strip())
                 and _present(row.get("correlationId"))
                 and row.get("correlationId") == _as_dict(entry.get("correlation_ids")).get("report")
                 and outcome_content_digest({key: row.get(key) for key in ("category", "message")}) == outcomes.get("report_content_digest")
+                and bool(DIGEST_PATTERN.fullmatch(str(outcomes.get("report_reason_digest") or "")))
+                and outcome_content_digest({"reason": row["message"].strip()}) == outcomes.get("report_reason_digest")
             )
         if not fresh or not bound:
             problems.append("fresh named approval binding missing" if approval else "durable written franchise report binding missing")
@@ -3855,10 +4064,17 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         set(str(value) for value in write_correlations)
     ) != len(spec.writes):
         problems.append("write correlation ids missing or reused")
-    audit_refs = [ref for ref in (entry.get("audit_refs") or []) if isinstance(ref, dict)]
     missing_audit: list[str] = []
-    for step in spec.writes:
-        expected = expected_audit_binding(spec, step, scope, captures, correlation_ids)
+    audit_steps = list(spec.writes) + ([spec.policy.submit] if spec.policy is not None else [])
+    for step in audit_steps:
+        expected = expected_audit_binding(
+            spec,
+            step,
+            scope,
+            captures,
+            correlation_ids,
+            policy_outcome=entry.get("policy_outcome"),
+        )
         if not any(
             ref.get("write") == step.name and audit_ref_matches_binding(ref, expected)
             for ref in audit_refs
@@ -3866,16 +4082,19 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             missing_audit.append(step.name)
     if missing_audit:
         problems.append(f"audit refs missing for {missing_audit}")
+    raw_job_refs = entry.get("job_refs")
+    job_refs = raw_job_refs if isinstance(raw_job_refs, list) else []
     if spec.job is not None and not any(
         isinstance(ref, dict)
         and ref.get("status") == "succeeded"
         and _present(ref.get("job_id"))
         and _present(ref.get("result_id"))
         and ref.get("result_id") != ref.get("previous_result_id")
-        for ref in entry.get("job_refs") or []
+        for ref in job_refs
     ):
         problems.append("durable job reference missing or not succeeded")
-    ui_rows = entry.get("ui_checks") or []
+    raw_ui_rows = entry.get("ui_checks")
+    ui_rows = raw_ui_rows if isinstance(raw_ui_rows, list) else []
     for check in spec.ui_checks:
         captures = _as_dict(entry.get("captured"))
         fresh_solve = spec.journey_id != "expansion" or _present(captures.get("solve_completed_at"))
@@ -3951,11 +4170,14 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and policy.get("scope") == authorized["scope"]
             and bool(DIGEST_PATTERN.fullmatch(str(authorized.get("submission_body_digest") or "")))
             and bool(DIGEST_PATTERN.fullmatch(str(authorized.get("original_url_digest") or "")))
+            and bool(DIGEST_PATTERN.fullmatch(str(authorized.get("reason_digest") or "")))
+            and correlation_ids.get(spec.policy.submit.name) == policy.get("correlation_id")
+            and policy.get("correlation_id") not in set(str(value) for value in write_correlations)
             and policy.get("original_url_digest") == authorized["original_url_digest"]
             and _present(submitted.get("submitted_at")) and policy.get("submitted_at") == submitted["submitted_at"]
             and policy.get("native_correlation_id") == submitted.get("correlation_id")
             and policy.get("processing_state") == spec.policy.quarantine_stage and policy.get("intake_method") == "URL"
-            and policy.get("policy") in spec.policy.blocked_policies
+            and isinstance(policy.get("policy"), str) and policy["policy"] in spec.policy.blocked_policies
             and _present(authorized.get("source_id")) and policy.get("source_id") == authorized["source_id"]
             and policy.get("resolution_absent") is True and type(policy.get("evidence_count")) is int
             and policy["evidence_count"] == 0 and type(policy.get("version")) is int and policy["version"] > 1
@@ -4238,6 +4460,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(raw_argv)
+    resolved_class = command_evidence_class([RUNNER_PATH, *raw_argv])
+    if resolved_class is None or resolved_class != args.evidence_class:
+        print(
+            "Business journeys [BLOCKED]: ambiguous or conflicting --evidence-class "
+            "options; refusing without writing receipt"
+        )
+        return 1
     if args.evidence_class == EVIDENCE_SIMULATED:
         conflict = _simulated_output_conflict(args.output)
         if conflict is not None:

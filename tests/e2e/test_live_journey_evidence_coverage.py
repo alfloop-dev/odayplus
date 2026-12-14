@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -584,3 +586,150 @@ def test_resealed_audit_ref_source_and_fields_are_enforced_at_gate(
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["status"] == "BLOCKED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_expansion_submit_nonempty_reason_mismatch_fails_runner_and_gate() -> None:
+    scope = fixtures.scope_document()
+    scope["journeys"]["expansion"]["writes"]["submit"]["body"] = {"reason": "Scoped submission"}
+
+    class UnrelatedReasonWeb(fixtures.BusinessWeb):
+        def event(self, *args: Any, **kwargs: Any) -> str:
+            if len(args) >= 2 and args[1] == "netplan.submitted":
+                kwargs = {**kwargs, "reason": "Unrelated reason"}
+            return super().event(*args, **kwargs)
+
+    receipt, _, _ = fixtures.run(UnrelatedReasonWeb(), scope=scope, selection=["expansion"])
+    entry = receipt["journeys"]["expansion"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "expansion") == {"audit:submit": "audit"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("tamper_mode", ["drop_digest", "forge_digest", "reuse_authz_id"])
+def test_resealed_franchise_audit_reason_or_event_id_forgery_is_blocked(tamper_mode: str) -> None:
+    receipt, _, _ = fixtures.run()
+    franchise = receipt["journeys"]["franchise"]
+    ref = franchise["audit_refs"][0]
+    if tamper_mode == "drop_digest":
+        ref["reason"] = "Unrelated non-empty reason"
+        franchise["scope"]["authorized_outcomes"].pop("report_reason_digest")
+    elif tamper_mode == "forge_digest":
+        ref["reason"] = "Unrelated non-empty reason"
+        franchise["scope"]["authorized_outcomes"]["report_reason_digest"] = (
+            fixtures.bj.outcome_content_digest({"reason": "Unrelated non-empty reason"})
+        )
+    else:
+        ref["event_id"] = ref["authorization_event_id"]
+
+    fixtures.reseal(receipt)
+    assert "business_journey:franchise" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_intake_policy_write_response_only_audit_fails_runner_and_gate() -> None:
+    web = fixtures.BusinessWeb()
+    web.write_response_audit_only.add("intake_policy")
+    receipt, _, _ = fixtures.run(web, selection=["intake"])
+
+    entry = receipt["journeys"]["intake"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "intake") == {"audit:policy_blocked_submission": "audit"}
+    assert [ref["write"] for ref in entry["audit_refs"]] == ["decide"]
+    sub_id = entry["policy_outcome"]["submission"]["audit_event_id"]
+    assert not any(e.get("event_id") == sub_id for e in web.audit)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_intake_policy_audit_reason_mismatch_fails_runner_and_gate() -> None:
+    class TamperedPolicyAuditWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path.endswith("/canonical-intakes") and resp.status < 400:
+                for event in reversed(self.audit):
+                    if event.get("event_type") == "intake.submitted":
+                        event["metadata"]["reason"] = "tampered policy reason"
+                        break
+            return resp
+
+    receipt, _, _ = fixtures.run(TamperedPolicyAuditWeb(), selection=["intake"])
+    assert receipt["journeys"]["intake"]["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "intake") == {"audit:policy_blocked_submission": "audit"}
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+def test_resealed_intake_policy_audit_event_id_mismatch_is_blocked() -> None:
+    receipt, _, _ = fixtures.run()
+    receipt["journeys"]["intake"]["policy_outcome"]["submission"]["audit_event_id"] = str(uuid4())
+    fixtures.reseal(receipt)
+    assert "business_journey:intake" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--evidence-class", "SIMULATED", "--evidence-class", "LIVE"],
+        ["--evidence-class=SIMULATED", "--evidence-class=LIVE"],
+        ["--evidence-class", "LIVE", "--evidence-class", "SIMULATED"],
+        ["--evidence-class=LIVE", "--evidence-class=LIVE"],
+    ],
+)
+def test_ambiguous_cli_evidence_class_refuses_without_touching_live_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    live_receipt, _, _ = fixtures.run()
+    live_path = tmp_path / "business-journeys-receipt.json"
+    live_bytes = (json.dumps(live_receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    live_path.write_bytes(live_bytes)
+    custom_live = tmp_path / "custom-live.json"
+    custom_live.write_bytes(live_bytes)
+
+    monkeypatch.setattr(fixtures.bj, "DEFAULT_OUTPUT", live_path)
+    monkeypatch.setattr(
+        fixtures.bj,
+        "DEFAULT_SIMULATED_OUTPUT",
+        tmp_path / "business-journeys-simulated-receipt.json",
+    )
+
+    assert fixtures.bj.main(argv) == 1
+    assert live_path.read_bytes() == live_bytes
+    assert not (tmp_path / "business-journeys-simulated-receipt.json").exists()
+
+    assert fixtures.bj.main([*argv, "--output", str(custom_live)]) == 1
+    assert custom_live.read_bytes() == live_bytes
+
+
+@pytest.mark.parametrize("bad_value", [[], {}])
+def test_unhashable_json_values_never_raise_typeerror_in_runner_or_gate(bad_value: Any) -> None:
+    scope = fixtures.scope_document()
+    scope["evidence_class"] = "SIMULATED"
+    scope["journeys"]["intake"]["writes"]["decide"]["action"] = bad_value
+    receipt, web, api = fixtures.run(scope=scope, evidence_class="SIMULATED")
+    assert set(receipt["summary"]["statuses"].values()) == {"BLOCKED"}
+    assert web.calls == api.calls == []
+    assert any(
+        "writes.decide.action" in b["detail"]
+        for b in receipt["journeys"]["intake"]["blockers"]
+    )
+
+    good, _, _ = fixtures.run()
+    good["journeys"]["franchise"]["audit_refs"][0]["source"] = bad_value
+    fixtures.reseal(good)
+    assert "business_journey:franchise" in fixtures.failing_checks(good)
+    report = fixtures.gate_report(good)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+    good_policy, _, _ = fixtures.run()
+    good_policy["journeys"]["intake"]["policy_outcome"]["policy"] = bad_value
+    fixtures.reseal(good_policy)
+    assert "business_journey:intake" in fixtures.failing_checks(good_policy)
+    assert fixtures.gate_report(good_policy)["full_acceptance"]["status"] == "BLOCKED"

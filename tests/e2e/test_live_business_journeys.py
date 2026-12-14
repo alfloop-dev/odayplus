@@ -491,7 +491,11 @@ class BusinessWeb:
                 "growth",
                 action=audit_action,
                 resource=f"priceops/plans/{self.plan['plan_id']}",
-                reason=str(ctx.body.get("reason") or ctx.body.get("comment") or f"PriceOps {price_act}").strip(),
+                reason=str(
+                    ctx.body.get("reason")
+                    or ctx.body.get("comment")
+                    or ("submitted for pilot approval" if price_act == "submit" else f"PriceOps {price_act}")
+                ).strip(),
                 metadata={"plan_id": self.plan["plan_id"]},
             )
             return Resp(200, self.plan)
@@ -507,7 +511,7 @@ class BusinessWeb:
                 "ALJ-77",
                 action="run_model",
                 resource="adlift/incrementality-job",
-                reason="AdLift incrementality evaluation job",
+                reason=str(ctx.body.get("reason") or "AdLift incrementality evaluation job").strip(),
             )
             self.report = {**self.report, "report_id": "ALR-77"}
             return Resp(202, {"job_id": "ALJ-77", "status": "queued", "audit_event_id": event_id})
@@ -629,7 +633,7 @@ class BusinessWeb:
                 "expansion",
                 action="rebalance.netplan.solved",
                 resource=f"operator/network-rebalance/stores/{self.rebalance['id']}",
-                reason="Operator network rebalance canonical solve",
+                reason=str(ctx.body.get("reason") or "Operator network rebalance canonical solve").strip(),
                 metadata={"scenarioId": self.scenario["scenario_id"]},
             )
             return Resp(200, {"store": self.rebalance,
@@ -804,6 +808,28 @@ class BusinessWeb:
                 return refused
             assert "if-match" not in ctx.headers  # collection admission has no resource version
             self.policy_bodies.append(deepcopy(ctx.body))
+            if (
+                "intake" not in self.drop_audit
+                and "intake_policy" not in self.drop_audit
+                and "intake" not in self.write_response_audit_only
+                and "intake_policy" not in self.write_response_audit_only
+            ):
+                self.audit.append(
+                    {
+                        "event_id": self.policy_submission["audit_event_id"],
+                        "event_type": "intake.submitted",
+                        "actor": account_id(ctx.actor),
+                        "action": "intake.create",
+                        "resource": f"canonical-intakes/{self.policy_submission['intake_id']}",
+                        "outcome": "accepted",
+                        "correlation_id": self.policy_submission["correlation_id"],
+                        "metadata": {
+                            "tenant_id": TENANT,
+                            "intake_id": self.policy_submission["intake_id"],
+                            "reason": str(ctx.body.get("reason") or "").strip(),
+                        },
+                    }
+                )
             return Resp(201, self.policy_submission)
 
         def read_native_intake(ctx: Ctx) -> Resp:
