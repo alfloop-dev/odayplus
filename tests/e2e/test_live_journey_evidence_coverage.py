@@ -1669,3 +1669,258 @@ def test_resealed_non_string_solve_completed_at_is_blocked_without_keyerror() ->
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["status"] == "BLOCKED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_expansion_post_solve_foreign_tenant_aborts_before_ui_submit_or_decide() -> None:
+    class ForeignSolvedScenarioWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and path == "/api/v1/netplan/scenarios/NP-SCN-31"
+                and resp.status == 200
+                and resp.payload.get("status") == "solved"
+            ):
+                resp.payload["tenant_id"] = fixtures.FOREIGN_TENANT
+            return resp
+
+    ui = fixtures.OfflineUi()
+    receipt, web, _ = fixtures.run(ForeignSolvedScenarioWeb(), ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["status"] == "FAILED"
+    assert expansion["first_failure"]["check"] == "readback:solve_readback:tenant_binding"
+    assert expansion["requests"]["business_writes"] == 2
+    assert ui.calls == []
+    assert not any(
+        method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+        for method, path, _ in web.calls
+    )
+    assert "business_journey:expansion" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("fault", ["stale_solve", "wrong_candidate"])
+def test_expansion_final_readback_stale_or_wrong_candidate_fails_runner_and_gate(
+    fault: str,
+) -> None:
+    class BadApprovedNetPlanWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and path == "/api/v1/netplan/scenarios/NP-SCN-31"
+                and resp.status == 200
+                and resp.payload.get("status") == "approved"
+            ):
+                if fault == "stale_solve":
+                    resp.payload["solve"]["is_stale"] = True
+                else:
+                    resp.payload["selected_candidate_id"] = "OTHER"
+            return resp
+
+    receipt, _, _ = fixtures.run(BadApprovedNetPlanWeb())
+    assert receipt["journeys"]["expansion"]["status"] == "FAILED"
+    assert "business_journey:expansion" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("fault", ["stale_solve", "wrong_candidate", "wrong_solved_at"])
+def test_resealed_expansion_stale_candidate_or_solved_at_is_blocked(fault: str) -> None:
+    receipt, _, _ = fixtures.run()
+    after_state = receipt["journeys"]["expansion"]["after"]["state"]
+    if fault == "stale_solve":
+        after_state["solve.is_stale"] = True
+    elif fault == "wrong_candidate":
+        after_state["selected_candidate_id"] = "OTHER"
+    else:
+        after_state["solve.solved_at"] = "1999-01-01T00:00:00Z"
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("source_snapshot_ids", ["snap-other"]),
+        ("model_version", "adlift-99"),
+        ("feature_version", "fs-99"),
+    ],
+)
+def test_growth_adlift_final_report_provenance_mismatch_fails_runner_and_gate(
+    field: str, value: Any
+) -> None:
+    class MismatchedAdLiftReportWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and path == "/api/v1/adlift/reports/CMP-3001"
+                and resp.status == 200
+                and resp.payload.get("report_id") == "ALR-77"
+            ):
+                resp.payload[field] = value
+            return resp
+
+    receipt, _, _ = fixtures.run(MismatchedAdLiftReportWeb())
+    growth = receipt["journeys"]["growth"]
+    assert growth["status"] == "FAILED"
+    assert growth["first_failure"]["check"] == "job:durable_result"
+    assert "business_journey:growth" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "missing_fields",
+    [
+        ("campaign_configuration_revision",),
+        ("declared_data_version",),
+        ("campaign_configuration_revision", "declared_data_version"),
+    ],
+)
+def test_growth_adlift_scope_missing_canonical_version_blocks_before_writes(
+    missing_fields: tuple[str, ...],
+) -> None:
+    scope = fixtures.scope_document()
+    campaign = scope["journeys"]["growth"]["writes"]["adlift_job"]["body"]["campaigns"][0]
+    for field in missing_fields:
+        campaign.pop(field, None)
+    receipt, web, _ = fixtures.run(scope=scope, selection=["growth"])
+    growth = receipt["journeys"]["growth"]
+    assert growth["status"] == "BLOCKED"
+    assert growth["requests"]["business_writes"] == 0
+    assert not web.business_writes
+    business_data_blockers = [
+        b["detail"] for b in growth["blockers"] if b["dependency"] == "business-data"
+    ]
+    assert len(business_data_blockers) == len(missing_fields)
+    for field in missing_fields:
+        assert any(field in detail for detail in business_data_blockers)
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "job_ref_snapshots",
+        "job_ref_model_version",
+        "job_ref_revision",
+        "scope_declared_data_version",
+    ],
+)
+def test_resealed_growth_adlift_provenance_tamper_is_blocked(target: str) -> None:
+    receipt, _, _ = fixtures.run()
+    growth = receipt["journeys"]["growth"]
+    if target == "job_ref_snapshots":
+        growth["job_refs"][0]["source_snapshot_ids"] = ["snap-other"]
+    elif target == "job_ref_model_version":
+        growth["job_refs"][0]["model_version"] = "adlift-99"
+    elif target == "job_ref_revision":
+        growth["job_refs"][0]["campaign_configuration_revision"] = 999
+    else:
+        growth["scope"]["authorized_outcomes"]["adlift_campaign"]["declared_data_version"] = None
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_operations_write_response_foreign_tenant_fails_runner_and_gate() -> None:
+    class ForeignOpsWriteWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/store-ops/issues/SO-ISS-1001/triage"
+                and resp.status == 200
+            ):
+                resp.payload["issue"]["tenantId"] = fixtures.FOREIGN_TENANT
+            return resp
+
+    receipt, _, _ = fixtures.run(ForeignOpsWriteWeb())
+    operations = receipt["journeys"]["operations"]
+    assert operations["status"] == "FAILED"
+    assert operations["first_failure"]["check"] == "write:transition"
+    assert "business_journey:operations" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_operations_scope_missing_reason_and_note_blocks_before_writes() -> None:
+    scope = fixtures.scope_document()
+    scope["journeys"]["operations"]["writes"]["transition"]["body"] = {}
+    receipt, web, _ = fixtures.run(scope=scope, selection=["operations"])
+    operations = receipt["journeys"]["operations"]
+    assert operations["status"] == "BLOCKED"
+    assert operations["requests"]["business_writes"] == 0
+    assert not web.business_writes
+    assert "preflight:scope-authorization" in fixtures.blockers(receipt, "operations")
+    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+def test_resealed_operations_empty_transition_body_is_blocked() -> None:
+    receipt, _, _ = fixtures.run()
+    receipt["journeys"]["operations"]["scope"]["authorized_outcomes"]["transition_body"] = {}
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:operations"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "extra_argv,expected_check",
+    [
+        (["--expected-sha", "a" * 40], "business_journeys:release_sha"),
+        ([f"--expected-sha={'a' * 40}"], "business_journeys:release_sha"),
+        (["--expected-sha", fixtures.SHA, "--expected-sha", "a" * 40], "business_journeys:release_sha"),
+        (["--expected-sha"], "business_journeys:release_sha"),
+        (["--expected-manifest-digest", f"sha256:{'a' * 64}"], "business_journeys:manifest_digest"),
+        ([f"--expected-manifest-digest=sha256:{'a' * 64}"], "business_journeys:manifest_digest"),
+        (
+            ["--expected-manifest-digest", fixtures.DIGEST, f"--expected-manifest-digest=sha256:{'a' * 64}"],
+            "business_journeys:manifest_digest",
+        ),
+        (["--expected-manifest-digest"], "business_journeys:manifest_digest"),
+    ],
+)
+def test_resealed_cli_release_binding_mismatch_is_blocked(
+    extra_argv: list[str], expected_check: str
+) -> None:
+    receipt, _, _ = fixtures.run()
+    receipt["command"]["argv"].extend(extra_argv)
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {expected_check}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "command_args",
+    [
+        [],
+        ["--expected-sha", fixtures.SHA, "--expected-manifest-digest", fixtures.DIGEST],
+        [f"--expected-sha={fixtures.SHA}", f"--expected-manifest-digest={fixtures.DIGEST}"],
+    ],
+)
+def test_omitted_or_matching_cli_release_binding_passes_full_gate(
+    command_args: list[str],
+) -> None:
+    receipt, _, _ = fixtures.run(
+        command=[fixtures.bj.RUNNER_PATH, "--evidence-class", "LIVE", *command_args]
+    )
+    assert fixtures.failing_checks(receipt) == set()
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "PASSED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is True

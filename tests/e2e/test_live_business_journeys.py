@@ -209,7 +209,7 @@ class BusinessWeb:
             "solver_version": "cp-sat-9.10",
             "approvals": [],
             # OFFLINE stand-in; the actual GET computes policy/solve/ack readiness.
-            "solve": {"problem_hash": "f" * 64},
+            "solve": {"problem_hash": "f" * 64, "is_stale": False},
             "approval_disclosure_readiness": {
                 "ready": True, "scenario_id": "NP-SCN-31", "tenant_id": TENANT,
                 "solver_problem_hash": "f" * 64, "selected_candidate_id": "NP-SCN-31",
@@ -600,6 +600,7 @@ class BusinessWeb:
                             },
                             "model_version": self.scenario.get("model_version"),
                             "problem_hash": self.scenario["solve"]["problem_hash"],
+                            "is_stale": False,
                         },
                     }
                 )
@@ -671,6 +672,7 @@ class BusinessWeb:
                     "status": "solved", "selected_candidate_id": self.scenario["scenario_id"],
                     "solve": {"solved_at": NOW, "model_version": self.scenario["model_version"],
                               "problem_hash": self.scenario["solve"]["problem_hash"],
+                              "is_stale": False,
                               "result": {"unmodelled_constraint_classes": ["LEASE"]}},
                 })
                 self.scenario["status_history"].append("solved")
@@ -1016,7 +1018,14 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
         "adlift_job": {
             "action": "incrementality",
             "body": {
-                "campaigns": [{"campaign_id": "CMP-3001", "source_snapshot_ids": ["snap-201"]}],
+                "campaigns": [
+                    {
+                        "campaign_id": "CMP-3001",
+                        "campaign_configuration_revision": 1,
+                        "declared_data_version": "data-2026-10-08",
+                        "source_snapshot_ids": ["snap-201"],
+                    }
+                ],
                 "reason": "Offline Q4 AdLift incrementality run",
             },
         },
@@ -1218,6 +1227,21 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
             "status": "succeeded",
             "result_id": "ALR-77",
             "previous_result_id": "ALR-76",
+            "campaign_id": "CMP-3001",
+            "model_version": "adlift-1",
+            "feature_version": "fs-14",
+            "source_snapshot_ids": ["snap-201"],
+            "generated_at": NOW,
+            "campaign_configuration_revision": 1,
+            "declared_data_version": "data-2026-10-08",
+            "job_report_provenance": {
+                "report_id": "ALR-77",
+                "campaign_id": "CMP-3001",
+                "model_version": "adlift-1",
+                "feature_version": "fs-14",
+                "source_snapshot_ids": ["snap-201"],
+                "generated_at": NOW,
+            },
         }
     ]
     assert growth["requests"]["worker_or_provider_triggers"] == 1
@@ -3474,7 +3498,13 @@ def test_resealed_receipt_requires_scoped_durable_outcome(journey_id: str, field
     assert f"business_journey:{journey_id}" in failing_checks(reseal(receipt))
 
 
-@pytest.mark.parametrize("body", [{"targetOwnerName": "New offline owner"}, {"targetRoleId": "facilitiesLead"}])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"targetOwnerName": "New offline owner", "reason": "Authorized shift handoff"},
+        {"targetRoleId": "facilitiesLead", "reason": "Authorized shift handoff"},
+    ],
+)
 def test_real_storeops_transfer_is_the_durable_authorized_outcome(body: dict[str, str]) -> None:
     from modules.opsboard.application.store_ops import StoreOpsService
 
@@ -3515,11 +3545,17 @@ def test_real_storeops_transfer_is_the_durable_authorized_outcome(body: dict[str
 def test_noop_transfer_blocks_before_writes_and_wrong_owner_is_not_success() -> None:
     scope = scope_document()
     entry = scope["journeys"]["operations"]
-    entry["writes"]["transition"] = {"action": "transfer", "body": {"targetRoleId": "opsLead"}}
+    entry["writes"]["transition"] = {
+        "action": "transfer",
+        "body": {"targetRoleId": "opsLead", "reason": "Authorized shift handoff"},
+    }
     receipt, web, _ = run(scope=scope, selection=["operations"])
     assert receipt["journeys"]["operations"]["status"] == "BLOCKED"
     _zero_writes(receipt, web, "operations")
-    entry["writes"]["transition"]["body"] = {"targetOwnerName": "Authorized offline owner"}
+    entry["writes"]["transition"]["body"] = {
+        "targetOwnerName": "Authorized offline owner",
+        "reason": "Authorized shift handoff",
+    }
 
     class WrongOwner(BusinessWeb):
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
