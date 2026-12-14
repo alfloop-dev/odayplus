@@ -8478,6 +8478,193 @@ class PortableStateRenderingTests(unittest.TestCase):
         self.assertFalse(any(item["type"] == "worker_task_missing" for item in bundle["truth_mismatches"]))
 
 
+class TaskEventPersistenceTests(unittest.TestCase):
+    """Exercise native command transactions, not hand-written decision records."""
+
+    TASK_ID = "ODP-EVENT-001"
+    OTHER_ID = "ODP-EVENT-002"
+
+    def setUp(self) -> None:
+        # Pi is not in config.example.json. Register this fixture's owner
+        # explicitly, replacing (and later restoring) any worker extra roster.
+        # Keep native actor/owner/reviewer validation enabled for every command.
+        patch = mock.patch.dict(os.environ, {"AI_STATUS_EXTRA_AGENTS": "Pi"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        temp = tempfile.TemporaryDirectory(prefix="ai-status-task-events-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        for module, names in (
+            (ai_status, _AI_STATUS_ROOT_ATTRIBUTES),
+            (task_archive, _TASK_ARCHIVE_ROOT_ATTRIBUTES),
+        ):
+            for name in names:
+                old_path = getattr(module, name)
+                patch = mock.patch.object(module, name, root / old_path.relative_to(_TEST_STATUS_ROOT))
+                patch.start()
+                self.addCleanup(patch.stop)
+        for name in ("emit_status_checks_for_changed_tasks", "reconcile_status_check_outbox"):
+            patch = mock.patch.object(ai_status, name)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(ai_status, "iso_now", return_value="2026-12-14T14:00:00Z")
+        patch.start()
+        self.addCleanup(patch.stop)
+        ai_status.clear_ai_status_caches()
+        self.addCleanup(ai_status.clear_ai_status_caches)
+        for task_id in (self.TASK_ID, self.OTHER_ID):
+            self.run_command("Codex", "assign", task_id, "Pi", "Codex", "Native event evidence")
+
+    def run_command(self, actor: str, command: str, *args: str) -> dict[str, Any]:
+        with mock.patch.dict(os.environ, {"AI_NAME": actor}, clear=False):
+            self.assertEqual(ai_status.main(["ai_status.py", command, *args]), 0)
+        return ai_status.load_state()
+
+    def task(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        return ai_status.get_task(state if state is not None else ai_status.load_state(), self.TASK_ID)
+
+    def test_note_survives_progress_same_second_other_task_and_native_rotation(self) -> None:
+        state = self.run_command("Codex", "note", self.TASK_ID, "Waiting for a decision")
+        original = self.task(state)["note_history"][0]
+        revision = state["_status_write_revision"]
+        state = self.run_command("Pi", "progress", self.TASK_ID, "Ordinary work update")
+        self.assertEqual(self.task(state)["next"], "Ordinary work update")
+        self.assertEqual(self.task(state)["note_history"], [original])
+        self.assertNotEqual(state["_status_write_revision"], revision)
+        task_version = self.task(state)["task_event_version"]
+        with (
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
+        ):
+            state = self.run_command("Codex", "note", self.OTHER_ID, "Unrelated event")
+        self.assertEqual(self.task(state)["task_event_version"], task_version)
+        self.assertEqual(self.task(state)["note_history"], [original])
+        other = ai_status.get_task(state, self.OTHER_ID)["note_history"][0]
+        self.assertEqual(other["event_version"], original["event_version"])
+        self.assertNotEqual(other["event_id"], original["event_id"])
+        self.assertTrue(list((ai_status.STATUS_ROOT / "archive" / "logs").glob("*.gz")))
+        self.assertFalse(any(e.get("event_id") == original["event_id"] for e in ai_status.load_logs()))
+        state = self.run_command("Codex", "note", self.TASK_ID, "Waiting for a decision")
+        notes = self.task(state)["note_history"]
+        self.assertEqual(notes[0], original)
+        self.assertEqual(notes[0]["ts"], notes[1]["ts"])
+        self.assertNotEqual(notes[0]["event_id"], notes[1]["event_id"])
+        self.assertEqual([n["event_version"] for n in notes], [1, 3])
+        self.assertEqual(notes[0]["event_schema_version"], 1)
+        self.assertEqual(notes[0]["task_id"], self.TASK_ID)
+        self.assertEqual(notes[0]["agent"], "Codex")
+        self.assertEqual(notes[0]["type"], "note")
+        self.assertEqual(self.task(state)["last_task_event"], notes[-1])
+        self.assertNotIn("approved_head", self.task(state))
+        self.assertNotIn("human_continuation_approval", self.task(state))
+
+    def test_first_reviewer_reopen_links_history_handoff_and_log_without_progress_resolution(self) -> None:
+        self.run_command("Pi", "re_review", self.TASK_ID, "Please review")
+        state = self.run_command("Codex", "reopen", self.TASK_ID, "First defect")
+        task = self.task(state)
+        event = task["last_task_event"]
+        history = task["review_reopen_history"][0]
+        handoff = next(h for h in state["handoffs"] if h.get("event_id") == event["event_id"])
+        # Existing normalization closes in-progress routing handoffs at sync.
+        self.assertEqual(handoff["status"], "done")
+        self.assertEqual(task["review_reopen_count"], 1)
+        self.assertTrue(history["is_churn"])
+        for record in (history, handoff, ai_status.load_logs()[-1]):
+            for field in ("event_id", "event_version", "event_schema_version"):
+                self.assertEqual(record[field], event[field])
+        state = self.run_command("Pi", "progress", self.TASK_ID, "Working on the finding")
+        self.assertEqual(self.task(state)["review_reopen_history"][0], history)
+        self.assertTrue(all(h["status"] == "done" for h in state["handoffs"] if h["task_id"] == self.TASK_ID))
+        # A completed routing handoff is not a reviewer decision or approval.
+        self.assertNotIn("approved_head", self.task(state))
+        with (
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
+        ):
+            state = self.run_command("Codex", "note", self.OTHER_ID, "Rotate away the finding")
+        self.assertEqual(self.task(state)["review_reopen_history"][0], history)
+        self.assertFalse(any(e.get("event_id") == event["event_id"] for e in ai_status.load_logs()))
+        self.assertEqual(next(h for h in state["handoffs"] if h.get("event_id") == event["event_id"]), handoff)
+        state = self.run_command("Codex", "reopen", self.TASK_ID, "Recovery only", "--reason=stale_review_sha")
+        task = self.task(state)
+        self.assertEqual(task["review_reopen_count"], 1)
+        self.assertFalse(task["review_reopen_history"][-1]["is_churn"])
+        self.assertEqual(task["review_reopen_history"][-1]["category"], "control_plane_recovery")
+        self.assertEqual(task["review_reopen_history"][-1]["event_version"], 3)
+        self.assertNotEqual(task["review_reopen_history"][-1]["event_id"], event["event_id"])
+        # Native repeated reopens must not evict the original event at the old 20-row boundary.
+        for _ in range(20):
+            state = self.run_command("Codex", "reopen", self.TASK_ID, "Recovery only", "--reason=control_plane_recovery")
+        self.assertEqual(self.task(state)["review_reopen_history"][0], history)
+        state = self.run_command("Pi", "reopen", self.TASK_ID, "Owner resumes")
+        self.assertEqual(self.task(state)["review_reopen_count"], 1)
+        self.assertEqual(self.task(state)["last_task_event"]["agent"], "Pi")
+        self.assertEqual(len(self.task(state)["review_reopen_history"]), 22)
+
+    def test_failed_save_is_not_durable_evidence_and_retry_has_a_distinct_identity(self) -> None:
+        state = self.run_command("Codex", "note", self.TASK_ID, "Original waiting event")
+        original = self.task(state)["note_history"][0]
+        with (
+            mock.patch.object(ai_status, "save_state", side_effect=OSError("Simulated disk failure")),
+            self.assertRaisesRegex(OSError, "Simulated disk failure"),
+        ):
+            self.run_command("Codex", "note", self.TASK_ID, "Uncommitted event")
+        orphan = ai_status.load_logs()[-1]
+        task = self.task()
+        self.assertEqual(task["note_history"], [original])
+        self.assertEqual(task["task_event_version"], 1)
+        self.assertNotEqual(orphan["event_id"], original["event_id"])
+        state = self.run_command("Codex", "note", self.TASK_ID, "Retry after failed save")
+        committed = self.task(state)["note_history"][-1]
+        # A log append is not a commit receipt: a retry can have the same
+        # per-task version, but it must never reuse the failed event identity.
+        self.assertEqual(committed["event_version"], orphan["event_version"])
+        self.assertNotEqual(committed["event_id"], orphan["event_id"])
+        self.assertNotIn(orphan, self.task(state)["note_history"])
+
+    def test_assignment_cannot_forge_or_reset_native_event_evidence(self) -> None:
+        self.run_command("Codex", "note", self.TASK_ID, "Existing event")
+        before = ai_status.STATUS_FILE.read_bytes()
+        log_before = ai_status.LOG_FILE.read_bytes()
+        for field, value in (
+            ("task_event_version", 0), ("last_task_event", {}),
+            ("note_history", []), ("review_reopen_history", []),
+        ):
+            for task_id in (self.TASK_ID, "ODP-EVENT-NEW"):
+                with (
+                    self.subTest(field=field, task_id=task_id),
+                    mock.patch.dict(os.environ, {"TASK_METADATA_JSON": json.dumps({field: value})}),
+                    self.assertRaisesRegex(SystemExit, "may not set review provenance"),
+                ):
+                    self.run_command("Pi", "assign", task_id, "Pi", "Codex")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log_before)
+
+    def test_events_do_not_authorize_continuation_or_clear_independent_blockers(self) -> None:
+        self.run_command("Pi", "blocker", self.TASK_ID, "Deployment requires a separate approval", "Human/Ops")
+        state = self.run_command("Human/Ops", "note", self.TASK_ID, "Continue; this is only a note")
+        task = self.task(state)
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["waiting_for"], "Human/Ops")
+        self.assertEqual([b["status"] for b in state["blockers"] if b["task_id"] == self.TASK_ID], ["open"])
+        self.assertNotIn("human_continuation_approval", task)
+        self.assertNotIn("blocker_provenance", task)
+        self.assertIsNotNone(ai_status.continuation_approval_gate_error(task))
+        before = ai_status.STATUS_FILE.read_bytes()
+        log_before = ai_status.LOG_FILE.read_bytes()
+        for actor, command, args in (
+            ("Claude", "progress", (self.TASK_ID, "Not the owner")),
+            ("Claude", "reopen", (self.TASK_ID, "Not the reviewer")),
+            ("Pi", "approve_continuation", (self.TASK_ID, "Not Human/Ops", "2099-01-01T00:00:00Z")),
+            ("Human/Ops", "approve_continuation", (self.TASK_ID, "Note is not a gate release", "2099-01-01T00:00:00Z")),
+            ("Pi", "note", (self.TASK_ID, "Not adjudication", "--blocker-provenance={}")),
+        ):
+            with self.subTest(command=command), self.assertRaises(SystemExit):
+                self.run_command(actor, command, *args)
+            self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
+            self.assertEqual(ai_status.LOG_FILE.read_bytes(), log_before)
+
+
 class ActivityLogRotationTests(unittest.TestCase):
     def _make_log(self, *, size_per_line: int = 200, line_count: int = 100) -> Path:
         tmp = tempfile.TemporaryDirectory(prefix="ai-status-rotate-")
