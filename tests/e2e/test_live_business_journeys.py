@@ -185,8 +185,17 @@ class BusinessWeb:
         self.plan = {
             "plan_id": "PLN-2001",
             "tenant_id": TENANT,
-            "status": "draft",
-            "status_history": ["draft"],
+            "status": "optimized",
+            "status_history": [
+                {
+                    "from_status": "simulated",
+                    "to_status": "optimized",
+                    "actor": account_id(ACTORS["growth"]["primary"]),
+                    "reason": "constrained price optimization",
+                    "occurred_at": NOW,
+                    "correlation_id": "offline-prior-optimize",
+                }
+            ],
             "items": [{"sku": "SKU-88", "price": 129}],
         }
         self.scenario: dict[str, Any] = {
@@ -474,10 +483,35 @@ class BusinessWeb:
                 return refused
             if ctx.match.group(1) != self.plan["plan_id"]:
                 return Resp(404, {})
-            if "growth" not in self.non_durable:
-                self.plan["status"] = "submitted"
-                self.plan["status_history"].append("submitted")
             price_act = ctx.match.group(2)
+            reason = (
+                ctx.body["reason"].strip()
+                if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                else bj.PRICEOPS_DEFAULT_REASONS.get(price_act, "")
+            )
+            if "growth" not in self.non_durable:
+                prev_status = self.plan["status"]
+                target_status = {
+                    "simulate": "simulated",
+                    "optimize": "optimized",
+                    "submit": "pending_approval",
+                    "activate": "active",
+                }.get(price_act)
+                if price_act == "approve":
+                    decision = str(ctx.body.get("decision") or "").strip().lower()
+                    target_status = "approved_for_pilot" if decision in {"approve", "approved"} else "stop"
+                assert target_status is not None
+                self.plan["status"] = target_status
+                self.plan["status_history"].append(
+                    {
+                        "from_status": prev_status,
+                        "to_status": target_status,
+                        "actor": account_id(ctx.actor),
+                        "reason": reason,
+                        "occurred_at": NOW,
+                        "correlation_id": ctx.headers.get("x-correlation-id"),
+                    }
+                )
             audit_action = {
                 "submit": "submit",
                 "approve": str(ctx.body.get("decision") or "approve"),
@@ -485,20 +519,23 @@ class BusinessWeb:
                 "simulate": "simulate",
                 "optimize": "run_model",
             }.get(price_act, price_act)
-            self.event(
+            event_id = self.event(
                 ctx,
                 bj.PRICEOPS_AUDIT_EVENTS[price_act],
                 "growth",
                 action=audit_action,
                 resource=f"priceops/plans/{self.plan['plan_id']}",
-                reason=(
-                    ctx.body["reason"].strip()
-                    if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
-                    else bj.PRICEOPS_DEFAULT_REASONS.get(price_act, "")
-                ),
+                reason=reason,
                 metadata={"plan_id": self.plan["plan_id"]},
             )
-            return Resp(200, self.plan)
+            return Resp(
+                200,
+                {
+                    **deepcopy(self.plan),
+                    "audit_event_id": event_id,
+                    "correlation_id": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         def adlift_job(ctx: Ctx) -> Resp:
             refused = self.denied(ctx, "growth", {"marketing_manager"})
@@ -514,7 +551,15 @@ class BusinessWeb:
                 reason=str(ctx.body.get("reason") or "AdLift incrementality evaluation job").strip(),
             )
             self.report = {**self.report, "report_id": "ALR-77"}
-            return Resp(202, {"job_id": "ALJ-77", "status": "queued", "audit_event_id": event_id})
+            return Resp(
+                202,
+                {
+                    "job_id": "ALJ-77",
+                    "status": "queued",
+                    "audit_event_id": event_id,
+                    "correlation_id": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         def adlift_job_status(ctx: Ctx) -> Resp:
             return Resp(
@@ -604,7 +649,14 @@ class BusinessWeb:
                 return Resp(200, {**self.scenario["approvals"][-1],
                                   "audit_event_id": event_id,
                                   "correlation_id": ctx.headers.get("x-correlation-id")})
-            return Resp(200, self.scenario)
+            return Resp(
+                200,
+                {
+                    **deepcopy(self.scenario),
+                    "audit_event_id": event_id,
+                    "correlation_id": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         def operator_solve(ctx: Ctx) -> Resp:
             refused = self.denied(ctx, "expansion", {"executive"})
@@ -3179,6 +3231,13 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
                     f"netplan/scenarios/{scenario.scenario_id}/decide", scenario.scenario_id,
                 )
                 assert "approval_id" in payload and "approvals" not in payload
+                for event in reversed(self.audit):
+                    if (
+                        event.get("event_type") == "netplan.approved"
+                        and event.get("correlation_id") == kwargs["headers"]["x-correlation-id"]
+                    ):
+                        event["event_id"] = payload["audit_event_id"]
+                        break
                 self.scenario["approvals"] = [item.to_dict() for item in repo.list_approvals(scenario.scenario_id)]
                 return Resp(200, payload)
             return response

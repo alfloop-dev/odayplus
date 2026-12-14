@@ -989,3 +989,377 @@ def test_unhashable_correlation_id_in_resealed_receipt_is_blocked_without_typeer
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["status"] == "BLOCKED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_growth_missing_status_and_history_on_final_get_fails_runner_and_gate() -> None:
+    class MissingPlanStateOnFinalGetWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and path == "/api/v1/priceops/plans/PLN-2001"
+                and resp.status == 200
+                and resp.payload.get("status") == "pending_approval"
+            ):
+                resp.payload.pop("status", None)
+                resp.payload.pop("status_history", None)
+            return resp
+
+    receipt, _, _ = fixtures.run(MissingPlanStateOnFinalGetWeb(), selection=["growth"])
+    entry = receipt["journeys"]["growth"]
+    assert entry["status"] == "FAILED"
+    assert entry["after"]["state"] == {"status": None, "status_history": None}
+    assert "readback:price_action_outcome" in fixtures.blockers(receipt, "growth")
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "legacy_submitted",
+        "wrong_from_status",
+        "wrong_to_status",
+        "wrong_reason",
+        "wrong_correlation",
+        "missing_actor",
+        "missing_occurred_at",
+    ],
+)
+def test_growth_priceops_invalid_status_or_history_transition_fails_runner_and_gate(
+    fault: str,
+) -> None:
+    class InvalidPlanTransitionWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path == "/api/v1/priceops/plans/PLN-2001/submit" and resp.status == 200:
+                if fault == "legacy_submitted":
+                    self.plan["status"] = "submitted"
+                    self.plan["status_history"][-1] = "submitted"
+                    resp.payload["status"] = "submitted"
+                    resp.payload["status_history"][-1] = "submitted"
+                elif fault == "wrong_from_status":
+                    self.plan["status_history"][-1]["from_status"] = "draft"
+                    resp.payload["status_history"][-1]["from_status"] = "draft"
+                elif fault == "wrong_to_status":
+                    self.plan["status_history"][-1]["to_status"] = "submitted"
+                    resp.payload["status_history"][-1]["to_status"] = "submitted"
+                elif fault == "wrong_reason":
+                    self.plan["status_history"][-1]["reason"] = "unrelated reason"
+                    resp.payload["status_history"][-1]["reason"] = "unrelated reason"
+                elif fault == "wrong_correlation":
+                    self.plan["status_history"][-1]["correlation_id"] = "other-corr"
+                    resp.payload["status_history"][-1]["correlation_id"] = "other-corr"
+                elif fault == "missing_actor":
+                    self.plan["status_history"][-1]["actor"] = ""
+                    resp.payload["status_history"][-1]["actor"] = ""
+                else:
+                    self.plan["status_history"][-1]["occurred_at"] = ""
+                    resp.payload["status_history"][-1]["occurred_at"] = ""
+            return resp
+
+    receipt, _, _ = fixtures.run(InvalidPlanTransitionWeb(), selection=["growth"])
+    entry = receipt["journeys"]["growth"]
+    assert entry["status"] == "FAILED"
+    assert "readback:price_action_outcome" in fixtures.blockers(receipt, "growth")
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "delete_after_state",
+        "null_after_state",
+        "empty_after_state",
+        "legacy_submitted_after_state",
+        "tamper_history_reason",
+        "tamper_history_correlation",
+        "delete_previous_result_id",
+        "null_previous_result_id",
+        "mismatch_previous_result_id",
+        "drop_captured_previous_report_id",
+    ],
+)
+def test_resealed_growth_state_and_previous_result_id_are_enforced_at_gate(
+    tamper_case: str,
+) -> None:
+    receipt, _, _ = fixtures.run()
+    growth = receipt["journeys"]["growth"]
+    if tamper_case == "delete_after_state":
+        growth["after"].pop("state")
+    elif tamper_case == "null_after_state":
+        growth["after"]["state"] = None
+    elif tamper_case == "empty_after_state":
+        growth["after"]["state"] = {}
+    elif tamper_case == "legacy_submitted_after_state":
+        growth["after"]["state"]["status"] = "submitted"
+        growth["after"]["state"]["status_history"][-1] = "submitted"
+    elif tamper_case == "tamper_history_reason":
+        growth["after"]["state"]["status_history"][-1]["reason"] = "forged reason"
+    elif tamper_case == "tamper_history_correlation":
+        growth["after"]["state"]["status_history"][-1]["correlation_id"] = "forged-corr"
+    elif tamper_case == "delete_previous_result_id":
+        growth["job_refs"][0].pop("previous_result_id")
+    elif tamper_case == "null_previous_result_id":
+        growth["job_refs"][0]["previous_result_id"] = None
+    elif tamper_case == "mismatch_previous_result_id":
+        growth["job_refs"][0]["previous_result_id"] = "ALR-999"
+    else:
+        growth["captured"].pop("previous_report_id")
+
+    fixtures.reseal(receipt)
+    assert "business_journey:growth" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "journey_id,fault,expected_check",
+    [
+        ("expansion", "decide_audit_id", "audit:decide"),
+        ("expansion", "decide_scenario_id", "write:decide"),
+        ("expansion", "decide_correlation_id", "write:decide"),
+        ("expansion", "submit_audit_id", "audit:submit"),
+        ("expansion", "submit_scenario_id", "write:submit"),
+        ("expansion", "submit_correlation_id", "write:submit"),
+        ("growth", "price_audit_id", "audit:price_action"),
+        ("growth", "price_plan_id", "write:price_action"),
+        ("growth", "price_correlation_id", "write:price_action"),
+        ("operations", "triage_issue_id", "write:transition"),
+        ("franchise", "report_correlation_id", "write:report"),
+        ("intake", "decide_id", "write:decide"),
+    ],
+)
+def test_write_response_id_or_audit_id_mismatch_fails_runner_and_gate(
+    journey_id: str, fault: str, expected_check: str
+) -> None:
+    class MismatchedWriteResponseWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method != "POST" or resp.status >= 400:
+                return resp
+            if fault == "decide_audit_id" and path.endswith("/netplan/scenarios/NP-SCN-31/decide"):
+                resp.payload["audit_event_id"] = "evt-9999"
+            elif fault == "decide_scenario_id" and path.endswith("/netplan/scenarios/NP-SCN-31/decide"):
+                resp.payload["scenario_id"] = "NP-SCN-99"
+            elif fault == "decide_correlation_id" and path.endswith("/netplan/scenarios/NP-SCN-31/decide"):
+                resp.payload["correlation_id"] = "corr-other"
+            elif fault == "submit_audit_id" and path.endswith("/netplan/scenarios/NP-SCN-31/submit"):
+                resp.payload["audit_event_id"] = "evt-9999"
+            elif fault == "submit_scenario_id" and path.endswith("/netplan/scenarios/NP-SCN-31/submit"):
+                resp.payload["scenario_id"] = "NP-SCN-99"
+            elif fault == "submit_correlation_id" and path.endswith("/netplan/scenarios/NP-SCN-31/submit"):
+                resp.payload["correlation_id"] = "corr-other"
+            elif fault == "price_audit_id" and path.endswith("/priceops/plans/PLN-2001/submit"):
+                resp.payload["audit_event_id"] = "evt-9999"
+            elif fault == "price_plan_id" and path.endswith("/priceops/plans/PLN-2001/submit"):
+                resp.payload["plan_id"] = "PLN-9902"
+            elif fault == "price_correlation_id" and path.endswith("/priceops/plans/PLN-2001/submit"):
+                resp.payload["correlation_id"] = "corr-other"
+            elif fault == "triage_issue_id" and path.endswith("/store-ops/issues/SO-ISS-1001/triage"):
+                resp.payload["issue"]["id"] = "SO-ISS-9901"
+            elif fault == "report_correlation_id" and path.endswith("/franchisee/reports"):
+                resp.payload["report"]["correlationId"] = "corr-other"
+            elif fault == "decide_id" and path.endswith("/network-listings/intake/LI-6001/decide"):
+                resp.payload["id"] = "LI-9906"
+            return resp
+
+    receipt, _, _ = fixtures.run(MismatchedWriteResponseWeb(), selection=[journey_id])
+    entry = receipt["journeys"][journey_id]
+    assert entry["status"] == "FAILED"
+    assert expected_check in fixtures.blockers(receipt, journey_id)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "journey_id,capture_key",
+    [
+        ("expansion", "decide_audit_event_id"),
+        ("expansion", "submit_audit_event_id"),
+        ("growth", "price_action_audit_event_id"),
+        ("governance", "governance_audit_id"),
+        ("intake", "intake_audit_id"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["pop", "mismatch"])
+def test_resealed_captured_write_audit_ids_are_enforced_at_gate(
+    journey_id: str, capture_key: str, mode: str
+) -> None:
+    receipt, _, _ = fixtures.run()
+    captured = receipt["journeys"][journey_id]["captured"]
+    if mode == "pop":
+        captured.pop(capture_key)
+    else:
+        captured[capture_key] = "evt-tampered"
+
+    fixtures.reseal(receipt)
+    assert f"business_journey:{journey_id}" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_native_adlift_system_actor_without_reason_stays_blocked_until_native_audit_fixed() -> None:
+    class NativeAdliftGapWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path == "/api/v1/adlift/incrementality-jobs" and resp.status < 400:
+                # Mirror apps/api/app/routes/adlift.py:193-215 (actor="system", no reason).
+                for event in reversed(self.audit):
+                    if event.get("event_type") == "adlift.incrementality_evaluated.v1":
+                        event["actor"] = "system"
+                        event["metadata"].pop("reason", None)
+                        break
+            return resp
+
+    receipt, _, _ = fixtures.run(NativeAdliftGapWeb(), selection=["growth"])
+    entry = receipt["journeys"]["growth"]
+    assert entry["status"] == "FAILED"
+    assert fixtures.blockers(receipt, "growth") == {"audit:adlift_job": "audit"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize("missing", ["authorized_by", "authorization_ref", "both", "whitespace"])
+def test_resealed_receipt_missing_scope_authorization_fields_is_blocked(missing: str) -> None:
+    receipt, _, _ = fixtures.run()
+    scope_auth = receipt["scope_authorization"]
+    if missing == "authorized_by":
+        scope_auth.pop("authorized_by")
+    elif missing == "authorization_ref":
+        scope_auth.pop("authorization_ref")
+    elif missing == "both":
+        scope_auth.pop("authorized_by")
+        scope_auth.pop("authorization_ref")
+    else:
+        scope_auth["authorized_by"] = "   "
+        scope_auth["authorization_ref"] = ""
+
+    fixtures.reseal(receipt)
+    assert receipt["evidence_class"] == "LIVE"
+    assert fixtures.failing_checks(receipt) == {"business_journeys:scope_authorization"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    ["fail_tenant_binding", "drop_tenant_binding", "empty_checks", "malformed_check"],
+)
+def test_resealed_receipt_checks_consistency_enforced_at_gate(tamper_case: str) -> None:
+    receipt, _, _ = fixtures.run()
+    ops = receipt["journeys"]["operations"]
+    if tamper_case == "fail_tenant_binding":
+        for item in ops["checks"]:
+            if item["name"] == "readback:readback_issue:tenant_binding":
+                item["ok"] = False
+                break
+    elif tamper_case == "drop_tenant_binding":
+        ops["checks"] = [
+            item for item in ops["checks"] if item["name"] != "readback:readback_issue:tenant_binding"
+        ]
+    elif tamper_case == "empty_checks":
+        ops["checks"] = []
+    else:
+        ops["checks"].append({"name": "extra:bad", "ok": "yes", "dependency": "business-data"})
+
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:operations"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "scope_class,option",
+    [
+        ("SIMULATED", []),
+        ("SIMULATED", ["--evidence-class=LIVE"]),
+        ("SIMULATED", ["--evidence-class", "LIVE"]),
+        ("LIVE", ["--evidence-class=SIMULATED"]),
+        ("LIVE", ["--evidence-class", "SIMULATED"]),
+        ("UNKNOWN", []),
+    ],
+)
+def test_main_refuses_scope_and_cli_evidence_class_conflict_without_touching_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope_class: str,
+    option: list[str],
+) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(fixtures.FULL_MANIFEST), encoding="utf-8")
+    scope = fixtures.scope_document()
+    scope["evidence_class"] = scope_class
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope), encoding="utf-8")
+
+    live_receipt, _, _ = fixtures.run()
+    live_bytes = (json.dumps(live_receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    live_default = tmp_path / "business-journeys-receipt.json"
+    live_default.write_bytes(live_bytes)
+    custom_live = tmp_path / "custom-live-receipt.json"
+    custom_live.write_bytes(live_bytes)
+    sim_default = tmp_path / "business-journeys-simulated-receipt.json"
+
+    for key, value in fixtures.credential_env().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(fixtures.bj, "DEFAULT_OUTPUT", live_default)
+    monkeypatch.setattr(fixtures.bj, "DEFAULT_SIMULATED_OUTPUT", sim_default)
+
+    class NoNetworkGate:
+        class UrllibHttpClient:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                raise AssertionError("network client must not be constructed on class conflict")
+
+        @staticmethod
+        def _normalize_origin(url: str, *, allow_http: bool = False) -> str:
+            raise AssertionError("origin normalization must not run on class conflict")
+
+    monkeypatch.setattr(fixtures.bj, "_load_gate_module", lambda: NoNetworkGate)
+
+    write_attempts: list[Path] = []
+    mkdir_attempts: list[Path] = []
+
+    def forbid_write(self: Path, *args: Any, **kwargs: Any) -> int:
+        write_attempts.append(self)
+        raise AssertionError(f"write_text called unexpectedly for {self}")
+
+    def forbid_mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+        mkdir_attempts.append(self)
+        raise AssertionError(f"mkdir called unexpectedly for {self}")
+
+    monkeypatch.setattr(Path, "write_text", forbid_write)
+    monkeypatch.setattr(Path, "mkdir", forbid_mkdir)
+
+    base_argv = [
+        *option,
+        "--release-manifest",
+        str(manifest_path),
+        "--expected-sha",
+        fixtures.SHA,
+        "--expected-manifest-digest",
+        fixtures.DIGEST,
+        "--scope",
+        str(scope_path),
+        "--web-url",
+        fixtures.WEB_ORIGIN,
+        "--api-url",
+        "https://api.invalid",
+    ]
+
+    assert fixtures.bj.main(base_argv) == 1
+    assert fixtures.bj.main([*base_argv, "--output", str(custom_live)]) == 1
+    assert write_attempts == []
+    assert mkdir_attempts == []
+    assert live_default.read_bytes() == live_bytes
+    assert custom_live.read_bytes() == live_bytes
+    assert not sim_default.exists()
