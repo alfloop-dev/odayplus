@@ -25,6 +25,7 @@ from models.shared_ml import (
     SegmentMetricThreshold,
 )
 from models.shared_ml.artifact_store import compute_content_digest
+from models.shared_ml.backtest import enforce_backtest_receipt_horizon_rules
 from models.shared_ml.model_card import ModelCard
 from models.shared_ml.registry import ModelAlias, ModelRegistryError, ModelStage, ModelVersion
 from models.shared_ml.validation import (
@@ -467,6 +468,7 @@ class LearningHubService:
         if not receipt.decision_policy_version_id:
             raise LearningHubError("backtest receipt requires decision_policy_version_id")
 
+        receipt = enforce_backtest_receipt_horizon_rules(receipt)
         audit_event = self.audit_log.record(
             AuditEvent(
                 event_type="learninghub.backtest_receipt.v1",
@@ -2269,6 +2271,7 @@ class LearningHubService:
                 f"release target {model_version.model_name}:{model_version.version} "
                 f"requires a recorded backtest receipt for {release_type.value} release"
             )
+        receipt = enforce_backtest_receipt_horizon_rules(receipt)
         if not receipt.passed:
             failed_msgs = [f.message for f in receipt.failed_rules] or [f"status={receipt.status.value}"]
             raise LearningHubError(

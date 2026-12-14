@@ -1057,3 +1057,592 @@ def test_release_gate_rejects_backtest_receipt_from_missing_baseline_or_zero_rel
     )
     assert decision.backtest_receipt_id == valid_receipt.receipt_id
     assert repo.get_alias(candidate.model_name, ModelAlias.PRODUCTION).version == "1.0.0"
+
+
+def _setup_backend_service(tmp_path, durable: bool):
+    engine = SqliteEngine(str(tmp_path / "backtest-horizon.db")) if durable else None
+    repository = DurableLearningHubRepository(SqliteDocumentStore(engine)) if durable else None
+    audit_log = DurableAuditLog(engine) if durable else InMemoryAuditLog()
+    service, repo = _setup_service(repository, audit_log=audit_log)
+    return engine, audit_log, service, repo
+
+
+def _wrap_strict_json_audit(monkeypatch, audit_log) -> None:
+    original_record = audit_log.record
+
+    def record_strict_json(event):
+        json.dumps(event.metadata, allow_nan=False)
+        return original_record(event)
+
+    monkeypatch.setattr(audit_log, "record", record_strict_json)
+
+
+def _submit_backtest_via_entry(
+    service: LearningHubService,
+    *,
+    entry: str,
+    model_name: str,
+    model_version: str,
+    dataset_snapshot_id: str,
+    code_version: str,
+    decision_policy,
+    horizon_metrics,
+    metrics=None,
+    baseline_metrics=None,
+    receipt_id: str | None = None,
+):
+    overall_metrics = metrics or {"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11}
+    overall_baseline = baseline_metrics or {
+        "w4_smape": 0.15,
+        "p80_coverage": 0.78,
+        "normalized_mae": 0.15,
+    }
+    if entry == "evaluate_backtest":
+        return service.evaluate_backtest(
+            model_name=model_name,
+            model_version=model_version,
+            dataset_snapshot_id=dataset_snapshot_id,
+            code_version=code_version,
+            metrics=overall_metrics,
+            baseline_metrics=overall_baseline,
+            decision_policy=decision_policy,
+            horizon_metrics=horizon_metrics,
+            calibration_summary={"p80_coverage": 0.82},
+            receipt_id=receipt_id,
+        )
+    receipt = BacktestReceipt(
+        receipt_id=receipt_id or f"backtest-direct-{model_version}",
+        model_name=model_name,
+        model_version=model_version,
+        dataset_snapshot_id=dataset_snapshot_id,
+        code_version=code_version,
+        decision_policy_version_id=decision_policy.policy_version_id,
+        status=ValidationStatus.PASSED,
+        metrics=overall_metrics,
+        baseline_metrics=overall_baseline,
+        horizon_metrics=horizon_metrics,
+        calibration_summary={"p80_coverage": 0.82},
+    )
+    return service.register_backtest_receipt(receipt)
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "inf", "negative-inf"],
+)
+def test_non_finite_horizon_metrics_replace_passing_receipt_and_block_release(
+    tmp_path, monkeypatch, durable, entry, invalid_value
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        previous = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert previous is not None and previous.passed
+
+        _wrap_strict_json_audit(monkeypatch, audit_log)
+        failed = _submit_backtest_via_entry(
+            service,
+            entry=entry,
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": invalid_value, "zero": 0.0}},
+            receipt_id="backtest-non-finite-horizon",
+        )
+        assert failed.status is ValidationStatus.FAILED
+        assert not failed.passed
+        assert failed.receipt_id != previous.receipt_id
+        horizon_rules = [
+            rule for rule in failed.failed_rules if rule.rule_name == "backtest:horizon:4:mae"
+        ]
+        assert len(horizon_rules) == 1
+        assert horizon_rules[0].severity is ValidationStatus.FAILED
+        assert "finite numeric value" in horizon_rules[0].message
+
+        payload = failed.to_dict()
+        assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+        assert payload["horizon_metrics"] == {"4": {"mae": None, "zero": 0.0}}
+
+        events = audit_log.list_events(correlation_id=failed.receipt_id)
+        assert len(events) == 1
+        assert events[0].event_id == failed.audit_event_id
+        assert events[0].outcome == "failed"
+        assert (
+            json.loads(json.dumps(events[0].metadata, allow_nan=False))["horizon_metrics"]
+            == {"4": {"mae": None, "zero": 0.0}}
+        )
+
+        stored = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert stored is not None
+        assert stored.receipt_id == failed.receipt_id
+        assert stored.status is ValidationStatus.FAILED
+        assert stored.failed_rules == failed.failed_rules
+        assert stored.audit_event_id == failed.audit_event_id
+        assert repo.get_backtest_receipt_by_id(previous.receipt_id).passed
+        assert repo.get_backtest_receipt_by_id(failed.receipt_id).status is ValidationStatus.FAILED
+
+        for release_type, alias in (
+            (ReleaseType.FULL, ModelAlias.PRODUCTION),
+            (ReleaseType.CANARY, ModelAlias.CANARY),
+        ):
+            with pytest.raises(LearningHubError, match="backtest gate failed.*finite numeric value"):
+                _request_release(
+                    service,
+                    model_name=candidate.model_name,
+                    version=candidate.version,
+                    release_type=release_type,
+                    reason="reject non-finite horizon backtest",
+                    approval_id=f"approval-non-finite-horizon-{release_type.value}",
+                    rollback_target=candidate.version,
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+            assert repo.get_alias(candidate.model_name, alias) is None
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize(
+    ("horizon_metrics", "expected_str_mae", "expect_non_finite"),
+    [
+        ({4: {"mae": 0.10}, "4": {"mae": 0.12}}, 0.12, False),
+        ({"4": {"mae": 0.12}, 4: {"mae": 0.10}}, 0.12, False),
+        ({4: {"mae": 0.10}, "4": {"mae": 0.10}}, 0.10, False),
+        ({4: {"mae": float("nan")}, "4": {"mae": 0.12}}, 0.12, True),
+    ],
+    ids=["int-then-str", "str-then-int", "identical-values", "collision-plus-nan"],
+)
+def test_colliding_horizon_keys_fail_without_silent_overwrite_and_block_release(
+    tmp_path, monkeypatch, durable, entry, horizon_metrics, expected_str_mae, expect_non_finite
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        previous = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert previous is not None and previous.passed
+
+        _wrap_strict_json_audit(monkeypatch, audit_log)
+        failed = _submit_backtest_via_entry(
+            service,
+            entry=entry,
+            model_name=candidate.model_name,
+            model_version=candidate.version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            horizon_metrics=horizon_metrics,
+            receipt_id="backtest-colliding-horizon",
+        )
+        assert failed.status is ValidationStatus.FAILED
+        assert not failed.passed
+        assert failed.receipt_id != previous.receipt_id
+
+        collision_rules = [
+            rule for rule in failed.failed_rules if rule.rule_name == "backtest:horizon:4"
+        ]
+        assert len(collision_rules) == 1
+        assert "colliding keys" in collision_rules[0].message
+        assert "'4'" in collision_rules[0].message
+
+        if expect_non_finite:
+            non_finite_rules = [
+                rule for rule in failed.failed_rules if rule.rule_name == "backtest:horizon:4:mae"
+            ]
+            assert len(non_finite_rules) == 1
+            assert "finite numeric value" in non_finite_rules[0].message
+
+        payload = failed.to_dict()
+        assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+        assert len(payload["horizon_metrics"]) == 2
+        assert payload["horizon_metrics"]["4 (str:'4')"] == {"mae": expected_str_mae}
+        if expect_non_finite:
+            assert payload["horizon_metrics"]["4 (int:4)"] == {"mae": None}
+        else:
+            assert payload["horizon_metrics"]["4 (int:4)"] == {"mae": 0.10}
+        assert failed.horizon_metrics["4"] == {"mae": expected_str_mae}
+        assert 4 in failed.horizon_metrics
+
+        events = audit_log.list_events(correlation_id=failed.receipt_id)
+        assert len(events) == 1
+        assert events[0].outcome == "failed"
+        assert len(events[0].metadata["horizon_metrics"]) == 2
+
+        stored = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert stored is not None
+        assert stored.receipt_id == failed.receipt_id
+        assert stored.status is ValidationStatus.FAILED
+        assert stored.failed_rules == failed.failed_rules
+
+        for release_type, alias in (
+            (ReleaseType.FULL, ModelAlias.PRODUCTION),
+            (ReleaseType.CANARY, ModelAlias.CANARY),
+        ):
+            with pytest.raises(LearningHubError, match="backtest gate failed.*colliding keys"):
+                _request_release(
+                    service,
+                    model_name=candidate.model_name,
+                    version=candidate.version,
+                    release_type=release_type,
+                    reason="reject colliding horizon keys",
+                    approval_id=f"approval-colliding-horizon-{release_type.value}",
+                    rollback_target=candidate.version,
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+            assert repo.get_alias(candidate.model_name, alias) is None
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize(
+    ("bad_horizons", "expected_pattern"),
+    [
+        ({4: {"mae": float("nan")}}, "backtest gate failed.*finite numeric value"),
+        ({4: {"mae": 0.10}, "4": {"mae": 0.12}}, "backtest gate failed.*colliding keys"),
+    ],
+    ids=["bypassed-nan", "bypassed-collision"],
+)
+def test_release_gate_rejects_bypassed_invalid_horizon_receipt_in_storage(
+    tmp_path, durable, bad_horizons, expected_pattern
+):
+    engine, _, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        candidate = prepare_candidate(service, "1.0.0")
+        current = repo.get_backtest_receipt(candidate.model_name, candidate.version)
+        assert current is not None
+
+        tampered = replace(current)
+        object.__setattr__(tampered, "horizon_metrics", bad_horizons)
+        assert tampered.status is ValidationStatus.PASSED
+        repo.save_backtest_receipt(tampered)
+
+        for release_type, alias in (
+            (ReleaseType.FULL, ModelAlias.PRODUCTION),
+            (ReleaseType.CANARY, ModelAlias.CANARY),
+        ):
+            with pytest.raises(LearningHubError, match=expected_pattern):
+                _request_release(
+                    service,
+                    model_name=candidate.model_name,
+                    version=candidate.version,
+                    release_type=release_type,
+                    reason="reject bypassed invalid horizon receipt",
+                    approval_id=f"approval-bypassed-{release_type.value}",
+                    rollback_target=candidate.version,
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+            assert repo.get_alias(candidate.model_name, alias) is None
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_valid_horizon_metrics_zero_values_optionality_policy_priority_and_version_boundaries(
+    tmp_path, durable
+):
+    engine, _, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        v1 = prepare_candidate(service, "1.0.0", decision_policy=policy)
+
+        # 1. Valid zero-value and multi-horizon metrics via both entry points pass & read back identically
+        for entry, receipt_id in (
+            ("evaluate_backtest", "backtest-valid-eval"),
+            ("register_backtest_receipt", "backtest-valid-direct"),
+        ):
+            passed = _submit_backtest_via_entry(
+                service,
+                entry=entry,
+                model_name=v1.model_name,
+                model_version=v1.version,
+                dataset_snapshot_id=v1.dataset_snapshot_id,
+                code_version=v1.git_sha,
+                decision_policy=policy,
+                horizon_metrics={4: {"mae": 0.0, "rmse": 0.0}, "8": {"mae": 0.12}},
+                receipt_id=receipt_id,
+            )
+            assert passed.status is ValidationStatus.PASSED
+            assert passed.passed
+            assert passed.failed_rules == ()
+            assert passed.to_dict()["horizon_metrics"] == {
+                "4": {"mae": 0.0, "rmse": 0.0},
+                "8": {"mae": 0.12},
+            }
+            stored = repo.get_backtest_receipt(v1.model_name, v1.version)
+            assert stored is not None
+            assert stored.receipt_id == receipt_id
+            assert stored.passed
+            assert stored.to_dict()["horizon_metrics"] == {
+                "4": {"mae": 0.0, "rmse": 0.0},
+                "8": {"mae": 0.12},
+            }
+
+        # 2. Optional horizon_metrics (None or {}) remains valid
+        for opt_idx, opt_horizons in enumerate((None, {})):
+            opt_receipt = service.evaluate_backtest(
+                model_name=v1.model_name,
+                model_version=f"1.0.0-opt-{opt_idx}",
+                dataset_snapshot_id=v1.dataset_snapshot_id,
+                code_version=v1.git_sha,
+                metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+                baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+                decision_policy=policy,
+                horizon_metrics=opt_horizons,
+            )
+            assert opt_receipt.passed
+            assert opt_receipt.failed_rules == ()
+
+        # 3. Policy priority preserved with valid or invalid horizon_metrics
+        policy_fail_receipt = service.evaluate_backtest(
+            model_name=v1.model_name,
+            model_version="1.0.0-policy-fail",
+            dataset_snapshot_id=v1.dataset_snapshot_id,
+            code_version=v1.git_sha,
+            metrics={"normalized_mae": 0.20, "p80_coverage": 0.80},
+            baseline_metrics={"p80_coverage": 0.78},
+            thresholds=(MetricThreshold("normalized_mae", max_value=0.50),),
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": 0.0}},
+        )
+        assert policy_fail_receipt.status is ValidationStatus.FAILED
+        assert policy_fail_receipt.failed_rules[0].rule_name == "backtest:normalized_mae"
+
+        warn_only_receipt = service.evaluate_backtest(
+            model_name=v1.model_name,
+            model_version="1.0.0-warn",
+            dataset_snapshot_id=v1.dataset_snapshot_id,
+            code_version=v1.git_sha,
+            metrics={"normalized_mae": 0.20, "p80_coverage": 0.80, "w4_smape": 0.12},
+            baseline_metrics={"normalized_mae": 0.22, "p80_coverage": 0.78},
+            thresholds=(
+                MetricThreshold(
+                    "w4_smape",
+                    max_value=0.20,
+                    warning_max_degradation=0.02,
+                    higher_is_better=False,
+                ),
+            ),
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": 0.10}},
+        )
+        assert warn_only_receipt.status is ValidationStatus.WARNING
+
+        escalated_receipt = service.evaluate_backtest(
+            model_name=v1.model_name,
+            model_version="1.0.0-escalated",
+            dataset_snapshot_id=v1.dataset_snapshot_id,
+            code_version=v1.git_sha,
+            metrics={"normalized_mae": 0.20, "p80_coverage": 0.80, "w4_smape": 0.12},
+            baseline_metrics={"normalized_mae": 0.22, "p80_coverage": 0.78},
+            thresholds=(
+                MetricThreshold(
+                    "w4_smape",
+                    max_value=0.20,
+                    warning_max_degradation=0.02,
+                    higher_is_better=False,
+                ),
+            ),
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": float("nan")}},
+        )
+        assert escalated_receipt.status is ValidationStatus.FAILED
+        assert [r.rule_name for r in escalated_receipt.failed_rules] == [
+            "backtest:w4_smape",
+            "backtest:horizon:4:mae",
+        ]
+
+        # 4. Version boundary: invalid receipt on 2.0.0 must not affect 1.0.0 promotion
+        other_invalid = _submit_backtest_via_entry(
+            service,
+            entry="register_backtest_receipt",
+            model_name=v1.model_name,
+            model_version="2.0.0",
+            dataset_snapshot_id=v1.dataset_snapshot_id,
+            code_version=v1.git_sha,
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": float("inf")}},
+            receipt_id="backtest-other-version-invalid",
+        )
+        assert other_invalid.status is ValidationStatus.FAILED
+        assert repo.get_backtest_receipt(v1.model_name, "1.0.0").passed
+
+        decision = _request_release(
+            service,
+            model_name=v1.model_name,
+            version=v1.version,
+            release_type=ReleaseType.FULL,
+            reason="promote 1.0.0 with valid horizon metrics",
+            approval_id="approval-valid-horizon-v1",
+            rollback_target=v1.version,
+            monitoring_window="48h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+        )
+        assert decision.backtest_receipt_id == "backtest-valid-direct"
+        assert repo.get_alias(v1.model_name, ModelAlias.PRODUCTION).version == "1.0.0"
+
+        # 5. Stale source/version boundary still enforced even when horizon_metrics is valid
+        v2 = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        stale_v2 = service.evaluate_backtest(
+            model_name=v2.model_name,
+            model_version=v2.version,
+            dataset_snapshot_id=v1.dataset_snapshot_id,
+            code_version=v2.git_sha,
+            metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+            baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": 0.11}},
+        )
+        assert stale_v2.passed
+        with pytest.raises(LearningHubError, match="stale backtest receipt: dataset snapshot"):
+            _request_release(
+                service,
+                model_name=v2.model_name,
+                version=v2.version,
+                release_type=ReleaseType.FULL,
+                reason="reject stale snapshot with valid horizon metrics",
+                approval_id="approval-stale-snapshot-v2",
+                rollback_target="1.0.0",
+                monitoring_window="48h",
+                success_criteria=("low error",),
+                fail_criteria=("drift",),
+                affected_modules=("ForecastOps",),
+            )
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_isolated_rollback_with_invalid_and_valid_horizon_receipts(tmp_path, durable):
+    engine, _, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        v1 = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        service.evaluate_backtest(
+            model_name=v1.model_name,
+            model_version=v1.version,
+            dataset_snapshot_id=v1.dataset_snapshot_id,
+            code_version=v1.git_sha,
+            metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+            baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": 0.09}, 8: {"mae": 0.12}},
+        )
+        _request_release(
+            service,
+            model_name=v1.model_name,
+            version=v1.version,
+            release_type=ReleaseType.FULL,
+            reason="promote v1 to production",
+            approval_id="approval-rollback-suite-v1",
+            rollback_target="1.0.0",
+            monitoring_window="48h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+        )
+        assert repo.get_alias(v1.model_name, ModelAlias.PRODUCTION).version == "1.0.0"
+
+        v2 = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        bad_v2 = service.evaluate_backtest(
+            model_name=v2.model_name,
+            model_version=v2.version,
+            dataset_snapshot_id=v2.dataset_snapshot_id,
+            code_version=v2.git_sha,
+            metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+            baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": float("nan")}, "4": {"mae": 0.11}},
+        )
+        assert bad_v2.status is ValidationStatus.FAILED
+
+        for release_type in (ReleaseType.FULL, ReleaseType.CANARY):
+            with pytest.raises(LearningHubError, match="backtest gate failed"):
+                _request_release(
+                    service,
+                    model_name=v2.model_name,
+                    version=v2.version,
+                    release_type=release_type,
+                    reason="block invalid horizon v2",
+                    approval_id=f"approval-rollback-block-v2-{release_type.value}",
+                    rollback_target="1.0.0",
+                    monitoring_window="48h",
+                    success_criteria=("low error",),
+                    fail_criteria=("drift",),
+                    affected_modules=("ForecastOps",),
+                )
+        assert repo.get_alias(v1.model_name, ModelAlias.PRODUCTION).version == "1.0.0"
+        assert repo.get_alias(v1.model_name, ModelAlias.CANARY) is None
+
+        good_v2 = service.evaluate_backtest(
+            model_name=v2.model_name,
+            model_version=v2.version,
+            dataset_snapshot_id=v2.dataset_snapshot_id,
+            code_version=v2.git_sha,
+            metrics={"w4_smape": 0.10, "p80_coverage": 0.83, "normalized_mae": 0.10},
+            baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+            decision_policy=policy,
+            horizon_metrics={4: {"mae": 0.08}, 8: {"mae": 0.10}},
+        )
+        assert good_v2.passed
+
+        _request_release(
+            service,
+            model_name=v2.model_name,
+            version=v2.version,
+            release_type=ReleaseType.FULL,
+            reason="promote valid v2",
+            approval_id="approval-rollback-suite-v2",
+            rollback_target="1.0.0",
+            monitoring_window="48h",
+            success_criteria=("low error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+        )
+        assert repo.get_alias(v1.model_name, ModelAlias.PRODUCTION).version == "1.1.0"
+
+        rollback_decision = _request_release(
+            service,
+            model_name=v2.model_name,
+            version=v2.version,
+            release_type=ReleaseType.ROLLBACK,
+            reason="isolated rollback verification to v1",
+            approval_id="approval-rollback-suite-undo",
+            rollback_target="1.0.0",
+            monitoring_window="48h",
+            success_criteria=("restored error",),
+            fail_criteria=("drift",),
+            affected_modules=("ForecastOps",),
+        )
+        assert rollback_decision.release_type is ReleaseType.ROLLBACK
+        assert repo.get_alias(v1.model_name, ModelAlias.PRODUCTION).version == "1.0.0"
+    finally:
+        if engine is not None:
+            engine.close()

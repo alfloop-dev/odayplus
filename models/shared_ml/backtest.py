@@ -96,7 +96,7 @@ def run_rolling_backtest(
 
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -151,6 +151,12 @@ class BacktestReceipt:
         missing = [k for k, v in required.items() if not str(v or "").strip()]
         if missing:
             raise ValueError(f"backtest receipt requires {', '.join(missing)}")
+        horizon_failures = _collect_horizon_metric_failures(self.horizon_metrics)
+        if horizon_failures:
+            existing = tuple(self.failed_rules)
+            merged = existing + tuple(f for f in horizon_failures if f not in existing)
+            object.__setattr__(self, "status", ValidationStatus.FAILED)
+            object.__setattr__(self, "failed_rules", merged)
 
     @property
     def passed(self) -> bool:
@@ -176,9 +182,7 @@ class BacktestReceipt:
                 failure.to_dict() if hasattr(failure, "to_dict") else failure
                 for failure in self.failed_rules
             ],
-            "horizon_metrics": {
-                str(k): dict(v) for k, v in self.horizon_metrics.items()
-            },
+            "horizon_metrics": _serialize_horizon_metrics(self.horizon_metrics),
             "calibration_summary": dict(self.calibration_summary),
             "requested_by": self.requested_by,
             "created_at": self.created_at.isoformat(),
@@ -213,6 +217,143 @@ def _coerce_finite_float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return numeric if math.isfinite(numeric) else None
+
+
+def _canonical_horizon_key(raw_key: Any) -> tuple[str | None, str | None]:
+    if isinstance(raw_key, bool):
+        return None, f"horizon key {raw_key!r} is not a valid horizon identifier"
+    if isinstance(raw_key, int):
+        return str(raw_key), None
+    if isinstance(raw_key, str):
+        canonical = raw_key.strip()
+        if not canonical:
+            return None, f"horizon key {raw_key!r} must not be empty"
+        return canonical, None
+    return None, f"horizon key {raw_key!r} is not a valid horizon identifier"
+
+
+def _collect_horizon_metric_failures(
+    horizon_metrics: Any,
+) -> tuple[ValidationRuleFailure, ...]:
+    """Validate optional per-horizon metrics for finite values and canonical key uniqueness."""
+    if horizon_metrics is None:
+        return ()
+    if not isinstance(horizon_metrics, Mapping):
+        return (
+            ValidationRuleFailure(
+                rule_name="backtest:horizon_metrics",
+                severity=ValidationStatus.FAILED,
+                message="backtest horizon_metrics must be a mapping",
+            ),
+        )
+    if not horizon_metrics:
+        return ()
+
+    failures: list[ValidationRuleFailure] = []
+    seen_by_canonical: dict[str, list[Any]] = {}
+
+    for raw_key, metric_map in horizon_metrics.items():
+        canonical, key_error = _canonical_horizon_key(raw_key)
+        if key_error is not None:
+            failures.append(
+                ValidationRuleFailure(
+                    rule_name="backtest:horizon_metrics",
+                    severity=ValidationStatus.FAILED,
+                    message=f"backtest {key_error}",
+                )
+            )
+            horizon_label = repr(raw_key)
+        else:
+            seen_by_canonical.setdefault(canonical, []).append(raw_key)
+            horizon_label = canonical
+
+        if not isinstance(metric_map, Mapping):
+            failures.append(
+                ValidationRuleFailure(
+                    rule_name=f"backtest:horizon:{horizon_label}",
+                    severity=ValidationStatus.FAILED,
+                    message=f"backtest horizon {horizon_label} metrics must be a mapping",
+                )
+            )
+            continue
+
+        for metric_name, raw_value in metric_map.items():
+            if not isinstance(metric_name, str) or not metric_name.strip():
+                failures.append(
+                    ValidationRuleFailure(
+                        rule_name=f"backtest:horizon:{horizon_label}",
+                        severity=ValidationStatus.FAILED,
+                        message=(
+                            f"backtest horizon {horizon_label} metric name "
+                            f"{metric_name!r} must be a non-empty string"
+                        ),
+                    )
+                )
+                continue
+            if _coerce_finite_float(raw_value) is None:
+                failures.append(
+                    ValidationRuleFailure(
+                        rule_name=f"backtest:horizon:{horizon_label}:{metric_name}",
+                        severity=ValidationStatus.FAILED,
+                        message=(
+                            f"backtest horizon {horizon_label} metric {metric_name} "
+                            "is not a finite numeric value"
+                        ),
+                    )
+                )
+
+    for canonical, raw_keys in seen_by_canonical.items():
+        if len(raw_keys) > 1:
+            raw_desc = ", ".join(f"{k!r} ({type(k).__name__})" for k in raw_keys)
+            failures.append(
+                ValidationRuleFailure(
+                    rule_name=f"backtest:horizon:{canonical}",
+                    severity=ValidationStatus.FAILED,
+                    message=(
+                        f"backtest horizon_metrics has colliding keys for horizon "
+                        f"{canonical!r}: {raw_desc}"
+                    ),
+                )
+            )
+
+    return tuple(failures)
+
+
+def _serialize_horizon_metrics(horizon_metrics: Any) -> Any:
+    """Serialize horizon_metrics safely for audit/API without silently overwriting colliding keys."""
+    if not isinstance(horizon_metrics, Mapping):
+        return _backtest_json_value(horizon_metrics)
+
+    entries: list[tuple[Any, str, Any]] = []
+    counts: dict[str, int] = {}
+    for raw_key, raw_metrics in horizon_metrics.items():
+        canonical, _ = _canonical_horizon_key(raw_key)
+        base_key = canonical if canonical is not None else str(raw_key)
+        counts[base_key] = counts.get(base_key, 0) + 1
+        entries.append((raw_key, base_key, raw_metrics))
+
+    serialized: dict[str, Any] = {}
+    for idx, (raw_key, base_key, raw_metrics) in enumerate(entries):
+        if counts[base_key] == 1:
+            out_key = base_key
+        else:
+            candidate = f"{base_key} ({type(raw_key).__name__}:{raw_key!r})"
+            out_key = candidate if candidate not in serialized else f"{candidate}#{idx}"
+        value = dict(raw_metrics) if isinstance(raw_metrics, Mapping) else raw_metrics
+        serialized[out_key] = _backtest_json_value(value)
+    return serialized
+
+
+def enforce_backtest_receipt_horizon_rules(receipt: BacktestReceipt) -> BacktestReceipt:
+    """Apply shared horizon_metrics validation rules to a BacktestReceipt."""
+    horizon_failures = _collect_horizon_metric_failures(receipt.horizon_metrics)
+    if not horizon_failures:
+        return receipt
+    existing = tuple(receipt.failed_rules)
+    merged = existing + tuple(f for f in horizon_failures if f not in existing)
+    if receipt.status is ValidationStatus.FAILED and merged == existing:
+        return receipt
+    return replace(receipt, status=ValidationStatus.FAILED, failed_rules=merged)
 
 
 def _evaluate_backtest_threshold(
@@ -338,6 +479,11 @@ def evaluate_backtest_run(
         elif worst_status is ValidationStatus.PASSED:
             worst_status = ValidationStatus.WARNING
 
+    horizon_failures = _collect_horizon_metric_failures(horizon_metrics)
+    if horizon_failures:
+        failures.extend(horizon_failures)
+        worst_status = ValidationStatus.FAILED
+
     policy_version_id = decision_policy.policy_version_id if decision_policy else None
     if not policy_version_id:
         raise ValueError("backtest evaluation requires a governing DecisionPolicy")
@@ -367,6 +513,7 @@ __all__ = [
     "calculate_mae",
     "calculate_mape",
     "calculate_rmse",
+    "enforce_backtest_receipt_horizon_rules",
     "evaluate_backtest_run",
     "run_rolling_backtest",
 ]
