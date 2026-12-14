@@ -841,11 +841,14 @@ def _validate_numeric_bounds(
     *,
     prefix: str,
     violations: list[str],
+    required_fields: Sequence[str] = (),
 ) -> None:
-    """Validate pinned schema integer/number/decimal_number types and finite bounds."""
+    """Validate pinned schema numeric types, nullability, and finite bounds."""
     for field_name, (kind, min_val, max_val) in bounds.items():
         raw_val = getattr(obj, field_name, None)
         if raw_val is None:
+            if field_name in required_fields:
+                violations.append(f"{prefix}.{field_name}:type")
             continue
         if isinstance(raw_val, bool):
             violations.append(f"{prefix}.{field_name}:type")
@@ -1577,7 +1580,7 @@ class DataPlatformClient:
         return self._foundation_release
 
     def _version_envelope_violations(
-        self, contract_id: str, raw: Mapping[str, Any]
+        self, contract_id: str, raw: Mapping[str, Any], *, schema_model: str | None = None
     ) -> list[str]:
         """Check the raw root envelope against its pinned version-field constraints.
 
@@ -1589,15 +1592,28 @@ class DataPlatformClient:
         Violations name the field and keyword only, never the payload value.
         """
         release = self._verified_product_release()
+        # DataGap is an addressable product defined in the pinned coverage
+        # schema, not a separately pinned release. Use its actual definitions
+        # for both document and record envelopes; do not validate as a surface.
+        schema_contract_id = (
+            "emgi.coverage-surface.v1" if contract_id == "emgi.data-gap.v1" else contract_id
+        )
         try:
-            pinned = release.pin.contract(contract_id)
+            pinned = release.pin.contract(schema_contract_id)
             schema = release.schema_for(pinned)
         except ProductClientError as err:
             raise DataPlatformIntegrityError(
                 f"Pinned product contract {contract_id} is unavailable: {err}"
             ) from err
         defs = schema.get("$defs") or {}
-        root = defs[pinned.root_model] if pinned.root_model in defs else schema
+        root_model = schema_model or (
+            "DataGapDocument" if contract_id == "emgi.data-gap.v1" else pinned.root_model
+        )
+        if (schema_model or contract_id == "emgi.data-gap.v1") and root_model not in defs:
+            raise DataPlatformIntegrityError(
+                f"Pinned product contract {contract_id} has no {root_model} definition"
+            )
+        root = defs[root_model] if root_model in defs else schema
         violations = _schema_version_envelope_violations(contract_id, root, raw)
         properties = root.get("properties")
         if isinstance(properties, Mapping) and isinstance(defs, Mapping):
@@ -1982,12 +1998,15 @@ class DataPlatformClient:
                     violations=violations,
                 )
                 if (
-                    hist.listing_obs_id in obs_property_by_id
+                    isinstance(hist.listing_obs_id, str)
+                    and isinstance(hist.property_id, str)
+                    and hist.listing_obs_id in obs_property_by_id
                     and hist.property_id not in obs_property_by_id[hist.listing_obs_id]
                 ):
                     violations.append("status_histories.property_id:mismatch")
                 _validate_numeric_bounds(
-                    hist, _STATUS_HISTORY_BOUNDS, prefix="status_histories", violations=violations
+                    hist, _STATUS_HISTORY_BOUNDS, prefix="status_histories", violations=violations,
+                    required_fields=("days_on_market",),
                 )
                 first_dt = _parse_iso_timestamp(hist.first_seen_at)
                 last_dt = _parse_iso_timestamp(hist.last_seen_at)
@@ -2398,6 +2417,11 @@ class DataPlatformClient:
 
         if requested_surface_id is not None and surface.surface_id != requested_surface_id:
             violations.append("surface_id:query_mismatch")
+        if surface.readiness == "ready":
+            if any(reason.severity == "blocking" for reason in surface.readiness_reasons):
+                violations.append("readiness:contradicts_blocking_reason")
+            if any(blocker.blocking is True for blocker in surface.blockers):
+                violations.append("readiness:contradicts_blocking_blocker")
 
         surface_generated_dt = _parse_iso_timestamp(surface.generated_at)
         if surface_generated_dt is None:
@@ -2444,6 +2468,10 @@ class DataPlatformClient:
                 violations.append("freshness.newest_knowledge_as_of:after_surface_generated_at")
 
         for cell in surface.cells:
+            if (cell.readiness == "ready" or surface.readiness == "ready") and any(
+                reason.severity == "blocking" for reason in cell.reasons
+            ):
+                violations.append("cells.readiness:contradicts_blocking_reason")
             _validate_bool_field(cell, "is_complete", prefix="cells.", violations=violations)
             _validate_bool_field(
                 cell, "negative_evidence_valid", prefix="cells.", violations=violations
@@ -2484,8 +2512,11 @@ class DataPlatformClient:
                 prefix="blockers.",
                 violations=violations,
             )
-            if blocker.surface_id is not None and blocker.surface_id.strip() != surface.surface_id:
-                violations.append("blockers.surface_id:mismatch")
+            if blocker.surface_id is not None:
+                if not isinstance(blocker.surface_id, str):
+                    violations.append("blockers.surface_id:type")
+                elif blocker.surface_id.strip() != surface.surface_id:
+                    violations.append("blockers.surface_id:mismatch")
             det_dt = _parse_iso_timestamp(blocker.detected_at)
             if det_dt is None:
                 violations.append("blockers.detected_at:format")
@@ -2533,6 +2564,7 @@ class DataPlatformClient:
         raw: Mapping[str, Any],
         *,
         model_name: str | None = None,
+        schema_model: str | None = None,
     ) -> None:
         """Validate a fetched product mapping against its pinned version envelope."""
         label = model_name or contract_id
@@ -2541,7 +2573,7 @@ class DataPlatformClient:
                 f"Failed to parse {label}",
                 details={"contract_id": contract_id},
             )
-        violations = self._version_envelope_violations(contract_id, raw)
+        violations = self._version_envelope_violations(contract_id, raw, schema_model=schema_model)
         if violations:
             raise DataPlatformValidationError(
                 f"{label} version envelope does not satisfy the pinned contract",

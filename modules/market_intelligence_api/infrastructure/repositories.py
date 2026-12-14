@@ -583,8 +583,15 @@ class DataPlatformMarketIntelligenceRepository:
                     details={"contract_id": "emgi.data-gap.v1"},
                 )
             try:
+                self._facade.client.validate_product_version_envelope(
+                    "emgi.data-gap.v1", raw, model_name="DataGapDocument"
+                )
                 doc = DataGapDocument.from_dict(raw)
                 gaps = list(doc.gaps)
+            except DataPlatformValidationError as err:
+                raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+            except DataPlatformIntegrityError as err:
+                raise MarketIntelligenceError(str(err), code=err.code, details=err.details) from err
             except Exception as err:
                 raise MarketIntelligenceValidationError(
                     "Failed to parse DataGapDocument",
@@ -598,10 +605,26 @@ class DataPlatformMarketIntelligenceRepository:
             for rec in records:
                 if not _payload_is_in_tenant_scope(rec, effective_tenant):
                     continue
+                if len(extract_envelope_tenants(rec)) > 1:
+                    raise MarketIntelligenceAuthorizationError(
+                        "DataGap envelope contains conflicting tenant identifiers",
+                        code="cross_tenant_access_denied",
+                        details={"contract_id": "emgi.data-gap.v1"},
+                    )
                 try:
+                    self._facade.client.validate_product_version_envelope(
+                        "emgi.data-gap.v1", rec, model_name="DataGap", schema_model="DataGap"
+                    )
                     gaps.append(DataGap.from_dict(rec))
-                except Exception:
-                    pass
+                except DataPlatformValidationError as err:
+                    raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+                except DataPlatformIntegrityError as err:
+                    raise MarketIntelligenceError(str(err), code=err.code, details=err.details) from err
+                except Exception as err:
+                    raise MarketIntelligenceValidationError(
+                        "Failed to parse DataGap",
+                        details={"contract_id": "emgi.data-gap.v1"},
+                    ) from err
 
         # Apply filters
         if filters:
