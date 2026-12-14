@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import sys
 from pathlib import Path
+
+import pytest
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = ROOT / "delivery_toolchain/e2e/check_product_grade_ci_gates.py"
@@ -12,8 +17,10 @@ GATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATE)
 
 
-def valid_remote_visual_payload() -> dict[str, object]:
-    release_sha = "a" * 40
+TEST_SHA = "a" * 40
+
+
+def remote_visual_summary(release_sha: str = TEST_SHA) -> dict:
     return {
         "status": "approved",
         "authenticated": True,
@@ -27,46 +34,212 @@ def valid_remote_visual_payload() -> dict[str, object]:
     }
 
 
+def valid_remote_visual_payload(tmp_path: Path, release_sha: str = TEST_SHA) -> dict:
+    """Synthetic offline PNGs only: never remote capture or human approval evidence."""
+    payload = remote_visual_summary(release_sha)
+    screenshots = []
+    for route_index, route in enumerate(sorted(GATE.REQUIRED_VISUAL_ROUTES)):
+        for viewport in sorted(GATE.REQUIRED_VISUAL_VIEWPORTS):
+            image_path = tmp_path / f"synthetic-{route_index}-{viewport}.png"
+            Image.new("RGB", (viewport, 12), (route_index * 30, viewport % 255, 0)).save(image_path)
+            screenshots.append({
+                "route": route,
+                "viewport": viewport,
+                "release_sha": release_sha,
+                "path": image_path.name,
+                "sha256": hashlib.sha256(image_path.read_bytes()).hexdigest(),
+            })
+    payload["screenshots"] = screenshots
+    return payload
+
+
+def check_payload(tmp_path: Path, payload: object, expected_sha: object = TEST_SHA) -> list[str]:
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps(payload), encoding="utf-8")
+    return GATE.validate_remote_visual_approval(approval, expected_release_sha=expected_sha)
+
+
 def test_remote_visual_routes_exclude_retired_expansion_page() -> None:
     assert "/w/expansion/listings" not in GATE.REQUIRED_VISUAL_ROUTES
     assert "/operator?ws=network&tab=listings" in GATE.REQUIRED_VISUAL_ROUTES
 
 
+def test_remote_visual_approval_rejects_summary_without_screenshots(tmp_path: Path) -> None:
+    """Regression reproduced before the fix: these two lists used to return []."""
+    errors = check_payload(tmp_path, remote_visual_summary())
+    assert any("screenshots" in error for error in errors)
+    assert not list(tmp_path.glob("*.png"))
+
+
 def test_remote_visual_approval_requires_exact_live_release_evidence(tmp_path: Path) -> None:
-    approval = tmp_path / "approval.json"
-    approval.write_text(
-        json.dumps(valid_remote_visual_payload()),
-        encoding="utf-8",
-    )
-
-    assert GATE.validate_remote_visual_approval(approval) == []
+    payload = valid_remote_visual_payload(tmp_path)
+    assert len(payload["screenshots"]) == 21
+    assert check_payload(tmp_path, payload) == []
 
 
-def test_remote_visual_approval_rejects_local_or_incomplete_evidence(
-    tmp_path: Path,
+@pytest.mark.parametrize("replacement", [False, True])
+def test_remote_visual_approval_requires_each_route_viewport_pair(tmp_path: Path, replacement: bool) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    payload["screenshots"].pop()
+    if replacement:
+        payload["screenshots"].append(payload["screenshots"][0].copy())
+    errors = check_payload(tmp_path, payload)
+    assert any("missing a required route/viewport pair" in error for error in errors)
+    if replacement:
+        assert any("duplicates" in error for error in errors)
+
+
+@pytest.mark.parametrize("defect,expected", [
+    ("missing", "missing"),
+    ("checksum", "sha256 mismatch"),
+    ("width", "width matching"),
+    ("truncated", "unreadable or invalid"),
+    ("not-image", "unreadable or invalid"),
+    ("reuse-path", "reuses a screenshot path"),
+    ("reuse-content", "reuses screenshot content"),
+    ("outside", "inside the approval directory"),
+    ("absolute", "inside the approval directory"),
+    ("symlink", "inside the approval directory"),
+    ("stale", "release_sha"),
+    ("route", "invalid route/viewport pair"),
+    ("viewport-type", "invalid route/viewport pair"),
+    ("directory", "unreadable or invalid"),
+])
+def test_remote_visual_approval_rejects_wrong_screenshot_binding(
+    tmp_path: Path, defect: str, expected: str,
 ) -> None:
-    payload = valid_remote_visual_payload()
-    payload.update(
-        {
-            "authenticated": False,
-            "release_sha": "a13a1075",
-            "api_release_sha": "different",
-            "production_fixture_count": 1,
-            "viewports": [1440],
-            "routes": ["/operator"],
-        }
-    )
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    payload = valid_remote_visual_payload(evidence)
+    first, second = payload["screenshots"][:2]
+    image_path = evidence / first["path"]
+    if defect == "missing":
+        image_path.unlink()
+    elif defect == "checksum":
+        first["sha256"] = "0" * 64
+    elif defect == "width":
+        Image.new("RGB", (first["viewport"] + 1, 12)).save(image_path)
+    elif defect == "truncated":
+        image_path.write_bytes(image_path.read_bytes()[:40])
+    elif defect == "not-image":
+        image_path.write_text("not a screenshot")
+    elif defect == "reuse-path":
+        second["path"] = first["path"]
+        second["sha256"] = first["sha256"]
+    elif defect == "reuse-content":
+        (evidence / second["path"]).write_bytes(image_path.read_bytes())
+        second["sha256"] = first["sha256"]
+    elif defect in {"outside", "absolute", "symlink"}:
+        outside = tmp_path / "outside.png"
+        outside.write_bytes(image_path.read_bytes())
+        if defect == "symlink":
+            image_path.unlink()
+            image_path.symlink_to(outside)
+        else:
+            first["path"] = "../outside.png" if defect == "outside" else str(outside)
+    elif defect == "stale":
+        first["release_sha"] = "b" * 40
+    elif defect == "route":
+        first["route"] = "/retired"
+    elif defect == "viewport-type":
+        first["viewport"] = str(first["viewport"])
+    elif defect == "directory":
+        first["path"] = "."
+    if defect in {"width", "truncated", "not-image"}:
+        first["sha256"] = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    assert any(expected in error for error in check_payload(evidence, payload))
+
+
+@pytest.mark.parametrize("field,value,expected", [
+    ("status", "pending", "status must be approved"),
+    ("authenticated", False, "authenticated"),
+    ("canonical_html_sha256", "0" * 64, "wrong Package 10 HTML"),
+    ("release_sha", "a13a1075", "40-character SHA"),
+    ("web_release_sha", "b" * 40, "web_release_sha"),
+    ("api_release_sha", "b" * 40, "api_release_sha"),
+    ("production_fixture_count", 1, "zero production fixtures"),
+    ("production_fixture_count", False, "zero production fixtures"),
+    ("production_fixture_count", 0.0, "zero production fixtures"),
+    ("viewports", None, "required viewport"),
+    ("viewports", [1440], "required viewport"),
+    ("routes", None, "required route"),
+    ("routes", ["/operator"], "required route"),
+    ("screenshots", None, "all 21"),
+    ("screenshots", [], "missing a required route/viewport pair"),
+    ("screenshots", [None], "must be an object"),
+])
+def test_remote_visual_approval_rejects_local_or_incomplete_evidence(
+    tmp_path: Path, field: str, value: object, expected: str,
+) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    payload[field] = value
+    assert any(expected in error for error in check_payload(tmp_path, payload))
+
+
+@pytest.mark.parametrize("expected_sha", [None, "short", "b" * 40])
+def test_remote_visual_approval_requires_external_candidate(tmp_path: Path, expected_sha: object) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    assert any("candidate" in error for error in check_payload(tmp_path, payload, expected_sha))
+
+
+@pytest.mark.parametrize("raw", ["[]", "null", '"text"', "{broken"])
+def test_remote_visual_approval_rejects_malformed_artifact(tmp_path: Path, raw: str) -> None:
     approval = tmp_path / "approval.json"
-    approval.write_text(json.dumps(payload), encoding="utf-8")
+    approval.write_text(raw, encoding="utf-8")
+    assert GATE.validate_remote_visual_approval(approval, expected_release_sha=TEST_SHA)
 
-    errors = GATE.validate_remote_visual_approval(approval)
 
-    assert any("authenticated" in error for error in errors)
-    assert any("40-character SHA" in error for error in errors)
-    assert any("api_release_sha" in error for error in errors)
-    assert any("zero production fixtures" in error for error in errors)
-    assert any("required viewport" in error for error in errors)
-    assert any("required route" in error for error in errors)
+def test_remote_visual_approval_rejects_missing_artifact(tmp_path: Path) -> None:
+    assert GATE.validate_remote_visual_approval(tmp_path / "absent.json", expected_release_sha=TEST_SHA)
+
+
+@pytest.mark.parametrize("defect,expected", [
+    ("none", "[PASS] Package 10 authenticated Cloud Run visual approval is complete"),
+    ("stale", "canonical release candidate"),
+    ("expected-sha", "--expected-sha"),
+    ("manifest", "release manifest"),
+    ("registry-missing", "missing release gate registry"),
+    ("registry-malformed", "JSON object"),
+    ("receipt-missing", "approval artifact is missing"),
+    ("summary-only", "screenshots"),
+    ("conditional-go", "does not authorize release"),
+])
+def test_strict_cli_binds_registry_manifest_and_refuses_incomplete_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    defect: str, expected: str,
+) -> None:
+    # Real canonical manifest loader, not a fake SHA source. All receipt/GO
+    # inputs here are isolated synthetic fixtures, never release evidence.
+    registry = json.loads(GATE.REGISTRY_PATH.read_text(encoding="utf-8"))
+    candidate_sha = registry["release"]["candidate_sha"]
+    registry_path = tmp_path / "registry.json"
+    approval = tmp_path / "approval.json"
+    go = tmp_path / "go.md"
+    release_sha = "b" * 40 if defect == "stale" else candidate_sha
+    payload = valid_remote_visual_payload(tmp_path, release_sha)
+    if defect == "summary-only":
+        payload.pop("screenshots")
+    if defect != "receipt-missing":
+        approval.write_text(json.dumps(payload), encoding="utf-8")
+    if defect == "manifest":
+        registry["release"]["manifest_digest"] = "sha256:" + "0" * 64
+    if defect == "registry-malformed":
+        registry = []
+    if defect != "registry-missing":
+        registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    go.write_text(_go_record("go pending approval" if defect == "conditional-go" else "go", "approved"))
+    monkeypatch.setattr(GATE, "REGISTRY_PATH", registry_path)
+    monkeypatch.setattr(GATE, "REMOTE_VISUAL_APPROVAL_PATH", approval)
+    monkeypatch.setattr(GATE, "RELEASE_GO_PATH", go)
+    args = [str(SCRIPT_PATH), "--require-go", "--report"]
+    if defect == "expected-sha":
+        args += ["--expected-sha", "b" * 40]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as result:
+        GATE.main()
+    output = capsys.readouterr().out
+    assert result.value.code == (0 if defect == "none" else 1), output
+    assert expected in output
 
 
 def _go_record(status: str, final: str) -> str:
