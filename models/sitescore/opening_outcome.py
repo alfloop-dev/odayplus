@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+_DATETIME_TYPE = datetime
+
 from models.shared_ml.model_card import ModelCard, ModelCardApproval, ModelRiskLevel
 
 ACTIVATION_THRESHOLD = 200
@@ -108,6 +110,30 @@ def _is_valid_realized_outcome(val: Any) -> bool:
     return float(val) >= 0.0
 
 
+def _to_utc_date(val: Any) -> date | None:
+    """Convert a date, datetime, or ISO string to a UTC calendar date for timezone-aware inputs."""
+    if isinstance(val, _DATETIME_TYPE):
+        return (val.astimezone(UTC) if val.tzinfo is not None else val).date()
+    if isinstance(val, date):
+        return val
+    if isinstance(val, str):
+        try:
+            parsed = _DATETIME_TYPE.fromisoformat(val.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return (parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed).date()
+    return None
+
+
+def _canonical_age_evidence_value(val: Any) -> Any:
+    """Keep age evidence JSON-safe without dropping non-finite or unparsed inputs."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else repr(val)
+    return repr(val)
+
+
 def _build_canonical_manifest_record(
     idx: int, r: dict[str, Any], m6_days: int | None, m12_days: int | None,
 ) -> list[Any]:
@@ -145,7 +171,11 @@ def _build_canonical_manifest_record(
 
     # Keep source bounds as well as effective days: min() must not erase evidence
     # when a different bound caps maturity (or when all bounds are invalid).
-    age_evidence = {key: r[key] for key in ("m6_days", "m12_days", "store_age_days") if key in r}
+    age_evidence = {
+        key: _canonical_age_evidence_value(r[key])
+        for key in ("m6_days", "m12_days", "store_age_days")
+        if key in r
+    }
     return [identity, eligible, opened_on, m6_days, m12_days, m6_cov, m12_cov, r90, rm6, rm12, pred, p10, p90, fmt, age_evidence]
 
 
@@ -619,13 +649,10 @@ def evaluate_sitescore_opening_outcome_benchmark(
     observed_at_iso: str | None = None
     if isinstance(observed_at, str):
         observed_at_iso = observed_at
-        try:
-            ref_date = datetime.fromisoformat(observed_at.replace("Z", "+00:00")).date()
-        except ValueError:
-            ref_date = None
-    elif isinstance(observed_at, datetime):
+        ref_date = _to_utc_date(observed_at)
+    elif isinstance(observed_at, _DATETIME_TYPE):
         observed_at_iso = observed_at.isoformat().replace("+00:00", "Z")
-        ref_date = observed_at.date()
+        ref_date = _to_utc_date(observed_at)
     else:
         now = datetime.now(UTC)
         ref_date = now.date()
@@ -644,16 +671,10 @@ def evaluate_sitescore_opening_outcome_benchmark(
                 bounds.append(int(value))
         opened = r.get("opened_on")
         if opened is not None:
-            if isinstance(opened, datetime):
-                opened = opened.date()
-            elif isinstance(opened, str):
-                try:
-                    opened = datetime.fromisoformat(opened).date()
-                except ValueError:
-                    return None
-            if not isinstance(opened, date):
+            opened_date = _to_utc_date(opened)
+            if opened_date is None:
                 return None
-            bounds.append((ref_date - opened).days)
+            bounds.append((ref_date - opened_date).days)
         return min(bounds, default=None)
 
     def has_explicit_m6_outcome(r: dict[str, Any]) -> bool:

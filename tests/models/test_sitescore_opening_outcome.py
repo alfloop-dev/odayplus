@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from models.shared_ml.model_card import ModelCard
@@ -2626,3 +2626,94 @@ def test_opening_date_caps_reported_age_at_observation():
             [dict(row, store_age_days=400, opened_on=opened)], observed_at=as_of,
         )
         assert (result.m6_mature_count, result.m12_mature_count) == (0, 0)
+
+
+def test_timezone_aware_observed_at_uses_utc_date_across_day_boundary(monkeypatch):
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, 0, tzinfo=UTC))
+
+    base_row = dict(
+        is_training_eligible=True,
+        m6_days=180,
+        m12_days=365,
+        realized_90d_net_revenue=10,
+        realized_180d_net_revenue=20,
+        realized_365d_net_revenue=30,
+    )
+    records = [
+        dict(base_row, store_id="store-a", opened_on="2026-06-16", store_age_days=180),
+        dict(base_row, store_id="store-b", opened_on="2025-12-13", store_age_days=365),
+    ]
+
+    utc_2026_12_13_variants = [
+        "2026-12-13T00:00:00Z",
+        "2026-12-12T20:00:00-04:00",
+        "2026-12-13T08:00:00+08:00",
+        datetime(2026, 12, 13, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 20, 0, tzinfo=timezone(timedelta(hours=-4))),
+        datetime(2026, 12, 13, 8, 0, tzinfo=timezone(timedelta(hours=8))),
+    ]
+    utc_2026_12_12_variants = [
+        "2026-12-12T16:00:00Z",
+        "2026-12-13T00:00:00+08:00",
+        "2026-12-12T12:00:00-04:00",
+        datetime(2026, 12, 12, 16, 0, tzinfo=UTC),
+        datetime(2026, 12, 13, 0, 0, tzinfo=timezone(timedelta(hours=8))),
+        datetime(2026, 12, 12, 12, 0, tzinfo=timezone(timedelta(hours=-4))),
+    ]
+
+    def _run_group(variants, expected_counts, expected_ratios):
+        digests = set()
+        agg_digests = set()
+        for obs in variants:
+            res = evaluate_sitescore_opening_outcome_benchmark(records, observed_at=obs)
+            assert (res.m6_mature_count, res.m12_mature_count) == expected_counts
+            assert (res.m6_coverage_ratio, res.m12_coverage_ratio) == expected_ratios
+            assert res.calibration_summary["m6_prediction_coverage_ratio"] == 0.0
+            assert res.calibration_summary["m12_prediction_coverage_ratio"] == 0.0
+            assert res.segment_metrics[0]["metrics"]["m6_coverage"] == expected_ratios[0]
+            assert res.segment_metrics[0]["metrics"]["m12_coverage"] == expected_ratios[1]
+
+            digests.add(res.mature_population_digest)
+            agg_digests.add(res.population_aggregate_digest)
+
+            mc = build_sitescore_opening_outcome_model_card(res)
+            receipt = build_sitescore_gate2_receipt(res, model_card=mc)
+            verif = verify_sitescore_gate2_receipt(
+                receipt, model_card_artifact=mc, dataset_manifest=records,
+            )
+            assert verif.is_valid is True, verif.errors
+            assert verif.reason_code == "RECEIPT_VALIDATED"
+            summary = receipt["benchmark_summary"]
+            assert (summary["m6_mature_count"], summary["m12_mature_count"]) == expected_counts
+            assert (summary["m6_coverage_ratio"], summary["m12_coverage_ratio"]) == expected_ratios
+            assert summary["mature_population_digest"] == res.mature_population_digest
+            assert summary["population_aggregate_digest"] == res.population_aggregate_digest
+
+        assert len(digests) == 1
+        assert len(agg_digests) == 1
+        return next(iter(digests)), next(iter(agg_digests))
+
+    dig_dec13, agg_dec13 = _run_group(utc_2026_12_13_variants, (2, 1), (1.0, 0.5))
+    dig_dec12, agg_dec12 = _run_group(utc_2026_12_12_variants, (1, 0), (0.5, 0.0))
+    assert dig_dec13 != dig_dec12
+    assert agg_dec13 != agg_dec12
+
+    # Timezone-aware opened_on crossing UTC midnight matches 2026-06-16 at both boundaries
+    for opened in (
+        "2026-06-15T20:00:00-04:00",
+        datetime(2026, 6, 15, 20, 0, tzinfo=timezone(timedelta(hours=-4))),
+    ):
+        rec_opened = [dict(base_row, store_id="store-a", opened_on=opened, store_age_days=180)]
+        res_dec13 = evaluate_sitescore_opening_outcome_benchmark(
+            rec_opened, observed_at="2026-12-13T00:00:00Z",
+        )
+        res_dec12 = evaluate_sitescore_opening_outcome_benchmark(
+            rec_opened, observed_at="2026-12-12T16:00:00Z",
+        )
+        assert (res_dec13.m6_mature_count, res_dec13.m12_mature_count) == (1, 0)
+        assert (res_dec12.m6_mature_count, res_dec12.m12_mature_count) == (0, 0)
+
+    # Naive observed_at preserves literal calendar date
+    for naive_obs in ("2026-12-13T00:00:00", datetime(2026, 12, 13, 0, 0)):
+        res_naive = evaluate_sitescore_opening_outcome_benchmark(records, observed_at=naive_obs)
+        assert (res_naive.m6_mature_count, res_naive.m12_mature_count) == (2, 1)
