@@ -2,7 +2,7 @@
 
 Combines the ``reward-window-worker`` / ``outcome-collector`` /
 ``effect-evaluation-worker`` responsibilities (ODP-MOD-05 §10): it scans
-observing interventions, finds those whose observation window has matured, and
+observing and evaluating interventions, finds those whose observation window has matured, and
 optionally evaluates their effect so a mature label is written back to the Label
 Registry without manual intervention.
 """
@@ -45,9 +45,9 @@ def run_observation_sweep(
     actor: str = "observation-worker",
     auto_evaluate: bool = False,
 ) -> ObservationSweepResult:
-    """Sweep observing interventions for matured observation windows.
+    """Sweep observing and evaluating interventions for matured observation windows.
 
-    ``matured_ids`` are observing interventions whose window has matured;
+    ``matured_ids`` are eligible interventions whose window has matured;
     ``pending_ids`` are still inside their window. When ``auto_evaluate`` is set,
     matured interventions that already have a collected outcome are evaluated and
     appear in ``evaluated_ids``.
@@ -57,7 +57,10 @@ def run_observation_sweep(
     evaluated: list[str] = []
 
     for intervention in workflow.list_all():
-        if intervention.status is not InterventionStatus.OBSERVING:
+        if intervention.status not in (
+            InterventionStatus.OBSERVING,
+            InterventionStatus.EVALUATING,
+        ):
             continue
         window = intervention.observation_window
         if window is None:

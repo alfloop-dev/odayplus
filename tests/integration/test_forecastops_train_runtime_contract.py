@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -37,8 +38,13 @@ from modules.learninghub.infrastructure import (
 )
 from pipelines.features import FeaturePipelineRunner
 from pipelines.training import TrainingPipelineRunner
-from product_ops.modeling.contracts import MODEL_SPECS
-from product_ops.modeling.forecast_training import expand_forecast_horizon_rows
+from product_ops.modeling.contracts import MODEL_SPECS, DataBounds
+from product_ops.modeling.forecast_training import (
+    ForecastHorizonContractError,
+    expand_forecast_horizon_rows,
+)
+from product_ops.modeling.release import prepare_model_rows
+from product_ops.modeling.storage import LoadedModelReadyRows, ModelReadyDataError
 
 NOW = datetime(2026, 7, 24, 10, 0, tzinfo=UTC)
 
@@ -207,6 +213,298 @@ def test_forecast_daily_rows_expand_to_semantic_horizon_average_labels() -> None
     assert len(set(labels)) == 4
 
 
+@pytest.mark.parametrize(
+    ("horizon_weeks", "horizon_days", "expected_horizons"),
+    [
+        (4, 28, {4}),
+        (8, 56, {4, 8}),
+        (12, 84, {4, 8, 12}),
+        (24, 168, {4, 8, 12, 24}),
+    ],
+)
+def test_forecast_horizon_expansion_verifies_exact_windows_and_source_unions(
+    horizon_weeks: int,
+    horizon_days: int,
+    expected_horizons: set[int],
+) -> None:
+    raw_rows = _forecast_daily_rows(days=horizon_days)
+    expanded = expand_forecast_horizon_rows(raw_rows)
+    origin = date(2026, 1, 1)
+    origin_rows = {int(row["horizon_weeks"]): row for row in expanded if row["date"] == origin}
+
+    assert set(origin_rows) == expected_horizons
+    target_row = origin_rows[horizon_weeks]
+    expected_mean = sum(70_000.0 + i * 1_000.0 for i in range(horizon_days)) / horizon_days
+    assert target_row["daily_net_revenue"] == pytest.approx(expected_mean)
+    assert target_row["entity_id"] == f"tenant-live-001:store-live-001:2026-01-01:w{horizon_weeks}"
+    assert target_row["label_maturity_time"] == raw_rows[horizon_days - 1]["label_maturity_time"]
+    assert target_row["source_snapshot_ids"] == sorted(
+        f"orders-live-run-{i:03d}" for i in range(horizon_days)
+    )
+
+
+def test_forecast_horizon_expansion_preserves_valid_string_multi_and_uuid_sources() -> None:
+    uuid_source = UUID("12345678-1234-5678-1234-567812345678")
+    raw_rows = _forecast_daily_rows(days=168)
+    raw_rows[0]["source_snapshot_ids"] = "  orders-live-run-000  "
+    raw_rows[1]["source_snapshot_ids"] = uuid_source
+    raw_rows[-1]["source_snapshot_ids"] = [
+        "orders-live-run-167",
+        "orders-live-run-167-extra",
+    ]
+
+    expanded = expand_forecast_horizon_rows(raw_rows)
+    w24_row = next(row for row in expanded if row["horizon_weeks"] == 24)
+    expected_sources = sorted(
+        {
+            "orders-live-run-000",
+            str(uuid_source),
+            *(f"orders-live-run-{i:03d}" for i in range(2, 167)),
+            "orders-live-run-167",
+            "orders-live-run-167-extra",
+        }
+    )
+    assert w24_row["source_snapshot_ids"] == expected_sources
+
+
+@pytest.mark.parametrize(
+    "bad_source",
+    [
+        [None],
+        [],
+        None,
+        "",
+        "   ",
+        [""],
+        ["   "],
+        ["orders-live-run-167", None],
+        ["orders-live-run-167", ""],
+        [123],
+        [False],
+        123,
+        b"orders-live-run-167",
+        {"source": "orders-live-run-167"},
+    ],
+)
+def test_forecast_horizon_rejects_null_empty_or_non_string_last_day_source_at_168_days(
+    bad_source: object,
+) -> None:
+    raw_rows = _forecast_daily_rows(days=168)
+    raw_rows[-1]["source_snapshot_ids"] = bad_source
+
+    with pytest.raises(ForecastHorizonContractError, match="source snapshot lineage"):
+        expand_forecast_horizon_rows(raw_rows)
+
+
+@pytest.mark.parametrize("horizon_days", [28, 56, 84, 168])
+@pytest.mark.parametrize("bad_source", [[None], []])
+def test_forecast_horizon_rejects_null_or_empty_last_day_source_across_all_horizons(
+    horizon_days: int,
+    bad_source: list[object],
+) -> None:
+    raw_rows = _forecast_daily_rows(days=horizon_days)
+    raw_rows[-1]["source_snapshot_ids"] = bad_source
+
+    with pytest.raises(ForecastHorizonContractError, match="source snapshot lineage"):
+        expand_forecast_horizon_rows(raw_rows)
+
+
+def test_forecast_horizon_handles_last_day_shortfalls_and_internal_date_gaps() -> None:
+    with pytest.raises(ForecastHorizonContractError, match="complete canonical horizon window"):
+        expand_forecast_horizon_rows(_forecast_daily_rows(days=27))
+
+    for shortfall_days, expected_horizons in (
+        (55, {4}),
+        (83, {4, 8}),
+        (167, {4, 8, 12}),
+    ):
+        expanded = expand_forecast_horizon_rows(_forecast_daily_rows(days=shortfall_days))
+        day0_horizons = {
+            int(row["horizon_weeks"]) for row in expanded if row["date"] == date(2026, 1, 1)
+        }
+        assert day0_horizons == expected_horizons
+
+    gapped_28 = _forecast_daily_rows(days=29)
+    del gapped_28[26]
+    assert len(gapped_28) == 28
+    with pytest.raises(ForecastHorizonContractError, match="complete canonical horizon window"):
+        expand_forecast_horizon_rows(gapped_28)
+
+    for target_horizon_weeks, horizon_days, expected_day0_horizons in (
+        (8, 56, {4}),
+        (12, 84, {4, 8}),
+        (24, 168, {4, 8, 12}),
+    ):
+        gapped = _forecast_daily_rows(days=horizon_days + 1)
+        missing_date = gapped[horizon_days - 2]["date"]
+        assert isinstance(missing_date, date)
+        del gapped[horizon_days - 2]
+        assert len(gapped) == horizon_days
+
+        expanded_gapped = expand_forecast_horizon_rows(gapped)
+        day0_gapped = {
+            int(row["horizon_weeks"])
+            for row in expanded_gapped
+            if row["date"] == date(2026, 1, 1)
+        }
+        assert day0_gapped == expected_day0_horizons
+        assert target_horizon_weeks not in day0_gapped
+        assert all(int(row["horizon_weeks"]) != target_horizon_weeks for row in expanded_gapped)
+        assert all(
+            row["date"] + timedelta(days=int(row["horizon_weeks"]) * 7 - 1) < missing_date
+            for row in expanded_gapped
+        )
+
+
+def test_forecast_horizon_rejects_future_features_and_immature_horizon_labels() -> None:
+    equal_times = _forecast_daily_rows(days=28)
+    equal_times[0]["feature_snapshot_time"] = equal_times[0]["prediction_origin_time"]
+    with pytest.raises(
+        ForecastHorizonContractError,
+        match="feature_snapshot_time must precede prediction_origin_time",
+    ):
+        expand_forecast_horizon_rows(equal_times)
+
+    future_features = _forecast_daily_rows(days=28)
+    future_features[0]["feature_snapshot_time"] = (
+        future_features[0]["prediction_origin_time"] + timedelta(seconds=1)  # type: ignore[operator]
+    )
+    with pytest.raises(
+        ForecastHorizonContractError,
+        match="feature_snapshot_time must precede prediction_origin_time",
+    ):
+        expand_forecast_horizon_rows(future_features)
+
+    premature_labels = _forecast_daily_rows(days=28)
+    origin_time = premature_labels[0]["prediction_origin_time"]
+    for row in premature_labels:
+        row["label_maturity_time"] = origin_time - timedelta(seconds=1)  # type: ignore[operator]
+    with pytest.raises(
+        ForecastHorizonContractError,
+        match="horizon label maturity cannot precede prediction origin",
+    ):
+        expand_forecast_horizon_rows(premature_labels)
+
+
+def test_forecast_horizon_enforces_tenant_and_store_isolation() -> None:
+    alpha_shared = _forecast_daily_rows(
+        days=168,
+        tenant_id="tenant-alpha",
+        store_id="store-shared",
+        source_prefix="alpha-shared",
+        base_revenue=70_000.0,
+    )
+    beta_shared = _forecast_daily_rows(
+        days=28,
+        tenant_id="tenant-beta",
+        store_id="store-shared",
+        source_prefix="beta-shared",
+        base_revenue=200_000.0,
+    )
+    alpha_other = _forecast_daily_rows(
+        days=56,
+        tenant_id="tenant-alpha",
+        store_id="store-other",
+        source_prefix="alpha-other",
+        base_revenue=300_000.0,
+    )
+
+    expanded = expand_forecast_horizon_rows([*alpha_shared, *beta_shared, *alpha_other])
+
+    by_group: dict[tuple[str, str], dict[int, dict[str, object]]] = {}
+    for row in expanded:
+        key = (str(row["tenant_id"]), str(row["store_id"]))
+        if row["date"] == date(2026, 1, 1):
+            by_group.setdefault(key, {})[int(row["horizon_weeks"])] = row
+
+    assert set(by_group[("tenant-alpha", "store-shared")]) == {4, 8, 12, 24}
+    assert set(by_group[("tenant-beta", "store-shared")]) == {4}
+    assert set(by_group[("tenant-alpha", "store-other")]) == {4, 8}
+
+    beta_w4 = by_group[("tenant-beta", "store-shared")][4]
+    assert beta_w4["daily_net_revenue"] == pytest.approx(
+        sum(200_000.0 + i * 1_000.0 for i in range(28)) / 28
+    )
+    assert beta_w4["source_snapshot_ids"] == sorted(f"beta-shared-{i:03d}" for i in range(28))
+
+    alpha_other_w8 = by_group[("tenant-alpha", "store-other")][8]
+    assert alpha_other_w8["daily_net_revenue"] == pytest.approx(
+        sum(300_000.0 + i * 1_000.0 for i in range(56)) / 56
+    )
+    assert alpha_other_w8["source_snapshot_ids"] == sorted(
+        f"alpha-other-{i:03d}" for i in range(56)
+    )
+
+    alpha_shared_w24 = by_group[("tenant-alpha", "store-shared")][24]
+    assert alpha_shared_w24["source_snapshot_ids"] == sorted(
+        f"alpha-shared-{i:03d}" for i in range(168)
+    )
+
+    for missing_field in ("tenant_id", "store_id"):
+        invalid = _forecast_daily_rows(days=28)
+        invalid[0][missing_field] = "   "
+        with pytest.raises(ForecastHorizonContractError, match="tenant_id and store_id"):
+            expand_forecast_horizon_rows(invalid)
+
+
+def test_prepare_model_rows_enforces_forecast_source_and_temporal_contracts() -> None:
+    spec = MODEL_SPECS["forecastops"]
+    raw_rows = _forecast_daily_rows(days=168)
+    as_of_time = raw_rows[167]["label_maturity_time"]
+    assert isinstance(as_of_time, datetime)
+
+    def _loaded_rows(rows: list[dict[str, object]], *, as_of: datetime) -> LoadedModelReadyRows:
+        return LoadedModelReadyRows(
+            rows=tuple(rows),
+            relation=spec.relation,
+            bounds=DataBounds(
+                datetime(2026, 1, 1, tzinfo=UTC),
+                datetime(2026, 7, 1, tzinfo=UTC),
+                1_000,
+            ),
+            query_sha256="b" * 64,
+            as_of_time=as_of,
+        )
+
+    prepared = prepare_model_rows(spec, _loaded_rows(raw_rows, as_of=as_of_time))
+    w24 = next(
+        row.mapping for row in prepared if row.mapping["features"]["horizon_weeks"] == 24
+    )
+    lineage_id = f"postgres:{spec.relation}:sha256:{'b' * 64}"
+    expected_mean = sum(70_000.0 + i * 1_000.0 for i in range(168)) / 168
+    assert w24["labels"][spec.label_name] == pytest.approx(expected_mean)
+    assert w24["source_snapshot_ids"] == sorted(
+        [lineage_id, *(f"orders-live-run-{i:03d}" for i in range(168))]
+    )
+    assert w24["feature_snapshot_time"] < w24["prediction_origin_time"]
+    assert w24["prediction_origin_time"] < w24["label_maturity_time"]
+    assert w24["label_maturity_time"] == as_of_time
+    assert w24["label_maturity_time"] <= w24["training_as_of_time"]
+
+    for bad_source in ([None], [], ["orders-live-run-167", None]):
+        bad_rows = _forecast_daily_rows(days=168)
+        bad_rows[-1]["source_snapshot_ids"] = bad_source
+        with pytest.raises(
+            ModelReadyDataError,
+            match="forecastops: forecast horizon labels require source snapshot lineage",
+        ):
+            prepare_model_rows(spec, _loaded_rows(bad_rows, as_of=as_of_time))
+
+    future_rows = _forecast_daily_rows(days=168)
+    future_rows[0]["feature_snapshot_time"] = future_rows[0]["prediction_origin_time"]
+    with pytest.raises(
+        ModelReadyDataError,
+        match="feature_snapshot_time must precede prediction_origin_time",
+    ):
+        prepare_model_rows(spec, _loaded_rows(future_rows, as_of=as_of_time))
+
+    with pytest.raises(ModelReadyDataError, match="label is not mature at training as_of_time"):
+        prepare_model_rows(
+            spec,
+            _loaded_rows(raw_rows, as_of=as_of_time - timedelta(seconds=1)),
+        )
+
+
 class _UnexpectedRuntime:
     def infer(self, **_: object) -> object:
         raise AssertionError("runtime must not be called for invalid live inputs")
@@ -239,7 +537,14 @@ def _forecast_training_records() -> list[dict[str, object]]:
     ]
 
 
-def _forecast_daily_rows(*, days: int) -> list[dict[str, object]]:
+def _forecast_daily_rows(
+    *,
+    days: int,
+    tenant_id: str = "tenant-live-001",
+    store_id: str = "store-live-001",
+    source_prefix: str = "orders-live-run",
+    base_revenue: float = 70_000.0,
+) -> list[dict[str, object]]:
     start = date(2026, 1, 1)
     records: list[dict[str, object]] = []
     for index in range(days):
@@ -249,18 +554,18 @@ def _forecast_daily_rows(*, days: int) -> list[dict[str, object]]:
             datetime.min.time(),
             tzinfo=UTC,
         )
-        revenue_lag_1 = 69_000.0 + index * 1_000.0
+        revenue_lag_1 = base_revenue - 1_000.0 + index * 1_000.0
         records.append(
             {
                 "view_name": "forecast_training_view",
                 "view_version": FORECASTOPS_FEATURE_SCHEMA_ID,
-                "entity_id": f"tenant-live-001:store-live-001:{business_date}",
+                "entity_id": f"{tenant_id}:{store_id}:{business_date}",
                 "date": business_date,
                 "feature_snapshot_time": feature_snapshot_time,
                 "prediction_origin_time": feature_snapshot_time + timedelta(microseconds=1),
-                "source_snapshot_ids": [f"orders-live-run-{index:03d}"],
-                "tenant_id": "tenant-live-001",
-                "store_id": "store-live-001",
+                "source_snapshot_ids": [f"{source_prefix}-{index:03d}"],
+                "tenant_id": tenant_id,
+                "store_id": store_id,
                 "is_training_eligible": True,
                 "daily_net_revenue": revenue_lag_1 + 1_000.0,
                 "label_maturity_time": feature_snapshot_time + timedelta(days=1),
