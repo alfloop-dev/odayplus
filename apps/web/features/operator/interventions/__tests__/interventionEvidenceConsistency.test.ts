@@ -27,10 +27,9 @@ describe("native evidence grades and observable consistency", () => {
     expect(mayClaimCausal(actualL3 as Intervention)).toBe(false);
   });
   it.each([false, true])("keeps mature zero-control observations at L1 even when randomized=%s", randomized => {
-    const source = structuredClone(actual.MATURE);
+    const source = structuredClone({ ...actual.MATURE, effect: { ...actual.MATURE.effect, limitations: ["no_control_group"] } });
     source.outcome.control_store_count = 0; source.outcome.randomized = randomized;
     source.effect.evidence_level = "L1"; source.effect.can_claim_causal = false;
-    source.effect.limitations = ["no_control_group"];
     const raw = structuredClone(source.outcome), row = parseIntervention(source);
     expect(row).not.toBeNull(); expect(row?.outcome).toEqual(raw);
     expect(row?.outcome?.has_control_group).toBe(true);
