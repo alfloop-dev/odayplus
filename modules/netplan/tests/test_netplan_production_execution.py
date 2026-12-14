@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from pathlib import Path
 
 import pytest
 from ortools.sat.python import cp_model
@@ -21,6 +23,7 @@ from modules.netplan import (
     NetPlanService,
     NetworkAction,
     compute_solver_problem_hash,
+    load_lease_dataset,
 )
 from solver.netplan import NetPlanConstraints, validate_network_plan_solve_result
 
@@ -320,7 +323,14 @@ def test_candidate_in_last_period_must_open_before_improving(engine: str) -> Non
             created_at=datetime(2026, 10, 1, tzinfo=UTC),
             correlation_id="late-candidate",
         )
-        result = production._solve_ortools_cp_sat(scenario)
+        options = {
+            entity: tuple(replace(o, source_snapshot_ids=("late-candidate-simulated",)) for o in opts)
+            for entity, opts in options.items()
+        }
+        scenario = replace(scenario, options_by_entity=options)
+        result = production.NetPlanProductionExecutor().execute(
+            scenario, alternative_limit=2
+        ).result
     else:
         result = planning.solve_network_plan(
             options_by_entity=options, constraints=constraints, isolate_process=False
@@ -336,4 +346,116 @@ def test_candidate_in_last_period_must_open_before_improving(engine: str) -> Non
         solve_result=result,
         alternative_limit=None,
         expected_solver_version=result.solver_version,
+    ) == ()
+
+
+def _multiperiod_scenario(options, constraints):
+    return NetPlanScenario(
+        scenario_id="multiperiod-review",
+        tenant_id="tenant-simulated",
+        scenario_name="SIMULATED regression",
+        planning_horizon="2026-10-01..2027-03-31",
+        options_by_entity=options,
+        constraints=constraints,
+        status=NetPlanScenarioStatus.DRAFT,
+        created_at=datetime(2026, 10, 1, tzinfo=UTC),
+        correlation_id="multiperiod-review",
+    )
+
+
+@pytest.mark.parametrize("alias", ["2026-Q4", "2026-10-01..2026-12-31"])
+def test_period_alias_cannot_double_count_same_interval(alias: str) -> None:
+    options = {"A": tuple(
+        ActionOption("A", NetworkAction.KEEP, 100, 60, 0, period_key=p,
+                     source_snapshot_ids=("simulated-period-alias",))
+        for p in ("2026Q4", alias)
+    )}
+    constraints = NetPlanConstraints(
+        max_budget=120, enforce_multiperiod_sequencing=True,
+        max_budget_by_period={"2026Q4": 60},
+    )
+    with pytest.raises(production.NetPlanProductionInputError, match="period.*alias"):
+        production.NetPlanProductionExecutor().execute(
+            _multiperiod_scenario(options, constraints), alternative_limit=1
+        )
+    with pytest.raises(ValueError, match="period.*alias"):
+        compute_solver_problem_hash(options, constraints, 100_000)
+    with pytest.raises(ValueError, match="period.*alias"):
+        planning.solve_network_plan(
+            options_by_entity=options, constraints=constraints, isolate_process=False
+        )
+
+
+@pytest.mark.parametrize("attribute", ["construction_days", "equipment_units", "labour_headcount"])
+@pytest.mark.parametrize("global_cap", [False, True])
+def test_sub_cent_resource_overflow_is_not_a_feasible_plan(attribute, global_cap) -> None:
+    options = {"A": tuple(
+        ActionOption("A", NetworkAction.KEEP, 100, 0, 0, period_key=p,
+                     source_snapshot_ids=("simulated-resource-precision",),
+                     **{attribute: value})
+        for p, value in (("2026Q4", 1.004), ("2027Q1", 0))
+    )}
+    cap_name = f"max_{attribute}" + ("" if global_cap else "_by_period")
+    constraints = NetPlanConstraints(
+        max_budget=100, enforce_multiperiod_sequencing=True,
+        **{cap_name: 1 if global_cap else {"2026Q4": 1}},
+    )
+    result = production.NetPlanProductionExecutor().execute(
+        _multiperiod_scenario(options, constraints), alternative_limit=2
+    ).result
+    assert result.infeasible
+    assert any(d.violated_constraint.startswith(cap_name) for d in result.diagnostics)
+    assert validate_network_plan_solve_result(
+        options_by_entity=options, constraints=constraints, solve_result=result,
+        alternative_limit=None, expected_solver_version=result.solver_version,
+    ) == ()
+
+
+def test_update_scenario_evaluates_each_lease_period_and_replays(monkeypatch) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    dataset = load_lease_dataset(
+        Path(__file__).resolve().parents[3] / "docs/evidence/human-decisions/"
+        "ODP-NET002-LEASE-IMPLEMENTATION-001/pilot_simulated_leases.json"
+    )
+    contract = replace(
+        dataset.stores_by_id["STR-KHH-002"], lease_expiry_date=date(2026, 12, 31),
+        renewal_option_flag=False, early_termination_penalty=0,
+        restoration_cost_estimate=0,
+    )
+    options = {contract.store_id: tuple(
+        ActionOption(contract.store_id, action, gm, 0, 0, period_key=period,
+                     source_snapshot_ids=("simulated-period-lease",))
+        for period in ("2026Q4", "2027Q1")
+        for action, gm in ((NetworkAction.KEEP, 100), (NetworkAction.EXIT, 0))
+    )}
+    constraints = NetPlanConstraints(
+        max_budget=100, enforce_lease_admissibility=True,
+        enforce_multiperiod_sequencing=True,
+    )
+    repository = InMemoryNetPlanRepository()
+    service = NetPlanService(repository=repository)
+    scenario = _multiperiod_scenario(options, constraints)
+    repository.save_scenario(scenario)
+    updated = service.update_scenario(
+        scenario.scenario_id, store_leases={contract.store_id: contract}
+    )
+    first_keep = updated.options_by_entity[contract.store_id][0]
+    assert first_keep.lease_admissibility.is_admissible
+    assert "2026-12-31" in first_keep.lease_admissibility.reason
+    first = service.solve(scenario.scenario_id, alternative_limit=2)
+    again = service.update_scenario(
+        scenario.scenario_id, store_leases={contract.store_id: contract}
+    )
+    assert again.options_by_entity == updated.options_by_entity
+    second = service.solve(scenario.scenario_id, alternative_limit=2)
+    assert [(a.period_key, a.action) for a in first.result.selected_actions] == [
+        ("2026Q4", NetworkAction.KEEP), ("2027Q1", NetworkAction.EXIT),
+    ]
+    assert first.problem_hash == second.problem_hash
+    assert first.result.to_dict() == second.result.to_dict()
+    assert first.execution_metadata["lease_admissibility"]["simulated_data_only"]
+    assert validate_network_plan_solve_result(
+        options_by_entity=updated.options_by_entity, constraints=constraints,
+        solve_result=first.result, alternative_limit=None,
+        expected_solver_version=first.result.solver_version,
     ) == ()
