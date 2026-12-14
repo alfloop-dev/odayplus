@@ -275,6 +275,21 @@ def test_geographic_snapshot_rejects_ten_leakage_and_contract_counterexamples(
         build_dataset_snapshot([row])
 
 
+@pytest.mark.parametrize("value", [None, "", float("nan"), float("inf"), -float("inf"), "NaN", "not-numeric", True])
+def test_geographic_snapshot_rejects_missing_or_nonfinite_label(geographic_row, value) -> None:
+    label = next(iter(geographic_row["labels"]))
+    with pytest.raises(PointInTimeViolation, match="finite numeric label"):
+        build_dataset_snapshot([{**geographic_row, "labels": {label: value}}])
+
+
+@pytest.mark.parametrize("value", [0, 0.0])
+def test_geographic_snapshot_preserves_observed_zero_revenue(geographic_row, value) -> None:
+    label = next(iter(geographic_row["labels"]))
+    snapshot = build_dataset_snapshot([{**geographic_row, "labels": {label: value}}])
+    assert snapshot.training_record_count == 1
+    assert snapshot.records[0].labels == {label: value}
+
+
 @pytest.mark.parametrize("features", [{}, {"horizon_weeks": 52}])
 def test_unknown_future_maturity_contract_stays_rejected(geographic_row, features) -> None:
     with pytest.raises(PointInTimeViolation, match="label_maturity_time"):

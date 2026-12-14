@@ -1846,19 +1846,19 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
         capsys.readouterr()
 
         with intake_blank_db.connect() as conn:
-            persisted_360 = conn.execute(
-                f"""
+            persisted_query = f"""
                 SELECT s.source_store_id, s.store_id, s.opened_on, l.opened_on, l.source_id, l.authority_type
                 FROM core.stores s
-                JOIN {LEDGER} l
+                LEFT JOIN {LEDGER} l
                   ON l.store_id = s.store_id
                  AND l.tenant_id = s.tenant_id
                  AND l.source_snapshot_id = %s
+                 AND l.source_id = %s
                 WHERE s.tenant_id = %s
                 ORDER BY s.source_store_id
-                """,
-                (snapshot_v2, sitescore_tenant),
-            ).fetchall()
+                """
+            persisted_params = (snapshot_v2, source_id, sitescore_tenant)
+            persisted_360 = conn.execute(persisted_query, persisted_params).fetchall()
             assert len(persisted_360) == 360
             expected_by_store = {sid: opened for _pid, sid, opened in schedule}
             assert all(
@@ -1885,6 +1885,23 @@ def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotenc
             )
             assert actual_sitescore_sha == bundle.expected_sitescore_inventory_sha256
             assert actual_forecast_sha == bundle.expected_forecast_inventory_sha256
+            with conn.transaction(force_rollback=True):
+                extra_place = f"{sitescore_merchant}-STORE-361"
+                extra_store = store_id_for_place(extra_place)
+                conn.execute(
+                    "INSERT INTO core.stores "
+                    "(store_id, tenant_id, brand_id, source_store_id, store_name, opened_on) "
+                    "VALUES (%s, %s, %s, %s, 'unexpected extra store', '2024-01-01')",
+                    (extra_store, sitescore_tenant, sitescore_brand, extra_place),
+                )
+                extra_readback = conn.execute(persisted_query, persisted_params).fetchall()
+                assert len(extra_readback) == 361
+                assert next(row for row in extra_readback if row[1] == extra_store)[3] is None
+                with pytest.raises(ValueError, match="persisted store inventory mismatch"):
+                    reconcile_persisted_store_inventory(
+                        readback, bundle.sitescore_spec,
+                        [(pid, str(sid)) for pid, sid, *_ in extra_readback],
+                    )
             pg_comparison = readback.compare_store_populations(
                 bundle.forecast_spec,
                 actual_forecast_ids,

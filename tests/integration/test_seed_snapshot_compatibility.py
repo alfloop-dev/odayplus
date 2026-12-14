@@ -1667,18 +1667,18 @@ def test_sitescore_280_to_360_reconciliation_640_lineage_and_gap_diagnostics(
     assert v2_clocks[1] is not None and v2_clocks[1] >= v2_clocks[0]
 
     # Verify 360/360 provenance and 640-row lineage across v1 (280) + v2 (360).
-    persisted_rows = opening_sqlite_conn.execute(
-        """
+    persisted_query = """
         SELECT s.source_store_id, s.store_id, s.opened_on, l.opened_on
         FROM stores s
-        JOIN store_opening_authority_lineage l
+        LEFT JOIN store_opening_authority_lineage l
           ON l.store_id = s.store_id
          AND l.tenant_id = s.tenant_id
          AND l.source_snapshot_id = ?
+         AND l.source_id = ?
         WHERE s.tenant_id = ?
-        """,
-        (str(snapshot_v2), str(tenant_id)),
-    ).fetchall()
+        """
+    persisted_params = (str(snapshot_v2), SIMULATED_SOURCE_ID, str(tenant_id))
+    persisted_rows = opening_sqlite_conn.execute(persisted_query, persisted_params).fetchall()
     assert len(persisted_rows) == 360
     persisted = {store_id: opened for _pid, store_id, opened, _auth in persisted_rows}
     assert all(
@@ -1709,6 +1709,24 @@ def test_sitescore_280_to_360_reconciliation_640_lineage_and_gap_diagnostics(
     )
     assert actual_sitescore_sha == bundle.expected_sitescore_inventory_sha256
     assert actual_forecast_sha == bundle.expected_forecast_inventory_sha256
+
+    # An already-open 361st store is invisible to the engine's default
+    # missing-date selection, but must NOT disappear from tenant reconciliation.
+    extra_place = f"{MERCHANT_SITESCORE}-STORE-361"
+    extra_store = str(store_id_for_place(extra_place))
+    opening_sqlite_conn.execute(
+        "INSERT INTO stores (store_id, tenant_id, source_store_id, store_name, opened_on) "
+        "VALUES (?, ?, ?, 'unexpected extra store', '2024-01-01')",
+        (extra_store, str(tenant_id), extra_place),
+    )
+    extra_readback = opening_sqlite_conn.execute(persisted_query, persisted_params).fetchall()
+    assert len(extra_readback) == 361
+    assert next(row for row in extra_readback if row[1] == extra_store)[3] is None
+    with pytest.raises(ValueError, match="persisted store inventory mismatch"):
+        reconcile_persisted_store_inventory(
+            readback, sitescore_spec, [(pid, sid) for pid, sid, *_ in extra_readback],
+        )
+    opening_sqlite_conn.execute("DELETE FROM stores WHERE store_id = ?", (extra_store,))
     assert opening_sqlite_conn.execute(
         "SELECT COUNT(*) FROM store_opening_authority_lineage WHERE source_snapshot_id = ?",
         (str(snapshot_v1),),

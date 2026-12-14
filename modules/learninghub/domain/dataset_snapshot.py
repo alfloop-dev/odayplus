@@ -4,6 +4,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from math import isfinite
 from typing import Any
 
 _GEOGRAPHIC_LABEL_WINDOWS = {
@@ -307,6 +308,18 @@ def _future_label_maturity_issues(
             issues.append(PointInTimeIssue(
                 "label_window_contract_mismatch",
                 "future geographic label requires the declared v2 view and matching label",
+                row_index,
+                "labels",
+            ))
+        label_value = record.labels.get(label)
+        try:
+            finite_label = not isinstance(label_value, bool) and isfinite(float(label_value))
+        except (TypeError, ValueError, OverflowError):
+            finite_label = False
+        if not finite_label:
+            issues.append(PointInTimeIssue(
+                "label_value_missing_or_nonfinite",
+                f"geographic training requires a finite numeric label: {label}",
                 row_index,
                 "labels",
             ))

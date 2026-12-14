@@ -69,6 +69,7 @@ from shared.infrastructure.persistence import (
 )
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration.test_model_ready_geo_views import (
+    FUTURE_H3_INDEX,
     H3_INDEX,
     ORIGIN,
     _install_minimal_authoritative_schema,
@@ -568,6 +569,22 @@ def geographic_source(intake_blank_db, model_key: str):
             (item["tenant"], item["store"], item["source_store_id"], item["opened_on"])
             for item in source_inventory
         }
+        # Read historical spatial scope from the source, not today's mutable
+        # address or the prepared row. The future move must remain invisible.
+        source_h3 = {
+            (str(tenant), str(store)): h3
+            for tenant, store, h3 in connection.execute(
+                """SELECT DISTINCT ON (g.tenant_id, g.store_id)
+                          g.tenant_id, g.store_id, g.h3_res_9
+                   FROM data_plane.place_geography g
+                   JOIN data_plane.ingestion_runs r ON r.run_id = g.run_id
+                   WHERE g.valid_from < %s AND g.observed_at < %s
+                     AND r.finished_at < %s AND r.status = 'SUCCEEDED'
+                   ORDER BY g.tenant_id, g.store_id, g.valid_from DESC, g.observed_at DESC""",
+                (start, start, start),
+            )
+        }
+        assert source_h3 == {(item["tenant"], item["store"]): H3_INDEX for item in source_inventory}
         client = _PsycopgInstallationClient(connection)
         ModelReadyViewInstaller(client).install()
         source = PostgresModelReadySource(client)
@@ -597,6 +614,7 @@ def geographic_source(intake_blank_db, model_key: str):
             names += [f"snapshot:{name}-label"]
         expected[key] = {
             "tenant": tenant,
+            "h3_index": source_h3[(tenant, target)],
             "sources": {str(uuid5(namespace, source_name)) for source_name in names}
             | {f"postgres:{spec.relation}:sha256:{loaded.query_sha256}"},
             "label": amount,
@@ -757,6 +775,8 @@ def _verify_registry_readback_against_source(
             raise ValueError("per-entity source snapshot/version mismatch")
         if str(record.features["tenant_id"]) != item["tenant"]:
             raise ValueError("tenant inventory mismatch")
+        if record.features.get("h3_index") != item["h3_index"]:
+            raise ValueError("source H3 scope mismatch")
         if record.labels != {spec.label_name: item["label"]}:
             raise ValueError("source label mismatch")
         if (record.prediction_origin_time != source["origin"]
@@ -902,6 +922,7 @@ def test_geographic_readback_rejects_same_count_identity_and_source_corruption(
             (replace(original, entity_id="wrong-tenant:wrong-store-or-cell:wrong-date"), "entity/time inventory"),
             (replace(original, source_snapshot_ids=("wrong-source-v1",)), "source snapshot/version"),
             (replace(original, features={**original.features, "tenant_id": "other-tenant"}), "tenant inventory"),
+            (replace(original, features={**original.features, "h3_index": FUTURE_H3_INDEX}), "source H3 scope"),
             (replace(original, labels={spec.label_name: -1.0}), "source label"),
         ):
             # Simulate durable corruption with identical row count and matching
@@ -940,6 +961,8 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
         {"labels": {"wrong_label": 100}},
         {"feature_snapshot_time": origin + timedelta(seconds=1)},
         {"features": {**row["features"], "available_from": origin}},
+        *({"labels": {MODEL_SPECS[model_key].label_name: value}}
+          for value in (None, "", float("nan"), float("inf"), -float("inf"))),
     ]
     engine, service, _artifacts = _build_durable(db_path)
     try:
@@ -955,7 +978,7 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
     engine2, service2, _ = _build_durable(db_path)
     try:
         assert all(service2.repository.get_dataset_snapshot(f"rejected-{model_key}-{index}") is None
-                   for index in range(10))
+                   for index in range(len(corruptions)))
     finally:
         engine2.close()
 
