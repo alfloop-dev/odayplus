@@ -2500,12 +2500,33 @@ def agent_can_take_task(
         or bool(task.get("non_dispatchable"))
     ):
         return False
-    # A task whose substantive review churn or explicit human-gate prose has
+    if str(task.get("status") or "").strip().lower() in {"todo", "in_progress"}:
+        waiting_for = str(task.get("waiting_for") or "").strip()
+        if task.get("human_continuation_approval") is not None or (
+            waiting_for
+            and (
+                is_human_gate_agent(waiting_for)
+                or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+            )
+        ):
+            return False
+    # A task whose substantive review churn or unresolved ambiguous wait has
     # not yet been handed off (e.g. deferred on CAS conflict or temporary
     # candidate saturation) must not be dispatched back to its failing owner
     # or a helper while awaiting handoff. Alternative candidate selection opts
     # in via `allow_pending_review_churn=True`.
     if not allow_pending_review_churn and _review_churn_task_state(config, task).pending_handoff:
+        return False
+    failed_owners = _active_review_churn_epoch_failed_owners(config, task)
+    if (
+        failed_owners
+        and role != ROLE_REVIEWER
+        and normalized in failed_owners
+        and (
+            role == ROLE_HELPER
+            or normalized != normalize_agent_id(str(task.get("owner") or ""))
+        )
+    ):
         return False
     # Role/provider eligibility is asked here, once, for every lane that can
     # take work: initial assignment, repair, failover, churn rotation and
@@ -3301,72 +3322,79 @@ def persist_task_reassignment(
     return committed
 
 
-_CONTINUATION_CONSUMED_RE = re.compile(
-    r"\bhuman/ops\s+continuation\s+approval\s+consumed\b",
-    re.IGNORECASE,
+_CONTINUATION_CONSUMED_NEXT_MESSAGE = (
+    "Human/Ops continuation approval consumed for review-churn recovery; "
+    "owner returned to the normal dispatch path."
 )
 
-_ENGINEERING_CODE_OR_TEST_CITATION_RE = re.compile(
-    r"\btest_[a-z0-9_]+\.py\b"
-    r"|\btest_[a-z0-9_]{3,}\b"
-    r"|\b[a-z0-9_./-]+\.py:\d+"
-    r"|\b[a-z_][a-z0-9_]*:\d{2,}\b"
-    r"|\b(?:unit\s+test|test\s+case|regression\s+test|reproduction\s+test)\b"
-    r"|測例|測試案例|單元測試|回歸測試",
-    re.IGNORECASE,
-)
+_REOPENED_BLOCKED_SUFFIX = " No unresolved dependency or human/external gate remains."
 
-_HUMAN_WAIT_NEGATION_RE = re.compile(
-    r"\b(?:not|no|never|without|do\s+not|don't|must\s+not|cannot|can't)\s+"
-    r"(?:be\s+)?(?:awaiting|waiting|pending|blocked|require|requires|required|need|needs|needed|escalat\w+|hang\w*|rout\w*)\b"
-    r"|\bno\s+longer\s+(?:awaiting|waiting|pending|blocked|requir\w+|need\w*)\b"
-    r"|\b(?:consumed|resolved|cleared|completed|satisfied)\b"
-    r"|不得.*(?:轉人工|掛\s*human/ops|誤轉人工)"
-    r"|避免.*(?:轉人工|human/ops)"
-    r"|誤轉人工",
-    re.IGNORECASE,
-)
-
-_EXPLICIT_HUMAN_OBLIGATION_RE = re.compile(
-    r"\b(?:awaiting|waiting\s+(?:for|on)|pending|blocked\s+on|requires?|needs?)\s+"
-    r"(?:explicit\s+)?(?:human(?:/ops)?|operator|manual|external|business|credentials?)\s+"
+_AMBIGUOUS_OBLIGATION_CUE_RE = re.compile(
+    r"\bpending_human\b"
+    r"|\bhuman_gate\b"
+    r"|\bsign-?off\b"
+    r"|\b(?:human|operator|manual|external|credentials?|approval|business|deployment|production)\s+gate\b"
+    r"|\b(?:human(?:/ops)?|operator|manual|external)\s+"
     r"(?:(?:production|deployment|live|release)\s+)?"
-    r"(?:approval|sign-?off|action|intervention|gate|authorization|review|acceptance)\b"
+    r"(?:approval|intervention|authorization|acceptance|action|wait)\b"
     r"|\b(?:awaiting|waiting\s+(?:for|on)|pending|blocked\s+on)\s+"
-    r"(?:human/ops|human\s+gate|manual\s+approval|operator\s+intervention|credentials?\s+gate|"
-    r"approval\s+gate|business\s+gate|external\s+acceptance|production\s+sign-?off|"
-    r"human\s+sign-?off|operator\s+sign-?off|manual\s+sign-?off|approval|sign-?off)\b"
-    r"|\b(?:human(?:/ops)?|operator|manual|external|production)\s+"
+    r"(?:(?:explicit\s+)?(?:human(?:/ops)?|operator|manual|external)\s+"
     r"(?:(?:production|deployment|live|release)\s+)?"
-    r"(?:approval|sign-?off|intervention|authorization|gate|acceptance)\s+"
-    r"(?:is\s+)?(?:still\s+)?(?:required|needed|pending|missing|unresolved)\b"
-    r"|\b(?:approval|sign-?off|operator\s+intervention|human\s+action)\s+"
-    r"(?:is\s+)?(?:still\s+)?(?:required|pending)\b"
-    r"|\b(?:pending_human|human_gate|credentials?\s+gate|approval\s+gate|business\s+gate)\b"
-    r"|\b(?:escalated|handed\s+off|transferred)\s+to\s+human/ops\b"
-    r"|(?:等待|仍待|需要|須經|交由|轉交)\s*(?:human/ops|人工|維運|操作員)\s*"
-    r"(?:核准|簽核|介入|處置|授權|審批|確認|作業)",
+    r"(?:approval|sign-?off|intervention|authorization|acceptance|action|gate)"
+    r"|approval|sign-?off)\b"
+    r"|\bapproval\s+(?:required|pending|needed|missing|unresolved)\b"
+    r"|(?:人工|維運|操作員|外部).{0,6}(?:核准|簽核|介入|處置|授權|審批|確認|等待|義務|作業)"
+    r"|(?:等待|仍待|需要|須經|交由|轉交).{0,4}(?:human/ops|人工|維運|操作員|簽核|核准)",
     re.IGNORECASE,
 )
 
 
-def _explicit_human_obligation_prose(task: dict[str, Any], raw_text: str) -> str:
-    """Return raw_text iff it states a current explicit human/external obligation.
+def _is_consumed_continuation_next_receipt(task: dict[str, Any]) -> bool:
+    """Return True only when ``next`` is still the untouched continuation receipt."""
+    consumed_at = str(task.get("review_churn_continuation_consumed_at") or "").strip()
+    if not consumed_at:
+        return False
+    history = task.get("human_continuation_approval_history")
+    if not isinstance(history, list) or not any(
+        isinstance(item, dict) and str(item.get("status") or "").strip().lower() == "consumed"
+        for item in history
+    ):
+        return False
+    if str(task.get("next") or "").strip() != _CONTINUATION_CONSUMED_NEXT_MESSAGE:
+        return False
+    last_update = str(task.get("last_update") or "").strip()
+    if last_update:
+        consumed_dt = parse_iso_timestamp(consumed_at)
+        last_dt = parse_iso_timestamp(last_update)
+        if consumed_dt is not None and last_dt is not None and last_dt > consumed_dt:
+            return False
+    return True
 
-    Engineering citations (e.g., ``test_supervisor.py:12008``, reproduction test
-    requests, quoted strings, backticked symbols, or bare nouns such as
-    ``production``/``dataset``) must not be misclassified as Human/Ops gates.
-    """
+
+def _is_canonical_scheduler_next_receipt(task: dict[str, Any]) -> bool:
+    """Return True when ``next`` is an untouched scheduler-generated transition receipt."""
+    if _is_consumed_continuation_next_receipt(task):
+        return True
+    task_id = str(task.get("id") or "").strip()
+    next_msg = str(task.get("next") or "").strip()
+    assignment_note = str(task.get("assignment_note") or "").strip()
+    if not task_id or not next_msg or next_msg != assignment_note:
+        return False
+    if not next_msg.endswith(_REOPENED_BLOCKED_SUFFIX):
+        return False
+    return (
+        next_msg.startswith(f"Reopened stale blocked task {task_id} for automatic dispatch.")
+        or next_msg.startswith(f"Auto-reassigned {task_id} away from unavailable lane ")
+    )
+
+
+def _has_ambiguous_obligation_cue(task: dict[str, Any], raw_text: str) -> bool:
+    """Return True when prose references a human/external wait cue requiring Supervisor judgment."""
     text = str(raw_text or "").strip()
-    if not text or _CONTINUATION_CONSUMED_RE.search(text):
-        return ""
-
+    if not text:
+        return False
     identifiers = [str(task.get("id") or "")]
     identifiers.extend(str(dep) for dep in (task.get("depends_on") or []))
-    for agent_key in ("owner", "reviewer", "waiting_for"):
-        agent_val = str(task.get(agent_key) or "").strip()
-        if agent_val and agent_val.casefold() not in {"human", "human/ops", "ops"}:
-            identifiers.append(agent_val)
     masked = text
     for identifier in identifiers:
         token = identifier.strip()
@@ -3377,24 +3405,34 @@ def _explicit_human_obligation_prose(task: dict[str, Any], raw_text: str) -> str
                 masked,
                 flags=re.IGNORECASE,
             )
+    return bool(_AMBIGUOUS_OBLIGATION_CUE_RE.search(masked))
 
-    masked = re.sub(r"```[\s\S]*?```", " ", masked)
-    masked = re.sub(r"`[^`]*`", " ", masked)
-    masked = re.sub(r'"[^"\n]*"', " ", masked)
-    masked = re.sub(r"「[^」\n]*」|『[^』\n]*』", " ", masked)
-    masked = re.sub(r"(?<![A-Za-z0-9])'[^'\n]+'(?![A-Za-z0-9])", " ", masked)
 
-    for sentence in re.split(r"(?:(?<=[.!?。；;])\s+|\n+|(?<=[。；]))", masked):
-        clause = sentence.strip()
-        if not clause:
-            continue
-        if _ENGINEERING_CODE_OR_TEST_CITATION_RE.search(clause):
-            continue
-        if _HUMAN_WAIT_NEGATION_RE.search(clause):
-            continue
-        if _EXPLICIT_HUMAN_OBLIGATION_RE.search(clause):
-            return text
-    return ""
+def _active_review_churn_epoch_failed_owners(
+    config: dict[str, Any],
+    task: dict[str, Any] | None,
+) -> set[str]:
+    """Return normalized failed owners from the active review-churn epoch."""
+    if not isinstance(task, dict) or not review_churn_settings(config).get("enabled", True):
+        return set()
+    try:
+        reopen_count = substantive_review_reopen_count(task)
+        raw_last_reassigned = max(0, int(task.get("review_churn_reassigned_at_count", 0) or 0))
+    except (TypeError, ValueError):
+        return set()
+    if reopen_count <= 0 or raw_last_reassigned > reopen_count:
+        return set()
+    failed: set[str] = set()
+    raw_epoch_failed = task.get("review_churn_epoch_failed_owners")
+    if isinstance(raw_epoch_failed, list):
+        for item in raw_epoch_failed:
+            norm = normalize_agent_id(str(item or ""))
+            if norm:
+                failed.add(norm)
+    prev_owner = normalize_agent_id(str(task.get("review_churn_previous_owner") or ""))
+    if prev_owner:
+        failed.add(prev_owner)
+    return failed
 
 
 class _ReviewChurnTaskState(NamedTuple):
@@ -3406,7 +3444,8 @@ class _ReviewChurnTaskState(NamedTuple):
     churn_due: bool
     has_unhandled_reopen: bool
     evidence: str
-    human_evidence: str
+    ambiguity_evidence: str
+    ambiguity_source: str
     pending_handoff: bool
 
 
@@ -3419,7 +3458,8 @@ _INERT_REVIEW_CHURN_TASK_STATE = _ReviewChurnTaskState(
     churn_due=False,
     has_unhandled_reopen=False,
     evidence="",
-    human_evidence="",
+    ambiguity_evidence="",
+    ambiguity_source="",
     pending_handoff=False,
 )
 
@@ -3429,6 +3469,7 @@ def _review_churn_task_state(
     task: dict[str, Any] | None,
     *,
     open_blockers: bool = False,
+    pending_non_worker_handoff: bool = False,
 ) -> _ReviewChurnTaskState:
     """Evaluate shared review-churn epoch and pending-handoff state for a task."""
     settings = review_churn_settings(config)
@@ -3441,9 +3482,10 @@ def _review_churn_task_state(
     if (
         task_is_human_gate(task)
         or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
-        or task.get("waiting_for")
+        or bool(str(task.get("waiting_for") or "").strip())
         or task.get("human_continuation_approval") is not None
         or open_blockers
+        or pending_non_worker_handoff
     ):
         return _INERT_REVIEW_CHURN_TASK_STATE
     owner = str(task.get("owner") or "").strip()
@@ -3458,6 +3500,8 @@ def _review_churn_task_state(
         raw_last_reassigned = max(0, int(task.get("review_churn_reassigned_at_count", 0) or 0))
         # If reopen_count was reset below the previous reassignment count, start a new epoch with last_reassigned_count=0
         last_reassigned_count = raw_last_reassigned if raw_last_reassigned <= reopen_count else 0
+        raw_decision_count = max(0, int(task.get("review_churn_decision_reopen_count", 0) or 0))
+        decision_reopen_count = raw_decision_count if raw_decision_count <= reopen_count else 0
     except (TypeError, ValueError):
         return _INERT_REVIEW_CHURN_TASK_STATE
 
@@ -3478,16 +3522,28 @@ def _review_churn_task_state(
     evidence = finding_message or next_message
     churn_due = reopen_count >= threshold and reopen_count - last_reassigned_count >= threshold
     has_unhandled_reopen = reopen_count > last_reassigned_count
+    has_unadjudicated_reopen = reopen_count > max(last_reassigned_count, decision_reopen_count)
 
-    # Only treat current explicit human/external obligations as Human/Ops
-    # gates; never infer human duties from engineering/test citations,
-    # prior-epoch history after continuation consumption, or bare nouns.
-    human_evidence = ""
-    if has_unhandled_reopen:
-        if finding_message:
-            human_evidence = _explicit_human_obligation_prose(task, finding_message)
-        if not human_evidence and next_message:
-            human_evidence = _explicit_human_obligation_prose(task, next_message)
+    # Do not infer personnel authorization from prose (negations, test citations,
+    # or completion narratives). Evaluate `next` regardless of prior reopen count
+    # (except the untouched continuation-consumed receipt), and evaluate the latest
+    # substantive finding only while the current reopen event is unadjudicated.
+    ambiguity_evidence = ""
+    ambiguity_source = ""
+    if (
+        next_message
+        and not _is_canonical_scheduler_next_receipt(task)
+        and _has_ambiguous_obligation_cue(task, next_message)
+    ):
+        ambiguity_evidence = next_message
+        ambiguity_source = "next"
+    elif (
+        has_unadjudicated_reopen
+        and finding_message
+        and _has_ambiguous_obligation_cue(task, finding_message)
+    ):
+        ambiguity_evidence = finding_message
+        ambiguity_source = "review_reopen_history"
 
     return _ReviewChurnTaskState(
         eligible=True,
@@ -3498,8 +3554,9 @@ def _review_churn_task_state(
         churn_due=churn_due,
         has_unhandled_reopen=has_unhandled_reopen,
         evidence=evidence,
-        human_evidence=human_evidence,
-        pending_handoff=bool(churn_due or human_evidence),
+        ambiguity_evidence=ambiguity_evidence,
+        ambiguity_source=ambiguity_source,
+        pending_handoff=bool(churn_due or ambiguity_evidence),
     )
 
 
@@ -3615,10 +3672,21 @@ def reassign_tasks_after_review_churn(
                 for blocker in (status.get("blockers") or [])
                 if isinstance(blocker, dict)
             )
+            has_pending_non_worker_handoff = any(
+                handoff.get("task_id") == task_id
+                and str(handoff.get("status") or "").strip().lower() != "done"
+                and (
+                    is_human_gate_agent(str(handoff.get("to") or ""))
+                    or str(handoff.get("to") or "").strip() in runtime_ai_status.NON_WORKER_ACTORS
+                )
+                for handoff in (status.get("handoffs") or [])
+                if isinstance(handoff, dict)
+            )
             churn_state = _review_churn_task_state(
                 config,
                 snapshot,
                 open_blockers=has_open_blocker,
+                pending_non_worker_handoff=has_pending_non_worker_handoff,
             )
             if not churn_state.eligible:
                 break
@@ -3635,6 +3703,8 @@ def reassign_tasks_after_review_churn(
                 or bool(snapshot.get("review_churn_previous_owner"))
                 or bool(snapshot.get("review_churn_last_reassigned_at"))
                 or bool(snapshot.get("review_churn_epoch_failed_owners"))
+                or bool(snapshot.get("review_churn_decision_reopen_count"))
+                or bool(snapshot.get("review_churn_decision_at"))
             ):
                 if reopen_count < threshold:
                     pre_cas_task, pre_cas_blockers = _task_and_blockers(status, task_id)
@@ -3649,6 +3719,8 @@ def reassign_tasks_after_review_churn(
                             "review_churn_previous_owner": None,
                             "review_churn_last_reassigned_at": None,
                             "review_churn_epoch_failed_owners": [],
+                            "review_churn_decision_reopen_count": 0,
+                            "review_churn_decision_at": None,
                         },
                         status_snapshot=status,
                     ):
@@ -3669,12 +3741,12 @@ def reassign_tasks_after_review_churn(
 
             evidence = churn_state.evidence
             churn_due = churn_state.churn_due
-            human_evidence = churn_state.human_evidence
+            ambiguity_evidence = churn_state.ambiguity_evidence
 
-            if human_evidence:
-                human_wait_message = (
-                    f"Explicit human gate wait retained from review evidence: {human_evidence}. "
-                    "Awaiting Human/Ops action; no automatic worker dispatch is authorized."
+            if ambiguity_evidence:
+                ambiguity_message = (
+                    f"Supervisor decision required on unresolved or ambiguous wait evidence: {ambiguity_evidence}. "
+                    "Awaiting Orchestrator decision on the original task; no automatic dispatch is authorized until decided."
                 )
                 pre_cas_task, pre_cas_blockers = _task_and_blockers(status, task_id)
                 if persist_task_reassignment(
@@ -3682,19 +3754,24 @@ def reassign_tasks_after_review_churn(
                     task_id=task_id,
                     new_owner=owner,
                     new_reviewer=reviewer,
-                    message=human_wait_message,
+                    message=ambiguity_message,
                     new_status="blocked",
-                    new_waiting_for="Human/Ops",
-                    handoff_to="Human/Ops",
+                    new_waiting_for="Orchestrator",
+                    handoff_to="Orchestrator",
                     handoff_from=owner,
+                    task_updates={
+                        "review_churn_decision_reopen_count": reopen_count,
+                        "review_churn_decision_at": utc_now(),
+                    },
                     status_snapshot=status,
                 ):
                     write_activity_log(
                         config,
                         {
-                            "type": "review_churn_human_gate_wait",
+                            "type": "review_churn_supervisor_decision_wait",
                             "task_id": task_id,
-                            "message": human_wait_message,
+                            "message": ambiguity_message,
+                            "source": churn_state.ambiguity_source,
                             "review_reopen_count": reopen_count,
                             "owner": owner,
                             "reviewer": reviewer,
