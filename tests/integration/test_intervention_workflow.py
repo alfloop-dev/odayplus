@@ -3450,6 +3450,55 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(tmp
         engine.close()
 
 
+@pytest.mark.parametrize(
+    "control_count,control_ids,group_ids,qualified",
+    [
+        (0, ("control-store",), None, True),
+        (0, (), ("control-store",), True),
+        (2, (), (), False),
+        (2, ("control-store",), (), False),
+    ],
+)
+def test_control_population_qualification_and_evidence_share_one_decision(
+    control_count, control_ids, group_ids, qualified
+) -> None:
+    from modules.intervention.domain.lifecycle import ControlGroupSpec
+
+    workflow, registry = _new_workflow()
+    case = _open_case(workflow)
+    _drive_to_approved(workflow, case.intervention_id)
+    workflow.execute(case.intervention_id, executor="ops", executed_at=EXEC_TIME)
+    workflow.collect_outcome(
+        case.intervention_id,
+        actor="analyst",
+        incremental_revenue=100.0,
+        incremental_gross_margin=40.0,
+        has_control_group=True,
+        pretrend_status=PretrendStatus.PASS,
+        treatment_store_count=1,
+        control_store_count=control_count,
+        control_store_ids=control_ids,
+        control_group=(ControlGroupSpec(control_store_ids=group_ids)
+            if group_ids is not None else None),
+        evaluation_method=EvaluationMethod.DID,
+        randomized=True,
+    )
+    result = workflow.evaluate_effect(
+        case.intervention_id, actor="analyst", now=MATURE_TIME, replicated=True
+    )
+    assert result.effect.outcome_qualified is qualified
+    assert result.effect.can_claim_causal is qualified
+    assert result.effect.evidence_level is (
+        EvidenceLevel.L5_POLICY_READY if qualified else EvidenceLevel.L1_BEFORE_AFTER
+    )
+    assert ("empty_control_group" in result.effect.disqualification_reasons) is not qualified
+    assert registry.get(case.intervention_id).can_claim_causal is qualified
+    event = next(event for event in workflow.audit_log.list_events()
+        if event.event_id == result.audit_event_id)
+    assert event.metadata["outcome_qualified"] is qualified
+    assert event.metadata["can_claim_causal"] is qualified
+
+
 def test_action_outcome_counterexamples_disqualify_and_block_causal_claims() -> None:
     """Counterexamples: no control, control overlap, concurrent promotion, and equipment outage."""
     from modules.intervention.domain.lifecycle import ConfounderEvent, ControlGroupSpec

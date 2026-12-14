@@ -1497,15 +1497,18 @@ class InterventionWorkflow:
         active_confounders = _merge_confounders(explicit_confounders, overlap_confounders)
 
         control_overlaps_treatment = bool(set(control_ids) & set(relevant_treatment_stores))
-        empty_control_group = (
-            outcome.has_control_group
-            and outcome.control_store_count <= 0
-            and not control_ids
+        empty_control_group = outcome.has_control_group and (
+            (outcome.control_store_count <= 0 and not control_ids)
+            or (outcome.control_group is not None and not outcome.control_group.control_store_ids)
         )
+        # Qualification and evidence must use the same control-population check.
+        # A flag alone (including the API's default count of zero) is not a
+        # control group, and an explicitly empty cohort cannot be rescued by a
+        # positive legacy count.
         effective_has_control = (
             outcome.has_control_group
             and not control_overlaps_treatment
-            and not (outcome.control_group is not None and not outcome.control_group.control_store_ids)
+            and not empty_control_group
         )
 
         disqualification_reasons: list[str] = []
