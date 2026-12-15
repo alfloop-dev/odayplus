@@ -8240,7 +8240,7 @@ def test_native_policy_quarantine_reason_codes_match_rules_module() -> None:
 
     from modules.listing.application import native_intake_source_policy_rules
 
-    source = inspect.getsource(native_intake_source_policy_rules.classify_native_source_policy)
+    source = inspect.getsource(native_intake_source_policy_rules.evaluate_native_source_policy)
     observed: dict[str, set[str]] = {"SOURCE_BLOCKED": set(), "POLICY_UNKNOWN": set()}
     for policy_state, reason_code in re.findall(
         r'decision\("QUARANTINED",\s*"([^"]+)",\s*"([^"]+)"\)', source

@@ -255,7 +255,7 @@ NATIVE_POLICY_QUARANTINE_TRAIL: tuple[tuple[str | None, str, str | None, str, bo
     ),
 )
 #: Native ``source_policy_state`` -> ``reason_code`` recorded by
-#: ``native_intake_source_policy_rules.classify_native_source_policy`` when
+#: ``native_intake_source_policy_rules.evaluate_native_source_policy`` when
 #: quarantining a submission.
 NATIVE_POLICY_QUARANTINE_REASON_CODES: Mapping[str, frozenset[str]] = {
     "SOURCE_BLOCKED": frozenset({"SOURCE_ACCESS_BLOCKED"}),
