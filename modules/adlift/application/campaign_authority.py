@@ -6,7 +6,7 @@ amount/actor, treat null as zero, or acknowledge external advertising execution.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -440,13 +440,15 @@ class AdLiftCampaignBudgetAuthority:
         from shared.infrastructure.persistence.repositories import DurableLabelRegistry
 
         engine = self._engine()
-        if (workflow.repository is not self.interventions
+        if (not isinstance(self.reports, DurableAdLiftRepository)
+                or self.reports._store.engine is not engine
+                or workflow.repository is not self.interventions
                 or workflow.audit_log is not self.campaigns.audit_log
                 or not workflow.label_hooks
                 or any(not isinstance(hook, DurableLabelRegistry)
                     or hook._store.engine is not engine for hook in workflow.label_hooks)):
             raise CampaignUnavailable("CAMPAIGN_OUTCOME_SAME_SQL_OWNER_REQUIRED")
-        with engine.transaction():
+        with engine.transaction(), ExitStack() as stack:
             if getattr(engine, "dialect", "") != "postgresql" and not engine._conn.in_transaction:
                 engine.execute("BEGIN IMMEDIATE")
             initial = self.interventions.get(intervention_id)
@@ -458,6 +460,7 @@ class AdLiftCampaignBudgetAuthority:
             if tenant_id is not None and tenant_id != tenant:
                 raise CampaignForbidden("CAMPAIGN_NATIVE_CASE_TENANT_CHANGED")
             self._lock(tenant, campaign_id)
+            stack.enter_context(self.reports.source_transaction(campaign_id))
             current = self.interventions.get(intervention_id, for_update=True)
             if current is None or current.action_spec.get(BINDING) != raw:
                 raise CampaignConflict("CAMPAIGN_NATIVE_CASE_CHANGED")

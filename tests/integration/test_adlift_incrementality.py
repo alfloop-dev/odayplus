@@ -1477,7 +1477,7 @@ def test_native_outcome_requires_unchanged_post_execution_report_and_completed_r
     assert bundle.intervention_label_registry.get(f.native) is None
 
 
-@pytest.mark.parametrize("entry", ["writeback", "sweep", "completed_replay"])
+@pytest.mark.parametrize("entry", ["writeback", "sweep", "completed_replay", "evaluate"])
 @pytest.mark.parametrize("fault", ["treatment_tenant", "control_tenant", "brand_tenant",
     "treatment_brand", "control_brand", "inactive_store", "missing_ownership", "forged_ownership"])
 def test_canonical_adlift_consumers_recheck_panel_store_and_brand_ownership(
@@ -1499,6 +1499,9 @@ def test_canonical_adlift_consumers_recheck_panel_store_and_brand_ownership(
     f = canonical_adlift_writeback
     bundle = f.c.bundle
     original_store = bundle.intervention_repository.get(f.native).store_id
+    if entry == "evaluate":
+        report = bundle.adlift_repository.history(f.campaign["campaign_id"])[-1]
+        f.workflow.collect_adlift_outcome(f.native, report=report, actor="outcome-worker", tenant_id=f.tenant)
     if entry == "completed_replay":
         completed = f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
             actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
@@ -1536,8 +1539,11 @@ def test_canonical_adlift_consumers_recheck_panel_store_and_brand_ownership(
         assert result.skipped_ids == (f.native,)
     else:
         with pytest.raises(InterventionError, match="CAMPAIGN_"):
-            f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
-                actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+            if entry == "evaluate":
+                f.workflow.evaluate_effect(f.native, actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+            else:
+                f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
+                    actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
     assert {table: [tuple(row) for row in bundle.engine.query("SELECT * FROM " + table)] for table in tables} == before
     assert bundle.audit_log.verify_chain().ok
 
@@ -1920,3 +1926,98 @@ def test_canonical_adlift_complete_panel_preserves_zero_alias_and_no_control_sem
         else:
             assert report["incremental_revenue"] == 2000
             assert report["incremental_gross_margin"] == 1000
+
+
+@pytest.fixture(params=["sqlite", "postgresql"])
+def adlift_source_engines(request, tmp_path):
+    """Two independent handles, with a private database for each PG case."""
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    if request.param == "sqlite":
+        path = tmp_path / "report-source-lock.sqlite3"
+        left, right = SqliteEngine(path), SqliteEngine(path)
+    else:
+        database = request.getfixturevalue("intake_blank_db")
+        left = PostgresEngine(database.url(), validate_schema=False)
+        right = PostgresEngine(database.url(), bootstrap=False, validate_schema=False)
+    try:
+        yield left, right
+    finally:
+        right.close()
+        left.close()
+
+
+def test_durable_adlift_source_saves_allocate_versions_under_one_cross_connection_lock(
+    adlift_source_engines, monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.repositories import DurableAdLiftRepository
+
+    left, right = [DurableAdLiftRepository(SqliteDocumentStore(engine)) for engine in adlift_source_engines]
+    report = run_incrementality(_campaign(_flat_observations(treatment_pre=1000, treatment_post=1300,
+        control_pre=1000, control_post=1100)), generated_at=GENERATED_AT)
+    initial = left.save_report(report)
+    counted, release, attempted, finished = Event(), Event(), Event(), Event()
+    count = left._store.count_in_group
+
+    def pause_after_count(*args, **kwargs):
+        result = count(*args, **kwargs)
+        counted.set()
+        assert release.wait(10), "source writer was not released"
+        return result
+
+    def concurrent_save():
+        attempted.set()
+        try:
+            return right.save_report(report)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(left._store, "count_in_group", pause_after_count)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(left.save_report, report)
+        try:
+            assert counted.wait(10)
+            second = pool.submit(concurrent_save)
+            assert attempted.wait(10)
+            assert not finished.wait(0.2), "second source writer bypassed the source lock"
+        finally:
+            release.set()
+        saved = (first.result(timeout=15), second.result(timeout=15))
+    assert [item.report_version for item in saved] == [2, 3]
+    assert right.history(report.campaign_id) == [initial, *saved]
+
+
+def test_durable_adlift_source_consumer_and_save_share_the_same_lock(adlift_source_engines):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.repositories import DurableAdLiftRepository
+
+    left, right = [DurableAdLiftRepository(SqliteDocumentStore(engine)) for engine in adlift_source_engines]
+    report = run_incrementality(_campaign(_flat_observations(treatment_pre=1000, treatment_post=1300,
+        control_pre=1000, control_post=1100)), generated_at=GENERATED_AT)
+    initial = left.save_report(report)
+    attempted, finished = Event(), Event()
+
+    def save():
+        attempted.set()
+        try:
+            return right.save_report(report)
+        finally:
+            finished.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with left.source_transaction(report.campaign_id):
+            assert left.history(report.campaign_id) == [initial]
+            writer = pool.submit(save)
+            assert attempted.wait(10)
+            assert not finished.wait(0.2)
+            assert left.history(report.campaign_id) == [initial]
+        assert writer.result(timeout=15).report_version == 2
+    assert len(right.history(report.campaign_id)) == 2

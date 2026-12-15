@@ -758,19 +758,37 @@ class DurableAdLiftRepository:
     def __init__(self, store: SqliteDocumentStore) -> None:
         self._store = store
 
+    @contextmanager
+    def source_transaction(self, campaign_id: str) -> Iterator[None]:
+        """Fence source saves and native consumers across independent engines.
+
+        Canonical commands acquire campaign authority first, this report lock
+        second, and native cases last. Standalone report saves need only this
+        lock; version allocation and persistence are one transaction.
+        """
+        engine = self._store.engine
+        with _atomic_write(engine):
+            if getattr(engine, "dialect", "") == "postgresql":
+                engine.query_one("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+                    (f"adlift-report:{campaign_id}",))
+            elif not engine._conn.in_transaction:
+                engine.execute("BEGIN IMMEDIATE")
+            yield
+
     def save_report(self, report: IncrementalityReport) -> IncrementalityReport:
-        version = self._store.count_in_group(self._C, report.campaign_id) + 1
-        versioned = report.with_version(
-            report_version=version,
-            report_id=f"adlift-report-{uuid4()}",
-        )
-        self._store.append_version(
-            self._C,
-            versioned.report_id,
-            versioned,
-            group_key=versioned.campaign_id,
-        )
-        return versioned
+        with self.source_transaction(report.campaign_id):
+            version = self._store.count_in_group(self._C, report.campaign_id) + 1
+            versioned = report.with_version(
+                report_version=version,
+                report_id=f"adlift-report-{uuid4()}",
+            )
+            self._store.append_version(
+                self._C,
+                versioned.report_id,
+                versioned,
+                group_key=versioned.campaign_id,
+            )
+            return versioned
 
     def latest_reports(self) -> list[IncrementalityReport]:
         return self._store.latest_per_group(self._C)

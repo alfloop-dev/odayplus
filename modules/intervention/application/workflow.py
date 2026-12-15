@@ -192,7 +192,10 @@ def _locked_outcome_evaluation(method):
         if authority is None:
             raise InterventionError("canonical campaign authority required for bound case")
         from modules.adlift.domain.campaign import (
-            CampaignConflict, CampaignForbidden, CampaignNotFound, CampaignUnavailable,
+            CampaignConflict,
+            CampaignForbidden,
+            CampaignNotFound,
+            CampaignUnavailable,
         )
         try:
             with authority.outcome_write_context(self, intervention_id, tenant_id=kwargs.get("tenant_id")):
