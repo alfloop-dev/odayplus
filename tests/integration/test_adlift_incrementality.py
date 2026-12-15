@@ -1410,7 +1410,7 @@ def canonical_adlift_writeback(tmp_path, monkeypatch):
             path=path, workflow=workflow, service=service)
 
 
-@pytest.mark.parametrize("entry", ["writeback", "collection", "sweep"])
+@pytest.mark.parametrize("entry", ["writeback", "collection", "sweep", "evaluate"])
 @pytest.mark.parametrize("fault", ["readiness_report", "missing_receipt", "foreign_receipt",
     "incomplete_receipt", "changed_receipt", "changed_report", "changed_store_result"])
 def test_native_outcome_requires_unchanged_post_execution_report_and_completed_receipt(
@@ -1430,6 +1430,8 @@ def test_native_outcome_requires_unchanged_post_execution_report_and_completed_r
     ready, _ = repo.readiness(f.campaign["campaign_id"], f.campaign["revision"])
     report = bundle.adlift_repository.history(f.campaign["campaign_id"])[-1]
     job = bundle.job_queue.get(native.outcome["job_id"])
+    if entry == "evaluate":
+        f.workflow.collect_adlift_outcome(f.native, report=report, actor="outcome-worker", tenant_id=f.tenant)
     if fault == "missing_receipt":
         bundle.engine.execute("DELETE FROM durable_jobs WHERE job_id = ?", (job.job_id,))
     elif fault in {"foreign_receipt", "incomplete_receipt", "changed_receipt"}:
@@ -1449,8 +1451,8 @@ def test_native_outcome_requires_unchanged_post_execution_report_and_completed_r
         bundle.adlift_repository._store.put(bundle.adlift_repository._C, report.report_id,
             changed, group_key=report.campaign_id)
     if fault == "readiness_report":
-        if entry == "sweep":
-            # No executed receipt binding: the sweep must not consume readiness.
+        if entry in {"sweep", "evaluate"}:
+            # No executed receipt binding: neither consumer may use readiness.
             repo.save_native_round(replace(native, version=native.version + 1, outcome=None),
                 expected=native.version)
         report = ready.report
@@ -1464,7 +1466,9 @@ def test_native_outcome_requires_unchanged_post_execution_report_and_completed_r
         assert result.collected_ids == result.evaluated_ids == ()
     else:
         with pytest.raises(InterventionError, match="CAMPAIGN_"):
-            if entry == "collection":
+            if entry == "evaluate":
+                f.workflow.evaluate_effect(f.native, actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+            elif entry == "collection":
                 f.workflow.collect_adlift_outcome(f.native, report=report, actor="outcome-worker", tenant_id=f.tenant)
             else:
                 f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],

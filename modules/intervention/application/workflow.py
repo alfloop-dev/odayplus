@@ -22,6 +22,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
+from functools import wraps
 from math import isfinite
 from typing import Any, Protocol
 from uuid import uuid4
@@ -178,6 +179,27 @@ def _recommend(
     if incremental_gross_margin > 0 and iromi is not None and iromi >= 2 * IROMI_BREAKEVEN:
         return Recommendation.SCALE
     return Recommendation.CONTINUE
+
+
+def _locked_outcome_evaluation(method):
+    """Re-enter the original canonical authority before any native evaluation."""
+    @wraps(method)
+    def locked(self, intervention_id, **kwargs):
+        initial = self._require(intervention_id)
+        if "campaign_budget_binding" not in initial.action_spec:
+            return method(self, intervention_id, **kwargs)
+        authority = self.campaign_budget_authority
+        if authority is None:
+            raise InterventionError("canonical campaign authority required for bound case")
+        from modules.adlift.domain.campaign import (
+            CampaignConflict, CampaignForbidden, CampaignNotFound, CampaignUnavailable,
+        )
+        try:
+            with authority.outcome_write_context(self, intervention_id, tenant_id=kwargs.get("tenant_id")):
+                return method(self, intervention_id, **kwargs)
+        except (CampaignConflict, CampaignForbidden, CampaignNotFound, CampaignUnavailable) as exc:
+            raise InterventionError(str(exc)) from exc
+    return locked
 
 
 class InterventionWorkflow:
@@ -1326,6 +1348,7 @@ class InterventionWorkflow:
                     and report.campaign_period_start is not None and report.campaign_period_end is not None
                 else None
             ),
+            source_record_sha256=self._source_record_digest(report),
             evidence_assessable=store_result.evidence_assessable and bool(getattr(report, "evidence_assessable", True)),
             insufficiency_reason=insufficiency_code,
             expected_policy_version=expected_policy_version,
@@ -1397,7 +1420,7 @@ class InterventionWorkflow:
                     or outcome.action_version != binding.get("action_version")
                     or outcome.report_id != evaluation.evaluation_id
                     or not outcome.source_record_sha256
-                    or outcome.source_record_sha256 != self._priceops_source_digest(evaluation)
+                    or outcome.source_record_sha256 != self._source_record_digest(evaluation)
                     or outcome.source_outcome_window != evaluation.outcome_window
                     or outcome.source_label_maturity_time != evaluation.label_maturity_time
                     or outcome.measurement_method != evaluation.measurement_method
@@ -1409,12 +1432,12 @@ class InterventionWorkflow:
                 raise InterventionError("priceops collected outcome differs from current source actuals")
 
     @staticmethod
-    def _priceops_source_digest(evaluation: Any) -> str:
-        """Bind the full original evaluation, including metadata and row presence."""
+    def _source_record_digest(record: Any) -> str:
+        """Bind the full original source, including metadata and row presence."""
         try:
-            encoded = json.dumps(evaluation.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+            encoded = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError) as exc:
-            raise InterventionError("priceops source evaluation is not canonical JSON") from exc
+            raise InterventionError("outcome source record is not canonical JSON") from exc
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -1592,7 +1615,7 @@ class InterventionWorkflow:
             report_id=str(getattr(evaluation, "evaluation_id", "") or "") or None,
             source_outcome_window=evaluation.outcome_window,
             source_label_maturity_time=evaluation.label_maturity_time,
-            source_record_sha256=self._priceops_source_digest(evaluation),
+            source_record_sha256=self._source_record_digest(evaluation),
             evidence_assessable=True,
             expected_policy_version=expected_policy_version,
             expected_action_version=expected_action_version,
@@ -1603,6 +1626,7 @@ class InterventionWorkflow:
 
     # -- effect evaluation + label writeback ------------------------------
 
+    @_locked_outcome_evaluation
     def evaluate_effect(
         self,
         intervention_id: str,
@@ -1672,6 +1696,24 @@ class InterventionWorkflow:
             raise InterventionError(
                 f"version drift detected: calculation_version {outcome.calculation_version!r} != {expected_calculation_version!r}"
             )
+
+        if "campaign_budget_binding" in intervention.action_spec:
+            report, version = self.campaign_budget_authority.report_for_intervention(
+                intervention, tenant_id=resolved_tenant)
+            row = self._require_adlift_store_report(intervention, report)
+            if (outcome.source_module != "adlift"
+                    or outcome.action_ref != report.campaign_id
+                    or outcome.report_id != report.report_id
+                    or outcome.report_version != report.report_version
+                    or outcome.dataset_version != version
+                    or outcome.calculation_version != f"{CALCULATION_VERSION}|adlift:"
+                        f"{report.model_version}:{report.feature_version}:{report.policy_version}"
+                    or outcome.source_snapshot_ids != _dedupe_str_tuple(row.source_snapshot_ids)
+                    or outcome.incremental_revenue != row.incremental_revenue
+                    or outcome.incremental_gross_margin != row.incremental_gross_margin
+                    or not outcome.source_record_sha256
+                    or outcome.source_record_sha256 != self._source_record_digest(report)):
+                raise InterventionError("CAMPAIGN_COLLECTED_OUTCOME_SOURCE_CHANGED")
 
         # A manual PRICE_CHANGE is not a PriceOps handoff merely because the
         # application has a source repository configured. Preserve that entry's
