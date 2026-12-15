@@ -261,7 +261,10 @@ class InterventionWorkflow:
             yield  # Explicit in-memory domain fixtures are not SQL authority.
             return
         from shared.infrastructure.persistence.audit_log import DurableAuditLog
-        from shared.infrastructure.persistence.repositories import DurableLabelRegistry, DurablePriceOpsRepository
+        from shared.infrastructure.persistence.repositories import (
+            DurableLabelRegistry,
+            DurablePriceOpsRepository,
+        )
 
         if (not isinstance(self.audit_log, DurableAuditLog) or self.audit_log._engine is not engine
                 or any(not isinstance(hook, DurableLabelRegistry) or hook._store.engine is not engine

@@ -4266,7 +4266,8 @@ def priceops_native_handoff(tmp_path, monkeypatch, request):
         if backend == "postgresql":
             from shared.domain.models import AddressLocation, Brand, Store, Tenant
             from shared.infrastructure.persistence.repositories import (
-                DurableAddressLocationRepository, DurableTenantRepository,
+                DurableAddressLocationRepository,
+                DurableTenantRepository,
             )
             address = "00000000-0000-0000-0000-000000000003"
             DurableTenantRepository(engine).save_tenant(Tenant(tenant_id=tenant, tenant_name="Synthetic"))

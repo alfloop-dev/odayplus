@@ -329,7 +329,9 @@ else:
                 if budget_owner.boundary is None:
                     raise HTTPException(401, detail="CAMPAIGN_AUTH_BOUNDARY_REQUIRED")
                 command = scope.rsplit(":", 1)[-1]
-                from modules.intervention.application.lifecycle_command_contract import COMMAND_ACTIONS
+                from modules.intervention.application.lifecycle_command_contract import (
+                    COMMAND_ACTIONS,
+                )
                 budget_action = Action.APPROVE if command == "decision" else Action[COMMAND_ACTIONS.get(command, "CREATE")]
                 trusted = require_permission("intervention", budget_action,
                     engine=authz_engine, boundary=budget_owner.boundary)(request)
