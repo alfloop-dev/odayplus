@@ -360,14 +360,21 @@ else:
                         native_repository=repo, actual_queue=queue))
                 if scope != "interventions:create":
                     intervention_id = scope.removeprefix("interventions:").rsplit(":", 1)[0]
-                    stack.enter_context(active_workflow.priceops_source_context(intervention_id))
+                    try:
+                        stack.enter_context(active_workflow.priceops_source_context(intervention_id))
+                    except InterventionOwnerIntegrityError as exc:
+                        raise HTTPException(503, detail="CANONICAL_INTERVENTION_OWNER_INDEX_CONFLICT") from exc
+                    except InterventionError as exc:
+                        # Source fencing precedes both receipt operations/_run.
+                        # Keep domain rejections distinct from SQL failures.
+                        raise HTTPException(422, detail=str(exc)) from exc
                 # Resolve and authorize the locked canonical store before any
                 # command reservation or replay; its tenant must match this
                 # Principal, including when a WORM outbox is bound above.
                 command_target(request, scope, payload, lock=True)
                 yield
 
-        def command_store(request: Request, scope: str, payload: Any) -> TenantScopedCommandReceiptStore:
+        def command_queue(request: Request):
             active_queue = job_queue
             if active_queue is None:
                 app = request.scope.get("app")
@@ -381,6 +388,10 @@ else:
                 raise _durable_store_required(
                     "Intervention production commands require durable persistence"
                 )
+            return active_queue
+
+        def command_store(request: Request, scope: str, payload: Any) -> TenantScopedCommandReceiptStore:
+            active_queue = command_queue(request)
             store = TenantScopedCommandReceiptStore(
                 queue=active_queue,
                 service="interventions",
@@ -630,8 +641,11 @@ else:
             if not strict_scope:
                 raise HTTPException(409, detail="strict lifecycle context requires canonical durable scope")
             try:
-                with active_workflow.repository.command_atomic():
-                    store = command_target(request, f"interventions:{intervention_id}:{command}", {}, lock=True)
+                scope = f"interventions:{intervention_id}:{command}"
+                # Context reads also lock native/store rows. Share the command
+                # source-first order instead of racing source -> store -> native.
+                with durable_transaction(request, command_queue(request), scope, {}):
+                    store = command_target(request, scope, {}, lock=True)
                     if command in {"conflict-check", "submit"}:
                         active_workflow.repository.lifecycle_cohort_preflight(store.store_id)
                     current, _raw = active_workflow.repository.lifecycle_snapshot(intervention_id, store_id=store.store_id)

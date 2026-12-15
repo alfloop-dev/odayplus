@@ -4889,6 +4889,12 @@ def test_priceops_evaluation_rechecks_source_after_collection_without_writes(pri
     response = c.client.post(PLAN + "/evaluate", json=_priceops_store_actuals(c))
     assert response.status_code == 200, response.text
     source = c.repository.get_evaluation("durable-plan")
+    if entry == "api":
+        # A previously authorized transport context is not source authority.
+        context = c.client.get(f"/interventions/{ids[0]}/command-context",
+            params={"command": "evaluate"}, headers=headers("supervisor"))
+        assert context.status_code == 200, context.text
+        snapshot = context.json()
     if fault in {"revenue", "margin", "observed_snapshots"}:
         field, value = {"revenue": ("incremental_revenue", 999.0),
             "margin": ("actual_incremental_gross_margin", 999.0),
@@ -4943,10 +4949,6 @@ def test_priceops_evaluation_rechecks_source_after_collection_without_writes(pri
         assert not result.evaluated_ids and not result.qualified_ids and not result.collected_ids
         assert all("source" in result.skip_reasons[iid] for iid in ids)
     else:
-        context = c.client.get(f"/interventions/{ids[0]}/command-context",
-            params={"command": "evaluate"}, headers=headers("supervisor"))
-        assert context.status_code == 200, context.text
-        snapshot = context.json()
         response = c.client.post(f"/interventions/{ids[0]}/evaluate", json={"actor": "forged", "now": now.isoformat(),
             "expected_version": snapshot["version"], "command_context": snapshot,
             "expectedActorSubjectId": "supervisor", "expectedTenantId": c.tenant},
@@ -5051,6 +5053,57 @@ def test_priceops_source_replacement_waits_through_native_evaluation(priceops_na
         assert c.audit.verify_chain().ok
     finally:
         reader.close()
+
+
+@pytest.mark.parametrize("priceops_native_handoff", [{"backend": "postgresql", "count": 1}], indirect=True)
+def test_priceops_command_context_waits_for_source_before_locking_native(priceops_native_handoff, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from shared.infrastructure.persistence.repositories import DurablePriceOpsRepository
+    from tests.integration.test_priceops_activation_feature_flag import headers
+
+    c = priceops_native_handoff
+    [iid] = _priceops_activate_and_observe(c)
+    holder_engine, probe = c.open_engine(), c.open_engine()
+    holder = DurablePriceOpsRepository(SqliteDocumentStore(holder_engine))
+    held, release, attempting = Event(), Event(), Event()
+    original = c.repository.source_transaction
+
+    @contextmanager
+    def mark_attempt(plan_id):
+        attempting.set()
+        with original(plan_id):
+            yield
+
+    def hold_source():
+        with holder.source_transaction("durable-plan"):
+            held.set()
+            assert release.wait(10)
+
+    monkeypatch.setattr(c.repository, "source_transaction", mark_attempt)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            holding = pool.submit(hold_source)
+            try:
+                assert held.wait(10)
+                context = pool.submit(c.client.get, f"/interventions/{iid}/command-context",
+                    params={"command": "evaluate"}, headers=headers("supervisor"))
+                assert attempting.wait(10)
+                # The waiting context must not own native rows already. This
+                # third SQL handle would time out under the old reverse order.
+                with probe.transaction():
+                    probe.execute("SET LOCAL lock_timeout = '500ms'")
+                    assert DurableInterventionRepository(SqliteDocumentStore(probe)).get(iid, for_update=True)
+            finally:
+                release.set()
+            holding.result(timeout=10)
+            response = context.result(timeout=10)
+            assert response.status_code == 200, response.text
+    finally:
+        probe.close()
+        holder_engine.close()
 
 
 @pytest.mark.parametrize("priceops_native_handoff", [1, {"backend": "postgresql", "count": 1}], indirect=True)
