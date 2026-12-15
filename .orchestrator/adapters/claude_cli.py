@@ -29,7 +29,9 @@ class ClaudeCLIAdapter(FileInboxAdapter):
         cli = configured_provider_binary(
             self.config, provider_id=provider_id, section="runtime", default="claude"
         )
-        auth_ready = claude_auth_ready(cli, env=claude_runtime_env(self.config, provider_id))
+        auth_ready = claude_auth_ready(
+            cli, env=claude_runtime_env(self.config, provider_id, read_only=True)
+        )
         if cli and auth_ready:
             return DeliveryCapability(
                 adapter=self.name,

@@ -20,6 +20,7 @@ from common import (
     normalize_agent_id,
     preserve_github_cli_auth_env,
     run_command,
+    worker_runtime_paths,
 )
 
 # Keep this aligned with the installed Codex config schema.  `priority` is a
@@ -178,6 +179,8 @@ def configured_provider_binary(
 def claude_runtime_env(
     config: dict[str, Any] | None,
     provider_id: str = "claude",
+    *,
+    read_only: bool = False,
 ) -> dict[str, str]:
     """Build the one complete process environment used by Claude probes and workers.
 
@@ -186,6 +189,10 @@ def claude_runtime_env(
     supervisor's profile instead of its own. It is dropped for such a slot; a
     directory the slot configures itself stays. Launchers must not merge
     variables missing here back in from `os.environ`.
+
+    Building it for a launch records a configured token that only copies the
+    slot's stored login, so it stays recognizable after the CLI renews that
+    login. Probes pass `read_only` and write nothing.
     """
     base_env = dict(os.environ)
     env = dict(base_env)
@@ -200,7 +207,8 @@ def claude_runtime_env(
     if (home or slot_env.get("HOME")) and not str(slot_env.get("CLAUDE_CONFIG_DIR") or "").strip():
         env.pop("CLAUDE_CONFIG_DIR", None)
     preserve_github_cli_auth_env(env, base_env)
-    apply_claude_oauth_token_file(env, runtime)
+    copies_dir = worker_runtime_paths(config or {}, provider_id)["claude_login_copies"]
+    apply_claude_oauth_token_file(env, runtime, copies_dir, remember=not read_only)
     return env
 
 

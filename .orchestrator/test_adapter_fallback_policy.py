@@ -1225,6 +1225,112 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 self.assertFalse(any(call["env_token"] for call in self._cli_calls(config_dir)))
                 self._assert_no_secret(result)
 
+    def _copy_sources(self) -> tuple[tuple[str, dict], ...]:
+        """The same copy of a stored access token, configured either way."""
+        token_file = self.root / "copied-token"
+        token_file.write_text("sk-ant-oat01-old\n", encoding="utf-8")
+        return (
+            ("runtime_env", {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}),
+            ("token_file", {"oauth_token_file": str(token_file)}),
+        )
+
+    def _restart_supervisor(self) -> None:
+        """Forget what only this process remembers."""
+        common._CLAUDE_LOGIN_COPIES_SEEN.clear()
+
+    def _stored_login(self, config_dir: Path) -> dict:
+        return json.loads((config_dir / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
+
+    def _assert_runs_once_on_stored_login(self, config: dict, config_dir: Path, *, total_runs: int) -> None:
+        self.runs.clear()
+        capability, result, spawn = self._deliver(config, "claude")
+        self.assertTrue(capability.can_auto_deliver)
+        self.assertTrue(result.ok)
+        self.assertTrue(result.auto_delivered)
+        spawn.assert_called_once()
+        self.assertEqual(self._work_runs(config_dir), total_runs)
+        self.assertEqual(self.runs[0]["returncode"], 0)
+        self.assertFalse("CLAUDE_CODE_OAUTH_TOKEN" in self.runs[0]["env"], "worker env carries the stale copy")
+        self.assertFalse(any(call["env_token"] for call in self._cli_calls(config_dir)))
+        self._assert_no_secret(result)
+        # The stand-in reports success even on a stale login, so check the login.
+        stored = self._stored_login(config_dir)
+        self.assertEqual(stored["accessToken"], "sk-ant-oat01-renewed-by-cli")
+        self.assertGreater(stored["expiresAt"], self.now_ms)
+
+    def test_configured_copy_of_the_login_stays_dropped_after_the_cli_renewed_it(self) -> None:
+        for restart in (False, True):
+            for source, extra in self._copy_sources():
+                with self.subTest(configured_in=source, supervisor_restarts=restart):
+                    config_dir = self._slot(f"{source}-{restart}", **self._lapsed("old"))
+                    config = self._config({"claude": config_dir}, runtime_extra={"claude": extra})
+                    configured = json.dumps(config, sort_keys=True)
+                    # Lapsed, then still fresh after the renewal, then idle again.
+                    for total_runs, idle in enumerate((False, False, True), start=1):
+                        if idle:
+                            self._expire(config_dir)
+                        if restart:
+                            self._restart_supervisor()
+                        self._assert_runs_once_on_stored_login(config, config_dir, total_runs=total_runs)
+                    self.assertEqual(json.dumps(config, sort_keys=True), configured)
+        self.assertEqual((self.root / "copied-token").read_text(encoding="utf-8"), "sk-ant-oat01-old\n")
+        # What is remembered is neither a credential nor derived reversibly from one.
+        markers = list((self.root / ".orchestrator" / "worker-runtime" / "claude-login-copies").iterdir())
+        self.assertEqual(len(markers), 4)
+        for marker in markers:
+            self.assertRegex(marker.name, r"^[0-9a-f]{64}$")
+            self.assertEqual(marker.read_bytes(), b"")
+
+    def test_copy_seen_by_a_read_only_probe_stays_dropped_after_an_outside_renewal(self) -> None:
+        for source, extra in self._copy_sources():
+            with self.subTest(configured_in=source):
+                config_dir = self._slot(source, **self._lapsed("old"))
+                config = self._config({"claude": config_dir}, runtime_extra={"claude": extra})
+                files = sorted(self.root.rglob("*"))
+                before = (config_dir / ".credentials.json").read_bytes()
+                adapter = ClaudeCLIAdapter(config=config, provider_capabilities={})
+                with mock.patch.object(common, "run_command", return_value=mock.Mock(
+                    returncode=0, stdout=json.dumps({"loggedIn": True})
+                )):
+                    self.assertTrue(adapter.capability("claude").can_auto_deliver)
+                self.assertEqual(sorted(self.root.rglob("*")), files)
+                self.assertEqual((config_dir / ".credentials.json").read_bytes(), before)
+
+                # Someone runs the CLI on this profile before the next dispatch.
+                renewed = {**self._lapsed("renewed-by-cli"), "expiresAt": self.now_ms + 3_600_000}
+                (config_dir / ".credentials.json").write_text(
+                    json.dumps({"claudeAiOauth": renewed}), encoding="utf-8"
+                )
+                self._assert_runs_once_on_stored_login(config, config_dir, total_runs=1)
+
+    def test_remembered_copy_does_not_outlaw_another_token_or_another_profile(self) -> None:
+        config_dir = self._slot("claude", **self._lapsed("old"))
+        other_dir = self._slot("claude2", **self._lapsed("fresh"))
+        copy = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}
+        config = self._config({"claude": config_dir}, runtime_extra={"claude": copy})
+        self._assert_runs_once_on_stored_login(config, config_dir, total_runs=1)
+
+        # The operator replaces the copy with an independent long-lived token;
+        # the other slot's own configuration is judged on its own profile.
+        for slot, profile, token in (
+            ("claude", config_dir, "sk-ant-oat01-configured"),
+            ("claude2", other_dir, "sk-ant-oat01-old"),
+        ):
+            with self.subTest(slot=slot):
+                extra = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": token}}
+                for _ in range(2):
+                    self._restart_supervisor()
+                    self.runs.clear()
+                    own = self._config({slot: profile}, runtime_extra={slot: {"env": dict(extra["env"])}})
+                    capability, result, spawn = self._deliver(own, slot)
+                    self.assertTrue(capability.can_auto_deliver)
+                    self.assertTrue(result.ok)
+                    spawn.assert_called_once()
+                    self.assertTrue(
+                        self.runs[0]["env"].get("CLAUDE_CODE_OAUTH_TOKEN") == token,
+                        "worker did not receive the slot's configured token",
+                    )
+
     def test_slot_configured_long_lived_token_stays_over_parent_leftover(self) -> None:
         token_file = self.root / "claude2-token"
         token_file.write_text("sk-ant-oat01-slot2-file\n", encoding="utf-8")

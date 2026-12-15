@@ -650,7 +650,39 @@ def claude_oauth_token_from_env(env: dict[str, str] | None = None) -> str | None
     return token if token.startswith("sk-ant-") else None
 
 
-def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) -> dict[str, str]:
+# Fingerprints of tokens this process has seen to be a copy of a stored login.
+_CLAUDE_LOGIN_COPIES_SEEN: set[str] = set()
+
+
+def _known_claude_login_copy(
+    env: dict[str, str], token: str, stored: dict[str, Any] | None, copies_dir: Path | None, *, remember: bool
+) -> bool:
+    """Whether `token` is, or is known to have been, a copy of this profile's stored login.
+
+    Once the CLI renews that login a copy left in the slot's configuration no
+    longer matches it and looks like a login of its own, so the match is
+    remembered while it can be seen. Launches (`remember`) persist it as an
+    empty marker in the orchestrator's runtime state, named by a one-way digest
+    of profile and token; probes only read. Credentials are never written.
+    """
+    fingerprint = hashlib.sha256(f"{claude_credentials_path(env)}\0{token}".encode()).hexdigest()
+    marker = copies_dir / fingerprint if copies_dir else None
+    if not (
+        (stored and str(stored.get("accessToken") or "").strip() == token)
+        or fingerprint in _CLAUDE_LOGIN_COPIES_SEEN
+        or (marker and marker.exists())
+    ):
+        return False
+    _CLAUDE_LOGIN_COPIES_SEEN.add(fingerprint)
+    if marker and remember:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    return True
+
+
+def apply_claude_oauth_token_file(
+    env: dict[str, str], runtime: dict[str, Any], copies_dir: Path | None = None, *, remember: bool = False
+) -> dict[str, str]:
     """Settle which `CLAUDE_CODE_OAUTH_TOKEN`, if any, belongs to this slot.
 
     `env` is the supervisor's process env with the slot's runtime settings
@@ -658,7 +690,8 @@ def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) 
     renewed by it, so it is kept only when it is a login of its own:
 
     - A copy of the slot's stored access token adds nothing and goes stale, so
-      it is removed and the CLI uses, and renews, the stored login.
+      it is removed and the CLI uses, and renews, the stored login. It stays
+      removed after that renewal (see `_known_claude_login_copy`).
     - Any other token the slot configures itself, in `runtime.env` or in
       `oauth_token_file`, is a legitimate long-lived login and always wins.
     - A token only inherited from the supervisor's env belongs to the
@@ -684,9 +717,8 @@ def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) 
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         return env
     stored = load_claude_oauth_tokens(env)
-    if stored and (
-        str(stored.get("accessToken") or "").strip() == token
-        or (not configured and _claude_stored_login_usable(stored))
+    if _known_claude_login_copy(env, token, stored, copies_dir, remember=remember) or (
+        stored and not configured and _claude_stored_login_usable(stored)
     ):
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     return env
@@ -1301,6 +1333,7 @@ def worker_runtime_paths(config: dict[str, Any], run_id: str) -> dict[str, Path]
     return {
         "heartbeat_path": root / "heartbeats" / f"{safe_run_id}.json",
         "status_path": root / "status" / f"{safe_run_id}.json",
+        "claude_login_copies": root / "claude-login-copies",
     }
 
 
