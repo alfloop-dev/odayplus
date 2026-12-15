@@ -8478,6 +8478,31 @@ class PortableStateRenderingTests(unittest.TestCase):
         self.assertFalse(any(item["type"] == "worker_task_missing" for item in bundle["truth_mismatches"]))
 
 
+def isolate_native_status_root(case: unittest.TestCase, prefix: str) -> None:
+    """Give one test its own status root for real CLI transactions at a fixed time."""
+    temp = tempfile.TemporaryDirectory(prefix=prefix)
+    case.addCleanup(temp.cleanup)
+    root = Path(temp.name)
+    for module, names in (
+        (ai_status, _AI_STATUS_ROOT_ATTRIBUTES),
+        (task_archive, _TASK_ARCHIVE_ROOT_ATTRIBUTES),
+    ):
+        for name in names:
+            old_path = getattr(module, name)
+            patch = mock.patch.object(module, name, root / old_path.relative_to(_TEST_STATUS_ROOT))
+            patch.start()
+            case.addCleanup(patch.stop)
+    for name in ("emit_status_checks_for_changed_tasks", "reconcile_status_check_outbox"):
+        patch = mock.patch.object(ai_status, name)
+        patch.start()
+        case.addCleanup(patch.stop)
+    patch = mock.patch.object(ai_status, "iso_now", return_value="2026-12-14T14:00:00Z")
+    patch.start()
+    case.addCleanup(patch.stop)
+    ai_status.clear_ai_status_caches()
+    case.addCleanup(ai_status.clear_ai_status_caches)
+
+
 class TaskEventPersistenceTests(unittest.TestCase):
     """Exercise native command transactions, not hand-written decision records."""
 
@@ -8491,27 +8516,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {"AI_STATUS_EXTRA_AGENTS": "Pi"})
         patch.start()
         self.addCleanup(patch.stop)
-        temp = tempfile.TemporaryDirectory(prefix="ai-status-task-events-")
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        for module, names in (
-            (ai_status, _AI_STATUS_ROOT_ATTRIBUTES),
-            (task_archive, _TASK_ARCHIVE_ROOT_ATTRIBUTES),
-        ):
-            for name in names:
-                old_path = getattr(module, name)
-                patch = mock.patch.object(module, name, root / old_path.relative_to(_TEST_STATUS_ROOT))
-                patch.start()
-                self.addCleanup(patch.stop)
-        for name in ("emit_status_checks_for_changed_tasks", "reconcile_status_check_outbox"):
-            patch = mock.patch.object(ai_status, name)
-            patch.start()
-            self.addCleanup(patch.stop)
-        patch = mock.patch.object(ai_status, "iso_now", return_value="2026-12-14T14:00:00Z")
-        patch.start()
-        self.addCleanup(patch.stop)
-        ai_status.clear_ai_status_caches()
-        self.addCleanup(ai_status.clear_ai_status_caches)
+        isolate_native_status_root(self, "ai-status-task-events-")
         for task_id in (self.TASK_ID, self.OTHER_ID):
             self.run_command("Codex", "assign", task_id, "Pi", "Codex", "Native event evidence")
 
@@ -8663,6 +8668,387 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 self.run_command(actor, command, *args)
             self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
             self.assertEqual(ai_status.LOG_FILE.read_bytes(), log_before)
+
+
+class NativeReassignmentHandoffTests(unittest.TestCase):
+    """`assign` after a quota transfer leaves one current assignee, not two.
+
+    The quota transfer is the real `persist_task_reassignment`, the assignment
+    is the real CLI entry point and the events come from the real watcher scan
+    into the real queue file; only the canonical sync subprocess is replaced,
+    by the same `sync` command in process.
+    """
+
+    TASK_ID = "ODP-REASSIGN-001"
+    FIRST, OLD, NEW, REVIEWER = "Antigravity2", "Antigravity4", "Claude2", "Codex2"
+
+    def setUp(self) -> None:
+        isolate_native_status_root(self, "ai-status-reassignment-")
+        orch_dir = Path(__file__).resolve().parents[1] / ".orchestrator"
+        if str(orch_dir) not in sys.path:
+            sys.path.insert(0, str(orch_dir))
+        import status_transition
+        import supervisor
+        import watch_events
+        import worker_failure_policy
+
+        self.watch_events = watch_events
+        self.worker_failure_policy = worker_failure_policy
+
+        def sync_in_process(config: dict[str, Any], *args: Any, **kwargs: Any) -> bool:
+            return ai_status.main(["ai_status.py", "sync"]) == 0
+
+        for module in (supervisor, status_transition):
+            patch = mock.patch.object(module, "sync_status_pipeline", side_effect=sync_in_process)
+            patch.start()
+            self.addCleanup(patch.stop)
+        ai_status.ORCHESTRATOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+    def fresh(self) -> None:
+        """A new root for the next subTest case."""
+        self.doCleanups()
+        self.setUp()
+
+    def assign(self, owner: str, reviewer: str = REVIEWER, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        env = {"AI_NAME": "Orchestrator"}
+        if metadata is not None:
+            env["TASK_METADATA_JSON"] = json.dumps(metadata)
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(ai_status.main(["ai_status.py", "assign", self.TASK_ID, owner, reviewer, "Reassign"]), 0)
+        return ai_status.load_state()
+
+    def sync(self) -> dict[str, Any]:
+        self.assertEqual(ai_status.main(["ai_status.py", "sync"]), 0)
+        return ai_status.load_state()
+
+    def quota_transfer(self, owner: str, new_owner: str) -> dict[str, Any]:
+        """The scheduler's own reassignment write, with its authorization record."""
+        self.assertTrue(
+            self.worker_failure_policy.persist_task_reassignment(
+                ai_status.status_runtime_config(),
+                task_id=self.TASK_ID,
+                new_owner=new_owner,
+                new_reviewer=self.REVIEWER,
+                message=f"Auto-reassigned ownership from {owner} to {new_owner}",
+                new_status="todo",
+                handoff_to=new_owner,
+                handoff_from=owner,
+                task_updates={"handoff_authorization": self.authorization(owner, new_owner)},
+            )
+        )
+        return ai_status.load_state()
+
+    @staticmethod
+    def authorization(owner: str, new_owner: str) -> dict[str, Any]:
+        return {
+            "authorized_successor": new_owner,
+            "transferred_from": owner,
+            "transfer_reason": "Individual quota reached",
+            "source_run_id": f"run-{owner.lower()}",
+        }
+
+    def transferred(self) -> dict[str, Any]:
+        self.assign(self.FIRST)
+        state = self.quota_transfer(self.FIRST, self.OLD)
+        self.assertEqual([h["to"] for h in self.pending(state)], [self.OLD])
+        return state
+
+    def edit_state(self, mutate: Any) -> None:
+        state = ai_status.load_state()
+        mutate(state, self.task(state))
+        ai_status.save_state(state)
+
+    def task(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        return ai_status.get_task(state if state is not None else ai_status.load_state(), self.TASK_ID)
+
+    def pending(self, state: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        state = state if state is not None else ai_status.load_state()
+        return [h for h in state["handoffs"] if h["task_id"] == self.TASK_ID and h["status"] != "done"]
+
+    def handoff(self, sender: str, to: str, **fields: Any) -> dict[str, Any]:
+        return {
+            "task_id": self.TASK_ID, "from": sender, "to": to, "message": f"{sender} to {to}",
+            "status": "pending", "created_at": "2026-12-14T13:00:00Z", **fields,
+        }
+
+    def write_workers(self, workers: dict[str, Any]) -> None:
+        ai_status.ORCHESTRATOR_STATE_FILE.write_text(json.dumps({"workers": workers}), encoding="utf-8")
+
+    def scan_config(self, *, handoffs: bool = True, assignees: bool = True) -> dict[str, Any]:
+        config = ai_status.status_runtime_config()
+        config["events"] = {
+            **config["events"],
+            "enqueue_runtime_events": True,
+            "watch_handoffs": handoffs,
+            "watch_assignee_changes": assignees,
+        }
+        return config
+
+    def scan(self, config: dict[str, Any], runtime: dict[str, Any], *, replay: bool = False) -> list[tuple[str, str]]:
+        """One native watcher pass; returns only what it newly queued."""
+        queue = Path(config["paths"]["event_queue"])
+        before = len(queue.read_text(encoding="utf-8").splitlines()) if queue.exists() else 0
+        with mock.patch.object(self.watch_events, "save_runtime_state"):
+            self.watch_events.run_scan(config, runtime, replay)
+        lines = queue.read_text(encoding="utf-8").splitlines() if queue.exists() else []
+        return [(e["target_display_name"], e["reason"]) for e in map(json.loads, lines[before:])]
+
+    # -- the reported defect ------------------------------------------------
+
+    def test_assign_after_quota_transfer_leaves_one_target_through_sync_scan_and_restart(self) -> None:
+        for handoffs, assignees in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(watch_handoffs=handoffs, watch_assignee_changes=assignees):
+                self.fresh()
+                config = self.scan_config(handoffs=handoffs, assignees=assignees)
+                self.assign(self.FIRST)
+                runtime: dict[str, Any] = {}
+                self.assertEqual(self.scan(config, runtime), [])
+                before = self.quota_transfer(self.FIRST, self.OLD)
+                original = self.pending(before)[0]
+
+                self.assign(self.NEW)
+                queued: list[tuple[str, str]] = []
+                for _round in range(3):
+                    state = self.sync()
+                    task = self.task(state)
+                    self.assertEqual((task["status"], task["owner"], task["reviewer"]), ("todo", self.NEW, self.REVIEWER))
+                    self.assertEqual(self.pending(state), [])
+                    self.assertNotIn("handoff_authorization", task)
+                    queued += self.scan(config, runtime)
+                # A supervisor restart replays with the persisted watcher state,
+                # and a lost one replays from nothing.
+                for restarted in (json.loads(json.dumps(runtime)), {}):
+                    queued += self.scan(config, restarted, replay=True)
+
+                self.assertNotIn(self.OLD, {target for target, _ in queued})
+                self.assertEqual(queued, [(self.NEW, "assignee_changed")] if assignees else [])
+
+                # The source record is closed in place, not rewritten or lost.
+                recorded = [h for h in state["handoffs"] if h["task_id"] == self.TASK_ID]
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual({k: recorded[0][k] for k in original if k != "status"},
+                                 {k: v for k, v in original.items() if k != "status"})
+                self.assertEqual(recorded[0]["status"], "done")
+                self.assertEqual(recorded[0]["superseded_by_assignment"],
+                                 {"role": "owner", "replaced_by": self.NEW, "by": "Orchestrator"})
+                self.assertEqual(task["handoff_authorization_history"], [{
+                    **self.authorization(self.FIRST, self.OLD),
+                    "superseded_at": "2026-12-14T14:00:00Z",
+                    "superseded_by_owner": self.NEW,
+                    "superseded_by": "Orchestrator",
+                }])
+                entry = [e for e in ai_status.load_logs() if e["type"] == "assign"][-1]
+                self.assertEqual(entry["superseded_handoffs"], [
+                    {"from": self.FIRST, "to": self.OLD, "created_at": original["created_at"], "role": "owner"}
+                ])
+
+    def test_reentry_is_idempotent_and_completes_a_transfer_an_older_assign_left_behind(self) -> None:
+        self.transferred()
+        self.edit_state(lambda _state, task: task.update(owner=self.NEW))  # the pre-fix assign's result
+        first = self.assign(self.NEW)
+        self.assertEqual(self.pending(first), [])
+        self.assertNotIn("handoff_authorization", self.task(first))
+        again = self.assign(self.NEW)
+        self.assertEqual(again["handoffs"], first["handoffs"])
+        self.assertEqual(self.task(again)["handoff_authorization_history"],
+                         self.task(first)["handoff_authorization_history"])
+
+    def test_returning_to_the_transferred_owner_does_not_restore_its_old_authorization(self) -> None:
+        self.transferred()
+        self.assign(self.NEW)
+        state = self.assign(self.OLD)
+        self.assertEqual(self.task(state)["owner"], self.OLD)
+        self.assertEqual(self.pending(state), [])
+        self.assertNotIn("handoff_authorization", self.task(state))
+
+    def test_a_later_quota_transfer_still_hands_over_normally(self) -> None:
+        self.transferred()
+        self.assign(self.NEW)
+        state = self.quota_transfer(self.NEW, "Antigravity5")
+        self.assertEqual([(h["from"], h["to"]) for h in self.pending(state)], [(self.NEW, "Antigravity5")])
+        self.assertEqual(self.task(state)["handoff_authorization"], self.authorization(self.NEW, "Antigravity5"))
+        self.assertEqual(len(self.task(state)["handoff_authorization_history"]), 1)
+
+    # -- what the assignment may not consume --------------------------------
+
+    def test_same_owner_assignment_keeps_the_valid_transfer(self) -> None:
+        before = self.transferred()
+        after = self.assign(self.OLD)
+        self.assertEqual(after["handoffs"], before["handoffs"])
+        self.assertEqual(self.task(after)["handoff_authorization"], self.authorization(self.FIRST, self.OLD))
+        self.assertNotIn("handoff_authorization_history", self.task(after))
+
+    def test_assignment_without_a_pending_handoff_creates_none(self) -> None:
+        self.assign(self.OLD)
+        state = self.assign(self.NEW)
+        self.assertEqual(state["handoffs"], [])
+        self.assertNotIn("handoff_authorization_history", self.task(state))
+        self.assertNotIn("superseded_handoffs", ai_status.load_logs()[-1])
+
+    def test_only_the_replaced_roles_handoff_is_closed(self) -> None:
+        cases = {
+            # name: (handoff, new pair, still pending)
+            "other_source_to_old_owner": (self.handoff(self.REVIEWER, self.OLD), (self.NEW, self.REVIEWER), False),
+            "unchanged_reviewer": (self.handoff(self.OLD, self.REVIEWER), (self.NEW, self.REVIEWER), True),
+            "third_party": (self.handoff(self.OLD, "Codex"), (self.NEW, self.REVIEWER), True),
+            "replaced_reviewer": (self.handoff(self.OLD, self.REVIEWER), (self.OLD, "Codex"), False),
+            # Being handed the work and being asked to review it are different
+            # roles: an owner moved to the review seat no longer takes over.
+            "owner_becomes_reviewer": (self.handoff(self.FIRST, self.OLD), (self.NEW, self.OLD), False),
+        }
+        for name, (handoff, pair, stays) in cases.items():
+            with self.subTest(case=name):
+                self.fresh()
+                self.assign(self.OLD)
+                self.edit_state(lambda state, _task, handoff=handoff: state["handoffs"].append(dict(handoff)))
+                state = self.assign(*pair)
+                self.assertEqual(self.pending(state), [handoff] if stays else [])
+
+    def test_a_current_review_handoff_is_not_mistaken_for_a_left_behind_transfer(self) -> None:
+        """Same sender and addressee as an old transfer, but the addressee now reviews."""
+        self.assign(self.OLD)
+        handoff = self.handoff(self.OLD, self.REVIEWER)
+
+        def review(state: dict[str, Any], task: dict[str, Any]) -> None:
+            task.update(status="review", handoff_authorization=self.authorization(self.OLD, self.REVIEWER))
+            state["handoffs"].append(dict(handoff))
+
+        self.edit_state(review)
+        state = self.assign(self.OLD)
+        self.assertEqual(self.pending(state), [handoff])
+
+    def test_a_live_lease_or_pending_approval_keeps_its_holders_handoff(self) -> None:
+        worker = {"task_id": self.TASK_ID, "logical_agent_id": self.OLD.lower(), "provider": self.OLD.lower()}
+        helper = {"claimed_by": self.OLD, "original_owner": self.FIRST, "generation": 1}
+        holders = {
+            "running": ({"r": {**worker, "status": "running", "pid": os.getpid()}}, None),
+            "waiting_approval": ({"r": {**worker, "status": "waiting_approval"}}, None),
+            "suspended_approval": ({"r": {**worker, "status": "suspended_approval"}}, None),
+            "helper_lease": ({}, {**helper, "lease_expires_at": "2099-01-01T00:00:00Z"}),
+        }
+        for name, (workers, lease) in holders.items():
+            with self.subTest(holder=name):
+                self.fresh()
+                before = self.pending(self.transferred())
+                if lease:
+                    self.edit_state(lambda _state, task, lease=lease: task.update(helper_execution_lease=lease))
+                self.write_workers(workers)
+                state = self.assign(self.NEW)
+                self.assertEqual(self.pending(state), before)
+                self.assertEqual(self.task(state)["handoff_authorization"], self.authorization(self.FIRST, self.OLD))
+                self.assertEqual([h["to"] for h in ai_status.load_logs()[-1]["protected_handoffs"]], [self.OLD])
+                # Once the lease is gone the same assignment finishes the job.
+                self.write_workers({})
+                self.edit_state(lambda _state, task: task.pop("helper_execution_lease", None))
+                state = self.assign(self.NEW)
+                self.assertEqual(self.pending(state), [])
+                self.assertNotIn("handoff_authorization", self.task(state))
+
+    def test_unreadable_runtime_state_counts_as_held(self) -> None:
+        task = {"id": self.TASK_ID}
+        self.assertFalse(ai_status.live_handoff_holder(task, self.OLD))  # no runtime ever ran here
+        for content in ("", "{", "[]", '{"workers": []}'):
+            with self.subTest(content=content):
+                ai_status.ORCHESTRATOR_STATE_FILE.write_text(content, encoding="utf-8")
+                self.assertTrue(ai_status.live_handoff_holder(task, self.OLD))
+
+    def test_ended_or_unrelated_runs_do_not_protect_a_replaced_handoff(self) -> None:
+        worker = {"task_id": self.TASK_ID, "logical_agent_id": self.OLD.lower(), "provider": self.OLD.lower()}
+        for name, run in {
+            "dead_pid": {**worker, "status": "running", "pid": 2**22 + 1},
+            "inbox_only": {**worker, "status": "manual_pending"},
+            "superseded": {**worker, "status": "superseded", "pid": os.getpid()},
+            "other_task": {**worker, "task_id": "ODP-OTHER", "status": "running", "pid": os.getpid()},
+            "other_actor": {**worker, "logical_agent_id": "codex2", "status": "running", "pid": os.getpid()},
+        }.items():
+            with self.subTest(run=name):
+                self.fresh()
+                self.transferred()
+                self.write_workers({"r": run})
+                self.assertEqual(self.pending(self.assign(self.NEW)), [])
+
+    def test_unprovable_authorization_is_left_untouched(self) -> None:
+        for record in ("free text", {}, {"transferred_from": self.FIRST}):
+            with self.subTest(record=record):
+                self.fresh()
+                self.assign(self.OLD)
+                self.edit_state(lambda _state, task, record=record: task.update(handoff_authorization=record))
+                task = self.task(self.assign(self.NEW))
+                self.assertEqual(task["handoff_authorization"], record)
+                self.assertNotIn("handoff_authorization_history", task)
+
+    def test_merge_group_recovery_evidence_survives_reassignment(self) -> None:
+        head, group = "1" * 40, "2" * 40
+        cause = self.handoff(
+            self.OLD, self.REVIEWER, reason=ai_status.MERGE_GROUP_FAILURE_HANDOFF_REASON, run_id=7,
+            queue_ref="refs/heads/gh-readonly-queue/dev/pr-123-" + "3" * 40, head_sha=group,
+            pr_number=123, source_head=head,
+        )
+        extra = self.handoff(self.FIRST, self.OLD)
+
+        def recovering(state: dict[str, Any], task: dict[str, Any], *handoffs: dict[str, Any]) -> None:
+            task.update(
+                status="review", pr_number=123,
+                review_submission={"pr_number": 123, "remote_sha": head},
+                merge_route={"head": head, "pr_number": 123, "at": "2026-12-14T12:00:00Z"},
+            )
+            state["handoffs"].extend(dict(h) for h in handoffs)
+
+        for name, handoffs, pair, bound in (
+            ("owner_moves", (cause,), (self.NEW, self.REVIEWER), True),
+            ("reviewer_moves", (cause,), (self.OLD, "Codex"), False),
+            # Closing the second handoff would turn an ambiguous record into
+            # the one licensed recovery.
+            ("ambiguous", (extra, cause), (self.NEW, self.REVIEWER), False),
+        ):
+            with self.subTest(case=name):
+                self.fresh()
+                self.assign(self.OLD)
+                self.edit_state(lambda state, task, handoffs=handoffs: recovering(state, task, *handoffs))
+                state = self.assign(*pair)
+                task = self.task(state)
+                self.assertEqual(self.pending(state), list(handoffs))
+                self.assertEqual(task["merge_route"]["head"], head)
+                self.assertEqual(ai_status.merge_group_recovery_cause(task, state["handoffs"]) is not None, bound)
+
+    def test_review_and_human_approval_records_are_neither_copied_nor_consumed(self) -> None:
+        self.assign(self.OLD)
+        records = {
+            "approved_head": "1" * 40,
+            "last_approved_head": "1" * 40,
+            "last_approved_by": self.REVIEWER,
+            "review_submission": {"pr_number": 123, "remote_sha": "1" * 40, "submitted_by": self.OLD},
+            "human_continuation_approval": {"nonce": "n-1", "status": "pending", "approved_for": self.OLD},
+        }
+
+        def approved(state: dict[str, Any], task: dict[str, Any]) -> None:
+            task.update(status="review_approved", **records)
+            state["handoffs"].append(self.handoff(self.REVIEWER, self.OLD))
+
+        self.edit_state(approved)
+        state = self.assign(self.NEW)
+        task = self.task(state)
+        self.assertEqual({key: task[key] for key in records}, records)
+        self.assertEqual(task["status"], "review_approved")
+        # The finalize handoff is the existing review_approved rule's own.
+        self.assertEqual([(h["from"], h["to"]) for h in self.pending(state)], [(self.REVIEWER, self.NEW)])
+        self.assertEqual(self.pending(self.sync()), self.pending(state))
+
+    def test_refused_assignment_changes_nothing_and_cannot_write_a_takeover_record(self) -> None:
+        self.transferred()
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        refusals: list[tuple[str, str, dict[str, Any] | None]] = [
+            (self.NEW, self.NEW, None),
+            (self.NEW, "not an agent", None),
+            (self.NEW, self.REVIEWER, {"handoff_authorization": self.authorization(self.OLD, self.NEW)}),
+            (self.NEW, self.REVIEWER, {"handoff_authorization": None}),
+            (self.NEW, self.REVIEWER, {"handoff_authorization_history": []}),
+        ]
+        for owner, reviewer, metadata in refusals:
+            with self.subTest(owner=owner, reviewer=reviewer, metadata=metadata), self.assertRaises(SystemExit):
+                self.assign(owner, reviewer, metadata=metadata)
+            self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+            self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
 
 
 class ActivityLogRotationTests(unittest.TestCase):

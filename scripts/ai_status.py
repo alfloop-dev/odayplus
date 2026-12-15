@@ -3895,6 +3895,10 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "last_task_event",
         "note_history",
         "review_reopen_history",
+        # The scheduler's takeover record: only a reassignment that moved the
+        # work may name its successor, and only `assign` itself retires it.
+        "handoff_authorization",
+        "handoff_authorization_history",
     }
 )
 
@@ -7574,6 +7578,126 @@ def validate_assignment_protected_paths(
     metadata[PROTECTED_PATHS_FIELD] = list(proposed)
 
 
+def live_handoff_holder(task: dict[str, Any], agent_name: str) -> bool:
+    """Does `agent_name` still hold a live run, helper lease or pending approval here?
+
+    Runtime state that exists but cannot be read proves nothing about who is
+    running, so it counts as held.
+    """
+    if task_actor_may_execute(
+        {"helper_execution_lease": task.get("helper_execution_lease")}, agent_name
+    ):
+        return True
+    if not ORCHESTRATOR_STATE_FILE.exists():
+        return False
+    runtime = load_json_file(ORCHESTRATOR_STATE_FILE, None)
+    workers = runtime.get("workers", {}) if isinstance(runtime, dict) else None
+    if not isinstance(workers, dict):
+        return True
+    return any(
+        isinstance(worker, dict)
+        and str(worker.get("task_id") or "").strip() == task.get("id")
+        and canonical_agent_name(normalize_worker_actor(worker)) == agent_name
+        and (
+            worker_has_live_runtime(worker)
+            or str(worker.get("status") or "").strip().lower() == "suspended_approval"
+        )
+        for worker in workers.values()
+    )
+
+
+def retire_superseded_assignment_handoffs(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    previous_owner: str,
+    previous_reviewer: str,
+    actor: str,
+    timestamp: str,
+) -> dict[str, Any]:
+    """Close what an assignment replaced; return the audit fields for its log entry.
+
+    `persist_task_reassignment` closes the replaced actor's handoffs in the same
+    write that moves a task; this is that rule for `assign`. A pending handoff is
+    closed only when its addressee provably lost the role it was sent for: this
+    assignment replaced them, or they are the successor of a recorded transfer
+    and hold neither role now (what an earlier `assign` left behind). Any other
+    addressee, a live holder, and the handoffs a merge_group recovery is judged
+    by stay pending. Records are closed in place and the takeover authorization
+    moves to history; nothing is issued to the new actors.
+    """
+    task_id = task["id"]
+    owner = canonical_agent_name(task.get("owner"))
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    if merge_group_route_recovery_hold(
+        {**task, "reviewer": previous_reviewer}, state.get("handoffs")
+    ):
+        return {}
+
+    replaced: dict[str, str] = {}
+    if previous_reviewer and previous_reviewer != reviewer:
+        replaced[previous_reviewer] = "reviewer"
+    if previous_owner and previous_owner != owner:
+        replaced[previous_owner] = "owner"
+
+    authorization = task.get("handoff_authorization")
+    successor = transferred_from = ""
+    if isinstance(authorization, dict):
+        successor = canonical_agent_name(authorization.get("authorized_successor"))
+        transferred_from = canonical_agent_name(authorization.get("transferred_from"))
+
+    audit: dict[str, Any] = {}
+    for handoff in state.get("handoffs", []):
+        if handoff.get("task_id") != task_id or handoff.get("status") == "done":
+            continue
+        target = canonical_agent_name(handoff.get("to"))
+        role = replaced.get(target)
+        if (
+            role is None
+            and target
+            and target == successor
+            and target not in {owner, reviewer}
+            and canonical_agent_name(handoff.get("from")) == transferred_from
+        ):
+            role = "owner"
+        if role is None:
+            continue
+        record = {
+            "from": handoff.get("from"),
+            "to": handoff.get("to"),
+            "created_at": handoff.get("created_at"),
+            "role": role,
+        }
+        if live_handoff_holder(task, target):
+            audit.setdefault("protected_handoffs", []).append(record)
+            continue
+        handoff["status"] = "done"
+        handoff["resolved_at"] = timestamp
+        handoff["superseded_by_assignment"] = {
+            "role": role,
+            "replaced_by": owner if role == "owner" else reviewer,
+            "by": actor,
+        }
+        audit.setdefault("superseded_handoffs", []).append(record)
+
+    if successor and successor != owner and not live_handoff_holder(task, successor):
+        history = task.get("handoff_authorization_history", [])
+        if not isinstance(history, list):
+            raise SystemExit("Invalid handoff_authorization_history; refusing to overwrite transfer evidence")
+        task["handoff_authorization_history"] = [
+            *history,
+            {
+                **authorization,
+                "superseded_at": timestamp,
+                "superseded_by_owner": owner,
+                "superseded_by": actor,
+            },
+        ]
+        task.pop("handoff_authorization")
+        audit["superseded_handoff_authorization"] = successor
+    return audit
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
     from wave_guards import WaveGuardError, check_wave_assign
 
@@ -7700,6 +7824,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             )
 
     timestamp = iso_now()
+    superseded_audit: dict[str, Any] = {}
     if task is None:
         validate_dependency_update(state, task_id, requested_dependencies)
         if archived_task_snapshot(task_id):
@@ -7728,8 +7853,18 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             task["last_update"] = timestamp
             task["next"] = task.get("next") or "Assignment created"
         else:
+            previous_owner = canonical_agent_name(task.get("owner"))
+            previous_reviewer = canonical_agent_name(task.get("reviewer"))
             task["owner"] = owner
             task["reviewer"] = reviewer
+            superseded_audit = retire_superseded_assignment_handoffs(
+                state,
+                task,
+                previous_owner=previous_owner,
+                previous_reviewer=previous_reviewer,
+                actor=actor,
+                timestamp=timestamp,
+            )
             if title:
                 task["title"] = title
             if summary_zh:
@@ -7749,6 +7884,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         "type": "assign",
         "task_id": task_id,
         "message": f"Assigned {task_id} to {owner} with reviewer {reviewer}",
+        **superseded_audit,
     }
     if clearing_optional_pin and previous_optional_pin is not None:
         log_entry.update(
