@@ -1717,7 +1717,6 @@ class DurableLearningHubRepository:
         self._store = store
         self._release_locks: dict[str, RLock] = {}
         self._release_locks_guard = RLock()
-        self.reconcile_backtest_receipt_ids()
 
     @property
     def storage_path(self) -> Path:
@@ -1802,6 +1801,9 @@ class DurableLearningHubRepository:
         # collections: a caller-chosen ID such as "<model>:<version>" must not
         # overwrite, or be read back as, another receipt's latest pointer.
         with self.release_recovery_guard(receipt.model_name):
+            # Convert first: this write may replace the only surviving copy of
+            # a pre-split receipt.
+            self.reconcile_backtest_receipt_ids()
             self._store.put(
                 self._BACKTEST_RECEIPTS,
                 f"{receipt.model_name}:{receipt.model_version}",
@@ -1830,17 +1832,22 @@ class DurableLearningHubRepository:
         return None
 
     def get_backtest_receipt_by_id(self, receipt_id: str) -> BacktestReceipt | None:
+        self.reconcile_backtest_receipt_ids()
         return self._store.get(self._BACKTEST_RECEIPTS_BY_ID, receipt_id)
 
     def list_backtest_receipts(
         self, model_name: str | None = None
     ) -> list[BacktestReceipt]:
+        self.reconcile_backtest_receipt_ids()
         if model_name is None:
             return self._store.list_all(self._BACKTEST_RECEIPTS_BY_ID)
         return self._store.list_by_group(self._BACKTEST_RECEIPTS_BY_ID, model_name)
 
     def reconcile_backtest_receipt_ids(self) -> dict[str, Any]:
         """Move pre-split receipt-ID rows into the receipt-ID collection once.
+
+        Runs on the first receipt-ID access, not at construction: opening a
+        repository must not write to the store or require a migrated schema.
 
         Before the split, ``save_backtest_receipt`` wrote both the
         ``<model>:<version>`` latest pointer and the receipt-ID row into one
@@ -1856,6 +1863,9 @@ class DurableLearningHubRepository:
           entries already in the ID collection with different evidence are not
           copied or overwritten. Originals stay where they are and are listed
           in the report.
+        * A receipt whose every row was overwritten cannot be recovered or even
+          named here. Its registration audit event still identifies it, and
+          ``LearningHubService.register_backtest_receipt`` refuses its replay.
 
         The marker document is written in the same transaction, so the copy is
         all-or-nothing and a rerun returns the recorded report. Inserts use
@@ -1882,7 +1892,13 @@ class DurableLearningHubRepository:
             )
             if existing_report is not None:
                 return existing_report
-            legacy_items = self._store.list_items(self._BACKTEST_RECEIPTS)
+            # Only a store that holds rows has to support listing their keys;
+            # tenant-scoped stores do not.
+            legacy_items = (
+                self._store.list_items(self._BACKTEST_RECEIPTS)
+                if self._store.list_all(self._BACKTEST_RECEIPTS, limit=1)
+                else []
+            )
             id_rows: dict[str, BacktestReceipt] = {}
             pointer_copies: dict[str, list[tuple[str, BacktestReceipt]]] = {}
             unattributed: list[str] = []
@@ -2170,6 +2186,23 @@ class DurableLearningHubRepository:
                     # any read so check-then-write cannot interleave.
                     engine.execute("BEGIN IMMEDIATE")
                 yield
+
+    @contextmanager
+    def backtest_receipt_guard(self, model_name: str, receipt_id: str) -> Iterator[None]:
+        """Hold the model writer key, then the receipt ID shared by all models.
+
+        Receipt IDs are global, so the model key alone lets two models pass the
+        same lookup and overwrite each other. SQLite already holds the database
+        write lock here; PostgreSQL needs a key for the ID itself.
+        """
+        engine = self._store.engine
+        with self.release_recovery_guard(model_name):
+            if getattr(engine, "dialect", None) == "postgresql":
+                engine.query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
+                    (f"{self._BACKTEST_RECEIPTS_BY_ID}:{receipt_id}",),
+                )
+            yield
 
     def _guard_release_revision(
         self,

@@ -181,6 +181,11 @@ class LearningHubRepository(Protocol):
         self,
         model_name: str,
     ) -> AbstractContextManager[None]: ...
+    def backtest_receipt_guard(
+        self,
+        model_name: str,
+        receipt_id: str,
+    ) -> AbstractContextManager[None]: ...
     def save_monitoring_evaluation(
         self, evaluation: MonitoringEvaluation
     ) -> MonitoringEvaluation: ...
@@ -233,6 +238,7 @@ class InMemoryLearningHubRepository:
     _release_revisions: dict[str, int] = field(default_factory=dict, repr=False)
     _release_locks: dict[str, RLock] = field(default_factory=dict, repr=False)
     _release_locks_guard: RLock = field(default_factory=RLock, repr=False)
+    _backtest_receipt_lock: RLock = field(default_factory=RLock, repr=False)
 
     def save_dataset_snapshot(self, snapshot: DatasetSnapshot) -> DatasetSnapshot:
         self._datasets[snapshot.dataset_snapshot_id] = snapshot
@@ -296,11 +302,12 @@ class InMemoryLearningHubRepository:
     def list_backtest_receipts(
         self, model_name: str | None = None
     ) -> list[BacktestReceipt]:
-        if model_name is not None:
-            return [
-                r for r in self._backtest_receipts.values() if r.model_name == model_name
-            ]
-        return list(self._backtest_receipts.values())
+        # Registered history by ID, like the durable repository, not only the
+        # latest receipt of each version.
+        receipts = list(self._backtest_receipts_by_id.values())
+        if model_name is None:
+            return receipts
+        return [r for r in receipts if r.model_name == model_name]
 
     def set_alias(self, model_name: str, alias: ModelAlias, version: str) -> ModelVersion:
         model_version = self.get_model_version(model_name, version)
@@ -412,6 +419,12 @@ class InMemoryLearningHubRepository:
         with self._release_locks_guard:
             lock = self._release_locks.setdefault(model_name, RLock())
         with lock:
+            yield
+
+    @contextmanager
+    def backtest_receipt_guard(self, model_name: str, receipt_id: str) -> Iterator[None]:
+        """Hold the model writer key, then the receipt-ID index shared by all models."""
+        with self.release_recovery_guard(model_name), self._backtest_receipt_lock:
             yield
 
     def save_monitoring_evaluation(self, evaluation: MonitoringEvaluation) -> MonitoringEvaluation:

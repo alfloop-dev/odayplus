@@ -42,6 +42,7 @@ from shared.infrastructure.persistence import (
     SqliteDocumentStore,
     SqliteEngine,
 )
+from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
 from shared.infrastructure.persistence.postgresql import PostgresEngine
 from tests.integration._learninghub_fixtures import (
     DEFAULT_MODEL_NAME,
@@ -2827,7 +2828,7 @@ def test_legacy_reconciliation_rolls_back_as_one_unit(tmp_path, monkeypatch):
 
         monkeypatch.setattr(store, "put", fail_marker)
         with pytest.raises(RuntimeError, match="marker write interrupted"):
-            DurableLearningHubRepository(store)
+            DurableLearningHubRepository(store).get_backtest_receipt_by_id("legacy-a")
         assert store.list_items(_RECEIPTS_BY_ID) == []
         assert store.get(_MIGRATIONS, DurableLearningHubRepository._BACKTEST_RECEIPT_ID_MIGRATION) is None
 
@@ -3023,3 +3024,302 @@ def test_same_id_replay_keeps_nan_idempotent_and_rejects_other_non_finite_eviden
     finally:
         if engine is not None:
             engine.close()
+
+
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
+def test_overwritten_legacy_pass_cannot_be_registered_again_as_a_new_backtest(
+    tmp_path, entry, release_type
+):
+    engine, _, service, repo = _setup_backend_service(tmp_path, True)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        inputs = dict(
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+        )
+        passing = dict(entry="evaluate_backtest", horizon_metrics={4: {"mae": 0.1}})
+        # P's ID equals its own latest-pointer key, so Q overwrote its only row.
+        p = _submit_backtest_via_entry(
+            service, **inputs, **passing, receipt_id=f"{name}:{version}"
+        )
+        q = _submit_backtest_via_entry(service, **inputs, **passing, receipt_id="next-pass")
+        assert p.passed and q.passed
+        _strip_to_legacy_layout(engine)
+        _legacy_save(SqliteDocumentStore(engine), q)
+    finally:
+        engine.close()
+
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, True)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        assert repo.get_backtest_receipt_by_id(p.receipt_id) is None
+        assert repo.get_backtest_receipt_by_id(q.receipt_id) == q
+        (registered,) = audit_log.list_events(correlation_id=p.receipt_id)
+        assert registered.event_id == p.audit_event_id
+        failed = _submit_backtest_via_entry(
+            service,
+            **inputs,
+            entry=entry,
+            receipt_id="failed-1",
+            horizon_metrics={4: {"mae": math.nan}},
+        )
+        assert failed.status is ValidationStatus.FAILED
+
+        for replay in (p, replace(p, audit_event_id=None), replace(p, code_version="other")):
+            with pytest.raises(LearningHubConflictError, match="already registered"):
+                service.register_backtest_receipt(replay)
+        with pytest.raises(LearningHubConflictError, match="already registered"):
+            _submit_backtest_via_entry(service, **inputs, **passing, receipt_id=p.receipt_id)
+
+        assert audit_log.list_events(correlation_id=p.receipt_id) == [registered]
+        assert repo.get_backtest_receipt_by_id(p.receipt_id) is None
+        latest = repo.get_backtest_receipt(name, version)
+        assert latest.receipt_id == failed.receipt_id and not latest.passed
+        release = _release_kwargs(name, version, release_type, "approval-overwritten")
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            _request_release(service, **release)
+
+        # A real new backtest still restores admission, including a first use of
+        # an ID shaped like another version's latest pointer.
+        fresh = _submit_backtest_via_entry(
+            service, **inputs, **passing, receipt_id=f"{name}:9.9.9"
+        )
+        decision = _request_release(service, **release)
+        assert decision.backtest_receipt_id == fresh.receipt_id
+        assert repo.get_backtest_receipt_by_id(decision.backtest_receipt_id) == fresh
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_receipt_claiming_unmatched_audit_identity_is_not_a_new_backtest(tmp_path, durable):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        candidate = prepare_candidate(service, "1.1.0")
+        name, version = candidate.model_name, candidate.version
+        current = repo.get_backtest_receipt(name, version)
+        events = len(audit_log.list_events())
+        # Neither the store nor the audit trail knows the ID, yet the receipt
+        # carries an audit identity that only a past registration can assign.
+        with pytest.raises(LearningHubConflictError, match="already registered"):
+            service.register_backtest_receipt(replace(current, receipt_id="renamed-history"))
+        assert len(audit_log.list_events()) == events
+        assert repo.get_backtest_receipt_by_id("renamed-history") is None
+        assert repo.get_backtest_receipt(name, version) == current
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+_POSTGRES_BACKEND = pytest.param(
+    "postgresql",
+    marks=pytest.mark.skipif(
+        not os.environ.get("INTAKE_TEST_DATABASE_URL"),
+        reason="INTAKE_TEST_DATABASE_URL is not configured",
+    ),
+)
+
+
+@pytest.mark.parametrize("backend", ["in-memory", "sqlite", _POSTGRES_BACKEND])
+@pytest.mark.parametrize("first", ["failed", "passed"])
+def test_two_models_cannot_interleave_registration_of_one_receipt_id(
+    tmp_path, monkeypatch, backend, first
+):
+    engines = []
+    # Unique per run: a shared test database keeps earlier receipts and audit.
+    suffix = uuid4().hex if backend == "postgresql" else ""
+
+    def connect(shared=None):
+        if backend == "in-memory":
+            repo, audit = shared or (InMemoryLearningHubRepository(), InMemoryAuditLog())
+        else:
+            engine = (
+                SqliteEngine(str(tmp_path / "shared-run.db"))
+                if backend == "sqlite"
+                else PostgresEngine(
+                    os.environ["INTAKE_TEST_DATABASE_URL"],
+                    bootstrap=True,
+                    validate_schema=False,
+                    min_pool_size=1,
+                    max_pool_size=2,
+                )
+            )
+            engines.append(engine)
+            repo = DurableLearningHubRepository(SqliteDocumentStore(engine))
+            audit = DurableAuditLog(engine)
+        return repo, audit, _setup_service(repo, audit_log=audit)[0]
+
+    try:
+        repo_a, audit, service_a = connect()
+        repo_b, _, service_b = connect((repo_a, audit))
+        policy = default_model_performance_drift_policy()
+        shared_id = f"shared-run-1{suffix}"
+
+        def submit(service, model_name, entry, value):
+            return _submit_backtest_via_entry(
+                service,
+                entry=entry,
+                model_name=model_name,
+                model_version=version,
+                dataset_snapshot_id=snapshot_id,
+                code_version="abc",
+                decision_policy=policy,
+                receipt_id=shared_id,
+                horizon_metrics={4: {"mae": value}},
+            )
+
+        snapshot_id = f"snapshot-{suffix or 'shared'}"
+        service_a.register_dataset_snapshot(dataset_rows(), dataset_snapshot_id=snapshot_id)
+        version = f"1.1.0{suffix}"
+        model_a, model_b = DEFAULT_MODEL_NAME, "forecast_b"
+        calls = {
+            "failed": (service_b, model_b, "register_backtest_receipt", math.nan),
+            "passed": (service_a, model_a, "evaluate_backtest", 0.1),
+        }
+        second = "passed" if first == "failed" else "failed"
+        first_repo = repo_b if first == "failed" else repo_a
+
+        looked_up, resume = Event(), Event()
+        lookup = first_repo.get_backtest_receipt_by_id
+
+        def pause_first_lookup(receipt_id):
+            found = lookup(receipt_id)
+            if not looked_up.is_set():
+                looked_up.set()
+                assert resume.wait(10)
+            return found
+
+        monkeypatch.setattr(first_repo, "get_backtest_receipt_by_id", pause_first_lookup)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            winner = pool.submit(submit, *calls[first])
+            try:
+                assert looked_up.wait(10), winner.exception(timeout=0)
+                loser = pool.submit(submit, *calls[second])
+                time.sleep(0.5)
+                # The receipt ID stays reserved from lookup to save.
+                assert not loser.done()
+            finally:
+                resume.set()
+            registered = winner.result(timeout=20)
+            with pytest.raises(LearningHubConflictError, match="different evidence"):
+                loser.result(timeout=20)
+
+        (event,) = audit.list_events(correlation_id=shared_id)
+        assert event.event_id == registered.audit_event_id
+        assert event.outcome == first
+        winner_model, loser_model = calls[first][1], calls[second][1]
+        for repo in (repo_a, repo_b):
+            stored = repo.get_backtest_receipt_by_id(shared_id)
+            assert (stored.model_name, stored.model_version) == (winner_model, version)
+            assert stored.passed is (first == "passed")
+            assert repo.get_backtest_receipt(winner_model, version).receipt_id == shared_id
+            assert repo.get_backtest_receipt(loser_model, version) is None
+        # The same evidence replays without another audit event.
+        assert service_b.register_backtest_receipt(registered).audit_event_id == event.event_id
+        assert len(audit.list_events(correlation_id=shared_id)) == 1
+    finally:
+        for engine in engines:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
+def test_release_requires_latest_receipt_to_read_back_by_its_own_id(
+    tmp_path, durable, release_type
+):
+    engine, _, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        mine = repo.get_backtest_receipt(name, version)
+        # Earlier code let another model overwrite the shared receipt ID.
+        other = replace(mine, model_name="forecast_b", status=ValidationStatus.FAILED)
+        repo.save_backtest_receipt(other)
+        assert repo.get_backtest_receipt(name, version) == mine
+        release = _release_kwargs(name, version, release_type, "approval-shared-id")
+        with pytest.raises(LearningHubError, match="does not read back as the same evidence"):
+            _request_release(service, **release)
+        assert repo.get_backtest_receipt(name, version) == mine
+        assert repo.get_backtest_receipt_by_id(mine.receipt_id) == other
+
+        fresh = _submit_backtest_via_entry(
+            service,
+            entry="evaluate_backtest",
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            receipt_id="fresh-after-collision",
+            horizon_metrics={4: {"mae": 0.0}},
+        )
+        decision = _request_release(service, **release)
+        assert decision.backtest_receipt_id == fresh.receipt_id
+        read_back = repo.get_backtest_receipt_by_id(decision.backtest_receipt_id)
+        assert (read_back.model_name, read_back.model_version) == (name, version)
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_receipt_history_lists_the_same_on_both_backends(tmp_path, durable):
+    engine, _, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        for receipt_id, version in (("one", "1.0.0"), ("two", "1.0.0"), ("three", "1.1.0")):
+            service.register_backtest_receipt(_legacy_receipt(receipt_id, version))
+        assert [r.receipt_id for r in repo.list_backtest_receipts(DEFAULT_MODEL_NAME)] == [
+            "one",
+            "two",
+            "three",
+        ]
+        assert len(repo.list_backtest_receipts()) == 3
+        assert repo.list_backtest_receipts("other-model") == []
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def test_constructing_the_repository_writes_nothing_until_receipts_are_used(tmp_path):
+    engine = SqliteEngine(str(tmp_path / "lazy.db"))
+    try:
+        store = SqliteDocumentStore(engine)
+        repo = DurableLearningHubRepository(store)
+        assert repo.get_backtest_receipt(DEFAULT_MODEL_NAME, "1.0.0") is None
+        assert engine.query("SELECT doc_id FROM durable_documents") == []
+
+        # A tenant-scoped store has no key listing; an empty partition needs none.
+        tenant_repo = DurableLearningHubRepository(TenantScopedDocumentStore(store, "tenant-a"))
+        receipt = _legacy_receipt("tenant-receipt", "1.0.0")
+        tenant_repo.save_backtest_receipt(receipt)
+        assert tenant_repo.get_backtest_receipt_by_id("tenant-receipt") == receipt
+        assert repo.get_backtest_receipt_by_id("tenant-receipt") is None
+
+        # Writing a latest pointer first converts the legacy row it replaces.
+        legacy_db = SqliteEngine(str(tmp_path / "lazy-legacy.db"))
+        try:
+            legacy_store = SqliteDocumentStore(legacy_db)
+            only_pointer = _legacy_receipt("pointer-only", "1.0.0")
+            legacy_store.put(
+                _LEGACY_RECEIPTS,
+                f"{DEFAULT_MODEL_NAME}:1.0.0",
+                only_pointer,
+                group_key=DEFAULT_MODEL_NAME,
+            )
+            legacy_repo = DurableLearningHubRepository(legacy_store)
+            legacy_repo.save_backtest_receipt(_legacy_receipt("newer", "1.0.0"))
+            assert legacy_repo.get_backtest_receipt_by_id("pointer-only") == only_pointer
+            assert legacy_repo.get_backtest_receipt(DEFAULT_MODEL_NAME, "1.0.0").receipt_id == "newer"
+        finally:
+            legacy_db.close()
+    finally:
+        engine.close()

@@ -111,6 +111,8 @@ DEFAULT_RELEASE_LEASE_SECONDS = 300.0
 # contract enforced by ``product_ops/modeling/contracts.require_approval_document``.
 _GOVERNANCE_APPROVAL_ROLES = frozenset({"model-review-board", "model-risk-owner"})
 
+_BACKTEST_RECEIPT_EVENT_TYPE = "learninghub.backtest_receipt.v1"
+
 
 class ReleaseType(StrEnum):
     SHADOW = "SHADOW"
@@ -477,7 +479,8 @@ class LearningHubService:
         receipt = replace(receipt)
         # Share the model writer key with release execution, including audit:
         # a completed registration must never slip between the gate and aliases.
-        with self.repository.release_recovery_guard(receipt.model_name):
+        # Receipt IDs are global, so the ID is reserved across models as well.
+        with self.repository.backtest_receipt_guard(receipt.model_name, receipt.receipt_id):
             existing = self.repository.get_backtest_receipt_by_id(receipt.receipt_id)
             if existing is not None:
                 # Replaying a historical receipt must not move the latest pointer
@@ -491,9 +494,22 @@ class LearningHubService:
                         f"backtest receipt {receipt.receipt_id!r} already registered with different evidence"
                     )
                 return replace(existing)
+            # Earlier storage could overwrite a registered receipt's only row.
+            # Registration alone assigns an audit identity, so a receipt that
+            # carries one, or whose ID has a registration event, is history and
+            # not a new backtest. Its stored evidence is gone, so refuse it
+            # instead of making it the latest evidence again.
+            if receipt.audit_event_id is not None or any(
+                event.event_type == _BACKTEST_RECEIPT_EVENT_TYPE
+                for event in self.audit_log.list_events(correlation_id=receipt.receipt_id)
+            ):
+                raise LearningHubConflictError(
+                    f"backtest receipt {receipt.receipt_id!r} was already registered but its "
+                    "stored evidence is unavailable; run a new backtest with a new receipt ID"
+                )
             audit_event = self.audit_log.record(
                 AuditEvent(
-                    event_type="learninghub.backtest_receipt.v1",
+                    event_type=_BACKTEST_RECEIPT_EVENT_TYPE,
                     actor=receipt.requested_by,
                     action="register_backtest_receipt",
                     resource=f"model/{receipt.model_name}:{receipt.model_version}",
@@ -2343,6 +2359,15 @@ class LearningHubService:
             raise LearningHubError(
                 f"release target {model_version.model_name}:{model_version.version} "
                 f"backtest gate failed ({'; '.join(failed_msgs)})"
+            )
+        # The decision records only the receipt ID. Earlier code let another
+        # model or version overwrite that ID, so refuse evidence that the ID
+        # no longer resolves to.
+        registered = self.repository.get_backtest_receipt_by_id(receipt.receipt_id)
+        if registered is None or not backtest_receipts_match(receipt, registered):
+            raise LearningHubError(
+                f"backtest receipt {receipt.receipt_id!r} does not read back as the same "
+                f"evidence for {model_version.model_name}:{model_version.version}"
             )
         if receipt.model_name != model_version.model_name:
             raise LearningHubError(
