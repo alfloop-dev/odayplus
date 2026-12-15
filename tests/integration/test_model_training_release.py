@@ -20,6 +20,7 @@ from models.shared_ml import (
     ValidationStatus,
     compute_content_digest,
 )
+from models.shared_ml.oss_estimators import train_oss_estimator
 from modules.learninghub import (
     InMemoryLearningHubRepository,
     LearningHubConflictError,
@@ -1530,6 +1531,7 @@ def test_temporal_validation_rejects_empty_or_leaked_partitions_and_records_excl
     assert [seg["segment_value"] for seg in report.segments] == ["store-1"]
     assert report.excluded_segments == (
         {
+            "tenant_id": "tenant-1",
             "segment_name": "store_id",
             "segment_value": "store-2",
             "record_count": len(store2_holdout),
@@ -3399,6 +3401,9 @@ def test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons(
             }
         },
     )
+    # Injected scores exercise the counting only. The production loader does not
+    # select this column; see
+    # test_production_loader_does_not_supply_sample_quality_to_the_receipt.
     rows = _raw_forecast_rows(200)
     for row in rows[:50]:
         row["data_quality_score"] = 0.9
@@ -3431,14 +3436,13 @@ def test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons(
         assert dict(receipt.baseline_metrics) == dict(pipeline.baseline_metrics)
         assert evidence["metrics_basis"] == "grouped_out_of_fold_backtest"
         assert evidence["model_artifact_sha256"] == result.model_artifact_sha256
-        # Sample quality is the source's own measurement, counted honestly.
         assert evidence["sample_quality"] == {
             "source_field": "data_quality_score",
             "row_count": 200,
             "measured_row_count": 50,
             "unmeasured_row_count": 150,
             "minimum_measured_score": 0.9,
-            "unavailable_reason": "data_quality_score_not_supplied_by_source",
+            "unavailable_reason": "data_quality_score_missing_on_some_rows",
         }
 
         temporal = evidence["temporal_validation"]
@@ -3458,7 +3462,9 @@ def test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons(
         assert receipt.horizon_metrics["4"]["baseline_mae"] == pytest.approx(
             report.horizons[0]["baseline_metrics"]["mae"]
         )
-        assert "baseline_p80_coverage" not in receipt.horizon_metrics["4"]
+        assert receipt.horizon_metrics["4"]["baseline_p80_coverage"] == pytest.approx(
+            report.horizons[0]["baseline_metrics"]["p80_coverage"]
+        )
 
         bucket, key = receipt.report_artifact_uri.removeprefix("gs://").split("/", 1)
         stored_report = transport.download(bucket=bucket, key=key)
@@ -3514,6 +3520,15 @@ def _leaky_forecast_rows() -> list[dict[str, Any]]:
             id="missing-interval",
         ),
         pytest.param(
+            # Every absolute gate passes; only the baseline interval is missing.
+            _raw_forecast_rows(200),
+            {},
+            "temporal holdout vs temporal_training_mean: backtest metric p80_coverage "
+            "missing required baseline metric for degradation comparison",
+            True,
+            id="missing-baseline-interval",
+        ),
+        pytest.param(
             [{**row, "daily_net_revenue": 0.0} for row in _raw_forecast_rows(200)],
             {},
             "temporal normalized_mae is unavailable due to zero actual denominator",
@@ -3534,13 +3549,22 @@ def _leaky_forecast_rows() -> list[dict[str, Any]]:
             False,
             id="insufficient-samples",
         ),
+        pytest.param(
+            # One store expands to 135 rows, above the 90-row minimum, and then
+            # fails inside the real grouped trainer.
+            _raw_forecast_rows(200)[::2],
+            None,
+            "OSSEstimatorError: grouped backtest requires at least two distinct groups",
+            False,
+            id="single-backtest-group",
+        ),
     ],
 )
 def test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted(
     tmp_path: Path,
     durable: bool,
     rows: list[dict[str, Any]],
-    estimator: dict[str, Any],
+    estimator: dict[str, Any] | None,
     reason: str,
     scored: bool,
 ) -> None:
@@ -3571,7 +3595,9 @@ def test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted(
             artifact_store=GcsArtifactStore("gs://oday-model-artifacts/production", transport),
             git_sha="abc1234",
             actor="ml-training-operator",
-            regression_trainer=_estimator_trainer(**estimator),
+            regression_trainer=(
+                train_oss_estimator if estimator is None else _estimator_trainer(**estimator)
+            ),
             decision_policy=policy,
         )
         with pytest.raises(ModelReadyDataError) as rejected:
@@ -3629,6 +3655,362 @@ def test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted(
     finally:
         if engine is not None:
             engine.close()
+
+
+def _stationary_forecast_rows(days: int = 100) -> list[dict[str, Any]]:
+    """Four stores with a stable level and a five-day cycle the approved policy accepts."""
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    template = _raw_forecast_rows(1)[0]
+
+    def revenue(store: int, day: int) -> float:
+        return 1000.0 + 10.0 * store + 40.0 * ((day * 7 + store * 3) % 5 - 2)
+
+    rows = []
+    for day in range(days):
+        observed = start + timedelta(days=day)
+        for store in range(4):
+            history = [revenue(store, day - lag) for lag in range(1, 29)]
+            rows.append(
+                {
+                    **template,
+                    "entity_id": f"store-{store}",
+                    "store_id": f"store-{store}",
+                    "feature_snapshot_time": observed,
+                    "prediction_origin_time": observed + timedelta(microseconds=1),
+                    "label_maturity_time": observed + timedelta(days=1),
+                    "source_snapshot_ids": [f"snapshot-{store}-{day:04d}"],
+                    "date": observed.date(),
+                    "daily_net_revenue": revenue(store, day),
+                    "revenue_lag_1": history[0],
+                    "revenue_lag_7": history[6],
+                    "rolling_mean_7": sum(history[:7]) / 7,
+                    "rolling_mean_28": sum(history) / 28,
+                }
+            )
+    return rows
+
+
+def _policy_application(
+    service: LearningHubService, loaded: LoadedModelReadyRows, **options: Any
+) -> BoundedModelTrainingRelease:
+    return BoundedModelTrainingRelease(
+        source=SimpleNamespace(load=lambda _s, _b: loaded),
+        service=service,
+        artifact_store=GcsArtifactStore(
+            "gs://oday-model-artifacts/production", FakeGcsTransport()
+        ),
+        git_sha="abc1234",
+        actor="ml-training-operator",
+        decision_policy=default_model_performance_drift_policy(),
+        **options,
+    )
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_approved_policy_needs_the_baseline_interval_and_keeps_both_snapshots(
+    tmp_path: Path, durable: bool
+) -> None:
+    """Unmodified spec, approved policy and the real trainer on one data set."""
+    pytest.importorskip("lightgbm")
+    spec = MODEL_SPECS["forecastops"]
+    policy = default_model_performance_drift_policy()
+    loaded = _loaded(_stationary_forecast_rows())
+    engine, service = _release_backend(tmp_path, durable)
+    repository = service.repository
+    try:
+        accepted = _policy_application(service, loaded).train(
+            spec=spec, version="3.0.0", bounds=loaded.bounds
+        )
+        passed = repository.get_backtest_receipt(spec.model_name, "3.0.0")
+        assert passed.passed
+        p80_gate = next(gate for gate in passed.thresholds if gate.metric_name == "p80_coverage")
+        assert p80_gate.max_degradation == 0.05
+        assert passed.decision_policy_version_id == policy.policy_version_id
+        temporal = passed.calibration_summary["temporal_validation"]
+        assert temporal["failed_rules"] == []
+        assert temporal["baseline_metrics"]["p80_coverage"] is not None
+        assert temporal["comparison"]["interval_coverage_comparable"] is True
+        assert temporal["comparison"]["p80_coverage_delta"] >= -0.05
+        assert all(
+            segment["comparison"]["interval_coverage_comparable"] is True
+            for segment in temporal["segments"]
+        )
+
+        # Same rows, same fitted estimator; only the trainer's backtest is gone.
+        def without_backtest(**kwargs: Any) -> Any:
+            trained = train_oss_estimator(**kwargs)
+            return SimpleNamespace(
+                estimator=trained.estimator, resolved_algorithm=trained.resolved_algorithm
+            )
+
+        with pytest.raises(ModelReadyDataError, match="missing required baseline metric"):
+            _policy_application(service, loaded, regression_trainer=without_backtest).train(
+                spec=spec, version="3.0.1", bounds=loaded.bounds
+            )
+        missing = repository.get_backtest_receipt(spec.model_name, "3.0.1")
+        assert missing.status is ValidationStatus.FAILED
+        assert [failure.message for failure in missing.failed_rules] == [
+            "temporal holdout vs temporal_training_mean: backtest metric p80_coverage missing "
+            "required baseline metric for degradation comparison"
+        ]
+        # Identical content is the same data set, so both versions share its id.
+        assert missing.dataset_snapshot_id == accepted.dataset_snapshot_id
+
+        # A broken reload of the same sources and timestamps is another data set.
+        zeroed = _loaded(
+            [{**row, "daily_net_revenue": 0.0} for row in _stationary_forecast_rows()]
+        )
+        with pytest.raises(ModelReadyDataError, match="zero actual denominator"):
+            _policy_application(service, zeroed).train(
+                spec=spec, version="3.0.2", bounds=zeroed.bounds
+            )
+        rejected = repository.get_backtest_receipt(spec.model_name, "3.0.2")
+        assert rejected.dataset_snapshot_id != accepted.dataset_snapshot_id
+
+        for snapshot_id, rows in (
+            (accepted.dataset_snapshot_id, loaded),
+            (rejected.dataset_snapshot_id, zeroed),
+        ):
+            stored = repository.get_dataset_snapshot(snapshot_id)
+            expected = prepare_model_rows(spec, rows)
+            assert [(r.entity_id, dict(r.labels), dict(r.features)) for r in stored.records] == [
+                (r.mapping["entity_id"], r.mapping["labels"], r.mapping["features"])
+                for r in expected
+            ]
+        original, broken = (
+            repository.get_dataset_snapshot(receipt.dataset_snapshot_id)
+            for receipt in (passed, rejected)
+        )
+        assert original.source_snapshot_ids == broken.source_snapshot_ids
+        assert original.time_range == broken.time_range
+
+        assert repository.get_backtest_receipt(spec.model_name, "3.0.0").passed
+        assert all(
+            repository.get_alias(spec.model_name, alias) is None for alias in ModelAlias
+        )
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def test_same_store_id_in_two_tenants_is_never_pooled_into_one_cohort() -> None:
+    spec = MODEL_SPECS["forecastops"]
+    rows = _raw_forecast_rows(200)
+    for row in rows:
+        if row["store_id"] == "store-2":
+            row["tenant_id"], row["store_id"] = "tenant-2", "store-1"
+    loaded = _loaded(rows)
+    prepared = prepare_model_rows(spec, loaded)
+    training, holdout = _temporal_split(prepared, holdout_fraction=spec.holdout_fraction)
+
+    def tenant_w4(tenant: str) -> list[Any]:
+        return [
+            row
+            for row in holdout
+            if row.mapping["features"]["tenant_id"] == tenant
+            and row.mapping["features"]["horizon_weeks"] == 4
+        ]
+
+    # Four w4 rows per tenant: eight together would clear the seven-row minimum.
+    assert spec.minimum_segment_rows == 7
+    report = _validate_regression_temporally(
+        spec,
+        training,
+        (*tenant_w4("tenant-1")[:4], *tenant_w4("tenant-2")[:4]),
+        trainer=_estimator_trainer(),
+    )
+    assert not report.passed
+    assert report.segments == ()
+    assert "no store_id segment has at least 7 temporal holdout rows" in report.failed_rules
+    assert [
+        (entry["tenant_id"], entry["segment_value"], entry["record_count"], entry["reason"])
+        for entry in report.excluded_segments
+    ] == [
+        ("tenant-1", "store-1", 4, "insufficient_segment_rows"),
+        ("tenant-2", "store-1", 4, "insufficient_segment_rows"),
+    ]
+    assert [
+        (
+            entry["tenant_id"],
+            entry["record_count"],
+            entry["training_record_count"],
+            entry["reason"],
+        )
+        for entry in report.horizons[0]["cohorts"]
+    ] == [
+        (
+            tenant,
+            4,
+            sum(
+                row.mapping["features"]["tenant_id"] == tenant
+                and row.mapping["features"]["horizon_weeks"] == 4
+                for row in training
+            ),
+            "insufficient_holdout_rows",
+        )
+        for tenant in ("tenant-1", "tenant-2")
+    ]
+
+    # With enough rows each tenant is scored on its own, and a failure names it.
+    def zero_tenant_2(row: Any) -> Any:
+        if row.mapping["features"]["tenant_id"] != "tenant-2":
+            return row
+        return replace(row, mapping={**row.mapping, "labels": {spec.label_name: 0.0}})
+
+    scored = _validate_regression_temporally(
+        spec, training, tuple(map(zero_tenant_2, holdout)), trainer=_estimator_trainer()
+    )
+    assert [entry["tenant_id"] for entry in scored.segments] == ["tenant-1", "tenant-2"]
+    assert [rule for rule in scored.failed_rules if "store_id=store-1" in rule] == [
+        "tenant_id=tenant-2 store_id=store-1 normalized_mae is unavailable "
+        "due to zero actual denominator"
+    ]
+
+    # The receipt names the tenant of every cohort it could not compare.
+    minimum = len(tenant_w4("tenant-1")) + 1
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    with pytest.raises(ModelReadyDataError, match="no store_id segment has at least"):
+        _policy_application(
+            service, loaded, regression_trainer=_estimator_trainer()
+        ).train(
+            spec=replace(spec, minimum_segment_rows=minimum),
+            version="3.0.0",
+            bounds=loaded.bounds,
+        )
+    evidence = service.repository.get_backtest_receipt(
+        spec.model_name, "3.0.0"
+    ).calibration_summary["temporal_validation"]
+    for cohorts in (
+        evidence["excluded_segments"],
+        evidence["horizons"][0]["non_comparable_cohorts"],
+    ):
+        assert [(entry["tenant_id"], entry["segment_value"]) for entry in cohorts] == [
+            ("tenant-1", "store-1"),
+            ("tenant-2", "store-1"),
+        ]
+
+
+def test_full_dataset_training_failure_replaces_the_passing_receipt() -> None:
+    """The temporal fit succeeds; the pipeline's fit on every row does not."""
+    pytest.importorskip("lightgbm")
+    spec = MODEL_SPECS["forecastops"]
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    prepare_candidate(
+        service, "1.1.0", decision_policy=default_model_performance_drift_policy()
+    )
+    assert service.repository.get_backtest_receipt(spec.model_name, "1.1.0").passed
+    loaded = _loaded(
+        [row for row in _stationary_forecast_rows() if row["store_id"] == "store-0"]
+    )
+
+    def ungrouped_trainer(**kwargs: Any) -> Any:
+        return train_oss_estimator(**{**kwargs, "backtest_groups": None})
+
+    with pytest.raises(ModelReadyDataError, match="full-dataset training failed"):
+        _policy_application(service, loaded, regression_trainer=ungrouped_trainer).train(
+            spec=spec, version="1.1.0", bounds=loaded.bounds
+        )
+    receipt = service.repository.get_backtest_receipt(spec.model_name, "1.1.0")
+    assert receipt.status is ValidationStatus.FAILED
+    assert [failure.rule_name for failure in receipt.failed_rules] == [
+        "backtest:full_dataset_training"
+    ]
+    assert "at least two distinct groups" in receipt.failed_rules[0].message
+    assert receipt.calibration_summary["temporal_validation"]["passed"] is True
+
+
+@pytest.mark.parametrize(
+    ("failing_fit", "rule_name", "reason"),
+    [
+        (1, "backtest:temporal_validation", "temporal validation could not be evaluated"),
+        (2, "backtest:full_dataset_training", "full-dataset training failed"),
+    ],
+    ids=["temporal-fit", "full-dataset-fit"],
+)
+def test_survival_fit_failure_leaves_a_failed_receipt(
+    monkeypatch: pytest.MonkeyPatch, failing_fit: int, rule_name: str, reason: str
+) -> None:
+    fits = 0
+
+    class UnstableAdapter:
+        training_metadata: dict[str, Any] = {}
+
+        def __init__(self, **_kwargs: Any) -> None:
+            self.mean = 0.0
+
+        def fit(self, records: Any) -> Any:
+            nonlocal fits
+            fits += 1
+            if fits == failing_fit:
+                raise RuntimeError("partial likelihood did not converge")
+            self.mean = sum(record.duration_days for record in records) / len(records)
+            return self
+
+        def predict(self, _features: dict[str, float]) -> Any:
+            return SimpleNamespace(expected_days=self.mean)
+
+    monkeypatch.setattr(
+        "product_ops.modeling.release.LifelinesLiquiditySurvivalAdapter", UnstableAdapter
+    )
+    spec = MODEL_SPECS["avm-liquidity"]
+    loaded = replace(
+        _loaded(_raw_liquidity_rows()), relation=spec.relation, query_sha256="b" * 64
+    )
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    with pytest.raises(ModelReadyDataError, match=reason):
+        _policy_application(service, loaded).train(
+            spec=spec, version="1.0.0", bounds=loaded.bounds
+        )
+    receipt = service.repository.get_backtest_receipt(spec.model_name, "1.0.0")
+    assert receipt.status is ValidationStatus.FAILED
+    assert [failure.rule_name for failure in receipt.failed_rules] == [rule_name]
+    assert "did not converge" in receipt.failed_rules[0].message
+    assert service.repository.get_model_version(spec.model_name, "1.0.0") is None
+
+
+def test_production_loader_does_not_supply_sample_quality_to_the_receipt() -> None:
+    """Pin a known gap: the view measures quality, the bounded loader drops it.
+
+    ``ModelSpec.required_columns`` (models/model_ready/contracts.py) omits
+    ``data_quality_score``. Until it is selected, a 0.4 source score reaches the
+    snapshot as the default 1.0, and the receipt must call it unmeasured.
+    """
+    pytest.importorskip("lightgbm")
+    spec = MODEL_SPECS["forecastops"]
+    view_rows = [{**row, "data_quality_score": 0.4} for row in _stationary_forecast_rows()]
+
+    class ProjectingClient(FakeQueryClient):
+        def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+            rows = super().query(sql, params)
+            if not sql.startswith("SELECT view_name"):
+                return rows
+            selected = sql.removeprefix("SELECT ").split(" FROM ", 1)[0].split(", ")
+            return [{name: row[name] for name in selected} for row in rows]
+
+    client = ProjectingClient(
+        columns=(*spec.required_columns, "data_quality_score"), rows=view_rows
+    )
+    source = PostgresModelReadySource(client)
+    bounds = DataBounds(
+        datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 1, tzinfo=UTC), 1000
+    )
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    application = _policy_application(service, _loaded(view_rows))
+    application.source = source
+    result = application.train(spec=spec, version="3.0.0", bounds=bounds)
+
+    assert "data_quality_score" not in client.load_calls[-1][0]
+    receipt = service.repository.get_backtest_receipt(spec.model_name, "3.0.0")
+    assert receipt.calibration_summary["sample_quality"] == {
+        "source_field": "data_quality_score",
+        "row_count": 400,
+        "measured_row_count": 0,
+        "unmeasured_row_count": 400,
+        "minimum_measured_score": None,
+        "unavailable_reason": "data_quality_score_not_selected_by_model_ready_source",
+    }
+    snapshot = service.repository.get_dataset_snapshot(result.dataset_snapshot_id)
+    assert {record.data_quality_score for record in snapshot.records} == {1.0}
 
 
 def test_promotion_approval_is_version_bound_and_prohibits_self_review() -> None:
