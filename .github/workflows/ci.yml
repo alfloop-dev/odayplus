@@ -1444,6 +1444,13 @@ jobs:
         run: |
           python3 delivery_toolchain/governance/verify_ci_product_jobs.py
 
+      # The repository secret scan otherwise runs only inside product-security's
+      # `make security`, which development_tooling scope skips. Own it here for
+      # exactly that scope, so every change is scanned once before it merges.
+      - name: Scan repository secrets for tooling-only changes
+        if: needs.change-scope.outputs.scope == 'development_tooling'
+        run: python3 delivery_toolchain/security/secret_scan.py
+
       - name: Collect product test receipts
         if: needs.change-scope.outputs.scope != 'development_tooling'
         uses: actions/download-artifact@v4
