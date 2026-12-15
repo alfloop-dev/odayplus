@@ -11,6 +11,7 @@ Acceptance Criteria:
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -7952,3 +7953,71 @@ def test_round17_undeclared_fields_are_refused_at_every_level_of_the_pin(
             for violation in exc.value.details["integrity_violations"]
         ), path
     assert refused > 1
+
+
+# ===========================================================================
+# Round 18: evidence keeps its tenant when it becomes an intake payload
+# ===========================================================================
+
+
+@pytest.mark.parametrize("stated_on", ["document", "observation", "property"])
+@pytest.mark.parametrize("split", [False, True])
+def test_round18_evidence_cannot_change_tenant_on_its_way_into_intake(
+    sample_property_observation_payload, site_reviewer_principal, stated_on, split
+):
+    base = copy.deepcopy(sample_property_observation_payload)
+    section = {"observation": "listing_observations", "property": "properties"}.get(stated_on)
+    if section is not None:
+        base[section][0]["metadata"] = {"tenant_id": "tenant-alpha"}
+    assert _raw_schema_errors(_PROP_OBS, base) == []
+    docs = (
+        [_round12_doc(base, "listing_observations"), _round12_doc(base, "properties")]
+        if split
+        else [base]
+    )
+    facade, bridge, _ = _round12_stack(docs)
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    evidence = []
+    for query in _IDENTITY_QUERIES:
+        enrichment = bridge.reconcile_observation_for_listing(**query, **scope)
+        evidence.append((enrichment.listing_observation, enrichment.property_entity))
+    evidence.append((facade.get_listing_observation("list-obs-001", **scope), None))
+    published = facade.get_property_observation_document("prop-r12-0", **scope)
+    evidence.append((published.listing_observations[0], None))
+
+    for observation, entity in evidence:
+        intake = bridge.create_evidentiary_intake_payload(
+            observation, property_entity=entity, tenant_id="tenant-alpha"
+        )
+        assert (intake["is_evidentiary"], intake["rent_amount"]) == (True, 65000.0)
+        assert intake["metadata"]["tenant_id"] == "tenant-alpha"
+        # Leaving the tenant out names the default one, not the evidence's own.
+        for other in ({"tenant_id": "tenant-beta"}, {"tenant_id": ""}, {}):
+            with pytest.raises(MarketDataAuthorizationError) as exc:
+                bridge.create_evidentiary_intake_payload(
+                    observation, property_entity=entity, **other
+                )
+            assert exc.value.code == "cross_tenant_access_denied"
+            assert "tenant-alpha" not in str(exc.value.details)
+
+
+def test_round18_every_part_of_the_intake_evidence_is_held_to_the_tenant(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    _, bridge, _ = _round12_stack([sample_property_observation_payload])
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    enrichment = bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope)
+    entity = enrichment.property_entity
+    foreign = replace(entity, metadata={**entity.metadata, "tenant_id": "tenant-beta"})
+    for tenant_id in ("tenant-alpha", "tenant-beta"):
+        with pytest.raises(MarketDataAuthorizationError):
+            bridge.create_evidentiary_intake_payload(
+                enrichment.listing_observation, property_entity=foreign, tenant_id=tenant_id
+            )
+
+    # An observation whose publisher stated no tenant contradicts nobody.
+    unowned = replace(enrichment.listing_observation, metadata={})
+    for tenant_id in ("tenant-alpha", "tenant-beta"):
+        payload = bridge.create_evidentiary_intake_payload(unowned, tenant_id=tenant_id)
+        assert payload["metadata"]["tenant_id"] == tenant_id

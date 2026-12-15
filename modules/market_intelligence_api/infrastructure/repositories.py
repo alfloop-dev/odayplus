@@ -27,6 +27,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     coverage_cell_matches,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
+    index_data_gaps,
 )
 from modules.market_intelligence_api.application.auth import (
     MarketIntelligenceAuthorizationError,
@@ -701,21 +702,16 @@ class DataPlatformMarketIntelligenceRepository:
                         details={"contract_id": "emgi.data-gap.v1"},
                     ) from err
 
-        by_gap_id: dict[str, DataGap] = {}
-        for g in gaps:
-            existing = by_gap_id.get(g.gap_id)
-            if existing is not None:
-                if existing != g:
-                    raise MarketIntelligenceValidationError(
-                        f"Ambiguous duplicate DataGap records for gap_id={g.gap_id}",
-                        details={
-                            "contract_id": "emgi.data-gap.v1",
-                            "gap_id": g.gap_id,
-                            "integrity_violations": ["gaps:ambiguous_target"],
-                        },
-                    )
-                continue
-            by_gap_id[g.gap_id] = g
+        by_gap_id, ambiguous = index_data_gaps(gaps)
+        if ambiguous:
+            raise MarketIntelligenceValidationError(
+                f"Ambiguous duplicate DataGap records for gap_id={ambiguous[0]}",
+                details={
+                    "contract_id": "emgi.data-gap.v1",
+                    "gap_id": ambiguous[0],
+                    "integrity_violations": ["gaps:ambiguous_target"],
+                },
+            )
         gaps = list(by_gap_id.values())
 
         # Apply filters
@@ -738,22 +734,9 @@ class DataPlatformMarketIntelligenceRepository:
         tenant_id: str | None = None,
         principal: Principal | None = None,
     ) -> DataGap:
-        all_gaps = self.list_data_gaps(tenant_id=tenant_id, principal=principal)
-        distinct: list[DataGap] = []
-        for g in all_gaps:
-            if g.gap_id == gap_id and not any(existing == g for existing in distinct):
-                distinct.append(g)
-        if len(distinct) > 1:
-            raise MarketIntelligenceValidationError(
-                f"Ambiguous duplicate DataGap records for gap_id={gap_id}",
-                details={
-                    "contract_id": "emgi.data-gap.v1",
-                    "gap_id": gap_id,
-                    "integrity_violations": ["gaps:ambiguous_target"],
-                },
-            )
-        if len(distinct) == 1:
-            return distinct[0]
+        for gap in self.list_data_gaps(tenant_id=tenant_id, principal=principal):
+            if gap.gap_id == gap_id:
+                return gap
         raise MarketIntelligenceNotFoundError(
             f"Data gap not found: gap_id={gap_id}",
             details={"gap_id": gap_id},

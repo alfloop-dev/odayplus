@@ -316,16 +316,19 @@ class MarketIntelligenceService:
             enforce_auth=self._enforce_auth,
         )
         results: list[SiteMarketContext] = []
+        seen_digests: dict[tuple[str, ...], str] = {}
         for site_id in site_ids:
             try:
-                ctx = self._repo.get_site_context(
-                    site_id,
-                    period_grain=period_grain,
-                    period_key=period_key,
-                    tenant_id=effective_tenant,
-                    principal=principal,
+                results.append(
+                    self._read_site(
+                        site_id,
+                        period_grain=period_grain,
+                        period_key=period_key,
+                        tenant_id=effective_tenant,
+                        principal=principal,
+                        seen_digests=seen_digests,
+                    )
                 )
-                results.append(ctx)
             except MarketIntelligenceNotFoundError:
                 continue
         return results
@@ -384,14 +387,16 @@ class MarketIntelligenceService:
         )
         if cell_ids:
             results: list[MarketCellProfile] = []
+            seen_digests: dict[tuple[str, ...], str] = {}
             for cell_id in cell_ids:
                 try:
-                    cell = self._repo.get_market_cell_profile(
+                    cell = self._read_cell(
                         cell_id,
                         period_grain=period_grain,
                         period_key=period_key,
                         tenant_id=effective_tenant,
                         principal=principal,
+                        seen_digests=seen_digests,
                     )
                     if h3_resolution is not None and cell.h3_resolution != h3_resolution:
                         continue
@@ -420,52 +425,99 @@ class MarketIntelligenceService:
             return []
 
     # -----------------------------------------------------------------------
-    # Candidate Compare
+    # Reads of several documents as one result
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def _select_candidate(
+    def _check_shared_digests(
         doc: SiteMarketContextDocument | MarketCellProfileDocument,
-        candidate_id: str,
-        request: CandidateCompareRequest,
+        item_id: str,
         seen_digests: dict[tuple[str, ...], str],
-    ) -> SiteMarketContext | MarketCellProfile:
-        """Pick one candidate from its document, sharing component digests across the comparison.
+    ) -> None:
+        """Hold a document to the component digests of those already read with it.
 
-        A comparison is one use of all its documents, so a component published
-        with two digests is refused whether or not one file carries both.
+        A batch or comparison is one use of all its documents, so a component
+        published with two digests is refused whether or not one file carries both.
         """
-        grain = PeriodGrain(request.period_grain)
         violations: list[str] = []
         validate_component_digests(doc, violations, seen_digests=seen_digests)
         if violations:
             raise MarketIntelligenceValidationError(
-                "Compared documents publish conflicting component manifests",
-                details={"candidate_id": candidate_id, "integrity_violations": violations},
+                "Documents read together publish conflicting component manifests",
+                details={"resource_id": item_id, "integrity_violations": violations},
             )
-        item: SiteMarketContext | MarketCellProfile | None
+
+    def _read_site(
+        self,
+        site_id: str,
+        *,
+        period_grain: PeriodGrain | str,
+        period_key: str | None,
+        tenant_id: str | None,
+        principal: Principal | None,
+        seen_digests: dict[tuple[str, ...], str],
+    ) -> SiteMarketContext:
+        """Read one site of a batch or comparison, authorized on its own."""
+        doc = self._repo.get_site_context_document(
+            site_id=site_id,
+            period_grain=period_grain,
+            period_key=period_key,
+            tenant_id=tenant_id,
+            principal=principal,
+        )
+        self._check_shared_digests(doc, site_id, seen_digests)
         try:
-            if isinstance(doc, SiteMarketContextDocument):
-                item = select_matching_site_market_context(
-                    doc.contexts,
-                    site_id=candidate_id,
-                    period_grain=grain,
-                    period_key=request.period_key,
-                )
-            else:
-                item = select_matching_market_cell_profile(
-                    doc.cells,
-                    cell_id=candidate_id,
-                    period_grain=grain,
-                    period_key=request.period_key,
-                )
+            item = select_matching_site_market_context(
+                doc.contexts,
+                site_id=site_id,
+                period_grain=PeriodGrain(period_grain),
+                period_key=period_key,
+            )
         except DataPlatformValidationError as err:
             raise MarketIntelligenceValidationError(str(err), details=err.details) from err
         if item is None:
             raise MarketIntelligenceNotFoundError(
-                f"Candidate not found: {candidate_id}", details={"candidate_id": candidate_id}
+                f"Site market context not found: {site_id}", details={"site_id": site_id}
             )
         return item
+
+    def _read_cell(
+        self,
+        cell_id: str,
+        *,
+        period_grain: PeriodGrain | str,
+        period_key: str | None,
+        tenant_id: str | None,
+        principal: Principal | None,
+        seen_digests: dict[tuple[str, ...], str],
+    ) -> MarketCellProfile:
+        """Read one market cell of a batch or comparison, authorized on its own."""
+        doc = self._repo.get_market_cell_profile_document(
+            cell_id=cell_id,
+            period_grain=period_grain,
+            period_key=period_key,
+            tenant_id=tenant_id,
+            principal=principal,
+        )
+        self._check_shared_digests(doc, cell_id, seen_digests)
+        try:
+            item = select_matching_market_cell_profile(
+                doc.cells,
+                cell_id=cell_id,
+                period_grain=PeriodGrain(period_grain),
+                period_key=period_key,
+            )
+        except DataPlatformValidationError as err:
+            raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+        if item is None:
+            raise MarketIntelligenceNotFoundError(
+                f"Market cell profile not found: {cell_id}", details={"cell_id": cell_id}
+            )
+        return item
+
+    # -----------------------------------------------------------------------
+    # Candidate Compare
+    # -----------------------------------------------------------------------
 
     def compare_candidates(
         self,
@@ -506,14 +558,14 @@ class MarketIntelligenceService:
         # 1. Fetch site contexts
         for site_id in request.site_ids:
             try:
-                site_doc = self._repo.get_site_context_document(
-                    site_id=site_id,
+                ctx = self._read_site(
+                    site_id,
                     period_grain=request.period_grain,
                     period_key=request.period_key,
                     tenant_id=effective_tenant,
                     principal=principal,
+                    seen_digests=seen_digests,
                 )
-                ctx = self._select_candidate(site_doc, site_id, request, seen_digests)
                 summary = CandidateSiteSummary.from_site_context(ctx)
                 candidates.append(summary)
             except MarketIntelligenceNotFoundError:
@@ -541,14 +593,14 @@ class MarketIntelligenceService:
         # 2. Fetch market cells
         for cell_id in request.cell_ids:
             try:
-                cell_doc = self._repo.get_market_cell_profile_document(
-                    cell_id=cell_id,
+                cell = self._read_cell(
+                    cell_id,
                     period_grain=request.period_grain,
                     period_key=request.period_key,
                     tenant_id=effective_tenant,
                     principal=principal,
+                    seen_digests=seen_digests,
                 )
-                cell = self._select_candidate(cell_doc, cell_id, request, seen_digests)
                 summary = CandidateCellSummary.from_cell_profile(cell)
                 candidates.append(summary)
             except MarketIntelligenceNotFoundError:

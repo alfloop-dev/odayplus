@@ -4613,3 +4613,229 @@ def test_round17_undeclared_source_support_never_reaches_the_evidence_response(
     assert _coverage_violations(evidence(sample_site_context_payload)) == [
         "competitor.source_support.negative_evidence_valid:additional_property"
     ]
+
+
+# ---------------------------------------------------------------------------
+# Round 18: neither order, spelling nor file layout decides what is refused
+# ---------------------------------------------------------------------------
+
+
+def _cited_gap(base: dict[str, Any], proof: str, **fields: Any) -> dict[str, Any]:
+    return _invalidating_gap(
+        base,
+        "partial_partition_coverage",
+        "partial",
+        **{"gap_id": "gap-cited", "coverage_ids": [proof], **fields},
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_round18_one_gap_id_cannot_name_two_proofs(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    reverse: bool,
+) -> None:
+    def read(*gaps: dict[str, Any], cite: bool = True) -> Any:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        surf["blockers"] = list(reversed(gaps)) if reverse else list(gaps)
+        if cite:
+            surf["readiness_reasons"] = [
+                {**_reason("quarantined_partition", "blocking"), "gap_ids": ["gap-cited"]}
+            ]
+        return _read_ready(surf)
+
+    first, second = (_cited_gap(sample_data_gap_payload, p) for p in ("proof-1", "proof-2"))
+    for cite in (True, False):
+        assert "blockers:ambiguous_target" in _coverage_violations(read(first, second, cite=cite))
+    # Even two versions agreeing on the proof are not one gap.
+    reworded = {**second, "detail": "another account of the same gap"}
+    assert "blockers:ambiguous_target" in _coverage_violations(read(second, reworded))
+
+    # Repeating one gap adds nothing, and another ID is another gap.
+    assert _coverage_violations(read(first, dict(first))) == [
+        "cells.readiness:contradicts_declared_reason"
+    ]
+    other = _cited_gap(sample_data_gap_payload, "proof-1", gap_id="gap-other")
+    for gaps in ((second, dict(second)), (second, other)):
+        resp = read(*gaps)
+        assert resp.status_code == 200, resp.text
+        assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150]
+
+
+@pytest.mark.parametrize(
+    "code,kind", [("quarantined_partition", "quarantined"), ("stale_beyond_sla", "stale")]
+)
+def test_round18_gap_date_outside_its_own_window_is_refused(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    code: str,
+    kind: str,
+) -> None:
+    store = {"entity_type": "store", "entity_id": "store-101"}
+
+    def read(grain: str = "business_date", *, cell: dict[str, Any] | None = None, **gap: Any) -> Any:
+        surf = _scoped_surface(sample_coverage_surface_payload, **(cell or {}))
+        surf["temporal_grain"] = grain
+        surf["blockers"] = [_invalidating_gap(sample_data_gap_payload, code, kind, **store, **gap)]
+        return _read_ready(surf, business_date="2026-08-13")
+
+    for grain in ("business_date", "day", "week", "month", "window", "none"):
+        for window in (_JULY, _window("2026-06-30T16:00:00Z", "2026-07-31T16:00:00Z")):
+            assert "blockers.time_window:contradicts_business_date" in _coverage_violations(
+                read(grain, **_AUG_13, **window)
+            )
+    for period in (_AUG_13, {**_AUG_13, **_AUG_13_WINDOW}, _AUG_13_WINDOW):
+        assert _coverage_violations(read(**period)) == ["cells.readiness:contradicts_declared_gap"]
+    assert "blockers.time_window:range" in _coverage_violations(read(business_date="9999-12-31"))
+
+    # Both name the day, so two halves of it do not make two business dates ...
+    halves = (
+        _window("2026-08-13T00:00:00+08:00", "2026-08-13T12:00:00+08:00"),
+        _window("2026-08-13T12:00:00+08:00", "2026-08-14T00:00:00+08:00"),
+    )
+    half_day = {"cell": halves[0], **_AUG_13, **halves[1]}
+    assert _coverage_violations(read(**half_day)) == ["cells.readiness:contradicts_declared_gap"]
+    # ... unless the surface reports by window. Other periods stay apart.
+    ok = [
+        read("window", **half_day),
+        read(**_JULY),
+        read(business_date="2026-07-15", **_JULY),
+        read(
+            business_date="2026-08-12",
+            **_window("2026-08-12T00:00:00+08:00", "2026-08-13T00:00:00+08:00"),
+        ),
+    ]
+    for resp in ok:
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["cells"][0]["observed_count"] == 150
+
+
+_BATCH_READS = {
+    "sites": ("emgi.site-market-context.v1", "contexts", ("site-a", "site-b")),
+    "cells": ("emgi.market-cell-profile.v1", "cells", ("cell-a", "cell-b")),
+}
+
+
+def _batch_document(
+    base: dict[str, Any], kind: str, index: int, digest: str, *, place: str
+) -> dict[str, Any]:
+    """One document publishing the shared rent component with the given digest."""
+    _, section, names = _BATCH_READS[kind]
+    doc = json.loads(json.dumps(base))
+    doc["document_id" if kind == "sites" else "profile_id"] = f"doc-{index}"
+    item = doc[section][0]
+    doc[section] = [item]
+    if kind == "sites":
+        item["context_id"] = f"ctx-{index}"
+        item["identity"]["site_id"] = names[index]
+    else:
+        item.update(
+            {
+                "cell_id": names[index],
+                "h3_index": ("8928308280fffff", "89283082803ffff")[index],
+            }
+        )
+    ref = {
+        "component_id": "rent-001",
+        "component_kind": "RENT",
+        "contract_id": "emgi.rent.v1",
+        "source_manifest_id": "source-rent-001",
+        "storage_uri": "file:///synthetic/rent-001",
+        "sha256": digest * 64,
+    }
+    doc["component_manifest_refs"] = [ref] if place == "document" else []
+    item["component_manifest_refs"] = [ref] if place == "item" else []
+    return doc
+
+
+def _read_batch(kind: str, documents: list[dict[str, Any]], names: Any, **query: str) -> Any:
+    contract, _, _ = _BATCH_READS[kind]
+    transport = InMemoryDataPlatformTransport()
+    for idx, doc in enumerate(documents):
+        transport.store_document(contract, f"doc-{idx}", doc)
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    period = {"period_grain": "MONTHLY", "period_key": "2026-08"}
+    with TestClient(app) as client:
+        if kind == "sites":
+            return client.post(
+                "/api/v1/market-intelligence/sites/context/batch",
+                json={"site_ids": list(names), **period},
+                headers=HEADERS_EXPANSION_ALPHA,
+            )
+        return client.get(
+            "/api/v1/market-intelligence/cells",
+            params={"cell_ids": ",".join(names), **period, **query},
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+
+
+def _served(resp: Any) -> list[str]:
+    assert resp.status_code == 200, resp.text
+    return [
+        item["cell_id"] if "cell_id" in item else item["identity"]["site_id"]
+        for item in resp.json()["items"]
+    ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("layout", ["split", "merged"])
+@pytest.mark.parametrize("places", [("item", "item"), ("document", "item"), ("document", "document")])
+@pytest.mark.parametrize("kind", ["sites", "cells"])
+def test_round18_one_batch_cannot_serve_two_digests_of_a_component(
+    sample_site_context_payload: dict[str, Any],
+    sample_market_cell_payload: dict[str, Any],
+    kind: str,
+    places: tuple[str, str],
+    layout: str,
+    reverse: bool,
+) -> None:
+    base = sample_site_context_payload if kind == "sites" else sample_market_cell_payload
+    _, section, names = _BATCH_READS[kind]
+    order = list(reversed(names)) if reverse else list(names)
+
+    def documents(*digests: str) -> list[dict[str, Any]]:
+        docs = [
+            _batch_document(base, kind, idx, digest, place=place)
+            for idx, (digest, place) in enumerate(zip(digests, places, strict=True))
+        ]
+        if layout == "merged":
+            docs[0][section] += docs[1][section]
+            docs[0]["component_manifest_refs"] += docs[1]["component_manifest_refs"]
+            docs = docs[:1]
+        return list(reversed(docs)) if reverse else docs
+
+    conflicting = documents("a", "b")
+    assert "component_manifest_refs.sha256:conflict" in _coverage_violations(
+        _read_batch(kind, conflicting, order)
+    )
+    if kind == "cells":
+        # A row the filter leaves out was still read as part of this batch.
+        assert "component_manifest_refs.sha256:conflict" in _coverage_violations(
+            _read_batch(kind, conflicting, order, admin_code="nowhere")
+        )
+    assert _served(_read_batch(kind, documents("a", "a"), order)) == order
+    if layout == "split":
+        # Nothing carries over to another read, and an unknown ID is still left out.
+        for name in names:
+            assert _served(_read_batch(kind, conflicting, [name, "unknown"])) == [name]
+
+
+@pytest.mark.parametrize("kind", ["sites", "cells"])
+def test_round18_batch_still_scopes_each_document_to_the_tenant(
+    sample_site_context_payload: dict[str, Any],
+    sample_market_cell_payload: dict[str, Any],
+    kind: str,
+) -> None:
+    """Another tenant's row is neither served nor lets its digest affect this batch."""
+    base = sample_site_context_payload if kind == "sites" else sample_market_cell_payload
+    _, _, names = _BATCH_READS[kind]
+    own = _batch_document(base, kind, 0, "a", place="item")
+    foreign = _batch_document(base, kind, 1, "b", place="item")
+    foreign["tenant_id"] = TENANT_BETA
+    for documents in ([own, foreign], [foreign, own]):
+        for order in (names, names[::-1]):
+            assert _served(_read_batch(kind, documents, order)) == [names[0]]

@@ -31,6 +31,7 @@ from modules.external_data.application.assisted_intake import (
     normalize_address,
 )
 from modules.external_data.application.market_data_facade import (
+    MarketDataAuthorizationError,
     MarketDataFacade,
     MarketDataNotFoundError,
     MarketDataValidationError,
@@ -38,6 +39,7 @@ from modules.external_data.application.market_data_facade import (
 from modules.external_data.infrastructure.data_platform_client import (
     LISTING_EVIDENCE_CONFLICTS_KEY,
     WITHDRAWN_LISTING_STATUSES,
+    extract_envelope_tenants,
     resolve_effective_listing_status,
 )
 from modules.listing.domain.identity_graph import (
@@ -288,6 +290,7 @@ class AssistedListingPlatformBridge:
 
         Maintains Single Listing Authority: this produces an evidentiary intake record
         subject to normal odayplus intake validation, review, and promotion.
+        Evidence stating a tenant can only become an intake record of that tenant.
         """
         violations: list[str] = []
         for req_field in ("listing_obs_id", "property_id", "channel"):
@@ -311,6 +314,20 @@ class AssistedListingPlatformBridge:
                 details={
                     "contract_id": "emgi.property-observation.v1",
                     "integrity_violations": violations,
+                },
+            )
+
+        stated_tenants = extract_envelope_tenants(
+            (observation, property_entity, benchmark, status_history)
+        )
+        if stated_tenants - {tenant_id}:
+            raise MarketDataAuthorizationError(
+                "Evidence belongs to another tenant than the requested intake payload",
+                code="cross_tenant_access_denied",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "listing_obs_id": observation.listing_obs_id,
+                    "integrity_violations": ["tenant_id:conflict"],
                 },
             )
 

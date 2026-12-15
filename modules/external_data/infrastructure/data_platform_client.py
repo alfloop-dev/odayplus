@@ -1810,6 +1810,20 @@ def _validate_data_gap_item(
             violations.append(f"{prefix}time_window:inverted")
 
 
+def index_data_gaps(gaps: Sequence[DataGap]) -> tuple[dict[str, DataGap], list[str]]:
+    """Gaps by ID, and the IDs under which two different gaps were published.
+
+    ``gap_id`` is the contract's unique key: repeating one gap adds nothing, but
+    no order may choose between two versions of it.
+    """
+    by_id: dict[str, DataGap] = {}
+    ambiguous: list[str] = []
+    for gap in gaps:
+        if by_id.setdefault(gap.gap_id, gap) != gap and gap.gap_id not in ambiguous:
+            ambiguous.append(gap.gap_id)
+    return by_id, ambiguous
+
+
 # Root collections whose items are named by field alone in violations.
 _PRODUCT_ITEM_COLLECTIONS: dict[str, frozenset[str]] = {
     "emgi.site-market-context.v1": frozenset({"contexts"}),
@@ -4035,6 +4049,20 @@ class DataPlatformClient:
         return start < end or (start == end and (left[0] == left[1] or right[0] == right[1]))
 
     @staticmethod
+    def _period_violations(entry: CoverageCell | DataGap, timezone: ZoneInfo) -> list[str]:
+        """Check that an entry's business date falls within the window it also names."""
+        try:
+            day, window = DataPlatformClient._published_period(entry, timezone)
+            if day is None:
+                return []
+            span = DataPlatformClient._calendar_span("day", day, timezone)
+        except OverflowError:
+            return ["time_window:range"]
+        if window is not None and not DataPlatformClient._spans_overlap(span, window):
+            return ["time_window:contradicts_business_date"]
+        return []
+
+    @staticmethod
     def _coverage_cell_periods(temporal_grain: str, timezone: ZoneInfo, cell: CoverageCell) -> set[Any]:
         """Every name of the period a cell reports on, in the unit its surface declares.
 
@@ -4067,7 +4095,7 @@ class DataPlatformClient:
 
     @staticmethod
     def _coverage_cell_conflicts(surface: CoverageSurface) -> list[str]:
-        """Find cells that give one place and period more than one answer.
+        """Find entries contradicting their own period, and cells contradicting each other.
 
         ``cell_id`` is the contract's unique key in space and time. A second
         name for the same place, entity and period is a conflict as soon as it
@@ -4080,21 +4108,19 @@ class DataPlatformClient:
             timezone = ZoneInfo(surface.store_timezone)
         except (KeyError, ValueError, OSError):
             return ["store_timezone:unknown"]
+        for gap in surface.blockers:
+            violations.extend(
+                f"blockers.{name}" for name in DataPlatformClient._period_violations(gap, timezone)
+            )
         for cell in surface.cells:
             if cell.cell_id in seen_ids:
                 violations.append("cells.cell_id:duplicate")
             seen_ids.add(cell.cell_id)
 
+            violations.extend(
+                f"cells.{name}" for name in DataPlatformClient._period_violations(cell, timezone)
+            )
             try:
-                day, window = DataPlatformClient._published_period(cell, timezone)
-                if (
-                    day is not None
-                    and window is not None
-                    and not DataPlatformClient._spans_overlap(
-                        DataPlatformClient._calendar_span("day", day, timezone), window
-                    )
-                ):
-                    violations.append("cells.time_window:contradicts_business_date")
                 periods = DataPlatformClient._coverage_cell_periods(
                     surface.temporal_grain, timezone, cell
                 )
@@ -4201,15 +4227,19 @@ class DataPlatformClient:
                 if same or region.geometry_type == shape.geometry_type == "POINT":
                     verdicts.append(same)
         spans = []
+        days = []
         for entry, grain in ((gap, "day"), (cell, surface.temporal_grain)):
             try:
                 day, window = DataPlatformClient._published_period(entry, timezone)
+                days.append(day)
                 if window is None and day is not None:
                     window = DataPlatformClient._calendar_span(grain, day, timezone)
             except OverflowError:
                 window = None
             spans.append(window)
-        if None not in spans and not DataPlatformClient._spans_overlap(*spans):
+        # Only a surface reporting by window tells parts of one business date apart.
+        one_day = surface.temporal_grain != "window" and None not in days and len(set(days)) == 1
+        if not one_day and None not in spans and not DataPlatformClient._spans_overlap(*spans):
             return False
         if not all(verdicts):
             return False
@@ -4229,7 +4259,10 @@ class DataPlatformClient:
         except (KeyError, ValueError, OSError):
             return []  # Reported with the cells' periods.
         violations: list[str] = []
-        blockers = {gap.gap_id: gap for gap in surface.blockers}
+        blockers, ambiguous = index_data_gaps(surface.blockers)
+        if ambiguous:
+            # What such a gap withdraws depends on which version is believed.
+            return ["blockers:ambiguous_target"]
         by_name: dict[tuple[str, str], list[CoverageCell]] = {}
         for cell in surface.cells:
             by_name.setdefault(("cell_id", cell.cell_id), []).append(cell)
@@ -4253,7 +4286,7 @@ class DataPlatformClient:
         def verdict(gap: DataGap, cell: CoverageCell) -> bool | None:
             return DataPlatformClient._gap_concerns_cell(gap, cell, surface, timezone)
 
-        for gap in surface.blockers:
+        for gap in blockers.values():
             if (
                 gap.reason_code not in _INVALIDATING_GAP_CODES
                 and gap.gap_kind not in _INVALIDATING_GAP_KINDS
@@ -5772,6 +5805,12 @@ class DataPlatformClient:
         effective_status = resolve_effective_listing_status(observation, status_history)
         if effective_status != observation.listing_status:
             observation = replace(observation, listing_status=effective_status)
+        # The listing leaves its document here, so it carries the tenant stated there.
+        owner = next(iter(extract_authoritative_envelope_tenants(anchor)), None)
+        if owner is not None and not extract_envelope_tenants(observation):
+            observation = replace(
+                observation, metadata={**observation.metadata, "tenant_id": owner}
+            )
         return PropertyListingEvidence(
             observation_document=anchor,
             documents=tuple(evidence_docs),
@@ -5909,6 +5948,7 @@ __all__ = [
     "check_raw_tenant_integrity",
     "extract_authoritative_envelope_tenants",
     "extract_envelope_tenants",
+    "index_data_gaps",
     "normalize_domain_key",
     "resolve_effective_listing_status",
     "select_matching_catchment_profile",
