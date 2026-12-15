@@ -1445,6 +1445,14 @@ def _present(value: Any) -> bool:
     return True
 
 
+def _same_json(left: Any, right: Any) -> bool:
+    """Equal served JSON. Unlike ``==``, ``1`` and ``1.0`` are not ``true``."""
+
+    return json.dumps(left, sort_keys=True, default=repr) == json.dumps(
+        right, sort_keys=True, default=repr
+    )
+
+
 def _nonempty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -2253,7 +2261,7 @@ def priceops_outcome_valid(
         not isinstance(before_history, list)
         or not isinstance(after_history, list)
         or len(after_history) != len(before_history) + 1
-        or after_history[: len(before_history)] != before_history
+        or not _same_json(after_history[: len(before_history)], before_history)
     ):
         return False
     new_row = after_history[-1]
@@ -2275,7 +2283,7 @@ def priceops_outcome_valid(
         return False
     before_items = before_state.get("items")
     after_items = after_state.get("items")
-    if not _priceops_items_valid(before_items) or after_items != before_items:
+    if not _priceops_items_valid(before_items) or not _same_json(after_items, before_items):
         return False
     return True
 
@@ -2410,6 +2418,86 @@ def _finite_numbers(row: Mapping[str, Any], *names: str) -> bool:
     )
 
 
+def priceops_optimization_valid(optimization: Any, *, plan_id: Any, plan_items: Any) -> bool:
+    """A production optimization of this plan's own items and sources.
+
+    The one rule for an optimization just computed and for one a plan already
+    holds: both decide which store gets which price.
+    """
+
+    if (
+        not isinstance(optimization, dict)
+        or not _nonempty_str(plan_id)
+        or optimization.get("plan_id") != plan_id
+        or _parse_aware_datetime(optimization.get("optimized_at")) is None
+        or not _priceops_items_valid(plan_items)
+    ):
+        return False
+    rows = optimization.get("items")
+    if (
+        not isinstance(rows, list)
+        or not all(isinstance(row, dict) for row in rows)
+        or [(row.get("item_id"), row.get("store_id")) for row in rows]
+        != [(item["item_id"], item["store_id"]) for item in plan_items]
+    ):
+        return False
+    metadata = _as_dict(optimization.get("solver_metadata"))
+    return (
+        _finite_numbers(optimization, "total_incremental_gross_margin")
+        and type(optimization.get("hard_constraint_violation_count")) is int
+        and optimization["hard_constraint_violation_count"] == 0
+        and optimization.get("is_constraint_safe") is True
+        and optimization.get("is_feasible") is True
+        and optimization.get("solver_status") == "optimal"
+        and optimization.get("solver_version") == PRICEOPS_PRODUCTION_SOLVER_VERSION
+        and metadata.get("mode") == PRICEOPS_PRODUCTION_EXECUTION_MODE
+        # The solver must have read the snapshots this plan's items cite.
+        and metadata.get("source_snapshot_ids")
+        == sorted({snap for item in plan_items for snap in item["source_snapshot_ids"]})
+        and all(
+            _finite_numbers(
+                row, "current_price", "recommended_price", "incremental_gross_margin"
+            )
+            and row.get("infeasible") is False
+            and row.get("solver_version") == PRICEOPS_PRODUCTION_SOLVER_VERSION
+            # Activation reprices exactly the rows flagged as changed.
+            and row.get("price_changed")
+            is (abs(row["recommended_price"] - row["current_price"]) > 1e-9)
+            for row in rows
+        )
+    )
+
+
+def priceops_held_optimization_ok(
+    before_state: Mapping[str, Any], *, action: Any, decision: Any, plan_id: Any
+) -> bool:
+    """Submit, approve and activate all move the optimization the plan holds.
+
+    It must be the one stored by the plan's latest move to ``optimized``. A
+    rejection stops the plan, and simulate/optimize compute a new result.
+    """
+
+    if action not in {"submit", "approve", "activate"} or (
+        action == "approve" and _priceops_decision(decision) == "rejected"
+    ):
+        return True
+    optimization = before_state.get("optimization")
+    if not priceops_optimization_valid(
+        optimization, plan_id=plan_id, plan_items=before_state.get("items")
+    ):
+        return False
+    history = before_state.get("status_history")
+    moves = [
+        row
+        for row in (history if isinstance(history, list) else [])
+        if isinstance(row, dict) and row.get("to_status") == "optimized"
+    ]
+    moved_at = _parse_aware_datetime(moves[-1].get("occurred_at")) if moves else None
+    return moved_at is not None and moved_at == _parse_aware_datetime(
+        optimization["optimized_at"]
+    )
+
+
 def priceops_result_record_valid(
     result: Any,
     *,
@@ -2443,12 +2531,12 @@ def priceops_result_record_valid(
     rows = result.get("treatments" if action == "activate" else "items")
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         return False
+    if action == "optimize":
+        return priceops_optimization_valid(result, plan_id=plan_id, plan_items=plan_items)
     if action == "activate":
-        optimized = _as_dict(before_state.get("optimization")).get("items")
+        optimization = before_state.get("optimization")
         return (
-            isinstance(optimized, list)
-            and bool(optimized)
-            and all(isinstance(item, dict) for item in optimized)
+            priceops_optimization_valid(optimization, plan_id=plan_id, plan_items=plan_items)
             and _nonempty_str(result.get("execution_id"))
             and result["execution_id"] != _as_dict(prior).get("execution_id")
             and result.get("status") == "succeeded"
@@ -2474,44 +2562,21 @@ def priceops_result_record_valid(
                     item.get("recommended_price"),
                     item.get("incremental_gross_margin"),
                 )
-                for item in optimized
-                if item.get("price_changed") is True
+                for item in optimization["items"]
+                if item["price_changed"] is True
             ]
         )
     if [(row.get("item_id"), row.get("store_id")) for row in rows] != [
         (item["item_id"], item["store_id"]) for item in plan_items
     ]:
         return False
-    if action == "simulate":
-        return _finite_numbers(result, "expected_gross_margin") and all(
-            _finite_numbers(row, "price", "unit_cost", "expected_gross_margin")
-            and all(
-                _finite_numbers(_as_dict(row.get(band)), "p10", "p50", "p90")
-                for band in ("demand", "revenue", "gross_margin")
-            )
-            for row in rows
-        )
-    metadata = _as_dict(result.get("solver_metadata"))
-    return (
-        _finite_numbers(result, "total_incremental_gross_margin")
-        and type(result.get("hard_constraint_violation_count")) is int
-        and result["hard_constraint_violation_count"] == 0
-        and result.get("is_constraint_safe") is True
-        and result.get("is_feasible") is True
-        and result.get("solver_status") == "optimal"
-        and result.get("solver_version") == PRICEOPS_PRODUCTION_SOLVER_VERSION
-        and metadata.get("mode") == PRICEOPS_PRODUCTION_EXECUTION_MODE
-        # The solver must have read the snapshots this plan's items cite.
-        and metadata.get("source_snapshot_ids")
-        == sorted({snap for item in plan_items for snap in item["source_snapshot_ids"]})
+    return _finite_numbers(result, "expected_gross_margin") and all(
+        _finite_numbers(row, "price", "unit_cost", "expected_gross_margin")
         and all(
-            _finite_numbers(
-                row, "current_price", "recommended_price", "incremental_gross_margin"
-            )
-            and row.get("infeasible") is False
-            and row.get("solver_version") == PRICEOPS_PRODUCTION_SOLVER_VERSION
-            for row in rows
+            _finite_numbers(_as_dict(row.get(band)), "p10", "p50", "p90")
+            for band in ("demand", "revenue", "gross_margin")
         )
+        for row in rows
     )
 
 
@@ -2529,7 +2594,7 @@ def priceops_result_valid(
 
     target = PRICEOPS_RESULTS.get(action) if isinstance(action, str) else None
     if any(
-        after_state.get(stored) != before_state.get(stored)
+        not _same_json(after_state.get(stored), before_state.get(stored))
         for stored, _ in PRICEOPS_RESULTS.values()
         if target is None or stored != target[0]
     ):
@@ -2548,7 +2613,7 @@ def priceops_result_valid(
             expected_actor=expected_actor,
             correlation_id=correlation_id,
         )
-        and after_state.get(target[0]) == written_result
+        and _same_json(after_state.get(target[0]), written_result)
         # The service stores the result and its status move at one instant.
         and moved_at is not None
         and moved_at == _parse_aware_datetime(written_result[target[1]])
@@ -2765,6 +2830,24 @@ def _canonical_uuid(value: Any) -> str | None:
         return str(UUID(str(value)))
     except (TypeError, ValueError):
         return None
+
+
+def distinct_read_decisions(
+    decisions: Sequence[Mapping[str, Any]], write_correlations: Mapping[str, Any]
+) -> bool:
+    """Every read was decided by its own event, under its own correlation.
+
+    One served decision cannot prove two reads, and a write's cannot prove any.
+    """
+
+    events = [row.get("event_id") for row in decisions]
+    correlations = [row.get("correlation_id") for row in decisions]
+    return (
+        all(_nonempty_str(value) for value in [*events, *correlations])
+        and len(set(events)) == len(events)
+        and len(set(correlations)) == len(correlations)
+        and not any(value in correlations for value in write_correlations.values())
+    )
 
 
 def _redactor(*secret_values: str) -> Callable[[Any], str]:
@@ -4391,6 +4474,19 @@ class JourneyRunner:
                 "named-approval",
             ):
                 return None
+            if not self.result.check(
+                priceops_held_optimization_ok(
+                    payload,
+                    action=price_act,
+                    decision=price_body.get("decision"),
+                    plan_id=self.scope.records.get("plan_id"),
+                ),
+                "read:price_action_optimization",
+                f"{price_act} needs the plan's current production optimization for the same "
+                "plan, items, stores and source snapshots",
+                "business-data",
+            ):
+                return None
         if self.spec.journey_id == "expansion" and not self.result.check(
             netplan_disclosure_ready(payload, self.scope.records, self.scope.tenant_id),
             "preflight:existing_disclosure_prerequisite",
@@ -4634,7 +4730,7 @@ class JourneyRunner:
         }
         expected = self.result.after if stage == "readback" else self.result.before
         return self.result.check(
-            view is not None and view == expected,
+            view is not None and _same_json(view, expected),
             f"{stage}:{name}:same_record",
             f"{slot} and primary must be served one and the same record state",
             "durable-readback" if stage == "readback" else "business-data",
@@ -4662,9 +4758,13 @@ class JourneyRunner:
         return self.result.check(
             evidence is not None
             and evidence["tenant_id"] == self.scope.tenant_id
-            and evidence["account_ref"] == self.scope.account_ids.get("approver"),
+            and evidence["account_ref"] == self.scope.account_ids.get("approver")
+            and distinct_read_decisions(
+                [*self.result.grants.values(), evidence], self.result.correlation_ids
+            ),
             "readback:approver_served_decision",
-            f"the allow decision for {correlation_id} must name the approver and the tenant",
+            f"the allow decision for {correlation_id} must name the approver and the tenant, "
+            "and be neither an earlier read's decision nor a write's",
             "durable-readback",
         )
 
@@ -4698,7 +4798,7 @@ class JourneyRunner:
             not readback.failed
             and readback.status == 200
             and self._is_bound_record(readback.payload)
-            and self.identity(readback.payload) == before
+            and _same_json(self.identity(readback.payload), before)
         )
         self.result.negative_probes["wrong_role_denied"] = refused and unchanged
         return self.result.check(
@@ -5641,7 +5741,7 @@ class JourneyRunner:
                     and _canonical_uuid(moved.get("tenant_id")) == self.scope.tenant_id
                     and moved.get("plan_id") == self.scope.records.get("plan_id")
                     and all(
-                        moved.get(key) == after_state.get(key)
+                        _same_json(moved.get(key), after_state.get(key))
                         for key in ("status", "status_history", "items")
                     )
                 )
@@ -5708,7 +5808,7 @@ class JourneyRunner:
             same
             and durable[0].get("authentic_approval_verified") is True
             # POST and GET serialize the same stored ApprovalRecord.
-            and durable[0] == self.result.captured.get("decide_approval_record")
+            and _same_json(durable[0], self.result.captured.get("decide_approval_record"))
         )
         if not is_approval:
             authentic = (
@@ -7581,6 +7681,13 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             != _as_dict(captures.get("price_approval_record")).get("decision_id")
         ):
             problems.append("durable PriceOps approval decision or separation missing or different")
+        if not priceops_held_optimization_ok(
+            _as_dict(before.get("state")),
+            action=action,
+            decision=outcomes.get("price_action_decision"),
+            plan_id=records.get("plan_id"),
+        ):
+            problems.append("PriceOps optimization moved by this action is not this plan's own")
         if not priceops_result_valid(
             _as_dict(before.get("state")),
             _as_dict(after.get("state")),
@@ -7818,7 +7925,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             )
             bound = (
                 prerequisite_bound
-                and row == captures.get("decide_approval_record")
+                and _same_json(row, captures.get("decide_approval_record"))
                 and netplan_approval_record_valid(
                     row,
                     scenario_id=records.get("scenario_id"),
@@ -8196,7 +8303,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             decision = _as_dict(served)
             if (
                 not served_identity
-                or view.get("identity") != served_identity
+                or not _same_json(view.get("identity"), served_identity)
                 or scope_tenant is None
                 or view.get("tenant_id") != scope_tenant
                 or not _nonempty_str(view.get("correlation_id"))
@@ -8208,6 +8315,14 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 or decision.get("account_ref") != scope_account_ids["approver"]
             ):
                 problems.append(f"approver's own {stage} of the record missing or different")
+        if not distinct_read_decisions(
+            [
+                *(_as_dict(grants.get(slot)) for slot in spec.granted_actors),
+                _as_dict(readback_view.get("served_decision")),
+            ],
+            correlation_ids,
+        ):
+            problems.append("approver's readback reuses the decision of another request")
     probes = _as_dict(entry.get("negative_probes"))
     for probe in ("cross_tenant_denied", "wrong_role_denied"):
         if probes.get(probe) is not True:
@@ -8335,6 +8450,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "read:read_adlift_report:version",
                     "read:read_adlift_report:treatment_scope",
                     "read:price_action_separation",
+                    "read:price_action_optimization",
                     "readback:price_action_outcome",
                 ]
             )

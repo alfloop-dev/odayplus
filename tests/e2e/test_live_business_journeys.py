@@ -268,6 +268,10 @@ class BusinessWeb:
             "optimization": None,
             "execution": None,
         }
+        # An ``optimized`` plan natively holds the optimization that moved it there.
+        self.plan["optimization"] = price_result(
+            "optimize", self.plan, account_id(ACTORS["growth"]["primary"]), None
+        )
         self.scenario: dict[str, Any] = {
             "scenario_id": "NP-SCN-31",
             "tenant_id": TENANT,

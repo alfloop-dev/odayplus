@@ -1016,7 +1016,7 @@ def test_growth_missing_status_and_history_on_final_get_fails_runner_and_gate() 
         "created_by": web.plan["created_by"],
         "approvals": [],
         "simulation": None,
-        "optimization": None,
+        "optimization": web.plan["optimization"],
         "execution": None,
     }
     assert "readback:price_action_outcome" in fixtures.blockers(receipt, "growth")
@@ -4297,8 +4297,8 @@ def _computed(action: str, web: fixtures.BusinessWeb | None = None) -> tuple[Any
     web.plan["status"] = {
         "simulate": "candidate", "optimize": "simulated", "activate": "approved_for_pilot"
     }[action]
-    if action == "activate":
-        web.plan["optimization"] = fixtures.price_result("optimize", web.plan, APPROVER, None)
+    if action != "activate":
+        web.plan["optimization"] = None  # not computed yet at this status
     scope = fixtures.scope_document()
     scope["journeys"]["growth"]["writes"]["price_action"] = {
         "action": action, "body": {"reason": "Demand and margin simulation"}
@@ -4427,6 +4427,116 @@ def test_resealed_growth_result_tamper_is_blocked(action: str, target: str) -> N
     _assert_gate_refuses(receipt, "growth")
 
 
+HELD_OPTIMIZATION_FAULTS = {
+    "other_store": lambda o: o["items"][0].update(store_id="ST-OTHER"),
+    "other_plan": lambda o: o.update(plan_id="PLN-9902"),
+    "other_solver": lambda o: o.update(solver_version="priceops-heuristic-v1"),
+    "other_snapshot": lambda o: o["solver_metadata"].update(source_snapshot_ids=["snap-999"]),
+    "other_item": lambda o: o["items"][0].update(item_id="ITEM-9"),
+    "row_dropped": lambda o: o["items"].clear(),
+    "not_production": lambda o: o["solver_metadata"].update(mode="fallback"),
+    "not_safe": lambda o: o.update(is_constraint_safe=1),
+    "hidden_price_change": lambda o: o["items"][0].update(price_changed=False),
+    "superseded": lambda o: o.update(optimized_at="2026-09-01T00:00:00Z"),
+}
+
+
+def _moving(action: str) -> tuple[Any, dict[str, Any]]:
+    """A plan whose held optimization is what ``action`` moves forward."""
+
+    if action == "activate":
+        web, scope = _computed(action)
+        # The native activate command names its executor; the reason is the service's.
+        scope["journeys"]["growth"]["writes"]["price_action"]["body"] = {"executor": APPROVER}
+        return web, scope
+    if action == "approve":
+        return _pending_plan(fixtures.BusinessWeb()), _approve_scope()
+    return fixtures.BusinessWeb(), fixtures.scope_document()
+
+
+@pytest.mark.parametrize("action", ["submit", "approve", "activate"])
+def test_growth_moves_the_optimization_of_this_plan(action: str) -> None:
+    web, scope = _moving(action)
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_full(receipt)
+    state = receipt["journeys"]["growth"]["before"]["state"]
+    assert state["optimization"]["items"][0]["store_id"] == state["items"][0]["store_id"]
+
+
+@pytest.mark.parametrize("fault", [*HELD_OPTIMIZATION_FAULTS, "missing"])
+@pytest.mark.parametrize("action", ["submit", "approve", "activate"])
+def test_growth_held_optimization_of_another_plan_blocks_before_any_write(
+    action: str, fault: str
+) -> None:
+    web, scope = _moving(action)
+    if fault == "missing":
+        web.plan["optimization"] = None
+    else:
+        HELD_OPTIMIZATION_FAULTS[fault](web.plan["optimization"])
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_only_journey_fails(
+        receipt, "growth", "read:price_action_optimization", status="BLOCKED"
+    )
+    assert receipt["journeys"]["growth"]["requests"]["business_writes"] == 0
+    assert receipt["journeys"]["growth"]["requests"]["worker_or_provider_triggers"] == 0
+    assert not web.writes_to("/priceops/") and not web.writes_to("/adlift/")
+
+
+def test_growth_rejection_does_not_need_an_approvable_optimization() -> None:
+    web = _pending_plan(fixtures.BusinessWeb())
+    web.plan["optimization"].update(is_feasible=False, solver_status="infeasible")
+    receipt, _, _ = fixtures.run(web, scope=_approve_scope("rejected"))
+    _assert_full(receipt)
+
+
+@pytest.mark.parametrize("fault", [*HELD_OPTIMIZATION_FAULTS, "missing", "check"])
+@pytest.mark.parametrize("action", ["submit", "approve", "activate"])
+def test_resealed_growth_held_optimization_tamper_is_blocked(action: str, fault: str) -> None:
+    web, scope = _moving(action)
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    growth = receipt["journeys"]["growth"]
+    if fault == "check":
+        growth["checks"] = [
+            row for row in growth["checks"] if row["name"] != "read:price_action_optimization"
+        ]
+    for stage in ("before", "after") if fault != "check" else ():
+        # Both reads agree, so only the rule itself can refuse the receipt.
+        state = growth[stage]["state"]
+        if fault == "missing":
+            state["optimization"] = None
+        else:
+            HELD_OPTIMIZATION_FAULTS[fault](state["optimization"])
+    if action == "activate" and fault == "other_store":
+        for execution in (growth["after"]["state"]["execution"],
+                          growth["captured"]["price_action_result"]):
+            execution["treatments"][0]["store_id"] = "ST-OTHER"
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    _assert_gate_refuses(receipt, "growth")
+
+
+@pytest.mark.parametrize("where", ["reply", "stored"])
+def test_growth_result_booleans_are_not_numbers(where: str) -> None:
+    def change(plan: dict[str, Any]) -> None:
+        plan["optimization"]["solver_metadata"]["exploration_enabled"] = 0
+
+    if where == "stored":
+        web, scope = _computed(
+            "optimize",
+            _OneReplyWeb("GET", PLAN_PATH, change, lambda plan: plan["optimization"] is not None),
+        )
+        receipt, _, _ = fixtures.run(web, scope=scope)
+        assert web.changed == 1
+        _assert_only_journey_fails(receipt, "growth", "readback:price_action_outcome")
+        return
+    web, scope = _computed("optimize")
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    change({"optimization": receipt["journeys"]["growth"]["captured"]["price_action_result"]})
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    _assert_gate_refuses(receipt, "growth")
+
+
 def test_growth_submit_keeps_the_results_the_plan_already_held() -> None:
     web = _OneReplyWeb(
         "GET",
@@ -4512,6 +4622,9 @@ def test_growth_result_rules_accept_the_native_service_and_solver_output(tmp_pat
             "correlation_id": "offline-activate", "written_result": computed,
         }
         assert bj.priceops_result_valid(before, after, **arguments) is True, action
+        assert bj.priceops_held_optimization_ok(
+            before, action=action, decision="approved", plan_id="PLN-2001"
+        ) is True, action
         # The replayed old plan state can never stand in for the new one.
         if computed is not None:
             assert bj.priceops_result_valid(before, before, **arguments) is False
@@ -4861,6 +4974,108 @@ def test_resealed_expansion_approver_view_tamper_is_blocked(stage: str, target: 
         ]
     else:
         captured[f"approver_{stage}"] = ["x"]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    _assert_gate_refuses(receipt, "expansion")
+
+
+@pytest.mark.parametrize("value", [1, 1.0, "true"])
+@pytest.mark.parametrize("stage,holder", [
+    ("read", "approval_disclosure_readiness"), ("readback", "approvals"),
+])
+def test_expansion_approver_view_booleans_are_strict(stage: str, holder: str, value: Any) -> None:
+    def change(resp: fixtures.Resp) -> None:
+        if holder == "approvals":
+            resp.payload["approvals"][-1].update(authentic_approval_verified=value)
+        else:
+            resp.payload[holder].update(ready=value)
+
+    web = _ApproverReadWeb(stage, change)
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    name = "read_scenario" if stage == "read" else "readback_scenario"
+    _assert_only_journey_fails(
+        receipt, "expansion", f"{stage}:approver_{name}:same_record",
+        status="BLOCKED" if stage == "read" else "FAILED",
+    )
+
+
+@pytest.mark.parametrize("views", [("approver",), ("primary",), ("approver", "primary")])
+def test_resealed_expansion_approval_booleans_are_strict(views: tuple[str, ...]) -> None:
+    receipt, _, _ = fixtures.run()
+    expansion = receipt["journeys"]["expansion"]
+    held = {
+        "approver": expansion["captured"]["approver_readback"]["identity"],
+        "primary": expansion["after"],
+    }
+    for view in views:
+        held[view] = deepcopy(held[view])
+        held[view]["state"]["approvals"][-1]["authentic_approval_verified"] = 1
+    expansion["captured"]["approver_readback"]["identity"] = held["approver"]
+    expansion["after"] = held["primary"]
+    if "primary" in views:
+        expansion["captured"]["decide_approval_record"]["authentic_approval_verified"] = 1
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    _assert_gate_refuses(receipt, "expansion")
+
+
+@pytest.mark.parametrize("source", ["approver", "primary"])
+def test_expansion_approver_readback_needs_its_own_decision_event(source: str) -> None:
+    class ReplayedEventWeb(fixtures.BusinessWeb):
+        """Serve an earlier decision's event id again for the approver's readback."""
+
+        replayed = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and path == SCENARIO_PATH
+                and self.scenario["status"] == "approved"
+                and self.calls[-1][2] == fixtures.ACTORS["expansion"]["approver"]
+            ):
+                account = fixtures.account_id(fixtures.ACTORS["expansion"][source])
+                first = next(
+                    row for row in self.audit
+                    if row["event_type"] == fixtures.bj.SECURITY_EVENT_TYPE
+                    and row["actor"] == account
+                )
+                self.audit[-1]["event_id"] = first["event_id"]
+                self.replayed += 1
+            return resp
+
+    web = ReplayedEventWeb()
+    receipt, _, _ = fixtures.run(web)
+    assert web.replayed == 1
+    _assert_only_journey_fails(receipt, "expansion", "readback:approver_served_decision")
+
+
+@pytest.mark.parametrize(
+    "target", ["before_grant", "before_event", "before_correlation", "primary_event", "own_write"]
+)
+def test_resealed_expansion_approver_readback_is_a_separate_read(target: str) -> None:
+    receipt, _, _ = fixtures.run()
+    expansion = receipt["journeys"]["expansion"]
+    grants = expansion["actor"]["verified_grants"]
+    view = expansion["captured"]["approver_readback"]
+    decision = view["served_decision"]
+    grant = grants["approver"]
+    assert decision["event_id"] != grant["event_id"]
+    assert view["correlation_id"] != grant["correlation_id"]
+    if target == "before_grant":
+        view.update(correlation_id=grant["correlation_id"], served_decision=grant.copy())
+    elif target == "before_event":
+        decision["event_id"] = grant["event_id"]
+    elif target == "primary_event":
+        decision["event_id"] = grants["primary"]["event_id"]
+    else:
+        correlation = (
+            grant["correlation_id"]
+            if target == "before_correlation"
+            else expansion["correlation_ids"]["decide"]
+        )
+        view["correlation_id"] = decision["correlation_id"] = correlation
     fixtures.reseal(receipt)
     assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
     _assert_gate_refuses(receipt, "expansion")
