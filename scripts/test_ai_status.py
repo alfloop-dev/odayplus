@@ -8687,11 +8687,16 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         orch_dir = Path(__file__).resolve().parents[1] / ".orchestrator"
         if str(orch_dir) not in sys.path:
             sys.path.insert(0, str(orch_dir))
+        import approval_queue
+        import runtime_state
         import status_transition
         import supervisor
         import watch_events
         import worker_failure_policy
 
+        self.approval_queue = approval_queue
+        self.runtime_state = runtime_state
+        self.supervisor = supervisor
         self.watch_events = watch_events
         self.worker_failure_policy = worker_failure_policy
 
@@ -8721,8 +8726,11 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         self.assertEqual(ai_status.main(["ai_status.py", "sync"]), 0)
         return ai_status.load_state()
 
-    def quota_transfer(self, owner: str, new_owner: str) -> dict[str, Any]:
-        """The scheduler's own reassignment write, with its authorization record."""
+    def quota_transfer(self, owner: str, new_owner: str, *, authorized: bool = True) -> dict[str, Any]:
+        """The scheduler's own reassignment write.
+
+        It records an authorization only when the failed run had a workspace.
+        """
         self.assertTrue(
             self.worker_failure_policy.persist_task_reassignment(
                 ai_status.status_runtime_config(),
@@ -8733,7 +8741,9 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 new_status="todo",
                 handoff_to=new_owner,
                 handoff_from=owner,
-                task_updates={"handoff_authorization": self.authorization(owner, new_owner)},
+                task_updates=(
+                    {"handoff_authorization": self.authorization(owner, new_owner)} if authorized else None
+                ),
             )
         )
         return ai_status.load_state()
@@ -8747,10 +8757,11 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             "source_run_id": f"run-{owner.lower()}",
         }
 
-    def transferred(self) -> dict[str, Any]:
+    def transferred(self, to: str = OLD, *, authorized: bool = True) -> dict[str, Any]:
         self.assign(self.FIRST)
-        state = self.quota_transfer(self.FIRST, self.OLD)
-        self.assertEqual([h["to"] for h in self.pending(state)], [self.OLD])
+        state = self.quota_transfer(self.FIRST, to, authorized=authorized)
+        self.assertEqual([h["to"] for h in self.pending(state)], [to])
+        self.assertEqual("handoff_authorization" in self.task(state), authorized)
         return state
 
     def edit_state(self, mutate: Any) -> None:
@@ -8764,6 +8775,12 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
     def pending(self, state: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         state = state if state is not None else ai_status.load_state()
         return [h for h in state["handoffs"] if h["task_id"] == self.TASK_ID and h["status"] != "done"]
+
+    def held(self, handoff: dict[str, Any], role: str, replaced_by: str) -> dict[str, Any]:
+        """A handoff kept for its holder: unchanged, plus which role was replaced."""
+        return {**handoff, "superseded_by_assignment": {
+            "role": role, "replaced_by": replaced_by, "by": "Orchestrator",
+        }}
 
     def handoff(self, sender: str, to: str, **fields: Any) -> dict[str, Any]:
         return {
@@ -8792,6 +8809,68 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             self.watch_events.run_scan(config, runtime, replay)
         lines = queue.read_text(encoding="utf-8").splitlines() if queue.exists() else []
         return [(e["target_display_name"], e["reason"]) for e in map(json.loads, lines[before:])]
+
+    def replayed_handoff_targets(self) -> list[str]:
+        """Whom a supervisor that lost its watcher state would wake for a handoff."""
+        queued = self.scan(self.scan_config(), {}, replay=True)
+        return [target for target, reason in queued if reason == "handoff_pending"]
+
+    def tick(
+        self, config: dict[str, Any], runtime: dict[str, Any], launched: list[Any], *, replay: bool = False
+    ) -> None:
+        """The supervisor's own scan, prune, dispatch and queue stages, in its order.
+
+        Only the boundary itself is replaced: no worktree is prepared and no
+        process is spawned, so `launched` is exactly what a worker would run.
+        """
+        from adapters.base import DeliveryResult
+
+        def deliver(request: Any) -> DeliveryResult:
+            launched.append(request)
+            run_id = f"run-{len(launched)}"
+            return DeliveryResult(
+                ok=True, target=request.agent_id, adapter="fake", mode="fake", auto_delivered=True,
+                manual_confirmation_required=False, run_id=run_id, session_id=run_id, resume_token=run_id,
+                pid=os.getpid(), command=["fake"], log_path=None, notes="delivered", metadata={},
+            )
+
+        def start(_config: dict[str, Any], event: dict[str, Any]) -> bool:
+            if event["reason"] != "owned_ready_dispatch":
+                return False
+            with mock.patch.dict(os.environ, {"AI_NAME": event["target_display_name"]}, clear=False):
+                return ai_status.main(["ai_status.py", "start", self.TASK_ID, "Dispatched"]) == 0
+
+        sv = self.supervisor
+        report = {"agent_adapters": {
+            agent: {"can_auto_deliver": True, "supported": True, "delivery_mode": "fake"} for agent in config["agents"]
+        }}
+        with (
+            mock.patch.object(sv, "prepare_worker_workspace", return_value=(True, None)),
+            mock.patch.object(sv, "launch_protection_refusal", return_value=None),
+            mock.patch.object(sv, "build_adapter", return_value=mock.Mock(deliver=deliver)),
+            mock.patch.object(sv, "sync_dispatched_task_status", side_effect=start),
+            # This host's own workers and git remote are not this fixture's.
+            mock.patch.object(sv, "agent_auto_dispatch_block_reason", return_value=None),
+            mock.patch.object(sv, "resolve_task_progress_head", return_value=None),
+        ):
+            self.watch_events.run_scan(config, runtime, replay)
+            sv.reconcile_queue_records(config, runtime)
+            sv.prune_event_queue(config, runtime)
+            sv.dispatch_ready_tasks(config, runtime, provider_report=report)
+            sv.process_queue(config, runtime, report)
+            sv.reconcile_queue_records(config, runtime)
+            sv.prune_event_queue(config, runtime)
+
+    def only_this_task(self) -> None:
+        """The default board's sample tasks would be dispatched beside the subject."""
+        self.edit_state(lambda state, task: state.update(tasks=[task]))
+
+    def launched_agents(self, launched: list[Any]) -> list[str]:
+        config = ai_status.status_runtime_config()
+        return [
+            self.supervisor.display_name_for(config, request.metadata.get("logical_agent_id") or request.agent_id)
+            for request in launched
+        ]
 
     # -- the reported defect ------------------------------------------------
 
@@ -8916,6 +8995,8 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         self.edit_state(review)
         state = self.assign(self.OLD)
         self.assertEqual(self.pending(state), [handoff])
+        # Not provably settled, so the record it might belong to stays with it.
+        self.assertEqual(self.task(state)["handoff_authorization"], self.authorization(self.OLD, self.REVIEWER))
 
     def test_a_live_lease_or_pending_approval_keeps_its_holders_handoff(self) -> None:
         worker = {"task_id": self.TASK_ID, "logical_agent_id": self.OLD.lower(), "provider": self.OLD.lower()}
@@ -8934,7 +9015,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                     self.edit_state(lambda _state, task, lease=lease: task.update(helper_execution_lease=lease))
                 self.write_workers(workers)
                 state = self.assign(self.NEW)
-                self.assertEqual(self.pending(state), before)
+                self.assertEqual(self.pending(state), [self.held(before[0], "owner", self.NEW)])
                 self.assertEqual(self.task(state)["handoff_authorization"], self.authorization(self.FIRST, self.OLD))
                 self.assertEqual([h["to"] for h in ai_status.load_logs()[-1]["protected_handoffs"]], [self.OLD])
                 # Once the lease is gone the same assignment finishes the job.
@@ -8943,6 +9024,236 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 state = self.assign(self.NEW)
                 self.assertEqual(self.pending(state), [])
                 self.assertNotIn("handoff_authorization", self.task(state))
+
+    def exited_waiting_run(self, agent: str, **fields: Any) -> dict[str, Any]:
+        return {
+            "run_id": "r", "task_id": self.TASK_ID, "logical_agent_id": agent.lower(), "provider": agent.lower(),
+            "status": "waiting_approval", "pid": 2**22 + 1, **fields,
+        }
+
+    def request_approval(self, agent: str, run_id: str = "r") -> str:
+        """A real pending request, as the permission hook records it."""
+        approval = self.approval_queue.create_approval(ai_status.status_runtime_config(), {
+            "provider": agent.lower(), "task_id": self.TASK_ID, "worker_run_id": run_id,
+            "tool_name": "Bash", "tool_input": {"command": "true"}, "risk_class": "needs_review",
+        })
+        return approval["approval_id"]
+
+    def test_an_open_approval_of_an_exited_but_resumable_run_keeps_its_handoff(self) -> None:
+        old, new = "Claude2", "Antigravity4"
+        for token in ("session_id", "resume_token"):
+            for decision in ("allow", "deny"):
+                with self.subTest(token=token, decision=decision):
+                    self.fresh()
+                    before = self.pending(self.transferred(old))[0]
+                    self.write_workers({"r": self.exited_waiting_run(old, **{token: "sess-1"})})
+                    approval_id = self.request_approval(old)
+                    config = ai_status.status_runtime_config()
+                    # The process is gone, and the queue itself keeps the request.
+                    self.assertFalse(ai_status.worker_has_live_runtime(self.exited_waiting_run(old)))
+                    self.assertEqual(self.approval_queue.prune_stale_approvals(config), [])
+
+                    for state in (self.assign(new), self.sync(), self.assign(new)):
+                        self.assertEqual(self.pending(state), [self.held(before, "owner", new)])
+                        self.assertEqual(self.task(state)["handoff_authorization"], self.authorization(self.FIRST, old))
+                        self.assertNotIn("handoff_authorization_history", self.task(state))
+                    self.assertEqual(
+                        [item["approval_id"] for item in self.approval_queue.list_pending(config)["pending"]], [approval_id]
+                    )
+
+                    self.approval_queue.resolve_approval(config, approval_id, decision=decision)
+                    state = self.assign(new)
+                    self.assertEqual(self.pending(state), [])
+                    self.assertNotIn("handoff_authorization", self.task(state))
+                    self.assertEqual(len(self.task(state)["handoff_authorization_history"]), 1)
+                    self.assertEqual(self.replayed_handoff_targets(), [])
+
+    def test_an_exited_waiting_run_without_a_resumable_request_is_cleaned_up(self) -> None:
+        """Exactly the requests the approval queue itself would prune protect nothing."""
+        claude, other = "Claude2", "Antigravity4"
+        for name, old, run, request in (
+            ("no_session", claude, {}, "r"),
+            ("no_request", claude, {"session_id": "s"}, None),
+            ("request_of_another_run", claude, {"session_id": "s"}, "other-run"),
+            ("provider_cannot_resume", other, {"session_id": "s"}, "r"),
+            ("run_already_failed", claude, {"session_id": "s", "status": "failed"}, "r"),
+            ("run_of_another_task", claude, {"session_id": "s", "task_id": "ODP-OTHER"}, "r"),
+        ):
+            with self.subTest(case=name):
+                self.fresh()
+                self.transferred(old)
+                self.write_workers({"r": self.exited_waiting_run(old, **run)})
+                if request:
+                    self.request_approval(old, request)
+                state = self.assign(other if old == claude else claude)
+                self.assertEqual(self.pending(state), [])
+                self.assertNotIn("handoff_authorization", self.task(state))
+
+    def test_unreadable_approval_queue_counts_as_held_only_for_a_waiting_run(self) -> None:
+        task = {"id": self.TASK_ID}
+        run = self.exited_waiting_run("Claude2", session_id="s")
+        for content in ("", "{", "[]", '{"pending": {}}'):
+            with self.subTest(content=content):
+                ai_status.APPROVAL_QUEUE_FILE.write_text(content, encoding="utf-8")
+                self.write_workers({"r": run})
+                self.assertTrue(ai_status.live_handoff_holder(task, "Claude2"))
+                self.write_workers({"r": {**run, "status": "running"}})
+                self.assertFalse(ai_status.live_handoff_holder(task, "Claude2"))
+
+    def test_repeating_the_assignment_after_the_lease_ends_settles_the_deferred_handoff(self) -> None:
+        """The first assign already moved the actors, so only its record tells the role."""
+        old, new = self.OLD, self.NEW
+        run = {"r": {"task_id": self.TASK_ID, "logical_agent_id": old.lower(), "provider": old.lower(),
+                     "status": "running", "pid": os.getpid()}}
+        for reviewer in (old, self.REVIEWER):  # the old owner takes the review seat, or no seat
+            for authorized in (True, False):
+                with self.subTest(reviewer=reviewer, authorized=authorized):
+                    self.fresh()
+                    before = self.pending(self.transferred(authorized=authorized))[0]
+                    self.write_workers(run)
+                    for state in (self.assign(new, reviewer), self.sync(), self.assign(new, reviewer)):
+                        self.assertEqual(self.pending(state), [self.held(before, "owner", new)])
+                        self.assertEqual("handoff_authorization" in self.task(state), authorized)
+
+                    self.write_workers({"r": {**run["r"], "status": "completed"}})
+                    state = self.assign(new, reviewer)
+                    self.assertEqual(self.pending(state), [])
+                    closed = [h for h in state["handoffs"] if h["task_id"] == self.TASK_ID]
+                    self.assertEqual(closed, [{
+                        **self.held(before, "owner", new), "status": "done", "resolved_at": "2026-12-14T14:00:00Z",
+                    }])
+                    self.assertNotIn("handoff_authorization", self.task(state))
+                    self.assertEqual(
+                        len(self.task(state).get("handoff_authorization_history", [])), 1 if authorized else 0
+                    )
+                    self.assertEqual(self.replayed_handoff_targets(), [])
+
+                    again = self.assign(new, reviewer)
+                    self.assertEqual(again["handoffs"], state["handoffs"])
+
+    def test_settling_a_deferred_handoff_takes_no_review_or_unattributed_handoff_with_it(self) -> None:
+        self.transferred(authorized=False)
+        self.write_workers({"r": {"task_id": self.TASK_ID, "logical_agent_id": self.OLD.lower(),
+                                  "provider": self.OLD.lower(), "status": "running", "pid": os.getpid()}})
+        self.assign(self.NEW, self.OLD)
+        kept = [
+            self.handoff(self.NEW, self.OLD),  # the current owner asks the current reviewer
+            self.handoff(self.FIRST, self.OLD, created_at="2026-12-14T13:30:00Z"),  # nobody recorded why
+            self.handoff("Codex", "Codex2"),
+        ]
+        state = ai_status.load_state()
+        state["handoffs"].extend(dict(h) for h in kept)
+        self.write_workers({})
+        ai_status.retire_superseded_assignment_handoffs(
+            state, self.task(state), previous_owner=self.NEW, previous_reviewer=self.OLD,
+            actor="Orchestrator", timestamp="2026-12-14T14:00:00Z",
+        )
+        self.assertEqual(self.pending(state), kept)
+
+    def test_regaining_the_role_makes_a_deferred_handoff_current_again(self) -> None:
+        before = self.pending(self.transferred())
+        self.write_workers({"r": {"task_id": self.TASK_ID, "logical_agent_id": self.OLD.lower(),
+                                  "provider": self.OLD.lower(), "status": "running", "pid": os.getpid()}})
+        self.assign(self.NEW, self.OLD)
+        # Back from the review seat to the owner it was handed the work as.
+        self.assertEqual(self.pending(self.assign(self.OLD, self.REVIEWER)), before)
+        self.write_workers({})
+        state = self.assign(self.OLD, self.REVIEWER)
+        self.assertEqual(self.pending(state), before)
+        self.assertEqual(self.task(state)["handoff_authorization"], self.authorization(self.FIRST, self.OLD))
+
+    # -- up to the worker launch boundary -----------------------------------
+
+    def test_three_rounds_and_restarts_launch_the_new_owner_once_and_the_old_never(self) -> None:
+        # The watcher transport with each switch, and the ready dispatcher alone.
+        for events_on, assignees in ((True, True), (True, False), (False, False)):
+            for watcher_state in ("kept", "lost"):
+                with self.subTest(events=events_on, watch_assignee_changes=assignees, watcher_state=watcher_state):
+                    self.fresh()
+                    config = self.scan_config(assignees=assignees)
+                    config["events"]["enqueue_runtime_events"] = events_on
+                    self.assign(self.FIRST)
+                    self.only_this_task()
+                    runtime = self.runtime_state.load_runtime_state(config)
+                    self.watch_events.run_scan(config, runtime, False)
+                    self.quota_transfer(self.FIRST, self.OLD)
+                    self.assign(self.NEW)
+
+                    launched: list[Any] = []
+                    for _round in range(3):
+                        self.sync()
+                        self.tick(config, runtime, launched)
+                    # A restart keeps the runs and the queue it persisted.
+                    restarted = json.loads(json.dumps(runtime))
+                    if watcher_state == "lost":
+                        for key in ("initialized_at", "tasks", "pending_handoff_keys", "seen_event_keys"):
+                            restarted.pop(key, None)
+                    for _round in range(2):
+                        self.tick(config, restarted, launched, replay=True)
+                    self.assertEqual(self.launched_agents(launched), [self.NEW])
+                    # Nor is the old owner merely waiting for this run to end.
+                    self.assertNotIn(
+                        self.OLD, [e["target_display_name"] for e in self.runtime_state.load_event_queue(config)]
+                    )
+
+    def test_an_event_queued_before_the_assignment_is_the_only_one_that_can_still_name_the_old_owner(self) -> None:
+        """`assign` owns the board, not the queue: it neither edits nor repeats what was queued.
+
+        KNOWN GAP, outside this command: `process_queue` re-judges execution
+        reasons only, so with the watcher transport on, an `assignee_changed` or
+        `handoff_pending` event queued earlier can still start the old owner.
+        This command guarantees that nothing queued from the assignment on does.
+        """
+        config = self.scan_config()
+        self.assign(self.FIRST)
+        self.only_this_task()
+        runtime = self.runtime_state.load_runtime_state(config)
+        self.watch_events.run_scan(config, runtime, False)
+        self.quota_transfer(self.FIRST, self.OLD)
+        self.assertEqual(
+            set(self.scan(config, runtime)), {(self.OLD, "assignee_changed"), (self.OLD, "handoff_pending")}
+        )
+        queue = Path(config["paths"]["event_queue"])
+        queued_before = queue.read_bytes()
+        earlier = {event["event_id"] for event in map(json.loads, queued_before.splitlines())}
+
+        self.assign(self.NEW)
+        self.assertEqual(queue.read_bytes(), queued_before)
+        later: list[tuple[str, str]] = []
+        for _round in range(3):
+            self.sync()
+            later += self.scan(config, runtime)
+        later += self.scan(config, json.loads(json.dumps(runtime)), replay=True)
+        self.assertEqual(later, [(self.NEW, "assignee_changed")])
+
+        launched: list[Any] = []
+        for _round in range(3):
+            self.tick(config, runtime, launched)
+        for request, agent in zip(launched, self.launched_agents(launched), strict=True):
+            if agent == self.OLD:
+                run = next(w for w in runtime["workers"].values() if w["request_snapshot"]["message"] == request.message)
+                self.assertIn(run["queue_event_id"], earlier)
+        self.assertLessEqual(len(launched), 1)
+
+    def test_a_dispatch_queued_for_the_old_owner_before_the_assignment_is_dropped(self) -> None:
+        """The ready dispatcher's own events, the transport the committed config uses."""
+        config = self.scan_config()
+        config["events"]["enqueue_runtime_events"] = False
+        self.assign(self.FIRST)
+        self.only_this_task()
+        runtime = self.runtime_state.load_runtime_state(config)
+        self.quota_transfer(self.FIRST, self.OLD)
+        launched: list[Any] = []
+        with mock.patch.object(self.supervisor, "process_queue"):
+            self.tick(config, runtime, launched)
+        self.assertEqual(
+            [(e["target_display_name"], e["reason"]) for e in self.runtime_state.load_event_queue(config)],
+            [(self.OLD, "owned_ready_dispatch")],
+        )
+        self.assign(self.NEW)
+        for _round in range(3):
+            self.tick(config, runtime, launched)
+        self.assertEqual(self.launched_agents(launched), [self.NEW])
 
     def test_unreadable_runtime_state_counts_as_held(self) -> None:
         task = {"id": self.TASK_ID}
@@ -8994,12 +9305,13 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             )
             state["handoffs"].extend(dict(h) for h in handoffs)
 
-        for name, handoffs, pair, bound in (
-            ("owner_moves", (cause,), (self.NEW, self.REVIEWER), True),
-            ("reviewer_moves", (cause,), (self.OLD, "Codex"), False),
+        for name, handoffs, pair, bound, kept in (
+            ("owner_moves", (cause,), (self.NEW, self.REVIEWER), True, [cause]),
+            ("reviewer_moves", (cause,), (self.OLD, "Codex"), False, [self.held(cause, "reviewer", "Codex")]),
             # Closing the second handoff would turn an ambiguous record into
             # the one licensed recovery.
-            ("ambiguous", (extra, cause), (self.NEW, self.REVIEWER), False),
+            ("ambiguous", (extra, cause), (self.NEW, self.REVIEWER), False,
+             [self.held(extra, "owner", self.NEW), cause]),
         ):
             with self.subTest(case=name):
                 self.fresh()
@@ -9007,7 +9319,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 self.edit_state(lambda state, task, handoffs=handoffs: recovering(state, task, *handoffs))
                 state = self.assign(*pair)
                 task = self.task(state)
-                self.assertEqual(self.pending(state), list(handoffs))
+                self.assertEqual(self.pending(state), kept)
                 self.assertEqual(task["merge_route"]["head"], head)
                 self.assertEqual(ai_status.merge_group_recovery_cause(task, state["handoffs"]) is not None, bound)
 

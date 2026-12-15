@@ -7594,15 +7594,40 @@ def live_handoff_holder(task: dict[str, Any], agent_name: str) -> bool:
     workers = runtime.get("workers", {}) if isinstance(runtime, dict) else None
     if not isinstance(workers, dict):
         return True
-    return any(
-        isinstance(worker, dict)
+    runs = {
+        run_id: worker
+        for run_id, worker in workers.items()
+        if isinstance(worker, dict)
         and str(worker.get("task_id") or "").strip() == task.get("id")
         and canonical_agent_name(normalize_worker_actor(worker)) == agent_name
-        and (
-            worker_has_live_runtime(worker)
-            or str(worker.get("status") or "").strip().lower() == "suspended_approval"
-        )
-        for worker in workers.values()
+    }
+    if any(
+        worker_has_live_runtime(worker)
+        or str(worker.get("status") or "").strip().lower() == "suspended_approval"
+        for worker in runs.values()
+    ):
+        return True
+    # A run whose process exited while it waited may still be resumed from its
+    # session. The approval queue decides which of those requests stay open.
+    waiting = {
+        run_id: worker
+        for run_id, worker in runs.items()
+        if str(worker.get("status") or "").strip().lower() == "waiting_approval"
+    }
+    if not waiting or not APPROVAL_QUEUE_FILE.exists():
+        return False
+    approvals = load_json_file(APPROVAL_QUEUE_FILE, None)
+    pending = approvals.get("pending", []) if isinstance(approvals, dict) else None
+    if not isinstance(pending, list):
+        return True
+    from approval_queue import _orphaned_worker_note
+
+    config = status_runtime_config()
+    return any(
+        isinstance(item, dict)
+        and item.get("worker_run_id") in waiting
+        and _orphaned_worker_note(config, item, waiting) is None
+        for item in pending
     )
 
 
@@ -7620,19 +7645,28 @@ def retire_superseded_assignment_handoffs(
     `persist_task_reassignment` closes the replaced actor's handoffs in the same
     write that moves a task; this is that rule for `assign`. A pending handoff is
     closed only when its addressee provably lost the role it was sent for: this
-    assignment replaced them, or they are the successor of a recorded transfer
-    and hold neither role now (what an earlier `assign` left behind). Any other
-    addressee, a live holder, and the handoffs a merge_group recovery is judged
-    by stay pending. Records are closed in place and the takeover authorization
-    moves to history; nothing is issued to the new actors.
+    assignment replaced them, an earlier one did and recorded it on the handoff,
+    or they are the successor of a recorded transfer and hold neither role now
+    (what an older `assign` left behind). Any other addressee stays pending.
+
+    The handoffs of a live holder, and those a merge_group recovery is judged by,
+    stay pending too, but carry `superseded_by_assignment`: once the hold ends
+    nothing else on the board still says which role was replaced, since the
+    actors already changed and a transfer may have no authorization record.
+    Regaining that role makes the handoff current again and drops the record.
+
+    Records are closed in place and the takeover authorization moves to history
+    once its own handoff is settled; nothing is issued to the new actors.
     """
     task_id = task["id"]
     owner = canonical_agent_name(task.get("owner"))
     reviewer = canonical_agent_name(task.get("reviewer"))
-    if merge_group_route_recovery_hold(
-        {**task, "reviewer": previous_reviewer}, state.get("handoffs")
-    ):
-        return {}
+    holders = {"owner": owner, "reviewer": reviewer}
+    recovery_held = bool(
+        merge_group_route_recovery_hold(
+            {**task, "reviewer": previous_reviewer}, state.get("handoffs")
+        )
+    )
 
     replaced: dict[str, str] = {}
     if previous_reviewer and previous_reviewer != reviewer:
@@ -7647,20 +7681,34 @@ def retire_superseded_assignment_handoffs(
         transferred_from = canonical_agent_name(authorization.get("transferred_from"))
 
     audit: dict[str, Any] = {}
+    transfer_unsettled = False
     for handoff in state.get("handoffs", []):
         if handoff.get("task_id") != task_id or handoff.get("status") == "done":
             continue
         target = canonical_agent_name(handoff.get("to"))
-        role = replaced.get(target)
-        if (
-            role is None
-            and target
+        is_transfer = bool(
+            target
             and target == successor
-            and target not in {owner, reviewer}
             and canonical_agent_name(handoff.get("from")) == transferred_from
-        ):
-            role = "owner"
+        )
+        recorded = handoff.get("superseded_by_assignment")
+        role = recorded.get("role") if isinstance(recorded, dict) else None
+        if role in holders:
+            if holders[role] == target:
+                handoff.pop("superseded_by_assignment")
+                role = None
+        else:
+            role = replaced.get(target)
+            if role is None and is_transfer and target not in holders.values():
+                role = "owner"
+            if role is not None:
+                handoff["superseded_by_assignment"] = {
+                    "role": role,
+                    "replaced_by": holders[role],
+                    "by": actor,
+                }
         if role is None:
+            transfer_unsettled = transfer_unsettled or is_transfer
             continue
         record = {
             "from": handoff.get("from"),
@@ -7668,19 +7716,20 @@ def retire_superseded_assignment_handoffs(
             "created_at": handoff.get("created_at"),
             "role": role,
         }
-        if live_handoff_holder(task, target):
+        if recovery_held or live_handoff_holder(task, target):
+            transfer_unsettled = transfer_unsettled or is_transfer
             audit.setdefault("protected_handoffs", []).append(record)
             continue
         handoff["status"] = "done"
         handoff["resolved_at"] = timestamp
-        handoff["superseded_by_assignment"] = {
-            "role": role,
-            "replaced_by": owner if role == "owner" else reviewer,
-            "by": actor,
-        }
         audit.setdefault("superseded_handoffs", []).append(record)
 
-    if successor and successor != owner and not live_handoff_holder(task, successor):
+    if (
+        successor
+        and successor != owner
+        and not (recovery_held or transfer_unsettled)
+        and not live_handoff_holder(task, successor)
+    ):
         history = task.get("handoff_authorization_history", [])
         if not isinstance(history, list):
             raise SystemExit("Invalid handoff_authorization_history; refusing to overwrite transfer evidence")
