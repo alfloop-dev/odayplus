@@ -5817,6 +5817,7 @@ def _native_decision(path: Any, action: str, held: str, snapshot: str | None) ->
             "stage": "READY", "version": 1, "snapshotId": snapshot, "auditEvents": [],
             "parsedFields": {
                 "address": {"normalizedValue": "Manual address 1"},
+                "providerListingId": {"normalizedValue": "6001"},
                 "rent": {"normalizedValue": "1", "correctedValue": rent},
                 "areaPing": {"normalizedValue": "22.5"},
             },
@@ -5864,6 +5865,9 @@ _NATIVE_DECISIONS = [
 def test_intake_rules_accept_what_the_native_owner_persists(
     tmp_path: Any, action: str, held: str, snapshot: str | None
 ) -> None:
+    from modules.listing.application.intake_authorization import mask_intake, mask_listing
+    from shared.auth import DataClassification, Principal, Role, Scope
+
     bj = fixtures.bj
     native = _native_decision(tmp_path, action, held, snapshot)
     states = {
@@ -5900,14 +5904,33 @@ def test_intake_rules_accept_what_the_native_owner_persists(
     if held == "same":
         assert set(web.intake["matchResult"]) == set(native["after"]["matchResult"])
 
+    # Nothing of the submission moves, also where the source URL is masked.
+    internal = Principal(
+        fixtures.account_id("intake.manager"), frozenset({Role.SITE_REVIEWER}),
+        Scope(tenant_id=fixtures.TENANT, clearance=DataClassification.INTERNAL),
+    )
+    masked = {side: mask_intake(internal, native[side]) for side in ("before", "after")}
+    assert native["before"]["originalUrl"] and masked["before"]["originalUrl"] is None
+    for view in (native, masked):
+        assert bj.intake_submission_changes(view["before"], view["after"]) == []
+        assert bj.intake_unusable_fields(action, view["before"]["parsedFields"]) == []
+
     if action not in {"create", "revise", "duplicate"}:
         assert native["rows_after"] == native["rows_before"]
         return
     row = native["rows_after"][target_id]
     prior = native["rows_before"].get(target_id)
     assert bj.find_surrogate_values(row) == []
-    expected_url = native["before"]["originalUrl"] if action == "create" else prior["sourceUrl"]
-    assert row["sourceUrl"] == expected_url
+    for intake, held_row, served in (
+        (native["before"], prior, row),
+        (masked["before"], prior and mask_listing(internal, prior), mask_listing(internal, row)),
+    ):
+        source = bj.intake_listing_source(action, intake, held_row)
+        assert {key: served[key] or None for key in source} == {
+            key: value or None for key, value in source.items()
+        }
+    assert source["address"] == "Manual address 1" and source["heatZoneId"] == "HZ-01"
+    assert source["sourceListingId"] == "6001"
     facts = bj.intake_effective_facts(native["before"]["parsedFields"])
     assert facts == {"rentPerMonth": "54000", "areaPing": "22.5"}
     kept_before, kept_after = (
@@ -6753,3 +6776,240 @@ def test_intake_receipt_without_a_required_check_is_blocked(action: str, check: 
     assert len(kept) == len(entry["checks"]) - 1
     entry["checks"] = kept
     _resealed_refusal(receipt)
+
+
+# The submission stays as it was read (review round 21) -----------------------
+
+SUBMISSION, FIELDS = "readback:intake_submission_unchanged", "read:decision_fields"
+
+
+def test_submitted_field_rules_are_the_owners() -> None:
+    from modules.external_data.application import assisted_intake as owner
+
+    bj = fixtures.bj
+    assert bj.INTAKE_REQUIRED_FIELDS == owner.ASSISTED_ENTRY_REQUIRED_FIELDS
+    for value in (None, "", "0", 0, -1, "x", "54000", 22.5):
+        for corrected in (None, "", "7"):
+            cells = {
+                "address": {"normalizedValue": "Offline road 1"},
+                "rent": {"normalizedValue": value, "correctedValue": corrected},
+                "areaPing": {"normalizedValue": "20"},
+            }
+            effective = owner.effective_fields(cells)
+            assert bj.intake_effective_fields(cells) == effective
+            assert bj.intake_unusable_fields("create", cells) == (
+                owner.missing_assisted_entry_fields(effective)
+            )
+
+
+@pytest.mark.parametrize("action", ["create", "revise", "duplicate", "quarantine", "reject"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda i: i["parsedFields"]["rent"].update(correctedValue=99000),
+        lambda i: i["parsedFields"]["rent"].update(sourceValue="other"),
+        lambda i: i["parsedFields"].pop("address"),
+        lambda i: i.update(originalUrl="https://other-portal.example.invalid/1"),
+        lambda i: i.update(originalUrl=None),
+        lambda i: i.update(heatZoneId="HZ-99"),
+        lambda i: i.update(submitter="someone-else"),
+    ],
+    ids=["corrected", "source_value", "field_lost", "other_site", "url_lost", "zone", "new_key"],
+)
+def test_decision_may_not_rewrite_the_submission(action: str, change: Any) -> None:
+    web = _DecidedWeb(change)
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", SUBMISSION)
+    assert "other-portal" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("method", ["POST", "GET"])
+def test_decision_reply_and_readback_both_serve_the_submission(method: str) -> None:
+    web = _OneReplyWeb(
+        method,
+        f"{INTAKE_PATH}/decide" if method == "POST" else INTAKE_PATH,
+        lambda p: p["parsedFields"]["rent"].update(correctedValue=99000),
+        lambda p: p["version"] == 4,
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", SUBMISSION)
+
+
+@pytest.mark.parametrize("field", ["address", "sourceListingId", "heatZoneId"])
+@pytest.mark.parametrize("value", ["Other 2", None])
+@pytest.mark.parametrize("action", ["create", "revise", "duplicate"])
+def test_decided_listing_is_at_and_from_the_right_place(
+    action: str, value: Any, field: str
+) -> None:
+    listing = "L-2030" if action == "create" else "L-2024"
+    status = "new" if action == "create" else "watching"
+    web = _OneReplyWeb(
+        "GET",
+        LISTINGS_PATH,
+        lambda p: next(row for row in p["listings"] if row["id"] == listing).update({field: value}),
+        lambda p: any(row["id"] == listing and row["status"] == status for row in p["listings"]),
+    )
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", OUTCOME)
+
+
+def test_created_listing_takes_the_corrected_address_and_rent() -> None:
+    web = fixtures.BusinessWeb()
+    web.intake["parsedFields"]["address"]["correctedValue"] = "Corrected road 9"
+    web.intake["parsedFields"]["rent"]["correctedValue"] = "61000"
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    assert web.listings[-1]["address"] == "Corrected road 9"
+    facts = receipt["journeys"]["intake"]["captured"]["intake_effective_facts"]
+    assert facts["rentPerMonth"] == "61000"
+    # Neither the address nor the source URL is receipt evidence.
+    sealed = json.dumps(receipt, ensure_ascii=False)
+    for private in ("Corrected road 9", "Offline road", "broker.example.invalid"):
+        assert private not in sealed
+
+
+@pytest.mark.parametrize("url", ["masked", "absent"])
+def test_masked_or_absent_source_url_still_passes(url: str) -> None:
+    class Web(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if url == "masked":  # as mask_intake and mask_listing serve it
+                for row in (resp.payload, *(resp.payload.get("listings") or [])):
+                    for key in ("originalUrl", "sourceUrl"):
+                        if key in row:
+                            row[key], row[f"{key}_masked"] = None, True
+            return resp
+
+    web = Web()
+    if url == "absent":
+        web.intake["originalUrl"] = web.intake["snapshotId"] = None
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+
+
+@pytest.mark.parametrize(
+    "action,field,cell",
+    [
+        ("create", "address", None),
+        ("create", "address", {"normalizedValue": "  "}),
+        ("create", "rent", {"normalizedValue": "0"}),
+        ("create", "rent", {"normalizedValue": True}),
+        ("create", "areaPing", {"normalizedValue": "nan"}),
+        ("create", "floor", {"normalizedValue": None, "masked": True}),
+        ("revise", "rent", {"normalizedValue": None, "masked": True}),
+        ("revise", "areaPing", {"normalizedValue": ""}),
+    ],
+)
+def test_fields_the_decision_cannot_copy_block_before_any_write(
+    action: str, field: str, cell: Any
+) -> None:
+    web = fixtures.BusinessWeb()
+    web.intake["parsedFields"][field] = cell
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    _assert_only_journey_fails(receipt, "intake", FIELDS, status="BLOCKED")
+    requests = receipt["journeys"]["intake"]["requests"]
+    assert requests["business_writes"] == requests["worker_or_provider_triggers"] == 0
+    assert not web.writes_to("/network-listings/") and not web.writes_to("/canonical-intakes")
+
+
+@pytest.mark.parametrize("action", ["revise", "duplicate", "quarantine", "reject"])
+def test_decisions_that_do_not_need_the_address_run_without_it(action: str) -> None:
+    web = fixtures.BusinessWeb()
+    del web.intake["parsedFields"]["address"]
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    _assert_full(receipt)
+
+
+def _full_run(journey_id: str, action: str) -> dict[str, Any]:
+    if journey_id == "intake":
+        receipt, _, _ = fixtures.run(scope=_intake_scope(action))
+    elif action in RESULT_KEYS:
+        web, scope = _computed(action)
+        receipt, _, _ = fixtures.run(web, scope=scope)
+    else:
+        receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    return receipt
+
+
+@pytest.mark.parametrize(
+    "journey_id,action",
+    [
+        *((journey_id, "") for journey_id in fixtures.bj.JOURNEY_IDS if journey_id != "intake"),
+        *(("growth", action) for action in sorted(RESULT_KEYS)),
+        *(("intake", action) for action in ("create", "revise", "duplicate", "quarantine", "reject")),
+    ],
+)
+def test_receipt_needs_every_check_the_run_recorded(journey_id: str, action: str) -> None:
+    receipt = _full_run(journey_id, action)
+    spec = fixtures.bj.JOURNEYS_BY_ID[journey_id]
+    entry = receipt["journeys"][journey_id]
+    recorded = entry["checks"]
+    for index, row in enumerate(recorded):
+        entry["checks"] = recorded[:index] + recorded[index + 1 :]
+        problems = fixtures.bj.journey_receipt_problems(spec, entry)
+        assert problems == [f"journey missing required checks: {[row['name']]}"]
+    _resealed_refusal(receipt, journey_id)
+
+
+@pytest.mark.parametrize(
+    "journey_id,slot",
+    [(spec.journey_id, slot) for spec in fixtures.bj.JOURNEYS for slot in spec.actors],
+)
+def test_every_actor_needs_all_four_identity_proofs(journey_id: str, slot: str) -> None:
+    receipt, _, _ = fixtures.run()
+    entry = receipt["journeys"][journey_id]
+    proofs = {
+        f"session:{slot}_password_login", f"session:{slot}_resolves_account",
+        f"actor:{slot}_authoritative_roles", f"actor:{slot}_not_platform_admin",
+    }
+    recorded = entry["checks"]
+    assert proofs <= {row["name"] for row in recorded}
+    for proof in proofs:
+        entry["checks"] = [row for row in recorded if row["name"] != proof]
+        _resealed_refusal(receipt, journey_id)
+
+
+def test_receipt_without_any_actor_check_is_blocked_for_all_six() -> None:
+    receipt, _, _ = fixtures.run()
+    for entry in receipt["journeys"].values():
+        entry["checks"] = [
+            row for row in entry["checks"] if not row["name"].startswith(("session:", "actor:"))
+        ]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {
+        f"business_journey:{journey_id}" for journey_id in fixtures.bj.JOURNEY_IDS
+    }
+    _assert_gate_refuses(receipt, "expansion")
+
+
+@pytest.mark.parametrize("journey_id,rows", [("expansion", "ui_checks"), ("growth", "job_refs")])
+@pytest.mark.parametrize("fault", ["failed_first", "failed_last", "repeated", "unnamed", "lost"])
+def test_one_recorded_outcome_per_ui_check_and_job(journey_id: str, rows: str, fault: str) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    held = receipt["journeys"][journey_id][rows]
+    (only,) = held
+    failed = {**only, "status": "FAILED", "exit_code": 1}
+    if fault == "failed_first":
+        held.insert(0, failed)
+    elif fault == "failed_last":
+        held.append(failed)
+    elif fault == "repeated":
+        held.append(deepcopy(only))
+    elif fault == "unnamed":
+        held.append(None)
+    else:
+        held.clear()
+    _resealed_refusal(receipt, journey_id)
+
+
+@pytest.mark.parametrize("journey_id,rows", [("operations", "ui_checks"), ("operations", "job_refs")])
+def test_outcome_of_an_undeclared_ui_check_or_job_is_refused(journey_id: str, rows: str) -> None:
+    receipt, _, _ = fixtures.run()
+    source = {"ui_checks": "expansion", "job_refs": "growth"}[rows]
+    receipt["journeys"][journey_id][rows] = deepcopy(receipt["journeys"][source][rows])
+    _resealed_refusal(receipt, journey_id)

@@ -94,6 +94,7 @@ import re
 import sys
 import time
 import urllib.parse
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -291,6 +292,13 @@ INTAKE_FACT_FIELDS: Mapping[str, str] = {
     "areaPing": "areaPing",
     "floor": "floor",
 }
+#: All that ``decide_intake`` may change on the intake itself; the submission
+#: (parsed and corrected fields, address, source, custody) stays as it was read.
+INTAKE_DECISION_FIELDS = frozenset({"stage", "matchResult", "auditEvents", "version", "updatedAt"})
+#: Listing fields the run compares but the receipt never keeps.
+INTAKE_LISTING_SOURCE_FIELDS = ("address", "sourceUrl", "sourceListingId", "heatZoneId")
+#: ``ASSISTED_ENTRY_REQUIRED_FIELDS`` of assisted_intake.py, needed by ``create``.
+INTAKE_REQUIRED_FIELDS = ("address", "rent", "areaPing")
 AUDIT_EVENTS_PATH = "/api/v1/audit/events"
 #: ``event_type`` of the API's RBAC allow/deny decisions (shared/audit/policy.py).
 SECURITY_EVENT_TYPE = "security.authorization"
@@ -3004,17 +3012,90 @@ def _measure_equal(left: Any, right: Any) -> bool:
         return False
 
 
-def intake_effective_facts(parsed_fields: Any) -> dict[str, Any]:
-    """The submitted facts a decision copies; a correction wins, as in the owner's
-    ``effective_fields``. A field the intake never had is left out."""
+def intake_effective_fields(parsed_fields: Any) -> dict[str, Any]:
+    """Mirror of the owner's ``effective_fields``: a correction wins.
 
-    facts: dict[str, Any] = {}
-    for name, field_name in INTAKE_FACT_FIELDS.items():
-        cell = _as_dict(parsed_fields).get(field_name)
-        if isinstance(cell, dict):
-            corrected = cell.get("correctedValue")
-            facts[name] = cell.get("normalizedValue") if corrected in (None, "") else corrected
-    return facts
+    A field the intake never had is left out. The anti-drift suite binds the two.
+    """
+
+    return {
+        name: cell.get("normalizedValue")
+        if cell.get("correctedValue") in (None, "")
+        else cell["correctedValue"]
+        for name, cell in _as_dict(parsed_fields).items()
+        if isinstance(cell, dict)
+    }
+
+
+def intake_effective_facts(parsed_fields: Any) -> dict[str, Any]:
+    """The effective fields a decision copies into its listing, by listing name."""
+
+    values = intake_effective_fields(parsed_fields)
+    return {name: values[key] for name, key in INTAKE_FACT_FIELDS.items() if key in values}
+
+
+def intake_unusable_fields(action: Any, parsed_fields: Any) -> list[str]:
+    """Submitted fields ``decide_intake`` would copy that it, or this run, cannot use.
+
+    ``create`` needs the owner's required fields; ``revise`` takes the ones the
+    intake has. A masked value cannot be compared with the listing it is written
+    to. The other actions copy no field.
+    """
+
+    if action not in ("create", "revise"):
+        return []
+    cells = _as_dict(parsed_fields)
+    values = intake_effective_fields(cells)
+    copied = [*INTAKE_FACT_FIELDS.values()]
+    if action == "create":
+        copied += ["address", "providerListingId"]
+    unusable = {name for name in copied if _as_dict(cells.get(name)).get("masked") is True}
+    for name in INTAKE_REQUIRED_FIELDS:
+        value = values.get(name)
+        if name == "address":
+            usable = action == "revise" or _nonempty_str(value)
+        elif action == "revise" and name not in values:
+            usable = True
+        else:
+            try:
+                number = math.nan if isinstance(value, bool) else float(value)
+            except (OverflowError, TypeError, ValueError):
+                number = math.nan
+            usable = math.isfinite(number) and (number > 0 or action == "revise")
+        if not usable:
+            unusable.add(name)
+    return sorted(unusable)
+
+
+def intake_submission_changes(before: Any, served: Any) -> list[str]:
+    """Names (never values) of submission fields that differ between two replies."""
+
+    old, new = _as_dict(before), _as_dict(served)
+    return sorted(
+        name
+        for name in (old.keys() | new.keys()) - INTAKE_DECISION_FIELDS
+        if (name in old) != (name in new) or not _same_json(old.get(name), new.get(name))
+    )
+
+
+def intake_listing_source(
+    action: Any, intake: Mapping[str, Any], prior_listing: Any
+) -> dict[str, Any]:
+    """Where the decided listing is and came from, as the owner leaves it.
+
+    ``create`` copies it from the intake; no decision edits it on an existing
+    listing. Compared in the run only: addresses stay out of the receipt.
+    """
+
+    if action != "create":
+        return {key: _as_dict(prior_listing).get(key) for key in INTAKE_LISTING_SOURCE_FIELDS}
+    values = intake_effective_fields(intake.get("parsedFields"))
+    return {
+        "address": values.get("address"),
+        "sourceUrl": intake.get("originalUrl"),
+        "sourceListingId": values.get("providerListingId"),
+        "heatZoneId": intake.get("heatZoneId"),
+    }
 
 
 def intake_target_listing_valid(
@@ -4586,6 +4667,18 @@ class JourneyRunner:
                 "the match held before the decision must admit it; a duplicate must already "
                 "match the authorized existing listing",
                 "scope-authorization",
+            ):
+                return None
+            unusable = intake_unusable_fields(
+                _as_dict(self.scope.writes.get("decide")).get("action"), payload.get("parsedFields")
+            )
+            if not self.result.check(
+                not unusable,
+                "read:decision_fields",
+                "complete"
+                if not unusable
+                else f"fields missing, invalid or masked for this decision: {unusable}",
+                "business-data",
             ):
                 return None
         if self.spec.journey_id == "intake" and _as_dict(self.scope.writes.get("decide")).get(
@@ -6433,18 +6526,19 @@ class JourneyRunner:
                     matches[0] if len(matches) == 1 else None,
                 )
             )
-            # A created listing cites the intake's own address; no decision edits
-            # an existing one's. Compared here, never written to the receipt.
-            source_url = (
-                self.before_payload.get("originalUrl")
-                if action == "create"
-                else self.before_listings.get(str(target_id), {}).get("sourceUrl")
+            source = intake_listing_source(
+                action, self.before_payload, self.before_listings.get(str(target_id))
             )
             ok = (
                 ok
                 and not snapshot.failed
                 and snapshot.status == 200
-                and all(_same_json(row.get("sourceUrl"), source_url) for row in matches)
+                and all(
+                    # An absent fact is stored as "" or null.
+                    _same_json(row.get(key) or None, value or None)
+                    for row in matches
+                    for key, value in source.items()
+                )
                 and intake_target_listing_valid(
                     action=action,
                     before_listing=before_listing,
@@ -6468,8 +6562,24 @@ class JourneyRunner:
                 "data-binding",
             ):
                 return False
-        return self.result.check(bool(ok), "readback:intake_decision_outcome",
-                                 "fresh decision must bind the durable target/stage", "durable-readback")
+        if not self.result.check(bool(ok), "readback:intake_decision_outcome",
+                                 "fresh decision must bind the durable target/stage", "durable-readback"):
+            return False
+        changed = sorted(
+            {
+                name
+                for served in (post_payload, payload)
+                for name in intake_submission_changes(self.before_payload, served)
+            }
+        )
+        return self.result.check(
+            not changed,
+            "readback:intake_submission_unchanged",
+            "the submission read before the decision is the one its reply and readback serve"
+            if not changed
+            else f"changed={changed}",
+            "durable-readback",
+        )
 
     def _domain_audit_row(self, audit: DomainAuditSpec) -> dict[str, Any] | None:
         """The new row of the record's own durable audit trail for this write."""
@@ -8517,6 +8627,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         problems.append("audit refs must be exactly one per write")
     raw_job_refs = entry.get("job_refs")
     job_refs = raw_job_refs if isinstance(raw_job_refs, list) else []
+    if not isinstance(raw_job_refs, list) or len(raw_job_refs) != (spec.job is not None):
+        problems.append("job refs must be exactly one per declared job")
     if spec.job is not None:
         expected_job_id = captures.get(spec.job.id_capture)
         expected_result_id = (
@@ -8713,6 +8825,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             problems.append("durable job reference missing or not succeeded")
     raw_ui_rows = entry.get("ui_checks")
     ui_rows = raw_ui_rows if isinstance(raw_ui_rows, list) else []
+    # A failed check ends the run, so a second row for it was never recorded.
+    if not isinstance(raw_ui_rows, list) or sorted(
+        str(_as_dict(row).get("name")) for row in ui_rows
+    ) != sorted(check.name for check in spec.ui_checks):
+        problems.append("live UI checks must be exactly one per declared check")
     for check in spec.ui_checks:
         captures = _as_dict(entry.get("captured"))
         fresh_solve = spec.journey_id != "expansion" or _nonempty_str(
@@ -8873,7 +8990,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
     else:
         malformed_checks = False
         failed_checks: list[str] = []
-        passed_checks: set[str] = set()
+        passed_checks: Counter[str] = Counter()
         for item in raw_checks:
             if (
                 not isinstance(item, dict)
@@ -8885,14 +9002,39 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 continue
             name = item["name"]
             if item["ok"]:
-                passed_checks.add(name)
+                passed_checks[name] += 1
             else:
                 failed_checks.append(name)
         if malformed_checks:
             problems.append("journey recorded malformed check")
         if failed_checks:
             problems.append(f"journey recorded failed checks: {failed_checks[:5]}")
+        # Every check a completed run records, as often as it records it.
+        reading = {spec.read.actor, *(extra.actor for extra in spec.extra_reads)}
         required_checks = [
+            *(
+                name
+                for slot in spec.actors
+                for name in (
+                    f"session:{slot}_password_login",
+                    f"session:{slot}_resolves_account",
+                    f"actor:{slot}_authoritative_roles",
+                    f"actor:{slot}_not_platform_admin",
+                )
+            ),
+            f"read:{spec.read.name}",
+            *(
+                f"read:{spec.read.name}:{proof}"
+                for proof in ("live", "provenance", "model_provenance")
+            ),
+            *(f"read:{spec.read.name}:capture:{name}" for name in spec.read.capture),
+            *(f"read:{extra.name}" for extra in spec.extra_reads),
+            "read:record_identity",
+            *(
+                f"grant:{slot}_authorized_read"
+                for slot in spec.granted_actors
+                if slot not in reading
+            ),
             "runtime:bff_release_binding",
             "grant:distinct_evidence",
             f"read:{spec.read.name}:scope_binding",
@@ -8925,6 +9067,12 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             )
         for step in spec.writes:
             required_checks.extend([f"write:{step.name}", f"audit:{step.name}"])
+            required_checks.extend(f"write:{step.name}:capture:{name}" for name in step.capture)
+        if spec.disclosure_keys:
+            required_checks.append("disclosure:workspace_payload")
+        if spec.ui_checks:
+            required_checks.append("ui:live_browser")
+            required_checks.extend(f"ui:{check.name}" for check in spec.ui_checks)
         if spec.job is not None:
             required_checks.extend(
                 ["job:terminal_succeeded", "job:business_result", "job:durable_result"]
@@ -8946,16 +9094,24 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "read:price_action_separation",
                     "read:price_action_trail",
                     "read:price_action_optimization",
+                    "write:adlift_job:live",
                     "readback:price_action_outcome",
                 ]
             )
+            if any("post_report_provenance" in _as_dict(ref) for ref in job_refs):
+                required_checks.append("write:adlift_job:sync_result")
             if authorized_actions.get("price_action") == "approve":
                 required_checks.append("write:price_action:approval_record")
             elif str(authorized_actions.get("price_action")) in PRICEOPS_RESULTS:
                 required_checks.append("write:price_action:result")
         if spec.journey_id == "intake":
             required_checks.extend(
-                ["read:decision_admission", "readback:intake_decision_outcome"]
+                [
+                    "read:decision_admission",
+                    "read:decision_fields",
+                    "readback:intake_decision_outcome",
+                    "readback:intake_submission_unchanged",
+                ]
             )
             if str(authorized_actions.get("decide")) in {"create", "revise", "duplicate"}:
                 required_checks.extend(["read:listing_inventory", "readback:target_listing_live"])
@@ -8963,9 +9119,21 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 required_checks.extend(
                     ["read:target_listing_binding", "read:target_snapshot_evidence"]
                 )
+        if spec.journey_id == "governance":
+            # The readback audits the decision, then the trail is audited again.
+            required_checks.extend(["readback:governance_written_decision", "audit:decision"])
+        if spec.journey_id == "franchise":
+            required_checks.append("readback:written_record_identity")
         if spec.journey_id == "expansion":
             required_checks.extend(
                 [
+                    # Solve and submit check their reply and the fresh GET.
+                    *["write:solve:live_lease_provenance"] * 2,
+                    *["write:submit:live_lease_provenance"] * 2,
+                    "write:decide:live_lease_provenance",
+                    f"read:approver_{spec.read.name}:live",
+                    f"readback:approver_{spec.readback.name}",
+                    f"readback:approver_{spec.readback.name}:live",
                     "preflight:existing_disclosure_prerequisite",
                     "read:operator_solve_binding",
                     "read:prior_solve_time",
@@ -8999,7 +9167,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             required_checks.extend(
                 ["policy:blocked_source_rejected", f"audit:{spec.policy.submit.name}"]
             )
-        missing_checks = [name for name in required_checks if name not in passed_checks]
+        missing_checks = sorted((Counter(required_checks) - passed_checks).elements())
         if missing_checks:
             problems.append(f"journey missing required checks: {missing_checks[:5]}")
     if entry.get("blockers"):

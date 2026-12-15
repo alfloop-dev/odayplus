@@ -368,6 +368,8 @@ class BusinessWeb:
                           "sourceId": "broker-desk", "status": "new", "snapshotId": "snap-0",
                           "sourceEvidence": ["snap-0"],
                           "sourceUrl": "https://broker.example.invalid/listing/2024",
+                          "sourceListingId": "2024", "heatZoneId": "HZ-01",
+                          "address": "Offline road 24",
                           "rentPerMonth": 52000.0, "areaPing": 20.0, "floor": "1F"}]
         self.governance = {
             "approvals": [
@@ -433,7 +435,10 @@ class BusinessWeb:
             "intakeMethod": "ASSISTED_MANUAL",
             "originalUrl": "https://broker.example.invalid/listing/6001",
             "snapshotId": "snap-1",
+            "heatZoneId": "HZ-01",
             "parsedFields": {
+                "address": {"normalizedValue": "Offline road 1"},
+                "providerListingId": {"normalizedValue": "6001"},
                 "rent": {"normalizedValue": 54000.0},
                 "areaPing": {"normalizedValue": 22.0},
                 "floor": {"normalizedValue": "2F"},
@@ -1225,9 +1230,12 @@ class BusinessWeb:
                 self.intake["version"] += 1
                 self.intake["stage"] = {"quarantine": "QUARANTINED", "reject": "FAILED"}.get(action, "READY")
                 snapshot_id = self.intake.get("snapshotId")
-                facts = {
-                    key: value["normalizedValue"] for key, value in self.intake["parsedFields"].items()
-                }
+                from modules.external_data.application.assisted_intake import effective_fields
+
+                facts = effective_fields(self.intake["parsedFields"])
+                # The listing repository stores numbers, whatever the form supplied.
+                facts.update({key: float(facts[key]) for key in ("rent", "areaPing")
+                              if action in {"create", "revise"}})
                 match = self.intake.get("matchResult")
                 retarget = {"confidence": None, "agreeingSignals": [], "contradictingSignals": []}
                 if action == "create":
@@ -1237,6 +1245,8 @@ class BusinessWeb:
                         "status": "new", "snapshotId": snapshot_id,
                         "sourceEvidence": [snapshot_id] if snapshot_id else [],
                         "sourceUrl": self.intake["originalUrl"],
+                        "sourceListingId": facts.get("providerListingId") or "",
+                        "heatZoneId": self.intake["heatZoneId"], "address": facts["address"],
                         "rentPerMonth": facts["rent"], "areaPing": facts["areaPing"],
                         "floor": facts["floor"],
                     })
