@@ -81,14 +81,17 @@ class ClaudeCLIAdapter(FileInboxAdapter):
         # CLI renews its own login during the one run launched below, so a
         # copy of that login the env dropped is recorded first; a slot that
         # cannot record it takes the not-ready path like one without a login.
-        auth_ready = claude_auth_ready(cli, env=env) and claude_login_launchable(env)
-        if not cli or not auth_ready:
+        auth_ready = claude_auth_ready(cli, env=env)
+        launchable = auth_ready and claude_login_launchable(env)
+        if not cli or not launchable:
+            if not cli:
+                state = "unavailable"
+            elif auth_ready or getattr(env, "login_unsettled", False):
+                state = "held back because this slot's login-copy record could not be read or written"
+            else:
+                state = "not authenticated"
             if not inbox_fallback_enabled(self.config, default="claude", provider_id=provider_id):
-                reason = (
-                    "Claude CLI is unavailable; inbox fallback is disabled for this provider."
-                    if not cli
-                    else "Claude CLI is not authenticated; inbox fallback is disabled for this provider."
-                )
+                reason = f"Claude CLI is {state}; inbox fallback is disabled for this provider."
                 return DeliveryResult(
                     ok=False,
                     adapter=self.name,
@@ -102,10 +105,7 @@ class ClaudeCLIAdapter(FileInboxAdapter):
             result = super().deliver(request)
             result.adapter = self.name
             result.mode = "file_inbox"
-            if not cli:
-                result.notes = f"{result.notes}. Claude CLI is unavailable, so inbox fallback was used."
-            else:
-                result.notes = f"{result.notes}. Claude CLI is not authenticated, so inbox fallback was used."
+            result.notes = f"{result.notes}. Claude CLI is {state}, so inbox fallback was used."
             return result
 
         runtime = provider_section(

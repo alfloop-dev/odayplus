@@ -1591,6 +1591,9 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                             ok, message, result = supervisor.start_worker_for_request(
                                 config, state, {}, request, queue_event_id="wake", attempt_count=1, event_id_for_log="wake"
                             )
+                        # The same fault seen directly at the adapter, for its stated reason.
+                        with mock.patch("adapters.base.spawn_background_process", side_effect=self._fake_spawn) as again:
+                            error = "" if ok else ClaudeCLIAdapter(config=config, provider_capabilities={}).deliver(request).error or ""
                     finally:
                         if restore is not None:
                             restore.chmod(0o755)
@@ -1616,6 +1619,14 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                     self.assertEqual(state["workers"], {})
                     self.assertEqual((config_dir / ".credentials.json").read_bytes(), before)
                     self.assertEqual([entry["type"] for entry in self._activity(config)], ["worker_failed"])
+                    self.assertEqual(again.call_count, 0)
+                    if case == "cli_missing":
+                        self.assertIn("Claude CLI is unavailable", error)
+                    elif case == "renewable" or renewed:
+                        # Not misreported as a missing login: the record is what failed.
+                        self.assertIn("login-copy record could not be read or written", error)
+                    else:
+                        self.assertIn("not authenticated", error)
                     if fault == "none":
                         # A slot that is not going to run records nothing.
                         self.assertFalse(self._copy_record(status_root).exists())
