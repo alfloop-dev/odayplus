@@ -149,6 +149,58 @@ def credential_env(journeys: dict[str, dict[str, str]] | None = None) -> dict[st
     return env
 
 
+def price_result(action: str, plan: dict[str, Any], actor: str, correlation_id: Any) -> dict[str, Any]:
+    """OFFLINE numbers in the native result shapes of modules/priceops/domain/pricing.py."""
+
+    band = {"p10": 90.0, "p50": 100.0, "p90": 110.0}
+    keys = [{"item_id": item["item_id"], "store_id": item["store_id"]} for item in plan["items"]]
+    simulated = {
+        "price": 50.0, "unit_cost": 20.0, "demand": band, "revenue": band, "gross_margin": band,
+        "expected_gross_margin": 100.0, "downside_gross_margin": 90.0,
+        "applicable_min_price": 40.0, "applicable_max_price": 60.0, "is_extrapolated": False,
+    }
+    if action == "simulate":
+        return deepcopy({
+            "plan_id": plan["plan_id"], "items": [{**key, **simulated} for key in keys],
+            "expected_gross_margin": 100.0 * len(keys), "generated_at": NOW,
+        })
+    if action == "optimize":
+        return deepcopy({
+            "plan_id": plan["plan_id"],
+            "items": [{
+                **key, "recommended_price": 52.0, "current_price": 50.0, "price_changed": True,
+                "incremental_gross_margin": 4.0, "expected_demand_change": -1.0,
+                "baseline_simulation": simulated, "recommended_simulation": simulated,
+                "safe_action_set": [50.0, 52.0], "candidates": [], "solver_status": "optimal",
+                "risk_level": "low", "requires_approval": True, "binding_constraints": [],
+                "constraint_violations": [], "infeasible": False, "diagnostics": [],
+                "solver_version": "priceops-optuna-cvxpy-v1",
+            } for key in keys],
+            "total_incremental_gross_margin": 4.0 * len(keys),
+            "hard_constraint_violation_count": 0, "is_constraint_safe": True,
+            "is_feasible": True, "is_approvable": True, "solver_status": "optimal",
+            "requires_approval": True, "solver_version": "priceops-optuna-cvxpy-v1",
+            "solver_metadata": {
+                "exploration_enabled": False, "mode": "production_oss",
+                "solver_version": "priceops-optuna-cvxpy-v1", "status": "optimal",
+                "source_snapshot_ids": sorted(
+                    {snap for item in plan["items"] for snap in item["source_snapshot_ids"]}
+                ),
+            },
+            "optimized_at": NOW,
+        })
+    return {
+        "execution_id": "pricing-execution-1", "plan_id": plan["plan_id"], "executor": actor,
+        "status": "succeeded", "executed_at": NOW, "correlation_id": correlation_id,
+        "treatments": [{
+            "item_id": item["item_id"], "store_id": item["store_id"],
+            "machine_type": "washer_12kg", "from_price": item["current_price"],
+            "to_price": item["recommended_price"],
+            "expected_incremental_gross_margin": item["incremental_gross_margin"],
+        } for item in plan["optimization"]["items"] if item["price_changed"]],
+    }
+
+
 class BusinessWeb:
     """Stateful double of the deployed Web origin and its ``/api/v1`` BFF."""
 
@@ -212,6 +264,9 @@ class BusinessWeb:
             ],
             "created_by": account_id("pricing.author"),
             "approvals": [],
+            "simulation": None,
+            "optimization": None,
+            "execution": None,
         }
         self.scenario: dict[str, Any] = {
             "scenario_id": "NP-SCN-31",
@@ -664,9 +719,16 @@ class BusinessWeb:
                     "approved_at": NOW,
                     "policy_version": "priceops-policy-v1",
                 }
+            computed: dict[str, Any] | None = None
+            if price_act in bj.PRICEOPS_RESULTS:
+                computed = price_result(
+                    price_act, self.plan, account_id(ctx.actor), ctx.headers.get("x-correlation-id")
+                )
             if "growth" not in self.non_durable:
                 if approval is not None:
                     self.plan["approvals"].append(deepcopy(approval))
+                if computed is not None:
+                    self.plan[bj.PRICEOPS_RESULTS[price_act][0]] = deepcopy(computed)
                 prev_status = self.plan["status"]
                 target_status = {
                     "simulate": "simulated",
@@ -708,10 +770,20 @@ class BusinessWeb:
                     **({"decision_id": approval["decision_id"]} if approval else {}),
                 },
             )
+            # The native replies: ActivationResult, a computed result, an
+            # ApprovalRecord, or (submit) the plan itself.
+            reply = (
+                {"plan": self.plan, "execution": computed}
+                if price_act == "activate"
+                else computed or approval or {
+                    key: value for key, value in self.plan.items()
+                    if key not in {"approvals", "simulation", "optimization", "execution"}
+                }
+            )
             return Resp(
                 200,
                 {
-                    **deepcopy(approval or self.plan),
+                    **deepcopy(reply),
                     "audit_event_id": event_id,
                     "correlation_id": ctx.headers.get("x-correlation-id"),
                 },

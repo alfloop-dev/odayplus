@@ -1015,6 +1015,9 @@ def test_growth_missing_status_and_history_on_final_get_fails_runner_and_gate() 
         "items": web.plan["items"],
         "created_by": web.plan["created_by"],
         "approvals": [],
+        "simulation": None,
+        "optimization": None,
+        "execution": None,
     }
     assert "readback:price_action_outcome" in fixtures.blockers(receipt, "growth")
     report = fixtures.gate_report(receipt)
@@ -4284,6 +4287,237 @@ def test_resealed_growth_approval_tamper_is_blocked(target: str) -> None:
     _assert_gate_refuses(receipt, "growth")
 
 
+# Growth: the computed result, not the plan inputs -----------------------------
+
+
+def _computed(action: str, web: fixtures.BusinessWeb | None = None) -> tuple[Any, dict[str, Any]]:
+    """A plan one step before ``action`` and the scope that authorizes it."""
+
+    web = web or fixtures.BusinessWeb()
+    web.plan["status"] = {
+        "simulate": "candidate", "optimize": "simulated", "activate": "approved_for_pilot"
+    }[action]
+    if action == "activate":
+        web.plan["optimization"] = fixtures.price_result("optimize", web.plan, APPROVER, None)
+    scope = fixtures.scope_document()
+    scope["journeys"]["growth"]["writes"]["price_action"] = {
+        "action": action, "body": {"reason": "Demand and margin simulation"}
+    }
+    return web, scope
+
+
+RESULT_KEYS = {
+    action: stored for action, (stored, _) in fixtures.bj.PRICEOPS_RESULTS.items()
+}
+
+
+@pytest.mark.parametrize("action", sorted(RESULT_KEYS))
+def test_growth_computed_result_is_kept_and_passes_full_gate(action: str) -> None:
+    web, scope = _computed(action)
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_full(receipt)
+    growth = receipt["journeys"]["growth"]
+    stored = RESULT_KEYS[action]
+    assert growth["captured"]["price_action_result"] == growth["after"]["state"][stored]
+    assert growth["before"]["state"][stored] is None
+    assert growth["after"]["state"]["items"] == growth["before"]["state"]["items"]
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "null", "other_version", "other_content", "other_plan", "other_result"]
+)
+@pytest.mark.parametrize("action", sorted(RESULT_KEYS))
+def test_growth_get_must_store_the_replied_result(action: str, fault: str) -> None:
+    stored, time_key = fixtures.bj.PRICEOPS_RESULTS[action]
+
+    def change(plan: dict[str, Any]) -> None:
+        if fault == "missing":
+            del plan[stored]
+        elif fault == "null":
+            plan[stored] = None
+        elif fault == "other_version":
+            plan[stored][time_key] = "2026-10-01T00:00:00Z"
+        elif fault == "other_content":
+            row = plan[stored]["treatments" if action == "activate" else "items"][0]
+            row["to_price" if action == "activate" else "downside_gross_margin"] = 1.0
+        elif fault == "other_plan":
+            plan[stored]["plan_id"] = "PLN-9902"
+        else:
+            other = "execution" if action != "activate" else "simulation"
+            plan[other] = {"plan_id": "PLN-2001"}
+
+    web, scope = _computed(
+        action, _OneReplyWeb("GET", PLAN_PATH, change, lambda plan: plan[stored] is not None)
+    )
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "growth", "readback:price_action_outcome")
+
+
+@pytest.mark.parametrize(
+    "action,change",
+    [
+        # The reply shape the double used to serve: the plan, with no result.
+        ("simulate", lambda p: p.pop("expected_gross_margin")),
+        ("simulate", lambda p: p.update(items=[{"item_id": "ITEM-1", "store_id": "ST-0412"}])),
+        ("simulate", lambda p: p["items"][0].update(store_id="ST-0999")),
+        ("simulate", lambda p: p["items"].clear()),
+        ("simulate", lambda p: p["items"][0]["demand"].update(p50=None)),
+        ("simulate", lambda p: p.update(generated_at="0001-01-01T00:00:00+01:00")),
+        ("optimize", lambda p: p.update(solver_version="priceops-heuristic-v1")),
+        ("optimize", lambda p: p["solver_metadata"].update(mode="fallback")),
+        ("optimize", lambda p: p["solver_metadata"].update(source_snapshot_ids=["snap-999"])),
+        ("optimize", lambda p: p.update(is_feasible=False, solver_status="infeasible")),
+        ("optimize", lambda p: p.update(hard_constraint_violation_count=1)),
+        ("optimize", lambda p: p["items"][0].pop("recommended_price")),
+        ("activate", lambda p: p["execution"].update(status="failed")),
+        ("activate", lambda p: p["execution"].update(executor="system")),
+        ("activate", lambda p: p["execution"].update(correlation_id="other")),
+        ("activate", lambda p: p["execution"]["treatments"].clear()),
+        ("activate", lambda p: p["execution"]["treatments"][0].update(to_price=99.0)),
+    ],
+)
+def test_growth_reply_without_its_complete_result_stops_before_adlift(
+    action: str, change: Any
+) -> None:
+    web, scope = _computed(action, _OneReplyWeb("POST", f"{PLAN_PATH}/{action}", change))
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "growth", "write:price_action:result")
+    marketer = fixtures.ACTORS["growth"]["marketer"]
+    assert not [call for call in web.writes_to("/adlift/") if call[2] == marketer]
+
+
+def test_growth_activation_moves_the_plan_it_replied_with() -> None:
+    web, scope = _computed(
+        "activate",
+        _OneReplyWeb("POST", f"{PLAN_PATH}/activate", lambda p: p["plan"].update(status="stop")),
+    )
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_only_journey_fails(receipt, "growth", "readback:price_action_outcome")
+
+
+@pytest.mark.parametrize(
+    "target", ["reply", "reply_dropped", "stored", "stored_dropped", "both_other_time", "check"]
+)
+@pytest.mark.parametrize("action", sorted(RESULT_KEYS))
+def test_resealed_growth_result_tamper_is_blocked(action: str, target: str) -> None:
+    web, scope = _computed(action)
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    growth = receipt["journeys"]["growth"]
+    stored, time_key = fixtures.bj.PRICEOPS_RESULTS[action]
+    state, captured = growth["after"]["state"], growth["captured"]
+    if target == "reply":
+        captured["price_action_result"]["plan_id"] = "PLN-9902"
+    elif target == "reply_dropped":
+        del captured["price_action_result"]
+    elif target == "stored":
+        state[stored] = {**state[stored], "plan_id": "PLN-9902"}
+    elif target == "stored_dropped":
+        state[stored] = None
+    elif target == "both_other_time":
+        state[stored] = {**state[stored], time_key: "2026-10-01T00:00:00Z"}
+        captured["price_action_result"] = deepcopy(state[stored])
+    else:
+        growth["checks"] = [
+            row for row in growth["checks"] if row["name"] != "write:price_action:result"
+        ]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    _assert_gate_refuses(receipt, "growth")
+
+
+def test_growth_submit_keeps_the_results_the_plan_already_held() -> None:
+    web = _OneReplyWeb(
+        "GET",
+        PLAN_PATH,
+        lambda plan: plan.update(optimization={"plan_id": "PLN-2001"}),
+        lambda plan: plan["status"] == "pending_approval",
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "growth", "readback:price_action_outcome")
+
+
+def test_growth_result_rules_accept_the_native_service_and_solver_output(tmp_path: Path) -> None:
+    from modules.priceops.application.pricing import PriceOpsService
+    from modules.priceops.domain.pricing import PriceElasticityEstimate, PricingPlanItem
+    from modules.priceops.infrastructure.oss_optimizer import (
+        PRICEOPS_OSS_SOLVER_VERSION,
+        PriceOpsProductionOptimizer,
+    )
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import DurablePriceOpsRepository
+    from solver.pricing.constraints import PriceConstraints
+
+    bj = fixtures.bj
+    assert bj.PRICEOPS_PRODUCTION_SOLVER_VERSION == PRICEOPS_OSS_SOLVER_VERSION
+    engine = SqliteEngine(tmp_path / "offline-priceops.sqlite3")
+    service = PriceOpsService(
+        repository=DurablePriceOpsRepository(SqliteDocumentStore(engine)),
+        production_optimizer=PriceOpsProductionOptimizer(),
+        runtime_mode="production",
+    )
+    assert service.production_required is True
+    service.create_plan(
+        tenant_id=fixtures.TENANT,
+        plan_id="PLN-2001",
+        correlation_id="offline-create",
+        created_by=fixtures.account_id("pricing.author"),
+        items=[
+            PricingPlanItem.create(
+                item_id=f"ITEM-{index}", store_id="ST-0412", machine_type="washer_12kg",
+                constraints=PriceConstraints(unit_cost=20.0, current_price=50.0),
+                baseline_demand=100.0,
+                elasticity=PriceElasticityEstimate(elasticity_value=elasticity, confidence=0.9),
+                source_snapshot_ids=("snap-201", f"snap-20{index}"),
+            )
+            for index, elasticity in ((2, -0.4), (3, -0.5))
+        ],
+    )
+
+    def served() -> dict[str, Any]:
+        # The fields of the plan GET route this journey keeps as state.
+        repository = service.repository
+        payload = repository.get_plan("PLN-2001").to_dict()
+        payload["approvals"] = [row.to_dict() for row in repository.list_approvals("PLN-2001")]
+        for stored in ("simulation", "optimization", "execution"):
+            row = getattr(repository, f"get_{stored}")("PLN-2001")
+            payload[stored] = row.to_dict() if row is not None else None
+        assert bj.find_surrogate_values(payload) == []
+        return json.loads(json.dumps(payload))
+
+    who = {"actor": APPROVER, "reason": "offline"}
+    commands = {
+        "simulate": lambda: service.simulate("PLN-2001", **who),
+        "optimize": lambda: service.optimize("PLN-2001", **who),
+        "submit": lambda: service.submit_for_approval("PLN-2001", **who),
+        "approve": lambda: service.approve("PLN-2001", actor_id=APPROVER, reason="offline"),
+        "activate": lambda: service.activate(
+            "PLN-2001", executor=APPROVER, correlation_id="offline-activate"
+        ),
+    }
+    for action, command in commands.items():
+        before = served()
+        reply = json.loads(json.dumps(command().to_dict()))
+        after = served()
+        computed = (
+            bj.priceops_written_result(action, {**reply, "audit_event_id": "e", "correlation_id": "c"})
+            if action in bj.PRICEOPS_RESULTS
+            else None
+        )
+        arguments = {
+            "action": action, "plan_id": "PLN-2001", "expected_actor": APPROVER,
+            "correlation_id": "offline-activate", "written_result": computed,
+        }
+        assert bj.priceops_result_valid(before, after, **arguments) is True, action
+        # The replayed old plan state can never stand in for the new one.
+        if computed is not None:
+            assert bj.priceops_result_valid(before, before, **arguments) is False
+    assert after["execution"]["treatments"], "the offline prices must really move"
+
+
 # One value, or a declared list ---------------------------------------------
 
 
@@ -4496,6 +4730,142 @@ def test_resealed_expansion_store_or_approval_record_tamper_is_blocked(target: s
     _assert_gate_refuses(receipt, "expansion")
 
 
+SCENARIO_PATH = "/api/v1/netplan/scenarios/NP-SCN-31"
+
+
+class _ApproverReadWeb(fixtures.BusinessWeb):
+    """Change only what the approver itself is served for the scenario."""
+
+    def __init__(self, stage: str, change: Any) -> None:
+        super().__init__()
+        self.stage, self.change, self.changed = stage, change, 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+        resp = deepcopy(super().request(method, path, **kwargs))
+        if (
+            method == "GET"
+            and path == SCENARIO_PATH
+            and self.calls[-1][2] == fixtures.ACTORS["expansion"]["approver"]
+            and (resp.payload["status"] == "approved") is (self.stage == "readback")
+        ):
+            self.changed += 1
+            return self.change(resp) or resp
+        return resp
+
+
+def test_expansion_approver_reads_back_the_approval_it_wrote() -> None:
+    web = fixtures.BusinessWeb()
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    planner, approver = (fixtures.ACTORS["expansion"][slot] for slot in ("primary", "approver"))
+    calls = [(call[0], call[2]) for call in web.calls if call[1] in {SCENARIO_PATH, DECIDE_PATH}]
+    assert calls[-3:] == [("POST", approver), ("GET", planner), ("GET", approver)]
+    expansion = receipt["journeys"]["expansion"]
+    captured = expansion["captured"]
+    for stage, identity in (("read", "before"), ("readback", "after")):
+        assert captured[f"approver_{stage}"]["identity"] == expansion[identity]
+        assert captured[f"approver_{stage}"]["tenant_id"] == fixtures.TENANT
+    decision = captured["approver_readback"]["served_decision"]
+    assert decision["account_ref"] == fixtures.account_id(approver)
+    assert decision["correlation_id"] == captured["approver_readback"]["correlation_id"]
+
+
+@pytest.mark.parametrize(
+    "change,check",
+    [
+        (lambda r: r.payload.update(tenant_id=fixtures.FOREIGN_TENANT), "tenant_binding"),
+        (lambda r: r.payload.pop("tenant_id") and None, "tenant_binding"),
+        (lambda r: r.payload.update(scenario_id="NP-SCN-99"), "record_binding"),
+        (lambda r: r.payload.update(model_version="sitescore-old"), "same_record"),
+    ],
+)
+def test_expansion_approver_first_read_of_another_record_blocks_before_any_write(
+    change: Any, check: str
+) -> None:
+    web = _ApproverReadWeb("read", change)
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(
+        receipt, "expansion", f"read:approver_read_scenario:{check}", status="BLOCKED"
+    )
+    assert receipt["journeys"]["expansion"]["requests"]["business_writes"] == 0
+    assert not web.writes_to("/netplan/")
+
+
+@pytest.mark.parametrize(
+    "change,check",
+    [
+        (lambda r: fixtures.Resp(403, {"error": {"code": "FORBIDDEN"}}), ""),
+        (lambda r: fixtures.Resp(404, {}), ""),
+        (lambda r: r.payload["approvals"].clear(), ":same_record"),
+        (lambda r: r.payload["approvals"][-1].update(reason="another reason"), ":same_record"),
+        (lambda r: r.payload.update(tenant_id=fixtures.FOREIGN_TENANT), ":tenant_binding"),
+        (lambda r: r.payload.update(scenario_id="NP-SCN-99"), ":record_binding"),
+    ],
+)
+def test_expansion_approver_must_read_back_this_approval(change: Any, check: str) -> None:
+    web = _ApproverReadWeb("readback", change)
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(
+        receipt, "expansion", f"readback:approver_readback_scenario{check}"
+    )
+
+
+def test_expansion_approver_readback_without_its_served_decision_fails() -> None:
+    class NoDecisionWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and path == SCENARIO_PATH
+                and self.scenario["status"] == "approved"
+                and self.calls[-1][2] == fixtures.ACTORS["expansion"]["approver"]
+            ):
+                self.audit.pop()
+            return resp
+
+    receipt, _, _ = fixtures.run(NoDecisionWeb())
+    _assert_only_journey_fails(receipt, "expansion", "readback:approver_served_decision")
+
+
+@pytest.mark.parametrize("stage", ["read", "readback"])
+@pytest.mark.parametrize(
+    "target", ["dropped", "tenant", "state", "correlation", "account", "check", "not_an_object"]
+)
+def test_resealed_expansion_approver_view_tamper_is_blocked(stage: str, target: str) -> None:
+    receipt, _, _ = fixtures.run()
+    expansion = receipt["journeys"]["expansion"]
+    captured = expansion["captured"]
+    view = captured[f"approver_{stage}"]
+    if target == "dropped":
+        del captured[f"approver_{stage}"]
+    elif target == "tenant":
+        view["tenant_id"] = fixtures.FOREIGN_TENANT
+    elif target == "state":
+        view["identity"] = {**view["identity"], "record_id": "NP-SCN-99"}
+    elif target == "correlation":
+        view["correlation_id"] = ["x"]
+    elif target == "account":
+        decision = (
+            expansion["actor"]["verified_grants"]["approver"]
+            if stage == "read"
+            else view["served_decision"]
+        )
+        decision["account_ref"] = expansion["scope"]["account_ids"]["primary"]
+    elif target == "check":
+        name = "read_scenario" if stage == "read" else "readback_scenario"
+        expansion["checks"] = [
+            row for row in expansion["checks"]
+            if row["name"] != f"{stage}:approver_{name}:tenant_binding"
+        ]
+    else:
+        captured[f"approver_{stage}"] = ["x"]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    _assert_gate_refuses(receipt, "expansion")
+
+
 # Intake: source, policy, native trail and snapshot evidence -----------------
 
 INTAKE_PATH = "/api/v1/operator/network-listings/intake/LI-6001"
@@ -4700,6 +5070,10 @@ def test_intake_target_rules_accept_the_native_service_output(action: str) -> No
     for field, value in (("sourceEvidence", []), ("tenantId", fixtures.FOREIGN_TENANT)):
         tampered = {**arguments, "after_listing": {**after, field: value}}
         assert fixtures.bj.intake_target_listing_valid(**tampered) is False
+    if action != "create":
+        foreign = {**before[target_id], "tenantId": fixtures.FOREIGN_TENANT}
+        tampered = {**arguments, "before_listing": foreign}
+        assert fixtures.bj.intake_target_listing_valid(**tampered) is False
 
 
 @pytest.mark.parametrize("target", ["policy", "sourceId", "captured", "evidence", "target_dropped"])
@@ -4714,6 +5088,56 @@ def test_resealed_intake_source_or_target_evidence_tamper_is_blocked(target: str
         intake["captured"]["intake_target_after"]["sourceEvidence"] = ["EV-LI-6001-REVISION"]
     else:
         del intake["captured"]["intake_target_after"]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:intake"}
+    _assert_gate_refuses(receipt, "intake")
+
+
+@pytest.mark.parametrize("action", ["revise", "duplicate"])
+@pytest.mark.parametrize(
+    "fault,check",
+    [
+        ("foreign_tenant", "read:target_listing_binding"),
+        ("no_tenant", "read:target_listing_binding"),
+        ("missing", "read:target_listing_binding"),
+        ("contradicting_rows", "read:listing_inventory"),
+        ("row_without_id", "read:listing_inventory"),
+    ],
+)
+def test_intake_target_before_the_write_must_be_one_authorized_row(
+    action: str, fault: str, check: str
+) -> None:
+    def change(payload: dict[str, Any]) -> None:
+        rows = payload["listings"]
+        target = next(row for row in rows if row["id"] == "L-2024")
+        if fault == "foreign_tenant":
+            target["tenantId"] = fixtures.FOREIGN_TENANT
+        elif fault == "no_tenant":
+            del target["tenantId"]
+        elif fault == "missing":
+            rows.remove(target)
+        elif fault == "contradicting_rows":
+            rows.append({**target, "tenantId": fixtures.FOREIGN_TENANT})
+        else:
+            rows.append({"tenantId": fixtures.TENANT})
+
+    # Only the first reply is wrong: no later GET may stand in for it.
+    web = _OneReplyWeb("GET", LISTINGS_PATH, change, lambda payload: web.changed == 0)
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", check, status="BLOCKED")
+    assert receipt["journeys"]["intake"]["requests"]["business_writes"] == 0
+    assert not web.writes_to("/network-listings/") and not web.writes_to("/canonical-intakes")
+
+
+@pytest.mark.parametrize("action", ["revise", "duplicate"])
+@pytest.mark.parametrize("value", [fixtures.FOREIGN_TENANT, None, ["x"]])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_resealed_intake_target_of_another_tenant_is_blocked(
+    action: str, value: Any, side: str
+) -> None:
+    receipt, _, _ = fixtures.run(scope=_intake_scope(action))
+    receipt["journeys"]["intake"]["captured"][f"intake_target_{side}"]["tenantId"] = value
     fixtures.reseal(receipt)
     assert fixtures.failing_checks(receipt) == {"business_journey:intake"}
     _assert_gate_refuses(receipt, "intake")
