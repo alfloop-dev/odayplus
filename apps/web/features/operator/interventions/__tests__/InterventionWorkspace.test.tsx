@@ -1,10 +1,11 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import { InterventionWorkspace } from "../InterventionWorkspace";
 import { INTERVENTION_KINDS, INTERVENTION_STATUSES, makeAttempt, mayClaimEffect, mayClaimCausal, parseActorScope, parseOwnedRead, readbackMatches, receiptMatches, type ActorScope, type Intervention } from "../interventionContract";
 import samples from "./fixtures/nativeInterventionApproval.json";
 import effects from "./fixtures/nativeInterventionEffect.json";
+import { zeroControlLifecycleProjection } from "./fixtures/zeroControlLifecycleProjection";
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
 const copy = <T,>(v: T): T => structuredClone(v);
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { resolve, promise }; }
@@ -140,6 +141,32 @@ describe("native contract refusal controls", () => {
   it("never treats a raw unobserved outcome as mature effect evidence", () => { const row = parseOwnedRead(samples.APPROVE.before, scope(), samples.APPROVE.before.intervention_id)!; expect(mayClaimEffect({ ...row, outcome: { incremental_revenue: 123456 } })).toBe(false); });
 });
 describe("native intervention queue and URL-owned preview", () => {
+  it("keeps a mixed list, zero-control L1 preview and owned detail readable without causal claims", async () => {
+    const sample = zeroControlLifecycleProjection.samples.find(s => s.name === "evaluate")!, value = sample.after;
+    const actor = sample.scope, select = vi.fn();
+    window.history.replaceState(null, "", "/operator?ws=today&tab=interventions");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      return url === "/auth/operator-context" ? json(actor) : url.includes("/api/v1/interventions?")
+        ? json({ items: [value, samples.APPROVE.before], count: 2 }) : json(value);
+    }));
+    const view = render(<InterventionWorkspace onSelect={select} />);
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "快速查看" })).toHaveLength(2));
+    const zeroControlRow = screen.getAllByRole("row").find(row => row.textContent?.includes(value.intervention_id))!;
+    expect(zeroControlRow).toHaveTextContent("L1");
+    fireEvent.click(within(zeroControlRow).getByRole("button", { name: "快速查看" }));
+    await screen.findByRole("dialog", { name: "干預快速查看" });
+    fireEvent.click(screen.getAllByRole("button", { name: "開啟生命週期詳情" }).at(-1)!);
+    expect(select).toHaveBeenCalledWith(value.intervention_id);
+    window.history.replaceState(null, "", `/operator?ws=today&tab=interventions&entity=${value.intervention_id}`);
+    view.rerender(<InterventionWorkspace selectedId={value.intervention_id} onSelect={select} />);
+    await screen.findByRole("heading", { name: "8. Outcome & Effect" });
+    expect(screen.getByText("僅描述，不可宣稱因果。")).toBeInTheDocument();
+    expect(screen.getByText("no_control_group")).toBeInTheDocument();
+    expect(screen.getByText("100")).toBeInTheDocument();
+    expect(screen.queryByTestId("intervention-effect-withheld")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("intervention-error")).not.toBeInTheDocument();
+  });
   it("uses canonical context and native tenant collection, reflects filters in URL, and opens full detail from a trapped preview", async () => {
     window.history.replaceState(null, "", "/operator?ws=today&tab=interventions");
     const actor = scope(), select = vi.fn(); const fetch = vi.fn(async (input: RequestInfo | URL) => String(input) === "/auth/operator-context" ? json(actor) : json({ items: [samples.APPROVE.before, samples.REJECT.before], count: 2 }));

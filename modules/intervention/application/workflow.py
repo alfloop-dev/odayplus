@@ -764,9 +764,7 @@ class InterventionWorkflow:
 
         evidence = resolve_evidence_level(
             mature=mature,
-            has_control_group=outcome.has_control_group,
-            pretrend_status=outcome.pretrend_status,
-            randomized=outcome.randomized,
+            outcome=outcome,
             replicated=replicated,
         )
         claim_effect = can_claim_effect(evidence)
@@ -775,7 +773,7 @@ class InterventionWorkflow:
         limitations: list[str] = []
         if not mature:
             limitations.append("observation_window_not_mature")
-        if not outcome.has_control_group:
+        if not outcome.has_valid_control_group:
             limitations.append("no_control_group")
         if outcome.pretrend_status is not PretrendStatus.PASS:
             limitations.append(f"pretrend_{outcome.pretrend_status.value.lower()}")
