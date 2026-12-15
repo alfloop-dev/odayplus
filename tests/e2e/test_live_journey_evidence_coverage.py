@@ -1013,6 +1013,8 @@ def test_growth_missing_status_and_history_on_final_get_fails_runner_and_gate() 
         "status": None,
         "status_history": None,
         "items": web.plan["items"],
+        "created_by": web.plan["created_by"],
+        "approvals": [],
     }
     assert "readback:price_action_outcome" in fixtures.blockers(receipt, "growth")
     report = fixtures.gate_report(receipt)
@@ -3515,12 +3517,11 @@ def test_growth_adlift_invalid_native_dates_or_observations_blocks_zero_writes(
     [
         ("scenario", "2026-10-08T07:00:00+00:00"),
         ("scenario", "2026-10-08T08:00:00Z"),
-        ("scenario", "2026-10-08T06:00:00"),
         ("rebalance", "2026-10-08T07:00:00+00:00"),
         ("rebalance", "2026-10-08T08:00:00Z"),
     ],
 )
-def test_expansion_non_strictly_later_or_naive_solved_at_aborts_before_ui(
+def test_expansion_non_strictly_later_solved_at_aborts_before_ui(
     source: str, bad_ts: str
 ) -> None:
     web = fixtures.BusinessWeb()
@@ -3982,3 +3983,813 @@ def test_resealed_operations_severity_and_store_id_tamper_is_blocked(target: str
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["status"] == "BLOCKED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+# ---------------------------------------------------------------------------
+# Review round 14: one changed HTTP reply (or one resealed field) per case,
+# always over run_journeys -> verify_receipt -> evaluate_gate, six journeys.
+# ---------------------------------------------------------------------------
+
+
+class _OneReplyWeb(fixtures.BusinessWeb):
+    """Change matching replies only; the double's own state stays truthful."""
+
+    def __init__(self, method: str, path: str, change: Any, when: Any = None) -> None:
+        super().__init__()
+        self.target = (method, path)
+        self.change = change
+        self.when = when or (lambda payload: True)
+        self.changed = 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+        resp = deepcopy(super().request(method, path, **kwargs))
+        if (method, path) == self.target and resp.status < 400 and self.when(resp.payload):
+            self.change(resp.payload)
+            self.changed += 1
+        return resp
+
+
+def _assert_gate_refuses(receipt: dict[str, Any], journey_id: str) -> None:
+    assert f"business_journey:{journey_id}" in fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def _assert_only_journey_fails(
+    receipt: dict[str, Any], journey_id: str, check: str, *, status: str = "FAILED"
+) -> None:
+    """The first failure is named and the five other journeys still complete."""
+
+    assert receipt["summary"]["statuses"] == {
+        other: status if other == journey_id else "PASSED" for other in fixtures.bj.JOURNEY_IDS
+    }
+    assert receipt["journeys"][journey_id]["first_failure"]["check"] == check
+    _assert_gate_refuses(receipt, journey_id)
+
+
+def _assert_full(receipt: dict[str, Any]) -> None:
+    assert set(receipt["summary"]["statuses"].values()) == {"PASSED"}, {
+        j: row["blockers"] for j, row in receipt["journeys"].items()
+    }
+    assert fixtures.failing_checks(receipt) == set()
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "PASSED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is True
+
+
+PLAN_PATH = "/api/v1/priceops/plans/PLN-2001"
+APPROVER = fixtures.account_id(fixtures.ACTORS["growth"]["primary"])
+
+
+def _pending_plan(web: fixtures.BusinessWeb) -> fixtures.BusinessWeb:
+    web.plan["status"] = "pending_approval"
+    web.plan["status_history"].append(
+        {
+            "from_status": "optimized",
+            "to_status": "pending_approval",
+            "actor": web.plan["created_by"],
+            "reason": "submitted for pilot approval",
+            "occurred_at": fixtures.NOW,
+            "correlation_id": "offline-prior-submit",
+        }
+    )
+    return web
+
+
+def _approve_scope(decision: str = "approved", **body: Any) -> dict[str, Any]:
+    scope = fixtures.scope_document()
+    scope["journeys"]["growth"]["writes"]["price_action"] = {
+        "action": "approve",
+        "body": {
+            "decision": decision,
+            "reason": "pilot approval",
+            "actor_id": APPROVER,
+            **body,
+        },
+    }
+    return scope
+
+
+@pytest.mark.parametrize("decision,status", [("approved", "approved_for_pilot"), ("rejected", "stop")])
+def test_growth_independent_approval_passes_full_gate(decision: str, status: str) -> None:
+    web = _pending_plan(fixtures.BusinessWeb())
+    prior = {
+        "decision_id": "pricing-approval-earlier",
+        "plan_id": "PLN-2001",
+        "actor_id": APPROVER,
+        "decision": "rejected",
+        "decision_reason": "earlier round",
+        "approved_at": "2026-09-30T07:00:00Z",
+        "policy_version": "priceops-policy-v1",
+    }
+    web.plan["approvals"] = [prior]
+    receipt, _, _ = fixtures.run(web, scope=_approve_scope(decision))
+    _assert_full(receipt)
+    growth = receipt["journeys"]["growth"]
+    record = growth["captured"]["price_approval_record"]
+    assert growth["after"]["state"]["status"] == status
+    assert growth["after"]["state"]["approvals"] == [prior, record]
+    assert record["actor_id"] == APPROVER and record["decision"] == decision
+    ref = next(row for row in growth["audit_refs"] if row["write"] == "price_action")
+    assert ref["decision_id"] == record["decision_id"]
+
+
+@pytest.mark.parametrize("creator", [APPROVER, APPROVER.upper(), None, "", "system"])
+def test_growth_self_or_unverified_creator_approval_blocks_before_any_write(creator: Any) -> None:
+    web = _pending_plan(fixtures.BusinessWeb())
+    web.plan["created_by"] = creator
+    receipt, _, _ = fixtures.run(web, scope=_approve_scope())
+    _assert_only_journey_fails(
+        receipt, "growth", "read:price_action_separation", status="BLOCKED"
+    )
+    assert receipt["journeys"]["growth"]["requests"]["business_writes"] == 0
+    assert not web.writes_to("/priceops/") and not web.writes_to("/adlift/")
+
+
+def test_growth_approval_rules_match_the_native_service_and_record() -> None:
+    from types import SimpleNamespace
+
+    from modules.priceops.application.pricing import PriceOpsService
+    from modules.priceops.domain.pricing import ApprovalRecord
+
+    assert set(fixtures.bj.PRICEOPS_APPROVAL_FIELDS) == {
+        name for name in ApprovalRecord.__dataclass_fields__
+    }
+    author = fixtures.account_id("pricing.author")
+    for decision in ("approved", "approve", "rejected", "reject"):
+        for creator in (author, APPROVER, None):
+            service = SimpleNamespace(
+                production_required=True,
+                _require_plan=lambda _plan_id, creator=creator: SimpleNamespace(created_by=creator),
+            )
+            native = PriceOpsService.approval_actor_blockers(
+                service, "PLN-2001", APPROVER, decision=decision
+            )
+            assert fixtures.bj.priceops_separation_ok(decision, creator, APPROVER) is (not native)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"actor_id": fixtures.account_id("pricing.author")},
+        {"reason": " pilot approval "},
+        {"reason": ""},
+        {"decision": "request_revision"},
+        {"actor": APPROVER},
+    ],
+)
+def test_growth_approval_scope_must_follow_the_native_payload(body: dict[str, Any]) -> None:
+    web = _pending_plan(fixtures.BusinessWeb())
+    receipt, _, _ = fixtures.run(web, scope=_approve_scope(**body))
+    _assert_only_journey_fails(
+        receipt, "growth", "preflight:scope-authorization", status="BLOCKED"
+    )
+    assert not web.writes_to("/priceops/")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["missing_decision_id", "other_actor", "other_plan", "other_decision", "other_reason", "bad_time"],
+)
+def test_growth_approve_response_must_be_this_decision(fault: str) -> None:
+    key, value = {
+        "missing_decision_id": ("decision_id", None),
+        "other_actor": ("actor_id", fixtures.account_id("pricing.author")),
+        "other_plan": ("plan_id", "PLN-9902"),
+        "other_decision": ("decision", "rejected"),
+        "other_reason": ("decision_reason", "another reason"),
+        "bad_time": ("approved_at", "0001-01-01T00:00:00+01:00"),
+    }[fault]
+    web = _pending_plan(
+        _OneReplyWeb("POST", f"{PLAN_PATH}/approve", lambda payload: payload.update({key: value}))
+    )
+    receipt, _, _ = fixtures.run(web, scope=_approve_scope())
+    assert web.changed == 1
+    _assert_only_journey_fails(
+        receipt,
+        "growth",
+        "write:price_action" if fault == "other_plan" else "write:price_action:approval_record",
+    )
+    # A refused approval never goes on to start the AdLift job.
+    assert not [
+        call
+        for call in web.writes_to("/adlift/")
+        if call[2] == fixtures.ACTORS["growth"]["marketer"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["not_persisted", "other_decision_id", "other_actor", "other_reason", "other_time",
+     "duplicated", "prior_rewritten", "creator_rewritten"],
+)
+def test_growth_final_get_must_serve_exactly_the_new_approval(fault: str) -> None:
+    def change(plan: dict[str, Any]) -> None:
+        rows = plan["approvals"]
+        if fault == "not_persisted":
+            rows.clear()
+        elif fault == "duplicated":
+            rows.append(deepcopy(rows[-1]))
+        elif fault == "prior_rewritten":
+            rows.insert(0, {**rows[-1], "decision_id": "pricing-approval-unexplained"})
+        elif fault == "creator_rewritten":
+            plan["created_by"] = fixtures.account_id("someone.else")
+        else:
+            rows[-1].update(
+                {
+                    "other_decision_id": {"decision_id": "pricing-approval-other"},
+                    "other_actor": {"actor_id": fixtures.account_id("pricing.author")},
+                    "other_reason": {"decision_reason": "another reason"},
+                    "other_time": {"approved_at": "2026-10-08T06:59:59Z"},
+                }[fault]
+            )
+
+    web = _pending_plan(
+        _OneReplyWeb("GET", PLAN_PATH, change, lambda plan: plan["status"] == "approved_for_pilot")
+    )
+    receipt, _, _ = fixtures.run(web, scope=_approve_scope())
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "growth", "readback:price_action_outcome")
+
+
+def test_growth_submit_must_not_change_approvals() -> None:
+    web = _OneReplyWeb(
+        "GET",
+        PLAN_PATH,
+        lambda plan: plan["approvals"].append({"decision_id": "pricing-approval-x"}),
+        lambda plan: plan["status"] == "pending_approval",
+    )
+    receipt, _, _ = fixtures.run(web)
+    _assert_only_journey_fails(receipt, "growth", "readback:price_action_outcome")
+
+
+@pytest.mark.parametrize("fault", ["decision_id", "missing_decision_id", "actor", "native_no_reason"])
+def test_growth_approval_audit_must_name_this_decision(fault: str) -> None:
+    class ApprovalAuditWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path == f"{PLAN_PATH}/approve" and resp.status < 400:
+                event = next(
+                    e for e in reversed(self.audit) if e["event_type"] == "priceops.approved.v1"
+                )
+                if fault == "decision_id":
+                    event["metadata"]["decision_id"] = "pricing-approval-other"
+                elif fault == "missing_decision_id":
+                    del event["metadata"]["decision_id"]
+                elif fault == "actor":
+                    event["actor"] = fixtures.account_id("pricing.author")
+                else:
+                    # The shipped route copies ``reason`` from ApprovalRecord,
+                    # whose field is ``decision_reason``: the event has none.
+                    del event["metadata"]["reason"]
+            return resp
+
+    receipt, _, _ = fixtures.run(_pending_plan(ApprovalAuditWeb()), scope=_approve_scope())
+    _assert_only_journey_fails(receipt, "growth", "audit:price_action")
+    detail = receipt["journeys"]["growth"]["first_failure"]["detail"]
+    if fault == "native_no_reason":
+        assert "carries no reason (owner apps/api/app/routes/priceops.py)" in detail
+    elif fault == "missing_decision_id":
+        assert "carries no decision_id (owner apps/api/app/routes/priceops.py)" in detail
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["self_approved", "approvals_emptied", "record_dropped", "record_other_id",
+     "decision_capture", "audit_decision_id", "check_dropped"],
+)
+def test_resealed_growth_approval_tamper_is_blocked(target: str) -> None:
+    receipt, _, _ = fixtures.run(_pending_plan(fixtures.BusinessWeb()), scope=_approve_scope())
+    growth = receipt["journeys"]["growth"]
+    if target == "self_approved":
+        growth["before"]["state"]["created_by"] = APPROVER
+        growth["after"]["state"]["created_by"] = APPROVER
+    elif target == "approvals_emptied":
+        growth["after"]["state"]["approvals"] = []
+    elif target == "record_dropped":
+        del growth["captured"]["price_approval_record"]
+    elif target == "record_other_id":
+        growth["captured"]["price_approval_record"]["decision_id"] = "pricing-approval-other"
+    elif target == "decision_capture":
+        growth["captured"]["price_decision_id"] = "pricing-approval-other"
+    elif target == "audit_decision_id":
+        next(r for r in growth["audit_refs"] if r["write"] == "price_action")["decision_id"] = "x"
+    else:
+        growth["checks"] = [
+            c for c in growth["checks"] if c["name"] != "read:price_action_separation"
+        ]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    _assert_gate_refuses(receipt, "growth")
+
+
+# One value, or a declared list ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "journey_id,method,path,field,check",
+    [
+        ("growth", "POST", f"{PLAN_PATH}/submit", "correlation_id", "write:price_action"),
+        ("growth", "POST", f"{PLAN_PATH}/submit", "plan_id", "write:price_action"),
+        ("growth", "POST", f"{PLAN_PATH}/submit", "audit_event_id",
+         "write:price_action:capture:price_action_audit_event_id"),
+        ("growth", "GET", "/api/v1/adlift/incrementality-jobs/ALJ-77", "job_id",
+         "job:business_result"),
+        ("expansion", "POST", "/api/v1/netplan/scenarios/NP-SCN-31/submit", "scenario_id",
+         "write:submit"),
+        ("expansion", "POST", "/api/v1/netplan/scenarios/NP-SCN-31/decide", "approval_id",
+         "write:decide:capture:approval_id"),
+        ("governance", "POST", "/api/v1/operator/governance/decisions", "correlation_id",
+         "write:decision"),
+        ("intake", "POST", "/api/v1/operator/network-listings/intake/LI-6001/decide", "id",
+         "write:decide"),
+    ],
+)
+@pytest.mark.parametrize("extra", [[], ["unrelated"]], ids=["wrapped", "with_unrelated"])
+def test_single_valued_identifiers_never_match_by_list_membership(
+    journey_id: str, method: str, path: str, field: str, check: str, extra: list[str]
+) -> None:
+    web = _OneReplyWeb(
+        method, path, lambda payload: payload.update({field: [payload[field], *extra]})
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed
+    _assert_only_journey_fails(receipt, journey_id, check)
+
+
+def test_receipt_keeps_the_served_identifiers_and_job_readback() -> None:
+    receipt, _, _ = fixtures.run()
+    for journey_id in fixtures.bj.JOURNEY_IDS:
+        spec = fixtures.bj.JOURNEYS_BY_ID[journey_id]
+        saved = receipt["journeys"][journey_id]["write_readbacks"]
+        assert {name: set(row) for name, row in saved.items()} == {
+            step.name: set(step.response_bindings) for step in spec.writes
+        }
+    growth = receipt["journeys"]["growth"]
+    assert growth["write_readbacks"]["price_action"]["correlation_id"] == (
+        growth["correlation_ids"]["price_action"]
+    )
+    assert growth["job_refs"][0]["readback"] == {"job_id": "ALJ-77"}
+
+    # A refused reply is recorded as served, not as expected.
+    web = _OneReplyWeb(
+        "GET",
+        "/api/v1/adlift/incrementality-jobs/ALJ-77",
+        lambda payload: payload.update(job_id=["ALJ-77", "ALJ-other"]),
+    )
+    refused, _, _ = fixtures.run(web, selection=["growth"])
+    assert refused["journeys"]["growth"]["job_refs"][0]["readback"] == {
+        "job_id": ["ALJ-77", "ALJ-other"]
+    }
+
+
+@pytest.mark.parametrize(
+    "target", ["write_list", "write_other", "write_missing", "job_list", "job_missing", "result_other"]
+)
+def test_resealed_served_identifier_tamper_is_blocked(target: str) -> None:
+    receipt, _, _ = fixtures.run()
+    growth = receipt["journeys"]["growth"]
+    served, ref = growth["write_readbacks"]["price_action"], growth["job_refs"][0]
+    if target == "write_list":
+        served["correlation_id"] = [served["correlation_id"], "unrelated"]
+    elif target == "write_other":
+        served["plan_id"] = "PLN-9902"
+    elif target == "write_missing":
+        del growth["write_readbacks"]["adlift_job"]
+    elif target == "job_list":
+        ref["readback"]["job_id"] = ["ALJ-77", "ALJ-other"]
+    elif target == "job_missing":
+        del ref["readback"]
+    else:
+        ref["result_readback"]["report_id"] = "ALR-76"
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    _assert_gate_refuses(receipt, "growth")
+
+
+@pytest.mark.parametrize(
+    "path,served,ok",
+    [
+        ("approvals[approval_id=A].modelled_constraint_classes", ["CAPITAL", "OPEX"], True),
+        ("store.netPlanScenarios[id=A].modelledConstraintClasses", ["CAPITAL", "CAPITAL"], False),
+        ("store.netPlanScenarios[id=A].modelledConstraintClasses", ["CAPITAL", 1], False),
+        ("store.netPlanScenarios[id=A].modelledConstraintClasses", "CAPITAL", False),
+        ("correlation_id", "CAPITAL", True),
+        ("correlation_id", ["CAPITAL"], False),
+        ("correlation_id", {"CAPITAL": 1}, False),
+    ],
+)
+def test_binding_arity_is_decided_by_the_declared_field(path: str, served: Any, ok: bool) -> None:
+    assert fixtures.bj._binding_matches(path, served, "CAPITAL") is ok
+
+
+# Expansion: both store fields, scenario, disclosure and approval -----------
+
+SOLVE_PATH = "/api/v1/operator/network-rebalance/stores/RB-801/netplan/solve"
+DECIDE_PATH = "/api/v1/netplan/scenarios/NP-SCN-31/decide"
+
+
+@pytest.mark.parametrize(
+    "fault,check",
+    [
+        ("storeId", "write:solve"),
+        ("storeId_missing", "write:solve"),
+        ("id", "write:solve"),
+        ("scenario_link", "write:solve:projection_validity"),
+        ("disclosure_alias", "write:solve:projection_validity"),
+        ("duplicate_row", "write:solve"),
+    ],
+)
+def test_expansion_solve_reply_for_another_store_or_scenario_stops_before_ui(
+    fault: str, check: str
+) -> None:
+    def change(payload: dict[str, Any]) -> None:
+        store = payload["store"]
+        if fault == "storeId_missing":
+            del store["storeId"]
+        elif fault in {"storeId", "id"}:
+            store[fault] = "RB-OTHER"
+        elif fault == "scenario_link":
+            store["canonicalNetPlanScenarioIds"] = ["NP-OTHER"]
+        elif fault == "disclosure_alias":
+            store["netPlanScenarios"][0]["modelled_constraint_classes"] = ["OTHER"]
+        else:
+            store["netPlanScenarios"].append(deepcopy(store["netPlanScenarios"][0]))
+
+    web, ui = _OneReplyWeb("POST", SOLVE_PATH, change), fixtures.OfflineUi()
+    receipt, _, _ = fixtures.run(web, ui=ui)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "expansion", check)
+    assert ui.calls == []
+    assert not web.writes_to("/api/v1/netplan/")
+
+
+def test_expansion_initial_projection_with_other_store_id_blocks_before_any_write() -> None:
+    web = fixtures.BusinessWeb()
+    web.rebalance["storeId"] = "RB-OTHER"
+    receipt, _, _ = fixtures.run(web)
+    _assert_only_journey_fails(
+        receipt, "expansion", "read:read_rebalance_projection", status="BLOCKED"
+    )
+    assert receipt["journeys"]["expansion"]["requests"]["business_writes"] == 0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("authentic_approval_verified", False),
+        ("modelled_constraint_classes", ["OTHER"]),
+        ("modelled_constraint_classes", ["CAPITAL", "OTHER"]),
+        ("unmodelled_constraint_classes", ["OTHER"]),
+        ("approval_principal_id", fixtures.account_id("someone.else")),
+        ("approval_receipt_id", "EXP-APPROVAL-OTHER"),
+        ("solver_problem_hash", "0" * 64),
+        ("disclosure_acknowledgement_id", "ACK-OTHER"),
+        ("decided_at", "0001-01-01T00:00:00+01:00"),
+    ],
+)
+def test_expansion_decide_reply_must_be_the_verified_approval(field: str, value: Any) -> None:
+    web = _OneReplyWeb("POST", DECIDE_PATH, lambda payload: payload.update({field: value}))
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "expansion", "write:decide:approval_record")
+
+
+@pytest.mark.parametrize("where", ["POST", "GET"])
+def test_expansion_decide_reply_and_get_must_be_one_record(where: str) -> None:
+    # A native field outside the disclosure contract still may not differ.
+    if where == "POST":
+        web = _OneReplyWeb("POST", DECIDE_PATH, lambda p: p.update(approved_by="someone.else"))
+    else:
+        web = _OneReplyWeb(
+            "GET",
+            "/api/v1/netplan/scenarios/NP-SCN-31",
+            lambda p: p["approvals"][-1].update(approved_by="someone.else"),
+            lambda p: p["status"] == "approved",
+        )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "expansion", "readback:written_record_identity")
+
+
+@pytest.mark.parametrize(
+    "target", ["store_id", "record_dropped", "record_authentic", "record_classes", "record_both_classes"]
+)
+def test_resealed_expansion_store_or_approval_record_tamper_is_blocked(target: str) -> None:
+    receipt, _, _ = fixtures.run()
+    expansion = receipt["journeys"]["expansion"]
+    record = expansion["captured"]["decide_approval_record"]
+    if target == "store_id":
+        expansion["write_readbacks"]["solve"]["store.storeId"] = "RB-OTHER"
+    elif target == "record_dropped":
+        del expansion["captured"]["decide_approval_record"]
+    elif target == "record_authentic":
+        record["authentic_approval_verified"] = False
+    else:
+        record["modelled_constraint_classes"] = ["CAPITAL", "OTHER"]
+        if target == "record_both_classes":
+            expansion["after"]["state"]["approvals"][-1]["modelled_constraint_classes"] = [
+                "CAPITAL", "OTHER"]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    _assert_gate_refuses(receipt, "expansion")
+
+
+# Intake: source, policy, native trail and snapshot evidence -----------------
+
+INTAKE_PATH = "/api/v1/operator/network-listings/intake/LI-6001"
+LISTINGS_PATH = "/api/v1/operator/network-listings"
+
+
+def _intake_scope(action: str) -> dict[str, Any]:
+    scope = fixtures.scope_document()
+    intake = scope["journeys"]["intake"]
+    intake["writes"]["decide"]["action"] = action
+    intake["writes"]["decide"]["body"]["action"] = action
+    if action in {"revise", "duplicate"}:
+        intake["records"]["target_listing_id"] = "L-2024"
+        intake["writes"]["decide"]["body"]["targetListingId"] = "L-2024"
+    return scope
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("policy", "SOURCE_BLOCKED"),
+        # Also admissible on the first read, but not the policy this intake had.
+        ("policy", "APPROVED_RETRIEVAL"),
+        ("sourceId", "other-source"),
+        ("intakeMethod", "URL"),
+        ("snapshotId", "snap-other"),
+    ],
+)
+@pytest.mark.parametrize("stage", ["POST", "GET"])
+def test_intake_decision_must_keep_source_and_policy(stage: str, field: str, value: str) -> None:
+    web = _OneReplyWeb(
+        stage,
+        f"{INTAKE_PATH}/decide" if stage == "POST" else INTAKE_PATH,
+        lambda payload: payload.update({field: value}),
+        lambda payload: payload["version"] == 4,
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(
+        receipt,
+        "intake",
+        "write:decide"
+        if stage == "POST" and field != "snapshotId"
+        else "readback:intake_decision_outcome",
+    )
+
+
+def test_native_quarantine_trail_constants_are_the_shipped_writers() -> None:
+    import inspect
+
+    from modules.listing.application import (
+        native_intake_identity,
+        native_intake_source_policy,
+        native_intake_start,
+    )
+    from shared.infrastructure.persistence import canonical_intakes_sql
+
+    modules = (
+        canonical_intakes_sql,
+        native_intake_start,
+        native_intake_identity,
+        native_intake_source_policy,
+    )
+    principals = (
+        None,
+        native_intake_start.NATIVE_INTAKE_START_JOB_TYPE,
+        native_intake_identity.NATIVE_INTAKE_IDENTITY_JOB_TYPE,
+        native_intake_source_policy.NATIVE_INTAKE_SOURCE_POLICY_JOB_TYPE,
+    )
+    trail = fixtures.bj.NATIVE_POLICY_QUARANTINE_TRAIL
+    assert tuple(row[2] for row in trail) == principals
+    for module, row in zip(modules, trail, strict=True):
+        assert row[3] in inspect.getsource(module)
+
+
+@pytest.mark.parametrize(
+    "index,field,value",
+    [
+        (0, "permission", "intake.quarantine"),
+        (0, "expected_version", 1),
+        (1, "service_principal", "native-intake-source-policy"),
+        (1, "permission", "intake.create"),
+        (1, "job_id", None),
+        (1, "source_policy_version", 7),
+        (2, "service_principal", "native-intake-start"),
+        (2, "permission", "identity.resolve"),
+        (2, "source_policy_version", None),
+        (3, "service_principal", "native-intake-identity"),
+        (3, "permission", "intake.process"),
+        (3, "expected_version", 99),
+        (3, "expected_version", None),
+        (3, "expected_version", True),
+        (3, "actor_subject_id", fixtures.account_id(fixtures.ACTORS["intake"]["primary"])),
+    ],
+)
+@pytest.mark.parametrize("resealed", [False, True], ids=["served", "resealed"])
+def test_intake_policy_trail_is_checked_step_by_step(
+    index: int, field: str, value: Any, resealed: bool
+) -> None:
+    web = fixtures.BusinessWeb()
+    if not resealed:
+        web.policy_intake["processing_history"]["items"][index][field] = value
+        receipt, _, _ = fixtures.run(web)
+        _assert_only_journey_fails(receipt, "intake", "policy:blocked_source_rejected")
+        return
+    receipt, _, _ = fixtures.run(web)
+    receipt["journeys"]["intake"]["policy_outcome"]["transitions"][index][field] = value
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:intake"}
+    _assert_gate_refuses(receipt, "intake")
+
+
+@pytest.mark.parametrize("action", ["revise", "duplicate"])
+def test_intake_revision_is_proven_by_the_native_snapshot_evidence(action: str) -> None:
+    receipt, _, _ = fixtures.run(scope=_intake_scope(action))
+    _assert_full(receipt)
+    captured = receipt["journeys"]["intake"]["captured"]
+    assert captured["intake_target_before"]["sourceEvidence"] == ["snap-0"]
+    assert captured["intake_target_after"]["sourceEvidence"] == ["snap-0", "snap-1"]
+
+
+@pytest.mark.parametrize("action", ["revise", "duplicate"])
+@pytest.mark.parametrize("fault", ["fixture_marker", "not_added", "prior_lost", "status", "source", "facts"])
+def test_intake_revision_without_native_snapshot_evidence_is_refused(
+    action: str, fault: str
+) -> None:
+    def change(payload: dict[str, Any]) -> None:
+        target = next(row for row in payload["listings"] if row["id"] == "L-2024")
+        if fault == "fixture_marker":
+            target["sourceEvidence"] = ["snap-0", "EV-LI-6001-REVISION", "EV-LI-6001-DUPLICATE"]
+        elif fault == "not_added":
+            target["sourceEvidence"] = ["snap-0"]
+        elif fault == "prior_lost":
+            target["sourceEvidence"] = ["snap-1"]
+        elif fault == "status":
+            target["status"] = "new"
+        elif fault == "source":
+            target["sourceId"] = "other-source"
+        else:
+            target["rentPerMonth"] = 1.0
+
+    web = _OneReplyWeb(
+        "GET",
+        LISTINGS_PATH,
+        change,
+        lambda payload: any("snap-1" in row["sourceEvidence"] for row in payload["listings"]),
+    )
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", "readback:intake_decision_outcome")
+
+
+@pytest.mark.parametrize("snapshot", [None, "", "snap-0"])
+def test_intake_revision_without_attributable_snapshot_blocks_before_writes(snapshot: Any) -> None:
+    web = fixtures.BusinessWeb()
+    web.intake["snapshotId"] = snapshot
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope("revise"))
+    _assert_only_journey_fails(
+        receipt, "intake", "read:target_snapshot_evidence", status="BLOCKED"
+    )
+    assert not web.writes_to("/network-listings/") and not web.writes_to("/canonical-intakes")
+
+
+@pytest.mark.parametrize("action", ["create", "revise", "duplicate"])
+def test_intake_target_rules_accept_the_native_service_output(action: str) -> None:
+    from modules.opsboard.application.network_listings import (
+        InMemoryAssistedIntakeRepository,
+        NetworkListingService,
+    )
+
+    repository = InMemoryAssistedIntakeRepository()
+    repository.save_intake(
+        {
+            "id": "OFFLINE-INTAKE", "sourceId": "OFFLINE-SOURCE", "tenantId": fixtures.TENANT,
+            "heatZoneId": "HZ-01", "originalUrl": "https://example.invalid/offline",
+            "stage": "READY", "version": 1, "snapshotId": "snap-native",
+            "parsedFields": {
+                "address": {"normalizedValue": "Synthetic manual address"},
+                "rent": {"normalizedValue": "54000"},
+                "areaPing": {"normalizedValue": "22"},
+            },
+            "auditEvents": [], "matchResult": {"targetListingId": "L-2024"},
+        }
+    )
+    service = NetworkListingService(intake_repository=repository, tenant_id=fixtures.TENANT)
+    before = {row["id"]: row for row in deepcopy(service.snapshot()["listings"])}
+    result = service.decide_intake(
+        intake_id="OFFLINE-INTAKE", action=action, reason="Offline decision test",
+        risk_summary="Offline risk disclosure", risk_acknowledged=True,
+        actor_role_id="expansionManager", actor_name="offline-actor",
+        idempotency_key=f"offline-{action}", correlation_id="offline-intake-corr",
+    )
+    target_id = result["matchResult"]["targetListingId"]
+    after = next(row for row in service.snapshot()["listings"] if row["id"] == target_id)
+    arguments = {
+        "action": action, "before_listing": before.get(target_id), "after_listing": after,
+        "target_listing_id": target_id, "tenant_id": fixtures.TENANT,
+        "source_id": "OFFLINE-SOURCE", "snapshot_id": "snap-native",
+        "audit_metadata": result["auditEvents"][-1]["metadata"],
+    }
+    assert fixtures.bj.intake_target_listing_valid(**arguments) is True
+    for field, value in (("sourceEvidence", []), ("tenantId", fixtures.FOREIGN_TENANT)):
+        tampered = {**arguments, "after_listing": {**after, field: value}}
+        assert fixtures.bj.intake_target_listing_valid(**tampered) is False
+
+
+@pytest.mark.parametrize("target", ["policy", "sourceId", "captured", "evidence", "target_dropped"])
+def test_resealed_intake_source_or_target_evidence_tamper_is_blocked(target: str) -> None:
+    receipt, _, _ = fixtures.run(scope=_intake_scope("revise"))
+    intake = receipt["journeys"]["intake"]
+    if target in {"policy", "sourceId"}:
+        intake["after"]["state"][target] = "SOURCE_BLOCKED"
+    elif target == "captured":
+        intake["captured"]["intake_policy"] = "APPROVED_RETRIEVAL"
+    elif target == "evidence":
+        intake["captured"]["intake_target_after"]["sourceEvidence"] = ["EV-LI-6001-REVISION"]
+    else:
+        del intake["captured"]["intake_target_after"]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:intake"}
+    _assert_gate_refuses(receipt, "intake")
+
+
+# Times that have no UTC instant ---------------------------------------------
+
+UNDERFLOW, OVERFLOW = "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"
+
+
+# A naive prior time is refused here too, before any write (it used to be
+# noticed only after the solve had been written).
+@pytest.mark.parametrize("bad_time", [UNDERFLOW, OVERFLOW, "2026-10-08T06:00:00"])
+@pytest.mark.parametrize("source", ["scenario", "rebalance"])
+def test_expansion_prior_time_without_utc_instant_blocks_before_any_write(
+    source: str, bad_time: str
+) -> None:
+    web, ui = fixtures.BusinessWeb(), fixtures.OfflineUi()
+    if source == "scenario":
+        web.scenario["solve"]["solved_at"] = bad_time
+    else:
+        web.rebalance["netPlanJob"] = {"id": "NP-SCN-31", "completedAt": bad_time}
+    receipt, _, _ = fixtures.run(web, ui=ui)
+    _assert_only_journey_fails(receipt, "expansion", "read:prior_solve_time", status="BLOCKED")
+    assert receipt["journeys"]["expansion"]["requests"]["business_writes"] == 0
+    assert ui.calls == []
+
+
+@pytest.mark.parametrize("bad_time", [UNDERFLOW, OVERFLOW])
+def test_expansion_new_solve_time_without_utc_instant_stops_before_ui(bad_time: str) -> None:
+    web = _OneReplyWeb(
+        "POST", SOLVE_PATH, lambda p: p["store"]["netPlanJob"].update(completedAt=bad_time)
+    )
+    ui = fixtures.OfflineUi()
+    receipt, _, _ = fixtures.run(web, ui=ui)
+    _assert_only_journey_fails(receipt, "expansion", "write:solve:fresh_projection")
+    assert ui.calls == []
+
+
+@pytest.mark.parametrize("bad_time", [UNDERFLOW, OVERFLOW])
+@pytest.mark.parametrize("target", ["before", "previous", "completed"])
+def test_resealed_time_without_utc_instant_is_an_itemized_expansion_failure(
+    target: str, bad_time: str
+) -> None:
+    receipt, _, _ = fixtures.run()
+    expansion = receipt["journeys"]["expansion"]
+    if target == "before":
+        expansion["before"]["state"]["solve.solved_at"] = bad_time
+    elif target == "previous":
+        expansion["captured"]["previous_solve_completed_at"] = bad_time
+    else:
+        expansion["captured"]["solve_completed_at"] = bad_time
+        expansion["after"]["state"]["solve.solved_at"] = bad_time
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    checks = fixtures.bj.verify_receipt(
+        receipt, expected_sha=fixtures.SHA, expected_digest=fixtures.DIGEST, release_profile="full"
+    )
+    detail = next(c.detail for c in checks if c.name == "business_journey:expansion")
+    assert "solve time not comparable in UTC" in detail
+    _assert_gate_refuses(receipt, "expansion")
+
+
+def test_unprocessable_evidence_fails_its_journey_and_never_the_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good, _, _ = fixtures.run()
+
+    def overflow(*_: Any, **__: Any) -> Any:
+        raise OverflowError("date value out of range")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fixtures.bj.JourneyRunner, "verify_intake_outcome", overflow)
+        receipt, _, _ = fixtures.run()
+    _assert_only_journey_fails(receipt, "intake", "payload:unprocessable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fixtures.bj, "netplan_disclosure_ready", overflow)
+        assert fixtures.failing_checks(good) == {"business_journey:expansion"}

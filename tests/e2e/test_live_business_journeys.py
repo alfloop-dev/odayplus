@@ -210,6 +210,8 @@ class BusinessWeb:
                     "source_snapshot_ids": ["snap-201"],
                 }
             ],
+            "created_by": account_id("pricing.author"),
+            "approvals": [],
         }
         self.scenario: dict[str, Any] = {
             "scenario_id": "NP-SCN-31",
@@ -257,12 +259,14 @@ class BusinessWeb:
             },
         }
         self.rebalance = {
-            "id": "RB-801", "status": "avmready",
+            "id": "RB-801", "storeId": "RB-801", "status": "avmready",
             "canonicalNetPlanScenarioIds": ["NP-SCN-31"],
             "netPlanScenarios": [], "netPlanJob": None,
         }
         self.listings = [{"id": "L-2024", "tenantId": TENANT,
-                          "sourceId": "broker-desk", "sourceEvidence": []}]
+                          "sourceId": "broker-desk", "status": "new", "snapshotId": "snap-0",
+                          "sourceEvidence": ["snap-0"],
+                          "rentPerMonth": 52000.0, "areaPing": 20.0, "floor": "1F"}]
         self.governance = {
             "approvals": [
                 {
@@ -325,6 +329,12 @@ class BusinessWeb:
             "sourceId": "broker-desk",
             "policy": "ASSISTED_ENTRY_ONLY",
             "intakeMethod": "ASSISTED_MANUAL",
+            "snapshotId": "snap-1",
+            "parsedFields": {
+                "rent": {"normalizedValue": 54000.0},
+                "areaPing": {"normalizedValue": 22.0},
+                "floor": {"normalizedValue": "2F"},
+            },
             "stage": "READY",
             "version": 3,
             "auditEvents": [],
@@ -341,12 +351,16 @@ class BusinessWeb:
             "transition_id": self.policy_submission["transition_id"] if index == 1 else str(uuid5(NAMESPACE_DNS, f"offline-policy-transition-{index}")),
             "sequence_no": index, "from_state": states[index - 2] if index > 1 else None,
             "to_state": state, "actor_subject_id": account_id(ACTORS["intake"]["primary"]) if index == 1 else None,
-            "service_principal": "native-intake-source-policy" if index > 1 else None,
-            "permission": "intake.quarantine" if index == 4 else "intake.create",
+            # The native writers: canonical_intakes_sql.submit, then the start,
+            # identity and source-policy workers.
+            "service_principal": {2: "native-intake-start", 3: "native-intake-identity",
+                                  4: "native-intake-source-policy"}.get(index),
+            "permission": {1: "intake.create", 2: "intake.process",
+                           3: "source_policy.evaluate", 4: "intake.quarantine"}[index],
             "reason_code": "SOURCE_BLOCKED" if index == 4 else None,
             "expected_version": index - 1 if index > 1 else None, "resulting_version": index,
             "job_id": str(uuid5(NAMESPACE_DNS, f"offline-policy-job-{index}")) if index > 1 else None,
-            "source_policy_version": 7 if index == 4 else None,
+            "source_policy_version": 7 if index >= 3 else None,
             "parser_release_id": None, "source_snapshot_id": None, "match_case_id": None,
             "correlation_id": self.policy_submission["correlation_id"], "causation_id": None, "occurred_at": NOW,
         } for index, state in enumerate(states, 1)]
@@ -636,7 +650,23 @@ class BusinessWeb:
                 if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
                 else bj.PRICEOPS_DEFAULT_REASONS.get(price_act, "")
             )
+            approval: dict[str, Any] | None = None
+            if price_act == "approve":
+                # ApprovalRecord.to_dict, the native root of the approve response.
+                approval = {
+                    "decision_id": f"pricing-approval-{len(self.plan['approvals']) + 1}",
+                    "plan_id": self.plan["plan_id"],
+                    "actor_id": account_id(ctx.actor),
+                    "decision": {"approve": "approved", "reject": "rejected"}.get(
+                        ctx.body["decision"], ctx.body["decision"]
+                    ),
+                    "decision_reason": reason,
+                    "approved_at": NOW,
+                    "policy_version": "priceops-policy-v1",
+                }
             if "growth" not in self.non_durable:
+                if approval is not None:
+                    self.plan["approvals"].append(deepcopy(approval))
                 prev_status = self.plan["status"]
                 target_status = {
                     "simulate": "simulated",
@@ -673,12 +703,15 @@ class BusinessWeb:
                 action=audit_action,
                 resource=f"priceops/plans/{self.plan['plan_id']}",
                 reason=reason,
-                metadata={"plan_id": self.plan["plan_id"]},
+                metadata={
+                    "plan_id": self.plan["plan_id"],
+                    **({"decision_id": approval["decision_id"]} if approval else {}),
+                },
             )
             return Resp(
                 200,
                 {
-                    **deepcopy(self.plan),
+                    **deepcopy(approval or self.plan),
                     "audit_event_id": event_id,
                     "correlation_id": ctx.headers.get("x-correlation-id"),
                 },
@@ -1047,18 +1080,44 @@ class BusinessWeb:
             if ctx.headers["if-match"] != f'W/"{self.intake["version"]}"':
                 return Resp(409, {"detail": "VERSION_CONFLICT"})
             action = ctx.body["action"]
+            before_after: dict[str, Any] = {}
             if "intake" not in self.non_durable:
                 self.intake["version"] += 1
                 self.intake["stage"] = {"quarantine": "QUARANTINED", "reject": "FAILED"}.get(action, "READY")
+                snapshot_id = self.intake.get("snapshotId")
+                facts = {
+                    key: value["normalizedValue"] for key, value in self.intake["parsedFields"].items()
+                }
                 if action == "create":
                     target_id = "L-2030"
-                    self.listings.append({"id": target_id, "tenantId": TENANT, "sourceId": self.intake["sourceId"]})
+                    self.listings.append({
+                        "id": target_id, "tenantId": TENANT, "sourceId": self.intake["sourceId"],
+                        "status": "new", "snapshotId": snapshot_id,
+                        "sourceEvidence": [snapshot_id] if snapshot_id else [],
+                        "rentPerMonth": facts["rent"], "areaPing": facts["areaPing"],
+                        "floor": facts["floor"],
+                    })
                     self.intake["matchResult"]["targetListingId"] = target_id
                 elif action in {"revise", "duplicate"}:
+                    # network_listings.decide_intake: the intake's own snapshot
+                    # joins the target's evidence; only revise edits the facts.
                     target = self.listings[0]
-                    marker = f"EV-{self.intake['id']}-{'DUPLICATE' if action == 'duplicate' else 'REVISION'}"
-                    target["sourceEvidence"].append(marker)
+                    prior = deepcopy(target)
+                    if snapshot_id and snapshot_id not in target["sourceEvidence"]:
+                        target["sourceEvidence"].append(snapshot_id)
                     target["status"] = "watching"
+                    if action == "revise":
+                        target.update(rentPerMonth=facts["rent"], areaPing=facts["areaPing"],
+                                      floor=facts["floor"])
+                        before_after = {
+                            change: {"before": prior[name], "after": target[name]}
+                            for change, name in (("target_rent", "rentPerMonth"),
+                                                 ("target_area", "areaPing"), ("target_floor", "floor"))
+                        }
+                    else:
+                        before_after = {"target_evidence_count": {
+                            "before": len(prior["sourceEvidence"]),
+                            "after": len(target["sourceEvidence"])}}
             if "intake" not in self.drop_audit:
                 self.intake["auditEvents"].append(
                     {
@@ -1069,7 +1128,8 @@ class BusinessWeb:
                         "correlationId": ctx.headers.get("x-correlation-id"),
                         "metadata": {"decision": action, "stage": self.intake["stage"],
                                      "reason": str(ctx.body.get("reason") or "").strip(),
-                                     "targetListingId": self.intake["matchResult"]["targetListingId"]},
+                                     "targetListingId": self.intake["matchResult"]["targetListingId"],
+                                     "beforeAfter": before_after},
                     }
                 )
             return Resp(200, self.intake)
@@ -1483,6 +1543,8 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
         {
             "job_id": "ALJ-77",
             "status": "succeeded",
+            "readback": {"job_id": "ALJ-77"},
+            "result_readback": {"report_id": "ALR-77", "campaign_id": "CMP-3001"},
             "job_report_count": 1,
             "job_report_campaign_ids": ["CMP-3001"],
             "result_id": "ALR-77",
@@ -2019,8 +2081,9 @@ def test_missing_disclosure_fails_expansion() -> None:
     ]
     receipt, _, _ = run(web, selection=["expansion"])
     assert receipt["journeys"]["expansion"]["status"] == "FAILED"
+    # The decide reply disclosed both classes, so this GET is another record.
     assert blockers(receipt, "expansion") == {
-        "disclosure:workspace_payload": "disclosure", "readback:outcome_receipt": "durable-readback",
+        "readback:written_record_identity": "durable-readback"
     }
 
 
@@ -4198,7 +4261,8 @@ run_locked_python() { "$TEST_PYTHON" -B "$TEST_GATE_DRIVER" "$@"; }
         environment["ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"] = str(receipt_path)
     result = subprocess.run(
         ["bash", "-c", harness], cwd=ROOT, env=environment,
-        capture_output=True, text=True, check=False, timeout=60,
+        # Hang guard only: dozens of child processes took about 60s on a busy host.
+        capture_output=True, text=True, check=False, timeout=180,
     )
     cloud = json.loads(Path(environment["RELEASE_CLOUD_STATE"]).read_text())
     observations = json.loads(observed.read_text())

@@ -171,6 +171,73 @@ PRICEOPS_DEFAULT_REASONS: Mapping[str, str] = {
     "optimize": "constrained price optimization",
     "activate": "price treatment executed",
 }
+#: ``ApprovalRecord.to_dict`` of modules/priceops/domain/pricing.py: the root of
+#: the approve response and one row of the plan's served ``approvals``.
+PRICEOPS_APPROVAL_FIELDS = (
+    "decision_id",
+    "plan_id",
+    "actor_id",
+    "decision",
+    "decision_reason",
+    "approved_at",
+    "policy_version",
+)
+#: The only binding fields whose native contract is a list. Every other bound
+#: identifier, correlation id or status is one string and is never matched by
+#: list membership.
+MULTI_VALUED_BINDING_FIELDS = frozenset(
+    {
+        "modelledConstraintClasses",
+        "unmodelledConstraintClasses",
+        "modelled_constraint_classes",
+        "unmodelled_constraint_classes",
+    }
+)
+#: Upstream owner of each write's platform audit event, named when the served
+#: event lacks evidence the journey needs. The runner never fills the gap.
+PLATFORM_AUDIT_OWNERS: Mapping[str, str] = {
+    "transition": "apps/api/app/routes/operator_modules/store_ops.py",
+    "price_action": "apps/api/app/routes/priceops.py",
+    "adlift_job": "apps/api/app/routes/adlift.py",
+    "solve": "apps/api/app/routes/operator_modules/network_rebalance.py",
+    "submit": "apps/api/app/routes/netplan.py",
+    "decide": "apps/api/app/routes/netplan.py",
+    "report": "apps/api/app/routes/operator_modules/shell.py",
+}
+#: Native quarantine trail: (from, to, service principal, permission). Writers:
+#: canonical_intakes_sql.submit, native_intake_start, native_intake_identity and
+#: native_intake_source_policy. Only the two policy readers record a
+#: source-policy version; only the submitter's own step has no job/principal.
+NATIVE_POLICY_QUARANTINE_TRAIL: tuple[tuple[str | None, str, str | None, str, bool], ...] = (
+    (None, "SUBMITTED", None, "intake.create", False),
+    ("SUBMITTED", "CHECKING_IDENTITY", "native-intake-start", "intake.process", False),
+    (
+        "CHECKING_IDENTITY",
+        "CHECKING_SOURCE_POLICY",
+        "native-intake-identity",
+        "source_policy.evaluate",
+        True,
+    ),
+    (
+        "CHECKING_SOURCE_POLICY",
+        "QUARANTINED",
+        "native-intake-source-policy",
+        "intake.quarantine",
+        True,
+    ),
+)
+#: Served listing facts retained to prove the intake decision's target.
+INTAKE_TARGET_FIELDS = (
+    "id",
+    "tenantId",
+    "sourceId",
+    "status",
+    "snapshotId",
+    "sourceEvidence",
+    "rentPerMonth",
+    "areaPing",
+    "floor",
+)
 AUDIT_EVENTS_PATH = "/api/v1/audit/events"
 #: ``event_type`` of the API's RBAC allow/deny decisions (shared/audit/policy.py).
 SECURITY_EVENT_TYPE = "security.authorization"
@@ -817,7 +884,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         record_id_path="plan_id",
         record_key="plan_id",
         tenant_paths=("tenant_id",),
-        state_paths=("status", "status_history", "items"),
+        state_paths=("status", "status_history", "items", "created_by", "approvals"),
         provenance_paths=("plan_id", "tenant_id", "status", "items"),
         job=JobSpec(
             id_capture="adlift_job_id",
@@ -897,7 +964,10 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         extra_reads=(Step(
             "read_rebalance_projection", "GET", f"{V1}/operator/network-rebalance",
             required=("stores[id={record.rebalance_store_id}].canonicalNetPlanScenarioIds",),
-            response_bindings={"stores[id={record.rebalance_store_id}].status": "avmready"},
+            response_bindings={
+                "stores[id={record.rebalance_store_id}].status": "avmready",
+                "stores[id={record.rebalance_store_id}].storeId": "{record.rebalance_store_id}",
+            },
             capture={
                 "rebalance_scenario_ids": "stores[id={record.rebalance_store_id}].canonicalNetPlanScenarioIds",
                 "previous_solve_completed_at": "stores[id={record.rebalance_store_id}].netPlanJob.completedAt",
@@ -915,6 +985,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 ),
                 response_bindings={
                     "store.id": "{record.rebalance_store_id}",
+                    "store.storeId": "{record.rebalance_store_id}",
                     "store.netPlanJob.id": "{record.scenario_id}",
                     "store.netPlanScenarios[id={record.scenario_id}].modelledConstraintClasses": "{record.modelled_class}",
                     "store.netPlanScenarios[id={record.scenario_id}].unmodelledConstraintClasses": "{record.unmodelled_class}",
@@ -1228,7 +1299,12 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         action_fields={"decide": "action"},
         read=Step(
             "read_intake", "GET", f"{V1}/operator/network-listings/intake/{{record.intake_id}}",
-            capture={"intake_version": "version"},
+            capture={
+                "intake_version": "version",
+                "intake_source_id": "sourceId",
+                "intake_policy": "policy",
+                "intake_method": "intakeMethod",
+            },
         ),
         writes=(
             _write(
@@ -1237,7 +1313,13 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 f"{V1}/operator/network-listings/intake/{{record.intake_id}}/decide",
                 if_match_capture="intake_version",
                 required=("id", "tenantId"),
-                response_bindings={"id": "{record.intake_id}", "tenantId": "{tenant_id}"},
+                response_bindings={
+                    "id": "{record.intake_id}",
+                    "tenantId": "{tenant_id}",
+                    "sourceId": "{captured.intake_source_id}",
+                    "policy": "{captured.intake_policy}",
+                    "intakeMethod": "{captured.intake_method}",
+                },
             ),
         ),
         readback=Step(
@@ -1253,7 +1335,21 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         record_id_path="id",
         record_key="intake_id",
         tenant_paths=("tenantId",),
-        state_paths=("stage", "matchResult.targetListingId", "auditEvents", "version"),
+        state_paths=(
+            "stage",
+            "matchResult.targetListingId",
+            "auditEvents",
+            "version",
+            "sourceId",
+            "policy",
+            "intakeMethod",
+            "snapshotId",
+        ),
+        readback_bindings={
+            "sourceId": "{captured.intake_source_id}",
+            "policy": "{captured.intake_policy}",
+            "intakeMethod": "{captured.intake_method}",
+        },
         provenance_paths=("id", "tenantId", "sourceId", "policy", "intakeMethod", "stage"),
         allowed_values={
             "policy": (frozenset({"APPROVED_RETRIEVAL", "ASSISTED_ENTRY_ONLY"}), "source"),
@@ -1308,14 +1404,15 @@ def _dig(payload: Any, dotted: str) -> Any:
             hits = [
                 item for item in current if isinstance(item, dict) and str(item.get(key)) == wanted
             ]
-            if not hits:
+            # Two rows claiming one identity are ambiguous evidence, not a pick.
+            if len(hits) != 1:
                 return _MISSING
-            current = hits[-1]
+            current = hits[0]
     return current
 
 
 def dig(payload: Any, dotted: str) -> Any:
-    """Resolve ``a.b[k=v].c`` (last list match wins); ``None`` when missing."""
+    """Resolve ``a.b[k=v].c`` (exactly one list match); ``None`` when missing."""
 
     value = _dig(payload, dotted)
     return None if value is _MISSING else value
@@ -1341,6 +1438,15 @@ def _nonempty_string_list(value: Any) -> list[str] | None:
     if not isinstance(value, list) or not value or not all(_nonempty_str(item) for item in value):
         return None
     return [item.strip() for item in value]
+
+
+def _binding_matches(path: str, served: Any, wanted: str) -> bool:
+    """One served value against its authorized value, by the field's own arity."""
+
+    if path.rsplit(".", 1)[-1] in MULTI_VALUED_BINDING_FIELDS:
+        values = _nonempty_string_list(served)
+        return values is not None and len(set(values)) == len(values) and wanted in values
+    return _nonempty_str(served) and served == wanted
 
 
 def _contains_simulated_lease_text(value: str) -> bool:
@@ -1617,7 +1723,12 @@ def _parse_aware_datetime(value: Any) -> datetime | None:
         return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:
+        # An aware time whose UTC instant leaves datetime's range has no
+        # comparable value; callers refuse it like any other unusable time.
+        return None
 
 
 def _netplan_solve_timestamp_fresh(
@@ -1638,6 +1749,71 @@ def _netplan_solve_timestamp_fresh(
         if prev_dt is None or new_dt <= prev_dt:
             return False
     return True
+
+
+def _netplan_prior_solve_time_problems(
+    *, before_solved_at: Any, previous_completed_at: Any
+) -> list[str]:
+    """Earlier solve times, when served, must convert to UTC to prove freshness."""
+
+    return [
+        f"{name}={value!r} (expected a timezone-aware time representable in UTC)"
+        for name, value in (
+            ("solve.solved_at", before_solved_at),
+            ("netPlanJob.completedAt", previous_completed_at),
+        )
+        if value is not None and _parse_aware_datetime(value) is None
+    ]
+
+
+def netplan_approval_record_valid(
+    record: Any,
+    *,
+    scenario_id: Any,
+    approver: Any,
+    approval_ref: Any,
+    expected_reason_digest: Any,
+    modelled_classes: Any,
+    unmodelled_classes: Any,
+    disclosure: Mapping[str, Any],
+) -> bool:
+    """One served ``ApprovalRecord`` against the named approval and this solve."""
+
+    if not isinstance(record, dict):
+        return False
+    return (
+        _nonempty_str(record.get("approval_id"))
+        and _nonempty_str(scenario_id)
+        and record.get("scenario_id") == scenario_id
+        and _canonical_uuid(approver) is not None
+        and record.get("actor_id") == record.get("approval_principal_id") == approver
+        and _nonempty_str(approval_ref)
+        and record.get("approval_receipt_id") == approval_ref
+        and record.get("decision") == "approved"
+        and record.get("authentic_approval_verified") is True
+        and _parse_aware_datetime(record.get("decided_at")) is not None
+        and _nonempty_str(record.get("reason"))
+        and outcome_content_digest({"reason": record["reason"]}) == expected_reason_digest
+        and _nonempty_string_list(modelled_classes) is not None
+        and record.get("modelled_constraint_classes") == modelled_classes
+        and _nonempty_string_list(unmodelled_classes) is not None
+        and record.get("unmodelled_constraint_classes") == unmodelled_classes
+        and _nonempty_str(record.get("solver_problem_hash"))
+        and record.get("solver_problem_hash") == disclosure.get("solver_problem_hash")
+        and record.get("selected_candidate_id")
+        == disclosure.get("selected_candidate_id")
+        == scenario_id
+        and _nonempty_str(record.get("disclosure_policy_version_id"))
+        and record.get("disclosure_policy_version_id") == disclosure.get("policy_version_id")
+        and (
+            not disclosure.get("requires_acknowledgement")
+            or (
+                _nonempty_str(record.get("disclosure_acknowledgement_id"))
+                and record.get("disclosure_acknowledgement_id")
+                == disclosure.get("acknowledgement_id")
+            )
+        )
+    )
 
 
 def _netplan_options_by_entity_valid(options_by_entity: Any, store_id: Any) -> bool:
@@ -2089,6 +2265,122 @@ def priceops_outcome_valid(
     return True
 
 
+def _priceops_decision(decision: Any) -> str | None:
+    """The stored decision for an authorized ``decision`` body value."""
+
+    if not isinstance(decision, str):
+        return None
+    return {
+        "approve": "approved",
+        "approved": "approved",
+        "reject": "rejected",
+        "rejected": "rejected",
+    }.get(decision.strip().lower())
+
+
+def priceops_separation_ok(decision: Any, created_by: Any, approver: Any) -> bool:
+    """Mirror ``PriceOpsService.approval_actor_blockers`` in production mode.
+
+    An approval needs a verified plan creator who is not the approver. The
+    service lets a creator reject their own plan, so a rejection does not.
+    """
+
+    normalized = _priceops_decision(decision)
+    if normalized == "rejected":
+        return _canonical_uuid(approver) is not None
+    creator_id, approver_id = _canonical_uuid(created_by), _canonical_uuid(approver)
+    return (
+        normalized == "approved"
+        and creator_id is not None
+        and approver_id is not None
+        and creator_id != approver_id
+    )
+
+
+def priceops_approval_record_valid(
+    record: Any,
+    *,
+    decision: Any,
+    plan_id: Any,
+    expected_actor: Any,
+    expected_reason: Any,
+    before_rows: Any,
+) -> bool:
+    """The approve response must be one new decision by the authorized approver."""
+
+    return (
+        isinstance(record, dict)
+        and all(_nonempty_str(record.get(key)) for key in PRICEOPS_APPROVAL_FIELDS)
+        and isinstance(before_rows, list)
+        and all(
+            isinstance(row, dict)
+            and _nonempty_str(row.get("decision_id"))
+            and row["decision_id"] != record["decision_id"]
+            for row in before_rows
+        )
+        and _priceops_decision(decision) is not None
+        and record["decision"] == _priceops_decision(decision)
+        and record["plan_id"] == plan_id
+        and _canonical_uuid(expected_actor) is not None
+        and record["actor_id"] == _canonical_uuid(expected_actor)
+        and record["decision_reason"] == expected_reason
+        and _parse_aware_datetime(record["approved_at"]) is not None
+    )
+
+
+def priceops_approvals_valid(
+    before_state: Mapping[str, Any],
+    after_state: Mapping[str, Any],
+    *,
+    action: str,
+    decision: Any,
+    plan_id: Any,
+    expected_actor: Any,
+    expected_reason: Any,
+    written_record: Any,
+) -> bool:
+    """Durable approvals: exactly this decision added, or nothing changed."""
+
+    before_rows, after_rows = before_state.get("approvals"), after_state.get("approvals")
+    if (
+        not isinstance(before_rows, list)
+        or not isinstance(after_rows, list)
+        or not all(isinstance(row, dict) for row in [*before_rows, *after_rows])
+        or after_state.get("created_by") != before_state.get("created_by")
+    ):
+        return False
+
+    def ordered(rows: list[Any]) -> list[str]:
+        return sorted(json.dumps(row, sort_keys=True, default=str) for row in rows)
+
+    if action != "approve":
+        return written_record is None and ordered(after_rows) == ordered(before_rows)
+    if not priceops_separation_ok(
+        decision, before_state.get("created_by"), expected_actor
+    ) or not priceops_approval_record_valid(
+        written_record,
+        decision=decision,
+        plan_id=plan_id,
+        expected_actor=expected_actor,
+        expected_reason=expected_reason,
+        before_rows=before_rows,
+    ):
+        return False
+    history = after_state.get("status_history")
+    moved = _as_dict(history[-1]) if isinstance(history, list) and history else {}
+    moved_at = _parse_aware_datetime(moved.get("occurred_at"))
+    added = [row for row in after_rows if row.get("decision_id") == written_record["decision_id"]]
+    return (
+        len(added) == 1
+        and {key: added[0].get(key) for key in PRICEOPS_APPROVAL_FIELDS}
+        == {key: written_record.get(key) for key in PRICEOPS_APPROVAL_FIELDS}
+        and ordered([row for row in after_rows if row is not added[0]]) == ordered(before_rows)
+        # The service stores the decision and its status move at one instant.
+        and moved_at is not None
+        and moved_at == _parse_aware_datetime(written_record["approved_at"])
+    )
+
+
 INTAKE_DECISION_STAGES: Mapping[str, str] = {
     "create": "READY",
     "revise": "READY",
@@ -2145,6 +2437,147 @@ def intake_decision_outcome_valid(
         if action in {"revise", "duplicate"} and (
             not _nonempty_str(scoped_target_listing_id)
             or after_target_listing_id != scoped_target_listing_id
+        ):
+            return False
+    return True
+
+
+def _measure_equal(left: Any, right: Any) -> bool:
+    """Equal facts across JSON/SQL number and numeric-string representations."""
+
+    if left == right:
+        return True
+    try:
+        return not isinstance(left, bool) and not isinstance(right, bool) and float(left) == float(right)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def intake_target_listing_valid(
+    *,
+    action: Any,
+    before_listing: Any,
+    after_listing: Any,
+    target_listing_id: Any,
+    tenant_id: Any,
+    source_id: Any,
+    snapshot_id: Any,
+    audit_metadata: Mapping[str, Any],
+) -> bool:
+    """The decision's durable listing, as ``decide_intake`` writes it.
+
+    ``create`` stores the intake's source and its snapshot. ``revise`` and
+    ``duplicate`` append the intake's own ``snapshotId`` to the target's
+    existing ``sourceEvidence`` and put it on watch; there is no other marker.
+    """
+
+    if (
+        not isinstance(after_listing, dict)
+        or not _nonempty_str(target_listing_id)
+        or after_listing.get("id") != target_listing_id
+        or _canonical_uuid(tenant_id) is None
+        or _canonical_uuid(after_listing.get("tenantId")) != _canonical_uuid(tenant_id)
+        or (snapshot_id is not None and not _nonempty_str(snapshot_id))
+    ):
+        return False
+    evidence = after_listing.get("sourceEvidence")
+    if action == "create":
+        return (
+            before_listing is None
+            and _nonempty_str(source_id)
+            and after_listing.get("sourceId") == source_id
+            and evidence == ([snapshot_id] if snapshot_id else [])
+            and (after_listing.get("snapshotId") or None) == snapshot_id
+        )
+    if action not in {"revise", "duplicate"} or not isinstance(before_listing, dict):
+        return False
+    prior = before_listing.get("sourceEvidence")
+    if (
+        before_listing.get("id") != target_listing_id
+        or after_listing.get("sourceId") != before_listing.get("sourceId")
+        or not isinstance(prior, list)
+        or not all(_nonempty_str(item) for item in prior)
+        or not snapshot_id
+        or snapshot_id in prior
+        or evidence != [*dict.fromkeys(prior), snapshot_id]
+        or after_listing.get("status") != "watching"
+    ):
+        return False
+    changes = _as_dict(audit_metadata.get("beforeAfter"))
+    if action == "duplicate":
+        # A merge only adds evidence; the target's own facts stay as they were.
+        return changes.get("target_evidence_count") == {
+            "before": len(prior),
+            "after": len(evidence),
+        } and all(
+            _measure_equal(after_listing.get(name), before_listing.get(name))
+            for name in ("rentPerMonth", "areaPing", "floor")
+        )
+    return all(
+        {"before", "after"} <= set(_as_dict(changes.get(change)))
+        and _measure_equal(changes[change]["before"], before_listing.get(name))
+        and _measure_equal(changes[change]["after"], after_listing.get(name))
+        for change, name in (
+            ("target_rent", "rentPerMonth"),
+            ("target_area", "areaPing"),
+            ("target_floor", "floor"),
+        )
+    )
+
+
+def native_policy_trail_valid(
+    trail: Any, *, submission: Mapping[str, Any], submitter_id: Any
+) -> bool:
+    """Every native transition from admission to quarantine, step by step."""
+
+    if (
+        not isinstance(trail, list)
+        or len(trail) != len(NATIVE_POLICY_QUARANTINE_TRAIL)
+        or not all(isinstance(item, dict) for item in trail)
+        or _canonical_uuid(submitter_id) is None
+    ):
+        return False
+    correlation_id = submission.get("correlation_id")
+    transition_ids = [_canonical_uuid(item.get("transition_id")) for item in trail]
+    job_ids = [_canonical_uuid(item.get("job_id")) for item in trail[1:]]
+    if (
+        _canonical_uuid(correlation_id) is None
+        or None in transition_ids
+        or len(set(transition_ids)) != len(trail)
+        or trail[0].get("transition_id") != submission.get("transition_id")
+        or trail[0].get("job_id") is not None
+        or None in job_ids
+        or len(set(job_ids)) != len(job_ids)
+    ):
+        return False
+    for version, (item, native) in enumerate(
+        zip(trail, NATIVE_POLICY_QUARANTINE_TRAIL, strict=True), 1
+    ):
+        from_state, to_state, principal, permission, records_policy = native
+        expected_version = item.get("expected_version")
+        policy_version = item.get("source_policy_version")
+        if (
+            item.get("from_state") != from_state
+            or item.get("to_state") != to_state
+            or item.get("service_principal") != principal
+            or item.get("actor_subject_id") != (submitter_id if principal is None else None)
+            or item.get("permission") != permission
+            or type(item.get("sequence_no")) is not int
+            or type(item.get("resulting_version")) is not int
+            or not item["sequence_no"] == item["resulting_version"] == version
+            or (
+                expected_version is not None
+                if version == 1
+                else type(expected_version) is not int or expected_version != version - 1
+            )
+            or (
+                type(policy_version) is not int or policy_version < 1
+                if records_policy
+                else policy_version is not None
+            )
+            or item.get("correlation_id") != correlation_id
+            or item.get("source_snapshot_id") is not None
+            or item.get("match_case_id") is not None
         ):
             return False
     return True
@@ -2698,6 +3131,23 @@ def journey_scope(
                     blockers.append(("scope-authorization", "report category and non-empty message are required"))
                 elif body["message"] != body["message"].strip():
                     blockers.append(("scope-authorization", "report message must bind the canonical trimmed content"))
+            if spec.journey_id == "growth" and key == "price_action" and action == "approve":
+                raw_reason = body.get("reason")
+                if (
+                    set(body) - {"actor_id", "reason", "decision", "approved_at"}
+                    or body.get("actor_id") != account_ids.get("primary")
+                    or _priceops_decision(body.get("decision")) is None
+                    or not _nonempty_str(raw_reason)
+                    or raw_reason != raw_reason.strip()
+                ):
+                    blockers.append(
+                        (
+                            "scope-authorization",
+                            "PriceOps approval body must follow PriceOpsApprovalPayload with the "
+                            "authenticated approver UUID, an approved/rejected decision and a "
+                            "canonical trimmed reason",
+                        )
+                    )
             for path in spec.body_nonempty.get(key, ()):
                 value = dig(body, path)
                 if not isinstance(value, list) or not value:
@@ -2917,6 +3367,8 @@ class JourneyResult:
     grants: dict[str, dict[str, Any]] = field(default_factory=dict)
     ui_checks: list[dict[str, Any]] = field(default_factory=list)
     captured: dict[str, Any] = field(default_factory=dict)
+    #: write -> bound response path -> the value the API actually served.
+    write_readbacks: dict[str, dict[str, Any]] = field(default_factory=dict)
     ledger: RequestLedger = field(default_factory=RequestLedger)
 
     def check(self, ok: bool, name: str, detail: str, dependency: str) -> bool:
@@ -2955,6 +3407,7 @@ class JourneyResult:
             "negative_probes": dict(self.negative_probes),
             "policy_outcome": self.policy_outcome,
             "captured": dict(self.captured),
+            "write_readbacks": dict(self.write_readbacks),
             "ui_checks": [
                 {**check, "detail": redact(check.get("detail", ""))} for check in self.ui_checks
             ],
@@ -3286,13 +3739,14 @@ class JourneyRunner:
         for path, template in bindings.items():
             served = dig(payload, self.path_of(path))
             wanted = self.path_of(template)
-            if isinstance(served, list):
-                ok = wanted in {str(item) for item in served}
-            else:
-                ok = _present(served) and str(served) == wanted
-            if not ok:
+            if not _binding_matches(path, served, wanted):
                 mismatched.append(f"{path}={served!r} (expected {wanted!r})")
         return mismatched
+
+    def _served_bindings(self, payload: Any, bindings: Mapping[str, str]) -> dict[str, Any]:
+        """The values actually served for ``bindings``, kept as receipt evidence."""
+
+        return {path: copy.deepcopy(dig(payload, self.path_of(path))) for path in bindings}
 
     def _missing(self, payload: Any, paths: Sequence[str]) -> list[str]:
         return [path for path in paths if not _present(dig(payload, self.path_of(path)))]
@@ -3502,6 +3956,23 @@ class JourneyRunner:
                 "read:duplicate_target_binding",
                 "duplicate target must match the authorized existing listing",
                 "scope-authorization",
+            ):
+                return None
+        if self.spec.journey_id == "intake" and _as_dict(self.scope.writes.get("decide")).get(
+            "action"
+        ) in {"revise", "duplicate"}:
+            snapshot_id = payload.get("snapshotId")
+            prior_evidence = _as_dict(
+                self.before_listings.get(str(self.scope.records.get("target_listing_id")))
+            ).get("sourceEvidence")
+            if not self.result.check(
+                _nonempty_str(snapshot_id)
+                and isinstance(prior_evidence, list)
+                and snapshot_id not in prior_evidence,
+                "read:target_snapshot_evidence",
+                f"intake.snapshotId={snapshot_id!r} must be a snapshot the target listing does not "
+                "cite yet; otherwise the decision leaves no attributable source evidence",
+                "source",
             ):
                 return None
         for extra in self.spec.extra_reads:
@@ -3729,6 +4200,22 @@ class JourneyRunner:
                 "business-data",
             ):
                 return None
+            if not self.result.check(
+                isinstance(payload.get("approvals"), list)
+                and (
+                    price_act != "approve"
+                    or priceops_separation_ok(
+                        price_body.get("decision"),
+                        payload.get("created_by"),
+                        self.scope.account_ids.get("primary"),
+                    )
+                ),
+                "read:price_action_separation",
+                f"created_by={payload.get('created_by')!r} approvals must be served, and an approval "
+                "needs a verified plan creator other than the approver",
+                "named-approval",
+            ):
+                return None
         if self.spec.journey_id == "expansion" and not self.result.check(
             netplan_disclosure_ready(payload, self.scope.records, self.scope.tenant_id),
             "preflight:existing_disclosure_prerequisite",
@@ -3737,6 +4224,17 @@ class JourneyRunner:
         ):
             return None
         if self.spec.journey_id == "expansion":
+            time_problems = _netplan_prior_solve_time_problems(
+                before_solved_at=dig(payload, "solve.solved_at"),
+                previous_completed_at=self.captured.get("previous_solve_completed_at"),
+            )
+            if not self.result.check(
+                not time_problems,
+                "read:prior_solve_time",
+                "comparable" if not time_problems else "; ".join(time_problems),
+                "business-data",
+            ):
+                return None
             self.result.captured["disclosure_checked_at_before"] = dig(payload, "approval_disclosure_readiness.checked_at")
             if self.captured.get("previous_solve_completed_at") is not None:
                 self.result.captured["previous_solve_completed_at"] = self.captured.get(
@@ -3791,7 +4289,7 @@ class JourneyRunner:
             served = dig(payload, self.path_of(self.spec.record_id_path))
             wanted = self.scope.records.get(self.spec.record_key, "")
             if not self.result.check(
-                _present(served) and str(served) == wanted,
+                _nonempty_str(served) and served == wanted,
                 f"{stage}:{name}:record_binding",
                 f"{self.spec.record_id_path}={served!r} authorized={wanted!r}",
                 record_dep,
@@ -3831,7 +4329,7 @@ class JourneyRunner:
         if self.spec.record_key:
             served = dig(payload, self.path_of(self.spec.record_id_path))
             wanted = self.scope.records.get(self.spec.record_key, "")
-            if not (_present(served) and str(served) == wanted):
+            if not (_nonempty_str(served) and served == wanted):
                 return False
         if self._mismatches(payload, self.spec.record_bindings):
             return False
@@ -3984,6 +4482,9 @@ class JourneyRunner:
             missing = self._missing(payload, step.required)
             empty = self._empty_lists(payload, step.nonempty_lists)
             mismatched = self._mismatches(payload, step.response_bindings)
+            self.result.write_readbacks[step.name] = self._served_bindings(
+                payload, step.response_bindings
+            )
             problems = (
                 (f" missing={missing}" if missing else "")
                 + (f" emptyLists={empty}" if empty else "")
@@ -4003,9 +4504,9 @@ class JourneyRunner:
             for name, dotted in step.capture.items():
                 value = dig(payload, self.path_of(dotted))
                 if not self.result.check(
-                    _present(value),
+                    _nonempty_str(value),
                     f"write:{step.name}:capture:{name}",
-                    f"{dotted}={'present' if _present(value) else '<missing>'}",
+                    f"{dotted}={'present' if _nonempty_str(value) else '<missing or not one string>'}",
                     "business-write",
                 ):
                     return False
@@ -4054,6 +4555,31 @@ class JourneyRunner:
                 self.result.captured["transition_audit_event_id"] = rec["auditEventId"]
                 self.captured["transition_review_record_hash"] = rec_hash
                 self.result.captured["transition_review_record_hash"] = rec_hash
+            if (
+                self.spec.journey_id == "growth"
+                and step.name == "price_action"
+                and _as_dict(self.scope.writes.get("price_action")).get("action") == "approve"
+            ):
+                approve_body = _as_dict(_as_dict(self.scope.writes.get("price_action")).get("body"))
+                record = {key: payload.get(key) for key in PRICEOPS_APPROVAL_FIELDS}
+                if not self.result.check(
+                    priceops_approval_record_valid(
+                        record,
+                        decision=approve_body.get("decision"),
+                        plan_id=self.scope.records.get("plan_id"),
+                        expected_actor=self.scope.account_ids.get("primary"),
+                        expected_reason=approve_body.get("reason"),
+                        before_rows=self.before_payload.get("approvals"),
+                    ),
+                    "write:price_action:approval_record",
+                    f"approve response must be one new ApprovalRecord for this plan, approver, "
+                    f"decision and reason; served={record!r}",
+                    "business-write",
+                ):
+                    return False
+                self.captured["price_decision_id"] = record["decision_id"]
+                self.result.captured["price_decision_id"] = record["decision_id"]
+                self.result.captured["price_approval_record"] = record
             if self.spec.journey_id == "growth" and step.name == "adlift_job":
                 adlift_markers = find_surrogate_values(payload)
                 if not self.result.check(
@@ -4190,6 +4716,16 @@ class JourneyRunner:
                     proj_problems.append(
                         f"unmodelledConstraintClasses={proj_row.get('unmodelledConstraintClasses')!r}"
                     )
+                linked = dig(payload, "store.canonicalNetPlanScenarioIds")
+                if linked != [self.scope.records.get("scenario_id")]:
+                    proj_problems.append(f"store.canonicalNetPlanScenarioIds={linked!r}")
+                # The native row repeats its disclosure in both spellings.
+                for alias, classes in (
+                    ("modelled_constraint_classes", proj_modelled),
+                    ("unmodelled_constraint_classes", proj_unmodelled),
+                ):
+                    if alias in proj_row and proj_row[alias] != classes:
+                        proj_problems.append(f"{alias}={proj_row[alias]!r} (expected {classes!r})")
                 if not self.result.check(
                     not proj_problems,
                     "write:solve:projection_validity",
@@ -4480,6 +5016,32 @@ class JourneyRunner:
                     "data-binding",
                 ):
                     return False
+                approval_record = {
+                    key: copy.deepcopy(value)
+                    for key, value in payload.items()
+                    if key not in {"audit_event_id", "correlation_id"}
+                }
+                outcomes = _as_dict(self.scope.as_receipt().get("authorized_outcomes"))
+                if not self.result.check(
+                    netplan_approval_record_valid(
+                        approval_record,
+                        scenario_id=self.scope.records.get("scenario_id"),
+                        approver=self.scope.account_ids.get("approver"),
+                        approval_ref=self.scope.approval_ref,
+                        expected_reason_digest=outcomes.get("approval_reason_digest"),
+                        modelled_classes=self.captured.get("solve_modelled_classes"),
+                        unmodelled_classes=self.captured.get("solve_unmodelled_classes"),
+                        disclosure=_as_dict(self.before_payload.get("approval_disclosure_readiness")),
+                    ),
+                    "write:decide:approval_record",
+                    "approval response must carry the verified named approval and this solve's "
+                    f"disclosure; authentic={payload.get('authentic_approval_verified')!r} "
+                    f"modelled={payload.get('modelled_constraint_classes')!r} "
+                    f"unmodelled={payload.get('unmodelled_constraint_classes')!r}",
+                    "disclosure",
+                ):
+                    return False
+                self.result.captured["decide_approval_record"] = approval_record
             for check in self.spec.ui_checks:
                 if check.after_write == step.name and not self.run_ui_check(check):
                     return False
@@ -4546,6 +5108,8 @@ class JourneyRunner:
         ref: dict[str, Any] = {
             "job_id": self.captured.get(job.id_capture),
             "status": status or None,
+            # What the poll actually served, beside the id the POST returned.
+            "readback": self._served_bindings(payload, job.result_bindings),
         }
         self.result.job_refs.append(ref)
         if not self.result.check(
@@ -4633,6 +5197,7 @@ class JourneyRunner:
         markers = find_surrogate_values(result_payload)
         missing = self._missing(result_payload, job.result_read_required)
         mismatched = self._mismatches(result_payload, job.result_read_bindings)
+        ref["result_readback"] = self._served_bindings(result_payload, job.result_read_bindings)
         result_id = dig(result_payload, job.result_id_path) if job.result_id_path else None
         durable_prov: dict[str, Any] | None = None
         if not result.failed and result.status == 200 and not missing:
@@ -4790,6 +5355,16 @@ class JourneyRunner:
                 decision=outcomes.get("price_action_decision"),
                 correlation_id=self.result.correlation_ids.get("price_action"),
             )
+            valid = valid and priceops_approvals_valid(
+                before_state,
+                after_state,
+                action=action,
+                decision=outcomes.get("price_action_decision"),
+                plan_id=self.scope.records.get("plan_id"),
+                expected_actor=self.scope.account_ids.get("primary"),
+                expected_reason=outcomes.get("price_action_reason"),
+                written_record=self.result.captured.get("price_approval_record"),
+            )
             written = _as_dict(self.write_responses.get("price_action"))
             if "tenant_id" in written:
                 valid = valid and _canonical_uuid(written.get("tenant_id")) == self.scope.tenant_id
@@ -4806,7 +5381,7 @@ class JourneyRunner:
             return self.result.check(
                 valid,
                 "readback:price_action_outcome",
-                "durable PriceOps plan transition and status_history must match authorized action, reason and correlation",
+                "durable PriceOps plan transition, approvals and status_history must match authorized action, decision, reason and correlation",
                 "durable-readback",
             )
         if journey == "governance":
@@ -4862,7 +5437,12 @@ class JourneyRunner:
         same = len(written) == len(durable) == 1 and all(
             _present(written[0].get(key)) and written[0].get(key) == durable[0].get(key) for key in keys
         )
-        authentic = not is_approval or (same and durable[0].get("authentic_approval_verified") is True)
+        authentic = not is_approval or (
+            same
+            and durable[0].get("authentic_approval_verified") is True
+            # POST and GET serialize the same stored ApprovalRecord.
+            and durable[0] == self.result.captured.get("decide_approval_record")
+        )
         if not is_approval:
             authentic = (
                 authentic
@@ -5045,6 +5625,11 @@ class JourneyRunner:
             post_version == payload.get("version")
             and post_stage == payload.get("stage")
             and post_target_id == target_id
+            # A decision never rewrites where the intake came from.
+            and all(
+                payload.get(key) == self.before_payload.get(key) == post_payload.get(key)
+                for key in ("sourceId", "policy", "intakeMethod", "snapshotId")
+            )
             and intake_decision_outcome_valid(
                 action=action,
                 before_version=self.captured.get("intake_version"),
@@ -5059,25 +5644,37 @@ class JourneyRunner:
         if action in {"create", "revise", "duplicate"}:
             snapshot, _ = self.send(Step("durable_target_listing", "GET", f"{V1}/operator/network-listings"))
             rows = snapshot.payload.get("listings")
-            target = next((row for row in rows if isinstance(row, dict) and row.get("id") == target_id), None) if isinstance(rows, list) else None
-            ok = ok and not snapshot.failed and snapshot.status == 200 and isinstance(target, dict)
-            if isinstance(target, dict):
-                ok = ok and _canonical_uuid(target.get("tenantId")) == self.scope.tenant_id
-                if action == "create":
-                    ok = ok and str(target_id) not in self.before_listings
-                    ok = ok and target.get("sourceId") == self.before_payload.get("sourceId")
-                else:
-                    old = self.before_listings.get(str(target_id))
-                    marker = f"EV-{self.scope.records.get('intake_id')}-{action.upper() if action == 'duplicate' else 'REVISION'}"
-                    ok = ok and target_id == self.scope.records.get("target_listing_id")
-                    ok = ok and isinstance(old, dict) and target != old
-                    ok = (
-                        ok
-                        and isinstance(target.get("sourceEvidence"), list)
-                        and marker in target["sourceEvidence"]
-                        and isinstance(_as_dict(old).get("sourceEvidence"), list)
-                        and marker not in _as_dict(old)["sourceEvidence"]
-                    )
+            matches = (
+                [row for row in rows if isinstance(row, dict) and row.get("id") == target_id]
+                if isinstance(rows, list)
+                else []
+            )
+            before_listing, after_listing = (
+                {key: copy.deepcopy(row.get(key)) for key in INTAKE_TARGET_FIELDS}
+                if isinstance(row, dict)
+                else None
+                for row in (
+                    self.before_listings.get(str(target_id)),
+                    matches[0] if len(matches) == 1 else None,
+                )
+            )
+            ok = (
+                ok
+                and not snapshot.failed
+                and snapshot.status == 200
+                and intake_target_listing_valid(
+                    action=action,
+                    before_listing=before_listing,
+                    after_listing=after_listing,
+                    target_listing_id=target_id,
+                    tenant_id=self.scope.tenant_id,
+                    source_id=self.before_payload.get("sourceId"),
+                    snapshot_id=self.before_payload.get("snapshotId"),
+                    audit_metadata=metadata,
+                )
+            )
+            self.result.captured["intake_target_before"] = before_listing
+            self.result.captured["intake_target_after"] = after_listing
             self.result.captured["intake_target_listing_id"] = target_id
         return self.result.check(bool(ok), "readback:intake_decision_outcome",
                                  "fresh decision must bind the durable target/stage", "durable-readback")
@@ -5132,6 +5729,7 @@ class JourneyRunner:
             )
             source = expected.source
             matched_ref: dict[str, Any] | None = None
+            native_gap = ""
             if step.name in domain:
                 row = self._domain_audit_row(domain[step.name])
                 if row is not None and authorization is not None:
@@ -5283,6 +5881,8 @@ class JourneyRunner:
                         )
                     if self.spec.journey_id == "growth" and step.name == "price_action":
                         candidate["plan_id"] = meta.get("plan_id")
+                        if expected.require_decision_id:
+                            candidate["decision_id"] = meta.get("decision_id")
                     if self.spec.journey_id == "operations" and step.name == "transition":
                         candidate["actor_subject_id"] = _canonical_uuid(meta.get("actor_subject_id"))
                         candidate["issue_id"] = meta.get("issueId")
@@ -5290,7 +5890,18 @@ class JourneyRunner:
                         candidate["review_record_hash"] = meta.get("reviewRecordHash")
                     if audit_ref_matches_binding(candidate, expected):
                         matched_ref = candidate
+                        native_gap = ""
                         break
+                    gaps = [key for key in ("actor", "action", "entity", "reason") if not candidate[key]]
+                    if candidate["actor"] == "system":
+                        gaps.insert(0, "authenticated actor")
+                    if expected.require_decision_id and not candidate.get("decision_id"):
+                        gaps.append("decision_id")
+                    if gaps:
+                        native_gap = (
+                            f" upstreamGap={candidate['event_type']} carries no {', '.join(gaps)}"
+                            f" (owner {PLATFORM_AUDIT_OWNERS.get(step.name, 'unknown')})"
+                        )
             if matched_ref is not None:
                 self.result.audit_refs.append(matched_ref)
             ok = (
@@ -5301,6 +5912,7 @@ class JourneyRunner:
                         f"status={response.status} source={source} "
                         f"businessEvent={'found' if matched_ref is not None else 'missing'} "
                         f"authorizationEvent={'found' if authorization else 'missing'}"
+                        f"{native_gap}"
                     ),
                     "audit",
                 )
@@ -5460,7 +6072,7 @@ class JourneyRunner:
                 "transitions": [{key: item.get(key) for key in (
                     "transition_id", "sequence_no", "from_state", "to_state",
                     "actor_subject_id", "service_principal", "permission",
-                    "resulting_version", "job_id", "source_policy_version",
+                    "expected_version", "resulting_version", "job_id", "source_policy_version",
                     "source_snapshot_id", "match_case_id", "correlation_id")}
                     for item in transitions if isinstance(item, dict)] if isinstance(transitions, list) else None,
                 "evidence": {key: evidence.get(key) for key in (
@@ -5468,7 +6080,6 @@ class JourneyRunner:
                 "evidence_count": len(evidence["items"]) if isinstance(evidence.get("items"), list) else None,
             })
             trail = outcome["transitions"] or []
-            last = trail[-1] if trail else {}
             proven = (
                 not readback.failed and readback.status == 200
                 and row.get("intake_id") == submitted["intake_id"]
@@ -5492,33 +6103,8 @@ class JourneyRunner:
                         for page in (history, evidence))
                 and _present(evidence.get("observed_at")) and evidence.get("through_at") == evidence.get("observed_at")
                 and history.get("through_sequence") == len(trail) == row["version"]
-                and [item.get("to_state") for item in trail] == [
-                    "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", policy.quarantine_stage]
-                and all(type(item.get("sequence_no")) is int and type(item.get("resulting_version")) is int
-                        and item["sequence_no"] == item["resulting_version"] == index
-                        and _canonical_uuid(item.get("transition_id"))
-                        and item.get("correlation_id") == submitted["correlation_id"]
-                        and not (item.get("actor_subject_id") is not None and item.get("service_principal") is not None)
-                        and (
-                            (
-                                index == 1
-                                and item.get("from_state") is None
-                                and _canonical_uuid(item.get("actor_subject_id")) == self.scope.account_ids["primary"]
-                                and item.get("actor_subject_id") == self.scope.account_ids["primary"]
-                                and item.get("service_principal") is None
-                            )
-                            or (
-                                index > 1
-                                and item.get("from_state") == trail[index - 2].get("to_state")
-                                and item.get("actor_subject_id") is None
-                                and _nonempty_str(item.get("service_principal"))
-                            )
-                        )
-                        and item.get("source_snapshot_id") is None and item.get("match_case_id") is None
-                        for index, item in enumerate(trail, 1))
-                and trail[0]["transition_id"] == submitted["transition_id"]
-                and last.get("permission") == "intake.quarantine" and _canonical_uuid(last.get("job_id"))
-                and type(last.get("source_policy_version")) is int and last["source_policy_version"] > 0
+                and native_policy_trail_valid(
+                    transitions, submission=submitted, submitter_id=self.scope.account_ids["primary"])
             )
             outcome["durable"] = bool(proven)
         self.result.policy_outcome = outcome
@@ -5541,6 +6127,15 @@ class JourneyRunner:
                 "scope:variable",
                 f"journey variable {exc} is not authorized in scope",
                 "scope-authorization",
+            )
+        except (ArithmeticError, AttributeError, TypeError, ValueError) as exc:
+            # A served value no check can evaluate fails this journey at this
+            # point; the other journeys and the report must still complete.
+            self.result.check(
+                False,
+                "payload:unprocessable",
+                f"served evidence could not be evaluated: {type(exc).__name__}",
+                "durable-readback",
             )
         finally:
             self.http.writes_armed = False
@@ -6070,6 +6665,8 @@ class ExpectedAuditBinding:
     require_issue_id: bool = False
     plan_id: str | None = None
     require_plan_id: bool = False
+    decision_id: str | None = None
+    require_decision_id: bool = False
     workflow_audit_id: str | None = None
     review_record_hash: str | None = None
     require_workflow_record: bool = False
@@ -6147,6 +6744,12 @@ def expected_audit_binding(
             allowed_outcomes=frozenset({"accepted"}),
             plan_id=str(plan_id) if _present(plan_id) else None,
             require_plan_id=True,
+            decision_id=(
+                captured["price_decision_id"]
+                if _nonempty_str(captured.get("price_decision_id"))
+                else None
+            ),
+            require_decision_id=price_act == "approve",
         )
     if spec.journey_id == "growth" and step.name == "adlift_job":
         job_id = captured.get("adlift_job_id")
@@ -6359,6 +6962,9 @@ def audit_ref_matches_binding(ref: Mapping[str, Any], binding: ExpectedAuditBind
     if binding.require_plan_id:
         if not _nonempty_str(binding.plan_id) or ref.get("plan_id") != binding.plan_id:
             return False
+    if binding.require_decision_id:
+        if not _nonempty_str(binding.decision_id) or ref.get("decision_id") != binding.decision_id:
+            return False
     if binding.require_workflow_record:
         ref_wf_id = ref.get("workflow_audit_id")
         ref_hash = ref.get("review_record_hash")
@@ -6405,6 +7011,24 @@ def audit_ref_matches_binding(ref: Mapping[str, Any], binding: ExpectedAuditBind
     ):
         return False
     return True
+
+
+def _served_binding_problems(
+    label: str, stored: Any, bindings: Mapping[str, str], variables: Mapping[str, Any]
+) -> list[str]:
+    """Re-evaluate the runner's response bindings on the values it recorded."""
+
+    if not isinstance(stored, dict) or set(stored) != set(bindings):
+        return [f"{label} served identifiers missing"]
+    wrong: list[str] = []
+    for path, template in bindings.items():
+        try:
+            ok = _binding_matches(path, stored[path], render(template, variables, quote=False))
+        except KeyError:
+            ok = False
+        if not ok:
+            wrong.append(path)
+    return [f"{label} served identifiers differ: {wrong}"] if wrong else []
 
 
 def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> list[str]:
@@ -6534,6 +7158,19 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 or captures.get("intake_post_target_listing_id")
                 != after_state.get("matchResult.targetListingId")):
             problems.append("observed legacy Intake decision version missing or different")
+        if any(
+            before_state.get(key) != after_state.get(key)
+            for key in ("sourceId", "policy", "intakeMethod", "snapshotId")
+        ) or any(
+            not _nonempty_str(captures.get(capture))
+            or captures.get(capture) != after_state.get(key)
+            for capture, key in (
+                ("intake_source_id", "sourceId"),
+                ("intake_policy", "policy"),
+                ("intake_method", "intakeMethod"),
+            )
+        ):
+            problems.append("intake source, policy or method differs across the decision")
         audit_id = captures.get("intake_audit_id")
         prior_audits = before_state.get("auditEvents")
         audits = after_state.get("auditEvents")
@@ -6582,6 +7219,21 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         )
         if not outcome_ok:
             problems.append("durable intake decision outcome mismatch")
+        if action in {"create", "revise", "duplicate"} and not (
+            captures.get("intake_target_listing_id")
+            == after_state.get("matchResult.targetListingId")
+            and intake_target_listing_valid(
+                action=action,
+                before_listing=captures.get("intake_target_before"),
+                after_listing=captures.get("intake_target_after"),
+                target_listing_id=captures.get("intake_target_listing_id"),
+                tenant_id=scope.get("tenant_id"),
+                source_id=before_state.get("sourceId"),
+                snapshot_id=before_state.get("snapshotId"),
+                audit_metadata=audit_meta,
+            )
+        ):
+            problems.append("durable intake target listing source evidence missing or different")
     if spec.journey_id == "operations":
         before_state, after_state = _as_dict(before.get("state")), _as_dict(after.get("state"))
         action = _as_dict(scope.get("authorized_actions")).get("transition")
@@ -6647,6 +7299,21 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             correlation_id=correlation_ids.get("price_action"),
         ):
             problems.append("authorized PriceOps transition outcome missing or different")
+        if not priceops_approvals_valid(
+            _as_dict(before.get("state")),
+            _as_dict(after.get("state")),
+            action=action,
+            decision=outcomes.get("price_action_decision"),
+            plan_id=records.get("plan_id"),
+            expected_actor=_as_dict(scope.get("account_ids")).get("primary"),
+            expected_reason=outcomes.get("price_action_reason"),
+            written_record=captures.get("price_approval_record"),
+        ) or (
+            action == "approve"
+            and captures.get("price_decision_id")
+            != _as_dict(captures.get("price_approval_record")).get("decision_id")
+        ):
+            problems.append("durable PriceOps approval decision or separation missing or different")
     if spec.journey_id == "governance":
         identifier = captures.get("decision_id")
         before_state, after_state = _as_dict(before.get("state")), _as_dict(after.get("state"))
@@ -6784,6 +7451,14 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 },
             }
             solved_at = captures.get("solve_completed_at")
+            time_problems = _netplan_prior_solve_time_problems(
+                before_solved_at=pre_state.get("solve.solved_at"),
+                previous_completed_at=captures.get("previous_solve_completed_at"),
+            )
+            if _parse_aware_datetime(solved_at) is None:
+                time_problems.append(f"solve_completed_at={solved_at!r}")
+            if time_problems:
+                problems.append(f"solve time not comparable in UTC: {time_problems}")
             cap_modelled = _nonempty_string_list(captures.get("solve_modelled_classes"))
             cap_unmodelled = _nonempty_string_list(captures.get("solve_unmodelled_classes"))
             post_modelled = _nonempty_string_list(
@@ -6865,7 +7540,19 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and post_state.get("status") == "approved"
             )
             bound = (
-                prerequisite_bound and _canonical_uuid(accounts.get("approver")) is not None
+                prerequisite_bound
+                and row == captures.get("decide_approval_record")
+                and netplan_approval_record_valid(
+                    row,
+                    scenario_id=records.get("scenario_id"),
+                    approver=accounts.get("approver"),
+                    approval_ref=scope.get("approval_ref"),
+                    expected_reason_digest=outcomes.get("approval_reason_digest"),
+                    modelled_classes=cap_modelled,
+                    unmodelled_classes=cap_unmodelled,
+                    disclosure=post_proof,
+                )
+                and _canonical_uuid(accounts.get("approver")) is not None
                 and accounts.get("approver") != accounts.get("primary")
                 and row.get("actor_id") == row.get("approval_principal_id") == accounts.get("approver")
                 and _present(scope.get("approval_ref"))
@@ -6916,6 +7603,37 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         set(write_correlations)
     ) != len(spec.writes):
         problems.append("write correlation ids missing or reused")
+    binding_writes: dict[str, dict[str, Any]] = {
+        key: {"action": action} for key, action in authorized_actions.items()
+    }
+    if spec.journey_id == "franchise":
+        # The row's content was bound to the authorized digest above.
+        report_rows = _as_dict(after.get("state")).get("reports")
+        for row in report_rows if isinstance(report_rows, list) else []:
+            if isinstance(row, dict) and row.get("reportId") == captures.get("report_id"):
+                binding_writes.setdefault("report", {}).update(
+                    category=row.get("category"), message=row.get("message")
+                )
+    binding_variables = {
+        "record": records,
+        "account": scope_account_ids,
+        "write": binding_writes,
+        "captured": captures,
+        "governance": _as_dict(outcomes.get("governance")),
+        "correlation": correlation_ids,
+        "approval_ref": scope_approval_ref,
+        "tenant_id": scope_tenant,
+    }
+    write_readbacks = _as_dict(entry.get("write_readbacks"))
+    for step in spec.writes:
+        problems.extend(
+            _served_binding_problems(
+                step.name,
+                write_readbacks.get(step.name),
+                step.response_bindings,
+                binding_variables,
+            )
+        )
     missing_audit: list[str] = []
     audit_steps = list(spec.writes) + ([spec.policy.submit] if spec.policy is not None else [])
     for step in audit_steps:
@@ -7104,6 +7822,15 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and ref.get("status") == "succeeded"
                 and _nonempty_str(ref.get("job_id"))
                 and ref.get("job_id") == expected_job_id
+                and not _served_binding_problems(
+                    "job", ref.get("readback"), spec.job.result_bindings, binding_variables
+                )
+                and not _served_binding_problems(
+                    "job result",
+                    ref.get("result_readback"),
+                    spec.job.result_read_bindings,
+                    binding_variables,
+                )
                 and _nonempty_str(ref.get("result_id"))
                 and (spec.journey_id != "growth" or ref.get("result_id") == expected_result_id)
                 and (
@@ -7195,7 +7922,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         history, evidence = _as_dict(policy.get("history")), _as_dict(policy.get("evidence"))
         trail = policy.get("transitions")
         trail = trail if isinstance(trail, list) and all(isinstance(item, dict) for item in trail) else []
-        last = trail[-1] if trail else {}
         policy_corr = policy.get("correlation_id")
         write_corr_set = {value for value in write_correlations if _nonempty_str(value)}
         policy_proven = (
@@ -7234,33 +7960,9 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     for page in (history, evidence))
             and _present(evidence.get("observed_at")) and evidence.get("through_at") == evidence.get("observed_at")
             and history.get("through_sequence") == len(trail) == policy["version"]
-            and [item.get("to_state") for item in trail] == [
-                "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", spec.policy.quarantine_stage]
-            and all(type(item.get("sequence_no")) is int and type(item.get("resulting_version")) is int
-                    and item["sequence_no"] == item["resulting_version"] == index
-                    and _canonical_uuid(item.get("transition_id"))
-                    and item.get("correlation_id") == submitted.get("correlation_id")
-                    and not (item.get("actor_subject_id") is not None and item.get("service_principal") is not None)
-                    and (
-                        (
-                            index == 1
-                            and item.get("from_state") is None
-                            and _canonical_uuid(item.get("actor_subject_id")) == _as_dict(scope.get("account_ids")).get("primary")
-                            and item.get("actor_subject_id") == _as_dict(scope.get("account_ids")).get("primary")
-                            and item.get("service_principal") is None
-                        )
-                        or (
-                            index > 1
-                            and item.get("from_state") == trail[index - 2].get("to_state")
-                            and item.get("actor_subject_id") is None
-                            and _nonempty_str(item.get("service_principal"))
-                        )
-                    )
-                    and item.get("source_snapshot_id") is None and item.get("match_case_id") is None
-                    for index, item in enumerate(trail, 1))
-            and trail[0]["transition_id"] == submitted.get("transition_id")
-            and last.get("permission") == "intake.quarantine" and _canonical_uuid(last.get("job_id"))
-            and type(last.get("source_policy_version")) is int and last["source_policy_version"] > 0
+            and native_policy_trail_valid(
+                policy.get("transitions"), submission=submitted,
+                submitter_id=_as_dict(scope.get("account_ids")).get("primary"))
         )
         if not policy_proven:
             problems.append("native policy quarantine and no-retrieval proof missing or different")
@@ -7333,12 +8035,20 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 [
                     "read:read_adlift_report:version",
                     "read:read_adlift_report:treatment_scope",
+                    "read:price_action_separation",
+                    "readback:price_action_outcome",
                 ]
             )
+            if authorized_actions.get("price_action") == "approve":
+                required_checks.append("write:price_action:approval_record")
+        if spec.journey_id == "intake":
+            required_checks.append("readback:intake_decision_outcome")
         if spec.journey_id == "expansion":
             required_checks.extend(
                 [
+                    "read:prior_solve_time",
                     "write:solve:projection_validity",
+                    "write:solve:workflow_audit",
                     "readback:solve_readback:record_binding",
                     "readback:solve_readback:scope_binding",
                     "readback:solve_readback:tenant_binding",
@@ -7348,6 +8058,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "readback:submit_readback:scope_binding",
                     "readback:submit_readback:tenant_binding",
                     "write:submit:fresh_projection",
+                    "write:decide:approval_record",
                     "readback:written_record_identity",
                 ]
             )
@@ -7520,7 +8231,11 @@ def verify_receipt(
     journeys = _as_dict(receipt.get("journeys"))
     for journey_id in JOURNEY_IDS:
         entry = _as_dict(journeys.get(journey_id))
-        problems = journey_receipt_problems(JOURNEYS_BY_ID[journey_id], entry)
+        try:
+            problems = journey_receipt_problems(JOURNEYS_BY_ID[journey_id], entry)
+        except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
+            # Unverifiable evidence blocks its own journey, never the report.
+            problems = [f"journey evidence could not be evaluated: {type(exc).__name__}"]
         add(
             not problems,
             f"business_journey:{journey_id}",
