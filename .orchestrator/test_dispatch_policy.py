@@ -6832,3 +6832,18 @@ def test_a_free_slot_takes_a_healthy_candidate_without_ending_a_worker(tmp_path:
     assert fleet.terminated == []
     assert worker["status"] == "running"
     assert len(fleet.launched) == 1
+
+
+def test_an_unreadable_candidate_neither_ends_a_worker_nor_breaks_the_poll(tmp_path: Path) -> None:
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    worker = fleet.occupy("Codex2")
+
+    with mock.patch.object(
+        worker_workspace, "_capacity_sidecar_authority_refusal", side_effect=PermissionError("archive unreadable")
+    ):
+        fleet.tick()
+    assert fleet.terminated == []
+    assert worker["status"] == "running"
+
+    fleet.tick()
+    assert fleet.terminated == [worker["pid"]]

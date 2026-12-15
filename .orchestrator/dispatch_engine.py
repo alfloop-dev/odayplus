@@ -3037,20 +3037,21 @@ def worktree_takeover_refusal(
         and _worktree_lease_block_entry(state, task) is None
     ):
         return None
-    return worker_workspace.worker_workspace_lease_refusal(
-        config,
-        state,
-        DeliveryRequest(
-            agent_id=normalize_agent_id(str(target_agent or "")),
-            provider="",
-            delivery_mode="",
-            message="",
-            task_id=str(task.get("id") or ""),
-            reason=reason,
-            metadata={"task": task},
-        ),
-        target_agent=target_agent,
+    request = DeliveryRequest(
+        agent_id=normalize_agent_id(str(target_agent or "")),
+        provider="",
+        delivery_mode="",
+        message="",
+        task_id=str(task.get("id") or ""),
+        reason=reason,
+        metadata={"task": task},
     )
+    try:
+        return worker_workspace.worker_workspace_lease_refusal(config, state, request, target_agent=target_agent)
+    except Exception as exc:
+        # The launch fails closed on an unreadable record or checkout; so does
+        # the question, rather than taking the whole poll down with it.
+        return f"Worker workspace judgement failed closed: {type(exc).__name__}: {exc}"
 
 
 @_entrypoint
@@ -3147,11 +3148,8 @@ def worktree_block_still_matches_dispatch(
 @_entrypoint
 def escalated_lease_block(state: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
     """The lease block that has stopped this task's dispatch, if there is one."""
-    task_id = str(task.get("id") or "")
-    entry = (state.get("worker_worktree_lease_blocks") or {}).get(normalize_agent_id(task_id) or task_id)
-    if isinstance(entry, dict) and entry.get("escalated"):
-        return entry
-    return None
+    entry = _worktree_lease_block_entry(state, task)
+    return entry if entry is not None and entry.get("escalated") else None
 
 @_entrypoint
 
