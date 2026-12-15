@@ -10219,12 +10219,14 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 self.assertIn(expected, reported["reason"])
                 self.assertIn(reported["reason"], output.getvalue())
 
-        # Case C: PR head drifted or PR state is unverifiable / non-OPEN; OPEN with pending CI still settles.
+        # Case C: PR head/source/target drifted or PR state is unverifiable / non-OPEN; OPEN with matching branches & pending CI settles.
         with self.subTest(case="real_task_pr_ci_status_head_drift"):
             drifted_pr = {
                 "number": 4242,
                 "state": "OPEN",
                 "headRefOid": "3" * 40,
+                "headRefName": f"task/{self.TASK_ID}",
+                "baseRefName": "dev",
                 "statusCheckRollup": [
                     {"__typename": "CheckRun", "name": "CI/orchestrator", "status": "COMPLETED", "conclusion": "SUCCESS"}
                 ],
@@ -10240,6 +10242,76 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             self.assertIn("PR #4242", reported["reason"])
             self.assertIn(reported["reason"], output.getvalue())
 
+        branch = f"task/{self.TASK_ID}"
+        for name, pr_overrides in (
+            ("real_task_pr_ci_status_same_sha_retargeted_base", {"baseRefName": "main"}),
+            ("real_task_pr_ci_status_same_sha_wrong_head_branch", {"headRefName": "task/OTHER"}),
+            ("real_task_pr_ci_status_missing_base_ref", {"baseRefName": None}),
+        ):
+            with self.subTest(case=name):
+                pr_payload = {
+                    "number": 4242,
+                    "state": "OPEN",
+                    "headRefOid": self.head,
+                    "headRefName": branch,
+                    "baseRefName": "dev",
+                    "statusCheckRollup": [
+                        {
+                            "__typename": "CheckRun",
+                            "name": "CI/orchestrator",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                        }
+                    ],
+                }
+                for key, val in pr_overrides.items():
+                    if val is None:
+                        pr_payload.pop(key, None)
+                    else:
+                        pr_payload[key] = val
+                with (
+                    mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                    mock.patch.object(ai_status, "run_gh_json_command", return_value=pr_payload) as gh_mock,
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                ):
+                    ai_status.clear_ai_status_caches()
+                    state = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+                self.assertIn("PR #4242", reported["reason"])
+                self.assertIn(reported["reason"], output.getvalue())
+                if name == "real_task_pr_ci_status_same_sha_retargeted_base":
+                    called_args = gh_mock.call_args.args[0]
+                    json_idx = called_args.index("--json") + 1
+                    self.assertEqual(
+                        called_args[json_idx],
+                        "state,statusCheckRollup,headRefOid,headRefName,baseRefName",
+                    )
+
+        with self.subTest(case="real_task_pr_ci_status_matching_open_pr_settles"):
+            self.fresh()
+            open_sent = self.left_behind()
+            matching_open_pr = {
+                "number": 4242,
+                "state": "OPEN",
+                "headRefOid": self.head,
+                "headRefName": branch,
+                "baseRefName": "dev",
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "CI/orchestrator", "status": "COMPLETED", "conclusion": "SUCCESS"}
+                ],
+            }
+            with (
+                mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                mock.patch.object(ai_status, "run_gh_json_command", return_value=matching_open_pr),
+            ):
+                ai_status.clear_ai_status_caches()
+                state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [self.settled(open_sent)])
+            self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+
+        self.fresh()
+        sent = self.left_behind()
         for name, ci_patch, expected in (
             ("pr_unverifiable", {"return_value": (None, "unknown")}, "PR #4242"),
             ("pr_closed", {"return_value": ("CLOSED", "success")}, "state is 'CLOSED'"),
@@ -10329,11 +10401,51 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                     state = self.assign("Claude", self.CURRENT)
                 self.assertEqual(self.subject_handoffs(state), [sent])
 
+        for name, pr_overrides in (
+            ("merged_deleted_branch_wrong_base", {"baseRefName": "main"}),
+            ("merged_deleted_branch_wrong_head_branch", {"headRefName": "task/OTHER"}),
+        ):
+            with self.subTest(case=name):
+                with (
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=None),
+                    mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                    mock.patch.object(ai_status, "run_gh_json_command", return_value={**merged_pr, **pr_overrides}),
+                ):
+                    ai_status.clear_ai_status_caches()
+                    state = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                self.assertIn("PR #4242", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+
+        with self.subTest(case="merged_deleted_branch_task_retargeted_base"):
+            with (
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=None),
+                mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                mock.patch.object(ai_status, "run_gh_json_command", return_value=merged_pr),
+            ):
+                ai_status.clear_ai_status_caches()
+                state = self.assign("Claude", self.CURRENT, metadata={"base_branch": "main"})
+            self.assertEqual(self.subject_handoffs(state), [sent])
+            self.assertIn("targets base_branch 'main'", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+            # Restore task base_branch before final deleted-branch settle check; one assign clears pre-assign state.
+            with (
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=None),
+                mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                mock.patch.object(ai_status, "run_gh_json_command", return_value=merged_pr),
+            ):
+                ai_status.clear_ai_status_caches()
+                state = self.assign("Claude", self.CURRENT, metadata={"base_branch": "dev"})
+            self.assertEqual(self.subject_handoffs(state), [sent])
+            self.assertTrue(
+                ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"].startswith("before this assignment, ")
+            )
+
         with self.subTest(case="merged_deleted_branch_settles"):
             with (
                 mock.patch.object(ai_status, "resolve_task_sha", return_value=None),
-                mock.patch.object(ai_status, "task_pr_ci_status", return_value=("MERGED", "success")),
+                mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                mock.patch.object(ai_status, "run_gh_json_command", return_value=merged_pr),
             ):
+                ai_status.clear_ai_status_caches()
                 state = self.assign("Claude", self.CURRENT)
             self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
             self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
@@ -10398,6 +10510,138 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                     self.assertNotIn(secret_marker, surface)
                     self.assertNotIn(secret_marker.lower(), surface)
                     self.assertNotIn(remote_url, surface)
+
+    def test_base_branch_conflict_before_or_in_the_same_assignment_keeps_the_handoff(self) -> None:
+        """Task base_branch (explicit or default) must match submission base_branch on both sides of assign."""
+        real_delivery_merge_target_branch = ai_status.delivery_merge_target_branch
+        real_task_pr_ci_status = ai_status.task_pr_ci_status
+
+        # 1. Same-call retarget (e.g. assign(..., metadata={'base_branch': 'main'})) against a dev PR/submission.
+        sent = self.left_behind()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            state = self.assign("Claude", self.CURRENT, metadata={"base_branch": "main"})
+        self.assertEqual(self.task(state)["base_branch"], "main")
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        entry = ai_status.load_logs()[-1]
+        self.assertNotIn("superseded_handoffs", entry)
+        (reported,) = entry["unproven_handoffs"]
+        self.assertIn("targets base_branch 'main'", reported["reason"])
+        self.assertIn("'dev'", reported["reason"])
+        self.assertIn(reported["reason"], output.getvalue())
+
+        # 2. Pre-existing base_branch conflict left untouched on repeat assign still keeps pending.
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+        self.assertIn("targets base_branch 'main'", reported["reason"])
+        self.assertIn(reported["reason"], output.getvalue())
+
+        # 3. Pre-existing conflict corrected in the same assign (to 'dev' or cleared to None)
+        #    keeps pending for the pre-assignment record, then settles on the next assign.
+        for corrected in ("dev", None):
+            with self.subTest(corrected=corrected):
+                self.fresh()
+                sent = self.left_behind()
+                self.edit_state(lambda _s, task: task.update(base_branch="main"))
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    state = self.assign("Claude", self.CURRENT, metadata={"base_branch": corrected})
+                self.assertEqual(self.task(state)["base_branch"], corrected)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+                self.assertTrue(reported["reason"].startswith("before this assignment, "))
+                self.assertIn("targets base_branch 'main'", reported["reason"])
+                self.assertIn(reported["reason"], output.getvalue())
+                settled = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(settled), [self.settled(sent)])
+
+        # 4. Invalid non-string base_branch in metadata or task keeps pending.
+        self.fresh()
+        sent = self.left_behind()
+        state = self.assign("Claude", self.CURRENT, metadata={"base_branch": 123})
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        self.assertIn("invalid base_branch 123", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+
+        # 5. Submission base_branch mismatch against event or missing base_branch keeps pending.
+        self.fresh()
+        sent = self.left_behind()
+        self.edit_state(lambda _s, task: task["review_submission"].update(base_branch="main"))
+        state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        self.assertIn("sent for base_branch 'dev'", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+
+        self.fresh()
+        sent = self.left_behind()
+        self.edit_state(lambda _s, task: task["review_submission"].pop("base_branch", None))
+        kept_logs = []
+        for log_entry in ai_status.load_logs():
+            if log_entry.get("type") == "review_submission":
+                sub = dict(log_entry["submission"])
+                sub.pop("base_branch", None)
+                log_entry = {**log_entry, "submission": sub}
+            kept_logs.append(log_entry)
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in kept_logs), encoding="utf-8")
+        state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        self.assertIn("has no base_branch", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+
+        # 6. Normal omitted base_branch uses real delivery_merge_target_branch default and settles when PR matches;
+        #    repo default differing from submission base_branch keeps pending.
+        for case, default_branch, assign_meta, should_settle in (
+            ("omitted_uses_dev_default", "dev", None, True),
+            ("explicit_dev_matches", "dev", {"base_branch": "dev"}, True),
+            ("repo_default_main_conflicts_with_dev_submission", "main", None, False),
+        ):
+            with self.subTest(case=case):
+                self.fresh()
+                sent = self.left_behind()
+                matching_pr = {
+                    "number": 4242,
+                    "state": "OPEN",
+                    "headRefOid": self.head,
+                    "headRefName": f"task/{self.TASK_ID}",
+                    "baseRefName": "dev",
+                    "statusCheckRollup": [
+                        {
+                            "__typename": "CheckRun",
+                            "name": "CI/orchestrator",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                        }
+                    ],
+                }
+                cfg = json.loads(Path(_TEST_CONFIG).read_text(encoding="utf-8"))
+                cfg.setdefault("branch_workflow", {})["dev_branch"] = default_branch
+                cfg.setdefault("coordination", {}).setdefault("repositories", {}).setdefault("pantheon", {})[
+                    "default_branch"
+                ] = default_branch
+                custom_cfg = ai_status.STATUS_ROOT / ".orchestrator" / f"custom-{case}.json"
+                custom_cfg.parent.mkdir(parents=True, exist_ok=True)
+                custom_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"ORCH_CONFIG_PATH": str(custom_cfg), "PANTHEON_CONFIG_PATH": str(custom_cfg)},
+                        clear=False,
+                    ),
+                    mock.patch.object(
+                        ai_status, "delivery_merge_target_branch", side_effect=real_delivery_merge_target_branch
+                    ),
+                    mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                    mock.patch.object(ai_status, "run_gh_json_command", return_value=matching_pr),
+                ):
+                    ai_status.clear_ai_status_caches()
+                    state = self.assign("Claude", self.CURRENT, metadata=assign_meta)
+                ai_status.clear_ai_status_caches()
+                if should_settle:
+                    self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+                    self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+                else:
+                    self.assertEqual(self.subject_handoffs(state), [sent])
+                    self.assertIn(
+                        "targets base_branch 'main'",
+                        ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"],
+                    )
 
 
 class ActivityLogRotationTests(unittest.TestCase):
@@ -14692,6 +14936,77 @@ class TaskPrLookupScopeTests(unittest.TestCase):
             self.assertEqual(api.task_pr_ci_status("R", task=task, expected_head="f" * 40)[1], "unknown")
             checks.pop()
             self.assertEqual(api.task_pr_ci_status("R", task=task, expected_head=head, max_age_seconds=0)[1], "unknown")
+
+    def test_review_rollup_checks_expected_branch_and_base_when_requested(self) -> None:
+        api = ai_status
+        head = "d" * 40
+        task = {"id": "R", "review_submission": {"pr_number": 64, "remote_sha": head}}
+        checks = [
+            {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}
+            for name in ("orchestrator", "product", "product-e2e-gate")
+        ]
+        pr = {
+            "state": "OPEN",
+            "headRefOid": head,
+            "headRefName": "task/R",
+            "baseRefName": "dev",
+            "statusCheckRollup": checks,
+        }
+        api._CI_STATUS_CACHE.clear()
+        with (
+            mock.patch.object(api, "task_pr_lookup_scope", return_value=(api.ROOT, [], 64)),
+            mock.patch.object(api, "run_gh_json_command", return_value=pr) as gh,
+        ):
+            self.assertEqual(
+                api.task_pr_ci_status("R", task=task, expected_head=head, expected_branch="task/R", expected_base="dev"),
+                ("OPEN", "success"),
+            )
+            gh.assert_called_once_with(
+                [
+                    "pr",
+                    "view",
+                    "64",
+                    "--json",
+                    "state,statusCheckRollup,headRefOid,headRefName,baseRefName",
+                ],
+                cwd=api.ROOT,
+            )
+            # Cache key must distinguish differing expected_branch / expected_base values.
+            self.assertEqual(
+                api.task_pr_ci_status(
+                    "R", task=task, expected_head=head, expected_branch="task/OTHER", expected_base="dev"
+                ),
+                (None, "unknown"),
+            )
+            self.assertEqual(
+                api.task_pr_ci_status(
+                    "R", task=task, expected_head=head, expected_branch="task/R", expected_base="main"
+                ),
+                (None, "unknown"),
+            )
+
+        for bad_pr in (
+            {**pr, "headRefName": None},
+            {**pr, "baseRefName": None},
+            {k: v for k, v in pr.items() if k != "headRefName"},
+            {k: v for k, v in pr.items() if k != "baseRefName"},
+        ):
+            api._CI_STATUS_CACHE.clear()
+            with (
+                mock.patch.object(api, "task_pr_lookup_scope", return_value=(api.ROOT, [], 64)),
+                mock.patch.object(api, "run_gh_json_command", return_value=bad_pr),
+            ):
+                self.assertEqual(
+                    api.task_pr_ci_status(
+                        "R",
+                        task=task,
+                        expected_head=head,
+                        expected_branch="task/R",
+                        expected_base="dev",
+                        max_age_seconds=0,
+                    ),
+                    (None, "unknown"),
+                )
 
     def test_ci_status_asks_the_task_repository_by_pr_number_first(self) -> None:
         calls: list[list[str]] = []

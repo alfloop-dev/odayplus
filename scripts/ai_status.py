@@ -2596,18 +2596,24 @@ def task_pr_ci_status(
     task: dict[str, Any] | None = None,
     *,
     expected_head: str | None = None,
+    expected_branch: str | None = None,
+    expected_base: str | None = None,
 ) -> tuple[str | None, str]:
     now = time.time()
-    if expected_head:
+    strict_identity = bool(expected_head or expected_branch or expected_base)
+    if strict_identity:
         task = loaded_task_record(task_id, task)
     submission = (task or {}).get("review_submission") or {}
-    number = submission.get("pr_number") if expected_head else None
-    if expected_head and (
+    number = submission.get("pr_number") if strict_identity else None
+    if strict_identity and (
         not number or not str(number).isdigit()
         or str((task or {}).get("pr_number") or number) != str(number)
     ):
         return None, "unknown"
-    cache_key = f"{task_id}:{repository_root}:{(task or {}).get('repository')}:{number}:{expected_head}"
+    cache_key = (
+        f"{task_id}:{repository_root}:{(task or {}).get('repository')}:{number}:"
+        f"{expected_head}:{expected_branch}:{expected_base}"
+    )
     if max_age_seconds > 0 and cache_key in _CI_STATUS_CACHE:
         ts, val = _CI_STATUS_CACHE[cache_key]
         if now - ts < max_age_seconds:
@@ -2619,21 +2625,41 @@ def task_pr_ci_status(
     # The recorded PR number is exact; the branch names are the fallback for
     # records that predate it.
     selectors: list[str] = []
-    if expected_head:
+    if strict_identity:
         # Never fall back to a similarly named branch for a verified submission.
         selectors = [str(number)]
     else:
         if pr_number:
             selectors.append(str(pr_number))
         selectors.extend([f"task/{task_id}", f"task-{task_id}"])
-    fields = "state,statusCheckRollup" + (",headRefOid" if expected_head else "")
+    extra_fields: list[str] = []
+    if expected_head:
+        extra_fields.append("headRefOid")
+    if expected_branch:
+        extra_fields.append("headRefName")
+    if expected_base:
+        extra_fields.append("baseRefName")
+    fields = ",".join(["state", "statusCheckRollup", *extra_fields])
     for selector in selectors:
         res = run_gh_json_command(
             ["pr", "view", selector, "--json", fields, *repo_args],
             cwd=root,
         )
         if res and isinstance(res, dict):
-            if expected_head and res.get("headRefOid") != expected_head:
+            if expected_head and (
+                not isinstance(res.get("headRefOid"), str)
+                or res["headRefOid"].strip().lower() != expected_head.strip().lower()
+            ):
+                return None, "unknown"
+            if expected_branch and (
+                not isinstance(res.get("headRefName"), str)
+                or res["headRefName"].strip() != expected_branch.strip()
+            ):
+                return None, "unknown"
+            if expected_base and (
+                not isinstance(res.get("baseRefName"), str)
+                or res["baseRefName"].strip() != expected_base.strip()
+            ):
                 return None, "unknown"
             pr_state = res.get("state")
             raw_rollup = res.get("statusCheckRollup")
@@ -7666,7 +7692,7 @@ def _review_pr_repository_gap(
     config: dict[str, Any],
     task: dict[str, Any],
     submission: dict[str, Any],
-) -> str | None:
+) -> tuple[str | None, Any]:
     """Verify the task, its submitted PR URL, and checkout origin resolve to the same repository."""
     def _binding_error_category(binding_obj: Any) -> str:
         detail = str(getattr(binding_obj, "error", None) or getattr(binding_obj, "source", None) or "unresolved")
@@ -7674,20 +7700,20 @@ def _review_pr_repository_gap(
 
     binding = resolve_task_repository(config, task)
     if not binding.resolved or not binding.repo_id or binding.root is None:
-        return f"the task repository could not be resolved ({_binding_error_category(binding)})"
+        return f"the task repository could not be resolved ({_binding_error_category(binding)})", None
 
     raw_pr_url = submission.get("pr_url")
     pr_url = raw_pr_url.strip().rstrip("/") if isinstance(raw_pr_url, str) else ""
     match = _GITHUB_PULL_URL_RE.fullmatch(pr_url)
     if not match:
-        return "its pr_url does not identify a GitHub repository pull request"
+        return "its pr_url does not identify a GitHub repository pull request", None
 
     url_repo = match.group(1)
     url_slug = normalized_repository_slug(url_repo)
     url_pr_number = int(match.group(2))
     pr_number = submission.get("pr_number")
     if isinstance(pr_number, bool) or pr_number != url_pr_number:
-        return f"its pr_url for {url_repo!r} names PR #{url_pr_number}, not PR #{pr_number!r}"
+        return f"its pr_url for {url_repo!r} names PR #{url_pr_number}, not PR #{pr_number!r}", None
 
     url_binding = resolve_task_repository(config, {"repository": url_repo})
     task_root = binding.root.resolve(strict=False)
@@ -7705,7 +7731,7 @@ def _review_pr_repository_gap(
             return (
                 f"the task resolves to repository {binding.slug or binding.repo_id!r}, "
                 f"but the submitted PR URL belongs to {url_repo!r}"
-            )
+            ), None
     elif binding_slug is None and not url_binding.repo_id:
         # Unconfigured slug on the default binding: require Phase 2 origin proof.
         pass
@@ -7713,56 +7739,83 @@ def _review_pr_repository_gap(
         return (
             f"the task resolves to repository {binding.slug or binding.repo_id!r}, "
             f"but the submitted PR URL belongs to {url_repo!r} ({_binding_error_category(url_binding)})"
-        )
+        ), None
     elif binding_slug and binding_slug != url_slug:
         return (
             f"the task resolves to repository {binding.slug!r}, "
             f"but the submitted PR URL belongs to {url_repo!r}"
-        )
+        ), None
     else:
         return (
             f"the submitted PR URL repository {url_repo!r} could not be resolved "
             f"({_binding_error_category(url_binding)})"
-        )
+        ), None
 
     # Phase 2: Checkout git root and origin remote verification (mandatory before returning None).
     repo_label = binding.slug or binding.repo_id
     toplevel_raw = run_git_command(["rev-parse", "--show-toplevel"], cwd=task_root, required=False).strip()
     if not toplevel_raw or Path(toplevel_raw).resolve(strict=False) != task_root:
-        return f"repository {repo_label!r} checkout is not a git repository root to prove it belongs to {url_repo!r}"
+        return f"repository {repo_label!r} checkout is not a git repository root to prove it belongs to {url_repo!r}", None
 
     origin_url = run_git_command(["remote", "get-url", "origin"], cwd=task_root, required=False).strip()
     if not origin_url:
-        return f"repository {repo_label!r} checkout has no origin remote to prove it belongs to {url_repo!r}"
+        return f"repository {repo_label!r} checkout has no origin remote to prove it belongs to {url_repo!r}", None
 
     origin_slug = normalized_repository_slug(_github_remote_repository_slug(origin_url))
     registry_origin_slug = checkout_origin_slug(task_root)
     if origin_slug is None:
-        return f"repository {repo_label!r} origin remote does not identify GitHub repository {url_repo!r}"
+        return f"repository {repo_label!r} origin remote does not identify GitHub repository {url_repo!r}", None
     if origin_slug != url_slug:
         return (
             f"repository {repo_label!r} origin remote resolves to {origin_slug!r}, "
             f"not {url_repo!r}"
-        )
+        ), None
     if registry_origin_slug is not None and registry_origin_slug != url_slug:
         return (
             f"repository {repo_label!r} origin remote resolves to an unexpected repository, "
             f"not {url_repo!r}"
-        )
-    return None
+        ), None
+    return None, binding
+
+
+def _effective_task_base_branch(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    repository_id: str,
+) -> tuple[str | None, str | None]:
+    """Resolve a task's effective target branch, reusing `delivery_merge_target_branch` as default."""
+    raw_base = task.get("base_branch")
+    if raw_base is not None:
+        if not isinstance(raw_base, str):
+            return None, f"the task names invalid base_branch {raw_base!r}"
+        explicit = raw_base.strip()
+        if explicit:
+            return explicit, None
+    default_base = str(delivery_merge_target_branch(config, repository_id) or "").strip()
+    if not default_base:
+        return None, f"the task repository {repository_id!r} has no effective target branch"
+    return default_base, None
 
 
 def _review_submission_remote_head_gap(
     task: dict[str, Any],
     submission: dict[str, Any],
+    *,
+    expected_branch: str | None = None,
+    expected_base: str | None = None,
 ) -> tuple[str | None, str | None]:
-    """Verify the remote branch and PR still match the submitted head, or return the gap reason."""
+    """Verify the remote branch and PR still match the submitted head and branches, or return the gap reason."""
     task_id = str(task.get("id") or "").strip()
-    branch = str(submission.get("branch") or task.get("branch") or "").strip()
+    branch = str(expected_branch or submission.get("branch") or task.get("branch") or "").strip()
+    base_branch = str(expected_base or submission.get("base_branch") or "").strip()
     pr_number = submission.get("pr_number")
     submitted_sha = str(submission.get("remote_sha") or "").strip()
     if not submitted_sha:
         return "the current review submission has no remote_sha", None
+    if not branch:
+        return "the current review submission has no branch", None
+    if not base_branch:
+        return "the current review submission has no base_branch", None
 
     is_merged_submission = bool(submission.get("merged_at") or submission.get("merge_commit"))
     try:
@@ -7806,7 +7859,12 @@ def _review_submission_remote_head_gap(
 
     try:
         pr_status, _ci_status = task_pr_ci_status(
-            task_id, task=task, expected_head=verified_head, max_age_seconds=0
+            task_id,
+            task=task,
+            expected_head=verified_head,
+            expected_branch=branch,
+            expected_base=base_branch,
+            max_age_seconds=0,
         )
     except Exception as exc:
         return f"submitted PR #{pr_number} could not be verified ({type(exc).__name__})", None
@@ -7814,7 +7872,8 @@ def _review_submission_remote_head_gap(
     pr_state_str = str(pr_status or "").strip().upper()
     if not pr_state_str:
         return (
-            f"submitted PR #{pr_number} does not match {verified_head[:12]} or could not be verified",
+            f"submitted PR #{pr_number} does not match {verified_head[:12]} "
+            f"({branch!r} -> {base_branch!r}) or could not be verified",
             None,
         )
     if not is_merged_submission:
@@ -7883,10 +7942,33 @@ def former_review_handoff_gap(
     for field in ("pr_number", "pr_url", "branch"):
         if task.get(field) != submission.get(field):
             return f"the task names {field} {task.get(field)!r}, but its submission has {submission.get(field)!r}"
-    repo_gap = _review_pr_repository_gap(status_runtime_config(), task, submission)
-    if repo_gap is not None:
-        return repo_gap
-    remote_gap, verified_head = _review_submission_remote_head_gap(task, submission)
+    raw_submission_branch = submission.get("branch")
+    submission_branch = raw_submission_branch.strip() if isinstance(raw_submission_branch, str) else ""
+    if not submission_branch:
+        return "the current review submission has no branch"
+    raw_submission_base = submission.get("base_branch")
+    submission_base = raw_submission_base.strip() if isinstance(raw_submission_base, str) else ""
+    if not submission_base:
+        return "the current review submission has no base_branch"
+
+    config = status_runtime_config()
+    repo_gap, binding = _review_pr_repository_gap(config, task, submission)
+    if repo_gap is not None or binding is None:
+        return repo_gap or "the task repository could not be resolved"
+    effective_base, base_gap = _effective_task_base_branch(config, task, binding.repo_id)
+    if base_gap is not None or not effective_base:
+        return base_gap or f"the task repository {binding.repo_id!r} has no effective target branch"
+    if effective_base != submission_base:
+        return (
+            f"the task targets base_branch {effective_base!r}, "
+            f"but its submission targets {submission_base!r}"
+        )
+    remote_gap, verified_head = _review_submission_remote_head_gap(
+        task,
+        submission,
+        expected_branch=submission_branch,
+        expected_base=submission_base,
+    )
     if remote_gap is not None or not verified_head:
         return remote_gap or "remote review submission head could not be verified"
     return review_source_independence_block_reason(
