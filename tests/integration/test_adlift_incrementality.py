@@ -1282,6 +1282,47 @@ def test_adlift_pooled_pretrend_pass_does_not_upgrade_opposing_store_trends():
         assert not workflow.get(case.intervention_id).effect.can_claim_causal
 
 
+def test_executed_native_round_consumes_post_execution_job_not_readiness(tmp_path, monkeypatch):
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from tests.integration.test_adlift_campaign_budget_authority import (
+        TENANT, analyze, case, initialize_authority, lifecycle,
+    )
+
+    with case(tmp_path / "post-execution.sqlite3", monkeypatch) as c:
+        campaign, native = initialize_authority(c)
+        repo = c.bundle.adlift_campaign_repository.for_tenant(TENANT)
+        readiness, _ = repo.readiness(campaign["campaign_id"], campaign["revision"])
+        assert lifecycle(c, native, "execute", actor="executor", extra={
+            "executed_at": datetime(2026, 5, 11, tzinfo=UTC).isoformat(),
+        }).status_code == 200
+        metrics = _flat_observations(treatment_pre=1000, treatment_post=1700,
+            control_pre=1000, control_post=1100,
+            treatment_stores=tuple(campaign["treatment_store_ids"]),
+            control_stores=readiness.report.control_store_ids)
+        job = analyze(c, campaign, key="executed-outcome", changes={
+            "observations": [m.to_dict() for m in metrics],
+        })
+        assert job.status_code == 202, job.text
+        actual = c.bundle.adlift_repository.history(campaign["campaign_id"])[-1]
+        assert actual.incremental_revenue != readiness.report.incremental_revenue
+        workflow = InterventionWorkflow(repository=c.bundle.intervention_repository,
+            audit_log=c.bundle.audit_log, label_hooks=[c.bundle.intervention_label_registry],
+            campaign_budget_authority=c.authority)
+        resolved, version = c.authority.report_for_intervention(workflow.get(native), tenant_id=TENANT)
+        assert resolved == actual
+        assert version == readiness.declared_data_version
+        assert repo.readiness(campaign["campaign_id"], campaign["revision"])[0] == readiness
+        service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
+        result = service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
+            actor="outcome-worker", tenant_id=TENANT, now=GENERATED_AT)
+        assert result.outcome_qualified
+        readback = workflow.get_action_outcome_readback(native, tenant_id=TENANT)
+        assert readback.outcome.report_id == actual.report_id
+        assert readback.outcome.incremental_revenue == actual.store_results[0].incremental_revenue
+        assert service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
+            actor="outcome-worker", tenant_id=TENANT, now=GENERATED_AT).replayed
+
+
 @pytest.fixture
 def canonical_adlift_writeback(tmp_path, monkeypatch):
     """Real authenticated native setup and durable source, no ad delivery."""
