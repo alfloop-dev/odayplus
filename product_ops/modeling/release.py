@@ -12,24 +12,30 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import numpy as np
 
 from models.shared_ml import (
     ArtifactKind,
+    ArtifactRecord,
     MetricThreshold,
     ModelCard,
     ModelCardApproval,
     ModelRiskLevel,
     ModelStage,
     ModelVersion,
+    ValidationRuleFailure,
+    ValidationStatus,
     compute_content_digest,
 )
 from models.shared_ml.oss_estimators import EstimatorTrainingResult, train_oss_estimator
+from models.shared_ml.validation import effective_thresholds
 from modules.avm.domain.deal_outcome import DealOutcome
 from modules.avm.infrastructure import LifelinesLiquiditySurvivalAdapter
+from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS
 from modules.learninghub import (
+    BacktestReceipt,
     LearningHubService,
     MlflowRegistryAdapter,
     ModelReleaseDecision,
@@ -106,6 +112,7 @@ class TemporalValidationReport:
     evaluation_evidence: Mapping[str, Any] = field(default_factory=dict)
     comparison: Mapping[str, Any] = field(default_factory=dict)
     excluded_segments: tuple[Mapping[str, Any], ...] = ()
+    horizons: tuple[Mapping[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return _json_safe_copy(
@@ -123,6 +130,7 @@ class TemporalValidationReport:
                 "comparison": dict(self.comparison),
                 "segments": [dict(segment) for segment in self.segments],
                 "excluded_segments": [dict(segment) for segment in self.excluded_segments],
+                "horizons": [dict(horizon) for horizon in self.horizons],
                 "failed_rules": list(self.failed_rules),
             }
         )
@@ -138,6 +146,7 @@ class TrainingReleaseResult:
     validation_run_id: str
     mlflow_run_id: str
     temporal_validation: TemporalValidationReport
+    backtest_receipt_id: str
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +158,7 @@ class TrainingReleaseResult:
             "model_artifact_sha256": self.model_artifact_sha256,
             "validation_run_id": self.validation_run_id,
             "mlflow_run_id": self.mlflow_run_id,
+            "backtest_receipt_id": self.backtest_receipt_id,
             "temporal_validation": self.temporal_validation.to_dict(),
         }
 
@@ -227,21 +237,60 @@ class BoundedModelTrainingRelease:
         decision_policy = self._resolve_performance_policy()
         loaded = self.source.load(spec, bounds)
         prepared = prepare_model_rows(spec, loaded)
-        if len(prepared) < spec.minimum_rows:
-            raise ModelReadyDataError(
-                f"{spec.key}: {len(prepared)} clean rows are below minimum {spec.minimum_rows}"
-            )
-        temporal = self._temporal_validation(spec, prepared)
-        if not temporal.passed:
-            raise ModelReadyDataError(
-                f"{spec.key}: temporal validation failed: " + "; ".join(temporal.failed_rules)
-            )
-
+        # The snapshot is bound before validation so a rejected candidate still
+        # leaves a receipt that names the exact dataset it was rejected on.
         snapshot_rows = [row.mapping for row in prepared]
         snapshot = self.service.register_dataset_snapshot(
             snapshot_rows,
             require_training_eligible=True,
         )
+        sample_quality = _sample_quality_evidence(loaded.rows)
+        try:
+            if len(prepared) < spec.minimum_rows:
+                raise ModelReadyDataError(
+                    f"{spec.key}: {len(prepared)} clean rows are below minimum {spec.minimum_rows}"
+                )
+            temporal = _apply_performance_policy(
+                spec,
+                self._temporal_validation(spec, prepared),
+                decision_policy,
+            )
+        except ModelReadyDataError as exc:
+            self._record_temporal_rejection(
+                spec=spec,
+                version=version,
+                snapshot_id=snapshot.dataset_snapshot_id,
+                decision_policy=decision_policy,
+                reasons=(str(exc),),
+                sample_quality=sample_quality,
+            )
+            raise
+        temporal_record = self.artifact_store.put_artifact(
+            model_name=spec.model_name,
+            version=version,
+            kind="temporal_validation",
+            data=_canonical_json(temporal.to_dict()),
+            content_type="application/json",
+            metadata={
+                "dataset_snapshot_id": snapshot.dataset_snapshot_id,
+                "query_sha256": loaded.query_sha256,
+            },
+        )
+        if not temporal.passed:
+            self._record_temporal_rejection(
+                spec=spec,
+                version=version,
+                snapshot_id=snapshot.dataset_snapshot_id,
+                decision_policy=decision_policy,
+                reasons=temporal.failed_rules,
+                sample_quality=sample_quality,
+                temporal=temporal,
+                temporal_record=temporal_record,
+            )
+            raise ModelReadyDataError(
+                f"{spec.key}: temporal validation failed: " + "; ".join(temporal.failed_rules)
+            )
+
         snapshot_record = self.artifact_store.put_artifact(
             model_name=spec.model_name,
             version=version,
@@ -268,17 +317,6 @@ class BoundedModelTrainingRelease:
             actor=self.actor,
             run_id=f"feature-{spec.model_name}-{version}-{snapshot.dataset_snapshot_id}",
         )
-        temporal_record = self.artifact_store.put_artifact(
-            model_name=spec.model_name,
-            version=version,
-            kind="temporal_validation",
-            data=_canonical_json(temporal.to_dict()),
-            content_type="application/json",
-            metadata={
-                "dataset_snapshot_id": snapshot.dataset_snapshot_id,
-                "query_sha256": loaded.query_sha256,
-            },
-        )
         if spec.kind is ModelKind.REGRESSION:
             return self._train_regression_candidate(
                 spec=spec,
@@ -286,7 +324,8 @@ class BoundedModelTrainingRelease:
                 snapshot_id=snapshot.dataset_snapshot_id,
                 feature=feature,
                 temporal=temporal,
-                temporal_artifact_sha256=temporal_record.content_digest,
+                temporal_record=temporal_record,
+                sample_quality=sample_quality,
                 snapshot_artifact_sha256=snapshot_record.content_digest,
                 decision_policy=decision_policy,
             )
@@ -300,6 +339,85 @@ class BoundedModelTrainingRelease:
             temporal_artifact_sha256=temporal_record.content_digest,
             snapshot_artifact_sha256=snapshot_record.content_digest,
             decision_policy=decision_policy,
+        )
+
+    def _record_temporal_rejection(
+        self,
+        *,
+        spec: ModelSpec,
+        version: str,
+        snapshot_id: str,
+        decision_policy: DecisionPolicy,
+        reasons: Sequence[str],
+        sample_quality: Mapping[str, Any],
+        temporal: TemporalValidationReport | None = None,
+        temporal_record: ArtifactRecord | None = None,
+    ) -> BacktestReceipt:
+        """Persist why a version was rejected as its current backtest receipt.
+
+        The release gate reads the latest receipt of a version, so an earlier
+        passing receipt can no longer admit a version that was retrained and
+        rejected. Metrics stay empty when validation stopped before scoring.
+        """
+        return self.service.register_backtest_receipt(
+            BacktestReceipt(
+                receipt_id=f"backtest-{uuid4()}",
+                model_name=spec.model_name,
+                model_version=version,
+                dataset_snapshot_id=snapshot_id,
+                code_version=self.git_sha or "unversioned-dev",
+                decision_policy_version_id=decision_policy.policy_version_id,
+                status=ValidationStatus.FAILED,
+                metrics=_numeric_metrics(temporal.metrics) if temporal else {},
+                baseline_metrics=_numeric_metrics(temporal.baseline_metrics) if temporal else {},
+                thresholds=tuple(
+                    effective_thresholds(
+                        _performance_thresholds(spec),
+                        decision_policy,
+                        model_name=spec.model_name,
+                    )
+                ),
+                failed_rules=tuple(
+                    ValidationRuleFailure(
+                        rule_name="backtest:temporal_validation",
+                        severity=ValidationStatus.FAILED,
+                        message=reason,
+                    )
+                    for reason in reasons
+                ),
+                horizon_metrics=_horizon_receipt_metrics(temporal) if temporal else {},
+                calibration_summary={
+                    "metrics_basis": "temporal_holdout" if temporal else "not_evaluated",
+                    "sample_quality": dict(sample_quality),
+                    **(
+                        {"temporal_validation": _temporal_receipt_evidence(temporal)}
+                        if temporal
+                        else {}
+                    ),
+                },
+                requested_by=self.actor,
+                report_artifact_uri=temporal_record.uri if temporal_record else None,
+                report_sha256=temporal_record.content_digest if temporal_record else None,
+            )
+        )
+
+    def _put_backtest_report(self, receipt: BacktestReceipt, *, run_id: str) -> None:
+        self.artifact_store.put_artifact(
+            model_name=receipt.model_name,
+            version=receipt.model_version,
+            kind=ArtifactKind.BACKTEST_REPORT,
+            data=_canonical_json(
+                {
+                    "artifact_type": "backtest_report",
+                    "backtest_receipt": receipt.to_dict(),
+                }
+            ),
+            content_type="application/json",
+            metadata={
+                "backtest_receipt_id": receipt.receipt_id,
+                "dataset_snapshot_id": receipt.dataset_snapshot_id,
+                "run_id": run_id,
+            },
         )
 
     def _resolve_performance_policy(self) -> DecisionPolicy:
@@ -539,7 +657,8 @@ class BoundedModelTrainingRelease:
         snapshot_id: str,
         feature: Any,
         temporal: TemporalValidationReport,
-        temporal_artifact_sha256: str,
+        temporal_record: ArtifactRecord,
+        sample_quality: Mapping[str, Any],
         snapshot_artifact_sha256: str,
         decision_policy: DecisionPolicy,
     ) -> TrainingReleaseResult:
@@ -554,16 +673,7 @@ class BoundedModelTrainingRelease:
             label_name=spec.label_name,
             feature_schema_version=spec.feature_schema_version,
             label_version=spec.label_version,
-            thresholds=(
-                MetricThreshold(
-                    "normalized_mae",
-                    max_value=spec.max_normalized_mae,
-                ),
-                MetricThreshold(
-                    "p80_coverage",
-                    min_value=spec.min_p80_coverage,
-                ),
-            ),
+            thresholds=_performance_thresholds(spec),
             segment_field=spec.segment_column,
             algorithm=spec.algorithm,
             backtest_group_fields=spec.backtest_group_columns,
@@ -575,6 +685,34 @@ class BoundedModelTrainingRelease:
         if not result.accepted:
             failures = "; ".join(failure.message for failure in result.validation_run.failed_rules)
             raise ModelReadyDataError(f"{spec.key}: full-dataset validation failed: {failures}")
+        # The pipeline receipt scores grouped out-of-fold predictions only. The
+        # same approved gate inputs are re-recorded with the temporal holdout,
+        # horizon and cohort evidence so the receipt the release gate reads
+        # traces to both evaluations.
+        pipeline_receipt = result.backtest_receipt
+        backtest_receipt = self.service.evaluate_backtest(
+            model_name=spec.model_name,
+            model_version=version,
+            dataset_snapshot_id=snapshot_id,
+            code_version=pipeline_receipt.code_version,
+            metrics=pipeline_receipt.metrics,
+            baseline_metrics=pipeline_receipt.baseline_metrics,
+            thresholds=_performance_thresholds(spec),
+            decision_policy=decision_policy,
+            horizon_metrics=_horizon_receipt_metrics(temporal),
+            calibration_summary={
+                **dict(pipeline_receipt.calibration_summary),
+                "metrics_basis": "grouped_out_of_fold_backtest",
+                "pipeline_receipt_id": pipeline_receipt.receipt_id,
+                "model_artifact_sha256": result.model_artifact.content_digest,
+                "sample_quality": dict(sample_quality),
+                "temporal_validation": _temporal_receipt_evidence(temporal),
+            },
+            requested_by=self.actor,
+            report_artifact_uri=temporal_record.uri,
+            report_sha256=temporal_record.content_digest,
+        )
+        self._put_backtest_report(backtest_receipt, run_id=run_id)
         metrics = {
             **dict(result.model_version.metrics),
             **{
@@ -588,7 +726,7 @@ class BoundedModelTrainingRelease:
             monitoring_config={
                 "artifact_sha256": result.model_artifact.content_digest,
                 "dataset_snapshot_sha256": snapshot_artifact_sha256,
-                "temporal_validation_sha256": temporal_artifact_sha256,
+                "temporal_validation_sha256": temporal_record.content_digest,
                 "temporal_validation_required": True,
                 "segment_validation_required": True,
                 "output_transform": dict(spec.output_transform),
@@ -617,6 +755,7 @@ class BoundedModelTrainingRelease:
             validation_run_id=result.validation_run.validation_run_id,
             mlflow_run_id=registered.run_id or run_id,
             temporal_validation=temporal,
+            backtest_receipt_id=backtest_receipt.receipt_id,
         )
 
     def _train_survival_candidate(
@@ -658,13 +797,7 @@ class BoundedModelTrainingRelease:
             dataset_snapshot_id=snapshot_id,
             metrics=metrics,
             baseline_metrics=baseline_metrics,
-            thresholds=(
-                MetricThreshold(
-                    "normalized_mae",
-                    max_value=spec.max_normalized_mae,
-                ),
-                MetricThreshold("observed_event_rate", min_value=0.02),
-            ),
+            thresholds=_performance_thresholds(spec),
             min_training_records=spec.minimum_rows,
             calibration_summary={"temporal_validation": True},
             decision_policy=decision_policy,
@@ -687,33 +820,12 @@ class BoundedModelTrainingRelease:
             code_version=self.git_sha or "unversioned-dev",
             metrics=metrics,
             baseline_metrics=baseline_metrics,
-            thresholds=(
-                MetricThreshold(
-                    "normalized_mae",
-                    max_value=spec.max_normalized_mae,
-                ),
-                MetricThreshold("observed_event_rate", min_value=0.02),
-            ),
+            thresholds=_performance_thresholds(spec),
             decision_policy=decision_policy,
             calibration_summary={"temporal_validation": True},
             requested_by=self.actor,
         )
-        backtest_payload = {
-            "artifact_type": "backtest_report",
-            "backtest_receipt": backtest_receipt.to_dict(),
-        }
-        self.artifact_store.put_artifact(
-            model_name=spec.model_name,
-            version=version,
-            kind=ArtifactKind.BACKTEST_REPORT,
-            data=_canonical_json(backtest_payload),
-            content_type="application/json",
-            metadata={
-                "backtest_receipt_id": backtest_receipt.receipt_id,
-                "dataset_snapshot_id": snapshot_id,
-                "run_id": run_id,
-            },
-        )
+        self._put_backtest_report(backtest_receipt, run_id=run_id)
         model_version = ModelVersion(
             model_name=spec.model_name,
             version=version,
@@ -758,6 +870,7 @@ class BoundedModelTrainingRelease:
             validation_run_id=validation.validation_run_id,
             mlflow_run_id=registered.run_id or run_id,
             temporal_validation=temporal,
+            backtest_receipt_id=backtest_receipt.receipt_id,
         )
 
     def _temporal_validation(
@@ -1051,6 +1164,18 @@ def _validate_regression_temporally(
         candidate_interval_unavailable_reason=candidate_interval_reason,
         baseline_interval_unavailable_reason="baseline_prediction_interval_unavailable",
     )
+    horizons = _horizon_evidence(
+        spec,
+        training_rows,
+        holdout_rows,
+        holdout_labels,
+        predictions,
+        baseline,
+        lower,
+        upper,
+        candidate_interval_unavailable_reason=candidate_interval_reason,
+        baseline_interval_unavailable_reason="baseline_prediction_interval_unavailable",
+    )
     failures: list[str] = []
     normalized_mae = metrics["normalized_mae"]
     if normalized_mae is None:
@@ -1085,6 +1210,7 @@ def _validate_regression_temporally(
         evaluation_evidence=evaluation_evidence,
         comparison=comparison,
         excluded_segments=excluded_segments,
+        horizons=horizons,
     )
 
 
@@ -1667,6 +1793,281 @@ def _json_safe_copy(value: Any) -> Any:
     return value
 
 
+def _evaluate_holdout_slice(
+    spec: ModelSpec,
+    rows: Sequence[PreparedRow],
+    indexes: Sequence[int],
+    labels: np.ndarray,
+    predictions: np.ndarray,
+    baseline_predictions: np.ndarray,
+    lower: np.ndarray | None,
+    upper: np.ndarray | None,
+    *,
+    baseline_lower: np.ndarray | None = None,
+    baseline_upper: np.ndarray | None = None,
+    candidate_interval_unavailable_reason: str,
+    baseline_interval_unavailable_reason: str,
+) -> dict[str, Any]:
+    """Score candidate and baseline on the same holdout rows of one cohort."""
+    selected = np.asarray(indexes, dtype=int)
+    slice_labels = labels[selected]
+    candidate_metrics, candidate_evidence = _regression_metrics(
+        slice_labels,
+        predictions[selected],
+        lower[selected] if lower is not None else None,
+        upper[selected] if upper is not None else None,
+        interval_unavailable_reason=candidate_interval_unavailable_reason,
+    )
+    baseline_metrics, baseline_evidence = _regression_metrics(
+        slice_labels,
+        baseline_predictions[selected],
+        baseline_lower[selected] if baseline_lower is not None else None,
+        baseline_upper[selected] if baseline_upper is not None else None,
+        interval_unavailable_reason=baseline_interval_unavailable_reason,
+    )
+    event_evidence: dict[str, Any] | None = None
+    if spec.kind is ModelKind.SURVIVAL:
+        event_evidence = _survival_event_evidence([rows[index] for index in indexes])
+        candidate_metrics["observed_event_rate"] = event_evidence["observed_event_rate"]
+    return {
+        "record_count": len(indexes),
+        "metrics": candidate_metrics,
+        "baseline_metrics": baseline_metrics,
+        "evidence": _pair_evaluation_evidence(
+            labels=slice_labels,
+            candidate_evidence=candidate_evidence,
+            baseline_evidence=baseline_evidence,
+            event_evidence=event_evidence,
+        ),
+        "comparison": _compare_metric_evidence(
+            candidate_metrics=candidate_metrics,
+            baseline_metrics=baseline_metrics,
+            candidate_evidence=candidate_evidence,
+            baseline_evidence=baseline_evidence,
+            event_evidence=event_evidence,
+        ),
+    }
+
+
+def _horizon_evidence(
+    spec: ModelSpec,
+    training_rows: Sequence[PreparedRow],
+    holdout_rows: Sequence[PreparedRow],
+    labels: np.ndarray,
+    predictions: np.ndarray,
+    baseline_predictions: np.ndarray,
+    lower: np.ndarray | None,
+    upper: np.ndarray | None,
+    *,
+    candidate_interval_unavailable_reason: str,
+    baseline_interval_unavailable_reason: str,
+) -> tuple[Mapping[str, Any], ...]:
+    """Report every contract horizon and its cohorts over the rolling origins.
+
+    Horizons and cohorts are disclosure only: no approved per-horizon threshold
+    exists, so a horizon without comparable evidence is named with its reason
+    instead of disappearing behind the pooled holdout metrics.
+    """
+    if "horizon_weeks" not in spec.feature_columns:
+        return ()
+
+    def entry(indexes: Sequence[int], training_count: int) -> dict[str, Any]:
+        origins = sorted({_row_prediction_origin_time(holdout_rows[index]) for index in indexes})
+        coverage: dict[str, Any] = {
+            "record_count": len(indexes),
+            "training_record_count": training_count,
+            "minimum_rows": spec.minimum_segment_rows,
+            "rolling_origin_count": len(origins),
+            "first_rolling_origin": origins[0].isoformat() if origins else None,
+            "last_rolling_origin": origins[-1].isoformat() if origins else None,
+        }
+        if not indexes:
+            return {**coverage, "comparable": False, "reason": "no_holdout_observations"}
+        if len(indexes) < spec.minimum_segment_rows:
+            return {**coverage, "comparable": False, "reason": "insufficient_holdout_rows"}
+        evaluation = _evaluate_holdout_slice(
+            spec,
+            holdout_rows,
+            indexes,
+            labels,
+            predictions,
+            baseline_predictions,
+            lower,
+            upper,
+            candidate_interval_unavailable_reason=candidate_interval_unavailable_reason,
+            baseline_interval_unavailable_reason=baseline_interval_unavailable_reason,
+        )
+        comparison = evaluation["comparison"]
+        return {
+            **coverage,
+            "comparable": comparison["point_metrics_comparable"],
+            "reason": comparison["point_metrics_non_comparable_reason"],
+            **evaluation,
+        }
+
+    def horizon_of(row: PreparedRow) -> int:
+        return int(row.mapping["features"]["horizon_weeks"])
+
+    cohorts = sorted({row.segment_value for row in (*training_rows, *holdout_rows)})
+    horizons: list[Mapping[str, Any]] = []
+    for horizon_weeks in FORECASTOPS_HORIZON_WEEKS:
+        horizon_training = [row for row in training_rows if horizon_of(row) == horizon_weeks]
+        indexes = [
+            index for index, row in enumerate(holdout_rows) if horizon_of(row) == horizon_weeks
+        ]
+        horizons.append(
+            {
+                "horizon_weeks": horizon_weeks,
+                "release_gating": False,
+                **entry(indexes, len(horizon_training)),
+                "cohorts": [
+                    {
+                        "segment_name": spec.segment_column,
+                        "segment_value": cohort,
+                        **entry(
+                            [i for i in indexes if holdout_rows[i].segment_value == cohort],
+                            sum(row.segment_value == cohort for row in horizon_training),
+                        ),
+                    }
+                    for cohort in cohorts
+                ],
+            }
+        )
+    return tuple(horizons)
+
+
+def _performance_thresholds(spec: ModelSpec) -> tuple[MetricThreshold, ...]:
+    """Return the model spec's approved absolute gates."""
+    return (
+        MetricThreshold("normalized_mae", max_value=spec.max_normalized_mae),
+        (
+            MetricThreshold("observed_event_rate", min_value=0.02)
+            if spec.kind is ModelKind.SURVIVAL
+            else MetricThreshold("p80_coverage", min_value=spec.min_p80_coverage)
+        ),
+    )
+
+
+def _apply_performance_policy(
+    spec: ModelSpec,
+    temporal: TemporalValidationReport,
+    decision_policy: DecisionPolicy,
+) -> TemporalValidationReport:
+    """Hold the temporal holdout to the approved policy, baseline included.
+
+    A metric that is unavailable, or already rejected by its absolute gate, is
+    named by the temporal report itself. A metric whose baseline is missing is
+    checked against absolute bounds only; the report's ``comparison`` discloses
+    why no degradation could be computed.
+    """
+    failures: list[str] = []
+    for threshold in effective_thresholds(
+        _performance_thresholds(spec),
+        decision_policy,
+        model_name=spec.model_name,
+    ):
+        name = threshold.metric_name
+        value = temporal.metrics.get(name)
+        if value is None or any(
+            rule.startswith(f"temporal {name} ") for rule in temporal.failed_rules
+        ):
+            continue
+        status, message = threshold.evaluate(
+            value,
+            baseline_value=temporal.baseline_metrics.get(name),
+        )
+        if status is ValidationStatus.FAILED:
+            failures.append(f"temporal holdout vs {temporal.baseline_name}: {message}")
+    if not failures:
+        return temporal
+    return replace(
+        temporal,
+        passed=False,
+        failed_rules=(*temporal.failed_rules, *failures),
+    )
+
+
+def _sample_quality_evidence(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize source-measured sample quality, never a model score.
+
+    Rows the source did not measure are counted as unmeasured; the value the
+    dataset snapshot carries for them is a default, not an observation.
+    """
+    measured = [
+        float(row["data_quality_score"])
+        for row in rows
+        if row.get("data_quality_score") is not None
+    ]
+    return {
+        "source_field": "data_quality_score",
+        "row_count": len(rows),
+        "measured_row_count": len(measured),
+        "unmeasured_row_count": len(rows) - len(measured),
+        "minimum_measured_score": min(measured) if measured else None,
+        "unavailable_reason": (
+            None if len(measured) == len(rows) else "data_quality_score_not_supplied_by_source"
+        ),
+    }
+
+
+def _temporal_receipt_evidence(temporal: TemporalValidationReport) -> dict[str, Any]:
+    """Project the temporal report into the receipt; the full report is linked by digest."""
+
+    def compact(entry: Mapping[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in entry.items() if key not in {"evidence", "cohorts"}}
+
+    return _json_safe_copy(
+        {
+            "passed": temporal.passed,
+            # The holdout scores a refit on pre-cutoff rows, not the registered
+            # artifact, which is trained on the whole snapshot afterwards.
+            "evaluated_estimator": "pre_cutoff_refit",
+            "algorithm": temporal.algorithm,
+            "baseline_name": temporal.baseline_name,
+            "cutoff": temporal.cutoff,
+            "training_rows": temporal.training_rows,
+            "holdout_rows": temporal.holdout_rows,
+            "metrics": temporal.metrics,
+            "baseline_metrics": temporal.baseline_metrics,
+            "comparison": temporal.comparison,
+            "segments": [compact(segment) for segment in temporal.segments],
+            "excluded_segments": temporal.excluded_segments,
+            "horizons": [
+                {
+                    **compact(horizon),
+                    "non_comparable_cohorts": [
+                        {
+                            "segment_value": cohort["segment_value"],
+                            "record_count": cohort["record_count"],
+                            "reason": cohort["reason"],
+                        }
+                        for cohort in horizon["cohorts"]
+                        if not cohort["comparable"]
+                    ],
+                }
+                for horizon in temporal.horizons
+            ],
+            "failed_rules": temporal.failed_rules,
+        }
+    )
+
+
+def _horizon_receipt_metrics(temporal: TemporalValidationReport) -> dict[str, dict[str, float]]:
+    """Fill the receipt's horizon_metrics with the horizons that were scored."""
+    return {
+        str(horizon["horizon_weeks"]): {
+            "record_count": float(horizon["record_count"]),
+            **_numeric_metrics(horizon["metrics"]),
+            **{
+                f"baseline_{name}": value
+                for name, value in _numeric_metrics(horizon["baseline_metrics"]).items()
+            },
+        }
+        for horizon in temporal.horizons
+        if "metrics" in horizon
+    }
+
+
 def _segment_validation(
     spec: ModelSpec,
     rows: Sequence[PreparedRow],
@@ -1702,51 +2103,28 @@ def _segment_validation(
                 }
             )
             continue
-        selected = np.asarray(segment_indexes, dtype=int)
-        seg_labels = labels[selected]
-        candidate_metrics, candidate_evidence = _regression_metrics(
-            seg_labels,
-            predictions[selected],
-            lower[selected] if lower is not None else None,
-            upper[selected] if upper is not None else None,
-            interval_unavailable_reason=candidate_interval_unavailable_reason,
-        )
-        baseline_metrics, baseline_evidence = _regression_metrics(
-            seg_labels,
-            baseline_predictions[selected],
-            baseline_lower[selected] if baseline_lower is not None else None,
-            baseline_upper[selected] if baseline_upper is not None else None,
-            interval_unavailable_reason=baseline_interval_unavailable_reason,
-        )
-        seg_event_evidence: dict[str, Any] | None = None
-        if spec.kind is ModelKind.SURVIVAL:
-            seg_rows = [rows[index] for index in segment_indexes]
-            seg_event_evidence = _survival_event_evidence(seg_rows)
-            candidate_metrics["observed_event_rate"] = seg_event_evidence["observed_event_rate"]
-        evidence = _pair_evaluation_evidence(
-            labels=seg_labels,
-            candidate_evidence=candidate_evidence,
-            baseline_evidence=baseline_evidence,
-            event_evidence=seg_event_evidence,
-        )
-        comparison = _compare_metric_evidence(
-            candidate_metrics=candidate_metrics,
-            baseline_metrics=baseline_metrics,
-            candidate_evidence=candidate_evidence,
-            baseline_evidence=baseline_evidence,
-            event_evidence=seg_event_evidence,
+        evaluation = _evaluate_holdout_slice(
+            spec,
+            rows,
+            segment_indexes,
+            labels,
+            predictions,
+            baseline_predictions,
+            lower,
+            upper,
+            baseline_lower=baseline_lower,
+            baseline_upper=baseline_upper,
+            candidate_interval_unavailable_reason=candidate_interval_unavailable_reason,
+            baseline_interval_unavailable_reason=baseline_interval_unavailable_reason,
         )
         segments.append(
             {
                 "segment_name": spec.segment_column,
                 "segment_value": segment,
-                "record_count": len(segment_indexes),
-                "metrics": candidate_metrics,
-                "baseline_metrics": baseline_metrics,
-                "evidence": evidence,
-                "comparison": comparison,
+                **evaluation,
             }
         )
+        candidate_metrics = evaluation["metrics"]
         candidate_normalized_mae = candidate_metrics["normalized_mae"]
         if candidate_normalized_mae is None:
             failures.append(

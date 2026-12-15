@@ -12,12 +12,21 @@ from typing import Any
 import pytest
 
 from infra.mlflow.runtime import MlflowServerSettings, MlflowServerSettingsError
-from models.shared_ml import MetricThreshold, ModelAlias, SegmentMetric
+from models.shared_ml import (
+    MetricThreshold,
+    ModelAlias,
+    ModelStage,
+    SegmentMetric,
+    ValidationStatus,
+    compute_content_digest,
+)
 from modules.learninghub import (
     InMemoryLearningHubRepository,
     LearningHubConflictError,
+    LearningHubError,
     LearningHubService,
     ReleaseSagaState,
+    ReleaseType,
 )
 from product_ops.modeling.contracts import (
     MODEL_SPECS,
@@ -59,11 +68,18 @@ from shared.governance import (
     InMemoryDecisionPolicyRepository,
     default_model_performance_drift_policy,
 )
+from shared.infrastructure.persistence import (
+    DurableAuditLog,
+    DurableLearningHubRepository,
+    SqliteDocumentStore,
+    SqliteEngine,
+)
 from tests.integration._learninghub_fixtures import (
     DEFAULT_MODEL_NAME,
     dataset_rows,
     model_card,
     model_version,
+    prepare_candidate,
 )
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 
@@ -3187,6 +3203,432 @@ def test_non_forecast_sitescore_and_end_to_end_train_persist_traceable_evidence(
     assert stored_card.to_dict()["segment_metrics"] == (
         result.temporal_validation.to_dict()["segments"]
     )
+
+
+class _HorizonEstimator:
+    """Exact horizon average scaled by ``factor`` plus ``offset`` per horizon week."""
+
+    def __init__(
+        self,
+        *,
+        factor: float = 1.0,
+        offset: float = 0.0,
+        interval: float | None = 50.0,
+    ) -> None:
+        self.factor = factor
+        self.offset = offset
+        self.interval = interval
+
+    def predict(self, rows: list[dict[str, Any]]) -> tuple[float, ...]:
+        return tuple(
+            (float(row["revenue_lag_1"]) + 35.0 * float(row["horizon_weeks"])) * self.factor
+            + self.offset * float(row["horizon_weeks"])
+            for row in rows
+        )
+
+    def predict_interval(
+        self, rows: list[dict[str, Any]]
+    ) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+        if self.interval is None:
+            return None
+        point = self.predict(rows)
+        return (
+            tuple(value - self.interval for value in point),
+            tuple(value + self.interval for value in point),
+        )
+
+
+def _estimator_trainer(**options: Any) -> Any:
+    return lambda **_kwargs: SimpleNamespace(
+        estimator=_HorizonEstimator(**options),
+        resolved_algorithm="lightgbm_regressor",
+    )
+
+
+def test_horizon_and_cohort_evidence_compares_the_same_rolling_origins() -> None:
+    spec = replace(MODEL_SPECS["forecastops"], holdout_fraction=0.5)
+    prepared = prepare_model_rows(spec, _loaded(_raw_forecast_rows(400)))
+    training, full_holdout = _temporal_split(prepared, holdout_fraction=spec.holdout_fraction)
+
+    def horizon(row: Any) -> int:
+        return row.mapping["features"]["horizon_weeks"]
+
+    # store-2 keeps three w12 origins and loses every w8 origin.
+    kept_w12 = 0
+    holdout = []
+    for row in full_holdout:
+        if row.segment_value == "store-2" and horizon(row) == 8:
+            continue
+        if row.segment_value == "store-2" and horizon(row) == 12:
+            kept_w12 += 1
+            if kept_w12 > 3:
+                continue
+        holdout.append(row)
+
+    report = _validate_regression_temporally(
+        spec, training, tuple(holdout), trainer=_estimator_trainer(offset=10.0)
+    )
+    by_horizon = {entry["horizon_weeks"]: entry for entry in report.horizons}
+    assert list(by_horizon) == [4, 8, 12, 24]
+    assert all(entry["release_gating"] is False for entry in by_horizon.values())
+
+    training_mean = sum(row.mapping["labels"][spec.label_name] for row in training) / len(training)
+    for weeks, coverage in ((4, 1.0), (8, 0.0), (12, 0.0)):
+        rows = [row for row in holdout if horizon(row) == weeks]
+        actuals = [row.mapping["labels"][spec.label_name] for row in rows]
+        entry = by_horizon[weeks]
+        assert entry["comparable"] is True
+        assert entry["reason"] is None
+        assert entry["record_count"] == entry["evidence"]["record_count"] == len(rows)
+        assert entry["training_record_count"] == sum(horizon(row) == weeks for row in training)
+        origins = {row.mapping["prediction_origin_time"] for row in rows}
+        assert entry["rolling_origin_count"] == len(origins)
+        assert entry["first_rolling_origin"] == min(origins).isoformat()
+        assert entry["last_rolling_origin"] == max(origins).isoformat()
+        assert entry["metrics"]["mae"] == pytest.approx(10.0 * weeks)
+        assert entry["metrics"]["bias"] == pytest.approx(10.0 * weeks)
+        assert entry["metrics"]["wape"] == pytest.approx(10.0 * weeks * len(rows) / sum(actuals))
+        assert entry["metrics"]["p80_coverage"] == coverage
+        baseline_error = sum(abs(training_mean - actual) for actual in actuals)
+        assert entry["baseline_metrics"]["mae"] == pytest.approx(baseline_error / len(rows))
+        assert entry["baseline_metrics"]["wape"] == pytest.approx(baseline_error / sum(actuals))
+        assert entry["baseline_metrics"]["p80_coverage"] is None
+        assert entry["comparison"]["mae_delta"] == pytest.approx(
+            10.0 * weeks - baseline_error / len(rows)
+        )
+        assert entry["comparison"]["interval_coverage_non_comparable_reason"] == (
+            "baseline_prediction_interval_unavailable"
+        )
+
+    # The snapshot holds w24 rows, but none of their origins reach the holdout.
+    assert any(horizon(row) == 24 for row in prepared)
+    assert by_horizon[24]["comparable"] is False
+    assert by_horizon[24]["reason"] == "no_holdout_observations"
+    assert by_horizon[24]["rolling_origin_count"] == 0
+    assert "metrics" not in by_horizon[24]
+
+    def cohort(weeks: int, store: str) -> Any:
+        return next(
+            entry for entry in by_horizon[weeks]["cohorts"] if entry["segment_value"] == store
+        )
+
+    assert cohort(8, "store-1")["comparable"] is True
+    assert cohort(8, "store-2")["reason"] == "no_holdout_observations"
+    assert cohort(12, "store-2")["reason"] == "insufficient_holdout_rows"
+    assert cohort(12, "store-2")["record_count"] == 3
+    assert "metrics" not in cohort(12, "store-2")
+
+    # A zero-actual cohort keeps its MAE but is never reported as a perfect ratio.
+    zeroed = tuple(
+        replace(
+            row,
+            mapping={**row.mapping, "labels": {spec.label_name: 0.0}},
+        )
+        if horizon(row) == 8
+        else row
+        for row in holdout
+    )
+    zero_report = _validate_regression_temporally(
+        spec, training, zeroed, trainer=_estimator_trainer(offset=10.0, interval=None)
+    )
+    zero_w8 = next(entry for entry in zero_report.horizons if entry["horizon_weeks"] == 8)
+    assert zero_w8["comparable"] is False
+    assert zero_w8["reason"] == "zero_actual_denominator"
+    assert zero_w8["metrics"]["wape"] is None
+    assert zero_w8["metrics"]["mae"] > 0.0
+    assert zero_w8["metrics"]["p80_coverage"] is None
+    assert zero_w8["evidence"]["candidate"]["interval_unavailable_reason"] == (
+        "prediction_interval_unavailable"
+    )
+    json.dumps(zero_report.to_dict(), allow_nan=False)
+
+
+def _release_backend(
+    tmp_path: Path, durable: bool
+) -> tuple[SqliteEngine | None, LearningHubService]:
+    if not durable:
+        return None, LearningHubService(repository=InMemoryLearningHubRepository())
+    engine = SqliteEngine(str(tmp_path / "release.db"))
+    return engine, LearningHubService(
+        repository=DurableLearningHubRepository(SqliteDocumentStore(engine)),
+        audit_log=DurableAuditLog(engine),
+    )
+
+
+def _request_isolated_release(
+    service: LearningHubService,
+    *,
+    version: str,
+    release_type: ReleaseType,
+    rollback_target: str,
+    approval_id: str,
+) -> Any:
+    return service.request_release(
+        model_name=DEFAULT_MODEL_NAME,
+        version=version,
+        release_type=release_type,
+        reason="isolated release test",
+        approval_id=approval_id,
+        rollback_target=rollback_target,
+        monitoring_window="48h",
+        success_criteria=("low error",),
+        fail_criteria=("drift",),
+        affected_modules=("forecastops",),
+        requested_by="ml-owner",
+        approved_by="reviewer-a",
+        expected_release_revision=service.repository.get_release_revision(DEFAULT_MODEL_NAME),
+        idempotency_key=approval_id,
+    )
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons(
+    tmp_path: Path, durable: bool
+) -> None:
+    pytest.importorskip("lightgbm")
+    spec = replace(MODEL_SPECS["forecastops"], max_normalized_mae=2.0, min_p80_coverage=0.0)
+    base_policy = default_model_performance_drift_policy()
+    policy = replace(
+        base_policy,
+        parameters={
+            "metric_thresholds_by_model": {
+                spec.model_name: {
+                    "normalized_mae": {"max_value": 2.0, "higher_is_better": False},
+                    "p80_coverage": {"min_value": 0.0, "higher_is_better": True},
+                }
+            }
+        },
+    )
+    rows = _raw_forecast_rows(200)
+    for row in rows[:50]:
+        row["data_quality_score"] = 0.9
+    loaded = _loaded(rows)
+    transport = FakeGcsTransport()
+    engine, service = _release_backend(tmp_path, durable)
+    try:
+        application = BoundedModelTrainingRelease(
+            source=SimpleNamespace(load=lambda _s, _b: loaded),
+            service=service,
+            artifact_store=GcsArtifactStore("gs://oday-model-artifacts/production", transport),
+            git_sha="abc1234",
+            actor="ml-training-operator",
+            decision_policy=policy,
+        )
+        result = application.train(spec=spec, version="2026.07.24.2", bounds=loaded.bounds)
+
+        receipt = service.repository.get_backtest_receipt(spec.model_name, "2026.07.24.2")
+        assert receipt.passed
+        assert receipt.receipt_id == result.backtest_receipt_id
+        assert result.to_dict()["backtest_receipt_id"] == receipt.receipt_id
+        assert receipt.dataset_snapshot_id == result.dataset_snapshot_id
+        assert receipt.code_version == "abc1234"
+        assert receipt.decision_policy_version_id == policy.policy_version_id
+
+        evidence = receipt.calibration_summary
+        pipeline = service.repository.get_backtest_receipt_by_id(evidence["pipeline_receipt_id"])
+        assert pipeline.receipt_id != receipt.receipt_id
+        assert dict(receipt.metrics) == dict(pipeline.metrics)
+        assert dict(receipt.baseline_metrics) == dict(pipeline.baseline_metrics)
+        assert evidence["metrics_basis"] == "grouped_out_of_fold_backtest"
+        assert evidence["model_artifact_sha256"] == result.model_artifact_sha256
+        # Sample quality is the source's own measurement, counted honestly.
+        assert evidence["sample_quality"] == {
+            "source_field": "data_quality_score",
+            "row_count": 200,
+            "measured_row_count": 50,
+            "unmeasured_row_count": 150,
+            "minimum_measured_score": 0.9,
+            "unavailable_reason": "data_quality_score_not_supplied_by_source",
+        }
+
+        temporal = evidence["temporal_validation"]
+        report = result.temporal_validation
+        assert temporal["evaluated_estimator"] == "pre_cutoff_refit"
+        assert temporal["baseline_name"] == "temporal_training_mean"
+        assert temporal["metrics"] == dict(report.metrics)
+        assert temporal["baseline_metrics"] == dict(report.baseline_metrics)
+        assert {entry["segment_value"] for entry in temporal["segments"]} == {"store-1", "store-2"}
+        assert [entry["reason"] for entry in temporal["horizons"]] == [
+            None,
+            "no_holdout_observations",
+            "no_holdout_observations",
+            "no_holdout_observations",
+        ]
+        assert set(receipt.horizon_metrics) == {"4"}
+        assert receipt.horizon_metrics["4"]["baseline_mae"] == pytest.approx(
+            report.horizons[0]["baseline_metrics"]["mae"]
+        )
+        assert "baseline_p80_coverage" not in receipt.horizon_metrics["4"]
+
+        bucket, key = receipt.report_artifact_uri.removeprefix("gs://").split("/", 1)
+        stored_report = transport.download(bucket=bucket, key=key)
+        assert compute_content_digest(stored_report) == receipt.report_sha256
+        assert json.loads(stored_report) == json.loads(json.dumps(report.to_dict()))
+
+        # Training registers a DEV candidate only; promotion stays a human step.
+        stored = service.repository.get_model_version(spec.model_name, "2026.07.24.2")
+        assert stored.stage is ModelStage.DEV
+        assert all(
+            service.repository.get_alias(spec.model_name, alias) is None for alias in ModelAlias
+        )
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def _leaky_forecast_rows() -> list[dict[str, Any]]:
+    """One holdout origin whose whole w4 label window is already mature."""
+    rows = _raw_forecast_rows(200)
+    mature_at = rows[145 + 2 * 27]["label_maturity_time"]
+    rows[145]["feature_snapshot_time"] = mature_at - timedelta(microseconds=1)
+    rows[145]["prediction_origin_time"] = mature_at
+    return rows
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize(
+    ("rows", "estimator", "reason", "scored"),
+    [
+        pytest.param(
+            _raw_forecast_rows(200),
+            {"factor": 2.0},
+            "temporal normalized_mae 1.000000 exceeds 0.350000",
+            True,
+            id="absolute-threshold",
+        ),
+        pytest.param(
+            # 0.34 is inside the absolute 0.35 gate but 0.0603 worse than the
+            # baseline on the same holdout; the approved policy allows 0.05.
+            _raw_forecast_rows(200),
+            {"factor": 1.34, "interval": 5_000.0},
+            "temporal holdout vs temporal_training_mean: normalized_mae degradation 0.0603 "
+            "exceeds maximum allowed 0.05",
+            True,
+            id="worse-than-baseline",
+        ),
+        pytest.param(
+            _raw_forecast_rows(200),
+            {"interval": None},
+            "temporal p80_coverage is unavailable (prediction_interval_unavailable)",
+            True,
+            id="missing-interval",
+        ),
+        pytest.param(
+            [{**row, "daily_net_revenue": 0.0} for row in _raw_forecast_rows(200)],
+            {},
+            "temporal normalized_mae is unavailable due to zero actual denominator",
+            True,
+            id="zero-denominator",
+        ),
+        pytest.param(
+            _leaky_forecast_rows(),
+            {},
+            "horizon label is already mature",
+            False,
+            id="leakage",
+        ),
+        pytest.param(
+            _raw_forecast_rows(80),
+            {},
+            "clean rows are below minimum 90",
+            False,
+            id="insufficient-samples",
+        ),
+    ],
+)
+def test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted(
+    tmp_path: Path,
+    durable: bool,
+    rows: list[dict[str, Any]],
+    estimator: dict[str, Any],
+    reason: str,
+    scored: bool,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    policy = default_model_performance_drift_policy()
+    loaded = _loaded(rows)
+    transport = FakeGcsTransport()
+    engine, service = _release_backend(tmp_path, durable)
+    repository = service.repository
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        good = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        bad = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        for version in (good.version, bad.version):
+            _request_isolated_release(
+                service,
+                version=version,
+                release_type=ReleaseType.FULL,
+                rollback_target=good.version,
+                approval_id=f"approval-full-{version}",
+            )
+        previous = repository.get_backtest_receipt(spec.model_name, bad.version)
+        assert previous.passed
+
+        application = BoundedModelTrainingRelease(
+            source=SimpleNamespace(load=lambda _s, _b: loaded),
+            service=service,
+            artifact_store=GcsArtifactStore("gs://oday-model-artifacts/production", transport),
+            git_sha="abc1234",
+            actor="ml-training-operator",
+            regression_trainer=_estimator_trainer(**estimator),
+            decision_policy=policy,
+        )
+        with pytest.raises(ModelReadyDataError) as rejected:
+            application.train(spec=spec, version=bad.version, bounds=loaded.bounds)
+        assert reason in str(rejected.value)
+
+        receipt = repository.get_backtest_receipt(spec.model_name, bad.version)
+        assert receipt.receipt_id != previous.receipt_id
+        assert receipt.status is ValidationStatus.FAILED
+        assert any(reason in failure.message for failure in receipt.failed_rules)
+        assert repository.get_dataset_snapshot(receipt.dataset_snapshot_id) is not None
+        assert receipt.dataset_snapshot_id != bad.dataset_snapshot_id
+        assert receipt.decision_policy_version_id == policy.policy_version_id
+        assert receipt.calibration_summary["sample_quality"]["measured_row_count"] == 0
+        assert receipt.calibration_summary["sample_quality"]["minimum_measured_score"] is None
+        if scored:
+            assert receipt.calibration_summary["metrics_basis"] == "temporal_holdout"
+            assert receipt.metrics["mae"] >= 0.0
+            assert receipt.baseline_metrics["mae"] >= 0.0
+            assert "p80_coverage" not in receipt.baseline_metrics
+            assert receipt.report_sha256
+        else:
+            # Nothing was scored, so no metric may be implied.
+            assert receipt.calibration_summary["metrics_basis"] == "not_evaluated"
+            assert dict(receipt.metrics) == dict(receipt.horizon_metrics) == {}
+            assert not transport.objects
+        event = service.audit_log.list_events(correlation_id=receipt.receipt_id)[0]
+        assert event.outcome == "failed"
+        assert event.metadata["failed_rules"] == receipt.to_dict()["failed_rules"]
+
+        for release_type in (ReleaseType.FULL, ReleaseType.CANARY):
+            with pytest.raises(LearningHubError) as blocked:
+                _request_isolated_release(
+                    service,
+                    version=bad.version,
+                    release_type=release_type,
+                    rollback_target=good.version,
+                    approval_id=f"approval-retry-{release_type.value}",
+                )
+            assert "backtest gate failed" in str(blocked.value)
+            assert reason in str(blocked.value)
+        assert repository.get_alias(spec.model_name, ModelAlias.PRODUCTION).version == bad.version
+        assert repository.get_alias(spec.model_name, ModelAlias.CANARY) is None
+
+        # The failed receipt blocks promotion but not recovery to the good version.
+        _request_isolated_release(
+            service,
+            version=bad.version,
+            release_type=ReleaseType.ROLLBACK,
+            rollback_target=good.version,
+            approval_id="approval-rollback",
+        )
+        assert repository.get_alias(spec.model_name, ModelAlias.PRODUCTION).version == good.version
+        assert repository.get_backtest_receipt(spec.model_name, good.version).passed
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 def test_promotion_approval_is_version_bound_and_prohibits_self_review() -> None:
