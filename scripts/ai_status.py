@@ -7909,6 +7909,30 @@ def _review_submission_remote_head_gap(
     return None, verified_head
 
 
+def _matching_review_submission_events(
+    task_id: str,
+    handoff: dict[str, Any],
+    logs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return `review_submission` log payloads whose recorded submission could have sent `handoff`."""
+    if handoff.get("reason"):
+        return []
+    return [
+        entry["submission"]
+        for entry in logs
+        if isinstance(entry, dict)
+        and entry.get("type") == "review_submission"
+        and entry.get("task_id") == task_id
+        and entry.get("ts") == handoff.get("created_at")
+        and entry.get("agent") == handoff.get("from")
+        and isinstance(entry.get("submission"), dict)
+        # A recovery publication sends no handoff of its own.
+        and not entry.get("merge_group_recovery_publication")
+        and entry.get("message")
+        == f"Submitted PR #{entry['submission'].get('pr_number')} to {handoff.get('to')}: {handoff.get('message')}"
+    ]
+
+
 def former_review_handoff_gap(
     task: dict[str, Any],
     handoff: dict[str, Any],
@@ -7932,20 +7956,7 @@ def former_review_handoff_gap(
         return "the task has no review submission it could belong to"
     if handoff.get("reason"):
         return f"it is a {handoff['reason']} handoff, not one a review submission sent"
-    sent = [
-        entry["submission"]
-        for entry in logs
-        if isinstance(entry, dict)
-        and entry.get("type") == "review_submission"
-        and entry.get("task_id") == task["id"]
-        and entry.get("ts") == handoff.get("created_at")
-        and entry.get("agent") == handoff.get("from")
-        and isinstance(entry.get("submission"), dict)
-        # A recovery publication sends no handoff of its own.
-        and not entry.get("merge_group_recovery_publication")
-        and entry.get("message")
-        == f"Submitted PR #{entry['submission'].get('pr_number')} to {handoff.get('to')}: {handoff.get('message')}"
-    ]
+    sent = _matching_review_submission_events(task["id"], handoff, logs)
     if len(sent) != 1:
         return f"the activity log holds {len(sent)} review submissions that could have sent it, not exactly one"
     identity = ("task_id", "from", "to", "created_at", "message")
@@ -8014,9 +8025,11 @@ def retire_superseded_assignment_handoffs(
     assignment replaced them, an earlier one did and recorded it on the handoff,
     or an older `assign` left it behind: they are the successor of a recorded
     transfer and hold neither role now, or `submit_review` recorded sending it
-    to them as reviewer of the submission the task still carries. Any other
-    addressee stays pending; one who holds neither role is reported as
-    `unproven_handoffs` with the reason.
+    to them as reviewer of the submission the task still carries. A handoff
+    matching a `review_submission` event retains its original `"reviewer"`
+    provenance even if its addressee later takes and leaves the `"owner"` seat.
+    Any other addressee stays pending; one who holds neither role is reported
+    as `unproven_handoffs` with the reason.
 
     The replaced handoffs of a live holder, and those a merge_group recovery is
     judged by, are kept as `superseded` instead of closed: the record and its
@@ -8059,6 +8072,12 @@ def retire_superseded_assignment_handoffs(
     transfer_unsettled = False
     logs: list[dict[str, Any]] | None = None
 
+    def matching_review_submissions(handoff: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal logs
+        if logs is None:
+            logs = load_logs()
+        return _matching_review_submission_events(task_id, handoff, logs)
+
     def former_review_gap(handoff: dict[str, Any]) -> str | None:
         nonlocal logs
         if logs is None:
@@ -8078,7 +8097,8 @@ def retire_superseded_assignment_handoffs(
         if handoff.get("task_id") != task_id or handoff.get("status") == "done":
             continue
         target = canonical_agent_name(handoff.get("to"))
-        is_transfer = bool(
+        from_review_submission = bool(matching_review_submissions(handoff))
+        is_transfer = not from_review_submission and bool(
             target
             and target == successor
             and canonical_agent_name(handoff.get("from")) == transferred_from
@@ -8095,6 +8115,24 @@ def retire_superseded_assignment_handoffs(
                 role = None
             elif role == "reviewer" and recorded_source == FORMER_REVIEW_HANDOFF_SOURCE:
                 is_former_review = True
+        elif from_review_submission:
+            if target != reviewer:
+                if replaced.get(target) == "reviewer":
+                    role = "reviewer"
+                else:
+                    gap = former_review_gap(handoff)
+                    if gap is None:
+                        role = "reviewer"
+                        is_former_review = True
+                    else:
+                        audit.setdefault("unproven_handoffs", []).append(
+                            {
+                                "from": handoff.get("from"),
+                                "to": handoff.get("to"),
+                                "created_at": handoff.get("created_at"),
+                                "reason": gap,
+                            }
+                        )
         else:
             role = replaced.get(target)
             if role is None and is_transfer and target not in holders.values():
@@ -8113,15 +8151,15 @@ def retire_superseded_assignment_handoffs(
                             "reason": gap,
                         }
                     )
-            if role is not None:
-                superseded_meta: dict[str, Any] = {
-                    "role": role,
-                    "replaced_by": holders[role],
-                    "by": actor,
-                }
-                if is_former_review:
-                    superseded_meta["source"] = FORMER_REVIEW_HANDOFF_SOURCE
-                handoff["superseded_by_assignment"] = superseded_meta
+        if not already_recorded and role is not None:
+            superseded_meta: dict[str, Any] = {
+                "role": role,
+                "replaced_by": holders[role],
+                "by": actor,
+            }
+            if is_former_review:
+                superseded_meta["source"] = FORMER_REVIEW_HANDOFF_SOURCE
+            handoff["superseded_by_assignment"] = superseded_meta
         if role is None:
             transfer_unsettled = transfer_unsettled or is_transfer
             continue

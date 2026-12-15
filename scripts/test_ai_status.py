@@ -9581,6 +9581,124 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 state = self.assign(*pair)
                 self.assertEqual(self.subject_handoffs(state), [self.settled(sent, pair[1])])
 
+    def test_owner_role_alternation_preserves_former_review_provenance_and_verification(self) -> None:
+        """Role alternation through `owner` must not mask or overwrite a `submit_review` handoff's reviewer origin."""
+        h2 = "2" * 40
+
+        # 1. Remote head drift (H2 != H1) across owner role alternation:
+        #    FORMER becomes owner (mismatch still reported) then leaves owner (not closed as owner replacement),
+        #    and once H1 is restored with an independent reviewer, settles once as reviewer and dispatches once.
+        with self.subTest(case="remote_head_drift_across_owner_alternation"):
+            sent = self.left_behind()
+            config = self.scan_config(assignees=False)
+            runtime = self.runtime_state.load_runtime_state(config)
+            launched: list[Any] = []
+            with mock.patch.object(ai_status, "resolve_task_sha", return_value=h2):
+                for owner, reviewer in ((self.FORMER, self.CURRENT), ("Claude", self.CURRENT)):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        state = self.assign(owner, reviewer)
+                    self.assertEqual(self.subject_handoffs(state), [sent])
+                    entry = ai_status.load_logs()[-1]
+                    self.assertNotIn("superseded_handoffs", entry)
+                    (reported,) = entry["unproven_handoffs"]
+                    self.assertIn(h2[:12], reported["reason"])
+                    self.assertIn(self.head[:12], reported["reason"])
+                    self.assertIn(reported["reason"], output.getvalue())
+                    self.tick(config, runtime, launched)
+                    self.assertEqual(launched, [])
+
+            state = self.assign("Claude", self.CURRENT)
+            settled = self.settled(sent)
+            self.assertEqual(self.subject_handoffs(state), [settled])
+            entry = ai_status.load_logs()[-1]
+            self.assertNotIn("unproven_handoffs", entry)
+            self.assertEqual(
+                entry["superseded_handoffs"],
+                [{"from": "Claude", "to": self.FORMER, "created_at": sent["created_at"], "role": "reviewer"}],
+            )
+            repeat = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(repeat), [settled])
+            self.assertNotIn("superseded_handoffs", ai_status.load_logs()[-1])
+
+            for _round in range(3):
+                self.sync()
+                self.tick(config, runtime, launched)
+            restarted = json.loads(json.dumps(runtime))
+            for key in ("initialized_at", "tasks", "pending_handoff_keys", "seen_event_keys"):
+                restarted.pop(key, None)
+            self.tick(config, restarted, launched, replay=True)
+            self.assertEqual(self.launched_agents(launched), [self.CURRENT])
+            self.assertEqual(launched[0].reason, "review_ready_dispatch")
+            self.assertNotIn(
+                self.FORMER,
+                [e["target_display_name"] for e in self.runtime_state.load_event_queue(config)],
+            )
+
+        # 2. Non-independent reviewer (source author) across owner role alternation.
+        with self.subTest(case="non_independent_reviewer_across_owner_alternation"):
+            self.fresh()
+            sent = self.left_behind()
+            for owner in (self.FORMER, "Claude"):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    state = self.assign(owner, "Codex")
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                entry = ai_status.load_logs()[-1]
+                self.assertNotIn("superseded_handoffs", entry)
+                (reported,) = entry["unproven_handoffs"]
+                self.assertIn("is itself a source author", reported["reason"])
+                self.assertIn(reported["reason"], output.getvalue())
+
+            state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+            entry = ai_status.load_logs()[-1]
+            self.assertNotIn("unproven_handoffs", entry)
+            self.assertEqual(
+                entry["superseded_handoffs"],
+                [{"from": "Claude", "to": self.FORMER, "created_at": sent["created_at"], "role": "reviewer"}],
+            )
+
+        # 3. Genuine owner handoff settles while left-behind review handoff stays pending under H2 drift.
+        with self.subTest(case="genuine_owner_handoff_settles_beside_unsettled_review_handoff"):
+            self.fresh()
+            sent = self.left_behind()
+            owner_handoff = self.handoff("Claude", self.FORMER)
+            with mock.patch.object(ai_status, "resolve_task_sha", return_value=h2):
+                self.assign(self.FORMER, self.CURRENT)
+                self.edit_state(lambda s, _t: s["handoffs"].append(dict(owner_handoff)))
+                state = self.assign("Claude", self.CURRENT)
+                expected_owner_settled = {
+                    **self.held(owner_handoff, "owner", "Claude", source=None),
+                    "status": "done",
+                    "resolved_at": "2026-12-14T14:00:00Z",
+                }
+                self.assertEqual(self.subject_handoffs(state), [sent, expected_owner_settled])
+                entry = ai_status.load_logs()[-1]
+                self.assertEqual(
+                    entry["superseded_handoffs"],
+                    [{"from": "Claude", "to": self.FORMER, "created_at": owner_handoff["created_at"], "role": "owner"}],
+                )
+                (reported,) = entry["unproven_handoffs"]
+                self.assertIn(h2[:12], reported["reason"])
+                self.assertIn(self.head[:12], reported["reason"])
+
+            state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [self.settled(sent), expected_owner_settled])
+
+        # 4. Regaining reviewer seat directly from owner keeps pending without closing as owner replacement.
+        with self.subTest(case="regaining_reviewer_directly_from_owner"):
+            self.fresh()
+            sent = self.left_behind()
+            with mock.patch.object(ai_status, "resolve_task_sha", return_value=h2):
+                state = self.assign(self.FORMER, self.CURRENT)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                self.assertIn("unproven_handoffs", ai_status.load_logs()[-1])
+
+                state = self.assign("Claude", self.FORMER)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                entry = ai_status.load_logs()[-1]
+                self.assertNotIn("superseded_handoffs", entry)
+                self.assertNotIn("unproven_handoffs", entry)
+
     def test_a_handoff_without_matching_evidence_stays_pending_and_says_why(self) -> None:
         def submission_event(change: Any) -> Any:
             def edit(_state: dict[str, Any], _task: dict[str, Any]) -> None:
