@@ -498,9 +498,74 @@ class AdLiftCampaignBudgetAuthority:
         if verified_creator_subject(intervention, tenant_id=tenant,
                 audit_log=self.campaigns.audit_log) != intervention.created_by:
             raise CampaignUnavailable("CAMPAIGN_NATIVE_CREATOR_UNVERIFIED")
-        if report is not None and content_digest(report.to_dict()) != ready.report_sha256:
+        outcome = row[0].outcome
+        if (not isinstance(outcome, dict) or set(outcome) != {
+                "job_id", "receipt_sha256", "selection", "executions"}):
+            raise CampaignUnavailable("CAMPAIGN_POST_EXECUTION_RECEIPT_REQUIRED")
+        from shared.infrastructure.persistence.job_receipts import (
+            JobReceiptIncompleteError,
+            TenantScopedJobReceiptStore,
+        )
+        from shared.jobs.queue import JobStatus
+
+        record = self.campaigns.job_queue.get(outcome["job_id"])
+        if record is None or record.status is not JobStatus.SUCCEEDED:
+            raise CampaignUnavailable("CAMPAIGN_POST_EXECUTION_RECEIPT_REQUIRED")
+        try:
+            receipt = TenantScopedJobReceiptStore(queue=self.campaigns.job_queue,
+                service="adlift.incrementality").get(tenant, outcome["job_id"])
+        except JobReceiptIncompleteError as exc:
+            raise CampaignUnavailable("CAMPAIGN_POST_EXECUTION_RECEIPT_REQUIRED") from exc
+        if receipt is None or content_digest(receipt) != outcome["receipt_sha256"]:
+            raise CampaignUnavailable("CAMPAIGN_POST_EXECUTION_RECEIPT_CHANGED")
+        binding = receipt.get("_canonical_adlift_bound_job", {})
+        if (binding.get("tenant_id") != tenant
+                or binding.get("result_sha256") != self._analysis_result_sha(receipt)
+                or outcome["selection"] not in binding.get("selections", [])):
+            raise CampaignUnavailable("CAMPAIGN_POST_EXECUTION_RECEIPT_CHANGED")
+        actual = self._verified_job_selection(tenant, outcome["selection"], receipt)
+        if (outcome["executions"] != self._round_executions(row[0], generated_at=actual.generated_at)
+                or actual.report_id == ready.report.report_id
+                or actual.report_version <= ready.report.report_version):
+            raise CampaignConflict("CAMPAIGN_POST_EXECUTION_REPORT_CHANGED")
+        if report is not None and content_digest(report.to_dict()) != content_digest(actual.to_dict()):
             raise CampaignConflict("CAMPAIGN_NATIVE_CASE_REPORT_CHANGED")
-        return ready.report, ready.declared_data_version
+        return actual, ready.declared_data_version
+
+    def _round_executions(self, native: NativeCampaignRound, *, generated_at: datetime):
+        """Read every original case under the campaign-before-native lock order."""
+        binding = native.binding
+        self._native_approvals(binding, require_all=True)
+        references = []
+        if set(dict(native.cases)) != set(binding.treatment_store_ids):
+            raise CampaignConflict("CAMPAIGN_ALL_NATIVE_EXECUTIONS_REQUIRED")
+        for store_id, case_id in sorted(native.cases):
+            current = self.interventions.get(case_id, for_update=True)
+            if (current is None or current.execution is None or current.observation_window is None
+                    or current.status not in {InterventionStatus.OBSERVING, InterventionStatus.EVALUATING,
+                        InterventionStatus.COMPLETED, InterventionStatus.CLOSED}
+                    or generated_at < current.execution.executed_at):
+                raise CampaignConflict("CAMPAIGN_ALL_NATIVE_EXECUTIONS_REQUIRED")
+            window = current.observation_window
+            references.append((store_id, case_id, current.execution.execution_id,
+                current.execution.executed_at.isoformat(), window.opened_at.isoformat(),
+                window.outcome_window_end.isoformat(), window.maturity_time.isoformat()))
+        return tuple(references)
+
+    def _bind_outcome_job(self, tenant: str, payload: dict[str, Any]) -> None:
+        """Bind the original completed receipt to its existing native round, once."""
+        for selected in payload["_canonical_adlift_bound_job"]["selections"]:
+            repo = self._repo(tenant)
+            row = repo.native_round(selected["campaign_id"], selected["configuration_revision"])
+            if row is None:
+                continue  # Pre-execution analysis is approval readiness only.
+            report = self._verified_job_selection(tenant, selected, payload)
+            native, version = row
+            outcome = {"job_id": payload["job_id"], "receipt_sha256": content_digest(payload),
+                "selection": selected, "executions": self._round_executions(native, generated_at=report.generated_at)}
+            if native.outcome is not None:
+                raise CampaignConflict("CAMPAIGN_OUTCOME_ALREADY_BOUND")
+            repo.save_native_round(replace(native, version=native.version + 1, outcome=outcome), expected=version)
 
     def current_reports(self, principal: Any, *, correlation_id: str,
                         campaign_id: str | None = None, evidence_level: str | None = None):
@@ -519,9 +584,18 @@ class AdLiftCampaignBudgetAuthority:
                     configuration = self.campaigns._require(tenant, ready.campaign_id)
                     if ready.configuration_revision != configuration.revision:
                         continue  # A previous configuration is not the current report.
+                    self._lock(tenant, ready.campaign_id)
                     _, ready = self._verified_readiness(tenant, ready.campaign_id, ready.configuration_revision)
                     report = ready.report
-                    self.campaigns._stores(principal, ready.analysis_store_ids, action=Action.VIEW,
+                    targets = ready.analysis_store_ids
+                    native = self._repo(tenant).native_round(ready.campaign_id, ready.configuration_revision)
+                    if native is not None and native[0].outcome is not None:
+                        if not native[0].cases:
+                            raise CampaignUnavailable("CAMPAIGN_NATIVE_CASE_BINDING_REQUIRED")
+                        first_case = self.interventions.get(native[0].cases[0][1])
+                        report, _ = self.report_for_intervention(first_case, tenant_id=tenant)
+                        targets = tuple(native[0].outcome["selection"]["store_ids"])
+                    self.campaigns._stores(principal, targets, action=Action.VIEW,
                         correlation_id=correlation_id)
                     if evidence_level is None or (report.evidence_level is not None
                             and report.evidence_level.value == evidence_level):
@@ -603,34 +677,44 @@ class AdLiftCampaignBudgetAuthority:
         if not isinstance(self.reports, DurableAdLiftRepository) or self.reports._store.engine is not self._engine():
             raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
         for selected in selections:
-            if (not isinstance(selected, dict) or set(selected) != {"campaign_id", "configuration_revision",
-                    "configuration_sha256", "declared_data_version", "store_ids", "store_ownership", "report_id", "report_version", "report_sha256"}
-                    or not isinstance(selected["store_ids"], list) or not selected["store_ids"]
-                    or any(not isinstance(i, str) or not i for i in selected["store_ids"])):
-                raise CampaignUnavailable("CAMPAIGN_CACHED_ANALYSIS_BINDING_INVALID")
-            configuration = self.campaigns._require(tenant, selected["campaign_id"])
-            # Current grants apply to the frozen actual treatment and control
-            # target set even if a new body omits or replaces the selector.
-            owners = self.campaigns._stores(principal, tuple(selected["store_ids"]), action=action,
+            self._verified_job_selection(tenant, selected, payload)
+            # Source validation does not replace current principal grants.
+            self.campaigns._stores(principal, tuple(selected["store_ids"]), action=action,
                 correlation_id=correlation_id)
-            if [list(owner) for owner in owners] != selected["store_ownership"]:
-                raise CampaignConflict("CAMPAIGN_ANALYSIS_STORE_OWNERSHIP_CHANGED")
-            if (configuration.revision != selected["configuration_revision"]
-                    or content_digest(configuration.to_dict()) != selected["configuration_sha256"]
-                    or configuration.proposals[-1].declared_data_version != selected["declared_data_version"]):
-                raise CampaignConflict("CAMPAIGN_CACHED_ANALYSIS_CONFIGURATION_CHANGED")
-            rows = [r for r in self.reports.history(configuration.campaign_id)
-                if isinstance(r, IncrementalityReport) and r.report_id == selected["report_id"]
-                and r.report_version == selected["report_version"]
-                and content_digest(r.to_dict()) == selected["report_sha256"]]
-            outputs = [r for r in payload.get("reports", []) if isinstance(r, dict)
-                and r.get("campaign_id") == configuration.campaign_id
-                and content_digest(r) == selected["report_sha256"]]
-            if len(rows) != 1 or len(outputs) != 1:
-                raise CampaignUnavailable("CAMPAIGN_CACHED_ANALYSIS_ACTUAL_REPORT_REQUIRED")
 
         if campaigns is not None and binding["request_sha256"] != self.analysis_request_sha(campaigns, generated_at):
             raise CampaignConflict("CAMPAIGN_ANALYSIS_IDEMPOTENCY_CONTENT_CHANGED")
+
+    def _verified_job_selection(self, tenant: str, selected: Any, payload: dict[str, Any]):
+        """One source boundary for authenticated receipt reads and native workers."""
+        if (not isinstance(selected, dict) or set(selected) != {"campaign_id", "configuration_revision",
+                "configuration_sha256", "declared_data_version", "store_ids", "store_ownership",
+                "report_id", "report_version", "report_sha256"}
+                or not isinstance(selected["store_ids"], list) or not selected["store_ids"]
+                or any(not isinstance(i, str) or not i for i in selected["store_ids"])):
+            raise CampaignUnavailable("CAMPAIGN_CACHED_ANALYSIS_BINDING_INVALID")
+        configuration = self.campaigns._require(tenant, selected["campaign_id"])
+        if (configuration.revision != selected["configuration_revision"]
+                or content_digest(configuration.to_dict()) != selected["configuration_sha256"]
+                or configuration.proposals[-1].declared_data_version != selected["declared_data_version"]):
+            raise CampaignConflict("CAMPAIGN_CACHED_ANALYSIS_CONFIGURATION_CHANGED")
+        owners = self.campaigns._store_owners(tenant, tuple(selected["store_ids"]), lock=True)
+        if [[owner.store_id, owner.tenant_id, owner.brand_id] for owner in owners] != selected["store_ownership"]:
+            raise CampaignConflict("CAMPAIGN_ANALYSIS_STORE_OWNERSHIP_CHANGED")
+        rows = [r for r in self.reports.history(configuration.campaign_id)
+            if isinstance(r, IncrementalityReport) and r.report_id == selected["report_id"]
+            and r.report_version == selected["report_version"]]
+        outputs = [r for r in payload.get("reports", []) if isinstance(r, dict)
+            and r.get("campaign_id") == configuration.campaign_id]
+        if (len(rows) != 1 or len(outputs) != 1
+                or content_digest(rows[0].to_dict()) != selected["report_sha256"]
+                or content_digest(outputs[0]) != selected["report_sha256"]
+                or rows[0].treatment_store_ids != configuration.treatment_store_ids
+                or rows[0].campaign_period_start != configuration.period_start
+                or rows[0].campaign_period_end != configuration.period_end
+                or not set((*rows[0].treatment_store_ids, *rows[0].control_store_ids)) <= set(selected["store_ids"])):
+            raise CampaignUnavailable("CAMPAIGN_CACHED_ANALYSIS_ACTUAL_REPORT_REQUIRED")
+        return rows[0]
 
     def bound_job(self, *, principal: Any, campaigns: list[Any], generated_at: Any,
                   idempotency_key: str | None, correlation_id: str, receipts: Any, compute: Any):
@@ -666,6 +750,7 @@ class AdLiftCampaignBudgetAuthority:
                 correlation_id=correlation_id, build_receipt=lambda _job_id: payload)
             self.authorize_bound_job(principal, saved, action=Action.CREATE,
                 campaigns=campaigns, generated_at=generated_at, correlation_id=correlation_id)
+            self._bind_outcome_job(tenant, saved)
             return saved, created
 
     def run_bound_analysis(self, *, principal: Any, campaigns: list[Any],
@@ -777,6 +862,17 @@ class AdLiftCampaignBudgetAuthority:
                 if len(matches) != 1:
                     raise CampaignUnavailable("CAMPAIGN_ANALYSIS_ACTUAL_REPORT_REQUIRED")
                 report = matches[0]
+                repo = self._repo(tenant)
+                native = repo.native_round(campaign_id, configuration.revision)
+                if native is not None:
+                    # Never replace the report that authorized this native round
+                    # with post-execution actuals. Receipt binding follows in the
+                    # same bound_job transaction, after receipt finalization.
+                    self._verified_readiness(tenant, campaign_id, configuration.revision)
+                    self._round_executions(native[0], generated_at=report.generated_at)
+                    if native[0].outcome is not None:
+                        raise CampaignConflict("CAMPAIGN_OUTCOME_ALREADY_BOUND")
+                    continue
                 value = CampaignReadiness(tenant_id=tenant, campaign_id=campaign_id,
                     configuration_revision=configuration.revision,
                     configuration_sha256=content_digest(configuration.to_dict()),

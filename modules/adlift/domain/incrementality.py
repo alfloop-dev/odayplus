@@ -398,6 +398,8 @@ class IncrementalityReport:
     estimator_metadata: dict[str, Any] = field(default_factory=dict)
     report_version: int = 1
     store_results: tuple[StoreIncrementalityResult, ...] = ()
+    campaign_period_start: date | None = None
+    campaign_period_end: date | None = None
 
     def with_version(self, *, report_version: int, report_id: str) -> IncrementalityReport:
         return IncrementalityReport(
@@ -468,6 +470,8 @@ class IncrementalityReport:
             "generated_at": self.generated_at.isoformat(),
             "source_snapshot_ids": list(self.source_snapshot_ids),
             "store_results": [result.to_dict() for result in self.store_results],
+            "campaign_period_start": self.campaign_period_start.isoformat() if self.campaign_period_start else None,
+            "campaign_period_end": self.campaign_period_end.isoformat() if self.campaign_period_end else None,
             "report_card": self.to_report_card(),
         }
 
@@ -795,6 +799,8 @@ def run_incrementality(
         feature_version=ADLIFT_FEATURE_VERSION,
         policy_version=ADLIFT_EVIDENCE_POLICY_VERSION,
         generated_at=generated,
+        campaign_period_start=campaign.campaign_period_start,
+        campaign_period_end=campaign.campaign_period_end,
         source_snapshot_ids=source_snapshot_ids,
         store_results=tuple(
             _store_incrementality_result(campaign, store_id=store_id, by_store=by_store,

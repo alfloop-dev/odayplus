@@ -71,6 +71,9 @@ class NativeCampaignRound:
     # Each identity is created by the existing native workflow, never a body
     # APPROVED flag or caller-supplied list of supposed approval records.
     cases: tuple[tuple[str, str], ...] = ()
+    # Only a completed canonical job computed after every native execution may
+    # bind an outcome. Readiness remains immutable approval evidence.
+    outcome: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

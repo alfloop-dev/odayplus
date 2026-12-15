@@ -19,7 +19,7 @@ from collections.abc import Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from math import isfinite
 from typing import Any, Protocol
 from uuid import uuid4
@@ -1143,7 +1143,31 @@ class InterventionWorkflow:
             raise InterventionError("AdLift store-level results do not match the original controls")
         return result
 
-    def collect_adlift_outcome(
+    def collect_adlift_outcome(self, intervention_id: str, *, report: Any, actor: str, **kwargs: Any) -> Intervention:
+        """Direct collection and service writeback share the canonical boundary."""
+        authority = self.campaign_budget_authority
+        if authority is None:
+            if "campaign_budget_binding" in self._require(intervention_id).action_spec:
+                raise InterventionError("canonical campaign authority required for bound case")
+            return self._collect_adlift_outcome(intervention_id, report=report, actor=actor, **kwargs)
+        from modules.adlift.domain.campaign import (
+            CampaignConflict,
+            CampaignForbidden,
+            CampaignNotFound,
+            CampaignUnavailable,
+        )
+        try:
+            with authority.outcome_write_context(self, intervention_id, tenant_id=kwargs.get("tenant_id")):
+                actual, version = authority.report_for_intervention(self._require(intervention_id),
+                    tenant_id=kwargs.get("tenant_id"), report=report)
+                if kwargs.get("dataset_version") and kwargs["dataset_version"] != version:
+                    raise InterventionError("version drift detected: dataset_version differs from campaign")
+                kwargs["dataset_version"] = version
+                return self._collect_adlift_outcome(intervention_id, report=actual, actor=actor, **kwargs)
+        except (CampaignConflict, CampaignForbidden, CampaignNotFound, CampaignUnavailable) as exc:
+            raise InterventionError(str(exc)) from exc
+
+    def _collect_adlift_outcome(
         self,
         intervention_id: str,
         *,
@@ -1288,6 +1312,13 @@ class InterventionWorkflow:
             calculation_version=calc_version,
             report_id=str(report.report_id),
             report_version=int(report.report_version),
+            source_outcome_window=(
+                (datetime.combine(report.campaign_period_start, time.min, tzinfo=UTC),
+                 datetime.combine(report.campaign_period_end + timedelta(days=1), time.min, tzinfo=UTC))
+                if self.campaign_budget_authority is not None
+                    and report.campaign_period_start is not None and report.campaign_period_end is not None
+                else None
+            ),
             evidence_assessable=store_result.evidence_assessable and bool(getattr(report, "evidence_assessable", True)),
             insufficiency_reason=insufficiency_code,
             expected_policy_version=expected_policy_version,

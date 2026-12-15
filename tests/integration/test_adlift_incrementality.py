@@ -1038,6 +1038,8 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
         service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
         repo = c.bundle.adlift_campaign_repository.for_tenant(TENANT)
         ready, version = repo.readiness(campaign["campaign_id"], campaign["revision"])
+        assert analyze(c, campaign, key="executed-analysis").status_code == 202
+        outcome_report = c.bundle.adlift_repository.history(campaign["campaign_id"])[-1]
         selected_report = None
         tenant = TENANT
         if fault == "collected_new_readiness":
@@ -1045,7 +1047,11 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
                 actor="outcome-worker", tenant_id=TENANT, now=executed_at + timedelta(days=5))
             assert not initial.observation_mature and not initial.outcome_qualified
         if fault in {"new_readiness", "collected_new_readiness"}:
-            assert analyze(c, campaign, key="later-analysis").status_code == 202
+            # The public outcome path no longer replaces approval readiness.
+            # Exercise corrupted persisted approval evidence explicitly instead.
+            changed = c.bundle.adlift_repository.save_report(ready.report)
+            repo.save_readiness(replace(ready, report=changed,
+                report_sha256=content_digest(changed.to_dict())), expected=version)
         elif fault == "dataset_drift":
             repo.save_readiness(replace(ready, declared_data_version="unbound-data-version"), expected=version)
         elif fault == "source_drift":
@@ -1082,7 +1088,7 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
             assert workflow.get(native) == frozen
             assert c.bundle.audit_log.list_events() == events
             readback = workflow.get_action_outcome_readback(native, tenant_id=TENANT)
-            assert readback.outcome.report_id == ready.report.report_id
+            assert readback.outcome.report_id == outcome_report.report_id
             assert readback.outcome.dataset_version == ready.declared_data_version
             assert readback.label.audit_event_id == readback.effect.audit_event_id == first.audit_event_id
             return
@@ -1093,9 +1099,9 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
             # Global latest is foreign; the case's original canonical report is used.
             assert sweep.evaluated_ids == (native,)
             assert sweep.qualified_ids == (native,)
-            assert workflow.get(native).outcome.report_id == ready.report.report_id
-            assert workflow.get(native).outcome.report_version == ready.report.report_version
-            assert workflow.get(native).outcome.source_snapshot_ids == ready.report.store_results[0].source_snapshot_ids
+            assert workflow.get(native).outcome.report_id == outcome_report.report_id
+            assert workflow.get(native).outcome.report_version == outcome_report.report_version
+            assert workflow.get(native).outcome.source_snapshot_ids == outcome_report.store_results[0].source_snapshot_ids
         else:
             assert sweep.evaluated_ids == ()
             assert sweep.skipped_ids == (native,)
@@ -1111,8 +1117,8 @@ def test_canonical_adlift_multi_store_actuals_are_read_from_each_original_pair(
 ):
     """Authenticated API -> model/SQL report -> unequal, attributable store results.
 
-    This covers store attribution only; readiness is still NOT independent
-    post-execution evidence, which is a separate outstanding integration gap.
+    Readiness and executed actuals have distinct report/job identities, and the
+    actual completed job is bound to both original native cases.
     """
     from dataclasses import replace
 
@@ -1158,9 +1164,15 @@ def test_canonical_adlift_multi_store_actuals_are_read_from_each_original_pair(
             executed = lifecycle(c, native, "execute", actor="executor",
                 extra={"executed_at": datetime(2026, 5, 11, tzinfo=UTC).isoformat()})
             assert executed.status_code == 200, executed.text
+        outcome_job = analyze(c, campaign, key="executed-multi-store",
+            changes={"observations": [m.to_dict() for m in metrics]})
+        assert outcome_job.status_code == 202, outcome_job.text
+        readiness_report = report
+        report = c.bundle.adlift_repository.history(campaign["campaign_id"])[-1]
+        assert report.report_id != readiness_report.report_id
         reader = SqliteEngine(path)
         try:
-            assert DurableAdLiftRepository(SqliteDocumentStore(reader)).history(campaign["campaign_id"]) == [report]
+            assert DurableAdLiftRepository(SqliteDocumentStore(reader)).history(campaign["campaign_id"]) == [readiness_report, report]
         finally:
             reader.close()
         workflow = InterventionWorkflow(repository=c.bundle.intervention_repository,
@@ -1285,7 +1297,11 @@ def test_adlift_pooled_pretrend_pass_does_not_upgrade_opposing_store_trends():
 def test_executed_native_round_consumes_post_execution_job_not_readiness(tmp_path, monkeypatch):
     from modules.intervention.application.workflow import InterventionWorkflow
     from tests.integration.test_adlift_campaign_budget_authority import (
-        TENANT, analyze, case, initialize_authority, lifecycle,
+        TENANT,
+        analyze,
+        case,
+        initialize_authority,
+        lifecycle,
     )
 
     with case(tmp_path / "post-execution.sqlite3", monkeypatch) as c:
@@ -1311,6 +1327,10 @@ def test_executed_native_round_consumes_post_execution_job_not_readiness(tmp_pat
         resolved, version = c.authority.report_for_intervention(workflow.get(native), tenant_id=TENANT)
         assert resolved == actual
         assert version == readiness.declared_data_version
+        from tests.integration.test_adlift_campaign_budget_authority import _headers
+        displayed = c.client.get("/adlift/reports/" + campaign["campaign_id"], headers=_headers("marketer"))
+        assert displayed.status_code == 200, displayed.text
+        assert displayed.json()["report_id"] == actual.report_id
         assert repo.readiness(campaign["campaign_id"], campaign["revision"])[0] == readiness
         service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
         result = service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
@@ -1319,8 +1339,46 @@ def test_executed_native_round_consumes_post_execution_job_not_readiness(tmp_pat
         readback = workflow.get_action_outcome_readback(native, tenant_id=TENANT)
         assert readback.outcome.report_id == actual.report_id
         assert readback.outcome.incremental_revenue == actual.store_results[0].incremental_revenue
+        assert readback.outcome.source_outcome_window == (
+            datetime(2026, 5, 11, tzinfo=UTC), datetime(2026, 5, 21, tzinfo=UTC))
         assert service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
             actor="outcome-worker", tenant_id=TENANT, now=GENERATED_AT).replayed
+
+
+@pytest.mark.parametrize("phase", ["not_executed", "pre_execution_timestamp"])
+def test_native_round_does_not_reclassify_pre_execution_analysis_as_outcome(tmp_path, monkeypatch, phase):
+    import json
+
+    from tests.integration.test_adlift_campaign_budget_authority import (
+        TENANT,
+        _headers,
+        analyze,
+        case,
+        initialize_authority,
+        lifecycle,
+    )
+
+    with case(tmp_path / (phase + ".sqlite3"), monkeypatch) as c:
+        campaign, native = initialize_authority(c)
+        initial = analyze(c, campaign)  # Read-only replay of original readiness.
+        assert initial.status_code == 202
+        body = json.loads(initial.request.content)
+        if phase == "pre_execution_timestamp":
+            assert lifecycle(c, native, "execute", actor="executor", extra={
+                "executed_at": datetime(2026, 5, 11, tzinfo=UTC).isoformat(),
+            }).status_code == 200
+            body["generated_at"] = datetime(2026, 5, 10, tzinfo=UTC).isoformat()
+        repo = c.bundle.adlift_campaign_repository.for_tenant(TENANT)
+        before_round = repo.native_round(campaign["campaign_id"], campaign["revision"])
+        before_ready = repo.readiness(campaign["campaign_id"], campaign["revision"])
+        before_reports = c.bundle.adlift_repository.history(campaign["campaign_id"])
+        rejected = c.client.post("/adlift/incrementality-jobs", json=body,
+            headers={**_headers("marketer"), "Idempotency-Key": "invalid-outcome"})
+        assert rejected.status_code == 409, rejected.text
+        assert repo.native_round(campaign["campaign_id"], campaign["revision"]) == before_round
+        assert repo.readiness(campaign["campaign_id"], campaign["revision"]) == before_ready
+        assert c.bundle.adlift_repository.history(campaign["campaign_id"]) == before_reports
+        assert c.bundle.intervention_repository.get(native).outcome is None
 
 
 @pytest.fixture
@@ -1331,6 +1389,7 @@ def canonical_adlift_writeback(tmp_path, monkeypatch):
     from modules.intervention.application.workflow import InterventionWorkflow
     from tests.integration.test_adlift_campaign_budget_authority import (
         TENANT,
+        analyze,
         case,
         initialize_authority,
         lifecycle,
@@ -1342,12 +1401,76 @@ def canonical_adlift_writeback(tmp_path, monkeypatch):
         response = lifecycle(c, native, "execute", actor="executor",
             extra={"executed_at": datetime(2026, 5, 11, tzinfo=UTC).isoformat()})
         assert response.status_code == 200, response.text
+        assert analyze(c, campaign, key="executed-actuals").status_code == 202
         workflow = InterventionWorkflow(repository=c.bundle.intervention_repository,
             audit_log=c.bundle.audit_log, label_hooks=[c.bundle.intervention_label_registry],
             campaign_budget_authority=c.authority)
         service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
         yield SimpleNamespace(c=c, campaign=campaign, native=native, tenant=TENANT,
             path=path, workflow=workflow, service=service)
+
+
+@pytest.mark.parametrize("entry", ["writeback", "collection", "sweep"])
+@pytest.mark.parametrize("fault", ["readiness_report", "missing_receipt", "foreign_receipt",
+    "incomplete_receipt", "changed_receipt", "changed_report", "changed_store_result"])
+def test_native_outcome_requires_unchanged_post_execution_report_and_completed_receipt(
+    canonical_adlift_writeback, entry, fault,
+):
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from modules.intervention.domain.lifecycle import InterventionError
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from shared.jobs.queue import JobStatus
+
+    f = canonical_adlift_writeback
+    bundle = f.c.bundle
+    repo = bundle.adlift_campaign_repository.for_tenant(f.tenant)
+    native, _ = repo.native_round(f.campaign["campaign_id"], f.campaign["revision"])
+    ready, _ = repo.readiness(f.campaign["campaign_id"], f.campaign["revision"])
+    report = bundle.adlift_repository.history(f.campaign["campaign_id"])[-1]
+    job = bundle.job_queue.get(native.outcome["job_id"])
+    if fault == "missing_receipt":
+        bundle.engine.execute("DELETE FROM durable_jobs WHERE job_id = ?", (job.job_id,))
+    elif fault in {"foreign_receipt", "incomplete_receipt", "changed_receipt"}:
+        payload = deepcopy(job.payload)
+        if fault == "foreign_receipt":
+            payload["tenant_id"] = "foreign-tenant"
+        elif fault == "incomplete_receipt":
+            payload["receipt"] = None
+        else:
+            payload["receipt"]["reports"][0]["incremental_revenue"] += 1
+        bundle.job_queue.update_status(job.job_id, JobStatus.SUCCEEDED, payload=payload,
+            expected_version=job.version, fence_token=job.fence_token)
+    elif fault in {"changed_report", "changed_store_result"}:
+        changed = (replace(report, incremental_revenue=report.incremental_revenue + 1)
+            if fault == "changed_report" else replace(report, store_results=(
+                replace(report.store_results[0], store_id="foreign-store"),)))
+        bundle.adlift_repository._store.put(bundle.adlift_repository._C, report.report_id,
+            changed, group_key=report.campaign_id)
+    if fault == "readiness_report":
+        if entry == "sweep":
+            # No executed receipt binding: the sweep must not consume readiness.
+            repo.save_native_round(replace(native, version=native.version + 1, outcome=None),
+                expected=native.version)
+        report = ready.report
+    tables = ("durable_documents", "interventions", "durable_audit_events", "durable_jobs",
+        "durable_sequences", "durable_outbox_events")
+    before = {table: [tuple(r) for r in bundle.engine.query("SELECT * FROM " + table)] for table in tables}
+    if entry == "sweep":
+        result = run_observation_sweep(f.workflow, job_id="reject-invalid-outcome", now=GENERATED_AT,
+            tenant_id=f.tenant, auto_evaluate=True, adlift_repository=bundle.adlift_repository)
+        assert result.skipped_ids == (f.native,)
+        assert result.collected_ids == result.evaluated_ids == ()
+    else:
+        with pytest.raises(InterventionError, match="CAMPAIGN_"):
+            if entry == "collection":
+                f.workflow.collect_adlift_outcome(f.native, report=report, actor="outcome-worker", tenant_id=f.tenant)
+            else:
+                f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
+                    report=report, actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+    assert {table: [tuple(r) for r in bundle.engine.query("SELECT * FROM " + table)] for table in tables} == before
+    assert bundle.intervention_label_registry.get(f.native) is None
 
 
 @pytest.mark.parametrize("entry", ["writeback", "sweep", "completed_replay"])
@@ -1566,7 +1689,7 @@ def test_canonical_adlift_source_lock_survives_concurrent_real_engine_writer(
             if second_entry == "writeback":
                 assert concurrent.replayed and concurrent.audit_event_id == result.audit_event_id
             else:
-                assert concurrent.status_code == 202, concurrent.text
+                assert concurrent.status_code == 409, concurrent.text  # Frozen outcome cannot be replaced.
             readback = right_workflow.get_action_outcome_readback(f.native, tenant_id=f.tenant)
             assert readback.label.audit_event_id == readback.effect.audit_event_id == result.audit_event_id
             events = [e for e in readback.audit_events if e.action == "evaluate_effect"]
@@ -1621,7 +1744,6 @@ def test_canonical_adlift_writeback_revalidates_source_after_waiting_for_analysi
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from modules.intervention.domain.lifecycle import InterventionError
     from tests.integration.test_adlift_campaign_budget_authority import analyze, case
 
     f = canonical_adlift_writeback
@@ -1655,13 +1777,12 @@ def test_canonical_adlift_writeback_revalidates_source_after_waiting_for_analysi
                 assert not writeback.done()
             finally:
                 release.set()
-            assert analysis.result(timeout=15).status_code == 202
-            with pytest.raises(InterventionError, match="CAMPAIGN_NATIVE_CASE_ANALYSIS_CHANGED"):
-                writeback.result(timeout=15)
-        assert f.workflow.get(f.native) == before
-        assert f.c.bundle.intervention_label_registry.get(f.native) is None
-        assert not [e for e in f.c.bundle.audit_log.list_events()
-            if e.resource == f"intervention/{f.native}" and e.action in {"collect_outcome", "evaluate_effect"}]
+            assert analysis.result(timeout=15).status_code == 409
+            assert writeback.result(timeout=15).outcome_qualified
+        assert f.workflow.get(f.native).execution == before.execution
+        assert f.c.bundle.intervention_label_registry.get(f.native) is not None
+        assert len([e for e in f.c.bundle.audit_log.list_events()
+            if e.resource == f"intervention/{f.native}" and e.action == "evaluate_effect"]) == 1
 
 
 @pytest.mark.parametrize("fault", [
