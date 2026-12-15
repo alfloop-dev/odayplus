@@ -1226,16 +1226,16 @@ class BusinessWeb:
             # Follows NetworkListingService.decide_intake as mask_intake serves
             # it; test_intake_double_follows_the_native_decision compares both.
             before_after: dict[str, Any] = {"stage": {"before": self.intake["stage"]}}
+            from modules.external_data.application.assisted_intake import effective_fields
+
+            facts = effective_fields(self.intake["parsedFields"])
             if "intake" not in self.non_durable:
                 self.intake["version"] += 1
                 self.intake["stage"] = {"quarantine": "QUARANTINED", "reject": "FAILED"}.get(action, "READY")
                 snapshot_id = self.intake.get("snapshotId")
-                from modules.external_data.application.assisted_intake import effective_fields
-
-                facts = effective_fields(self.intake["parsedFields"])
                 # The listing repository stores numbers, whatever the form supplied.
                 facts.update({key: float(facts[key]) for key in ("rent", "areaPing")
-                              if action in {"create", "revise"}})
+                              if action in {"create", "revise"} and key in facts})
                 match = self.intake.get("matchResult")
                 retarget = {"confidence": None, "agreeingSignals": [], "contradictingSignals": []}
                 if action == "create":
@@ -1248,7 +1248,7 @@ class BusinessWeb:
                         "sourceListingId": facts.get("providerListingId") or "",
                         "heatZoneId": self.intake["heatZoneId"], "address": facts["address"],
                         "rentPerMonth": facts["rent"], "areaPing": facts["areaPing"],
-                        "floor": facts["floor"],
+                        "floor": facts.get("floor") or "",
                     })
                     match = {**(match or {}), **retarget, "targetListingId": target_id,
                              "outcome": "NEW", "outcomeLabel": "新物件",
@@ -1264,8 +1264,10 @@ class BusinessWeb:
                         target["sourceEvidence"].append(snapshot_id)
                     target["status"] = "watching"
                     if action == "revise":
-                        target.update(rentPerMonth=facts["rent"], areaPing=facts["areaPing"],
-                                      floor=facts["floor"])
+                        # A fact the intake does not have leaves the target's own.
+                        target.update(rentPerMonth=facts.get("rent", target["rentPerMonth"]),
+                                      areaPing=facts.get("areaPing", target["areaPing"]),
+                                      floor=facts.get("floor", target["floor"]))
                         before_after.update({
                             change: {"before": prior[name], "after": target[name]}
                             for change, name in (("target_rent", "rentPerMonth"),
@@ -1717,6 +1719,7 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
             "job_id": "ALJ-77",
             "status": "succeeded",
             "readback": {"job_id": "ALJ-77"},
+            "post_mode": "asynchronous",
             "result_readback": {"report_id": "ALR-77", "campaign_id": "CMP-3001"},
             "job_report_count": 1,
             "job_report_campaign_ids": ["CMP-3001"],

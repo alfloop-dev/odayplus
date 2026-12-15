@@ -295,8 +295,11 @@ INTAKE_FACT_FIELDS: Mapping[str, str] = {
 #: All that ``decide_intake`` may change on the intake itself; the submission
 #: (parsed and corrected fields, address, source, custody) stays as it was read.
 INTAKE_DECISION_FIELDS = frozenset({"stage", "matchResult", "auditEvents", "version", "updatedAt"})
-#: Listing fields the run compares but the receipt never keeps.
-INTAKE_LISTING_SOURCE_FIELDS = ("address", "sourceUrl", "sourceListingId", "heatZoneId")
+#: Listing fields the run compares but the receipt never keeps. The flag says
+#: that ``mask_listing`` withheld the URL, as ``mask_intake`` does on the intake.
+INTAKE_LISTING_SOURCE_FIELDS = (
+    "address", "sourceUrl", "sourceUrl_masked", "sourceListingId", "heatZoneId",
+)
 #: ``ASSISTED_ENTRY_REQUIRED_FIELDS`` of assisted_intake.py, needed by ``create``.
 INTAKE_REQUIRED_FIELDS = ("address", "rent", "areaPing")
 AUDIT_EVENTS_PATH = "/api/v1/audit/events"
@@ -320,6 +323,13 @@ ADLIFT_MODEL_VERSION = "adlift-statsmodels-matched-did-v2"
 ADLIFT_FEATURE_VERSION = "matched-control-view-v1"
 ADLIFT_PRODUCTION_EXECUTION_MODE = "production_oss"
 ADLIFT_PRODUCTION_LIBRARY = "statsmodels"
+#: How the AdLift POST answered, always kept beside the job. Only a synchronous
+#: reply carries its report, and then all of this evidence is required.
+ADLIFT_POST_SYNCHRONOUS = "synchronous"
+ADLIFT_POST_ASYNCHRONOUS = "asynchronous"
+ADLIFT_POST_REPORT_FIELDS = (
+    "post_report_count", "post_report_campaign_ids", "post_report_provenance",
+)
 STORE_OPS_ISSUE_SEVERITIES = frozenset({"low", "medium", "high", "critical"})
 STORE_OPS_ENVELOPE_FIELDS = frozenset(
     {"issueId", "issueTitle", "storeId", "storeName", "actorRoleId", "actorName"}
@@ -1555,6 +1565,12 @@ def _same_json(left: Any, right: Any) -> bool:
     )
 
 
+def _blank_to_none(value: Any) -> Any:
+    """``""`` and ``null`` are both an absent fact; ``false``, 0 and ``[]`` are none."""
+
+    return None if value == "" else value
+
+
 def _nonempty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -2016,14 +2032,14 @@ def _operations_workflow_record_valid(
         return False, None, None
     if not isinstance(after_rows, list) or len(after_rows) != len(prior) + 1:
         return False, None, None
-    if after_rows[:-1] != prior:
+    if not _same_json(after_rows[:-1], prior):
         return False, None, None
-    if written_rows is not _MISSING and written_rows != after_rows:
+    if written_rows is not _MISSING and not _same_json(written_rows, after_rows):
         return False, None, None
     if before_other is None:
         if after_other not in (None, []):
             return False, None, None
-    elif not isinstance(before_other, list) or after_other != before_other:
+    elif not isinstance(before_other, list) or not _same_json(after_other, before_other):
         return False, None, None
     rec = after_rows[-1]
     if not isinstance(rec, dict):
@@ -2642,7 +2658,7 @@ def priceops_written_result(action: Any, reply: Mapping[str, Any]) -> Any:
 
 def _finite_numbers(row: Mapping[str, Any], *names: str) -> bool:
     return all(
-        type(row.get(name)) in {int, float} and math.isfinite(row[name]) for name in names
+        type(row.get(name)) in {int, float} and -math.inf < row[name] < math.inf for name in names
     )
 
 
@@ -3012,29 +3028,62 @@ def _measure_equal(left: Any, right: Any) -> bool:
         return False
 
 
-def intake_effective_fields(parsed_fields: Any) -> dict[str, Any]:
-    """Mirror of the owner's ``effective_fields``: a correction wins.
+def _optional_fact(value: Any) -> bool:
+    """A listing fact as served: text, a finite number, or absent."""
 
-    A field the intake never had is left out. The anti-drift suite binds the two.
+    return value is None or isinstance(value, str) or _finite_numbers({"fact": value}, "fact")
+
+
+def intake_malformed_fields(intake: Mapping[str, Any]) -> list[str]:
+    """Submission fields (names only) that are not shaped as the owner keeps them.
+
+    Every decision reads the whole field table, so one cell that is no object
+    stops any action; it is not a field the intake does not have.
+    """
+
+    cells = intake.get("parsedFields")
+    malformed = {
+        name
+        for name in ("originalUrl", "heatZoneId", "snapshotId")
+        if intake.get(name) is not None and not isinstance(intake[name], str)
+    }
+    if intake.get("originalUrl_masked") not in (None, False, True) or (
+        intake.get("originalUrl_masked") and intake.get("originalUrl") is not None
+    ):
+        malformed.add("originalUrl")
+    if not isinstance(cells, dict):
+        malformed.add("parsedFields")
+    else:
+        malformed |= {f"parsedFields.{name}" for name in cells if not isinstance(cells[name], dict)}
+    return sorted(malformed)
+
+
+def intake_effective_fields(parsed_fields: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """The owner's ``effective_fields``: a correction wins over the parsed value.
+
+    Pinned, not imported: a release gate must not run the code it judges. The
+    anti-drift suite binds the two. Like the owner's it takes well-formed cells
+    only, see ``intake_malformed_fields``.
     """
 
     return {
         name: cell.get("normalizedValue")
         if cell.get("correctedValue") in (None, "")
         else cell["correctedValue"]
-        for name, cell in _as_dict(parsed_fields).items()
-        if isinstance(cell, dict)
+        for name, cell in parsed_fields.items()
     }
 
 
-def intake_effective_facts(parsed_fields: Any) -> dict[str, Any]:
+def intake_effective_facts(parsed_fields: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     """The effective fields a decision copies into its listing, by listing name."""
 
     values = intake_effective_fields(parsed_fields)
     return {name: values[key] for name, key in INTAKE_FACT_FIELDS.items() if key in values}
 
 
-def intake_unusable_fields(action: Any, parsed_fields: Any) -> list[str]:
+def intake_unusable_fields(
+    action: Any, parsed_fields: Mapping[str, Mapping[str, Any]]
+) -> list[str]:
     """Submitted fields ``decide_intake`` would copy that it, or this run, cannot use.
 
     ``create`` needs the owner's required fields; ``revise`` takes the ones the
@@ -3044,12 +3093,20 @@ def intake_unusable_fields(action: Any, parsed_fields: Any) -> list[str]:
 
     if action not in ("create", "revise"):
         return []
-    cells = _as_dict(parsed_fields)
-    values = intake_effective_fields(cells)
+    values = intake_effective_fields(parsed_fields)
     copied = [*INTAKE_FACT_FIELDS.values()]
     if action == "create":
         copied += ["address", "providerListingId"]
-    unusable = {name for name in copied if _as_dict(cells.get(name)).get("masked") is True}
+    unusable = {
+        name
+        for name in copied
+        if name in parsed_fields
+        and (
+            parsed_fields[name].get("masked") not in (None, False)
+            # What the owner leaves out when absent must be text, or a number.
+            or (name not in INTAKE_REQUIRED_FIELDS and not _optional_fact(values[name]))
+        )
+    }
     for name in INTAKE_REQUIRED_FIELDS:
         value = values.get(name)
         if name == "address":
@@ -3089,13 +3146,23 @@ def intake_listing_source(
 
     if action != "create":
         return {key: _as_dict(prior_listing).get(key) for key in INTAKE_LISTING_SOURCE_FIELDS}
-    values = intake_effective_fields(intake.get("parsedFields"))
+    values = intake_effective_fields(intake["parsedFields"])
     return {
         "address": values.get("address"),
         "sourceUrl": intake.get("originalUrl"),
-        "sourceListingId": values.get("providerListingId"),
+        "sourceUrl_masked": intake.get("originalUrl_masked"),
+        "sourceListingId": values.get("providerListingId") or "",
         "heatZoneId": intake.get("heatZoneId"),
     }
+
+
+def intake_listing_source_kept(listing: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
+    """Whether a served listing is where, and from where, ``source`` says."""
+
+    return all(
+        _same_json(_blank_to_none(listing.get(key)), _blank_to_none(value))
+        for key, value in source.items()
+    )
 
 
 def intake_target_listing_valid(
@@ -3118,6 +3185,7 @@ def intake_target_listing_valid(
     ``sourceEvidence`` and put it on watch; there is no other marker.
     """
 
+    snapshot_id = _blank_to_none(snapshot_id)
     if (
         not isinstance(after_listing, dict)
         or set(after_listing) != set(INTAKE_TARGET_FIELDS)
@@ -3128,6 +3196,11 @@ def intake_target_listing_valid(
         or _canonical_uuid(after_listing.get("tenantId")) != _canonical_uuid(tenant_id)
         or (snapshot_id is not None and not _nonempty_str(snapshot_id))
         or not isinstance(intake_facts, dict)
+        or not all(
+            _optional_fact(facts.get(name))
+            for facts in (after_listing, intake_facts)
+            for name in INTAKE_FACT_FIELDS
+        )
     ):
         return False
     evidence = after_listing.get("sourceEvidence")
@@ -3137,7 +3210,7 @@ def intake_target_listing_valid(
             and _nonempty_str(source_id)
             and after_listing.get("sourceId") == source_id
             and evidence == ([snapshot_id] if snapshot_id else [])
-            and (after_listing.get("snapshotId") or None) == snapshot_id
+            and _blank_to_none(after_listing.get("snapshotId")) == snapshot_id
             and after_listing.get("status") == "new"
             and _finite_numbers(after_listing, "rentPerMonth", "areaPing")
             and all(
@@ -3145,7 +3218,11 @@ def intake_target_listing_valid(
                 and _measure_equal(after_listing[name], intake_facts.get(name))
                 for name in ("rentPerMonth", "areaPing")
             )
-            and _measure_equal(after_listing["floor"] or "", intake_facts.get("floor") or "")
+            and _measure_equal(
+                "" if after_listing["floor"] is None else after_listing["floor"],
+                # The owner writes ``floor or ""``.
+                intake_facts.get("floor") or "",
+            )
         )
     if action not in {"revise", "duplicate"} or not isinstance(before_listing, dict):
         return False
@@ -4386,9 +4463,8 @@ class JourneyRunner:
         self.after_payload: dict[str, Any] = {}
         self.write_responses: dict[str, dict[str, Any]] = {}
         self.before_listings: dict[str, dict[str, Any]] = {}
-        self._adlift_post_report_provenance: dict[str, Any] | None = None
-        self._adlift_post_report_count: int | None = None
-        self._adlift_post_report_campaign_ids: list[Any] | None = None
+        #: ADLIFT_POST_REPORT_FIELDS, once the POST itself answered with the report.
+        self._adlift_post_report: dict[str, Any] | None = None
 
     # -- plumbing ---------------------------------------------------------
 
@@ -4669,15 +4745,15 @@ class JourneyRunner:
                 "scope-authorization",
             ):
                 return None
-            unusable = intake_unusable_fields(
-                _as_dict(self.scope.writes.get("decide")).get("action"), payload.get("parsedFields")
+            unusable = intake_malformed_fields(payload) or intake_unusable_fields(
+                _as_dict(self.scope.writes.get("decide")).get("action"), payload["parsedFields"]
             )
             if not self.result.check(
                 not unusable,
                 "read:decision_fields",
                 "complete"
                 if not unusable
-                else f"fields missing, invalid or masked for this decision: {unusable}",
+                else f"fields missing, malformed, invalid or masked for this decision: {unusable}",
                 "business-data",
             ):
                 return None
@@ -5452,7 +5528,8 @@ class JourneyRunner:
                     "data-binding",
                 ):
                     return False
-                post_status = str(payload.get("status") or "").strip().lower()
+                raw_post_status = payload.get("status")
+                post_status = str(raw_post_status or "").strip().lower()
                 if post_status in {"failed", "cancelled"}:
                     self.result.check(
                         False,
@@ -5461,10 +5538,14 @@ class JourneyRunner:
                         "worker",
                     )
                     return False
-                if post_status == "succeeded" or (
-                    "reports" in payload and payload.get("reports") is not None
+                if (
+                    post_status == "succeeded"
+                    or payload.get("reports") is not None
+                    or not isinstance(raw_post_status, (str, type(None)))
                 ):
                     sync_errors: list[str] = []
+                    if not isinstance(raw_post_status, (str, type(None))):
+                        sync_errors.append(f"status={raw_post_status!r} (expected a string)")
                     if "created" in payload and payload.get("created") is not True:
                         sync_errors.append(f"created={payload.get('created')!r} (expected True)")
                     expected_campaign_id = self.scope.records.get("campaign_id")
@@ -5513,9 +5594,11 @@ class JourneyRunner:
                         "worker",
                     ):
                         return False
-                    self._adlift_post_report_provenance = post_prov
-                    self._adlift_post_report_count = len(raw_post_reports)
-                    self._adlift_post_report_campaign_ids = [expected_campaign_id]
+                    self._adlift_post_report = {
+                        "post_report_count": len(raw_post_reports),
+                        "post_report_campaign_ids": post_campaign_ids,
+                        "post_report_provenance": post_prov,
+                    }
             if self.spec.journey_id == "expansion" and step.name == "solve":
                 solve_markers = [
                     *find_surrogate_values(payload),
@@ -5973,6 +6056,12 @@ class JourneyRunner:
             "status": status or None,
             # What the poll actually served, beside the id the POST returned.
             "readback": self._served_bindings(payload, job.result_bindings),
+            "post_mode": (
+                ADLIFT_POST_ASYNCHRONOUS
+                if self._adlift_post_report is None
+                else ADLIFT_POST_SYNCHRONOUS
+            ),
+            **copy.deepcopy(self._adlift_post_report or {}),
         }
         self.result.job_refs.append(ref)
         if not self.result.check(
@@ -6024,9 +6113,9 @@ class JourneyRunner:
             )
             mismatched.extend(job_prov_errors)
             if (
-                self._adlift_post_report_provenance is not None
+                self._adlift_post_report is not None
                 and job_prov is not None
-                and job_prov != self._adlift_post_report_provenance
+                and not _same_json(job_prov, self._adlift_post_report["post_report_provenance"])
             ):
                 mismatched.append(
                     "job report provenance differs from synchronous POST /adlift/incrementality-jobs report"
@@ -6049,10 +6138,6 @@ class JourneyRunner:
         ref["job_report_campaign_ids"] = job_report_campaign_ids
         if job_prov is not None:
             ref["job_report_provenance"] = job_prov
-        if self._adlift_post_report_provenance is not None:
-            ref["post_report_count"] = self._adlift_post_report_count
-            ref["post_report_campaign_ids"] = list(self._adlift_post_report_campaign_ids or [])
-            ref["post_report_provenance"] = dict(self._adlift_post_report_provenance)
         self.captured["adlift_report_id"] = adlift_report_id
         self.result.captured["adlift_report_id"] = adlift_report_id
         result, _ = self.send(job.result_read, label="job-result")
@@ -6075,8 +6160,8 @@ class JourneyRunner:
             if job_prov is not None and durable_prov != job_prov:
                 mismatched.append("durable report provenance differs from job report provenance")
             if (
-                self._adlift_post_report_provenance is not None
-                and durable_prov != self._adlift_post_report_provenance
+                self._adlift_post_report is not None
+                and not _same_json(durable_prov, self._adlift_post_report["post_report_provenance"])
             ):
                 mismatched.append("durable report provenance differs from synchronous POST report provenance")
         prev_id = (
@@ -6516,7 +6601,7 @@ class JourneyRunner:
             )
             # The whole served row, before it is reduced to the retained fields.
             listing_markers = find_surrogate_values(matches)
-            facts = intake_effective_facts(self.before_payload.get("parsedFields"))
+            facts = intake_effective_facts(self.before_payload["parsedFields"])
             before_listing, after_listing = (
                 {key: copy.deepcopy(row.get(key)) for key in INTAKE_TARGET_FIELDS}
                 if isinstance(row, dict)
@@ -6533,12 +6618,7 @@ class JourneyRunner:
                 ok
                 and not snapshot.failed
                 and snapshot.status == 200
-                and all(
-                    # An absent fact is stored as "" or null.
-                    _same_json(row.get(key) or None, value or None)
-                    for row in matches
-                    for key, value in source.items()
-                )
+                and all(intake_listing_source_kept(row, source) for row in matches)
                 and intake_target_listing_valid(
                     action=action,
                     before_listing=before_listing,
@@ -8725,15 +8805,17 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             )
             job_prov = _as_dict(ref.get("job_report_provenance"))
             job_prov_snapshots = _nonempty_string_list(job_prov.get("source_snapshot_ids"))
-            has_post_fields = any(
-                key in ref
-                for key in ("post_report_provenance", "post_report_count", "post_report_campaign_ids")
-            )
-            post_ok = not has_post_fields or (
-                _same_json(ref.get("post_report_count"), 1)
-                and ref.get("post_report_campaign_ids") == [records.get("campaign_id")]
-                and ref.get("post_report_provenance") == job_prov
-            )
+            # The recorded branch decides what is due, never the fields left over.
+            if ref.get("post_mode") == ADLIFT_POST_SYNCHRONOUS:
+                post_ok = (
+                    _same_json(ref.get("post_report_count"), 1)
+                    and ref.get("post_report_campaign_ids") == [records.get("campaign_id")]
+                    and _same_json(ref.get("post_report_provenance"), job_prov)
+                )
+            else:
+                post_ok = ref.get("post_mode") == ADLIFT_POST_ASYNCHRONOUS and not any(
+                    key in ref for key in ADLIFT_POST_REPORT_FIELDS
+                )
             return (
                 _same_json(ref.get("job_report_count"), 1)
                 and ref.get("job_report_campaign_ids") == [records.get("campaign_id")]
@@ -9085,6 +9167,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "readback:transition_outcome",
                 ]
             )
+            if "storeId" in _as_dict(outcomes.get("transition_body")):
+                required_checks.append("read:transition_store_binding")
         if spec.journey_id == "growth":
             required_checks.extend(
                 [
@@ -9098,7 +9182,9 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "readback:price_action_outcome",
                 ]
             )
-            if any("post_report_provenance" in _as_dict(ref) for ref in job_refs):
+            if any(
+                _as_dict(ref).get("post_mode") == ADLIFT_POST_SYNCHRONOUS for ref in job_refs
+            ):
                 required_checks.append("write:adlift_job:sync_result")
             if authorized_actions.get("price_action") == "approve":
                 required_checks.append("write:price_action:approval_record")
@@ -9170,6 +9256,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         missing_checks = sorted((Counter(required_checks) - passed_checks).elements())
         if missing_checks:
             problems.append(f"journey missing required checks: {missing_checks[:5]}")
+        # A check no recorded branch accounts for contradicts that branch.
+        unexpected_checks = sorted((passed_checks - Counter(required_checks)).elements())
+        if unexpected_checks:
+            problems.append(f"journey recorded unexpected checks: {unexpected_checks[:5]}")
     if entry.get("blockers"):
         problems.append("journey recorded blockers")
     if "first_failure" not in entry:
