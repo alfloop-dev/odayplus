@@ -1931,13 +1931,7 @@ class DurableLearningHubRepository:
             )
             if existing_report is not None:
                 return existing_report
-            # Only a store that holds rows has to support listing their keys;
-            # tenant-scoped stores do not.
-            legacy_items = (
-                self._store.list_items(self._BACKTEST_RECEIPTS)
-                if self._store.list_all(self._BACKTEST_RECEIPTS, limit=1)
-                else []
-            )
+            legacy_items = self._store.list_items(self._BACKTEST_RECEIPTS)
             id_rows: dict[str, BacktestReceipt] = {}
             pointer_copies: dict[str, list[tuple[str, BacktestReceipt]]] = {}
             unattributed: list[str] = []
