@@ -11,12 +11,26 @@ durable repositories/recorder against the same on-disk SQLite file.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import importlib.util
+import json
+import sys
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid5
 
 import pytest
 
+from models.model_ready.contracts import MODEL_SPECS, DataBounds
+from models.model_ready.storage import ModelReadyDataError, PostgresModelReadySource
 from modules.learninghub.domain import PointInTimeViolation
 from modules.learninghub.infrastructure import InMemoryLearningHubRepository
+from product_ops.modeling.forecast_training import expand_forecast_horizon_rows
+from product_ops.modeling.install_views import ModelReadyViewInstaller
+from product_ops.modeling.release import prepare_model_rows
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.model_ready import (
@@ -217,3 +231,1223 @@ def test_to_audit_snapshot_row_quality_score_status_mapping() -> None:
     unmeasured_row = manifest_unmeasured.to_audit_snapshot_row()
     assert unmeasured_row["quality_score"] is None
     assert unmeasured_row["quality_score_status"] == "unmeasured"
+
+
+_PG_NAMESPACE = UUID("31b0e14e-31a8-4f41-a217-758d7b64a6c9")
+_READBACK_SCRIPT_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py"
+)
+
+
+@lru_cache(maxsize=1)
+def _load_readback():
+    spec = importlib.util.spec_from_file_location("odp_sim_readback_mat", _READBACK_SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _uuid(label: str) -> UUID:
+    return uuid5(_PG_NAMESPACE, label)
+
+
+def _utc_at(day: date, hour: int = 0, minute: int = 0) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=UTC)
+
+
+class _PsycopgClient:
+    def __init__(self, connection: Any) -> None:
+        self.connection = connection
+
+    @contextmanager
+    def transaction(self):
+        with self.connection.transaction():
+            yield self
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        self.connection.execute(sql.replace("?", "%s"), params)
+
+    def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        cursor = self.connection.execute(sql.replace("?", "%s"), params)
+        names = [col.name for col in cursor.description]
+        return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+
+    def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+
+def _install_forecast_canonical_schema(connection: Any) -> None:
+    connection.execute(
+        """
+        CREATE SCHEMA core;
+        CREATE SCHEMA data_plane;
+
+        CREATE TABLE core.address_locations (
+            address_id UUID PRIMARY KEY,
+            city TEXT,
+            district TEXT,
+            latitude NUMERIC,
+            longitude NUMERIC,
+            geocode_confidence NUMERIC,
+            h3_res_9 TEXT
+        );
+
+        CREATE TABLE core.stores (
+            store_id UUID PRIMARY KEY,
+            tenant_id UUID NOT NULL,
+            store_status TEXT NOT NULL DEFAULT 'open',
+            store_format_code TEXT,
+            opened_on DATE,
+            address_id UUID,
+            source_store_id TEXT,
+            effective_from TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z',
+            effective_to TIMESTAMPTZ NOT NULL DEFAULT '9999-12-31 23:59:59Z',
+            is_current BOOLEAN NOT NULL DEFAULT TRUE,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z'
+        );
+
+        CREATE TABLE core.machines (
+            machine_id UUID PRIMARY KEY,
+            store_id UUID NOT NULL,
+            source_machine_id TEXT,
+            machine_status TEXT NOT NULL DEFAULT 'active',
+            effective_from TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z',
+            effective_to TIMESTAMPTZ NOT NULL DEFAULT '9999-12-31 23:59:59Z',
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01 00:00:00Z'
+        );
+
+        CREATE TABLE core.transactions (
+            transaction_id UUID PRIMARY KEY,
+            store_id UUID NOT NULL,
+            event_time TIMESTAMPTZ NOT NULL,
+            observation_time TIMESTAMPTZ NOT NULL,
+            ingested_at TIMESTAMPTZ NOT NULL,
+            net_amount NUMERIC NOT NULL,
+            currency TEXT NOT NULL,
+            transaction_status TEXT NOT NULL
+        );
+
+        CREATE TABLE data_plane.ingestion_runs (
+            run_id UUID PRIMARY KEY,
+            source_database TEXT NOT NULL DEFAULT 'fongniao_prod',
+            source_kind TEXT NOT NULL,
+            partition_key TEXT NOT NULL,
+            status TEXT NOT NULL,
+            processed_count BIGINT NOT NULL,
+            valid_loaded BIGINT NOT NULL,
+            quarantined_count BIGINT NOT NULL,
+            reconciled BOOLEAN NOT NULL,
+            partition_complete BOOLEAN NOT NULL,
+            resumed_from TEXT,
+            final_cursor TEXT,
+            window_start TIMESTAMPTZ,
+            window_end TIMESTAMPTZ,
+            started_at TIMESTAMPTZ NOT NULL,
+            finished_at TIMESTAMPTZ,
+            reference_snapshot_ids UUID[],
+            reference_snapshot_finished_at TIMESTAMPTZ
+        );
+
+        CREATE TABLE data_plane.canonical_lineage (
+            source_snapshot_id UUID NOT NULL,
+            source_kind TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            run_id UUID NOT NULL,
+            tenant_id UUID NOT NULL,
+            canonical_table TEXT NOT NULL,
+            canonical_id UUID NOT NULL,
+            projected_at TIMESTAMPTZ NOT NULL,
+            source_version BIGINT,
+            reference_store_id UUID,
+            PRIMARY KEY (source_snapshot_id, canonical_table, canonical_id)
+        );
+
+        CREATE TABLE data_plane.tombstones (
+            tenant_id UUID NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            source_version BIGINT NOT NULL,
+            run_id UUID,
+            purged_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
+            first_observed_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity',
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (tenant_id, entity_type, entity_id)
+        );
+
+        CREATE TABLE data_plane.quarantined_records (
+            source_snapshot_id UUID PRIMARY KEY,
+            source_kind TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            run_id UUID NOT NULL,
+            partition_key TEXT NOT NULL,
+            quarantined_at TIMESTAMPTZ NOT NULL,
+            resolved_at TIMESTAMPTZ
+        );
+
+        CREATE TABLE data_plane.transaction_authority (
+            transaction_id UUID PRIMARY KEY,
+            source_kind TEXT NOT NULL,
+            source_snapshot_id UUID NOT NULL
+        );
+
+        CREATE TABLE data_plane.place_geography (
+            source_snapshot_id UUID PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            tenant_id UUID NOT NULL,
+            store_id UUID NOT NULL,
+            city TEXT,
+            district TEXT,
+            latitude NUMERIC,
+            longitude NUMERIC,
+            geocode_confidence NUMERIC,
+            h3_res_9 TEXT,
+            run_id UUID NOT NULL,
+            valid_from TIMESTAMPTZ NOT NULL,
+            observed_at TIMESTAMPTZ NOT NULL
+        );
+        """
+    )
+
+
+def _insert_settled_utc_order_run(
+    connection: Any,
+    day: date,
+    *,
+    name_prefix: str = "orders",
+    partition_complete: bool = True,
+    source_database: str = "fongniao_prod",
+    processed_count: int = 1,
+    valid_loaded: int = 1,
+) -> UUID:
+    run_id = _uuid(f"run:{name_prefix}:{day.isoformat()}")
+    win_start = _utc_at(day, 0)
+    win_end = _utc_at(day + timedelta(days=1), 0)
+    connection.execute(
+        """
+        INSERT INTO data_plane.ingestion_runs (
+            run_id, source_database, source_kind, partition_key, status,
+            processed_count, valid_loaded, quarantined_count,
+            reconciled, partition_complete, window_start, window_end,
+            started_at, finished_at
+        ) VALUES (%s, %s, 'orders', %s, 'SUCCEEDED', %s, %s, 0, TRUE, %s, %s, %s, %s, %s)
+        """,
+        (
+            run_id,
+            source_database,
+            day.isoformat(),
+            processed_count,
+            valid_loaded,
+            partition_complete,
+            win_start,
+            win_end,
+            win_end,
+            win_end + timedelta(minutes=2),
+        ),
+    )
+    return run_id
+
+
+def _insert_store_txn(
+    connection: Any,
+    *,
+    tenant_id: UUID,
+    store_id: UUID,
+    run_id: UUID,
+    day: date,
+    label: str,
+    net_amount: float,
+    status: str = "succeeded",
+    currency: str = "TWD",
+    authority_source_kind: str = "orders",
+) -> UUID:
+    txn_id = _uuid(f"txn:{label}")
+    snapshot_id = _uuid(f"snap:{label}")
+    event_time = _utc_at(day, 10)
+    obs_time = _utc_at(day + timedelta(days=1), 0, 1)
+    connection.execute(
+        """
+        INSERT INTO core.transactions (
+            transaction_id, store_id, event_time, observation_time, ingested_at,
+            net_amount, currency, transaction_status
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (txn_id, store_id, event_time, obs_time, obs_time, net_amount, currency, status),
+    )
+    connection.execute(
+        """
+        INSERT INTO data_plane.transaction_authority (
+            transaction_id, source_kind, source_snapshot_id
+        ) VALUES (%s, %s, %s)
+        """,
+        (txn_id, authority_source_kind, snapshot_id),
+    )
+    connection.execute(
+        """
+        INSERT INTO data_plane.canonical_lineage (
+            source_snapshot_id, source_kind, source_id, run_id, tenant_id,
+            canonical_table, canonical_id, projected_at
+        ) VALUES (%s, 'orders', %s, %s, %s, 'core.transactions', %s, %s)
+        """,
+        (snapshot_id, label, run_id, tenant_id, txn_id, obs_time + timedelta(minutes=1)),
+    )
+    return txn_id
+
+
+def _query_observation_inputs(
+    client: _PsycopgClient,
+    tenant_id: UUID,
+) -> tuple[list[dict[str, Any]], dict[tuple[str, date], dict[str, Any]], set[date], dict[tuple[str, date], dict[str, Any]], dict[tuple[str, date], dict[str, Any]], list[dict[str, Any]]]:
+    store_rows = client.query(
+        "SELECT store_id, source_store_id, store_format_code FROM core.stores "
+        "WHERE tenant_id = ? ORDER BY source_store_id",
+        (tenant_id,),
+    )
+    txn_stat_rows = client.query(
+        _load_readback().FORECAST_DAILY_TXN_STATS_SQL,
+        (tenant_id,),
+    )
+    settled_dates = {
+        row["partition_date"]
+        for row in client.query(
+            "SELECT DISTINCT partition_date FROM model_ready.order_calendar_day_proofs "
+            "WHERE calendar_timezone = 'UTC'"
+        )
+    }
+    store_day_rows = {
+        (str(row["store_id"]), row["business_date"]): row
+        for row in client.query(
+            "SELECT store_id, business_date, daily_net_revenue, transaction_count, "
+            "lineage_complete, source_run_complete, source_scope_settled "
+            "FROM model_ready.forecast_store_days WHERE calendar_timezone = 'UTC' AND tenant_id = ?",
+            (tenant_id,),
+        )
+    }
+    training_list = client.query(
+        "SELECT tenant_id, store_id, date, is_training_eligible, exclusion_reason "
+        "FROM model_ready.forecast_training_view WHERE tenant_id = ? ORDER BY store_id, date",
+        (tenant_id,),
+    )
+    training_map = {(str(row["store_id"]), row["date"]): row for row in training_list}
+    txn_stats = {(str(row["store_id"]), row["utc_date"]): row for row in txn_stat_rows}
+    return store_rows, txn_stats, settled_dates, store_day_rows, training_map, training_list
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_forecast_observation_status_having_contract_never_zero_fills_unknown_days(
+    intake_blank_db,
+) -> None:
+    readback = _load_readback()
+    tenant_id = _uuid("tenant:obs-status")
+    store_id = _uuid("store:obs-status")
+    start_day = date(2026, 3, 1)
+    total_days = 36
+    # Days 0..27: positive revenue (28 days to warm up lag/rolling window)
+    # Day 28: valid_zero_net_revenue (succeeded TWD with net_amount=0.0) -> admitted & usable as prior
+    # Day 29: positive_revenue (eligible because prior 28 days include Day 28's valid 0.0!)
+    # Day 30: failed-only (excluded by HAVING, breaks 28d history)
+    # Day 31: refunded-only (excluded by HAVING)
+    # Day 32: voided-only (excluded by HAVING)
+    # Day 33: unobserved (settled run, 0 transactions, no outage)
+    # Day 34: outage (settled run, 0 transactions, isolated outage scenario event)
+    # Day 35: missing_transmission (no settled UTC day proof, or unsettled partition_complete=False)
+    # Day 36: succeeded USD only (non_twd_only; previously misfiled as failed_or_refunded_only)
+    # Day 37: failed + succeeded USD (other_or_mixed_non_revenue)
+    # Day 38: partial only (other_or_mixed_non_revenue; never a failure/refund)
+    failed_day = start_day + timedelta(days=30)
+    refunded_day = start_day + timedelta(days=31)
+    voided_day = start_day + timedelta(days=32)
+    unobserved_day = start_day + timedelta(days=33)
+    outage_day = start_day + timedelta(days=34)
+    missing_day = start_day + timedelta(days=35)
+    zero_rev_day = start_day + timedelta(days=28)
+    post_zero_day = start_day + timedelta(days=29)
+    usd_day = start_day + timedelta(days=36)
+    mixed_day = start_day + timedelta(days=37)
+    partial_day = start_day + timedelta(days=38)
+
+    outage_event = readback.SimulatedScenarioEvent(
+        scenario_id="SCN-OUTAGE-PG-001",
+        event_id="EVT-OUTAGE-PG-001",
+        event_type="outage",
+        tenant_id=str(tenant_id),
+        store_id=str(store_id),
+        effective_from=_utc_at(outage_day, 0),
+        effective_until=_utc_at(outage_day + timedelta(days=1), 0),
+        injected_at=_utc_at(outage_day, 0),
+        expected_observations={"zero_revenue_reason": "DEVICE_OUTAGE"},
+    )
+
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        connection.execute(
+            """
+            INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on, source_store_id)
+            VALUES (%s, %s, 'laundry', %s, 'OBS-STORE-001')
+            """,
+            (store_id, tenant_id, date(2025, 1, 1)),
+        )
+        runs: dict[date, UUID] = {}
+        for offset in range(total_days - 1):  # leave missing_day without a run
+            day = start_day + timedelta(days=offset)
+            runs[day] = _insert_settled_utc_order_run(connection, day, name_prefix="obs")
+        for day in (usd_day, mixed_day, partial_day):
+            runs[day] = _insert_settled_utc_order_run(connection, day, name_prefix="obs")
+        for label, day, status, currency in (
+            ("obs-usd", usd_day, "succeeded", "USD"),
+            ("obs-mixed-failed", mixed_day, "failed", "TWD"),
+            ("obs-mixed-usd", mixed_day, "succeeded", "USD"),
+            ("obs-partial", partial_day, "partial", "TWD"),
+        ):
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_id,
+                run_id=runs[day],
+                day=day,
+                label=label,
+                net_amount=100.0,
+                status=status,
+                currency=currency,
+            )
+
+        for offset in range(28):
+            day = start_day + timedelta(days=offset)
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_id,
+                run_id=runs[day],
+                day=day,
+                label=f"obs-pos-{offset}",
+                net_amount=120.0 + offset,
+            )
+        _insert_store_txn(
+            connection,
+            tenant_id=tenant_id,
+            store_id=store_id,
+            run_id=runs[zero_rev_day],
+            day=zero_rev_day,
+            label="obs-valid-zero",
+            net_amount=0.0,
+            status="succeeded",
+        )
+        _insert_store_txn(
+            connection,
+            tenant_id=tenant_id,
+            store_id=store_id,
+            run_id=runs[post_zero_day],
+            day=post_zero_day,
+            label="obs-post-zero",
+            net_amount=150.0,
+            status="succeeded",
+        )
+        _insert_store_txn(
+            connection,
+            tenant_id=tenant_id,
+            store_id=store_id,
+            run_id=runs[failed_day],
+            day=failed_day,
+            label="obs-failed",
+            net_amount=100.0,
+            status="failed",
+        )
+        _insert_store_txn(
+            connection,
+            tenant_id=tenant_id,
+            store_id=store_id,
+            run_id=runs[refunded_day],
+            day=refunded_day,
+            label="obs-refunded",
+            net_amount=100.0,
+            status="refunded",
+        )
+        _insert_store_txn(
+            connection,
+            tenant_id=tenant_id,
+            store_id=store_id,
+            run_id=runs[voided_day],
+            day=voided_day,
+            label="obs-voided",
+            net_amount=100.0,
+            status="voided",
+        )
+
+        client = _PsycopgClient(connection)
+        ModelReadyViewInstaller(client).install()
+        store_rows, txn_stats, settled_dates, store_day_rows, training_map, _ = (
+            _query_observation_inputs(client, tenant_id)
+        )
+
+        assert (str(store_id), zero_rev_day) in store_day_rows
+        assert float(store_day_rows[(str(store_id), zero_rev_day)]["daily_net_revenue"]) == 0.0
+        assert int(store_day_rows[(str(store_id), zero_rev_day)]["transaction_count"]) == 1
+        assert training_map[(str(store_id), zero_rev_day)]["is_training_eligible"] is True
+        assert training_map[(str(store_id), post_zero_day)]["is_training_eligible"] is True
+        for non_rev_day in (
+            failed_day,
+            refunded_day,
+            voided_day,
+            unobserved_day,
+            outage_day,
+            missing_day,
+            usd_day,
+            mixed_day,
+            partial_day,
+        ):
+            assert (str(store_id), non_rev_day) not in store_day_rows
+            assert (str(store_id), non_rev_day) not in training_map
+
+        report = readback.classify_forecast_store_day_observations(
+            store_inventory=store_rows,
+            first_utc_date=start_day,
+            last_utc_date=partial_day,
+            daily_txn_stats=txn_stats,
+            settled_utc_dates=settled_dates,
+            store_day_rows=store_day_rows,
+            training_rows=training_map,
+            scenario_events=[outage_event],
+        )
+        assert report["unknown_zero_filled_count"] == 0
+        assert report["totals_by_status"] == {
+            "positive_revenue": 29,
+            "valid_zero_net_revenue": 1,
+            "failed_or_refunded_only": 3,
+            "non_twd_only": 1,
+            "other_or_mixed_non_revenue": 2,
+            "unobserved": 1,
+            "missing_transmission": 1,
+            "outage": 1,
+        }
+        gaps = {
+            gap["date"]: gap for gap in report["per_store"][str(store_id)]["gap_days"]
+        }
+        assert gaps[usd_day.isoformat()]["status"] == "non_twd_only"
+        assert gaps[usd_day.isoformat()]["non_revenue_reason_counts"] == {
+            "failed": 0,
+            "refunded_or_voided": 0,
+            "non_twd_succeeded": 1,
+            "other_status": 0,
+        }
+        assert gaps[mixed_day.isoformat()]["status"] == "other_or_mixed_non_revenue"
+        assert gaps[mixed_day.isoformat()]["non_revenue_reason_counts"]["failed"] == 1
+        assert gaps[mixed_day.isoformat()]["non_revenue_reason_counts"]["non_twd_succeeded"] == 1
+        assert gaps[partial_day.isoformat()]["status"] == "other_or_mixed_non_revenue"
+        assert gaps[partial_day.isoformat()]["non_revenue_reason_counts"]["other_status"] == 1
+        assert gaps[failed_day.isoformat()]["status"] == "failed_or_refunded_only"
+
+        # An unsettled partition (partition_complete=False) with an ingested
+        # transaction must also be classified as missing_transmission and never eligible.
+        with connection.transaction(force_rollback=True):
+            unsettled_run = _insert_settled_utc_order_run(
+                connection,
+                missing_day,
+                name_prefix="obs-unsettled",
+                partition_complete=False,
+            )
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_id,
+                run_id=unsettled_run,
+                day=missing_day,
+                label="obs-unsettled-txn",
+                net_amount=180.0,
+            )
+            s_rows, t_stats, s_dates, sd_rows, tr_map, _ = _query_observation_inputs(client, tenant_id)
+            assert tr_map[(str(store_id), missing_day)]["is_training_eligible"] is False
+            assert tr_map[(str(store_id), missing_day)]["exclusion_reason"] == "SOURCE_RUN_NOT_COMPLETE"
+            unsettled_report = readback.classify_forecast_store_day_observations(
+                store_inventory=s_rows,
+                first_utc_date=start_day,
+                last_utc_date=partial_day,
+                daily_txn_stats=t_stats,
+                settled_utc_dates=s_dates,
+                store_day_rows=sd_rows,
+                training_rows=tr_map,
+                scenario_events=[outage_event],
+            )
+            assert unsettled_report["totals_by_status"]["missing_transmission"] == 1
+            with pytest.raises(ModelReadyDataError, match="not trainable"):
+                PostgresModelReadySource(client).load(
+                    MODEL_SPECS["forecastops"],
+                    DataBounds(_utc_at(missing_day, 0), _utc_at(missing_day + timedelta(days=1), 0), 100),
+                )
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_idempotency(
+    intake_blank_db,
+    tmp_path: Path,
+) -> None:
+    readback = _load_readback()
+    tenant_id = _uuid("tenant:seg24w")
+    store_24w = _uuid("store:24w-sufficient")
+    store_180d = _uuid("store:180d-counterexample")
+    store_gapped = _uuid("store:gapped-vending")
+    start_day = date(2026, 1, 1)
+    total_days = 210
+    end_day = start_day + timedelta(days=total_days - 1)  # 2026-07-29
+    spec = MODEL_SPECS["forecastops"]
+    bounds = DataBounds(_utc_at(start_day, 0), _utc_at(end_day + timedelta(days=1), 0), 100_000)
+
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        for sid, fmt, code in (
+            (store_24w, "laundry", "SEG-STORE-001-24W"),
+            (store_180d, "laundry", "SEG-STORE-002-180D"),
+            (store_gapped, "vending", "SEG-STORE-003-GAP"),
+        ):
+            connection.execute(
+                """
+                INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on, source_store_id)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (sid, tenant_id, fmt, date(2025, 1, 1), code),
+            )
+
+        runs: dict[date, UUID] = {}
+        for offset in range(total_days):
+            day = start_day + timedelta(days=offset)
+            runs[day] = _insert_settled_utc_order_run(
+                connection, day, name_prefix="seg24w", processed_count=3, valid_loaded=3
+            )
+            # Store A (210 days): sufficient for true 168d contiguous 24w window (182 eligible rows -> 15 w24 rows)
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_24w,
+                run_id=runs[day],
+                day=day,
+                label=f"a-{offset}",
+                net_amount=500.0 + offset,
+            )
+            # Store B (180 days): counterexample (152 eligible rows -> 0 w24 rows)
+            if offset >= 30:
+                _insert_store_txn(
+                    connection,
+                    tenant_id=tenant_id,
+                    store_id=store_180d,
+                    run_id=runs[day],
+                    day=day,
+                    label=f"b-{offset}",
+                    net_amount=400.0 + offset,
+                )
+            # Store C (vending, 210d span with failed-only & refunded-only gaps splitting runs < 168d)
+            if offset == 50:
+                _insert_store_txn(
+                    connection,
+                    tenant_id=tenant_id,
+                    store_id=store_gapped,
+                    run_id=runs[day],
+                    day=day,
+                    label=f"c-usd-{offset}",
+                    net_amount=300.0,
+                    currency="USD",
+                )
+            elif offset == 100:
+                _insert_store_txn(
+                    connection,
+                    tenant_id=tenant_id,
+                    store_id=store_gapped,
+                    run_id=runs[day],
+                    day=day,
+                    label=f"c-fail-{offset}",
+                    net_amount=300.0,
+                    status="failed",
+                )
+            elif offset == 150:
+                _insert_store_txn(
+                    connection,
+                    tenant_id=tenant_id,
+                    store_id=store_gapped,
+                    run_id=runs[day],
+                    day=day,
+                    label=f"c-refund-{offset}",
+                    net_amount=300.0,
+                    status="refunded",
+                )
+            else:
+                _insert_store_txn(
+                    connection,
+                    tenant_id=tenant_id,
+                    store_id=store_gapped,
+                    run_id=runs[day],
+                    day=day,
+                    label=f"c-{offset}",
+                    net_amount=300.0 + offset,
+                )
+
+        client = _PsycopgClient(connection)
+        source = PostgresModelReadySource(client)
+        snapshot_db = tmp_path / "forecast_snapshots.sqlite3"
+
+        def _execute_pipeline(run_id: str) -> tuple[dict[str, Any], dict[str, Any], str, int]:
+            ModelReadyViewInstaller(client).install()
+            s_rows, t_stats, s_dates, sd_rows, tr_map, tr_list = _query_observation_inputs(
+                client, tenant_id
+            )
+            obs_report = readback.classify_forecast_store_day_observations(
+                store_inventory=s_rows,
+                first_utc_date=start_day,
+                last_utc_date=end_day,
+                daily_txn_stats=t_stats,
+                settled_utc_dates=s_dates,
+                store_day_rows=sd_rows,
+                training_rows=tr_map,
+            )
+            inv = source.inventory(spec)
+            assert inv.ready is True
+            loaded = source.load(spec, bounds)
+            expanded = expand_forecast_horizon_rows(loaded.rows)
+            readback._verify_24w_contiguous_windows(loaded.rows, expanded)
+            snapshot_as_of = max(r["label_maturity_time"] for r in expanded)
+            prepared = prepare_model_rows(spec, replace(loaded, as_of_time=snapshot_as_of))
+            seg_report = readback.build_forecast_segment_quality_report(
+                model_spec=spec,
+                store_inventory=s_rows,
+                observation_report=obs_report,
+                training_rows=tr_list,
+                expanded_rows=expanded,
+            )
+            engine = SqliteEngine(snapshot_db)
+            try:
+                doc_store = SqliteDocumentStore(engine)
+                materializer = DatasetSnapshotMaterializer(
+                    DurableLearningHubRepository(doc_store),
+                    DocumentStoreLineageRecorder(doc_store),
+                )
+                mat = materializer.materialize(
+                    [r.mapping for r in prepared],
+                    run_id=run_id,
+                    require_training_eligible=True,
+                    materialized_at=snapshot_as_of,
+                )
+                lineage_count = len(DocumentStoreLineageRecorder(doc_store).list_all())
+            finally:
+                engine.close()
+            return obs_report, seg_report, mat.snapshot.dataset_snapshot_id, lineage_count
+
+        obs_1, seg_1, snap_id_1, lin_count_1 = _execute_pipeline("pg-run-1")
+        assert obs_1["unknown_zero_filled_count"] == 0
+        assert seg_1["thresholds"]["thresholds_relaxed"] is False
+        assert seg_1["by_horizon"]["4"]["row_count"] > 0
+        assert seg_1["by_horizon"]["8"]["row_count"] > 0
+        assert seg_1["by_horizon"]["12"]["row_count"] > 0
+        assert seg_1["by_horizon"]["24"]["row_count"] == 15
+        assert seg_1["by_horizon"]["24"]["stores_with_rows"] == 1
+
+        by_code = {entry["source_store_id"]: entry for entry in seg_1["per_store"]}
+        assert by_code["SEG-STORE-001-24W"]["eligible_daily_rows"] == 182
+        assert by_code["SEG-STORE-001-24W"]["horizon_rows_by_weeks"]["24"] == 15
+        assert by_code["SEG-STORE-001-24W"]["meets_24w_contiguous_168d"] is True
+        assert by_code["SEG-STORE-001-24W"]["meets_minimum_segment_rows"] is True
+        assert by_code["SEG-STORE-001-24W"]["gap_reasons"] == []
+
+        assert by_code["SEG-STORE-002-180D"]["eligible_daily_rows"] == 152
+        assert by_code["SEG-STORE-002-180D"]["horizon_rows_by_weeks"]["24"] == 0
+        assert "HISTORY_SHORTER_THAN_168_ELIGIBLE_DAYS" in by_code["SEG-STORE-002-180D"]["gap_reasons"]
+
+        assert by_code["SEG-STORE-003-GAP"]["horizon_rows_by_weeks"]["24"] == 0
+        assert (
+            "FAILED_OR_REFUNDED_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW"
+            in by_code["SEG-STORE-003-GAP"]["gap_reasons"]
+        )
+        assert (
+            "NON_TWD_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW"
+            in by_code["SEG-STORE-003-GAP"]["gap_reasons"]
+        )
+        assert by_code["SEG-STORE-003-GAP"]["observation_status_counts"]["non_twd_only"] == 1
+        assert by_code["SEG-STORE-003-GAP"]["observation_status_counts"]["failed_or_refunded_only"] == 2
+        assert seg_1["by_store_format"]["laundry"]["stores_with_24w"] == 1
+        assert seg_1["by_store_format"]["vending"]["stores_with_24w"] == 0
+
+        # Idempotent rerun produces identical counts, same snapshot ID, and 1 lineage record.
+        obs_2, seg_2, snap_id_2, lin_count_2 = _execute_pipeline("pg-run-2")
+        assert snap_id_1 == snap_id_2
+        assert lin_count_1 == lin_count_2 == 1
+        assert obs_1 == obs_2
+        assert seg_1 == seg_2
+
+        # Durable reload check across engine reopen.
+        reopen_engine = SqliteEngine(snapshot_db)
+        try:
+            reopen_store = SqliteDocumentStore(reopen_engine)
+            reloaded = DatasetSnapshotMaterializer(
+                DurableLearningHubRepository(reopen_store),
+                DocumentStoreLineageRecorder(reopen_store),
+            ).get(snap_id_1)
+        finally:
+            reopen_engine.close()
+        assert reloaded is not None
+        assert reloaded.snapshot.dataset_snapshot_id == snap_id_1
+
+        # Negative/fail-closed PostgreSQL checks:
+        # 1) Wrong source (non-orders authority) must never become training eligible.
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE data_plane.transaction_authority SET source_kind = 'device_log' "
+                "WHERE transaction_id = %s",
+                (_uuid("txn:a-180"),),
+            )
+            row = client.query_one(
+                "SELECT is_training_eligible, exclusion_reason FROM model_ready.forecast_training_view "
+                "WHERE tenant_id = ? AND store_id = ? AND date = ?",
+                (tenant_id, store_24w, start_day + timedelta(days=180)),
+            )
+            assert row is not None
+            assert row["is_training_eligible"] is False
+            assert row["exclusion_reason"] == "SOURCE_RUN_NOT_COMPLETE"
+
+        # 2) Immature label (future label_maturity_time > CURRENT_TIMESTAMP) is refused.
+        with connection.transaction(force_rollback=True):
+            db_now = connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+            future_day = end_day + timedelta(days=1)
+            future_run = _uuid(f"run:future:{future_day.isoformat()}")
+            win_start = _utc_at(future_day, 0)
+            win_end = _utc_at(future_day + timedelta(days=1), 0)
+            connection.execute(
+                """
+                INSERT INTO data_plane.ingestion_runs (
+                    run_id, source_database, source_kind, partition_key, status,
+                    processed_count, valid_loaded, quarantined_count,
+                    reconciled, partition_complete, window_start, window_end,
+                    started_at, finished_at
+                ) VALUES (%s, 'fongniao_prod', 'orders', %s, 'SUCCEEDED', 1, 1, 0, TRUE, TRUE, %s, %s, %s, %s)
+                """,
+                (
+                    future_run,
+                    future_day.isoformat(),
+                    win_start,
+                    win_end,
+                    db_now + timedelta(hours=1),
+                    db_now + timedelta(hours=2),
+                ),
+            )
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_24w,
+                run_id=future_run,
+                day=future_day,
+                label="future-label",
+                net_amount=999.0,
+            )
+            future_row = client.query_one(
+                "SELECT is_training_eligible, exclusion_reason FROM model_ready.forecast_training_view "
+                "WHERE tenant_id = ? AND store_id = ? AND date = ?",
+                (tenant_id, store_24w, future_day),
+            )
+            assert future_row is not None
+            assert future_row["is_training_eligible"] is False
+            assert future_row["exclusion_reason"] == "LABEL_NOT_MATURE"
+
+        # 3) Blocked view contract fails closed in PostgresModelReadySource.load.
+        with connection.transaction(force_rollback=True):
+            connection.execute(
+                "UPDATE model_ready.view_contracts SET contract_state = 'BLOCKED', "
+                "training_enabled = FALSE, blocked_reason = 'TEST_BLOCKED' "
+                "WHERE relation_name = 'model_ready.forecast_training_view'"
+            )
+            with pytest.raises(ModelReadyDataError, match="TEST_BLOCKED"):
+                source.load(spec, bounds)
+
+
+def test_classifier_refuses_transactions_without_an_explained_reason() -> None:
+    readback = _load_readback()
+    store_id = str(_uuid("store:unexplained"))
+    day = date(2026, 3, 1)
+    with pytest.raises(readback.SimulatedDataValidationError, match="UNEXPLAINED_TRANSACTION_STATUS"):
+        readback.classify_forecast_store_day_observations(
+            store_inventory=[{"store_id": store_id, "source_store_id": "U-1"}],
+            first_utc_date=day,
+            last_utc_date=day,
+            # Two transactions but only one is accounted for by a known reason.
+            daily_txn_stats={(store_id, day): {"total_txns": 2, "failed_txns": 1}},
+            settled_utc_dates={day},
+            store_day_rows={},
+            training_rows={},
+        )
+
+
+def _cli_pass(*, resume: bool, processed: int = 5, checksum: str = "c1") -> dict[str, Any]:
+    runs = [
+        {
+            "run_id": f"run-{resume}-{key}",
+            "source_kind": kind,
+            "partition_key": key,
+            "status": "SUCCEEDED",
+            "processed_count": processed,
+            "resumed_from": None,
+            "reconciliation": {
+                "reconciled": True,
+                "source_total": processed,
+                "canonical_count": processed,
+                "source_checksum": checksum,
+                "canonical_checksum": checksum,
+            },
+        }
+        for kind, key in (("place", "ref"), ("orders", "2026-03-01"), ("orders", "2026-03-02"))
+    ]
+    argv = [] if resume else ["--no-resume"]
+    return {"argv": argv, "exit_code": 0, "status": "SUCCEEDED", "runs": runs}
+
+
+def _readback_state(snapshot_id: str = "ds_same", lineage_records: int = 1) -> dict[str, Any]:
+    return {
+        "canonical": {"transactions": 10, "order_lineage_rows": 10, "every_order_landed_once": True},
+        "canonical_clocks": {"max_observation_time": "2026-03-03T00:00:00+00:00"},
+        "forecast_store_days_utc": {"rows": 4},
+        "forecast_training_view": {"rows": 4, "eligible_rows": 3},
+        "observation_status_audit": {"totals_by_status": {"positive_revenue": 4}},
+        "segment_quality_report": {"by_horizon": {"4": {"row_count": 3}}},
+        "training_contract": {
+            "status": "loaded",
+            "daily_rows": 3,
+            "horizon_rows": 3,
+            "horizon_rows_by_weeks": {"4": 3},
+            "minimum_rows_met": True,
+        },
+        "dataset_snapshot": {
+            "status": "materialized",
+            "dataset_snapshot_id": snapshot_id,
+            "row_count": 3,
+            "entity_count": 3,
+            "training_record_count": 3,
+            "excluded_record_count": 0,
+            "source_snapshot_count": 10,
+            "content_sha256_excluding_clocks": "content",
+            "lineage_record_count": lineage_records,
+            "reloaded_matches_original": True,
+        },
+    }
+
+
+def test_rerun_idempotency_requires_a_nonempty_full_replay_of_the_same_batch() -> None:
+    readback = _load_readback()
+    first = readback.summarize_backfill_cli_pass([_cli_pass(resume=True)], resume=True)
+    second = readback.summarize_backfill_cli_pass([_cli_pass(resume=False)], resume=False)
+    ok = readback.evaluate_rerun_idempotency(
+        first_pass=first, second_pass=second, first_state=_readback_state(), second_state=_readback_state()
+    )
+    assert ok["idempotent"] is True and ok["failed_checks"] == []
+
+    def failed(**overrides: Any) -> list[str]:
+        kwargs = {
+            "first_pass": first,
+            "second_pass": second,
+            "first_state": _readback_state(),
+            "second_state": _readback_state(),
+            **overrides,
+        }
+        result = readback.evaluate_rerun_idempotency(**kwargs)
+        assert result["idempotent"] is False
+        return result["failed_checks"]
+
+    # Default resume reprocesses nothing after a complete first pass.
+    resumed_empty = readback.summarize_backfill_cli_pass(
+        [_cli_pass(resume=True, processed=0)], resume=True
+    )
+    assert {"second_pass_is_full_replay", "second_pass_processed_nonempty"} <= set(
+        failed(second_pass=resumed_empty)
+    )
+    # A different source batch must not count as a replay of the first.
+    other_batch = readback.summarize_backfill_cli_pass(
+        [_cli_pass(resume=False, checksum="c2")], resume=False
+    )
+    assert failed(second_pass=other_batch) == ["same_source_batch_checksums"]
+    # Snapshot identity, single lineage and durable reload are all required.
+    assert failed(second_state=_readback_state(snapshot_id="ds_other", lineage_records=2)) == [
+        "dataset_snapshot_id",
+        "single_lineage_record",
+    ]
+    not_reloaded = _readback_state()
+    not_reloaded["dataset_snapshot"]["reloaded_matches_original"] = False
+    assert failed(second_state=not_reloaded) == ["snapshot_reloads_match"]
+    moved_clocks = _readback_state()
+    moved_clocks["canonical_clocks"] = {"max_observation_time": "2026-03-04T00:00:00+00:00"}
+    assert failed(second_state=moved_clocks) == ["canonical_availability_clocks"]
+    drifted_segments = _readback_state()
+    drifted_segments["segment_quality_report"] = {"by_horizon": {"4": {"row_count": 2}}}
+    assert failed(second_state=drifted_segments) == ["segment_quality_report"]
+
+
+def test_readback_main_exits_nonzero_when_rerun_is_not_idempotent(monkeypatch, tmp_path) -> None:
+    readback = _load_readback()
+    first = readback.summarize_backfill_cli_pass([_cli_pass(resume=True)], resume=True)
+    receipt = {
+        "canonical": {"every_order_landed_once": True},
+        "training_contract": {"minimum_rows_met": True},
+        "order_runs": {"statuses": {"SUCCEEDED": 2}},
+        "backfill_passes": {"first": first, "second": None},
+        "dataset_snapshot": {"status": "materialized", "reloaded_matches_original": True},
+    }
+    assert readback.readback_receipt_failures(receipt, verify_rerun=False) == []
+    assert readback.readback_receipt_failures(receipt, verify_rerun=True) == ["RERUN_NOT_VERIFIED"]
+
+    non_idempotent = {
+        **receipt,
+        "rerun_idempotency": {
+            "verified": True,
+            "idempotent": False,
+            "failed_checks": ["dataset_snapshot_id"],
+        },
+    }
+    monkeypatch.setattr(readback, "run", lambda args: dict(non_idempotent))
+    out = tmp_path / "receipt.json"
+    argv = ["--admin-dsn", "postgresql://unused", "--scratch", str(tmp_path), "--out", str(out)]
+    assert readback.main([*argv, "--verify-rerun"]) == 1
+    written = json.loads(out.read_text())
+    assert written["exit_failures"] == ["RERUN_NOT_IDEMPOTENT:dataset_snapshot_id"]
+
+    monkeypatch.setattr(readback, "run", lambda args: dict(receipt))
+    assert readback.main(argv) == 0
+
+
+def _order(source_id: str, *, amount: int = 100, **extra: Any) -> dict[str, Any]:
+    return {
+        "_id": source_id,
+        "orderId": source_id,
+        "merchant": "replay-merchant",
+        "place": "replay-place",
+        "state": "TRADE_SUCCESS",
+        "amount": amount,
+        "currency": "TWD",
+        "payment": {"payGateway": "linepay"},
+        "createdAt": "2026-03-01T02:00:00Z",
+        "updatedAt": "2026-03-01T02:05:00Z",
+        **extra,
+    }
+
+
+@pytest.mark.requires_live_env
+def test_canonical_store_keeps_availability_only_for_exact_transaction_replays(
+    intake_blank_db,
+) -> None:
+    """Same tenant + same authority snapshot + same content keeps its clocks; updates advance them."""
+    from apps.data_platform.config import DataPlaneConfig
+    from apps.data_platform.contracts import SourceKind
+    from apps.data_platform.identifiers import transaction_id_for_source
+    from apps.data_platform.source import envelope_for_document
+    from apps.data_platform.store import PsycopgCanonicalStore
+
+    migrations = Path(__file__).resolve().parents[2] / "infra/db/migrations"
+    with intake_blank_db.connect() as connection:
+        for name in (
+            "000001_baseline_canonical_schema.sql",
+            "000002_data_domain_canonical_entities.sql",
+        ):
+            connection.execute((migrations / name).read_text(encoding="utf-8"))
+        connection.commit()
+    store = PsycopgCanonicalStore(
+        DataPlaneConfig(
+            mongo_uri="mongodb+srv://simulated@approved.example/fongniao_prod",
+            postgres_dsn="postgresql://simulated@sql.example/oday",
+        ),
+        connection_factory=intake_blank_db.connect,
+    )
+    store.install()
+    base = datetime(2026, 3, 2, tzinfo=UTC)
+
+    def land(kind: SourceKind, document: dict[str, Any], hour: int) -> Any:
+        run_id = str(uuid5(UUID(int=7), f"{kind.value}:{document['_id']}:{hour}"))
+        observed = base + timedelta(hours=hour)
+        store.begin_run(run_id, kind, "2026-03-01", None, observed)
+        envelope = envelope_for_document(kind, document, run_id=run_id, observed_at=observed)
+        return store.apply_batch(kind, [envelope], partition_key="2026-03-01")
+
+    def execute(statement: str, *params: Any) -> None:
+        with intake_blank_db.connect() as connection:
+            connection.execute(statement, params)
+            connection.commit()
+
+    def read(source_id: str) -> dict[str, Any]:
+        with intake_blank_db.connect() as connection:
+            row = connection.execute(
+                "SELECT txn.observation_time, txn.ingested_at, txn.net_amount, "
+                "txn.transaction_status, auth.source_kind, "
+                "(SELECT count(*) FROM data_plane.canonical_lineage AS lineage "
+                " WHERE lineage.canonical_id = txn.transaction_id) "
+                "FROM core.transactions AS txn "
+                "JOIN data_plane.transaction_authority AS auth USING (transaction_id) "
+                "WHERE txn.transaction_id = %s",
+                (transaction_id_for_source(source_id),),
+            ).fetchone()
+        assert row is not None
+        return dict(
+            zip(("observed", "ingested", "net", "status", "authority", "lineage"), row, strict=True)
+        )
+
+    def assert_available_at(source_id: str, hour: int) -> dict[str, Any]:
+        state = read(source_id)
+        assert state["observed"] == state["ingested"] == base + timedelta(hours=hour)
+        return state
+
+    assert land(
+        SourceKind.MERCHANT,
+        {"_id": "replay-merchant", "companyName": "Replay", "country": "TW", "currency": "TWD",
+         "operation": "active", "createdAt": "2026-01-01T00:00:00Z"},
+        0,
+    ).valid_loaded == 1
+    assert land(
+        SourceKind.PLACE,
+        {"_id": "replay-place", "merchant": "replay-merchant", "title": "Replay store",
+         "operation": "active", "type": "laundry", "address": "台北市信義區信義路五段7號",
+         "createdAt": "2026-01-01T00:00:00Z"},
+        0,
+    ).valid_loaded == 1
+
+    # Exact replay, twice: nothing about the stored transaction moves.
+    assert land(SourceKind.ORDERS, _order("order-1"), 1).valid_loaded == 1
+    first = assert_available_at("order-1", 1)
+    for hour in (2, 3):
+        assert land(SourceKind.ORDERS, _order("order-1"), hour).valid_loaded == 1
+        assert read("order-1") == first
+    assert first["lineage"] == 1
+
+    # Changed content is an update, and so is a later return to the old content.
+    land(SourceKind.ORDERS, _order("order-1", amount=120), 4)
+    assert assert_available_at("order-1", 4)["net"] == 120
+    land(SourceKind.ORDERS, _order("order-1"), 5)
+    assert assert_available_at("order-1", 5)["net"] == 100
+
+    # New source evidence is an update even when every projected value is equal.
+    land(SourceKind.ORDERS, _order("order-2"), 1)
+    land(SourceKind.ORDERS, _order("order-2", transactionId="gateway-2"), 6)
+    assert assert_available_at("order-2", 6)["lineage"] == 2
+
+    # A stored row that no longer matches the projection is corrected, not skipped.
+    land(SourceKind.ORDERS, _order("order-3"), 1)
+    execute(
+        "UPDATE core.transactions SET transaction_status = 'voided' WHERE transaction_id = %s",
+        transaction_id_for_source("order-3"),
+    )
+    land(SourceKind.ORDERS, _order("order-3"), 7)
+    assert assert_available_at("order-3", 7)["status"] == "succeeded"
+
+    # Promotion to a higher authority is an update; the superseded source is refused.
+    lower = {**_order("order-4"), "status": "succeeded", "amountPaid": 100, "payGateway": "linepay"}
+    assert land(SourceKind.TRANSACTION, lower, 1).valid_loaded == 1
+    assert assert_available_at("order-4", 1)["authority"] == "transaction"
+    land(SourceKind.ORDERS, _order("order-4"), 8)
+    assert assert_available_at("order-4", 8)["authority"] == "orders"
+    refused = land(SourceKind.TRANSACTION, lower, 9)
+    assert (refused.valid_loaded, refused.quarantined_count) == (0, 1)
+    assert assert_available_at("order-4", 8)["authority"] == "orders"
+
+    # Lineage recorded for another tenant is never accepted as a replay.
+    land(SourceKind.ORDERS, _order("order-5"), 1)
+    before = read("order-5")
+    other_tenant = _uuid("tenant:replay-other")
+    execute(
+        "INSERT INTO core.tenants (tenant_id, tenant_name) VALUES (%s, 'Replay other')",
+        other_tenant,
+    )
+    execute(
+        "UPDATE data_plane.canonical_lineage SET tenant_id = %s WHERE canonical_id = %s",
+        other_tenant,
+        transaction_id_for_source("order-5"),
+    )
+    with pytest.raises(ValueError, match="conflicts with its recorded canonical lineage"):
+        land(SourceKind.ORDERS, _order("order-5"), 10)
+    assert read("order-5") == before
+
+
+@pytest.mark.requires_live_env
+def test_readback_cli_full_replay_on_isolated_postgresql(
+    intake_pg_server, tmp_path, monkeypatch
+) -> None:
+    """Drive the real readback CLI: backfill.main -> views -> load -> snapshot, twice.
+
+    The second pass is a full ``--no-resume`` replay of the same batch. It must
+    re-project every record and still reproduce the same dataset_snapshot_id with
+    one lineage record. If the source content really changed in between, the same
+    command must report a non-idempotent rerun and exit non-zero.
+    """
+    import psycopg
+
+    readback = _load_readback()
+    admin_dsn = psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params)
+    common = ["--admin-dsn", admin_dsn, "--stores", "2", "--order-days", "120"]
+
+    single_out = tmp_path / "single.json"
+    assert readback.main(
+        [*common, "--scratch", str(tmp_path / "s1"), "--out", str(single_out)]
+    ) == 0
+    single = json.loads(single_out.read_text())
+    assert single["exit_failures"] == []
+    assert single["disposable_database_dropped"] is True
+    assert single["canonical"]["every_order_landed_once"] is True
+    assert single["backfill_passes"]["second"] is None
+    first_only = single["backfill_passes"]["first"]
+    assert first_only["all_exit_zero"] and first_only["all_partitions_succeeded_and_reconciled"]
+    assert first_only["order_processed_total"] >= single["source"]["orders"] > 0
+    assert single["training_contract"]["minimum_rows_met"] is True
+    assert single["dataset_snapshot"]["reloaded_matches_original"] is True
+    assert single["observation_status_audit"]["unknown_zero_filled_count"] == 0
+
+    rerun_out = tmp_path / "rerun.json"
+    assert readback.main(
+        [*common, "--verify-rerun", "--scratch", str(tmp_path / "s2"), "--out", str(rerun_out)]
+    ) == 0
+    rerun_receipt = json.loads(rerun_out.read_text())
+    first, second = (rerun_receipt["backfill_passes"][key] for key in ("first", "second"))
+    assert "--no-resume" not in first["cli"][0]["argv"]
+    assert all("--no-resume" in cli["argv"] for cli in second["cli"])
+    assert second["resumed_partition_count"] == 0
+    assert second["order_processed_total"] == first["order_processed_total"] > 0
+    assert [p["partition_key"] for p in second["partitions"]] == [
+        p["partition_key"] for p in first["partitions"]
+    ]
+    rerun = rerun_receipt["rerun_idempotency"]
+    assert rerun["idempotent"] is True and rerun["failed_checks"] == []
+    assert all(rerun["checks"].values())
+    assert rerun["dataset_snapshot_ids"][0] == rerun["dataset_snapshot_ids"][1]
+    assert rerun["lineage_record_count"] == 1
+    first_clocks, second_clocks = rerun["clock_drift"]["canonical"]
+    assert first_clocks == second_clocks
+    assert rerun_receipt["exit_failures"] == []
+
+    # Counterexample: one order is corrected at the source between the passes.
+    databases: list[Any] = []
+
+    class _CapturedDatabase(readback._Database):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            databases.append(self)
+
+    real_backfill = readback.backfill.main
+    corrected: list[str] = []
+
+    def _correct_source_before_replay(argv: list[str]) -> int:
+        if "--no-resume" in argv and not corrected:
+            # The newest order only feeds labels. Correcting an older day would also
+            # make later origins' features mature after their labels, which
+            # expand_forecast_horizon_rows refuses before any receipt exists.
+            order = max(
+                (doc for doc in databases[0]["orders"].documents if doc["state"] == "TRADE_SUCCESS"),
+                key=lambda doc: doc["createdAt"],
+            )
+            order["amount"] += 1
+            corrected.append(str(order["_id"]))
+        return real_backfill(argv)
+
+    monkeypatch.setattr(readback, "_Database", _CapturedDatabase)
+    monkeypatch.setattr(readback.backfill, "main", _correct_source_before_replay)
+    changed_out = tmp_path / "changed.json"
+    assert readback.main(
+        [*common, "--verify-rerun", "--scratch", str(tmp_path / "s3"), "--out", str(changed_out)]
+    ) == 1
+    assert len(corrected) == 1
+    changed = json.loads(changed_out.read_text())["rerun_idempotency"]
+    assert changed["idempotent"] is False
+    assert {
+        "same_source_batch_checksums",
+        "canonical_availability_clocks",
+        "dataset_snapshot_id",
+        "single_lineage_record",
+    } <= set(changed["failed_checks"])
+    assert changed["dataset_snapshot_ids"][0] != changed["dataset_snapshot_ids"][1]
