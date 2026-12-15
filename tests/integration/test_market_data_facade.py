@@ -8580,3 +8580,90 @@ def test_round20_whole_documents_are_held_to_the_requested_period(
                 read(document_id, **period, **scope)
         for period in ({"period_grain": grain, "period_key": key}, {"period_grain": grain}, {}):
             assert read(document_id, **period, **scope).period_key == key
+
+
+# ===========================================================================
+# Round 21: a draft enriched in steps stays about one property of one tenant
+# ===========================================================================
+
+
+def _round21_two_properties(base, principal):
+    """(bridge, evidence of the listing, evidence of another property), read one by one."""
+    _, bridge, _ = _round12_stack(
+        [base, _round19_property_document(base, "tenant-alpha", property_id="prop-other")]
+    )
+    scope = {"tenant_id": "tenant-alpha", "principal": principal}
+    listed = bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope)
+    other = bridge.reconcile_observation_for_listing(property_id="prop-other", **scope)
+    assert (listed.property_id, other.property_id) == ("prop-tw-001", "prop-other")
+    assert other.listing_observation is None
+    return bridge, listed, other
+
+
+@pytest.mark.parametrize("tenant_id", ["tenant-alpha", ""])
+def test_round21_later_evidence_cannot_move_a_draft_to_another_property(
+    sample_property_observation_payload, site_reviewer_principal, tenant_id
+):
+    bridge, listed, other = _round21_two_properties(
+        sample_property_observation_payload, site_reviewer_principal
+    )
+    for first, second in ((listed, other), (other, listed)):
+        draft = bridge.enrich_candidate_site(_round20_draft(tenant_id), first)
+        _assert_draft_refused(
+            bridge, second, draft, MarketDataValidationError, ["properties.property_id:mismatch"]
+        )
+        assert draft.property_entity_id == first.property_id
+
+    # A draft naming a listing but not its property cannot vouch for this one either.
+    draft = _round20_draft(tenant_id)
+    draft.listing_observation_id = "list-obs-001"
+    _assert_draft_refused(
+        bridge, other, draft, MarketDataValidationError, ["properties.property_id:mismatch"]
+    )
+
+    # Evidence of the same property may still arrive in steps, in any order.
+    own_property = replace(listed, listing_observation=None, status_history=None)
+    for steps in ((listed, own_property), (own_property, listed), (listed, listed)):
+        draft = _round20_draft(tenant_id)
+        for step in steps:
+            bridge.enrich_candidate_site(draft, step)
+        card = draft.to_card_dict()
+        assert (card["propertyId"], card["listingObsId"]) == ("prop-tw-001", "list-obs-001")
+    alone = bridge.enrich_candidate_site(_round20_draft(tenant_id), other).to_card_dict()
+    assert alone["propertyId"] == "prop-other"
+    assert "listingObsId" not in alone
+
+
+def test_round21_evidence_of_two_tenants_is_refused_for_a_draft_stating_none(
+    sample_property_observation_payload, site_reviewer_principal, foreign_tenant_principal
+):
+    from modules.listing.application.platform_bridge import ObservationEnrichment
+
+    base = sample_property_observation_payload
+    facade, bridge, _ = _round12_stack([base, _round19_property_document(base, "tenant-beta")])
+    own = bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    foreign = facade.get_property_entity(
+        "prop-tw-001", tenant_id="tenant-beta", principal=foreign_tenant_principal
+    )
+    conflict = (MarketDataAuthorizationError, ["tenant_id:conflict"])
+    for tenant_id in ("", "tenant-alpha", "tenant-beta"):
+        _assert_draft_refused(
+            bridge, replace(own, property_entity=foreign), _round20_draft(tenant_id), *conflict
+        )
+
+    # Nor may the second tenant follow in a step of its own.
+    alone = ObservationEnrichment(property_entity=foreign)
+    for first, second in ((own, alone), (alone, own)):
+        draft = bridge.enrich_candidate_site(_round20_draft(), first)
+        _assert_draft_refused(bridge, second, draft, *conflict)
+        # Evidence stating no tenant neither conflicts nor makes the draft forget.
+        unowned = ObservationEnrichment(property_entity=replace(foreign, metadata={}))
+        bridge.enrich_candidate_site(draft, unowned)
+        _assert_draft_refused(bridge, second, draft, *conflict)
+
+    # One tenant's evidence enriches the draft without a tenant being written to it.
+    draft = bridge.enrich_candidate_site(_round20_draft(), own)
+    assert draft.observation_metadata["is_evidentiary"] is True
+    assert (draft.listing.tenant_id, draft.address.tenant_id) == ("", "")

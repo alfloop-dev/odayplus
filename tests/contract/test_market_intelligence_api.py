@@ -10,6 +10,7 @@ Acceptance Criteria:
 
 from __future__ import annotations
 
+import itertools
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -5450,3 +5451,250 @@ def test_round20_cells_of_another_period_are_never_served(
     assert [(c["period_key"], c["rent"]["mean_rent_per_ping"]) for c in ok.json()["items"]] == [
         ("2026-08", 2800.0)
     ]
+
+
+# ---------------------------------------------------------------------------
+# Round 21: one derivation of how many cells can be fresh, stale or undated
+# ---------------------------------------------------------------------------
+
+_AGED_AT = {3600: "2026-08-13T23:00:00Z", 5400: "2026-08-13T22:30:00Z", 7200: "2026-08-13T22:00:00Z"}
+
+
+def _age_cell(cell: dict[str, Any], age: int | None) -> None:
+    for name in ("knowledge_as_of", "age_seconds"):
+        cell.pop(name, None)
+    if age is not None:
+        cell.update({"knowledge_as_of": _AGED_AT[age], "age_seconds": age})
+
+
+def _aged_surface(
+    base: dict[str, Any],
+    *,
+    oldest: int | None = 7200,
+    state: str = "unknown",
+    stale: int = 0,
+    unknown: int = 1,
+    other: tuple[str, int | None] | None = ("unknown", None),
+    own_age: int | None = None,
+    unlisted: int = 0,
+) -> dict[str, Any]:
+    """A ready, fresh cell, perhaps beside a blocked ``other`` (freshness, age), SLA 4000 s."""
+    surf = _two_proof_surface(base)
+    freshness = surf["freshness"]
+    freshness.pop("newest_knowledge_as_of")
+    freshness.update({"state": state, "stale_cell_count": stale, "unknown_cell_count": unknown})
+    freshness.pop("max_age_seconds")
+    if oldest is not None:
+        freshness.update({"max_age_seconds": oldest, "oldest_knowledge_as_of": _AGED_AT[oldest]})
+    _age_cell(surf["cells"][0], own_age)
+    if other is None:
+        surf["cells"].pop()
+        surf["state_breakdown"]["empty"] = 0
+    else:
+        surf["cells"][1]["freshness_state"] = other[0]
+        _age_cell(surf["cells"][1], other[1])
+    surf["state_breakdown"]["complete"] += unlisted
+    return surf
+
+
+@pytest.mark.parametrize("proof", ["both", "max_age_seconds", "oldest_knowledge_as_of"])
+def test_round21_undated_cell_does_not_stand_in_for_one_proven_expired(
+    sample_coverage_surface_payload: dict[str, Any], proof: str
+) -> None:
+    def read(**options: Any) -> Any:
+        surf = _aged_surface(sample_coverage_surface_payload, **options)
+        for name in ("max_age_seconds", "oldest_knowledge_as_of"):
+            if proof not in ("both", name):
+                surf["freshness"].pop(name, None)
+        return _read_ready(surf)
+
+    refused = ["freshness.stale_cell_count:unattributed_stale_cells"]
+    assert _coverage_violations(read()) == refused
+    # Counting the expired cell, or leaving the undated one out, changes nothing.
+    assert _coverage_violations(read(stale=1)) == refused
+    assert read(other=None).status_code == 422
+    # Within the SLA, or with a cell left out that may be the expired one, it is usable.
+    for options in ({"oldest": 3600}, {"unlisted": 1}, {"unlisted": 1, "stale": 1}):
+        resp = read(**options)
+        assert resp.status_code == 200, resp.text
+        assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150]
+    # So it is beside a cell labelled as the expired one.
+    expired = read(other=("stale", None), state="stale", stale=1, unknown=0)
+    assert expired.status_code == 200, expired.text
+
+
+def test_round21_expired_cell_of_another_age_does_not_explain_the_oldest(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    for age, unlisted, status in ((5400, 0, 422), (5400, 1, 200), (7200, 0, 200), (None, 0, 200)):
+        surf = _aged_surface(
+            sample_coverage_surface_payload,
+            state="stale",
+            stale=1,
+            unknown=0,
+            other=("stale", age),
+            unlisted=unlisted,
+        )
+        assert _read_ready(surf).status_code == status, (age, unlisted)
+
+
+def _fresh_cell_is_possible(
+    *,
+    oldest: int | None,
+    state: str,
+    stale: int,
+    unknown: int,
+    listed: list[tuple[str, int | None]],
+    unlisted: int,
+) -> bool:
+    """Search every way to fill in the cells for one the published summary describes."""
+    for rest in itertools.product(
+        [("fresh", None), ("fresh", 3600), ("stale", None), ("stale", 7200), ("unknown", None)],
+        repeat=unlisted,
+    ):
+        for undated in itertools.product([None, 3600, 7200], repeat=len(listed)):
+            cells = [
+                (label, age if age is not None else guess)
+                for (label, age), guess in zip(listed, undated, strict=True)
+            ] + list(rest)
+            labels = [label for label, _ in cells]
+            ages = [age for _, age in cells if age is not None]
+            if (
+                all(label == "stale" for label, age in cells if age is not None and age > 4000)
+                and all(age is None for label, age in cells if label == "unknown")
+                and (oldest is None or (ages and max(ages) == oldest))
+                and stale <= labels.count("stale")
+                and unknown <= labels.count("unknown")
+                and (state not in ("stale", "unknown") or state in labels)
+            ):
+                return True
+    return False
+
+
+def test_round21_small_surfaces_agree_with_an_exhaustive_search(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """Usable exactly when some set of cells fits everything the surface states."""
+    from modules.external_data.infrastructure.data_platform_client import (
+        DataPlatformValidationError,
+    )
+    from packages.oday_data_product_contracts_client.models.coverage_surface import (
+        CoverageSurface,
+    )
+
+    client = MarketDataFacade(transport=InMemoryDataPlatformTransport()).client
+
+    def accepted(options: dict[str, Any]) -> bool:
+        surf = _aged_surface(sample_coverage_surface_payload, **options)
+        try:
+            client.validate_coverage_surface(CoverageSurface.from_dict(surf))
+        except DataPlatformValidationError:
+            return False
+        return True
+
+    others = [
+        None,
+        ("fresh", None),
+        ("fresh", 3600),
+        ("stale", None),
+        ("stale", 3600),
+        ("stale", 5400),
+        ("stale", 7200),
+        ("unknown", None),
+    ]
+    verdicts: dict[bool, int] = {True: 0, False: 0}
+    for other, own_age, unlisted, oldest, state, stale, unknown in itertools.product(
+        others, (None, 3600), (0, 1), (None, 3600, 7200), ("fresh", "stale", "unknown"), (0, 1), (0, 1)
+    ):
+        if oldest is not None and other is not None and (other[1] or 0) > oldest:
+            continue  # Refused for a cell older than the oldest.
+        options = {
+            "other": other,
+            "own_age": own_age,
+            "unlisted": unlisted,
+            "oldest": oldest,
+            "state": state,
+            "stale": stale,
+            "unknown": unknown,
+        }
+        listed = [("fresh", own_age), *([other] if other is not None else [])]
+        labels = [label for label, _ in listed]
+        expected = (
+            _fresh_cell_is_possible(
+                oldest=oldest,
+                state=state,
+                stale=stale,
+                unknown=unknown,
+                listed=listed,
+                unlisted=unlisted,
+            )
+            # The counts include at least the cells listed, and "fresh" admits none expired.
+            and stale >= labels.count("stale")
+            and unknown >= labels.count("unknown")
+            and not (state == "fresh" and (stale or (oldest or 0) > 4000))
+        )
+        assert accepted(options) is expected, options
+        verdicts[expected] += 1
+
+        # Evidence proven expired stays refused when its cell is relabelled as undated.
+        if not expected and other is not None and oldest == 7200 and not unlisted:
+            assert not accepted({**options, "other": ("unknown", None), "unknown": 1}), options
+    assert min(verdicts.values()) > 50
+
+
+@pytest.mark.parametrize(
+    "told_by", ["reason_on_other_proof", "reason_on_unlisted_proof", "unattributed_gap"]
+)
+def test_round21_one_unseen_cell_is_shared_by_everything_that_needs_it(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    told_by: str,
+) -> None:
+    """An expired cell told of by a reason or gap leaves no room for an undated one."""
+    for unlisted, undated, status in ((1, 0, 200), (1, 1, 422), (2, 1, 200)):
+        surf = _aged_surface(
+            sample_coverage_surface_payload,
+            oldest=None,
+            state="stale",
+            stale=1,
+            unknown=undated,
+            other=("stale", None),
+            unlisted=unlisted,
+        )
+        if told_by == "unattributed_gap":
+            surf["cells"][0].pop("search_execution_ids", None)
+            surf["cells"][1]["search_execution_ids"] = ["search-2"]
+            surf["blockers"] = [
+                _invalidating_gap(
+                    sample_data_gap_payload,
+                    "stale_beyond_sla",
+                    "stale",
+                    search_execution_ids=["search-3"],
+                )
+            ]
+        else:
+            if told_by == "reason_on_other_proof":
+                surf["cells"][0].pop("coverage_ids")  # It may be the one on proof-3.
+            surf["readiness_reasons"] = [
+                {**_reason("stale_beyond_sla"), "coverage_ids": ["proof-3"]}
+            ]
+        resp = _read_ready(surf)
+        assert resp.status_code == status, (unlisted, undated, resp.text)
+
+
+def test_round21_gap_only_surfaces_stay_displayable(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """Nothing observed yet leaves the surface undated without any cell of unknown age."""
+    surf = _scoped_surface(sample_coverage_surface_payload)
+    surf["readiness"] = surf["cells"][0]["readiness"] = "blocked"
+    surf["cells"][0]["freshness_state"] = "not_applicable"
+    surf["freshness"]["state"] = "unknown"
+    empty = json.loads(json.dumps(surf))
+    empty["cells"] = []
+    empty["state_breakdown"]["complete"] = 0
+    surf["knowledge_as_of"] = "2026-08-13T22:00:00Z"
+    _assert_coverage_schema_valid(surf, empty)
+    for payload in (surf, empty):
+        resp = _get_coverage(documents=(payload,), surface_id="cov-surface-001")
+        assert resp.status_code == 200, resp.text
