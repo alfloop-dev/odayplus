@@ -81,6 +81,7 @@ from packages.oday_data_product_contracts_client.models.catchment_profile import
     CatchmentTrafficAccess,
 )
 from packages.oday_data_product_contracts_client.models.coverage_surface import (
+    CoverageCell,
     CoverageSurface,
     DataGap,
     DataGapDocument,
@@ -318,6 +319,23 @@ _VALID_COVERAGE_SURFACE_READINESS = frozenset({
     "unknown",
 })
 _STALE_REASON_CODE = "stale_beyond_sla"
+_QUARANTINED_REASON_CODE = "quarantined_partition"
+_UNKNOWN_FRESHNESS_REASON_CODE = "freshness_unknown"
+# Reasons explain a readiness verdict. These are the only ones that can explain
+# "ready"; any other contradicts it, however low the producer put its severity.
+_READY_REASON_CODES = frozenset({
+    "complete_coverage",
+    "valid_zero_evidence",
+    "point_in_time_withheld",
+})
+# Gaps that say published evidence must not be relied on, whether or not the
+# producer also marked them as blocking.
+_INVALIDATING_GAP_CODES = frozenset({
+    _STALE_REASON_CODE,
+    _QUARANTINED_REASON_CODE,
+    _UNKNOWN_FRESHNESS_REASON_CODE,
+})
+_INVALIDATING_GAP_KINDS = frozenset({"stale", "quarantined"})
 _ALLOWED_FOUNDATION_BACKENDS = frozenset({"local", "gcs", "s3"})
 _COMPLETE_COVERAGE_STATES = frozenset({"complete", "empty"})
 _VALID_COVERAGE_STATES = frozenset({
@@ -899,7 +917,11 @@ def select_matching_status_history(
     target_prop_id: str | None,
     contract_id: str = "emgi.property-observation.v1",
 ) -> ListingStatusHistory | None:
-    """Select a unique ListingStatusHistory for an observation or property, rejecting conflicts."""
+    """Select a unique ListingStatusHistory for an observation or property, rejecting conflicts.
+
+    Several listings at one property each have their own history: none of them is
+    *the* history of the property, but only two versions for one listing conflict.
+    """
     if listing_obs is not None:
         matched = [
             hist
@@ -916,7 +938,7 @@ def select_matching_status_history(
     for hist in matched:
         if not any(existing == hist for existing in distinct):
             distinct.append(hist)
-    if len(distinct) > 1:
+    if len({hist.listing_obs_id for hist in distinct}) != len(distinct):
         raise DataPlatformValidationError(
             "ListingStatusHistory target match is ambiguous",
             details={
@@ -1009,8 +1031,12 @@ def same_h3_cell(left: Any, right: Any) -> bool:
 
 
 def names_market_cell(target: Any, *, cell_id: Any, h3_index: Any) -> bool:
-    """Whether ``target`` names a cell by its H3 index or by its exact ``cell_id``."""
-    return any(value == target or same_h3_cell(value, target) for value in (cell_id, h3_index))
+    """Whether ``target`` names a cell by its exact ``cell_id`` or by its H3 index.
+
+    Only the H3 index ignores letter case: a ``cell_id`` is an opaque key, even
+    when it happens to look like the index of some other cell.
+    """
+    return target in (cell_id, h3_index) or same_h3_cell(h3_index, target)
 
 
 def coverage_cell_value_matches(name: str, value: Any, target: Any) -> bool:
@@ -1394,7 +1420,12 @@ def _validate_component_manifest_refs(
     *,
     seen_digests: dict[tuple[str, ...], str],
 ) -> None:
-    """Verify component manifest reference identities, numeric bounds, and sha256 digests."""
+    """Verify component manifest reference identities, numeric bounds, and sha256 digests.
+
+    ``sha256`` digests the component itself, so it must agree wherever the same
+    component or the same stored object is referenced. Source and feature
+    manifests are lineage: one manifest may feed many different components.
+    """
     for ref in refs:
         component_id = getattr(ref, "component_id", None)
         valid_comp_id = isinstance(component_id, str) and (1 <= len(component_id.strip()) <= 200)
@@ -1417,16 +1448,12 @@ def _validate_component_manifest_refs(
         )
         if valid_sha and valid_comp_id and valid_contract_id:
             digest = sha256.strip().lower()
-            kind_raw = getattr(ref, "component_kind", None)
-            kind_str = str(getattr(kind_raw, "value", kind_raw)).strip().upper()
             keys: list[tuple[str, ...]] = [
-                ("component", kind_str, component_id.strip(), contract_id.strip()),
-                ("component_contract", component_id.strip(), contract_id.strip()),
+                ("component", component_id.strip(), contract_id.strip()),
             ]
-            for opt_field in ("source_manifest_id", "feature_manifest_id", "storage_uri"):
-                opt_val = getattr(ref, opt_field, None)
-                if isinstance(opt_val, str) and opt_val.strip():
-                    keys.append((opt_field, opt_val.strip()))
+            storage_uri = getattr(ref, "storage_uri", None)
+            if isinstance(storage_uri, str) and storage_uri.strip():
+                keys.append(("storage_uri", storage_uri.strip()))
             conflict = any(
                 key in seen_digests and seen_digests[key] != digest for key in keys
             )
@@ -1460,6 +1487,13 @@ def validate_component_digests(
         _validate_component_manifest_refs(
             owner.component_manifest_refs, violations, seen_digests=seen_digests
         )
+
+
+def _hashable_coordinates(value: Any) -> Any:
+    """Coordinates as nested tuples, so equal positions compare equal as a key."""
+    if isinstance(value, (list, tuple)):
+        return tuple(_hashable_coordinates(item) for item in value)
+    return value if isinstance(value, (str, int, float)) else repr(value)
 
 
 def _validate_h3_cells(
@@ -3846,6 +3880,37 @@ class DataPlatformClient:
             )
 
     @staticmethod
+    def _coverage_cell_place(spatial_grain: str, cell: CoverageCell) -> Any:
+        """The place a cell reports on, in the spatial unit its surface declares.
+
+        Other spatial fields are auxiliary and must neither separate nor merge
+        cells. Only when the declared unit is not published are cells compared by
+        everything that is, so that indistinguishable ones still count as one.
+        """
+        geometry = cell.query_geometry
+        h3_index = cell.h3_index or (geometry and geometry.h3_index) or None
+        admin_code = cell.admin_code or (geometry and geometry.admin_code) or None
+        shape: Any = None
+        if geometry is not None and geometry.coordinates is not None:
+            shape = (
+                geometry.geometry_type,
+                geometry.srid,
+                _hashable_coordinates(geometry.coordinates),
+            )
+        units = {
+            "h3_cell": h3_index and h3_index.lower(),
+            "admin_code": admin_code,
+            "geometry": shape,
+            "entity": cell.entity_id,
+            "global": "global",
+        }
+        place = units.get(spatial_grain)
+        if place is not None:
+            return (spatial_grain, place)
+        published = (units["h3_cell"], admin_code, shape)
+        return published if any(unit is not None for unit in published) else None
+
+    @staticmethod
     def _coverage_cell_conflicts(surface: CoverageSurface) -> list[str]:
         """Find cells that give one place and period more than one answer.
 
@@ -3861,10 +3926,8 @@ class DataPlatformClient:
                 violations.append("cells.cell_id:duplicate")
             seen_ids.add(cell.cell_id)
 
-            place: Any = cell.h3_index.lower() if cell.h3_index is not None else cell.admin_code
-            if place is None and cell.query_geometry is not None:
-                place = repr(cell.query_geometry)
-            if place is None and cell.entity_id is None and surface.spatial_grain != "global":
+            place = DataPlatformClient._coverage_cell_place(surface.spatial_grain, cell)
+            if place is None and cell.entity_id is None:
                 continue
             window = cell.time_window and tuple(
                 _parse_iso_timestamp(bound) or bound
@@ -3875,6 +3938,18 @@ class DataPlatformClient:
             if answers.setdefault(key, answer) != answer:
                 violations.append("cells:ambiguous_target")
         return sorted(set(violations))
+
+    @staticmethod
+    def _declared_cell_count(surface: CoverageSurface, code: str) -> int:
+        """How many cells the surface says ``code`` affects; declaring it means at least one."""
+        return max(
+            (
+                max(1, reason.affected_cell_count)
+                for reason in surface.readiness_reasons
+                if reason.code == code
+            ),
+            default=0,
+        )
 
     def validate_coverage_surface(
         self,
@@ -3891,6 +3966,13 @@ class DataPlatformClient:
             surface, "scope_principal_id", max_len=None, prefix="", violations=violations
         )
         violations.extend(self._coverage_cell_conflicts(surface))
+        invalidating_gaps = [
+            blocker
+            for blocker in surface.blockers
+            if blocker.reason_code in _INVALIDATING_GAP_CODES
+            or blocker.gap_kind in _INVALIDATING_GAP_KINDS
+        ]
+        invalidated_cell_ids = {gap.cell_id for gap in invalidating_gaps if gap.cell_id is not None}
         surface_readiness = getattr(surface.readiness, "value", surface.readiness)
         if not isinstance(surface_readiness, str) or surface_readiness not in _VALID_COVERAGE_SURFACE_READINESS:
             violations.append("readiness:enum")
@@ -3901,6 +3983,10 @@ class DataPlatformClient:
                 violations.append("readiness:contradicts_degrading_reason")
             if any(blocker.blocking is True for blocker in surface.blockers):
                 violations.append("readiness:contradicts_blocking_blocker")
+            if any(reason.code not in _READY_REASON_CODES for reason in surface.readiness_reasons):
+                violations.append("readiness:contradicts_reason_code")
+            if invalidating_gaps:
+                violations.append("readiness:contradicts_declared_gap")
         _validate_numeric_bounds(
             surface,
             {
@@ -4045,6 +4131,8 @@ class DataPlatformClient:
             )
 
         actual_stale_cells = 0
+        actual_unknown_cells = 0
+        unready_cells = 0
         for cell in surface.cells:
             if (cell.readiness == "ready" or surface_readiness == "ready") and any(
                 reason.severity == "blocking" for reason in cell.reasons
@@ -4054,6 +4142,14 @@ class DataPlatformClient:
                 reason.severity == "degrading" for reason in cell.reasons
             ):
                 violations.append("cells.readiness:contradicts_degrading_reason")
+            if (cell.readiness == "ready" or surface_readiness == "ready") and any(
+                reason.code not in _READY_REASON_CODES for reason in cell.reasons
+            ):
+                violations.append("cells.readiness:contradicts_reason_code")
+            if cell.readiness == "ready" and cell.cell_id in invalidated_cell_ids:
+                violations.append("cells.readiness:contradicts_declared_gap")
+            if cell.readiness != "ready":
+                unready_cells += 1
             _validate_bool_field(cell, "is_complete", prefix="cells.", violations=violations)
             _validate_bool_field(
                 cell, "negative_evidence_valid", prefix="cells.", violations=violations
@@ -4137,6 +4233,12 @@ class DataPlatformClient:
                 cell_readiness == "ready" or surface_readiness == "ready"
             ):
                 violations.append("cells.freshness_state:unknown_when_ready")
+            if cell_freshness == "fresh" and any(
+                reason.code == _UNKNOWN_FRESHNESS_REASON_CODE for reason in cell.reasons
+            ):
+                violations.append("cells.freshness_state:contradicts_unknown_reason")
+            if cell_freshness == "unknown":
+                actual_unknown_cells += 1
             if cell_freshness == "stale" or cell_exceeds_sla:
                 actual_stale_cells += 1
 
@@ -4201,11 +4303,22 @@ class DataPlatformClient:
         breakdown = surface.state_breakdown
         if sum(getattr(breakdown, name) for name in _COVERAGE_STATE_COUNT_FIELDS) == len(
             surface.cells
-        ) and (
-            freshness.stale_cell_count > actual_stale_cells
-            or (actual_stale_cells == 0 and (declared_stale_counts or freshness_state == "stale"))
         ):
-            violations.append("freshness.stale_cell_count:unattributed_stale_cells")
+            if freshness.stale_cell_count > actual_stale_cells or (
+                actual_stale_cells == 0 and (declared_stale_counts or freshness_state == "stale")
+            ):
+                violations.append("freshness.stale_cell_count:unattributed_stale_cells")
+            # Likewise for undated and quarantined evidence.
+            if (
+                max(
+                    freshness.unknown_cell_count,
+                    self._declared_cell_count(surface, _UNKNOWN_FRESHNESS_REASON_CODE),
+                )
+                > actual_unknown_cells
+            ):
+                violations.append("freshness.unknown_cell_count:unattributed_unknown_cells")
+            if self._declared_cell_count(surface, _QUARANTINED_REASON_CODE) > unready_cells:
+                violations.append("cells.readiness:unattributed_quarantined_cells")
         if surface_readiness == "ready":
             if freshness_state in ("stale", "unknown"):
                 violations.append(f"freshness.state:{freshness_state}_when_ready")
@@ -4215,6 +4328,12 @@ class DataPlatformClient:
                 and freshness.stale_cell_count > 0
             ):
                 violations.append("freshness.stale_cell_count:nonzero_when_ready")
+            if (
+                isinstance(freshness.unknown_cell_count, int)
+                and not isinstance(freshness.unknown_cell_count, bool)
+                and freshness.unknown_cell_count > 0
+            ):
+                violations.append("freshness.unknown_cell_count:nonzero_when_ready")
 
         for blocker in surface.blockers:
             _validate_data_gap_item(

@@ -3914,3 +3914,226 @@ def test_round14_quarantined_complete_cell_is_shown_as_blocked_never_ready(
     assert shown.status_code == 200, shown.text
     (cell,) = shown.json()["cells"]
     assert (cell["readiness"], cell["quarantine_reason"]) == ("blocked", "authorization revoked")
+
+
+# ---------------------------------------------------------------------------
+# Round 15: the declared spatial unit and every declared verdict are honoured
+# ---------------------------------------------------------------------------
+
+
+def _point(longitude: float, **extra: Any) -> dict[str, Any]:
+    return {
+        "geometry_type": "POINT",
+        "coordinates": [longitude, 25.03],
+        "srid": 4326,
+        **extra,
+    }
+
+
+_OTHER_H3 = "89283082803ffff"
+
+
+@pytest.mark.parametrize(
+    "grain,first,second",
+    [
+        # Auxiliary H3 indexes must not split one administrative area.
+        ("admin_code", {}, {"h3_index": _OTHER_H3}),
+        ("admin_code", {}, {"h3_index": None}),
+        ("admin_code", {"query_geometry": _point(121.56)}, {"query_geometry": _point(121.57)}),
+        # Nor may an auxiliary admin code split one H3 cell or one geometry.
+        ("h3_cell", {}, {"admin_code": "63000020"}),
+        (
+            "geometry",
+            {"query_geometry": _point(121.0)},
+            {"query_geometry": _point(121), "admin_code": "63000020", "h3_index": _OTHER_H3},
+        ),
+        (
+            "entity",
+            {"entity_type": "store", "entity_id": "store-1"},
+            {"entity_type": "store", "entity_id": "store-1", "h3_index": _OTHER_H3},
+        ),
+        ("global", {}, {"h3_index": _OTHER_H3, "admin_code": "63000020"}),
+        # The declared unit is missing and nothing else tells the two apart.
+        ("geometry", {}, {}),
+    ],
+)
+def test_round15_coverage_conflict_follows_the_declared_spatial_grain(
+    sample_coverage_surface_payload: dict[str, Any],
+    grain: str,
+    first: dict[str, Any],
+    second: dict[str, Any],
+) -> None:
+    surf = _two_cell_surface(sample_coverage_surface_payload, cell_id="area-1", **second)
+    surf["spatial_grain"] = grain
+    surf["cells"][0].update({"cell_id": "area-0", **first})
+    _assert_coverage_schema_valid(surf)
+    for _ in range(2):
+        for query in _COVERAGE_CELL_QUERIES:
+            resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001", **query)
+            assert "cells:ambiguous_target" in _coverage_violations(resp)
+        surf["cells"].reverse()
+
+
+@pytest.mark.parametrize(
+    "grain,first,second",
+    [
+        (
+            "geometry",
+            {"h3_index": None, "query_geometry": _point(121.56)},
+            {"h3_index": None, "query_geometry": _point(121.561)},
+        ),
+        ("geometry", {"query_geometry": _point(121.56)}, {"query_geometry": _point(121.561)}),
+        ("admin_code", {}, {"admin_code": "63000020"}),
+        ("h3_cell", {}, {"h3_index": _OTHER_H3}),
+        (
+            "entity",
+            {"entity_type": "store", "entity_id": "store-1"},
+            {"entity_type": "store", "entity_id": "store-2"},
+        ),
+        ("global", {}, {"business_date": "2026-08-02"}),
+    ],
+)
+def test_round15_coverage_keeps_distinct_places_in_the_declared_spatial_grain(
+    sample_coverage_surface_payload: dict[str, Any],
+    grain: str,
+    first: dict[str, Any],
+    second: dict[str, Any],
+) -> None:
+    surf = _two_cell_surface(sample_coverage_surface_payload, cell_id="area-1", **second)
+    surf["spatial_grain"] = grain
+    surf["cells"][0].update({"cell_id": "area-0", **first})
+    _assert_coverage_schema_valid(surf)
+    resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001")
+    assert resp.status_code == 200, resp.text
+    assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150, 0]
+
+
+def _reason(code: str, severity: str = "informational") -> dict[str, Any]:
+    return {"code": code, "severity": severity, "affected_cell_count": 1, "detail": "declared"}
+
+
+@pytest.mark.parametrize("severity", ["informational", "degrading", "blocking"])
+@pytest.mark.parametrize("places", [("cell", "surface"), ("cell",), ("surface",)])
+@pytest.mark.parametrize(
+    "code", ["quarantined_partition", "freshness_unknown", "source_error", "no_coverage_evidence"]
+)
+def test_round15_a_declared_defect_is_never_served_as_ready(
+    sample_coverage_surface_payload: dict[str, Any],
+    code: str,
+    places: tuple[str, ...],
+    severity: str,
+) -> None:
+    surf = _without_newest(sample_coverage_surface_payload)
+    expected = set()
+    if "cell" in places:
+        surf["cells"][0]["reasons"] = [_reason(code, severity)]
+        expected.add("cells.readiness:contradicts_reason_code")
+    if "surface" in places:
+        surf["readiness_reasons"] = [_reason(code, severity)]
+        expected.add("readiness:contradicts_reason_code")
+    _assert_coverage_schema_valid(surf)
+    assert expected <= set(_coverage_violations(_get_coverage(documents=(surf,))))
+
+    # A gap surface may not leave its only cell looking usable either.
+    surf["readiness"] = "usable_with_gaps"
+    if code in ("quarantined_partition", "freshness_unknown"):
+        _coverage_violations(_get_coverage(documents=(surf,)))
+
+    # Labelled for what it is, the same gap stays displayable.
+    surf["readiness"] = surf["cells"][0]["readiness"] = "blocked"
+    if code == "freshness_unknown":
+        surf["cells"][0]["freshness_state"] = surf["freshness"]["state"] = "unknown"
+        surf["freshness"]["unknown_cell_count"] = 1
+    _assert_coverage_schema_valid(surf)
+    shown = _get_coverage(documents=(surf,))
+    assert shown.status_code == 200, shown.text
+    assert shown.json()["readiness"] == shown.json()["cells"][0]["readiness"] == "blocked"
+
+
+def test_round15_unknown_cell_count_contradicts_ready(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    surf = _without_newest(sample_coverage_surface_payload)
+    surf["freshness"]["unknown_cell_count"] = 1
+    _assert_coverage_schema_valid(surf)
+    violations = _coverage_violations(_get_coverage(documents=(surf,)))
+    assert "freshness.unknown_cell_count:nonzero_when_ready" in violations
+    # Every cell is published, so the undated one must be recognisable.
+    surf["readiness"] = surf["cells"][0]["readiness"] = "usable_with_gaps"
+    violations = _coverage_violations(_get_coverage(documents=(surf,)))
+    assert violations == ["freshness.unknown_cell_count:unattributed_unknown_cells"]
+    surf["cells"][0]["freshness_state"] = "unknown"
+    assert _get_coverage(documents=(surf,)).status_code == 200
+
+
+def test_round15_one_quarantined_cell_does_not_hide_the_usable_one(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    surf = _two_cell_surface(
+        sample_coverage_surface_payload, cell_id=_OTHER_H3, h3_index=_OTHER_H3
+    )
+    surf["readiness"] = "usable_with_gaps"
+    surf["readiness_reasons"] = [_reason("quarantined_partition")]
+    violations = _coverage_violations(_get_coverage(documents=(surf,)))
+    assert violations == ["cells.readiness:unattributed_quarantined_cells"]
+
+    surf["cells"][1].update(
+        {"readiness": "blocked", "reasons": [_reason("quarantined_partition")]}
+    )
+    _assert_coverage_schema_valid(surf)
+    shown = _get_coverage(documents=(surf,))
+    assert shown.status_code == 200, shown.text
+    assert [cell["readiness"] for cell in shown.json()["cells"]] == ["ready", "blocked"]
+
+
+@pytest.mark.parametrize("code", ["complete_coverage", "valid_zero_evidence", "point_in_time_withheld"])
+def test_round15_reasons_that_explain_ready_stay_ready(
+    sample_coverage_surface_payload: dict[str, Any], code: str
+) -> None:
+    surf = _without_newest(sample_coverage_surface_payload)
+    surf["readiness_reasons"] = surf["cells"][0]["reasons"] = [_reason(code)]
+    _assert_coverage_schema_valid(surf)
+    resp = _get_coverage(documents=(surf,))
+    assert (resp.status_code, resp.json()["readiness"]) == (200, "ready")
+
+
+@pytest.mark.parametrize(
+    "reason_code,gap_kind,contradicts",
+    [
+        ("quarantined_partition", "quarantined", True),
+        ("stale_beyond_sla", "stale", True),
+        ("freshness_unknown", "partial", True),
+        # A gap the producer says does not block, about evidence that still stands.
+        ("partial_partition_coverage", "partial", False),
+    ],
+)
+def test_round15_non_blocking_gap_that_invalidates_evidence_contradicts_ready(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    reason_code: str,
+    gap_kind: str,
+    contradicts: bool,
+) -> None:
+    surf = _without_newest(sample_coverage_surface_payload)
+    gap = json.loads(json.dumps(sample_data_gap_payload["gaps"][0]))
+    gap.update(
+        {
+            "reason_code": reason_code,
+            "gap_kind": gap_kind,
+            "blocking": False,
+            "surface_id": "cov-surface-001",
+            "cell_id": surf["cells"][0]["cell_id"],
+            "remediation": "manual_review",
+        }
+    )
+    surf["blockers"] = [gap]
+    _assert_coverage_schema_valid(surf)
+    resp = _get_coverage(documents=(surf,))
+    if contradicts:
+        assert _coverage_violations(resp) == [
+            "readiness:contradicts_declared_gap",
+            "cells.readiness:contradicts_declared_gap",
+        ]
+        surf["readiness"] = surf["cells"][0]["readiness"] = "blocked"
+        resp = _get_coverage(documents=(surf,))
+    assert resp.status_code == 200, resp.text

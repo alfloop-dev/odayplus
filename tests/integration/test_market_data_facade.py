@@ -7179,7 +7179,7 @@ def test_round14_either_h3_spelling_finds_the_cell_but_cell_ids_stay_exact(
             facade.get_market_cell_profile(query, **scope)
 
 
-def _with_component(doc, section, sha256, *, places=("document", "item")):
+def _with_component(doc, section, sha256, *, places=("document", "item"), **ref_fields):
     """Publish the same synthetic rent component on a document and/or its items."""
     ref = {
         "component_id": "rent-001",
@@ -7188,6 +7188,7 @@ def _with_component(doc, section, sha256, *, places=("document", "item")):
         "source_manifest_id": "source-rent-001",
         "storage_uri": "file:///synthetic/rent-001",
         "sha256": sha256,
+        **ref_fields,
     }
     doc = copy.deepcopy(doc)
     doc["component_manifest_refs"] = [dict(ref)] if "document" in places else []
@@ -7233,3 +7234,151 @@ def test_round14_component_digest_conflict_is_found_across_compared_documents(
                 )
             else:
                 assert _compare_rent(documents, **kwargs) in ("site-2500", "cell-2500")
+
+
+# ===========================================================================
+# Round 15: identity is neither widened nor narrowed by shared attributes
+# ===========================================================================
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "ref_fields,conflicting",
+    [
+        # Another component fed by the same source and feature manifests.
+        ({"component_id": "rent-002", "storage_uri": "file:///synthetic/rent-002"}, False),
+        ({"contract_id": "emgi.rent.v2", "storage_uri": "file:///synthetic/rent-002"}, False),
+        # The same component, or the same stored object, under another lineage.
+        ({"source_manifest_id": "source-rent-002", "storage_uri": None}, True),
+        ({"component_kind": "CUSTOM", "storage_uri": None}, True),
+        ({"component_id": "rent-002", "source_manifest_id": "source-rent-002"}, True),
+    ],
+)
+def test_round15_component_digest_belongs_to_the_component_not_its_lineage(
+    sample_site_context_payload, expansion_principal, reverse, ref_fields, conflicting
+):
+    contract = "emgi.site-market-context.v1"
+    lineage = {"feature_manifest_id": "feature-rent-001"}
+    expensive = _with_component(
+        _rent_site(sample_site_context_payload, "site-3000", 3000.0),
+        "contexts",
+        "a" * 64,
+        places=("item",),
+        **lineage,
+    )
+    cheap = _with_component(
+        _rent_site(sample_site_context_payload, "site-2500", 2500.0),
+        "contexts",
+        "b" * 64,
+        places=("item",),
+        **{**lineage, **ref_fields},
+    )
+    merged = copy.deepcopy(expensive)
+    merged["contexts"] += cheap["contexts"]
+    for payloads in ([expensive, cheap], [merged]):
+        documents = [(contract, payload) for payload in payloads]
+        site_ids = ["site-3000", "site-2500"]
+        if reverse:
+            documents.reverse()
+            site_ids.reverse()
+        kwargs = {"site_ids": site_ids, "principal": expansion_principal}
+        if conflicting:
+            _assert_compare_refused("component_manifest_refs.sha256:conflict", documents, **kwargs)
+        else:
+            assert _compare_rent(documents, **kwargs) == "site-2500"
+
+
+def test_round15_cell_id_that_looks_like_an_h3_index_is_matched_exactly(
+    sample_site_context_payload, sample_cell_profile_payload, expansion_principal
+):
+    """``cell_id`` spells one H3 cell while the profile describes another one."""
+    actual = "8928308280bffff"
+    documents = [
+        ("emgi.site-market-context.v1", _rent_site(sample_site_context_payload, "site-3000", 3000.0)),
+        (
+            "emgi.market-cell-profile.v1",
+            _rent_cell(sample_cell_profile_payload, _H3_LOWER, actual, 2500.0),
+        ),
+    ]
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.market-cell-profile.v1", "doc-0", documents[1][1])
+    facade = MarketDataFacade(transport=transport, enforce_auth=True)
+    scope = {"tenant_id": "tenant-alpha", "principal": expansion_principal}
+    for query, winner in (
+        (_H3_LOWER, _H3_LOWER),
+        (actual, _H3_LOWER),
+        (actual.upper(), _H3_LOWER),
+        (_H3_UPPER, "site-3000"),
+        ("89283082803ffff", "site-3000"),
+    ):
+        if winner == "site-3000":
+            with pytest.raises(MarketDataNotFoundError):
+                facade.get_market_cell_profile(query, **scope)
+        else:
+            assert facade.get_market_cell_profile(query, **scope).h3_index == actual
+        assert (
+            _compare_rent(
+                documents, site_ids=["site-3000"], cell_ids=[query], principal=expansion_principal
+            )
+            == winner
+        )
+
+
+def _listing_history(listing_obs_id, status, transition_id):
+    history = _round12_history(status)
+    history["listing_obs_id"] = listing_obs_id
+    history["transitions"][0].update(
+        {"listing_obs_id": listing_obs_id, "transition_id": transition_id}
+    )
+    return history
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_round15_histories_of_different_listings_do_not_conflict(
+    sample_property_observation_payload, site_reviewer_principal, split, reverse
+):
+    base = sample_property_observation_payload
+    doc = _round12_doc(base, "listing_observations", "properties")
+    neighbour = copy.deepcopy(doc["listing_observations"][0])
+    neighbour.update({"listing_obs_id": "list-obs-002", "monthly_rent": 88000})
+    doc["listing_observations"].append(neighbour)
+    histories = [
+        _listing_history("list-obs-001", "ACTIVE", "tr-r12-001"),
+        _listing_history("list-obs-002", "REMOVED", "tr-r12-002"),
+    ]
+    if reverse:
+        histories.reverse()
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    def stack(published):
+        if split:
+            return _round12_stack([doc, *(_round12_doc(base, history=h) for h in published)])
+        return _round12_stack([{**copy.deepcopy(doc), "status_histories": list(published)}])
+
+    facade, bridge, _ = stack(histories)
+    by_property = bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope)
+    assert by_property.property_entity.property_id == "prop-tw-001"
+    # Neither listing, and neither history, can stand for the whole property.
+    assert (by_property.listing_observation, by_property.status_history) == (None, None)
+    assert {
+        obs.listing_obs_id: obs.listing_status.value
+        for obs in by_property.observation_document.listing_observations
+    } == {"list-obs-001": "ACTIVE", "list-obs-002": "REMOVED"}
+    assert facade.get_property_listing_evidence(property_id="prop-tw-001", **scope)
+    for listing_id, status, usable in (
+        ("list-obs-001", "ACTIVE", True),
+        ("list-obs-002", "REMOVED", False),
+    ):
+        enrichment = bridge.reconcile_observation_for_listing(listing_id=listing_id, **scope)
+        assert enrichment.listing_observation.listing_status.value == status
+        assert enrichment.is_evidentiary is usable
+
+    # Two versions of one listing's history remain a conflict for the property.
+    conflict = _listing_history("list-obs-002", "ACTIVE", "tr-r12-003")
+    facade, bridge, _ = stack([*histories, conflict])
+    for read in (
+        lambda: facade.get_property_listing_evidence(property_id="prop-tw-001", **scope),
+        lambda: bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope),
+    ):
+        _assert_listing_refused(read, "status_histories:ambiguous_target")
