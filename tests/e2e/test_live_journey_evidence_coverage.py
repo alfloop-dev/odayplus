@@ -8409,4 +8409,3 @@ def test_store_ops_review_contracts_match_domain_models() -> None:
         assert set(fixtures.bj.STORE_OPS_WORKFLOW_FIXED_FIELDS[action]) == fixed
         for field_name, expected in fixtures.bj.STORE_OPS_WORKFLOW_FIXED_FIELDS[action].items():
             assert model_cls.model_fields[field_name].default == expected
-
