@@ -8728,3 +8728,69 @@ def test_round22_property_evidence_cannot_keep_a_listing_it_withdraws(
     kept = bridge.enrich_candidate_site(held_draft(), active)
     assert kept.listing_observation_id == "list-obs-001"
     assert kept.observation_metadata["reconciled_at"] == active.reconciled_at.isoformat()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("told_by", ["observation", "history"])
+def test_round22_held_listing_withdrawn_in_a_document_that_is_not_handed_over(
+    sample_property_observation_payload, site_reviewer_principal, told_by, reverse
+):
+    """The property's own document need not be the one that says its listing is gone."""
+    base = sample_property_observation_payload
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    def read(status):
+        one = _round12_doc(base, "listing_observations")
+        two = copy.deepcopy(one)
+        two["listing_observations"][0]["listing_obs_id"] = "list-obs-002"
+        docs = [_round12_doc(base, "properties"), one, two]
+        if told_by == "observation":
+            one["listing_observations"][0]["listing_status"] = status
+        else:
+            docs.append(_round12_doc(base, history=_round12_history(status)))
+        _, bridge, _ = _round12_stack(docs[::-1] if reverse else docs)
+        return bridge, bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope)
+
+    _, bridge, _ = _round12_stack([base])
+    own = bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope)
+    bridge, gone = read("RENTED")
+    assert gone.listing_observation is None
+    assert gone.observation_document.listing_observations == []
+    draft = bridge.enrich_candidate_site(_round20_draft("tenant-alpha"), own)
+    _assert_draft_refused(
+        bridge, gone, draft, MarketDataValidationError, ["listing_status:withdrawn_or_inactive"]
+    )
+    bridge, offered = read("ACTIVE")
+    assert bridge.enrich_candidate_site(draft, offered).listing_observation_id == "list-obs-001"
+
+
+def test_round22_property_evidence_cannot_contradict_the_listing_a_draft_holds(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    _, bridge, _ = _round12_stack([sample_property_observation_payload])
+    own = bridge.reconcile_observation_for_listing(
+        listing_id="list-obs-001", tenant_id="tenant-alpha", principal=site_reviewer_principal
+    )
+    document = own.observation_document
+    held = document.listing_observations[0]
+
+    def later(observation):
+        return replace(
+            own,
+            listing_observation=None,
+            status_history=None,
+            observation_document=replace(document, listing_observations=[observation]),
+        )
+
+    for observation, violation in (
+        (
+            replace(held, metadata={**held.metadata, "evidence_conflicts": ["properties:ambiguous_target"]}),
+            "properties:ambiguous_target",
+        ),
+        (replace(held, property_id="prop-other"), "properties.property_id:mismatch"),
+    ):
+        draft = bridge.enrich_candidate_site(_round20_draft("tenant-alpha"), own)
+        _assert_draft_refused(
+            bridge, later(observation), draft, MarketDataValidationError, [violation]
+        )
+    assert bridge.enrich_candidate_site(draft, later(held)).listing_observation_id == "list-obs-001"

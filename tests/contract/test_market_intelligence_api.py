@@ -477,9 +477,9 @@ def sample_coverage_surface_payload() -> dict[str, Any]:
             }
         ],
         "state_breakdown": {
-            "complete": 10,
+            "complete": 12,
             "empty": 0,
-            "partial": 2,
+            "partial": 0,
             "saturated": 0,
             "source_error": 0,
             "truncated": 0,
@@ -492,8 +492,8 @@ def sample_coverage_surface_payload() -> dict[str, Any]:
             "unknown_cell_count": 0,
         },
         "search_completeness": {
-            "complete": 10,
-            "partial": 2,
+            "complete": 12,
+            "partial": 0,
             "refinement_required": False,
             "saturated": 0,
             "saturated_partition_keys": [],
@@ -1354,7 +1354,7 @@ def test_unfiltered_coverage_query_returns_the_published_surface_unannotated(
     assert len(data["cells"]) == 1
     # Nothing was narrowed, so the surface is passed through untouched.
     assert "cell_query" not in data["metadata"]
-    assert data["state_breakdown"]["complete"] == 10
+    assert data["state_breakdown"]["complete"] == 12
 
 
 def test_coverage_filter_cannot_reach_another_tenants_cells(
@@ -3562,6 +3562,30 @@ def _assert_coverage_schema_valid(*payloads: dict[str, Any]) -> None:
         assert list(validator.iter_errors(payload)) == []
 
 
+# What a summary that calls everything current also fails once a cell is declared stale.
+_SUMMARY_DENIES_STALE_CELLS = {
+    "freshness.state:contradicts_stale_cells",
+    "freshness.stale_cell_count:understates_stale_cells",
+}
+
+
+def _declared_violations(resp: Any, code: str) -> list[str]:
+    """The violations of a declaration itself, for a surface whose summary reads fresh."""
+    violations = _coverage_violations(resp)
+    if code == "stale_beyond_sla":
+        assert "freshness.state:contradicts_stale_cells" in violations
+    return [name for name in violations if name not in _SUMMARY_DENIES_STALE_CELLS]
+
+
+def _block_for(surf: dict[str, Any], code: str, index: int = 0) -> None:
+    """Show one cell as blocked, labelled for what is declared about it."""
+    surf["cells"][index]["readiness"] = "blocked"
+    state = {"stale_beyond_sla": "stale", "freshness_unknown": "unknown"}.get(code)
+    if state is not None:
+        surf["cells"][index]["freshness_state"] = state
+        surf["freshness"].update({"state": state, f"{state}_cell_count": 1})
+
+
 def _stale_coverage_surface(base: dict[str, Any]) -> dict[str, Any]:
     surf = _ready_coverage_surface(base)
     surf["readiness"] = surf["cells"][0]["readiness"] = "usable_with_gaps"
@@ -3813,10 +3837,10 @@ def test_round14_declared_staleness_is_never_served_as_ready_or_fresh(
     if "surface" in places:
         surf["readiness_reasons"] = [reason]
     _assert_coverage_schema_valid(surf)
-    scopes = {"cell": "cells.", "surface": ""}
     violations = _coverage_violations(_get_coverage(documents=(surf,)))
-    for place in places:
-        assert f"{scopes[place]}readiness:exceeds_sla" in violations
+    assert "readiness:exceeds_sla" in violations
+    if "cell" in places:
+        assert "cells.readiness:contradicts_declared_reason" in violations
     assert "freshness.state:contradicts_stale_cells" in violations
     assert "freshness.stale_cell_count:understates_stale_cells" in violations
 
@@ -3829,8 +3853,9 @@ def test_round14_declared_staleness_is_never_served_as_ready_or_fresh(
     surf["freshness"].update({"state": "stale", "stale_cell_count": 1})
     violations = _coverage_violations(_get_coverage(documents=(surf,)))
     assert (
-        "cells.freshness_state:exceeds_sla" in violations
-        or "freshness.stale_cell_count:unattributed_stale_cells" in violations
+        "cells.readiness:contradicts_declared_reason" in violations
+        if "cell" in places
+        else "freshness.stale_cell_count:unattributed_stale_cells" in violations
     )
 
     # Labelled as stale throughout, the same gap stays displayable.
@@ -3854,7 +3879,7 @@ def test_round14_degraded_or_undated_evidence_is_never_served_as_ready(
     if place == "cell":
         degraded["cells"][0]["reasons"] = [reason]
         undated["cells"][0]["freshness_state"] = "unknown"
-        expected = ("cells.readiness:contradicts_degrading_reason", "cells.freshness_state:unknown_when_ready")
+        expected = ("cells.readiness:contradicts_declared_reason", "cells.freshness_state:unknown_when_ready")
     else:
         degraded["readiness_reasons"] = [reason]
         undated["freshness"]["state"] = "unknown"
@@ -3999,7 +4024,7 @@ def test_round15_a_declared_defect_is_never_served_as_ready(
     expected = set()
     if "cell" in places:
         surf["cells"][0]["reasons"] = [_reason(code, severity)]
-        expected.add("cells.readiness:contradicts_reason_code")
+        expected.add("cells.readiness:contradicts_declared_reason")
     if "surface" in places:
         surf["readiness_reasons"] = [_reason(code, severity)]
         expected.add("readiness:contradicts_reason_code")
@@ -4008,8 +4033,7 @@ def test_round15_a_declared_defect_is_never_served_as_ready(
 
     # A gap surface may not leave its only cell looking usable either.
     surf["readiness"] = "usable_with_gaps"
-    if code in ("quarantined_partition", "freshness_unknown"):
-        _coverage_violations(_get_coverage(documents=(surf,)))
+    _coverage_violations(_get_coverage(documents=(surf,)))
 
     # Labelled for what it is, the same gap stays displayable.
     surf["readiness"] = surf["cells"][0]["readiness"] = "blocked"
@@ -4102,11 +4126,13 @@ def test_round15_non_blocking_gap_that_invalidates_evidence_contradicts_ready(
     _assert_coverage_schema_valid(surf)
     resp = _get_coverage(documents=(surf,))
     if contradicts:
-        assert _coverage_violations(resp) == [
+        violations = _declared_violations(resp, reason_code)
+        assert set(violations) - {"readiness:exceeds_sla"} == {
             "readiness:contradicts_declared_gap",
             "cells.readiness:contradicts_declared_gap",
-        ]
-        surf["readiness"] = surf["cells"][0]["readiness"] = "blocked"
+        }
+        surf["readiness"] = "blocked"
+        _block_for(surf, reason_code)
         resp = _get_coverage(documents=(surf,))
     assert resp.status_code == 200, resp.text
 
@@ -4169,16 +4195,17 @@ def test_round16_gap_withdraws_the_coverage_proof_it_names(
         surf["blockers"] = [gap(**scope)]
         surf["cells"] = surf["cells"][:1]
         surf["state_breakdown"]["complete"] = 1
-        surf["cells"][0]["readiness"] = "ready"
+        surf["cells"][0].update({"readiness": "ready", "freshness_state": "fresh"})
+        surf["freshness"].update({"state": "fresh", "stale_cell_count": 0, "unknown_cell_count": 0})
         _assert_coverage_schema_valid(surf)
         for query in ({}, {"readiness": "ready"}, {"limit": "1"}):
             resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001", **query)
-            assert _coverage_violations(resp) == [
+            assert _declared_violations(resp, code) == [
                 f"cells.readiness:{'contradicts' if scope else 'unattributed'}_declared_gap"
             ]
 
         # The blocked cell stays visible beside one the gap does not concern.
-        surf["cells"][0]["readiness"] = "blocked"
+        _block_for(surf, code)
         surf["cells"].append(json.loads(json.dumps(other)))
         surf["state_breakdown"]["complete"] = 2
         _assert_coverage_schema_valid(surf)
@@ -4189,7 +4216,8 @@ def test_round16_gap_withdraws_the_coverage_proof_it_names(
     # A gap about another proof or another cell leaves this one usable.
     surf["cells"] = surf["cells"][:1]
     surf["state_breakdown"]["complete"] = 1
-    surf["cells"][0]["readiness"] = "ready"
+    surf["cells"][0].update({"readiness": "ready", "freshness_state": "fresh"})
+    surf["freshness"].update({"state": "fresh", "stale_cell_count": 0, "unknown_cell_count": 0})
     for scope in ({"coverage_ids": ["coverage-9"]}, {"cell_id": _OTHER_H3}):
         surf["blockers"] = [gap(**scope)]
         _assert_coverage_schema_valid(surf)
@@ -4362,7 +4390,7 @@ def test_round17_gap_withdraws_the_cells_in_every_scope_it_can_name(
 ) -> None:
     surf = _scoped_surface(sample_coverage_surface_payload)
     surf["blockers"] = [_invalidating_gap(sample_data_gap_payload, code, kind, **named)]
-    violations = _coverage_violations(_read_ready(surf))
+    violations = _declared_violations(_read_ready(surf), code)
     assert len(violations) == 1
     assert violations[0] in (
         "cells.readiness:contradicts_declared_gap",
@@ -4370,12 +4398,13 @@ def test_round17_gap_withdraws_the_cells_in_every_scope_it_can_name(
     )
 
     # Blocked, the withdrawn cell stays on display.
-    surf["cells"][0]["readiness"] = "blocked"
+    usable = json.loads(json.dumps(surf))
+    _block_for(surf, code)
     shown = _get_coverage(documents=(surf,), surface_id="cov-surface-001")
     assert (shown.status_code, shown.json()["cells"][0]["readiness"]) == (200, "blocked")
 
     # A gap about anything else leaves the cell usable.
-    surf["cells"][0]["readiness"] = "ready"
+    surf = usable
     surf["blockers"] = [_invalidating_gap(sample_data_gap_payload, code, kind, **other)]
     ok = _read_ready(surf)
     assert ok.status_code == 200, ok.text
@@ -4435,6 +4464,7 @@ def test_round17_reason_withdraws_the_proof_it_names_not_a_number_of_cells(
                     "partial_partition_coverage",
                     "partial",
                     gap_id="gap-cited",
+                    blocking=False,
                     coverage_ids=[proof],
                 )
             ]
@@ -4474,7 +4504,8 @@ def test_round17_freshness_reason_binds_the_proof_it_names(
         resp = _read_ready(surf)
         assert resp.status_code == status, resp.text
         if status == 422:
-            assert _coverage_violations(resp) == ["cells.readiness:contradicts_declared_reason"]
+            violations = set(_coverage_violations(resp)) - _SUMMARY_DENIES_STALE_CELLS
+            assert violations == {"cells.readiness:contradicts_declared_reason"}
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -4632,7 +4663,7 @@ def _cited_gap(base: dict[str, Any], proof: str, **fields: Any) -> dict[str, Any
         base,
         "partial_partition_coverage",
         "partial",
-        **{"gap_id": "gap-cited", "coverage_ids": [proof], **fields},
+        **{"gap_id": "gap-cited", "coverage_ids": [proof], "blocking": False, **fields},
     )
 
 
@@ -4692,7 +4723,9 @@ def test_round18_gap_date_outside_its_own_window_is_refused(
                 read(grain, **_AUG_13, **window)
             )
     for period in (_AUG_13, {**_AUG_13, **_AUG_13_WINDOW}, _AUG_13_WINDOW):
-        assert _coverage_violations(read(**period)) == ["cells.readiness:contradicts_declared_gap"]
+        assert _declared_violations(read(**period), code) == [
+            "cells.readiness:contradicts_declared_gap"
+        ]
     assert "blockers.time_window:range" in _coverage_violations(read(business_date="9999-12-31"))
 
     # Both name the day, so two halves of it do not make two business dates ...
@@ -4701,7 +4734,9 @@ def test_round18_gap_date_outside_its_own_window_is_refused(
         _window("2026-08-13T12:00:00+08:00", "2026-08-14T00:00:00+08:00"),
     )
     half_day = {"cell": halves[0], **_AUG_13, **halves[1]}
-    assert _coverage_violations(read(**half_day)) == ["cells.readiness:contradicts_declared_gap"]
+    assert _declared_violations(read(**half_day), code) == [
+        "cells.readiness:contradicts_declared_gap"
+    ]
     # ... unless the surface reports by window. Other periods stay apart.
     ok = [
         read("window", **half_day),
@@ -5007,13 +5042,13 @@ def test_round19_gap_period_follows_the_grain_not_the_optional_date(
     for first, second in (_HALF_DAYS, _HALF_DAYS[::-1], (utc_morning, _HALF_DAYS[1])):
         cell, gap = dated(first, cell_dated), dated(second, gap_dated)
         for grain in ("business_date", "day", "week", "month", "none"):
-            assert _coverage_violations(read(grain, cell, gap)) == refused, grain
+            assert _declared_violations(read(grain, cell, gap), code) == refused, grain
         resp = read("window", cell, gap)
         assert resp.status_code == 200, resp.text
 
     # A gap reaching into the day concerns it, also where the cell's own hours end.
     cell = dated(_HALF_DAYS[1], cell_dated)
-    assert _coverage_violations(read("business_date", cell, overnight)) == refused
+    assert _declared_violations(read("business_date", cell, overnight), code) == refused
 
     # A neighbouring day is another period, unless the surface reports by week or month.
     day_before = dated(
@@ -5765,3 +5800,515 @@ def test_round22_blocker_is_not_borne_by_a_cell_with_another_freshness(
     for resp in usable:
         assert resp.status_code == 200, resp.text
         assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150]
+
+
+_AGES = {"fresh": 100, "expired": 7200}
+_H3_CELLS = ("8928308280fffff", "89283082803ffff", "89283082807ffff", "8928308280bffff")
+
+
+@pytest.mark.parametrize("told_by", ["age_seconds", "knowledge_as_of"])
+def test_round22_gap_dates_the_evidence_it_is_about(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    told_by: str,
+) -> None:
+    """Whatever kind of gap it is, evidence older than the SLA is expired."""
+
+    def read(age: str, proof: str = "proof-1", *, silent: bool = False, unlisted: int = 0) -> Any:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        stamp = {"fresh": "2026-08-13T23:58:20Z", "expired": "2026-08-13T22:00:00Z"}[age]
+        surf["blockers"] = [
+            _cited_gap(
+                sample_data_gap_payload,
+                proof,
+                **{told_by: _AGES[age] if told_by == "age_seconds" else stamp},
+            )
+        ]
+        if silent:
+            surf["cells"][0].pop("coverage_ids")
+        if unlisted:
+            surf["state_breakdown"]["complete"] += unlisted
+            surf["freshness"].update({"state": "stale", "stale_cell_count": 1})
+        return _read_ready(surf)
+
+    assert "cells.readiness:contradicts_declared_gap" in _coverage_violations(read("expired"))
+    assert "cells.readiness:unattributed_declared_gap" in _coverage_violations(
+        read("expired", "proof-3", silent=True)
+    )
+    # Recent evidence, evidence no cell rests on, or a cell left out may explain the gap.
+    for resp in (
+        read("fresh"),
+        read("expired", "proof-3"),
+        read("expired", "proof-3", silent=True, unlisted=1),
+    ):
+        assert resp.status_code == 200, resp.text
+        assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150]
+
+
+@pytest.mark.parametrize(
+    "code,kind",
+    [
+        ("source_error", "source_error"),
+        ("unobserved_partition", "unobserved"),
+        ("partial_partition_coverage", "partial"),
+    ],
+)
+def test_round22_blocking_gap_and_missing_coverage_need_a_cell_that_is_not_ready(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    code: str,
+    kind: str,
+) -> None:
+    def read(*, gap: dict[str, Any] | None = None, reason: Any = None, alone: bool = False) -> Any:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        if alone:
+            surf["cells"].pop()
+            surf["state_breakdown"]["empty"] = 0
+        if gap is not None:
+            surf["blockers"] = [_invalidating_gap(sample_data_gap_payload, code, kind, **gap)]
+        if reason is not None:
+            surf["readiness_reasons"] = [{**_reason(code, "degrading"), **reason}]
+        return _read_ready(surf)
+
+    refused = [
+        read(gap={"coverage_ids": ["proof-1"]}),
+        read(gap={"search_execution_ids": ["search-3"]}, alone=True),
+        read(reason={"coverage_ids": ["proof-1"]}),
+        read(reason={}, alone=True),
+    ]
+    for resp in refused:
+        assert _coverage_violations(resp)[0].startswith("cells.readiness:"), resp.text
+    for resp in (
+        read(gap={"coverage_ids": ["proof-2"]}),
+        read(gap={"search_execution_ids": ["search-3"]}),
+        read(gap={"coverage_ids": ["proof-1"], "blocking": False}),
+        read(reason={"coverage_ids": ["proof-2"]}),
+        read(reason={}),
+    ):
+        assert resp.status_code == 200, resp.text
+        assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150]
+
+
+def test_round22_counts_that_are_not_cells_do_not_withdraw_cells(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """As the pinned producer publishes them: searches, proofs, and cells counted twice."""
+
+    def read(code: str, *, alone: bool = False, **fields: Any) -> Any:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        if alone:
+            surf["cells"].pop()
+            surf["state_breakdown"]["empty"] = 0
+        surf["readiness_reasons"] = [{**_reason(code, "degrading"), **fields}]
+        return _read_ready(surf)
+
+    # One cell both missing and quarantined is counted once for each.
+    assert read("source_error", affected_cell_count=2).status_code == 200
+    for code in ("search_incomplete", "point_in_time_withheld"):
+        assert read(code, alone=True, affected_cell_count=3).status_code == 200
+        # Naming the proof a cell rests on is about that cell after all.
+        for fields, status in (
+            ({"coverage_ids": ["proof-1"]}, 422),
+            ({"coverage_ids": ["proof-9"]}, 200),
+        ):
+            assert read(code, alone=True, **fields).status_code == status, (code, fields)
+    # These do count cells.
+    assert read("partial_partition_coverage", affected_cell_count=2).status_code == 422
+
+
+def test_round22_cell_without_an_age_may_stay_undated_beside_expired_ones(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """The newest observation is past the SLA; a cell stating no age is not dated by it."""
+
+    def read(readiness: str, label: str) -> Any:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        surf["freshness"].update(
+            {"state": "stale", "stale_cell_count": 1, "unknown_cell_count": int(label == "unknown")}
+        )
+        surf["freshness"].update(dict.fromkeys(("oldest_knowledge_as_of", "newest_knowledge_as_of"), _AGED_AT[7200]))
+        surf["freshness"]["max_age_seconds"] = 7200
+        _age_cell(surf["cells"][0], None)
+        surf["cells"][0].update({"readiness": readiness, "freshness_state": label})
+        _age_cell(surf["cells"][1], 7200)
+        surf["cells"][1]["freshness_state"] = "stale"
+        _assert_coverage_schema_valid(surf)
+        return _get_coverage(documents=(surf,), surface_id="cov-surface-001")
+
+    assert read("usable_with_gaps", "unknown").status_code == 200
+    for readiness, label in (("ready", "unknown"), ("ready", "fresh"), ("blocked", "fresh")):
+        assert read(readiness, label).status_code == 422, (readiness, label)
+
+
+def test_round22_surface_verdict_and_totals_bind_its_cells(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    for readiness, unlisted, status in (
+        ("usable_with_gaps", 0, 200),
+        ("blocked", 0, 422),
+        ("blocked", 1, 200),
+        # No admissible evidence at all leaves no cell to offer.
+        ("unknown", 1, 422),
+    ):
+        surf = _scoped_surface(sample_coverage_surface_payload)
+        surf["readiness"] = readiness
+        surf["state_breakdown"]["unknown"] = unlisted
+        resp = _read_ready(surf)
+        assert resp.status_code == status, (readiness, unlisted, resp.text)
+        if status == 422:
+            assert _coverage_violations(resp) == ["cells.readiness:contradicts_surface_readiness"]
+
+    for section, violation in (
+        ("state_breakdown", "readiness:contradicts_state_breakdown"),
+        ("search_completeness", "readiness:contradicts_search_completeness"),
+    ):
+        surf = _without_newest(sample_coverage_surface_payload)
+        assert _read_ready(surf).status_code == 200
+        surf[section]["partial"] = 1
+        assert _coverage_violations(_read_ready(surf)) == [violation]
+        surf["readiness"] = "usable_with_gaps"
+        assert _read_ready(surf).status_code == 200
+
+
+@pytest.mark.parametrize("silent", [False, True])
+@pytest.mark.parametrize("told_by", ["gap", "two_gaps", "reason", "cited_gap", "two_cited_gaps"])
+def test_round22_each_piece_of_evidence_named_needs_a_cell(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    told_by: str,
+    silent: bool,
+) -> None:
+    """A blocked cell on proof-2 says nothing about proof-3, named in the same breath."""
+
+    def read(*, unlisted: int = 0) -> Any:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        surf["state_breakdown"]["complete"] += unlisted
+        if silent:
+            surf["cells"][0].pop("coverage_ids")
+        split = told_by.startswith("two")
+        cites = told_by.endswith(("cited_gap", "cited_gaps"))
+        reason = _reason("quarantined_partition")
+        if told_by == "reason":
+            surf["readiness_reasons"] = [{**reason, "coverage_ids": ["proof-2", "proof-3"]}]
+            return _read_ready(surf)
+        surf["blockers"] = [
+            _invalidating_gap(
+                sample_data_gap_payload,
+                "partial_partition_coverage" if cites else "quarantined_partition",
+                "partial" if cites else "quarantined",
+                gap_id=f"gap-{number}",
+                blocking=not cites,
+                coverage_ids=proofs,
+            )
+            for number, proofs in enumerate(
+                [["proof-2"], ["proof-3"]] if split else [["proof-2", "proof-3"]]
+            )
+        ]
+        if cites:
+            gap_ids = [gap["gap_id"] for gap in surf["blockers"]]
+            surf["readiness_reasons"] = [{**reason, "gap_ids": gap_ids}]
+        return _read_ready(surf)
+
+    # Only a ready cell that does not say what it rests on can be the one on proof-3.
+    assert read().status_code == (422 if silent else 200)
+    assert read(unlisted=1).status_code == 200
+
+
+@pytest.mark.parametrize("cite", [False, True])
+@pytest.mark.parametrize(
+    "first,second,distinct",
+    [
+        ({"entity_id": "store-1"}, {"entity_id": "store-2"}, True),
+        ({"entity_id": "store-1"}, {"entity_id": "store-1"}, False),
+        ({"business_date": "2026-08-13"}, {"business_date": "2026-08-12"}, True),
+        ({"business_date": "2026-08-13"}, _AUG_13_WINDOW, False),
+        (_AUG_13_WINDOW, {"business_date": "2026-08-12"}, True),
+        # Nothing says that one cell cannot rest on both searches.
+        ({}, {}, False),
+        ({"entity_id": "store-1"}, {"business_date": "2026-08-13"}, False),
+    ],
+)
+def test_round22_one_cell_does_not_bear_gaps_about_two_places_or_days(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    first: dict[str, Any],
+    second: dict[str, Any],
+    distinct: bool,
+    cite: bool,
+) -> None:
+    def read(blocked: int, *, unlisted: int = 0, reverse: bool = False) -> Any:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        surf["temporal_grain"] = "business_date"
+        for cell in surf["cells"]:
+            cell.pop("coverage_ids")
+        for number in range(1, blocked):
+            extra = json.loads(json.dumps(surf["cells"][1]))
+            extra.update(dict.fromkeys(("cell_id", "h3_index"), _H3_CELLS[number + 1]))
+            surf["cells"].append(extra)
+        surf["state_breakdown"].update({"complete": 1 + unlisted, "empty": blocked})
+        gaps = [
+            _invalidating_gap(
+                sample_data_gap_payload,
+                "partial_partition_coverage" if cite else "quarantined_partition",
+                "partial" if cite else "quarantined",
+                gap_id=f"gap-{number}",
+                blocking=not cite,
+                search_execution_ids=[f"search-{number}"],
+                **scope,
+            )
+            for number, scope in ((3, first), (4, second))
+        ]
+        surf["blockers"] = gaps[::-1] if reverse else gaps
+        if cite:
+            surf["readiness_reasons"] = [
+                {**_reason("quarantined_partition"), "gap_ids": [gap["gap_id"]]} for gap in gaps
+            ]
+        return _read_ready(surf)
+
+    for reverse in (False, True):
+        resp = read(1, reverse=reverse)
+        if distinct:
+            assert _coverage_violations(resp) == ["cells.readiness:unattributed_declared_gap"]
+        else:
+            assert resp.status_code == 200, resp.text
+        for enough in (read(2, reverse=reverse), read(1, unlisted=1, reverse=reverse)):
+            assert enough.status_code == 200, enough.text
+
+
+# -- Every small surface against a separately written rule -------------------
+#
+# A cell is (look, proof): what it is labelled as, and whether it names evidence
+# of its own, the evidence the statement names ("flagged"), or none ("silent").
+# A statement is (source, fact, count of cells). The rule below never calls product code:
+# it searches all ways the unstated parts could be filled in.
+
+_LOOKS = {
+    "ready": ("ready", "fresh"),
+    "blocked": ("blocked", "fresh"),
+    "stale": ("usable_with_gaps", "stale"),
+    "undated": ("usable_with_gaps", "unknown"),
+}
+_FACT_CODES = {
+    "stale": ("stale_beyond_sla", "stale"),
+    "undated": ("freshness_unknown", "partial"),
+    "withdrawn": ("quarantined_partition", "quarantined"),
+}
+_STATEMENTS = [
+    *((source, fact, 1) for source in ("gap_on_proof", "gap_on_search") for fact in _FACT_CODES),
+    *(("gap_on_surface", fact, 1) for fact in _FACT_CODES),
+    *(("gap_on_two_proofs", fact, 1) for fact in _FACT_CODES),
+    *(("reason_on_proof", fact, 1) for fact in _FACT_CODES),
+    *(("reason_citing_gap", fact, 1) for fact in _FACT_CODES),
+    *(("reason", fact, count) for fact in _FACT_CODES for count in (1, 2)),
+    *(("cell_reason", fact, count) for fact in _FACT_CODES for count in (1, 2)),
+    ("aged_gap", "stale", 1),
+    ("blocking_gap", "withdrawn", 1),
+    ("oldest_age", "stale", 1),
+]
+
+
+def _shows(look: str, fact: str) -> bool:
+    return look != "ready" if fact == "withdrawn" else look == fact
+
+
+_NAMING_PROOF = (
+    "gap_on_proof", "gap_on_two_proofs", "gap_on_search", "reason_on_proof", "reason_citing_gap", "aged_gap", "blocking_gap"
+)  # fmt: skip
+
+
+def _statement_can_be_true(
+    world: list[str], proofs: list[str], statement: tuple[str, str, int]
+) -> bool:
+    """Whether a statement holds where cells look like ``world``, the first ones listed."""
+    source, fact, count = statement
+    if source not in _NAMING_PROOF:
+        # It is about some cells of the surface, and about the one it is on.
+        return sum(_shows(look, fact) for look in world) >= count and (
+            source != "cell_reason" or _shows(world[len(proofs) - 1], fact)
+        )
+    if set(proofs) == {"own"} and not source.startswith("reason"):
+        return True  # A gap that no listed cell can be about concerns other evidence.
+    # Some cells rest on the evidence it names, and each of them must show the fact.
+    hidden = ["silent"] * (len(world) - len(proofs))
+    for rests in itertools.product((False, True), repeat=len(world)):
+        told = all(
+            proof == "silent" or chosen is (proof == "flagged")
+            for chosen, proof in zip(rests, proofs + hidden, strict=True)
+        )
+        shown = all(_shows(look, fact) for look, chosen in zip(world, rests, strict=True) if chosen)
+        if told and any(rests) and shown:
+            return True
+    return False
+
+
+def _statements_can_all_be_true(
+    cells: list[tuple[str, str]],
+    unlisted: int,
+    state: str,
+    counts: dict[str, int],
+    *statements: tuple[str, str, int],
+) -> bool:
+    looks = [look for look, _ in cells]
+    told_stale = [
+        count for source, fact, count in statements if fact == "stale" and "reason" in source
+    ]
+    if counts["stale"] < max([looks.count("stale"), *told_stale]):
+        return False
+    for hidden in itertools.product(_LOOKS, repeat=unlisted):
+        world = looks + list(hidden)
+        if (
+            world.count("stale") >= max(counts["stale"], int(state == "stale"))
+            and world.count("undated")
+            >= max(counts["undated"], int(state == "unknown" and "ready" in looks))
+            and not (state == "fresh" and "stale" in world)
+            and all(
+                _statement_can_be_true(
+                    world,
+                    # The evidence each statement names is its own: a cell resting on
+                    # what the first one names has said that it rests on no other.
+                    ["own" if number and proof == "flagged" else proof for _, proof in cells],
+                    statement,
+                )
+                for number, statement in [
+                    *enumerate(statements),
+                    # The second proof is one that no listed cell names.
+                    *((1, one) for one in statements if one[0] == "gap_on_two_proofs"),
+                ]
+            )
+        ):
+            return True
+    return False
+
+
+def _render_statements(
+    base: dict[str, Any],
+    gap_base: dict[str, Any],
+    cells: list[tuple[str, str]],
+    unlisted: int,
+    state: str,
+    counts: dict[str, int],
+    *statements: tuple[str, str, int],
+) -> dict[str, Any]:
+    surf = _without_newest(base)
+    surf["readiness"] = "usable_with_gaps"
+    surf["freshness"].update(
+        {"state": state, "stale_cell_count": counts["stale"], "unknown_cell_count": counts["undated"]}
+    )
+    surf["state_breakdown"]["complete"] = len(cells) + unlisted
+    template = surf["cells"][0]
+    surf["cells"] = []
+    for number, (look, proof) in enumerate(cells):
+        readiness, freshness = _LOOKS[look]
+        name = _H3_CELLS[number]
+        cell = {**template, "cell_id": name, "h3_index": name, "reasons": []}
+        cell.update({"readiness": readiness, "freshness_state": freshness})
+        if proof != "silent":
+            proofs = ["flagged-0" if proof == "flagged" else f"own-{number}"]
+            cell.update({"coverage_ids": proofs, "search_execution_ids": proofs})
+        surf["cells"].append(cell)
+    reasons = []
+    for number, (source, fact, count) in enumerate(statements):
+        code, kind = _FACT_CODES[fact]
+        reason = {**_reason(code), "affected_cell_count": count}
+        if source == "oldest_age":
+            surf["freshness"]["max_age_seconds"] = 7200
+        elif source == "cell_reason":
+            surf["cells"][-1]["reasons"].append(reason)
+        elif source == "reason":
+            reasons.append(reason)
+        elif source == "reason_on_proof":
+            reasons.append({**reason, "coverage_ids": [f"flagged-{number}"]})
+        else:
+            field = "search_execution_ids" if source == "gap_on_search" else "coverage_ids"
+            scope: dict[str, Any] = (
+                {} if source == "gap_on_surface" else {field: [f"flagged-{number}"]}
+            )
+            if source == "gap_on_two_proofs":
+                scope[field].append(f"another-{number}")
+            if source in ("reason_citing_gap", "aged_gap", "blocking_gap"):
+                code, kind = "partial_partition_coverage", "partial"
+            if source == "aged_gap":
+                scope["age_seconds"] = 7200
+            if source == "reason_citing_gap":
+                reasons.append({**reason, "gap_ids": [f"gap-{number}"]})
+            scope.update({"gap_id": f"gap-{number}", "blocking": source == "blocking_gap"})
+            surf["blockers"].append(_invalidating_gap(gap_base, code, kind, **scope))
+    if reasons:
+        surf["readiness_reasons"] = reasons
+    return surf
+
+
+def _assert_small_surfaces_agree(
+    base: dict[str, Any],
+    gap_base: dict[str, Any],
+    others: int,
+    summaries: list[tuple[str, int]],
+    *statement_lists: tuple[tuple[str, str, int], ...],
+) -> None:
+    from modules.external_data.infrastructure.data_platform_client import (
+        DataPlatformValidationError,
+    )
+    from packages.oday_data_product_contracts_client.models.coverage_surface import (
+        CoverageSurface,
+    )
+
+    client = MarketDataFacade(transport=InMemoryDataPlatformTransport()).client
+    kinds = list(itertools.product(_LOOKS, ("own", "flagged", "silent")))
+    layouts = [
+        [("ready", proof), *rest]
+        for proof in ("own", "flagged", "silent")
+        for size in range(others + 1)
+        for rest in itertools.combinations_with_replacement(kinds, size)
+    ]
+    verdicts = {True: 0, False: 0}
+    for statements, cells, unlisted, (state, extra) in itertools.product(
+        statement_lists, layouts, (0, 1), summaries
+    ):
+        looks = [look for look, _ in cells]
+        counts = {"stale": looks.count("stale") + extra, "undated": looks.count("undated")}
+        case = (cells, unlisted, state, counts, *statements)
+        surf = _render_statements(base, gap_base, *case)
+        expected = _statements_can_all_be_true(*case)
+        try:
+            client.validate_coverage_surface(CoverageSurface.from_dict(surf))
+            accepted = True
+        except DataPlatformValidationError:
+            accepted = False
+        assert accepted is expected, case
+        # The first few of each verdict are also read back through the API.
+        if verdicts[expected] < 2:
+            assert _read_ready(surf).status_code == (200 if expected else 422), case
+        verdicts[expected] += 1
+    assert min(verdicts.values()) > 30, verdicts
+
+
+@pytest.mark.parametrize("statement", [None, *_STATEMENTS], ids=str)
+def test_round22_every_small_surface_agrees_with_a_separate_rule(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    statement: tuple[str, str, int] | None,
+) -> None:
+    """One to three cells, one more left out or not, under every source of statements."""
+    _assert_small_surfaces_agree(
+        sample_coverage_surface_payload,
+        sample_data_gap_payload,
+        2,
+        list(itertools.product(("fresh", "stale", "unknown"), (0, 1))),
+        () if statement is None else (statement,),
+    )
+
+
+@pytest.mark.parametrize("first", _STATEMENTS, ids=str)
+def test_round22_two_statements_at_once_agree_with_a_separate_rule(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    first: tuple[str, str, int],
+) -> None:
+    """Statements that each have a cell to bear them may still not have one together."""
+    _assert_small_surfaces_agree(
+        sample_coverage_surface_payload,
+        sample_data_gap_payload,
+        1,
+        [("stale", 0), ("stale", 1), ("unknown", 0)],
+        *((first, second) for second in _STATEMENTS[_STATEMENTS.index(first) :]),
+    )

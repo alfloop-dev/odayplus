@@ -41,6 +41,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     WITHDRAWN_LISTING_STATUSES,
     extract_envelope_tenants,
     resolve_effective_listing_status,
+    withdrawn_listings,
 )
 from modules.listing.domain.identity_graph import (
     IdentityGraph,
@@ -74,6 +75,8 @@ class ObservationEnrichment:
     rent_benchmark: RentBenchmark | None = None
     status_history: ListingStatusHistory | None = None
     observation_document: PropertyObservationDocument | None = None
+    # Listings at the property that any published document withdraws.
+    withdrawn_listings: Mapping[str, ListingStatus] = field(default_factory=dict)
     source_url: str | None = None
     is_evidentiary: bool = True
     reconciled_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -197,6 +200,7 @@ class AssistedListingPlatformBridge:
             listing_observation=listing_obs,
             status_history=evidence.status_history,
             observation_document=evidence.observation_document,
+            withdrawn_listings=evidence.withdrawn_listings,
             source_url=canonical_url,
             is_evidentiary=(
                 listing_obs is None
@@ -241,18 +245,22 @@ class AssistedListingPlatformBridge:
         status_history: ListingStatusHistory | None,
         tenant_ids: Collection[str],
         document: PropertyObservationDocument | None = None,
+        held_listing_id: str | None = None,
+        withdrawn: Mapping[str, ListingStatus] | None = None,
     ) -> ListingStatus | None:
         """Hold evidence to one rule wherever it enters an odayplus record.
 
         Parts may have been read separately, so each must belong to the tenant
         of the record, or to one tenant if the record states none, and be about
         the listing observed; that listing must be neither contradicted nor
-        withdrawn, also not by the document it came with. Returns the effective
-        status of the listing.
+        withdrawn, also not by the document it came with. Evidence observing no
+        listing is held to the same for the one the record already holds. Returns
+        the effective status of the listing observed.
         """
+        listing_id = observation.listing_obs_id if observation is not None else held_listing_id
         details: dict[str, Any] = {
             "contract_id": "emgi.property-observation.v1",
-            "listing_obs_id": observation.listing_obs_id if observation is not None else None,
+            "listing_obs_id": listing_id,
         }
         stated_tenants = extract_envelope_tenants(
             (observation, property_entity, benchmark, status_history, document)
@@ -263,13 +271,23 @@ class AssistedListingPlatformBridge:
                 code="cross_tenant_access_denied",
                 details={**details, "integrity_violations": ["tenant_id:conflict"]},
             )
-        if observation is None:
+        if listing_id is None:
             return None
 
+        accounts = [observation] if observation is not None else []
+        histories = [status_history] if status_history is not None else []
+        if document is not None:
+            accounts += [
+                obs for obs in document.listing_observations if obs.listing_obs_id == listing_id
+            ]
+            histories += document.status_histories
+
         violations: list[str] = []
-        if property_entity is not None and property_entity.property_id != observation.property_id:
+        if property_entity is not None and any(
+            account.property_id != property_entity.property_id for account in accounts
+        ):
             violations.append("properties.property_id:mismatch")
-        if status_history is not None:
+        if observation is not None and status_history is not None:
             for name in ("listing_obs_id", "property_id"):
                 if getattr(status_history, name) != getattr(observation, name):
                     violations.append(f"status_histories.{name}:mismatch")
@@ -279,15 +297,6 @@ class AssistedListingPlatformBridge:
                 details={**details, "integrity_violations": violations},
             )
 
-        accounts = [observation]
-        histories = [status_history] if status_history is not None else []
-        if document is not None:
-            accounts += [
-                obs
-                for obs in document.listing_observations
-                if obs.listing_obs_id == observation.listing_obs_id
-            ]
-            histories += document.status_histories
         conflicts = [
             conflict
             for account in accounts
@@ -298,18 +307,18 @@ class AssistedListingPlatformBridge:
                 "Cannot use a listing with conflicting documents as evidence",
                 details={**details, "integrity_violations": list(dict.fromkeys(conflicts))},
             )
-        for account in accounts:
-            for history in (None, *histories):
-                status = _resolve_effective_listing_status(account, history)
-                if status in _WITHDRAWN_LISTING_STATUSES:
-                    raise MarketDataValidationError(
-                        "Cannot use a withdrawn or inactive listing observation as evidence",
-                        details={
-                            **details,
-                            "effective_status": status.value,
-                            "integrity_violations": ["listing_status:withdrawn_or_inactive"],
-                        },
-                    )
+        status = {**(withdrawn or {}), **withdrawn_listings(accounts, histories)}.get(listing_id)
+        if status is not None:
+            raise MarketDataValidationError(
+                "Cannot use a withdrawn or inactive listing observation as evidence",
+                details={
+                    **details,
+                    "effective_status": status.value,
+                    "integrity_violations": ["listing_status:withdrawn_or_inactive"],
+                },
+            )
+        if observation is None:
+            return None
         return _resolve_effective_listing_status(observation, status_history)
 
     def enrich_candidate_site(
@@ -320,8 +329,9 @@ class AssistedListingPlatformBridge:
         """Enrich a candidate site draft with platform observation metadata and rent benchmarks.
 
         Evidence may arrive in steps, so it must also fit what the draft holds
-        from earlier ones: the same property, and the same tenant. The draft is
-        left untouched when the evidence may not be used for it.
+        from earlier ones: the same property, the same tenant, and a listing that
+        is still offered. The draft is left untouched when the evidence may not be
+        used for it.
         """
         held_metadata = getattr(draft, "observation_metadata", None) or {}
         self._require_admissible_evidence(
@@ -334,6 +344,8 @@ class AssistedListingPlatformBridge:
                 (getattr(draft, "listing", None), getattr(draft, "address", None), held_metadata)
             ),
             document=enrichment.observation_document,
+            held_listing_id=draft.listing_observation_id,
+            withdrawn=enrichment.withdrawn_listings,
         )
         # A listing held without its property cannot vouch for a property read alone.
         held_property_id = draft.property_entity_id

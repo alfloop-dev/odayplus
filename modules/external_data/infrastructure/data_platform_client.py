@@ -15,11 +15,12 @@ from __future__ import annotations
 import math
 import re
 from calendar import monthrange
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
+from itertools import combinations
 from typing import Any, Protocol, TypeVar, runtime_checkable
 from zoneinfo import ZoneInfo
 
@@ -335,20 +336,50 @@ _READY_REASON_CODES = frozenset({
     "valid_zero_evidence",
     "point_in_time_withheld",
 })
-# Gaps that say published evidence must not be relied on, whether or not the
-# producer also marked them as blocking.
-_INVALIDATING_GAP_CODES = frozenset({
-    _STALE_REASON_CODE,
-    _QUARANTINED_REASON_CODE,
-    _UNKNOWN_FRESHNESS_REASON_CODE,
-})
-_INVALIDATING_GAP_KINDS = frozenset({"stale", "quarantined"})
-# What a surface fails when a reason says evidence was withdrawn and no cell shows it.
-_UNATTRIBUTED_REASON_VIOLATIONS = {
+# The facts a surface can state about a cell. A cell bears one when it is labelled
+# accordingly: freshness "stale" or "unknown", or any readiness but "ready".
+_STALE = "stale"
+_UNDATED = "undated"
+_WITHDRAWN = "withdrawn"
+_FACT_BY_REASON_CODE = {
+    _STALE_REASON_CODE: _STALE,
+    _UNKNOWN_FRESHNESS_REASON_CODE: _UNDATED,
+}
+# Reasons whose ``affected_cell_count`` is no number of cells. The pinned producer
+# counts a missing cell twice when it is also quarantined, counts searches for
+# "search_incomplete" and proofs for "point_in_time_withheld"; they still say that
+# some cell is missing, or nothing about cells unless they name evidence.
+_REASON_CODES_OF_SOME_CELL = frozenset({"source_error", "unobserved_partition"})
+_REASON_CODES_OF_NO_CELL = frozenset({"search_incomplete", *_READY_REASON_CODES})
+_WITHHELD_REASON_CODE = "point_in_time_withheld"
+# What a surface fails when it states a fact and no cell can be the one that bears it.
+_UNATTRIBUTED_VIOLATIONS = {
     _STALE_REASON_CODE: "freshness.stale_cell_count:unattributed_stale_cells",
     _UNKNOWN_FRESHNESS_REASON_CODE: "freshness.unknown_cell_count:unattributed_unknown_cells",
     _QUARANTINED_REASON_CODE: "cells.readiness:unattributed_quarantined_cells",
 }
+
+
+@dataclass(frozen=True)
+class _CoverageClaim:
+    """One statement of a coverage surface that cells are stale, undated or withdrawn.
+
+    Cells are given by position. ``concerned`` are those the statement is certainly
+    about, ``possible`` also those it leaves open, and ``count`` how many it says
+    there are at least. ``scope`` is the gap telling apart what it is about.
+    """
+
+    fact: str
+    told_by: str
+    concerned: frozenset[int] = frozenset()
+    possible: frozenset[int] = frozenset()
+    count: int = 0
+    proven_by_age: bool = False
+    contradicted: str = ""
+    unattributed: str = ""
+    scope: DataGap | None = None
+
+
 _ALLOWED_FOUNDATION_BACKENDS = frozenset({"local", "gcs", "s3"})
 _COMPLETE_COVERAGE_STATES = frozenset({"complete", "empty"})
 _VALID_COVERAGE_STATES = frozenset({
@@ -1030,8 +1061,39 @@ def resolve_effective_listing_status(
     """Resolve effective listing status, preventing active adoption of withdrawn history."""
     if status_history is None or status_history.listing_obs_id != observation.listing_obs_id:
         return observation.listing_status
+    return _status_after_history(
+        observation.listing_status,
+        _latest_valid_timestamp((observation.last_seen_at, observation.observed_at)),
+        status_history,
+    )
 
-    obs_ts = _latest_valid_timestamp((observation.last_seen_at, observation.observed_at))
+
+def withdrawn_listings(
+    observations: Iterable[PropertyListingObservation],
+    histories: Iterable[ListingStatusHistory],
+) -> dict[str, ListingStatus]:
+    """The listings that observations and histories, taken together, withdraw.
+
+    A history may be all that is published about a listing; it then speaks alone.
+    """
+    observations, histories = list(observations), list(histories)
+    observed = {obs.listing_obs_id for obs in observations}
+    statuses = [
+        (obs.listing_obs_id, resolve_effective_listing_status(obs, history))
+        for obs in observations
+        for history in (None, *histories)
+    ] + [
+        (history.listing_obs_id, _status_after_history(history.current_status, None, history))
+        for history in histories
+        if history.listing_obs_id not in observed
+    ]
+    return {name: status for name, status in statuses if status in WITHDRAWN_LISTING_STATUSES}
+
+
+def _status_after_history(
+    status: ListingStatus, obs_ts: datetime | None, status_history: ListingStatusHistory
+) -> ListingStatus:
+    """A status seen at ``obs_ts``, unless the listing's own history withdrew it since."""
     hist_ts = _latest_valid_timestamp(
         (
             status_history.last_seen_at,
@@ -1062,7 +1124,7 @@ def resolve_effective_listing_status(
             if status_val in WITHDRAWN_LISTING_STATUSES:
                 return status_val
 
-    return observation.listing_status
+    return status
 
 
 def select_matching_site_market_context(
@@ -1266,7 +1328,9 @@ class PropertyListingEvidence:
     ``documents`` holds only the documents that contributed evidence, starting
     with ``observation_document``. ``listing_observation`` and every listing inside
     those documents already carry their effective status, so no part of the result
-    still presents a withdrawn listing as active.
+    still presents a withdrawn listing as active. ``withdrawn_listings`` names
+    every listing at the property that any related document withdraws, also when
+    that document is not among ``documents``.
     """
 
     observation_document: PropertyObservationDocument
@@ -1274,6 +1338,7 @@ class PropertyListingEvidence:
     listing_observation: PropertyListingObservation | None = None
     property_entity: PropertyEntity | None = None
     status_history: ListingStatusHistory | None = None
+    withdrawn_listings: Mapping[str, ListingStatus] = field(default_factory=dict)
 
 
 def _property_observation_mentions(raw: Mapping[str, Any], params: Mapping[str, Any]) -> bool:
@@ -4256,13 +4321,11 @@ class DataPlatformClient:
         return list(dict.fromkeys(violations))
 
     @staticmethod
-    def _rests_on_named_proof(
-        named: CoverageReason | DataGap, cell: CoverageCell
-    ) -> bool | None:
-        """Whether a cell rests on evidence named by ID; None when neither side can tell."""
+    def _rests_on_named_proof(gap: DataGap, cell: CoverageCell) -> bool | None:
+        """Whether a cell rests on evidence a gap names by ID; None when neither side can tell."""
         verdicts: list[bool] = []
         for field_name in ("coverage_ids", "search_execution_ids"):
-            withdrawn = getattr(named, field_name, ())
+            withdrawn = getattr(gap, field_name)
             held = getattr(cell, field_name)
             if withdrawn and held:
                 verdicts.append(not set(withdrawn).isdisjoint(held))
@@ -4332,182 +4395,483 @@ class DataPlatformClient:
         return True if verdicts and not names_evidence else None
 
     @staticmethod
-    def _withdrawn_evidence_violations(
-        surface: CoverageSurface, *, require_unlisted: Callable[[str, int, str], None]
-    ) -> list[str]:
-        """Find cells still offered although a gap or reason withdraws their evidence.
+    def _gap_place_and_time(
+        gap: DataGap, surface: CoverageSurface, timezone: ZoneInfo
+    ) -> dict[str, Any]:
+        """The entity, H3 cell and period a gap names, in units one cell has only one of."""
+        named: dict[str, Any] = {"entity": gap.entity_id or None}
+        index = gap.query_geometry.h3_index if gap.query_geometry is not None else None
+        if (
+            index
+            and surface.spatial_grain == "h3_cell"
+            and surface.h3_resolution is not None
+            and h3.is_valid_cell(index)
+            and h3.get_resolution(index) >= surface.h3_resolution
+        ):
+            named["place"] = h3.cell_to_parent(index, surface.h3_resolution).lower()
+        unit: Callable[[date], Any] | None = {
+            "business_date": date.toordinal,
+            "day": date.toordinal,
+            "week": lambda day: tuple(day.isocalendar())[:2],
+            "month": lambda day: (day.year, day.month),
+        }.get(surface.temporal_grain)
+        if unit is not None:
+            try:
+                day, window = DataPlatformClient._published_period(gap, timezone)
+                days = [day] if day is not None else []
+                if window is not None:
+                    last = max(window[0], window[1] - timedelta(microseconds=1))
+                    days += [window[0].date(), last.date()]
+            except OverflowError:
+                days = []  # Reported with the gap's own period.
+            units = {unit(day) for day in days}
+            named["period"] = units.pop() if len(units) == 1 else None
+        return {name: value for name, value in named.items() if value is not None}
 
-        Each declaration is followed to the cells it concerns; how many cells
-        are blocked for other reasons says nothing about it. One that leaves the
-        cell open must be borne by cells it may mean; what the listed ones cannot
-        bear is handed to ``require_unlisted(reason code, cells, violation)``.
+    @staticmethod
+    def _claims_without_a_cell(
+        claims: Sequence[tuple[_CoverageClaim, frozenset[int]]],
+        surface: CoverageSurface,
+        timezone: ZoneInfo,
+    ) -> int:
+        """How many claims find no listed cell because another claim already needs it.
+
+        ``claims`` come with the listed cells that may bear them. One cell may bear
+        several, but not claims about two entities, places or periods: each of
+        those needs a cell of its own.
+        """
+        scoped = [
+            (DataPlatformClient._gap_place_and_time(claim.scope, surface, timezone), bearing)
+            for claim, bearing in claims
+            if claim.scope is not None
+        ]
+        most = 0
+        for size in (1, 2, 3):
+            for names in combinations(("entity", "place", "period"), size):
+                wanted: dict[tuple[Any, ...], set[int]] = {}
+                for scope, bearing in scoped:
+                    if all(name in scope for name in names):
+                        wanted.setdefault(tuple(scope[name] for name in names), set()).update(
+                            bearing
+                        )
+                # Give each a cell of its own, moving earlier ones where they can go.
+                cell_of: dict[tuple[Any, ...], int] = {}
+                for newcomer in wanted:
+                    tried: dict[int, tuple[Any, ...]] = {}
+                    queue = [newcomer]
+                    while queue:
+                        claimant = queue.pop(0)
+                        owners = {index: owner for owner, index in cell_of.items()}
+                        new = sorted(wanted[claimant] - tried.keys())
+                        tried.update(dict.fromkeys(new, claimant))
+                        free = next((index for index in new if index not in owners), None)
+                        if free is None:
+                            queue.extend(owners[index] for index in new)
+                            continue
+                        while True:
+                            claimant = tried[free]
+                            left = cell_of.get(claimant)
+                            cell_of[claimant] = free
+                            if left is None:
+                                break
+                            free = left
+                        break
+                most = max(most, len(wanted) - len(cell_of))
+        return most
+
+    @staticmethod
+    def _coverage_claims(
+        surface: CoverageSurface, blockers: Mapping[str, DataGap], timezone: ZoneInfo
+    ) -> list[_CoverageClaim]:
+        """Everything a surface states about stale, undated or withdrawn cells.
+
+        This is the one inventory of such statements: labels, ages, counts, gaps
+        and reasons. Each only says what it states and which cells it is or may be
+        about; what follows is decided for all alike in
+        :meth:`_coverage_claim_violations`.
+        """
+        cells = surface.cells
+        everywhere = frozenset(range(len(cells)))
+        freshness = surface.freshness
+        evaluated_dt = _parse_iso_timestamp(freshness.evaluated_at)
+        sla_seconds = freshness.sla_seconds
+
+        def expired(age: float | None) -> bool:
+            return (
+                age is not None
+                and isinstance(sla_seconds, int)
+                and not isinstance(sla_seconds, bool)
+                and 0 <= sla_seconds < age
+            )
+
+        def stated_age(entry: CoverageCell | DataGap) -> float | None:
+            return _oldest_stated_age(entry.age_seconds, entry.knowledge_as_of, evaluated_dt)
+
+        claims: list[_CoverageClaim] = []
+
+        # What a cell says about itself.
+        for index, cell in enumerate(cells):
+            itself = frozenset({index})
+            if expired(stated_age(cell)):
+                claims.append(
+                    _CoverageClaim(
+                        _STALE,
+                        "cell",
+                        concerned=itself,
+                        possible=itself,
+                        proven_by_age=True,
+                        contradicted="cells.freshness_state:exceeds_sla",
+                    )
+                )
+            for stated, violation in (
+                (
+                    cell.freshness_state in ("stale", "unknown"),
+                    f"cells.freshness_state:{cell.freshness_state}_when_ready",
+                ),
+                (
+                    cell.quarantine_reason is not None,
+                    "cells.quarantine_reason:quarantined_when_ready",
+                ),
+                (
+                    cell.state in _INCOMPLETE_COVERAGE_SURFACE_CELL_STATES,
+                    "cells.readiness:contradicts_state",
+                ),
+            ):
+                if stated:
+                    claims.append(
+                        _CoverageClaim(
+                            _WITHDRAWN,
+                            "cell",
+                            concerned=itself,
+                            possible=itself,
+                            contradicted=violation,
+                        )
+                    )
+
+        # What the summary says: the verdict, the ages and the counts.
+        if surface.readiness in ("blocked", "unknown"):
+            # Some cell blocks a blocked surface; an unknown one has none to offer.
+            claims.append(
+                _CoverageClaim(
+                    _WITHDRAWN,
+                    "summary",
+                    concerned=everywhere if surface.readiness == "unknown" else frozenset(),
+                    possible=everywhere,
+                    contradicted="cells.readiness:contradicts_surface_readiness",
+                    unattributed="cells.readiness:contradicts_surface_readiness",
+                )
+            )
+        oldest_age = _oldest_stated_age(
+            freshness.max_age_seconds, freshness.oldest_knowledge_as_of, evaluated_dt
+        )
+        newest_age = _oldest_stated_age(None, freshness.newest_knowledge_as_of, evaluated_dt)
+        cutoff_age = _oldest_stated_age(None, surface.knowledge_as_of, evaluated_dt)
+        if expired(newest_age) or expired(cutoff_age):
+            # The envelope cutoff bounds every observation, so no cell can be fresh. One
+            # that states no age is not dated by it, unless it is on offer.
+            observed = frozenset(
+                index
+                for index, cell in enumerate(cells)
+                if cell.freshness_state in ("fresh", "stale") or cell.readiness == "ready"
+            )
+            claims.append(
+                _CoverageClaim(
+                    _STALE,
+                    "summary",
+                    concerned=observed,
+                    possible=observed,
+                    proven_by_age=True,
+                    contradicted="cells.freshness_state:exceeds_sla",
+                )
+            )
+        if expired(oldest_age) or expired(newest_age):
+            # Unlike the cutoff, these are ages of cells that were observed. A cell
+            # of another age is not the oldest; ages are published in whole seconds.
+            claims.append(
+                _CoverageClaim(
+                    _STALE,
+                    "summary",
+                    possible=frozenset(
+                        index
+                        for index, cell in enumerate(cells)
+                        if oldest_age is None
+                        or (age := stated_age(cell)) is None
+                        or abs(age - oldest_age) <= 1
+                    ),
+                    count=1,
+                    proven_by_age=True,
+                    unattributed=_UNATTRIBUTED_VIOLATIONS[_STALE_REASON_CODE],
+                )
+            )
+        # With nothing on offer, an undated summary is a gap to show, not a cell to find.
+        offered = any(cell.readiness == "ready" for cell in cells)
+        for code, count in (
+            (_STALE_REASON_CODE, freshness.stale_cell_count),
+            (_STALE_REASON_CODE, int(freshness.state == "stale")),
+            (_UNKNOWN_FRESHNESS_REASON_CODE, freshness.unknown_cell_count),
+            (_UNKNOWN_FRESHNESS_REASON_CODE, int(freshness.state == "unknown" and offered)),
+        ):
+            if isinstance(count, int) and count > 0:
+                claims.append(
+                    _CoverageClaim(
+                        _FACT_BY_REASON_CODE[code],
+                        "summary",
+                        possible=everywhere,
+                        count=count,
+                        unattributed=_UNATTRIBUTED_VIOLATIONS[code],
+                    )
+                )
+
+        # What gaps and reasons say, followed to the cells they are about.
+        by_name: dict[tuple[str, str], set[int]] = {}
+        for index, cell in enumerate(cells):
+            by_name.setdefault(("cell_id", cell.cell_id), set()).add(index)
+            for field_name in ("coverage_ids", "search_execution_ids"):
+                for proof in getattr(cell, field_name):
+                    by_name.setdefault((field_name, proof), set()).add(index)
+
+        def resting_on(field_name: str, names: Iterable[str]) -> frozenset[int]:
+            return frozenset(
+                index for name in names for index in by_name.get((field_name, name), ())
+            )
+
+        def left_open(
+            named: CoverageReason | DataGap, may_concern: Callable[[int], bool]
+        ) -> list[frozenset[int]]:
+            """Where proofs that no cell holds may belong: the cells silent about theirs."""
+            return [
+                frozenset(
+                    index
+                    for index, cell in enumerate(cells)
+                    if not getattr(cell, field_name) and may_concern(index)
+                )
+                for field_name in ("coverage_ids", "search_execution_ids")
+                if any(
+                    (field_name, proof) not in by_name
+                    for proof in getattr(named, field_name, ())
+                )
+            ]
+
+        scopes: dict[str, tuple[frozenset[int], list[frozenset[int]]]] = {}
+
+        def gap_scope(gap: DataGap) -> tuple[frozenset[int], list[frozenset[int]]]:
+            """The cells a gap is about and, for each thing it leaves open, the candidates."""
+            if gap.gap_id not in scopes:
+                named = resting_on("coverage_ids", gap.coverage_ids) | resting_on(
+                    "search_execution_ids", gap.search_execution_ids
+                )
+                if gap.cell_id is not None:
+                    named |= resting_on("cell_id", (gap.cell_id,))
+
+                def verdict(index: int) -> bool | None:
+                    return DataPlatformClient._gap_concerns_cell(
+                        gap, cells[index], surface, timezone
+                    )
+
+                if gap.cell_id is not None:
+                    scopes[gap.gap_id] = (named, [])
+                elif named:
+                    scopes[gap.gap_id] = (
+                        named,
+                        left_open(gap, lambda index: verdict(index) is not False),
+                    )
+                else:
+                    verdicts = {index: verdict(index) for index in everywhere}
+                    scopes[gap.gap_id] = (
+                        frozenset(index for index in everywhere if verdicts[index] is True),
+                        [frozenset(i for i in everywhere if verdicts[i] is not False)],
+                    )
+            return scopes[gap.gap_id]
+
+        for gap in blockers.values():
+            aged = expired(stated_age(gap))  # A gap also dates the evidence it is about.
+            facts = {
+                _STALE: aged or gap.reason_code == _STALE_REASON_CODE or gap.gap_kind == "stale",
+                _UNDATED: gap.reason_code == _UNKNOWN_FRESHNESS_REASON_CODE,
+                # A gap that does not block leaves the evidence it describes standing.
+                _WITHDRAWN: gap.blocking is True
+                or gap.reason_code == _QUARANTINED_REASON_CODE
+                or gap.gap_kind == "quarantined",
+            }
+            concerned, open_to = gap_scope(gap)
+            abouts = [
+                (concerned if concerned <= candidates else frozenset(), candidates)
+                for candidates in open_to
+            ]
+            if not any(about == concerned for about, _ in abouts):
+                abouts.append((concerned, concerned))
+            claims.extend(
+                _CoverageClaim(
+                    fact,
+                    "gap",
+                    concerned=about,
+                    possible=possible,
+                    proven_by_age=aged and fact == _STALE,
+                    contradicted="cells.readiness:contradicts_declared_gap",
+                    unattributed="cells.readiness:unattributed_declared_gap",
+                    scope=gap,
+                )
+                for fact, stated in facts.items()
+                if stated
+                for about, possible in abouts
+            )
+
+        # A reason means the same wherever it is published: one on a cell is about that
+        # cell, and about others resting on what it names or making up its count.
+        declared: list[tuple[int | None, CoverageReason]] = [
+            *((None, reason) for reason in surface.readiness_reasons),
+            *((index, reason) for index, cell in enumerate(cells) for reason in cell.reasons),
+        ]
+        for carrier, reason in declared:
+            named = resting_on("coverage_ids", reason.coverage_ids)
+            cited = [blockers[gap_id] for gap_id in reason.gap_ids if gap_id in blockers]
+            for gap in cited:
+                named |= gap_scope(gap)[0]
+            explains_ready = reason.code in _READY_REASON_CODES
+            if reason.code == _WITHHELD_REASON_CODE:
+                concerned = named  # The proof it names was withheld, not the cell it is on.
+            elif explains_ready and reason.severity == "informational":
+                continue
+            else:
+                concerned = named if carrier is None else named | {carrier}
+            count = max(reason.affected_cell_count, 1)
+            if reason.code in _REASON_CODES_OF_SOME_CELL:
+                count = 1
+            elif reason.code in _REASON_CODES_OF_NO_CELL or reason.code == "no_coverage_evidence":
+                count = 0
+            open_to: list[tuple[frozenset[int], DataGap | None]] = [
+                *((candidates, None) for candidates in left_open(reason, lambda index: True)),
+                *((candidates, gap) for gap in cited for candidates in gap_scope(gap)[1]),
+            ]
+            if len(cited) < len(reason.gap_ids):
+                open_to.append((everywhere, None))
+            if reason.code in _REASON_CODES_OF_NO_CELL or (concerned and count <= len(concerned)):
+                possible = concerned  # The count asks for no other cell.
+            elif not reason.coverage_ids and not reason.gap_ids:
+                possible = everywhere
+            else:
+                possible = concerned.union(
+                    *(candidates for candidates, _ in open_to),
+                    # A cell silent about its proofs may share one that another cell holds.
+                    (i for i in everywhere if reason.coverage_ids and not cells[i].coverage_ids),
+                )
+            claim = _CoverageClaim(
+                _FACT_BY_REASON_CODE.get(reason.code, _WITHDRAWN),
+                "reason",
+                concerned=concerned,
+                possible=possible,
+                count=count,
+                contradicted="cells.readiness:contradicts_declared_reason",
+                unattributed=_UNATTRIBUTED_VIOLATIONS.get(
+                    reason.code, "cells.readiness:unattributed_declared_reason"
+                ),
+            )
+            claims.append(claim)
+            if carrier is None and reason.code not in _REASON_CODES_OF_NO_CELL:
+                # The cell a reason is on bears what it names; otherwise each piece of
+                # evidence named needs a cell, not just the one that is easiest to find.
+                claims.extend(
+                    replace(claim, concerned=frozenset(), possible=candidates, count=0, scope=gap)
+                    for candidates, gap in open_to
+                    if not (concerned and concerned <= candidates)
+                )
+        return claims
+
+    @staticmethod
+    def _coverage_claim_violations(surface: CoverageSurface, *, unpublished: int) -> list[str]:
+        """Check that each claim of a surface is borne by cells that may bear it.
+
+        One rule for every claim. The cells it is certainly about must bear it. If
+        it may be about a cell that does not, another it may be about must: a
+        listed one, or one of the ``unpublished`` cells the surface counts but does
+        not list. Otherwise the cell on offer is the one meant, and no part of the
+        surface can be used.
+
+        A cell has one freshness state, so no unlisted cell is both stale and
+        undated; either may also be withdrawn.
         """
         try:
             timezone = ZoneInfo(surface.store_timezone)
         except (KeyError, ValueError, OSError):
             return []  # Reported with the cells' periods.
-        violations: list[str] = []
         blockers, ambiguous = index_data_gaps(surface.blockers)
         if ambiguous:
-            # What such a gap withdraws depends on which version is believed.
+            # What such a gap is about depends on which version is believed.
             return ["blockers:ambiguous_target"]
-        by_name: dict[tuple[str, str], list[CoverageCell]] = {}
-        for cell in surface.cells:
-            by_name.setdefault(("cell_id", cell.cell_id), []).append(cell)
-            for field_name in ("coverage_ids", "search_execution_ids"):
-                for proof in getattr(cell, field_name):
-                    by_name.setdefault((field_name, proof), []).append(cell)
-
-        def resting_on(field_name: str, names: Sequence[str]) -> list[CoverageCell]:
-            return [cell for name in names for cell in by_name.get((field_name, name), ())]
-
-        def concerned_by(gap: DataGap) -> list[CoverageCell]:
-            named = [
-                *(resting_on("cell_id", [gap.cell_id]) if gap.cell_id is not None else ()),
-                *resting_on("coverage_ids", gap.coverage_ids),
-                *resting_on("search_execution_ids", gap.search_execution_ids),
-            ]
-            if named or gap.cell_id is not None:
-                return named
-            return [cell for cell in surface.cells if verdict(gap, cell) is True]
-
-        def verdict(gap: DataGap, cell: CoverageCell) -> bool | None:
-            return DataPlatformClient._gap_concerns_cell(gap, cell, surface, timezone)
-
-        for gap in blockers.values():
-            if (
-                gap.reason_code not in _INVALIDATING_GAP_CODES
-                and gap.gap_kind not in _INVALIDATING_GAP_KINDS
-            ):
-                continue
-            concerned = concerned_by(gap)
-            if any(cell.readiness == "ready" for cell in concerned):
-                violations.append("cells.readiness:contradicts_declared_gap")
-            elif not concerned and gap.cell_id is None:
-                possible = [cell for cell in surface.cells if verdict(gap, cell) is None]
-                if possible and all(cell.readiness == "ready" for cell in possible):
-                    require_unlisted(
-                        _STALE_REASON_CODE if gap.gap_kind == "stale" else gap.reason_code,
-                        1,
-                        "cells.readiness:unattributed_declared_gap",
-                    )
-
-        def bears(code: str, cell: CoverageCell) -> bool:
-            if code == _STALE_REASON_CODE:
-                return cell.freshness_state == "stale"
-            if code == _UNKNOWN_FRESHNESS_REASON_CODE:
-                return cell.freshness_state == "unknown"
-            return cell.readiness != "ready"
-
-        def may_concern(reason: CoverageReason, cell: CoverageCell) -> bool:
-            if not reason.coverage_ids and not reason.gap_ids:
-                return True
-            return (
-                bool(reason.coverage_ids)
-                and DataPlatformClient._rests_on_named_proof(reason, cell) is not False
-            ) or any(
-                gap_id not in blockers or verdict(blockers[gap_id], cell) is not False
-                for gap_id in reason.gap_ids
-            )
-
-        # A reason means the same wherever it is published: one on a cell also binds
-        # other cells resting on what it names, or needed to make up its count.
-        declared: list[tuple[CoverageCell | None, CoverageReason]] = [
-            *((None, reason) for reason in surface.readiness_reasons),
-            *((cell, reason) for cell in surface.cells for reason in cell.reasons),
-        ]
-        for carrier, reason in declared:
-            if reason.code not in _INVALIDATING_GAP_CODES:
-                continue
-            concerned = [
-                *resting_on("coverage_ids", reason.coverage_ids),
-                *(
-                    cell
-                    for gap_id in reason.gap_ids
-                    if gap_id in blockers
-                    for cell in concerned_by(blockers[gap_id])
-                ),
-            ]
-            if not all(bears(reason.code, cell) for cell in concerned):
-                violations.append("cells.readiness:contradicts_declared_reason")
-            else:
-                affected = [
-                    cell for cell in surface.cells if cell is carrier or bears(reason.code, cell)
-                ]
-                possible = [cell for cell in surface.cells if may_concern(reason, cell)]
-                bearing = [cell for cell in possible if cell in affected]
-                needed = reason.affected_cell_count
-                if len(bearing) < len(possible):
-                    needed = max(needed, 1)
-                elif possible:
-                    # No cell on offer is in question; the count alone must add up.
-                    bearing = affected
-                require_unlisted(
-                    reason.code,
-                    needed - len(bearing),
-                    _UNATTRIBUTED_REASON_VIOLATIONS[reason.code],
-                )
-        return list(dict.fromkeys(violations))
-
-    @staticmethod
-    def _unattributed_cell_violations(
-        surface: CoverageSurface,
-        *,
-        unpublished: int,
-        oldest_age: float | None,
-        proven_expired: bool,
-    ) -> list[str]:
-        """Find statements that no set of cells with the published totals can fit.
-
-        A surface may list only some of the cells it counts. Counts, summary
-        state, observed ages, reasons and gaps each say that some cells are
-        expired, undated or withdrawn. What the listed cells do not bear must fit
-        in the ``unpublished`` others, or a cell on offer would be one of them.
-        A cell has one freshness state, so an undated cell never accounts for an
-        expired one and no unlisted cell counts as both; either may be quarantined.
-        """
-        unseen: dict[str, dict[str, int]] = {code: {} for code in _UNATTRIBUTED_REASON_VIOLATIONS}
-
-        def require_unlisted(code: str, count: int, violation: str) -> None:
-            if count > 0:
-                # A gap may withdraw evidence for a cause that has no tally of its own.
-                facts = unseen.get(code, unseen[_QUARANTINED_REASON_CODE])
-                facts[violation] = max(facts.get(violation, 0), count)
-
-        violations = DataPlatformClient._withdrawn_evidence_violations(
-            surface, require_unlisted=require_unlisted
+        surface_ready = surface.readiness == "ready"
+        offered = frozenset(
+            index
+            for index, cell in enumerate(surface.cells)
+            if surface_ready or cell.readiness == "ready"
         )
-        freshness = surface.freshness
-        stale = [cell for cell in surface.cells if cell.freshness_state == "stale"]
-        unknown = [cell for cell in surface.cells if cell.freshness_state == "unknown"]
-        evaluated_dt = _parse_iso_timestamp(freshness.evaluated_at)
-
-        def may_be_oldest(cell: CoverageCell) -> bool:
-            age = _oldest_stated_age(cell.age_seconds, cell.knowledge_as_of, evaluated_dt)
-            # Ages are published in whole seconds.
-            return oldest_age is None or age is None or abs(age - oldest_age) <= 1
-
-        # With nothing on offer, an undated summary is a gap to show, not a cell to find.
-        offered = any(cell.readiness == "ready" for cell in surface.cells)
-        for code, listed, needed in (
-            (_STALE_REASON_CODE, stale, freshness.stale_cell_count),
-            (_STALE_REASON_CODE, stale, int(freshness.state == "stale")),
-            (_STALE_REASON_CODE, list(filter(may_be_oldest, stale)), int(proven_expired)),
-            (_UNKNOWN_FRESHNESS_REASON_CODE, unknown, freshness.unknown_cell_count),
-            (
-                _UNKNOWN_FRESHNESS_REASON_CODE,
-                unknown,
-                int(freshness.state == "unknown" and offered),
+        bearers = {
+            _STALE: frozenset(
+                i for i, cell in enumerate(surface.cells) if cell.freshness_state == "stale"
             ),
-        ):
-            require_unlisted(code, needed - len(listed), _UNATTRIBUTED_REASON_VIOLATIONS[code])
+            _UNDATED: frozenset(
+                i for i, cell in enumerate(surface.cells) if cell.freshness_state == "unknown"
+            ),
+            _WITHDRAWN: frozenset(range(len(surface.cells))) - offered,
+        }
+        violations: list[str] = []
+        unseen: dict[str, dict[str, int]] = {fact: {} for fact in bearers}
+        undecided: dict[str, list[tuple[_CoverageClaim, frozenset[int]]]] = {
+            fact: [] for fact in bearers
+        }
+        stale_cells = set(bearers[_STALE])
+        stated_stale_count = 0
+        for claim in DataPlatformClient._coverage_claims(surface, blockers, timezone):
+            bearing = claim.possible & bearers[claim.fact]
+            needed = claim.count
+            borne = claim.concerned <= bearers[claim.fact]
+            if bearing != claim.possible:
+                needed = max(needed, 1)
+                if borne:
+                    undecided[claim.fact].append((claim, bearing))
+            elif claim.possible:
+                # No cell on offer is in question; the count alone must add up.
+                bearing = bearers[claim.fact]
+            if not borne:
+                violations.append(claim.contradicted)
+            elif needed > len(bearing):
+                missing = unseen[claim.fact]
+                missing[claim.unattributed] = max(
+                    missing.get(claim.unattributed, 0), needed - len(bearing)
+                )
+            if surface_ready and claim.told_by == "gap":
+                violations.append("readiness:contradicts_declared_gap")
 
-        for codes in (
-            (_STALE_REASON_CODE, _UNKNOWN_FRESHNESS_REASON_CODE),
-            (_QUARANTINED_REASON_CODE,),
-        ):
-            if sum(max(unseen[code].values(), default=0) for code in codes) > unpublished:
-                violations.extend(violation for code in codes for violation in unseen[code])
+            expires_summary = claim.told_by == "summary" and claim.proven_by_age
+            if claim.fact != _STALE or not (claim.concerned or needed or expires_summary):
+                continue
+            # Some cell of this surface is stale, so the summary may not deny it.
+            stale_cells |= claim.concerned
+            if claim.told_by == "reason":
+                stated_stale_count = max(stated_stale_count, claim.count)
+            if surface.freshness.state in ("fresh", "not_applicable"):
+                violations.append(
+                    "freshness.state:exceeds_sla"
+                    if claim.proven_by_age
+                    else "freshness.state:contradicts_stale_cells"
+                )
+            if surface_ready:
+                violations.append("readiness:exceeds_sla")
+            if claim.proven_by_age and claim.concerned & offered:
+                violations.append("cells.readiness:exceeds_sla")
+        if stale_cells and surface.freshness.state in ("fresh", "not_applicable"):
+            violations.append("freshness.state:contradicts_stale_cells")
+        if surface.freshness.stale_cell_count < max(len(stale_cells), stated_stale_count):
+            violations.append("freshness.stale_cell_count:understates_stale_cells")
+
+        for fact, claims in undecided.items():
+            name = "cells.readiness:unattributed_declared_gap"
+            without = DataPlatformClient._claims_without_a_cell(claims, surface, timezone)
+            unseen[fact][name] = max(unseen[fact].get(name, 0), without)
+        for facts in ((_STALE, _UNDATED), (_WITHDRAWN,)):
+            if sum(max(unseen[fact].values(), default=0) for fact in facts) > unpublished:
+                violations.extend(
+                    name for fact in facts for name, count in unseen[fact].items() if count
+                )
         return list(dict.fromkeys(violations))
 
     def validate_coverage_surface(
@@ -4525,12 +4889,6 @@ class DataPlatformClient:
             surface, "scope_principal_id", max_len=None, prefix="", violations=violations
         )
         violations.extend(self._coverage_cell_conflicts(surface))
-        invalidating_gaps = [
-            blocker
-            for blocker in surface.blockers
-            if blocker.reason_code in _INVALIDATING_GAP_CODES
-            or blocker.gap_kind in _INVALIDATING_GAP_KINDS
-        ]
         surface_readiness = getattr(surface.readiness, "value", surface.readiness)
         if not isinstance(surface_readiness, str) or surface_readiness not in _VALID_COVERAGE_SURFACE_READINESS:
             violations.append("readiness:enum")
@@ -4543,8 +4901,16 @@ class DataPlatformClient:
                 violations.append("readiness:contradicts_blocking_blocker")
             if any(reason.code not in _READY_REASON_CODES for reason in surface.readiness_reasons):
                 violations.append("readiness:contradicts_reason_code")
-            if invalidating_gaps:
-                violations.append("readiness:contradicts_declared_gap")
+            if any(
+                getattr(surface.state_breakdown, name) != 0
+                for name in _INCOMPLETE_COVERAGE_SURFACE_CELL_STATES
+            ):
+                violations.append("readiness:contradicts_state_breakdown")
+            if any(
+                getattr(surface.search_completeness, name) != 0
+                for name in _INCOMPLETE_COVERAGE_SURFACE_CELL_STATES
+            ):
+                violations.append("readiness:contradicts_search_completeness")
         _validate_numeric_bounds(
             surface,
             {
@@ -4629,60 +4995,9 @@ class DataPlatformClient:
             if evaluated_dt is not None and not _compare_ts(newest_dt, evaluated_dt):
                 violations.append("freshness.newest_knowledge_as_of:after_evaluated_at")
 
-        sla_seconds = (
-            freshness.sla_seconds
-            if isinstance(freshness.sla_seconds, int)
-            and not isinstance(freshness.sla_seconds, bool)
-            and freshness.sla_seconds >= 0
-            else None
-        )
-        # The producer may state that evidence expired without leaving a timestamp
-        # or SLA that proves it; the statement binds whatever its severity.
-        # A cell may be the one stating it, for itself and for others.
-        declared_stale_counts = [
-            reason.affected_cell_count
-            for reasons in (surface.readiness_reasons, *(cell.reasons for cell in surface.cells))
-            for reason in reasons
-            if reason.code == _STALE_REASON_CODE
-        ]
-        oldest_age = _oldest_stated_age(
-            freshness.max_age_seconds, freshness.oldest_knowledge_as_of, evaluated_dt
-        )
-        newest_age = _oldest_stated_age(None, freshness.newest_knowledge_as_of, evaluated_dt)
-        # The envelope cutoff bounds every observation, so once it is past the SLA
-        # no cell can be fresh even if no finer timestamp was published.
-        cutoff_age = _oldest_stated_age(None, surface.knowledge_as_of, evaluated_dt)
-
-        def exceeds_sla(*ages: float | None) -> bool:
-            return sla_seconds is not None and any(
-                age is not None and age > sla_seconds for age in ages
-            )
-
-        newest_exceeds_sla = exceeds_sla(newest_age, cutoff_age)
-        # Unlike the cutoff, these are the ages of cells that were observed.
-        proven_expired = exceeds_sla(oldest_age, newest_age)
-        if declared_stale_counts or proven_expired or newest_exceeds_sla:
-            if freshness_state in ("fresh", "not_applicable"):
-                violations.append("freshness.state:exceeds_sla")
-            if surface_readiness == "ready":
-                violations.append("readiness:exceeds_sla")
-
         violations.extend(self._coverage_cell_place_violations(surface))
 
-        actual_stale_cells = 0
         for cell in surface.cells:
-            if (cell.readiness == "ready" or surface_readiness == "ready") and any(
-                reason.severity == "blocking" for reason in cell.reasons
-            ):
-                violations.append("cells.readiness:contradicts_blocking_reason")
-            if (cell.readiness == "ready" or surface_readiness == "ready") and any(
-                reason.severity == "degrading" for reason in cell.reasons
-            ):
-                violations.append("cells.readiness:contradicts_degrading_reason")
-            if (cell.readiness == "ready" or surface_readiness == "ready") and any(
-                reason.code not in _READY_REASON_CODES for reason in cell.reasons
-            ):
-                violations.append("cells.readiness:contradicts_reason_code")
             _validate_bool_field(cell, "is_complete", prefix="cells.", violations=violations)
             _validate_bool_field(
                 cell, "negative_evidence_valid", prefix="cells.", violations=violations
@@ -4737,41 +5052,8 @@ class DataPlatformClient:
                             "cells.knowledge_as_of:after_newest_knowledge_as_of"
                         )
 
-            cell_exceeds_sla = any(reason.code == _STALE_REASON_CODE for reason in cell.reasons)
-            if exceeds_sla(
-                _oldest_stated_age(cell.age_seconds, cell.knowledge_as_of, evaluated_dt)
-            ):
-                cell_exceeds_sla = True
-            # A cell that was never observed has no age; one on offer has.
-            if newest_exceeds_sla and (
-                cell_freshness != "not_applicable" or cell_readiness == "ready"
-            ):
-                cell_exceeds_sla = True
-            if cell_exceeds_sla:
-                if cell_freshness != "stale":
-                    violations.append("cells.freshness_state:exceeds_sla")
-                if cell_readiness == "ready" or surface_readiness == "ready":
-                    violations.append("cells.readiness:exceeds_sla")
-
-            if cell_freshness == "stale":
-                if cell_readiness == "ready" or surface_readiness == "ready":
-                    violations.append("cells.freshness_state:stale_when_ready")
-            if cell_freshness == "unknown" and (
-                cell_readiness == "ready" or surface_readiness == "ready"
-            ):
-                violations.append("cells.freshness_state:unknown_when_ready")
-            if cell_freshness == "fresh" and any(
-                reason.code == _UNKNOWN_FRESHNESS_REASON_CODE for reason in cell.reasons
-            ):
-                violations.append("cells.freshness_state:contradicts_unknown_reason")
-            if cell_freshness == "stale" or cell_exceeds_sla:
-                actual_stale_cells += 1
-
-            if cell.quarantine_reason is not None:
-                if not isinstance(cell.quarantine_reason, str):
-                    violations.append("cells.quarantine_reason:type")
-                elif cell_readiness == "ready" or surface_readiness == "ready":
-                    violations.append("cells.quarantine_reason:quarantined_when_ready")
+            if cell.quarantine_reason is not None and not isinstance(cell.quarantine_reason, str):
+                violations.append("cells.quarantine_reason:type")
 
             if cell_state == "empty":
                 if (
@@ -4791,8 +5073,6 @@ class DataPlatformClient:
                     violations.append("cells.is_complete:contradicts_state")
                 if cell.negative_evidence_valid is True:
                     violations.append("cells.negative_evidence_valid:contradicts_state")
-                if cell_readiness == "ready" or surface_readiness == "ready":
-                    violations.append("cells.readiness:contradicts_state")
             elif cell_state == "complete":
                 if cell.is_complete is False:
                     violations.append("cells.is_complete:contradicts_state")
@@ -4814,14 +5094,6 @@ class DataPlatformClient:
                 if c_start is not None and c_end is not None and not _compare_ts(c_start, c_end):
                     violations.append("cells.time_window:inverted")
 
-        stated_stale_cells = max([actual_stale_cells, *declared_stale_counts])
-        if max(stated_stale_cells, freshness.stale_cell_count) > 0 and freshness_state in (
-            "fresh",
-            "not_applicable",
-        ):
-            violations.append("freshness.state:contradicts_stale_cells")
-        if freshness.stale_cell_count < stated_stale_cells:
-            violations.append("freshness.stale_cell_count:understates_stale_cells")
         breakdown = surface.state_breakdown
         unpublished = 0
         for name in _COVERAGE_STATE_COUNT_FIELDS:
@@ -4829,14 +5101,7 @@ class DataPlatformClient:
             if unlisted < 0:
                 violations.append(f"state_breakdown.{name}:understates_published_cells")
             unpublished += max(unlisted, 0)
-        violations.extend(
-            self._unattributed_cell_violations(
-                surface,
-                unpublished=unpublished,
-                oldest_age=oldest_age,
-                proven_expired=proven_expired,
-            )
-        )
+        violations.extend(self._coverage_claim_violations(surface, unpublished=unpublished))
         if surface_readiness == "ready":
             if freshness_state in ("stale", "unknown"):
                 violations.append(f"freshness.state:{freshness_state}_when_ready")
@@ -5828,6 +6093,15 @@ class DataPlatformClient:
             documents=tuple(documents),
             property_entity=with_document_tenant(entity, anchor),
             status_history=history,
+            withdrawn_listings=withdrawn_listings(
+                (found.listing_observation for found in listings if found.listing_observation),
+                (
+                    hist
+                    for doc in at_property
+                    for hist in doc.status_histories
+                    if hist.property_id == property_id
+                ),
+            ),
         )
 
     @staticmethod
@@ -6114,6 +6388,7 @@ __all__ = [
     "index_data_gaps",
     "normalize_domain_key",
     "resolve_effective_listing_status",
+    "withdrawn_listings",
     "select_matching_catchment_profile",
     "select_matching_listing_observation",
     "select_matching_market_cell_profile",
