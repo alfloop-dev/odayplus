@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
+from itertools import product
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -40,8 +41,8 @@ class NotificationRetryVersionTests(unittest.TestCase):
         from test_watch_events import QueuedNotificationAfterReassignmentTests
 
         for reason in ("status:review", "handoff_pending"):
-            for watcher in (True, False):
-                with self.subTest(reason=reason, watcher=watcher):
+            for watcher, scenario in product((True, False), ("changed", "legacy_changed", "unchanged")):
+                with self.subTest(reason=reason, watcher=watcher, scenario=scenario):
                     fixture = QueuedNotificationAfterReassignmentTests()
                     fixture.setUp()
                     try:
@@ -57,9 +58,21 @@ class NotificationRetryVersionTests(unittest.TestCase):
                         supervisor.schedule_worker_retry(fixture.config, run, "transient failure")
                         self.assertEqual(run["status"], "retry_backoff")
                         run["next_retry_at"] = "2020-01-01T00:00:00Z"
+                        if scenario == "unchanged":
+                            supervisor.retry_due_workers(fixture.config, runtime, {}, datetime.now(UTC))
+                            self.assertEqual(fixture.agents(fixture.TASK), [fixture.OLD, fixture.OLD])
+                            child = fixture.last_run(runtime)
+                            self.assertEqual((child["parent_run_id"], child["retry_count"]), (run["run_id"], 1))
+                            self.assertEqual(child["request_snapshot"]["metadata"]["task"]["review_head"], fixture.HEAD)
+                            continue
+                        if scenario == "legacy_changed":
+                            # Historical notification snapshots have neither a
+                            # canonical execution reason nor an observed version.
+                            run["reason"] = run["request_snapshot"]["reason"] = reason
+                            run["request_snapshot"]["metadata"]["task"].pop("review_head")
                         next_head = "c" * 40
-                        fixture.edit(lambda _s, task: task["review_submission"].update(
-                            remote_sha=next_head, source_head=next_head,
+                        fixture.edit(lambda _s, task, head=next_head: task["review_submission"].update(
+                            remote_sha=head, source_head=head,
                         ))
                         supervisor.runtime_ai_status.resolve_task_sha.return_value = next_head
                         supervisor.retry_due_workers(fixture.config, runtime, {}, datetime.now(UTC))

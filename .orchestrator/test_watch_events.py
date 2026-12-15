@@ -26,7 +26,12 @@ import supervisor
 import task_archive
 import watch_events
 import worker_failure_policy
+import worker_workspace
 from adapters.base import DeliveryResult
+
+# The compatibility scope injector can copy a supervisor test double back into
+# worker_workspace. Keep the implementation before any test installs one.
+_PREPARE_WORKSPACE = worker_workspace.prepare_worker_workspace
 
 
 class WatcherBookkeepingTests(unittest.TestCase):
@@ -639,6 +644,114 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 self.assertEqual(request.metadata["task"]["review_head"], self.HEAD)
                 self.assertIn("唯讀", request.message)
                 self.assertEqual(self.last_run(runtime)["request_snapshot"]["reason"], request.reason)
+
+    def test_same_roles_resubmitting_during_workspace_preparation_cannot_launch_the_old_request(self) -> None:
+        for reason in ("status:review", "handoff_pending"):
+            for watcher in (True, False):
+                with self.subTest(reason=reason, watcher=watcher):
+                    self.fresh()
+                    runtime = self.board(watcher=watcher)
+                    self.scan(runtime, replay=True)
+                    events = runtime_state.load_event_queue(self.config)
+                    runtime_state.replace_event_queue(
+                        self.config, original_events=events,
+                        retained_events=[e for e in events if (e["task_id"], e["reason"]) == (self.TASK, reason)],
+                    )
+                    next_head = "c" * 40
+
+                    def resubmit(head: str = next_head) -> None:
+                        self.edit(lambda _state, task: task["review_submission"].update(
+                            remote_sha=head, source_head=head,
+                        ))
+                        ai_status.resolve_task_sha.return_value = head
+
+                    self.while_preparing = [resubmit]
+                    supervisor.process_queue(self.config, runtime, {})
+                    self.assertEqual((self.while_preparing, self.launched), ([], []))
+                    for replay in (False, False, True):
+                        self.tick(runtime, replay=replay)
+                    self.assertEqual(self.agents(self.TASK), [self.OLD])
+                    self.assertEqual(self.requests[-1].metadata["task"]["review_head"], next_head)
+
+    def test_merged_notifications_pin_real_workspaces_after_branch_deletion_and_dev_advance(self) -> None:
+        for finalizing in (False, True):
+            for watcher in (True, False):
+                with self.subTest(finalizing=finalizing, watcher=watcher):
+                    self.fresh()
+                    runtime = self.board(watcher=watcher)
+                    root = ai_status.STATUS_ROOT
+                    repo = root / "repository"
+                    repo.mkdir()
+                    remote = root / "origin.git"
+
+                    def git(*args: str, cwd: Path = repo) -> str:
+                        return subprocess.run(
+                            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                        ).stdout.strip()
+
+                    git("init", "--bare", str(remote))
+                    git("init", "-b", "dev")
+                    git("config", "user.name", "Notification Test")
+                    git("config", "user.email", "test@example.com")
+                    (repo / "tracked.txt").write_text("approved\n", encoding="utf-8")
+                    git("add", "tracked.txt")
+                    git("commit", "-m", "submitted version")
+                    approved = git("rev-parse", "HEAD")
+                    git("remote", "add", "origin", str(remote))
+                    git("branch", f"task/{self.TASK}")
+                    git("push", "origin", "dev", f"task/{self.TASK}")
+                    self.config["coordination"]["repositories"] = {
+                        "pantheon": {"local_path": str(repo), "default_branch": "dev"},
+                    }
+                    self.config["worker_worktrees"] = {"root": str(root / "workspaces")}
+                    self.edit(lambda state, task, head=approved: (
+                        state.update(tasks=[task], handoffs=[h for h in state["handoffs"] if h["task_id"] == self.TASK]),
+                        task["review_submission"].update(remote_sha=head, source_head=head),
+                    ))
+                    ai_status.resolve_task_sha.return_value = approved
+                    ai_status.resolve_task_checkout_sha.return_value = approved
+                    if finalizing:
+                        self.command(self.OLD, "approve", self.TASK, "Approved exact version")
+                        # Keep the original approval handoff through OPEN ticks
+                        # and restart; both transport modes must wait for MERGED.
+                        self.scan(runtime, replay=True)
+                        for _round in range(3):
+                            self.tick(runtime)
+                        runtime = self.restarted(runtime, lost=True)
+                        for replay in (True, False, False):
+                            self.tick(runtime, replay=replay)
+                        self.assertEqual(self.launched, [])
+
+                    git("push", "origin", "--delete", f"task/{self.TASK}")
+                    git("branch", "-D", f"task/{self.TASK}")
+                    (repo / "tracked.txt").write_text("dev moved\n", encoding="utf-8")
+                    git("commit", "-am", "advance dev beyond approved version")
+                    git("push", "origin", "dev")
+                    self.assertNotEqual(git("rev-parse", "origin/dev"), approved)
+                    self.edit(lambda _state, task, head=approved: task["review_submission"].update(
+                        merged_at="2026-12-14T16:00:00Z", merge_commit=head,
+                    ))
+                    ai_status.resolve_task_sha.return_value = None
+                    ai_status.task_pr_ci_status.return_value = ("MERGED", "success")
+                    self.scan(runtime, replay=True)
+                    with mock.patch.object(supervisor, "prepare_worker_workspace", wraps=_PREPARE_WORKSPACE):
+                        # Consume the notification itself, before normal dispatch
+                        # can substitute its own request and conceal a bad reason.
+                        supervisor.process_queue(self.config, runtime, {})
+                        for replay in (False, False, False, True):
+                            self.tick(runtime, replay=replay)
+                        runtime = self.restarted(runtime, lost=True)
+                        for replay in (True, False, False):
+                            self.tick(runtime, replay=replay)
+                    self.assertEqual(self.agents(self.TASK), [self.OWNER if finalizing else self.OLD])
+                    (request,) = self.requests
+                    self.assertEqual(request.reason, "owned_finalize_dispatch" if finalizing else "review_ready_dispatch")
+                    self.assertTrue(request.metadata["approved_head_immutable" if finalizing else "review_head_immutable"])
+                    workspace = Path(request.metadata["workspace_path"])
+                    self.assertEqual(git("rev-parse", "HEAD", cwd=workspace), approved)
+                    self.assertEqual((workspace / "tracked.txt").read_text(encoding="utf-8"), "approved\n")
+                    self.assertIn("immutable finalize" if finalizing else "唯讀", request.message)
+                    self.assertEqual(self.terminated, [])
 
     def test_a_handoff_wake_answers_only_for_the_handoff_it_was_queued_for(self) -> None:
         runtime = self.board()
