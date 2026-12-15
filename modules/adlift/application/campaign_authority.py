@@ -10,6 +10,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from math import isfinite
 from typing import Any
 from uuid import UUID
 
@@ -709,10 +710,48 @@ class AdLiftCampaignBudgetAuthority:
                 store_ids = tuple(dict.fromkeys((*actual.treatment_store_ids, *actual.candidate_control_store_ids)))
                 self.campaigns._stores(principal, store_ids, action=Action.CREATE,
                     correlation_id=correlation_id, lock=True)
-                if (not actual.observations or any(metric.store_id not in store_ids
-                        or not metric.source_snapshot_ids or any(not isinstance(s, str) or not s.strip()
-                            for s in metric.source_snapshot_ids) for metric in actual.observations)):
+                raw_metrics = item.get("observations", item.get("metrics", ()))
+                if (not isinstance(raw_metrics, (list, tuple)) or not raw_metrics
+                        or any(not isinstance(metric, Mapping)
+                            or not isinstance(metric.get("source_snapshot_ids"), (list, tuple))
+                            or not metric["source_snapshot_ids"]
+                            or any(not isinstance(s, str) or not s.strip()
+                                for s in metric["source_snapshot_ids"]) for metric in raw_metrics)):
+                    # Check the raw lineage too: the domain coercer converts
+                    # None to "None" and a string snapshot sequence to characters.
                     raise CampaignInvalid("CAMPAIGN_ANALYSIS_SOURCE_LINEAGE_REQUIRED")
+                if any((metric.get("revenue", metric.get("actual_revenue")) is None
+                        or (metric.get("gross_margin") is None and metric.get("gross_margin_rate") is None))
+                        for metric in raw_metrics):
+                    # The engineering model's omitted-value defaults are not
+                    # observed zeroes in a canonical readiness/outcome panel.
+                    raise CampaignInvalid("CAMPAIGN_ANALYSIS_ACTUALS_REQUIRED")
+                if (actual.pre_period_start > actual.pre_period_end
+                        or actual.pre_period_end >= actual.campaign_period_start
+                        or actual.campaign_period_start > actual.campaign_period_end
+                        or len(set(actual.candidate_control_store_ids)) != len(actual.candidate_control_store_ids)
+                        or set(actual.treatment_store_ids) & set(actual.candidate_control_store_ids)):
+                    raise CampaignInvalid("CAMPAIGN_ANALYSIS_PANEL_INVALID")
+                if (not isfinite(actual.ad_spend) or actual.ad_spend < 0
+                        or any(not all(isfinite(value) for value in
+                            (metric.revenue, metric.gross_margin, metric.ad_spend))
+                            or metric.ad_spend < 0 for metric in actual.observations)):
+                    raise CampaignInvalid("CAMPAIGN_ANALYSIS_ACTUALS_INVALID")
+                seen = set()
+                for metric in actual.observations:
+                    key = (metric.store_id, metric.business_date)
+                    if (key in seen or metric.store_id not in store_ids
+                            or not (actual.pre_period_start <= metric.business_date <= actual.pre_period_end
+                                or actual.campaign_period_start <= metric.business_date <= actual.campaign_period_end)):
+                        raise CampaignInvalid("CAMPAIGN_ANALYSIS_PANEL_INVALID")
+                    seen.add(key)
+                expected_days = ((actual.pre_period_end - actual.pre_period_start).days + 1
+                    + (actual.campaign_period_end - actual.campaign_period_start).days + 1)
+                # Each selected treatment/control store must have exactly one
+                # observation for every declared day. Count only after rejecting
+                # duplicates/out-of-window rows; never interpolate or pad gaps.
+                if len(seen) != len(store_ids) * expected_days:
+                    raise CampaignInvalid("CAMPAIGN_ANALYSIS_PANEL_INCOMPLETE")
                 selected[campaign_id] = (configuration, actual.candidate_control_store_ids)
             # The same shipped model/worker computes and stores the real report.
             # Its observed ad_spend remains an input, never the proposed budget.

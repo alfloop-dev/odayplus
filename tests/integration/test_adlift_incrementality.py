@@ -1368,3 +1368,148 @@ def test_canonical_adlift_writeback_revalidates_source_after_waiting_for_analysi
         assert f.c.bundle.intervention_label_registry.get(f.native) is None
         assert not [e for e in f.c.bundle.audit_log.list_events()
             if e.resource == f"intervention/{f.native}" and e.action in {"collect_outcome", "evaluate_effect"}]
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("missing_treatment_day", "PANEL_INCOMPLETE"),
+    ("missing_control_day", "PANEL_INCOMPLETE"),
+    ("missing_control", "PANEL_INCOMPLETE"),
+    ("duplicate_day", "PANEL_INVALID"),
+    ("duplicate_replaces_gap", "PANEL_INVALID"),
+    ("out_of_period", "PANEL_INVALID"),
+    ("overlapping_periods", "PANEL_INVALID"),
+    ("duplicate_control", "PANEL_INVALID"),
+    ("treatment_is_control", "PANEL_INVALID"),
+    ("omitted_revenue", "ACTUALS_REQUIRED"),
+    ("omitted_margin", "ACTUALS_REQUIRED"),
+    ("nonfinite_revenue", "ACTUALS_INVALID"),
+    ("nonfinite_margin", "ACTUALS_INVALID"),
+    ("nonfinite_spend", "ACTUALS_INVALID"),
+    ("negative_spend", "ACTUALS_INVALID"),
+    ("null_snapshot", "SOURCE_LINEAGE_REQUIRED"),
+    ("string_snapshots", "SOURCE_LINEAGE_REQUIRED"),
+])
+def test_canonical_adlift_analysis_requires_complete_observed_panel_before_worker(
+    tmp_path, monkeypatch, fault, code,
+):
+    """Authenticated API -> canonical source -> original worker/receipt, no ads.
+
+    A bad panel must not replace the real readiness or persist a partial report,
+    label, outcome or completed job. The failed key remains usable with real data.
+    """
+    import copy
+    import json
+
+    from tests.integration.test_adlift_campaign_budget_authority import (
+        CONTROLS,
+        TENANT,
+        _headers,
+        analyze,
+        business,
+        case,
+        create,
+    )
+
+    with case(tmp_path / (fault + ".sqlite3"), monkeypatch) as c:
+        campaign = create(c)
+        initial = analyze(c, campaign)
+        assert initial.status_code == 202, initial.text
+        valid_body = json.loads(initial.request.content)
+        body = copy.deepcopy(valid_body)
+        item = body["campaigns"][0]
+        rows = item["observations"]
+        if fault == "missing_treatment_day":
+            rows.pop(0)
+        elif fault == "missing_control_day":
+            rows.pop()
+        elif fault == "missing_control":
+            item["observations"] = [row for row in rows if row["store_id"] != CONTROLS[0]]
+        elif fault == "duplicate_day":
+            rows.append(copy.deepcopy(rows[0]))
+        elif fault == "duplicate_replaces_gap":
+            rows[1] = copy.deepcopy(rows[0])
+        elif fault == "out_of_period":
+            rows[0]["business_date"] = "2026-04-30"
+        elif fault == "overlapping_periods":
+            item["pre_period_end"] = "2026-05-11"
+        elif fault == "duplicate_control":
+            item["candidate_control_store_ids"] *= 2
+        elif fault == "treatment_is_control":
+            item["candidate_control_store_ids"].append(item["treatment_store_ids"][0])
+        elif fault == "omitted_revenue":
+            del rows[0]["revenue"]
+        elif fault == "omitted_margin":
+            del rows[0]["gross_margin"]
+        elif fault == "nonfinite_revenue":
+            rows[0]["revenue"] = "NaN"
+        elif fault == "nonfinite_margin":
+            rows[0]["gross_margin"] = "Infinity"
+        elif fault == "nonfinite_spend":
+            item["ad_spend"] = "Infinity"
+        elif fault == "negative_spend":
+            rows[0]["ad_spend"] = -1
+        elif fault == "null_snapshot":
+            rows[0]["source_snapshot_ids"] = [None]
+        elif fault == "string_snapshots":
+            rows[0]["source_snapshot_ids"] = "not-a-snapshot-array"
+        before = business(c)
+        before_events = [event for event in c.bundle.audit_log.list_events(tenant_id=TENANT)
+            if event.event_type == "adlift.campaign_pretrend_evaluated.v1"]
+        headers = {**_headers("marketer"), "Idempotency-Key": "panel-retry"}
+        rejected = c.client.post("/adlift/incrementality-jobs", json=body, headers=headers)
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"] == "CAMPAIGN_ANALYSIS_" + code
+        assert business(c) == before
+        assert [event for event in c.bundle.audit_log.list_events(tenant_id=TENANT)
+            if event.event_type == "adlift.campaign_pretrend_evaluated.v1"] == before_events
+        assert c.bundle.intervention_repository.list_all() == []
+        retried = c.client.post("/adlift/incrementality-jobs", json=valid_body, headers=headers)
+        assert retried.status_code == 202, retried.text
+        assert retried.json()["created"] is True
+        report = retried.json()["reports"][0]
+        assert report["report_version"] == 2  # Rejection never reached save_report.
+        ready = c.bundle.adlift_campaign_repository.for_tenant(TENANT).readiness(
+            campaign["campaign_id"], campaign["revision"])[0]
+        assert ready.report.to_dict() == report
+        replay = c.client.post("/adlift/incrementality-jobs", json=valid_body, headers=headers)
+        assert replay.status_code == 202 and replay.json()["created"] is False
+        assert replay.json()["reports"] == retried.json()["reports"]
+
+
+@pytest.mark.parametrize("mode", ["zeroes", "aliases", "no_control"])
+def test_canonical_adlift_complete_panel_preserves_zero_alias_and_no_control_semantics(
+    tmp_path, monkeypatch, mode,
+):
+    """Observed zero is data; missing control still never claims causality."""
+    from tests.integration.test_adlift_campaign_budget_authority import analyze, case, create
+
+    with case(tmp_path / (mode + ".sqlite3"), monkeypatch) as c:
+        campaign = create(c)
+        stores = tuple(campaign["treatment_store_ids"])
+        metrics = _flat_observations(treatment_pre=1000, treatment_post=1300,
+            control_pre=1000, control_post=1100, treatment_stores=stores,
+            control_stores=("synthetic-campaign-control-0",))
+        changes = {}
+        rows = [metric.to_dict() for metric in metrics]
+        if mode == "zeroes":
+            for row in rows:
+                row.update(revenue=0, gross_margin=0, ad_spend=0)
+        elif mode == "aliases":
+            for row in rows:
+                row["actual_revenue"] = row.pop("revenue")
+                row.pop("gross_margin")
+                row["gross_margin_rate"] = GROSS_MARGIN_RATE
+        else:
+            changes["candidate_control_store_ids"] = []
+            rows = [row for row in rows if row["store_id"] in stores]
+        response = analyze(c, campaign, changes={**changes, "observations": rows}, key=mode)
+        assert response.status_code == 202, response.text
+        report = response.json()["reports"][0]
+        if mode == "zeroes":
+            assert report["surface_revenue"] == report["incremental_gross_margin"] == 0
+        elif mode == "no_control":
+            assert report["causal_claim_allowed"] is False
+            assert report["control_store_ids"] == []
+        else:
+            assert report["incremental_revenue"] == 2000
+            assert report["incremental_gross_margin"] == 1000
