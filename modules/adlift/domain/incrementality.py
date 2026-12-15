@@ -331,6 +331,40 @@ class IncrementalityEstimate:
 
 
 @dataclass(frozen=True)
+class StoreIncrementalityResult:
+    """Observed store actuals and its original matched-pair estimate.
+
+    Spend is observed panel spend, never an allocation of campaign budget.
+    These rows live inside the versioned report, not in a second repository.
+    """
+
+    store_id: str
+    incremental_revenue: float
+    incremental_gross_margin: float
+    ad_spend: float
+    control_store_ids: tuple[str, ...]
+    pre_trend_status: PreTrendStatus
+    evidence_assessable: bool
+    insufficiency_reason: EvidenceInsufficiencyReason | None
+    source_snapshot_ids: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "store_id": self.store_id,
+            "incremental_revenue": self.incremental_revenue,
+            "incremental_gross_margin": self.incremental_gross_margin,
+            "ad_spend": self.ad_spend,
+            "control_store_ids": list(self.control_store_ids),
+            "pre_trend_status": self.pre_trend_status.value,
+            "evidence_assessable": self.evidence_assessable,
+            "insufficiency_reason_code": (
+                self.insufficiency_reason.value if self.insufficiency_reason is not None else None
+            ),
+            "source_snapshot_ids": list(self.source_snapshot_ids),
+        }
+
+
+@dataclass(frozen=True)
 class IncrementalityReport:
     report_id: str
     campaign_id: str
@@ -363,6 +397,7 @@ class IncrementalityReport:
     source_snapshot_ids: tuple[str, ...] = ()
     estimator_metadata: dict[str, Any] = field(default_factory=dict)
     report_version: int = 1
+    store_results: tuple[StoreIncrementalityResult, ...] = ()
 
     def with_version(self, *, report_version: int, report_id: str) -> IncrementalityReport:
         return IncrementalityReport(
@@ -432,6 +467,7 @@ class IncrementalityReport:
             "policy_version": self.policy_version,
             "generated_at": self.generated_at.isoformat(),
             "source_snapshot_ids": list(self.source_snapshot_ids),
+            "store_results": [result.to_dict() for result in self.store_results],
             "report_card": self.to_report_card(),
         }
 
@@ -760,6 +796,11 @@ def run_incrementality(
         policy_version=ADLIFT_EVIDENCE_POLICY_VERSION,
         generated_at=generated,
         source_snapshot_ids=source_snapshot_ids,
+        store_results=tuple(
+            _store_incrementality_result(campaign, store_id=store_id, by_store=by_store,
+                matches=matches, pre_trend_threshold=pre_trend_threshold)
+            for store_id in treatment_store_ids
+        ),
         estimator_metadata=(
             {
                 **estimate.estimator_metadata,
@@ -770,6 +811,41 @@ def run_incrementality(
             if require_statsmodels
             else estimate.estimator_metadata
         ),
+    )
+
+
+def _store_incrementality_result(
+    campaign: AdCampaign, *, store_id: str,
+    by_store: Mapping[str, list[StoreDayMetric]], matches: Sequence[MatchedControl],
+    pre_trend_threshold: float,
+) -> StoreIncrementalityResult:
+    # Use the original match, not another matching pass or a share of totals.
+    store_matches = tuple(match for match in matches if match.treatment_store_id == store_id)
+    controls = tuple(match.control_store_id for match in store_matches)
+    estimate = _estimate_incrementality(campaign, by_store=by_store,
+        matches=store_matches, treatment_store_ids=(store_id,))
+    pre_trend = evaluate_pre_trend(campaign, by_store=by_store,
+        treatment_store_ids=(store_id,), control_store_ids=controls, threshold=pre_trend_threshold)
+    contamination = detect_contamination(campaign, by_store=by_store,
+        treatment_store_ids=(store_id,), control_store_ids=controls)
+    assessment = assess_evidence(
+        has_treatment_data=bool(_in_period(by_store.get(store_id, []), campaign, period="campaign")),
+        control_store_ids=controls, pre_trend_status=pre_trend.status, contamination=contamination)
+    snapshots = tuple(dict.fromkeys(
+        snapshot for metric in campaign.observations
+        if metric.store_id in (store_id, *controls)
+        and (campaign.pre_period_start <= metric.business_date <= campaign.pre_period_end
+            or campaign.campaign_period_start <= metric.business_date <= campaign.campaign_period_end)
+        for snapshot in metric.source_snapshot_ids
+    ))
+    return StoreIncrementalityResult(
+        store_id=store_id, incremental_revenue=estimate.incremental_revenue,
+        incremental_gross_margin=estimate.incremental_gross_margin,
+        ad_spend=round(sum(metric.ad_spend
+            for metric in _in_period(by_store.get(store_id, []), campaign, period="campaign")), 2),
+        control_store_ids=controls, pre_trend_status=pre_trend.status,
+        evidence_assessable=assessment.assessable, insufficiency_reason=assessment.insufficiency_reason,
+        source_snapshot_ids=snapshots,
     )
 
 

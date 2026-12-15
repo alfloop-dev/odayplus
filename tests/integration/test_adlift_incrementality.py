@@ -792,6 +792,8 @@ def test_adlift_writeback_rejects_same_version_changed_report_before_and_after_c
             replace(report, contamination=()),
             replace(report, incremental_revenue=report.incremental_revenue + 100.0),
             replace(report, source_snapshot_ids=("different-source",)),
+            replace(report, store_results=(replace(report.store_results[0],
+                incremental_revenue=report.store_results[0].incremental_revenue + 100.0),)),
         ):
             with pytest.raises(InterventionError, match="report content differs"):
                 service.writeback_to_intervention(case.intervention_id, report=forged, **kwargs)
@@ -1093,7 +1095,7 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
             assert sweep.qualified_ids == (native,)
             assert workflow.get(native).outcome.report_id == ready.report.report_id
             assert workflow.get(native).outcome.report_version == ready.report.report_version
-            assert workflow.get(native).outcome.source_snapshot_ids == ready.report.source_snapshot_ids
+            assert workflow.get(native).outcome.source_snapshot_ids == ready.report.store_results[0].source_snapshot_ids
         else:
             assert sweep.evaluated_ids == ()
             assert sweep.skipped_ids == (native,)
@@ -1104,17 +1106,17 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
 
 
 @pytest.mark.parametrize("entry", ["writeback", "collection", "sweep"])
-def test_canonical_adlift_multi_store_totals_are_not_copied_into_native_cases(
+def test_canonical_adlift_multi_store_actuals_are_read_from_each_original_pair(
     tmp_path, monkeypatch, entry,
 ):
-    """Authenticated API -> real model/SQL report, then fail closed per case.
+    """Authenticated API -> model/SQL report -> unequal, attributable store results.
 
-    Campaign-level analysis and native approvals still work for several stores.
-    Until the original report persists attributable store results, its aggregate
-    cannot be divided, copied into each case, or admitted by the sweep.
+    This covers store attribution only; readiness is still NOT independent
+    post-execution evidence, which is a separate outstanding integration gap.
     """
+    from dataclasses import replace
+
     from modules.intervention.application.workflow import InterventionWorkflow
-    from modules.intervention.domain.lifecycle import InterventionError
     from modules.intervention.workers.observation_worker import run_observation_sweep
     from shared.infrastructure.persistence.document_store import SqliteDocumentStore
     from shared.infrastructure.persistence.engine import SqliteEngine
@@ -1138,11 +1140,17 @@ def test_canonical_adlift_multi_store_totals_are_not_copied_into_native_cases(
             control_pre=1000, control_post=1100, treatment_stores=(STORE,), control_stores=(CONTROLS[0],))
         metrics += _flat_observations(treatment_pre=1000, treatment_post=1700,
             control_pre=1000, control_post=1100, treatment_stores=(OTHER,), control_stores=(CONTROLS[1],))
+        metrics = [replace(metric, ad_spend=(3.0 if metric.store_id == STORE else 7.0))
+            if metric.store_id in (STORE, OTHER) and metric.business_date.day in CAMPAIGN_DAYS
+            else metric for metric in metrics]
         analyzed = analyze(c, campaign, changes={"observations": [m.to_dict() for m in metrics]})
         assert analyzed.status_code == 202, analyzed.text
         report = c.bundle.adlift_repository.history(campaign["campaign_id"])[0]
         assert report.incremental_revenue == 8000.0
         assert report.incremental_gross_margin == 4000.0
+        assert [(row.store_id, row.incremental_revenue, row.incremental_gross_margin, row.ad_spend)
+            for row in report.store_results] == [(STORE, 2000.0, 1000.0, 30.0), (OTHER, 6000.0, 3000.0, 70.0)]
+        assert report.to_dict()["store_results"] == [row.to_dict() for row in report.store_results]
         natives = [pending(c, campaign, store) for store in (STORE, OTHER)]
         for native in natives:
             assert decide(c, native).status_code == 200
@@ -1159,28 +1167,119 @@ def test_canonical_adlift_multi_store_totals_are_not_copied_into_native_cases(
             audit_log=c.bundle.audit_log, label_hooks=[c.bundle.intervention_label_registry],
             campaign_budget_authority=c.authority)
         service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
-        tables = ("durable_documents", "interventions", "durable_audit_events", "durable_jobs",
-            "durable_sequences", "durable_outbox_events")
-        before = {table: [tuple(r) for r in c.bundle.engine.query("SELECT * FROM " + table)] for table in tables}
         if entry == "sweep":
-            swept = run_observation_sweep(workflow, job_id="multi-store-aggregate", now=GENERATED_AT,
+            swept = run_observation_sweep(workflow, job_id="multi-store-actuals", now=GENERATED_AT,
                 tenant_id=TENANT, auto_evaluate=True, adlift_repository=c.bundle.adlift_repository)
-            assert set(swept.skipped_ids) == set(natives)
-            assert swept.collected_ids == swept.evaluated_ids == swept.qualified_ids == ()
-            assert all("store-level results required" in swept.skip_reasons[n] for n in natives)
+            assert swept.skipped_ids == ()
+            assert set(swept.collected_ids) == set(swept.evaluated_ids) == set(swept.qualified_ids) == set(natives)
         else:
             for native in natives:
-                with pytest.raises(InterventionError, match="store-level results required"):
-                    if entry == "collection":
-                        workflow.collect_adlift_outcome(native, report=report, actor="outcome-worker", tenant_id=TENANT)
-                    else:
-                        service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
-                            report=report, actor="outcome-worker", tenant_id=TENANT, now=GENERATED_AT)
-        assert {table: [tuple(r) for r in c.bundle.engine.query("SELECT * FROM " + table)] for table in tables} == before
-        for native in natives:
+                if entry == "collection":
+                    workflow.collect_adlift_outcome(native, report=report, actor="outcome-worker", tenant_id=TENANT,
+                        idempotency_key=f"adlift:{report.campaign_id}:{report.report_id}:v{report.report_version}:{native}")
+                    workflow.evaluate_effect(native, actor="outcome-worker", tenant_id=TENANT, now=GENERATED_AT)
+                else:
+                    service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
+                        report=report, actor="outcome-worker", tenant_id=TENANT, now=GENERATED_AT)
+        for native, row in zip(natives, report.store_results, strict=True):
             readback = workflow.get_action_outcome_readback(native, tenant_id=TENANT)
-            assert readback.outcome is readback.effect is readback.label is None
+            assert readback.outcome.incremental_revenue == readback.effect.incremental_revenue == row.incremental_revenue
+            assert readback.outcome.incremental_gross_margin == readback.effect.incremental_gross_margin == row.incremental_gross_margin
+            assert readback.outcome.treatment_store_ids == (row.store_id,)
+            assert readback.outcome.control_store_ids == row.control_store_ids
+            assert readback.outcome.source_snapshot_ids == row.source_snapshot_ids
+            assert readback.outcome.ad_spend == row.ad_spend  # No duplicated campaign budget.
+            assert readback.outcome.report_id == report.report_id
+            assert readback.label.audit_event_id == readback.effect.audit_event_id
+            events = c.bundle.audit_log.list_events()
+            assert service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
+                report=report, actor="outcome-worker", tenant_id=TENANT, now=GENERATED_AT).replayed
+            assert c.bundle.audit_log.list_events() == events
         assert c.bundle.audit_log.verify_chain().ok
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong_store", "wrong_control"])
+def test_adlift_missing_or_misbound_store_actuals_never_fall_back_to_totals(fault):
+    from dataclasses import replace
+
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from modules.intervention.domain.lifecycle import InterventionError
+    from modules.intervention.infrastructure.repositories import InMemoryLabelRegistry
+
+    registry = InMemoryLabelRegistry()
+    workflow = InterventionWorkflow(label_hooks=[registry])
+    service = AdLiftService(intervention_workflow=workflow)
+    report = run_incrementality(_campaign(_flat_observations(
+        treatment_pre=1000, treatment_post=1300, control_pre=1000, control_post=1100)))
+    rows = report.store_results
+    if fault == "missing":
+        rows = rows[:1]
+    elif fault == "duplicate":
+        rows = (rows[0], rows[0])
+    elif fault == "wrong_store":
+        rows = (rows[0], replace(rows[1], store_id="another-store"))
+    else:
+        rows = (rows[0], replace(rows[1], control_store_ids=("foreign-control",)))
+    # Even a persisted legacy/malformed source is not authority to split totals.
+    report = service.repository.save_report(replace(report, store_results=rows))
+    case = _open_and_execute_ad_case(workflow, store_id="t2", campaign_id=report.campaign_id,
+        tenant_id="tenant-a", executed_at=datetime(2026, 5, 11, tzinfo=UTC))
+    before, events = workflow.get(case.intervention_id), workflow.audit_log.list_events()
+    with pytest.raises(InterventionError, match="store-level results"):
+        service.writeback_to_intervention(case.intervention_id, campaign_id=report.campaign_id,
+            report=report, actor="outcome-worker", tenant_id="tenant-a", now=GENERATED_AT)
+    assert workflow.get(case.intervention_id) == before
+    assert registry.get(case.intervention_id) is None
+    assert workflow.audit_log.list_events() == events
+
+
+def test_adlift_store_before_after_uses_own_panel_without_inventing_controls_or_spend():
+    from modules.intervention.application.workflow import InterventionWorkflow
+
+    observations = _flat_observations(treatment_pre=1000, treatment_post=1300,
+        control_pre=1000, control_post=1100, treatment_stores=("t1",), control_stores=())
+    observations += _flat_observations(treatment_pre=2000, treatment_post=2700,
+        control_pre=1000, control_post=1100, treatment_stores=("t2",), control_stores=())
+    workflow = InterventionWorkflow()
+    service = AdLiftService(intervention_workflow=workflow)
+    report = service.evaluate([_campaign(observations, control_stores=())], generated_at=GENERATED_AT).reports[0]
+    assert [row.incremental_revenue for row in report.store_results] == [3000.0, 7000.0]
+    for row in report.store_results:
+        case = _open_and_execute_ad_case(workflow, store_id=row.store_id, campaign_id=report.campaign_id,
+            tenant_id="tenant-a", executed_at=datetime(2026, 5, 11, tzinfo=UTC))
+        result = service.writeback_to_intervention(case.intervention_id, campaign_id=report.campaign_id,
+            report=report, actor="outcome-worker", tenant_id="tenant-a", now=GENERATED_AT)
+        saved = workflow.get(case.intervention_id)
+        assert saved.outcome.incremental_revenue == row.incremental_revenue
+        assert saved.outcome.ad_spend == 0  # No panel spend, despite campaign budget.
+        assert saved.outcome.control_store_ids == ()
+        assert not result.outcome_qualified
+        assert not saved.effect.can_claim_causal
+
+
+def test_adlift_pooled_pretrend_pass_does_not_upgrade_opposing_store_trends():
+    from dataclasses import replace
+
+    from modules.intervention.application.workflow import InterventionWorkflow
+
+    observations = _flat_observations(treatment_pre=1000, treatment_post=1300,
+        control_pre=1000, control_post=1100)
+    observations = [replace(metric, revenue=metric.revenue +
+        (20 if metric.store_id == "t1" else -20) * metric.business_date.day)
+        if metric.store_id in ("t1", "t2") and metric.business_date.day in PRE_DAYS
+        else metric for metric in observations]
+    workflow = InterventionWorkflow()
+    service = AdLiftService(intervention_workflow=workflow)
+    report = service.evaluate([_campaign(observations)], generated_at=GENERATED_AT).reports[0]
+    assert report.pre_trend_status is PreTrendStatus.PASS
+    assert all(row.pre_trend_status is PreTrendStatus.FAIL for row in report.store_results)
+    for row in report.store_results:
+        case = _open_and_execute_ad_case(workflow, store_id=row.store_id, campaign_id=report.campaign_id,
+            tenant_id="tenant-a", executed_at=datetime(2026, 5, 11, tzinfo=UTC))
+        result = service.writeback_to_intervention(case.intervention_id, campaign_id=report.campaign_id,
+            report=report, actor="outcome-worker", tenant_id="tenant-a", now=GENERATED_AT)
+        assert not result.outcome_qualified
+        assert not workflow.get(case.intervention_id).effect.can_claim_causal
 
 
 @pytest.fixture

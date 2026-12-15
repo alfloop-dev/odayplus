@@ -1116,11 +1116,11 @@ class InterventionWorkflow:
         return updated
 
     @staticmethod
-    def _require_adlift_store_report(intervention: Intervention, report: Any) -> None:
-        """A native case owns one store, not a campaign's aggregate actuals.
+    def _require_adlift_store_report(intervention: Intervention, report: Any) -> Any:
+        """Select persisted store actuals, including on completed replays.
 
-        Shared by collection and writeback (including completed replays). Do not
-        split totals or narrow report identities to manufacture store results.
+        A missing legacy row needs recomputation from the source panel; neither
+        campaign totals nor an equal split are attributable store actuals.
         """
         if intervention.kind is not InterventionKind.AD_CAMPAIGN:
             raise InterventionError(
@@ -1130,10 +1130,17 @@ class InterventionWorkflow:
             raise InterventionError(
                 f"adlift report {report.campaign_id} does not include store {intervention.store_id}"
             )
-        if tuple(report.treatment_store_ids) != (intervention.store_id,):
-            raise InterventionError(
-                "AdLift store-level results required: campaign aggregate cannot be written to a single-store case"
-            )
+        results = getattr(report, "store_results", ())
+        if (tuple(result.store_id for result in results) != tuple(report.treatment_store_ids)
+                or len({result.store_id for result in results}) != len(results)):
+            raise InterventionError("AdLift store-level results required: missing or duplicate store actuals")
+        result = next(result for result in results if result.store_id == intervention.store_id)
+        expected_controls = tuple(match.control_store_id for match in report.matched_controls
+            if match.treatment_store_id == intervention.store_id)
+        if (result.control_store_ids != expected_controls
+                or not set(expected_controls) <= set(report.control_store_ids)):
+            raise InterventionError("AdLift store-level results do not match the original controls")
+        return result
 
     def collect_adlift_outcome(
         self,
@@ -1154,7 +1161,7 @@ class InterventionWorkflow:
     ) -> Intervention:
         """Consume an AdLift IncrementalityReport into InterventionOutcome."""
         intervention = self._require(intervention_id)
-        self._require_adlift_store_report(intervention, report)
+        store_result = self._require_adlift_store_report(intervention, report)
         budget_binding = intervention.action_spec.get("campaign_budget_binding")
         action_binding = self._action_binding(intervention)
         bound_campaign_id = (
@@ -1166,11 +1173,11 @@ class InterventionWorkflow:
                 f"version drift detected: campaign_id {report.campaign_id!r} != bound {bound_campaign_id!r}"
             )
 
-        pretrend_raw = (
-            report.pre_trend_status.value
-            if hasattr(report.pre_trend_status, "value")
-            else str(report.pre_trend_status)
-        )
+        # A pooled pretrend can hide opposing store trends. Preserve any
+        # campaign-level failure and never upgrade a store's failed pretrend.
+        pretrend_raw = str(report.pre_trend_status)
+        if pretrend_raw == "PASS":
+            pretrend_raw = str(store_result.pre_trend_status)
         mapped_pretrend = (
             PretrendStatus.PASS
             if pretrend_raw == "PASS"
@@ -1178,11 +1185,12 @@ class InterventionWorkflow:
             if pretrend_raw == "FAIL"
             else PretrendStatus.INCONCLUSIVE
         )
-        control_ids = _dedupe_str_tuple(report.control_store_ids)
+        control_ids = _dedupe_str_tuple(store_result.control_store_ids)
         has_control_group = bool(control_ids)
         matched_pairs = tuple(
             (str(m.treatment_store_id), str(m.control_store_id))
             for m in getattr(report, "matched_controls", ())
+            if m.treatment_store_id == intervention.store_id
         )
         control_group = (
             ControlGroupSpec(
@@ -1212,7 +1220,7 @@ class InterventionWorkflow:
             for index, finding in enumerate(getattr(report, "contamination", ()))
         )
 
-        resolved_snapshots = _dedupe_str_tuple(getattr(report, "source_snapshot_ids", ()))
+        resolved_snapshots = _dedupe_str_tuple(store_result.source_snapshot_ids)
         resolved_action_version = action_version or f"report-v{report.report_version}"
         bound_tenant = self._resolve_bound_tenant(intervention)
         effective_tenant = tenant_id if tenant_id is not None else bound_tenant
@@ -1224,11 +1232,11 @@ class InterventionWorkflow:
                 intervention.execution.execution_id if intervention.execution else ""
             ),
             tenant_id=effective_tenant,
-            treatment_store_ids=tuple(str(s) for s in report.treatment_store_ids),
+            treatment_store_ids=(intervention.store_id,),
             exposure_start=conf_start,
             exposure_end=conf_end,
-            exposed_units=len(report.treatment_store_ids),
-            ad_spend=float(report.ad_spend),
+            exposed_units=1,
+            ad_spend=float(store_result.ad_spend),
             dataset_version=dataset_version,
             source_snapshot_ids=resolved_snapshots,
             external_delivery_executed=False,
@@ -1238,7 +1246,7 @@ class InterventionWorkflow:
             f"{CALCULATION_VERSION}|adlift:"
             f"{report.model_version}:{report.feature_version}:{report.policy_version}"
         )
-        insufficiency = getattr(report, "insufficiency_reason", None)
+        insufficiency = store_result.insufficiency_reason or getattr(report, "insufficiency_reason", None)
         insufficiency_code = (
             insufficiency.value
             if hasattr(insufficiency, "value")
@@ -1254,15 +1262,15 @@ class InterventionWorkflow:
         return self.collect_outcome(
             intervention_id,
             actor=actor,
-            incremental_revenue=float(report.incremental_revenue),
-            incremental_gross_margin=float(report.incremental_gross_margin),
+            incremental_revenue=float(store_result.incremental_revenue),
+            incremental_gross_margin=float(store_result.incremental_gross_margin),
             has_control_group=has_control_group,
             pretrend_status=mapped_pretrend,
-            treatment_store_count=len(report.treatment_store_ids),
+            treatment_store_count=1,
             control_store_count=len(control_ids),
             evaluation_method=eval_method,
             randomized=False,
-            ad_spend=float(report.ad_spend),
+            ad_spend=float(store_result.ad_spend),
             measurement_method=str(report.measurement_method),
             correlation_id=correlation_id,
             action_ref=str(report.campaign_id),
@@ -1270,7 +1278,7 @@ class InterventionWorkflow:
             source_module="adlift",
             tenant_id=effective_tenant,
             exposure=exposure,
-            treatment_store_ids=tuple(str(s) for s in report.treatment_store_ids),
+            treatment_store_ids=(intervention.store_id,),
             control_store_ids=control_ids,
             control_group=control_group,
             confounders=_merge_confounders(contamination_confounders, extra_confounders),
@@ -1279,7 +1287,7 @@ class InterventionWorkflow:
             calculation_version=calc_version,
             report_id=str(report.report_id),
             report_version=int(report.report_version),
-            evidence_assessable=bool(getattr(report, "evidence_assessable", True)),
+            evidence_assessable=store_result.evidence_assessable and bool(getattr(report, "evidence_assessable", True)),
             insufficiency_reason=insufficiency_code,
             expected_policy_version=expected_policy_version,
             expected_action_version=expected_action_version,
