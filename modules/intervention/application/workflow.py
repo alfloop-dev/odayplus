@@ -189,12 +189,14 @@ class InterventionWorkflow:
         label_hooks: Iterable[LabelRegistryHook] | None = None,
         policy_version: str = POLICY_VERSION,
         campaign_budget_authority: Any = None,
+        priceops_repository: Any = None,
     ) -> None:
         self.repository = repository or InMemoryInterventionRepository()
         self.audit_log = audit_log or InMemoryAuditLog()
         self.label_hooks: list[LabelRegistryHook] = list(label_hooks or ())
         self.policy_version = policy_version
         self.campaign_budget_authority = campaign_budget_authority
+        self.priceops_repository = priceops_repository
         self._lifecycle_transition: ContextVar[_VerifiedLifecycleTransition | None] = ContextVar(
             "intervention_lifecycle_transition", default=None
         )
@@ -1328,6 +1330,54 @@ class InterventionWorkflow:
             idempotency_key=idempotency_key,
         )
 
+    def _require_priceops_source(self, intervention: Intervention, evaluation: Any) -> None:
+        """Verify the original PriceOps owner, not a caller's same-ID payload.
+
+        API handoff and observation collection share this boundary. Unbound
+        in-memory domain fixtures retain their explicit-input contract; durable
+        handoffs must resolve the original same-engine business records.
+        """
+        binding = self._action_binding(intervention)
+        native_engine = getattr(getattr(self.repository, "_store", None), "engine", None)
+        if not binding.get("handoff_id") and self.priceops_repository is None:
+            return
+        source = self.priceops_repository
+        if source is None:
+            if native_engine is None:
+                return
+            raise InterventionError("priceops canonical source owner required")
+        if native_engine is not None and getattr(getattr(source, "_store", None), "engine", None) is not native_engine:
+            raise InterventionError("priceops same-engine source owner required")
+        persisted = source.get_evaluation(evaluation.plan_id)
+        if persisted is None or persisted != evaluation:
+            raise InterventionError("priceops evaluation differs from persisted source actuals")
+        plan = source.get_plan(evaluation.plan_id)
+        execution = source.get_execution(evaluation.plan_id)
+        handoffs = source.list_handoffs(evaluation.plan_id)
+        snapshots = list(dict.fromkeys(snapshot for item in plan.items if item.store_id == intervention.store_id
+            for snapshot in item.source_snapshot_ids)) if plan is not None else []
+        tenant = self._resolve_bound_tenant(intervention)
+        from modules.intervention.application.approval_contract import verified_creator_subject
+
+        if (plan is None or execution is None or len(handoffs) != 1
+                or plan.tenant_id != tenant
+                or intervention.store_id not in {item.store_id for item in plan.items}
+                or intervention.store_id not in {item.store_id for item in execution.treatments}
+                or handoffs[0].execution_id != execution.execution_id
+                or handoffs[0].treatments != execution.treatments
+                or binding.get("source_module") != "priceops"
+                or binding.get("action_ref") != plan.plan_id
+                or binding.get("policy_version") != intervention.policy_version
+                or binding.get("tenant_id") != plan.tenant_id
+                or binding.get("execution_id") != execution.execution_id
+                or binding.get("action_version") != execution.execution_id
+                or binding.get("handoff_id") != handoffs[0].handoff_id
+                or not snapshots or binding.get("source_snapshot_ids") != snapshots
+                or binding.get("exploration_enabled") is not False
+                or (native_engine is not None and verified_creator_subject(intervention,
+                    tenant_id=plan.tenant_id, audit_log=self.audit_log) != execution.executor)):
+            raise InterventionError("priceops outcome source binding changed")
+
     def collect_priceops_outcome(
         self,
         intervention_id: str,
@@ -1424,6 +1474,7 @@ class InterventionWorkflow:
 
         if incremental_revenue is None:
             raise InterventionError("priceops outcome requires observed incremental revenue; gross margin is not revenue")
+        self._require_priceops_source(intervention, evaluation)
         exp_start, exp_end = evaluation.outcome_window
         resolved_action_version = (
             action_version

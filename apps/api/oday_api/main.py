@@ -2255,6 +2255,7 @@ else:
             audit_log=audit_log,
             label_hooks=[label_registry],
             campaign_budget_authority=campaign_budget_authority,
+            priceops_repository=price_repo,
         )
 
         from models.shared_ml import (

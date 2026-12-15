@@ -337,6 +337,11 @@ else:
             if production_required
             else repository or InMemoryPriceOpsRepository()
         )
+        if intervention_workflow is not None:
+            if intervention_workflow.priceops_repository is None:
+                intervention_workflow.priceops_repository = price_repository
+            elif intervention_workflow.priceops_repository is not price_repository:
+                raise ValueError("PriceOps handoff requires the canonical source owner")
         active_audit_log = audit_log or InMemoryAuditLog()
         tenant_scope_required = (
             durable_commands_required
@@ -1107,7 +1112,6 @@ else:
             Native approval/execution must already have happened; this handoff
             never advances candidates. The original sweep owns maturity/labels.
             """
-            from modules.intervention.application.approval_contract import verified_creator_subject
             from modules.intervention.application.lifecycle_command_contract import (
                 _VerifiedLifecycleTransition,
             )
@@ -1133,21 +1137,6 @@ else:
                     if len(cases) != 1:
                         raise InterventionError("PRICEOPS_CANONICAL_INTERVENTION_REQUIRED")
                     current, raw = native.lifecycle_snapshot(cases[0].intervention_id, store_id=store_id)
-                    binding = current.action_spec.get("action_outcome_binding", {})
-                    snapshots = list(dict.fromkeys(snapshot for item in result.plan.items if item.store_id == store_id
-                        for snapshot in item.source_snapshot_ids))
-                    if (binding.get("source_module") != "priceops"
-                            or binding.get("action_ref") != result.plan.plan_id
-                            or binding.get("policy_version") != current.policy_version
-                            or binding.get("tenant_id") != principal.tenant_id
-                            or binding.get("execution_id") != execution.execution_id
-                            or binding.get("action_version") != execution.execution_id
-                            or binding.get("handoff_id") != handoff.handoff_id
-                            or binding.get("source_snapshot_ids") != snapshots
-                            or binding.get("exploration_enabled") is not False
-                            or verified_creator_subject(current, tenant_id=principal.tenant_id,
-                                audit_log=active_audit_log) != execution.executor):
-                        raise InterventionError("priceops outcome source binding changed")
                     if current.status is not InterventionStatus.OBSERVING or current.outcome is not None:
                         raise InterventionError("priceops outcome requires an observing case without an outcome")
                     transition = _VerifiedLifecycleTransition(original=current, raw=raw,

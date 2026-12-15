@@ -3352,6 +3352,7 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(
             repository=intervention_repo,
             audit_log=audit_log,
             label_hooks=[label_registry],
+            priceops_repository=priceops_repo,
         )
         priceops = PriceOpsService(repository=priceops_repo)
 
@@ -3372,6 +3373,7 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(
                 confidence=0.85,
                 prediction_origin_time=START,
             ),
+            source_snapshot_ids=("snap-pos-001", "snap-pos-002"),
         )
         plan = priceops.create_plan(
             tenant_id=tenant_id,
@@ -3412,23 +3414,25 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(
             outcome_window=(EXEC_TIME, EXEC_TIME + timedelta(days=source_days)),
             label_maturity_time=EXEC_TIME + timedelta(days=settlement_days),
         )
+        priceops_repo.save_evaluation(evaluation)
         mature_time = max(MATURE_TIME, evaluation.label_maturity_time)
 
         # Consuming PriceOps handoff starts at CANDIDATE; approval cannot be bypassed.
-        case = workflow.open_case_from_priceops(
-            handoff=activation.handoff,
-            store_id=store_id,
-            created_by="pricing-analyst",
-            planned_start=START,
-            planned_end=END,
-            expected_outcome="lift store gross margin without constraint violation",
-            tenant_id=tenant_id,
-            dataset_version="sim-v2026.12",
-            source_snapshot_ids=("snap-pos-001", "snap-pos-002"),
-            action_version="price-plan-v1",
-            rollback_plan_id=activation.rollback_plan.rollback_plan_id,
-            idempotency_key="handoff-idem-1",
-        )
+        with workflow.verified_command_context(tenant_id=tenant_id, actor_subject_id="ops-runner"):
+            case = workflow.open_case_from_priceops(
+                handoff=activation.handoff,
+                store_id=store_id,
+                created_by="ops-runner",
+                planned_start=START,
+                planned_end=END,
+                expected_outcome="lift store gross margin without constraint violation",
+                tenant_id=tenant_id,
+                dataset_version="sim-v2026.12",
+                source_snapshot_ids=("snap-pos-001", "snap-pos-002"),
+                action_version=activation.execution.execution_id,
+                rollback_plan_id=activation.rollback_plan.rollback_plan_id,
+                idempotency_key="handoff-idem-1",
+            )
         assert case.status is InterventionStatus.CANDIDATE
         with pytest.raises(InterventionError, match="cannot execute"):
             workflow.execute(case.intervention_id, executor="ops-runner", executed_at=EXEC_TIME)
@@ -3469,14 +3473,14 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(
             ),
             source_snapshot_ids=("snap-pos-003",),
             dataset_version="sim-v2026.12",
-            action_version="price-plan-v1",
+            action_version=activation.execution.execution_id,
             tenant_id=tenant_id,
             idempotency_key="outcome-priceops-1",
             correlation_id="corr-outcome-1",
         )
         assert collected.outcome is not None
         assert collected.outcome.action_ref == plan.plan_id
-        assert collected.outcome.action_version == "price-plan-v1"
+        assert collected.outcome.action_version == activation.execution.execution_id
         assert collected.outcome.exposure is not None
         assert collected.outcome.exposure.external_delivery_executed is False
         assert collected.outcome.exposure.exploration_enabled is False
@@ -3574,7 +3578,7 @@ def test_priceops_handoff_action_outcome_maturity_sweep_and_durable_readback(
         by_action = workflow.query_action_outcomes(
             tenant_id=tenant_id,
             action_ref=plan.plan_id,
-            action_version="price-plan-v1",
+            action_version=activation.execution.execution_id,
             snapshot_id="snap-pos-001",
             observation_start=EXEC_TIME,
             observation_end=mature_time,
@@ -4785,6 +4789,45 @@ def test_priceops_store_actuals_invalid_sets_and_second_write_are_atomic(priceop
     retry = c.client.post(PLAN + "/evaluate", json=body, headers={"Idempotency-Key": "store-atomic"})
     assert retry.status_code == 200, retry.text
     assert set(retry.json()["intervention_ids"]) == set(ids)
+
+
+@pytest.mark.parametrize("fault", ["same_id_content", "foreign_plan", "execution", "handoff", "snapshots", "missing_owner"])
+def test_priceops_native_collection_verifies_canonical_source_without_writes(priceops_native_handoff, fault):
+    from dataclasses import replace
+
+    from modules.priceops.application.pricing import PriceOpsService
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    ids = _priceops_activate_and_observe(c)
+    body = _priceops_store_actuals(c)
+    source = PriceOpsService(repository=c.repository, runtime_mode="poc").evaluate("durable-plan",
+        actual_gross_margin=body["actual_gross_margin"], incremental_revenue=body["incremental_revenue"],
+        store_actuals=body["store_actuals"], generated_at=EXEC_TIME + timedelta(days=22),
+        outcome_window=(EXEC_TIME, EXEC_TIME + timedelta(days=35))).evaluation
+    case = c.workflow.get(ids[0])
+    supplied = source
+    if fault == "same_id_content":
+        supplied = replace(source, store_results=tuple(replace(row, incremental_revenue=999) for row in source.store_results))
+    elif fault == "foreign_plan":
+        c.repository.save_plan(replace(c.repository.get_plan("durable-plan"), tenant_id="other-tenant"))
+    elif fault == "execution":
+        execution = c.repository.get_execution("durable-plan")
+        c.repository.save_execution(replace(execution, executor="unverified-actor"))
+    elif fault == "handoff":
+        [handoff] = c.repository.list_handoffs("durable-plan")
+        c.repository.save_handoff(replace(handoff, execution_id="other-execution"))
+    elif fault == "snapshots":
+        plan = c.repository.get_plan("durable-plan")
+        c.repository.save_plan(replace(plan, items=tuple(replace(item, source_snapshot_ids=("other-input",)) for item in plan.items)))
+    elif fault == "missing_owner":
+        c.workflow.priceops_repository = None
+    before = effects(c.engine)
+    with pytest.raises(InterventionError, match="priceops .*source"):
+        c.workflow.collect_priceops_outcome(case.intervention_id, evaluation=supplied,
+            actor="observation-worker", tenant_id=c.tenant)
+    assert effects(c.engine) == before
+    assert all(c.workflow.get(iid).outcome is None and c.labels.get(iid) is None for iid in ids)
 
 
 def test_priceops_sweep_reads_persisted_store_actuals_without_revenue_override(priceops_native_handoff):
