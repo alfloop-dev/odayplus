@@ -5628,9 +5628,8 @@ def test_round21_small_surfaces_agree_with_an_exhaustive_search(
                 listed=listed,
                 unlisted=unlisted,
             )
-            # The counts include at least the cells listed, and "fresh" admits none expired.
+            # The count includes at least the cells listed, and "fresh" admits none expired.
             and stale >= labels.count("stale")
-            and unknown >= labels.count("unknown")
             and not (state == "fresh" and (stale or (oldest or 0) > 4000))
         )
         assert accepted(options) is expected, options

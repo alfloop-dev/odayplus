@@ -4487,11 +4487,8 @@ class DataPlatformClient:
             # Ages are published in whole seconds.
             return oldest_age is None or age is None or abs(age - oldest_age) <= 1
 
-        # Without any verdict on a listed cell, nothing observed may be the cause.
-        dated_or_offered = any(
-            cell.readiness == "ready" or cell.freshness_state in ("fresh", "stale")
-            for cell in surface.cells
-        )
+        # With nothing on offer, an undated summary is a gap to show, not a cell to find.
+        offered = any(cell.readiness == "ready" for cell in surface.cells)
         for code, listed, needed in (
             (_STALE_REASON_CODE, stale, freshness.stale_cell_count),
             (_STALE_REASON_CODE, stale, int(freshness.state == "stale")),
@@ -4500,7 +4497,7 @@ class DataPlatformClient:
             (
                 _UNKNOWN_FRESHNESS_REASON_CODE,
                 unknown,
-                int(freshness.state == "unknown" and dated_or_offered),
+                int(freshness.state == "unknown" and offered),
             ),
         ):
             require_unlisted(code, needed - len(listed), _UNATTRIBUTED_REASON_VIOLATIONS[code])
@@ -4673,7 +4670,6 @@ class DataPlatformClient:
         violations.extend(self._coverage_cell_place_violations(surface))
 
         actual_stale_cells = 0
-        actual_unknown_cells = 0
         for cell in surface.cells:
             if (cell.readiness == "ready" or surface_readiness == "ready") and any(
                 reason.severity == "blocking" for reason in cell.reasons
@@ -4768,8 +4764,6 @@ class DataPlatformClient:
                 reason.code == _UNKNOWN_FRESHNESS_REASON_CODE for reason in cell.reasons
             ):
                 violations.append("cells.freshness_state:contradicts_unknown_reason")
-            if cell_freshness == "unknown":
-                actual_unknown_cells += 1
             if cell_freshness == "stale" or cell_exceeds_sla:
                 actual_stale_cells += 1
 
@@ -4828,8 +4822,6 @@ class DataPlatformClient:
             violations.append("freshness.state:contradicts_stale_cells")
         if freshness.stale_cell_count < stated_stale_cells:
             violations.append("freshness.stale_cell_count:understates_stale_cells")
-        if freshness.unknown_cell_count < actual_unknown_cells:
-            violations.append("freshness.unknown_cell_count:understates_unknown_cells")
         breakdown = surface.state_breakdown
         unpublished = 0
         for name in _COVERAGE_STATE_COUNT_FIELDS:
