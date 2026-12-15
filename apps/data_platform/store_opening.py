@@ -262,6 +262,11 @@ class StoreOpeningBackfillEngine:
                     raise UnauthoritativeStoreOpeningError(
                         f"Conflicting opened_on dates for store {auth.store_id} within snapshot {target_snapshot_id}: {existing_auth.opened_on} vs {auth.opened_on}"
                     )
+                if existing_auth != auth:
+                    raise UnauthoritativeStoreOpeningError(
+                        f"Conflicting authoritative opening record for store {auth.store_id} within snapshot {target_snapshot_id}"
+                    )
+                continue
             validated_records.append(auth)
             record_map_by_store[auth.store_id] = auth
 
@@ -279,6 +284,11 @@ class StoreOpeningBackfillEngine:
                 raise MissingStoreOpeningAuthorityError(
                     f"Eligible stores missing authoritative opening date in snapshot {target_snapshot_id}: {missing_stores}. Fail-closed triggered."
                 )
+
+        if not validated_records:
+            raise UnauthoritativeStoreOpeningError(
+                f"Store opening backfill requires at least one authoritative record for snapshot {target_snapshot_id}"
+            )
 
         # 3. Process database updates & lineage
         updated_store_ids: list[uuid.UUID] = []
@@ -390,8 +400,12 @@ class StoreOpeningBackfillEngine:
             "SELECT tenant_id, opened_on FROM stores WHERE store_id = %s"
             if is_sqlite
             else (
-                "SELECT tenant_id, opened_on FROM core.stores "
-                "WHERE store_id = %s FOR UPDATE"
+                "SELECT tenant_id, opened_on FROM core.stores WHERE store_id = %s"
+                if dry_run
+                else (
+                    "SELECT tenant_id, opened_on FROM core.stores "
+                    "WHERE store_id = %s FOR UPDATE"
+                )
             )
         )
         update_sql = (
@@ -533,13 +547,13 @@ class StoreOpeningBackfillEngine:
             cur.execute("SELECT CURRENT_TIMESTAMP")
             started_at = cur.fetchone()[0]
             if not is_sqlite:
-                for auth in validated_records:
+                for source_id in dict.fromkeys(auth.source_id for auth in validated_records):
                     cur.execute(
                         authority_snapshot_sql,
                         (
                             str(target_snapshot_id),
                             str(target_tenant_id),
-                            auth.source_id,
+                            source_id,
                         ),
                     )
                     authority = cur.fetchone()
@@ -553,7 +567,7 @@ class StoreOpeningBackfillEngine:
                     if not approved:
                         raise UnauthoritativeStoreOpeningError(
                             f"Snapshot {target_snapshot_id} is not bound to an enabled, "
-                            f"approved source registry identity {auth.source_id!r}"
+                            f"approved source registry identity {source_id!r}"
                         )
 
             for auth in validated_records:
