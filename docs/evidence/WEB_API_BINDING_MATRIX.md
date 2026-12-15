@@ -26,14 +26,14 @@ as non-product fallback."*
   | `error` | API unreachable / non-2xx | fixture (documented fallback) |
   | `unconfigured` | no API base URL set | fixture (documented fallback) |
 
-- **`apps/web/src/components/DataSourceBadge.tsx`** — renders the state with a
-  test-addressable `data-source` (`api` | `fixture`) and `data-state`
-  attribute, so the binding is observable in the UI and in E2E.
+- **Historical component removed in PR #1963:** `apps/web/src/components/DataSourceBadge.tsx` had no live caller and is no longer active. The four binding states (`ready` / `empty` / `error` / `unconfigured`) are rendered by each feature's existing binding region; stale/permission details remain in corresponding per-feature state/fixtures. Do not recreate a shared DataSourceBadge.
 
 This covers the *loading / error / empty / stale / permission* contract:
 `error`/`empty`/`unconfigured` are explicit states; permission masking and the
 stale (`STALE`) data badge remain expressed by the existing per-feature
 fixtures, which the bound regions sit alongside rather than replace.
+
+The matrix below describes feature-level bindings; there is no global DataSourceBadge component.
 
 ## Feature matrix
 

@@ -7,9 +7,9 @@
     "modules/site_economics/domain/format_conversion.py",
     "tests/domain/test_canonical_measurement_nullable.py"
   ],
-  "diff_sha256": "d1ad2208bc596932040be5ed6c0739a83bbf6a3858a86373e7cc63c54f3abf90",
+  "diff_sha256": "4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73",
   "changed_files": 18,
   "insertions": 7,
   "deletions": 1781,
-  "source": "原始程式diff及同範圍測試；不包含文件/自動產生inventory；後續程式diff變更需重新核對。"
+  "source": "指定命令：git diff --binary --full-index 33a04ad810 67694885da755795916a0c4408356b97f628f7b9 -- <code_scope paths>。複查提供 SHA-256 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73、70,060 bytes；本次無法本機獨立重算，合併前 reviewer 必須重跑確認。"
 }

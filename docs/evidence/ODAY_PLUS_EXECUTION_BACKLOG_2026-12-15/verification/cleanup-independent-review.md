@@ -75,3 +75,8 @@
 - 靜態圖涵蓋 repo 內可觀測 module imports/exports、動態載入形狀與配置；不宣稱看過不存在於 repo 的第三方私有部署／外部consumer。但這些刪除目標未列為發佈package介面、CLI或部署entrypoint，未找到需保留的外部契約。
 - 本輪沒有改 authorisation、source policy、tenant scope、版本／receipt identity、既有 API／worker registry，也沒有刪現用 legacy Intake／external-fetch rollback路徑。
 - 對使用者的準確表述應為「本批確認未使用的13項實作已清理，必要回歸通過；其他未完成業務與尚須遷移的入口已列具體工作卡」。不要寫成「整個 repo 已無廢碼／所有多入口已消失／完整系統已驗收」。
+
+
+## 複查補充 — full-index diff 雜湊（2026-12-15）
+
+命令：`git diff --binary --full-index 33a04ad810 67694885da755795916a0c4408356b97f628f7b9 -- apps/web modules/heatzone/application/absorption_inputs.py modules/opsboard/application/network_scoring.py modules/site_economics/domain/format_conversion.py tests/domain/test_canonical_measurement_nullable.py`。複查提供 SHA-256 `4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73`、70,060 bytes。此次同步更新兩份 JSON；執行環境無法 clone GitHub，沒有宣稱本機重算。合併前 reviewer 必須在完整 clone 重跑並核對 SHA/byte size。
