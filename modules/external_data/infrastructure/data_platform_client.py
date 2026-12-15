@@ -663,6 +663,36 @@ _DOMAIN_BOUNDS_BY_TYPE: dict[type[Any], dict[str, _NumericBound]] = {
     SiteEvent: _EVENT_BOUNDS,
 }
 
+# Domain fields telling how a domain was obtained, how much evidence it rests on,
+# how good that is or why it is missing. These explain a gap and may accompany an
+# unusable domain; any other field is a measure, including one a later pin adds.
+_DOMAIN_SUPPORT_FIELDS = frozenset({
+    "status",
+    "unavailable_reason",
+    "source_support",
+    "sample_count",
+    "weighted_sample_count",
+    "capacity_sample_count",
+    "confidence_pct",
+    "uncertainty_pct",
+    "fallback_level",
+    "property_tier",
+    "is_calibrated",
+    "weight_method",
+    "weight_methods",
+    # What a catchment was asked to be, not what was found.
+    "catchment_id",
+    "travel_mode",
+    "cutoff_seconds",
+    "isochrone_cutoff_minutes",
+    "routing_engine",
+    "graph_version",
+    "h3_resolution",
+    "estimation_status",
+    "is_scooter_estimated",
+    "quality_flags",
+})
+
 _DOMAIN_REQUIRED_NUMERIC_FIELDS_BY_TYPE: dict[type[Any], tuple[str, ...]] = {
     MarketCellRent: ("sample_count",),
     SiteRent: ("sample_count",),
@@ -1413,27 +1443,25 @@ def _validate_numeric_bounds(
             violations.append(f"{prefix}.{field_name}:maximum")
 
 
-def _domain_is_populated_without_status(attr: str, domain_obj: Any) -> bool:
-    if attr in ("rent", "aggregated_rent"):
-        return (
-            getattr(domain_obj, "mean_rent_per_ping", None) is not None
-            or getattr(domain_obj, "median_rent_per_ping", None) is not None
-        )
-    if attr in ("demographics", "aggregated_demographics"):
-        return getattr(domain_obj, "total_population", None) is not None
-    if attr in ("competitors", "aggregated_competitors"):
-        return getattr(domain_obj, "active_competitors", None) is not None
-    if attr in ("mobility", "aggregated_mobility"):
-        return any(
-            getattr(domain_obj, field_name, None) is not None
-            for field_name in (
-                "activity_population",
-                "resident_population",
-                "visitor_population",
-                "worker_population",
-            )
-        )
-    return False
+def _holds_a_value(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return any(_holds_a_value(nested) for nested in value.values())
+    if isinstance(value, (list, tuple)):
+        return bool(value)
+    return value is not None
+
+
+def _publishes_measures(domain_obj: Any) -> bool:
+    """Whether a domain states anything about the market, rather than about its evidence.
+
+    A field left at its contract default is what decoding yields for one that
+    was never published, so only a required field can state a zero by itself.
+    """
+    return any(
+        _holds_a_value(value := getattr(domain_obj, dc_field.name)) and value != dc_field.default
+        for dc_field in fields(domain_obj)
+        if dc_field.name not in _DOMAIN_SUPPORT_FIELDS
+    )
 
 
 def _parse_finite_decimal(value: Any) -> float | None:
@@ -2261,11 +2289,10 @@ def _validate_product_coverage(
             domain_obj = getattr(item, attr, None)
             if domain_obj is None:
                 continue
-            if hasattr(domain_obj, "status"):
-                dom_status = getattr(domain_obj.status, "value", domain_obj.status)
-                if dom_status == "available":
-                    violations.append(f"{attr}.status:available_when_unusable")
-            elif _domain_is_populated_without_status(attr, domain_obj):
+            dom_status = getattr(domain_obj, "status", None)
+            if getattr(dom_status, "value", dom_status) == "available":
+                violations.append(f"{attr}.status:available_when_unusable")
+            elif _publishes_measures(domain_obj):
                 violations.append(f"{attr}:populated_when_unusable")
 
 
@@ -3330,16 +3357,17 @@ class DataPlatformClient:
                                     type(domain_obj), ()
                                 ),
                             )
-                        # A domain that says why it is unavailable is not available.
-                        unusable = f"{attr}.status:available_when_unusable"
+                        # A domain that says why it is unavailable is not available,
+                        # and one that is unavailable has nothing to report.
+                        unusable: str | None = None
                         reason = getattr(domain_obj, "unavailable_reason", None)
                         status = getattr(domain_obj, "status", None)
-                        if (
-                            reason is not None
-                            and str(reason).strip()
-                            and getattr(status, "value", status) == "available"
-                            and unusable not in violations
-                        ):
+                        status = getattr(status, "value", status)
+                        if status == "available" and reason is not None and str(reason).strip():
+                            unusable = f"{attr}.status:available_when_unusable"
+                        elif status == "unavailable" and _publishes_measures(domain_obj):
+                            unusable = f"{attr}:populated_when_unusable"
+                        if unusable is not None and unusable not in violations:
                             violations.append(unusable)
                         if isinstance(domain_obj, SiteEvent):
                             for ev in domain_obj.events:
@@ -4054,6 +4082,10 @@ class DataPlatformClient:
 
     @staticmethod
     def _spans_overlap(left: tuple[datetime, datetime], right: tuple[datetime, datetime]) -> bool:
+        # Local times of one zone compare by the clock on the wall, which shows
+        # the same hour twice when it is set back; only instants are ordered.
+        left = (left[0].astimezone(UTC), left[1].astimezone(UTC))
+        right = (right[0].astimezone(UTC), right[1].astimezone(UTC))
         start, end = max(left[0], right[0]), min(left[1], right[1])
         # An empty span is an instant, which still falls within a period.
         return start < end or (start == end and (left[0] == left[1] or right[0] == right[1]))
@@ -4066,10 +4098,10 @@ class DataPlatformClient:
             if day is None:
                 return []
             span = DataPlatformClient._calendar_span("day", day, timezone)
+            if window is not None and not DataPlatformClient._spans_overlap(span, window):
+                return ["time_window:contradicts_business_date"]
         except OverflowError:
             return ["time_window:range"]
-        if window is not None and not DataPlatformClient._spans_overlap(span, window):
-            return ["time_window:contradicts_business_date"]
         return []
 
     @staticmethod
@@ -4269,18 +4301,18 @@ class DataPlatformClient:
             # A gap withdraws the time it names; the cell speaks for its whole unit.
             withdrawn = DataPlatformClient._reported_spans("window", timezone, gap)
             reported = DataPlatformClient._reported_spans(surface.temporal_grain, timezone, cell)
+            if (
+                withdrawn
+                and reported
+                and not any(
+                    DataPlatformClient._spans_overlap(left, right)
+                    for left in withdrawn
+                    for right in reported
+                )
+            ):
+                return False
         except OverflowError:
-            withdrawn = reported = []  # Reported with the entry's own period.
-        if (
-            withdrawn
-            and reported
-            and not any(
-                DataPlatformClient._spans_overlap(left, right)
-                for left in withdrawn
-                for right in reported
-            )
-        ):
-            return False
+            pass  # Reported with the entry's own period.
         if not all(verdicts):
             return False
         names_evidence = bool(gap.coverage_ids or gap.search_execution_ids)
@@ -4359,9 +4391,13 @@ class DataPlatformClient:
                 for gap_id in reason.gap_ids
             )
 
-        # A cell's own reason also binds other cells resting on what it names.
-        own_reasons = [reason for cell in surface.cells for reason in cell.reasons]
-        for idx, reason in enumerate((*surface.readiness_reasons, *own_reasons)):
+        # A reason means the same wherever it is published: one on a cell also binds
+        # other cells resting on what it names, or needed to make up its count.
+        declared: list[tuple[CoverageCell | None, CoverageReason]] = [
+            *((None, reason) for reason in surface.readiness_reasons),
+            *((cell, reason) for cell in surface.cells for reason in cell.reasons),
+        ]
+        for carrier, reason in declared:
             if reason.code not in _INVALIDATING_GAP_CODES:
                 continue
             concerned = [
@@ -4375,13 +4411,16 @@ class DataPlatformClient:
             ]
             if not all(bears(reason.code, cell) for cell in concerned):
                 violations.append("cells.readiness:contradicts_declared_reason")
-            elif idx < len(surface.readiness_reasons):
+            else:
+                affected = [
+                    cell for cell in surface.cells if cell is carrier or bears(reason.code, cell)
+                ]
                 possible = [cell for cell in surface.cells if may_concern(reason, cell)]
-                bearing = [cell for cell in possible if bears(reason.code, cell)]
+                bearing = [cell for cell in possible if cell in affected]
                 if len(bearing) == len(possible):
                     # No cell on offer is in question; the count alone must add up.
                     needed = reason.affected_cell_count
-                    bearing = [cell for cell in surface.cells if bears(reason.code, cell)]
+                    bearing = affected
                 else:
                     needed = max(reason.affected_cell_count, 1)
                 if needed > len(bearing) + unpublished:
@@ -4516,11 +4555,17 @@ class DataPlatformClient:
         )
         # The producer may state that evidence expired without leaving a timestamp
         # or SLA that proves it; the statement binds whatever its severity.
-        declared_stale_counts = [
-            reason.affected_cell_count
-            for reason in surface.readiness_reasons
-            if reason.code == _STALE_REASON_CODE
-        ]
+        # A cell may be the one stating it, for itself and for others.
+        declared_counts: dict[str, list[int]] = {
+            code: [
+                reason.affected_cell_count
+                for reasons in (surface.readiness_reasons, *(cell.reasons for cell in surface.cells))
+                for reason in reasons
+                if reason.code == code
+            ]
+            for code in (_STALE_REASON_CODE, _UNKNOWN_FRESHNESS_REASON_CODE)
+        }
+        declared_stale_counts = declared_counts[_STALE_REASON_CODE]
         surface_exceeds_sla = bool(declared_stale_counts)
         newest_exceeds_sla = False
         if sla_seconds is not None:
@@ -4553,7 +4598,7 @@ class DataPlatformClient:
                 newest_exceeds_sla = True
                 surface_exceeds_sla = True
         if surface_exceeds_sla:
-            if freshness_state == "fresh":
+            if freshness_state in ("fresh", "not_applicable"):
                 violations.append("freshness.state:exceeds_sla")
             if surface_readiness == "ready":
                 violations.append("readiness:exceeds_sla")
@@ -4643,7 +4688,10 @@ class DataPlatformClient:
                     and _elapsed_seconds(cell_k_dt, evaluated_dt) > sla_seconds
                 ):
                     cell_exceeds_sla = True
-                if newest_exceeds_sla and cell_freshness != "not_applicable":
+                # A cell that was never observed has no age; one on offer has.
+                if newest_exceeds_sla and (
+                    cell_freshness != "not_applicable" or cell_readiness == "ready"
+                ):
                     cell_exceeds_sla = True
             if cell_exceeds_sla:
                 if cell_freshness != "stale":
@@ -4714,15 +4762,14 @@ class DataPlatformClient:
                 if c_start is not None and c_end is not None and not _compare_ts(c_start, c_end):
                     violations.append("cells.time_window:inverted")
 
-        if max([actual_stale_cells, *declared_stale_counts]) > 0:
-            if freshness_state == "fresh":
-                violations.append("freshness.state:contradicts_stale_cells")
-            if (
-                isinstance(freshness.stale_cell_count, int)
-                and not isinstance(freshness.stale_cell_count, bool)
-                and freshness.stale_cell_count < max([actual_stale_cells, *declared_stale_counts])
-            ):
-                violations.append("freshness.stale_cell_count:understates_stale_cells")
+        stated_stale_cells = max([actual_stale_cells, *declared_stale_counts])
+        if max(stated_stale_cells, freshness.stale_cell_count) > 0 and freshness_state in (
+            "fresh",
+            "not_applicable",
+        ):
+            violations.append("freshness.state:contradicts_stale_cells")
+        if freshness.stale_cell_count < stated_stale_cells:
+            violations.append("freshness.stale_cell_count:understates_stale_cells")
         # A surface may list only some of the cells it counts. What it reports as
         # unusable beyond the listed ones must fit in the rest, or an expired cell
         # would be read as fresh.
@@ -4734,22 +4781,21 @@ class DataPlatformClient:
                 violations.append(f"state_breakdown.{name}:understates_published_cells")
             unpublished += max(unlisted, 0)
         withdrawn = self._withdrawn_evidence_violations(surface, unpublished=unpublished)
+        # Usable evidence is on offer and no listed cell admits to being the one in doubt.
         offered_as_fresh = any(cell.readiness == "ready" for cell in surface.cells) and all(
-            cell.freshness_state == "fresh" for cell in surface.cells
+            cell.freshness_state in ("fresh", "not_applicable") for cell in surface.cells
         )
         unseen = {
             # A cell has one freshness state, so no unlisted cell counts for both.
             _STALE_REASON_CODE: max(
-                freshness.stale_cell_count, *declared_stale_counts, int(freshness_state == "stale")
+                freshness.stale_cell_count,
+                *declared_stale_counts,
+                int(freshness_state == "stale" or (surface_exceeds_sla and offered_as_fresh)),
             )
             - actual_stale_cells,
             _UNKNOWN_FRESHNESS_REASON_CODE: max(
                 freshness.unknown_cell_count,
-                *(
-                    reason.affected_cell_count
-                    for reason in surface.readiness_reasons
-                    if reason.code == _UNKNOWN_FRESHNESS_REASON_CODE
-                ),
+                *declared_counts[_UNKNOWN_FRESHNESS_REASON_CODE],
                 int(freshness_state == "unknown" and offered_as_fresh),
             )
             - actual_unknown_cells,
@@ -4908,6 +4954,22 @@ class DataPlatformClient:
         self._validate_product_document(contract_id, doc)
         return doc
 
+    @staticmethod
+    def _covers_requested_period(
+        doc: SiteMarketContextDocument | MarketCellProfileDocument | CatchmentProfileDocument,
+        params: Mapping[str, Any],
+    ) -> bool:
+        """Whether a document is of the period asked for, where one was.
+
+        A transport may ignore filters it does not implement. Decoding has
+        already held every item and zone to the period of its document.
+        """
+        published = {
+            "period_grain": str(getattr(doc.period_grain, "value", doc.period_grain)),
+            "period_key": doc.period_key,
+        }
+        return all(params.get(name, value) == value for name, value in published.items())
+
     def _decode_foundation_document(
         self,
         contract_id: str,
@@ -5055,7 +5117,14 @@ class DataPlatformClient:
             document_id=document_id,
             params=params,
         )
-        if raw is None:
+        doc = (
+            None
+            if raw is None
+            else self._decode_product_document(
+                "emgi.site-market-context.v1", SiteMarketContextDocument, raw, preserve_missing_tenant=True
+            )
+        )
+        if doc is None or not self._covers_requested_period(doc, params):
             raise DataPlatformDocumentNotFoundError(
                 f"SiteMarketContextDocument not found (document_id={document_id}, site_id={site_id}, period_grain={period_grain}, period_key={period_key})",
                 details={
@@ -5066,12 +5135,7 @@ class DataPlatformClient:
                     "tenant_id": tenant_id,
                 },
             )
-        return self._decode_product_document(
-            "emgi.site-market-context.v1",
-            SiteMarketContextDocument,
-            raw,
-            preserve_missing_tenant=True,
-        )
+        return doc
 
     def get_site_market_context(
         self,
@@ -5141,7 +5205,14 @@ class DataPlatformClient:
             document_id=document_id,
             params=params,
         )
-        if raw is None:
+        doc = (
+            None
+            if raw is None
+            else self._decode_product_document(
+                "emgi.market-cell-profile.v1", MarketCellProfileDocument, raw, preserve_missing_tenant=True
+            )
+        )
+        if doc is None or not self._covers_requested_period(doc, params):
             raise DataPlatformDocumentNotFoundError(
                 f"MarketCellProfileDocument not found (document_id={document_id}, cell_id={cell_id}, period_grain={period_grain}, period_key={period_key})",
                 details={
@@ -5152,12 +5223,7 @@ class DataPlatformClient:
                     "tenant_id": tenant_id,
                 },
             )
-        return self._decode_product_document(
-            "emgi.market-cell-profile.v1",
-            MarketCellProfileDocument,
-            raw,
-            preserve_missing_tenant=True,
-        )
+        return doc
 
     def get_market_cell_profile(
         self,
@@ -5227,7 +5293,14 @@ class DataPlatformClient:
             document_id=document_id,
             params=params,
         )
-        if raw is None:
+        doc = (
+            None
+            if raw is None
+            else self._decode_product_document(
+                "emgi.catchment-profile.v1", CatchmentProfileDocument, raw, preserve_missing_tenant=True
+            )
+        )
+        if doc is None or not self._covers_requested_period(doc, params):
             raise DataPlatformDocumentNotFoundError(
                 f"CatchmentProfileDocument not found (document_id={document_id}, catchment_id={catchment_id}, period_grain={period_grain}, period_key={period_key})",
                 details={
@@ -5238,12 +5311,7 @@ class DataPlatformClient:
                     "tenant_id": tenant_id,
                 },
             )
-        return self._decode_product_document(
-            "emgi.catchment-profile.v1",
-            CatchmentProfileDocument,
-            raw,
-            preserve_missing_tenant=True,
-        )
+        return doc
 
     def get_catchment_profile(
         self,

@@ -11,7 +11,7 @@ Acceptance Criteria:
 from __future__ import annotations
 
 import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any
 
 import pytest
@@ -29,6 +29,7 @@ from modules.external_data.application.market_data_facade import (
     legacy_external_fetch_enabled,
 )
 from modules.external_data.infrastructure.data_platform_client import (
+    _DOMAIN_SUPPORT_FIELDS,
     DataPlatformClient,
     DataPlatformClientError,
     DataPlatformDocumentNotFoundError,
@@ -3546,7 +3547,8 @@ def test_domainless_whole_site_blocking_blocks_ranking_while_preserving_partial_
             principal=expansion_principal,
         )
 
-    # Positive whole-site blocked: all domains marked unavailable are preserved without participating
+    # Positive whole-site blocked: domains that are unavailable, and so publish no measure, are
+    # preserved without participating
     # in best_in_class ranking.
     honest_whole_blocked = _make_compare_site_payload(
         sample_site_context_payload,
@@ -3555,17 +3557,13 @@ def test_domainless_whole_site_blocking_blocks_ranking_while_preserving_partial_
         rent_status="unavailable",
         coverage=domainless_blocking_cov,
     )
-    for domain_attr in (
-        "catchment",
-        "demand",
-        "poi",
-        "competitor",
-        "listing",
-        "mobility",
-        "traffic",
-        "event",
-    ):
-        honest_whole_blocked["contexts"][0][domain_attr]["status"] = "unavailable"
+    unavailable = {"status": "unavailable", "unavailable_reason": "SOURCES_OFF"}
+    for domain_attr in ("demand", "poi", "competitor", "listing", "mobility", "traffic", "event"):
+        honest_whole_blocked["contexts"][0][domain_attr] = dict(unavailable)
+    honest_whole_blocked["contexts"][0]["catchment"].update(
+        {**unavailable, "geom": {}, "h3_cells": [], "total_cells_count": 0}
+    )
+    honest_whole_blocked["contexts"][0]["catchment"].pop("area_sq_meters", None)
     assert _raw_schema_errors("emgi.site-market-context.v1", honest_whole_blocked) == []
 
     # Positive legitimate partial gap: domain-scoped RENT blocking preserves other available domains.
@@ -8145,3 +8143,440 @@ def test_round19_intake_and_enrichment_need_evidence_of_the_observed_listing(
         "list-obs-001",
     )
     assert _round12_intake(bridge, own)["address_raw"] == "No. 1, Sec. 5, Xinyi Rd."
+
+
+# ===========================================================================
+# Round 20: evidence is admitted by one rule, and unusable domains carry no values
+# ===========================================================================
+
+
+def _round20_draft(tenant_id="", *, address_tenant_id=None):
+    from modules.listing.domain.models import CandidateSiteDraft
+    from shared.domain import AddressLocation, CandidateSite, Listing
+
+    listing = Listing(listing_id="listing-001", rent_amount=65000.0, tenant_id=tenant_id)
+    address = AddressLocation(
+        address_id="addr-001",
+        normalized_address="No. 1, Sec. 5, Xinyi Rd.",
+        tenant_id=tenant_id if address_tenant_id is None else address_tenant_id,
+    )
+    return CandidateSiteDraft(
+        listing=listing,
+        address=address,
+        candidate_site=CandidateSite(
+            candidate_site_id="cand-001", listing_id="listing-001", address_id="addr-001"
+        ),
+        rent_benchmark_median=1.0,
+        observation_metadata={"kept": True},
+    )
+
+
+def _assert_draft_refused(bridge, enrichment, draft, error, violations):
+    before = copy.deepcopy(draft)
+    with pytest.raises(error) as exc:
+        bridge.enrich_candidate_site(draft, enrichment)
+    assert exc.value.details["integrity_violations"] == violations
+    assert draft == before
+    assert draft.to_card_dict() == before.to_card_dict()
+
+
+def test_round20_candidate_draft_only_takes_evidence_of_its_own_tenant(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    from modules.listing.application.platform_bridge import ObservationEnrichment
+    from packages.oday_data_product_contracts_client.models.property_observation import (
+        RentBenchmark,
+    )
+
+    base = sample_property_observation_payload
+    facade, bridge, _ = _round12_stack([base])
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    own = bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope)
+    benchmark = RentBenchmark(
+        benchmark_id="bench-001",
+        confidence_pct=90.0,
+        created_at="2026-08-14T00:00:00Z",
+        median_rent_per_ping=2400.0,
+        p25_rent_per_ping=2000.0,
+        p75_rent_per_ping=3000.0,
+        period_year_month="2026-08",
+        sample_count=12,
+        updated_at="2026-08-14T00:00:00Z",
+        metadata={"tenant_id": "tenant-alpha"},
+    )
+    parts = {
+        "whole": own,
+        "benchmark": ObservationEnrichment(
+            property_entity=replace(own.property_entity, metadata={}), rent_benchmark=benchmark
+        ),
+        "observation": ObservationEnrichment(listing_observation=own.listing_observation),
+        "property": ObservationEnrichment(
+            property_entity=facade.get_property_entity("prop-tw-001", **scope)
+        ),
+        "document": replace(
+            own,
+            listing_observation=replace(own.listing_observation, metadata={}),
+            property_entity=None,
+        ),
+    }
+    for name, enrichment in parts.items():
+        for draft in (
+            _round20_draft("tenant-beta"),
+            _round20_draft("tenant-beta", address_tenant_id=""),
+            _round20_draft("", address_tenant_id="tenant-beta"),
+            _round20_draft("tenant-alpha", address_tenant_id="tenant-beta"),
+        ):
+            _assert_draft_refused(
+                bridge, enrichment, draft, MarketDataAuthorizationError, ["tenant_id:conflict"]
+            )
+        draft = _round20_draft("tenant-alpha")
+        assert bridge.enrich_candidate_site(draft, enrichment) is draft
+        assert draft.property_entity_id == "prop-tw-001", name
+        assert draft.observation_metadata["is_evidentiary"] is True
+    # The intake entry answers the same evidence the same way.
+    with pytest.raises(MarketDataAuthorizationError) as exc:
+        bridge.create_evidentiary_intake_payload(own.listing_observation, tenant_id="tenant-beta")
+    assert exc.value.details["integrity_violations"] == ["tenant_id:conflict"]
+
+
+def test_round20_candidate_draft_refuses_a_listing_with_conflicting_documents(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    from modules.listing.application.platform_bridge import ObservationEnrichment
+
+    base = sample_property_observation_payload
+    doc = _round12_doc(base, "listing_observations", "properties")
+    doc["knowledge_as_of"] = doc["created_at"] = "2026-08-14T00:00:00Z"
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    def published(at):
+        related = _round12_doc(base, history=_round12_history("ACTIVE", at=at))
+        related["created_at"] = related["knowledge_as_of"] = at
+        _, bridge, _ = stack = _round12_stack([doc, related])
+        return bridge, stack[0].get_property_observation_document("prop-r12-0", **scope)
+
+    bridge, document = published(_FUTURE)
+    observation = document.listing_observations[0]
+    conflicts = observation.metadata["evidence_conflicts"]
+    assert conflicts
+    unmarked = replace(observation, metadata={"tenant_id": "tenant-alpha"})
+    for listing_observation in (observation, unmarked):
+        enrichment = ObservationEnrichment(
+            property_entity=document.properties[0],
+            listing_observation=listing_observation,
+            observation_document=document,
+        )
+        _assert_draft_refused(
+            bridge,
+            enrichment,
+            _round20_draft("tenant-alpha"),
+            MarketDataValidationError,
+            list(conflicts),
+        )
+    with pytest.raises(MarketDataValidationError) as exc:
+        bridge.create_evidentiary_intake_payload(observation, tenant_id="tenant-alpha")
+    assert exc.value.details["integrity_violations"] == list(conflicts)
+
+    # The same documents without the conflict enrich the draft.
+    bridge, document = published("2026-08-14T00:00:00Z")
+    draft = _round20_draft("tenant-alpha")
+    bridge.enrich_candidate_site(
+        draft,
+        ObservationEnrichment(
+            property_entity=document.properties[0],
+            listing_observation=document.listing_observations[0],
+            observation_document=document,
+        ),
+    )
+    assert (draft.property_entity_id, draft.listing_observation_id) == (
+        "prop-tw-001",
+        "list-obs-001",
+    )
+
+
+@pytest.mark.parametrize("told_by", ["observation", "history", "document", "document_history"])
+def test_round20_candidate_draft_refuses_a_listing_withdrawn_anywhere_in_its_evidence(
+    sample_property_observation_payload, site_reviewer_principal, told_by
+):
+    base = sample_property_observation_payload
+    _, bridge, _ = _round12_stack([base])
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    own = bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope)
+    history = PropertyObservationDocument.from_dict(
+        _round12_doc(base, history=_round12_history("REMOVED"))
+    ).status_histories[0]
+    withdrawn = replace(own.listing_observation, listing_status=ListingStatus.REMOVED)
+    document = own.observation_document
+    enrichment = {
+        "observation": replace(own, listing_observation=withdrawn),
+        "history": replace(own, status_history=history),
+        "document": replace(
+            own, observation_document=replace(document, listing_observations=[withdrawn])
+        ),
+        "document_history": replace(
+            own, observation_document=replace(document, status_histories=[history])
+        ),
+    }[told_by]
+    _assert_draft_refused(
+        bridge,
+        enrichment,
+        _round20_draft("tenant-alpha"),
+        MarketDataValidationError,
+        ["listing_status:withdrawn_or_inactive"],
+    )
+    draft = _round20_draft("tenant-alpha")
+    bridge.enrich_candidate_site(draft, own)
+    assert draft.listing_observation_id == "list-obs-001"
+
+
+_ROUND20_RENT = {
+    "mean_rent_per_ping": 2500.0,
+    "median_rent_per_ping": 2400.0,
+    "p25_rent_per_ping": 2000.0,
+    "p75_rent_per_ping": 3000.0,
+}
+_ROUND20_PEOPLE = {
+    "total_population": 5000.0,
+    "male_population": 2400.0,
+    "female_population": 2600.0,
+    "household_count": 1800.0,
+    "density_per_sq_km": 10.0,
+    "daytime_population_ratio": 1.2,
+    "age_distribution": {"20-39": 0.4},
+}
+_ROUND20_COMPETITORS = {
+    "active_competitors": 0,
+    "total_competitors": 2,
+    "average_capacity": 12.0,
+    "total_capacity": 24.0,
+    "competitor_density_per_sq_km": 1.0,
+    "brands_present": ["BrandA"],
+    "stores_by_brand": {"BrandA": 2},
+    "stores_by_category": {"convenience": 2},
+    "price_tier_distribution": {"LOW": 2},
+}
+_ROUND20_MOBILITY = {
+    "activity_population": 3000.0,
+    "resident_population": 2000.0,
+    "visitor_population": 100.0,
+    "worker_population": 1500.0,
+    "dwell_time_minutes": 45.0,
+    "hourly_distribution": {"08": 0.2},
+    "dominant_archetype": "OFFICE",
+}
+_ROUND20_TRAFFIC = {
+    "hourly_volume_vph": 1200,
+    "mean_speed_kph": 30.0,
+    "speed_ratio": 0.8,
+    "level_of_service": "B",
+    "motorcycle_hourly_volume": 400,
+    "motorcycle_ratio": 0.3,
+    "scooter_density_level": "HIGH",
+    "parking_facilities_count": 0,
+    "total_parking_spaces": 10,
+    "transit_daily_boardings": 100,
+    "transit_lines_count": 1,
+    "transit_stops_count": 2,
+}
+_ROUND20_MEASURES = {
+    "site": {
+        "demand": ("DEMOGRAPHICS", _ROUND20_PEOPLE),
+        "poi": (
+            "POI",
+            {
+                "total_poi_count": 0,
+                "convenience_stores_count": 3,
+                "commercial_centers_count": 1,
+                "transit_stations_count": 1,
+                "schools_count": 1,
+                "hospitals_count": 1,
+                "restaurants_count": 1,
+                "density_per_sq_km": 5.0,
+                "poi_by_category": {"school": 1},
+            },
+        ),
+        "competitor": ("COMPETITOR", _ROUND20_COMPETITORS),
+        "rent": ("RENT", _ROUND20_RENT),
+        "listing": (
+            "LISTING",
+            {
+                "active_listings_count": 0,
+                "average_area_ping": 30.0,
+                "mean_asking_rent_per_ping": 2600.0,
+                "median_asking_rent_per_ping": 2500.0,
+                "p25_asking_rent_per_ping": 2100.0,
+                "p75_asking_rent_per_ping": 3100.0,
+                "median_days_on_market": 12.0,
+                "listings_by_property_type": {"STOREFRONT": 1},
+            },
+        ),
+        "mobility": ("MOBILITY", _ROUND20_MOBILITY),
+        "traffic": ("TRANSPORT", _ROUND20_TRAFFIC),
+        "event": (
+            "EVENTS",
+            {
+                "active_events_count": 0,
+                "upcoming_events_count": 2,
+                "events_by_type": {"FESTIVAL": 1},
+                "events": [
+                    {
+                        "event_id": "ev-001",
+                        "event_type": "STORE_OPENING",
+                        "start_date": "2026-08-01",
+                        "status": "ACTIVE",
+                        "title": "Opening",
+                        "confidence": 0.9,
+                    }
+                ],
+            },
+        ),
+    },
+    "catchment": {
+        "demographics": ("DEMOGRAPHICS", _ROUND20_PEOPLE),
+        "competitors": ("COMPETITOR", _ROUND20_COMPETITORS),
+        "rent": ("RENT", _ROUND20_RENT),
+        "mobility": ("MOBILITY", _ROUND20_MOBILITY),
+        "traffic": ("TRANSPORT", _ROUND20_TRAFFIC),
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "product,attr", [(product, attr) for product, attrs in _ROUND20_MEASURES.items() for attr in attrs]
+)
+def test_round20_unusable_domain_carries_no_measure_whatever_its_status(
+    request, product, attr
+):
+    """A status beside the values does not turn withheld values into a gap."""
+    domain, measures = _ROUND20_MEASURES[product][attr]
+    fixture, contract_id, section = {
+        "site": ("sample_site_context_payload", "emgi.site-market-context.v1", "contexts"),
+        "catchment": ("sample_catchment_profile_payload", "emgi.catchment-profile.v1", "profiles"),
+    }[product]
+    base = request.getfixturevalue(fixture)
+
+    def read(values, *, status, state="withheld"):
+        payload = copy.deepcopy(base)
+        item = payload[section][0]
+        payload[section] = [item]
+        item["coverage"] = {
+            "overall_readiness": "usable_with_gaps",
+            "domain_coverage": {domain: state} if state else {},
+            "domain_freshness": {},
+            "has_gaps": True,
+            "readiness_reasons": [],
+        }
+        item[attr] = {"status": status, **values}
+        if status != "available":
+            item[attr]["unavailable_reason"] = "SOURCE_WITHHELD"
+        assert _raw_schema_errors(contract_id, payload) == []
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document(contract_id, "doc-r20", payload)
+        facade = MarketDataFacade(client=DataPlatformClient(transport=transport), enforce_auth=False)
+        if product == "site":
+            return facade.get_site_market_context(
+                item["identity"]["site_id"], period_key=item["period_key"], tenant_id="tenant-alpha"
+            )
+        return facade.get_catchment_profile(
+            item["profile_id"], period_key=item["period_key"], tenant_id="tenant-alpha"
+        )
+
+    # Everything the pin lets this domain say about the market is covered here.
+    model = type(getattr(read({}, status="unavailable"), attr))
+    assert set(measures) == {item.name for item in fields(model)} - _DOMAIN_SUPPORT_FIELDS
+    for name, value in measures.items():
+        for status, state in (
+            ("unavailable", "withheld"),
+            ("partial", "withheld"),
+            ("unavailable", "quarantined"),
+            ("unavailable", None),
+        ):
+            with pytest.raises(MarketDataValidationError) as exc:
+                read({name: value}, status=status, state=state)
+            assert exc.value.details["integrity_violations"] == [
+                f"{attr}:populated_when_unusable"
+            ], (name, status, state)
+
+    gap = getattr(read({}, status="unavailable"), attr)
+    assert (gap.status.value, gap.unavailable_reason) == ("unavailable", "SOURCE_WITHHELD")
+    usable = getattr(read(measures, status="partial", state="partial"), attr)
+    assert all(getattr(usable, name) == value for name, value in measures.items() if name != "events")
+    assert len(getattr(usable, "events", ())) == len(measures.get("events", ()))
+
+
+def test_round20_unusable_zone_aggregate_carries_no_measure(sample_cell_profile_payload):
+    def read(**rent):
+        payload = copy.deepcopy(sample_cell_profile_payload)
+        cell = payload["cells"][0]
+        payload["zones"] = [
+            {
+                "zone_id": "zone-001",
+                "zone_name": "Xinyi",
+                "h3_resolution": 9,
+                "h3_cells": [cell["h3_index"]],
+                "total_cells_count": 1,
+                "period_grain": "MONTHLY",
+                "period_key": "2026-08",
+                "aggregated_demographics": cell["demographics"],
+                "aggregated_competitors": cell["competitors"],
+                "aggregated_mobility": cell["mobility"],
+                "aggregated_rent": {"sample_count": 10, **rent},
+                "zone_coverage": {
+                    "overall_readiness": "usable_with_gaps",
+                    "domain_coverage": {"RENT": "withheld"},
+                    "has_gaps": True,
+                },
+                "source_support": cell["source_support"],
+            }
+        ]
+        assert _raw_schema_errors("emgi.market-cell-profile.v1", payload) == []
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.market-cell-profile.v1", "mcp-r20", payload)
+        return DataPlatformClient(transport=transport).get_market_cell_profile_document("mcp-r20")
+
+    for name, value in _ROUND20_RENT.items():
+        with pytest.raises(DataPlatformValidationError) as exc:
+            read(**{name: value})
+        assert exc.value.details["integrity_violations"] == [
+            "aggregated_rent:populated_when_unusable"
+        ]
+    assert read().zones[0].aggregated_rent.sample_count == 10
+
+
+class _UnfilteredTransport(InMemoryDataPlatformTransport):
+    """A transport that returns the stored document whatever the query asks for."""
+
+    def fetch_document(self, contract_id, *, document_id=None, params=None):
+        return super().fetch_document(contract_id, document_id=document_id, params=None)
+
+
+@pytest.mark.parametrize("by_document_id", [False, True])
+@pytest.mark.parametrize("product", ["site_market_context", "market_cell_profile", "catchment_profile"])
+def test_round20_whole_documents_are_held_to_the_requested_period(
+    request, expansion_principal, product, by_document_id
+):
+    fixture = {
+        "site_market_context": "sample_site_context_payload",
+        "market_cell_profile": "sample_cell_profile_payload",
+        "catchment_profile": "sample_catchment_profile_payload",
+    }[product]
+    payload = request.getfixturevalue(fixture)
+    contract_id = f"emgi.{product.replace('_', '-')}.v1"
+    assert _raw_schema_errors(contract_id, payload) == []
+    grain, key = payload["period_grain"], payload["period_key"]
+    for transport in (_UnfilteredTransport(), InMemoryDataPlatformTransport()):
+        transport.store_document(contract_id, "doc-r20", payload)
+        facade = MarketDataFacade(transport=transport, enforce_auth=True)
+        read = getattr(facade, f"get_{product}_document")
+        scope = {"tenant_id": "tenant-alpha", "principal": expansion_principal}
+        document_id = "doc-r20" if by_document_id else None
+        for period in (
+            {"period_grain": grain, "period_key": "1999-01"},
+            {"period_grain": "NIGHT", "period_key": key},
+            {"period_key": "1999-01"},
+            {"period_grain": "NIGHT"},
+        ):
+            with pytest.raises(MarketDataNotFoundError):
+                read(document_id, **period, **scope)
+        for period in ({"period_grain": grain, "period_key": key}, {"period_grain": grain}, {}):
+            assert read(document_id, **period, **scope).period_key == key

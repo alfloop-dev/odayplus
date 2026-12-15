@@ -22,7 +22,7 @@ Architectural Invariants (ODP-LISTING-001):
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -233,12 +233,38 @@ class AssistedListingPlatformBridge:
         )
 
     @staticmethod
-    def _require_one_listing(
-        observation: PropertyListingObservation,
+    def _require_admissible_evidence(
+        observation: PropertyListingObservation | None,
+        *,
         property_entity: PropertyEntity | None,
+        benchmark: RentBenchmark | None,
         status_history: ListingStatusHistory | None,
-    ) -> None:
-        """Refuse parts read separately unless each is about the observed listing."""
+        tenant_ids: Collection[str],
+        document: PropertyObservationDocument | None = None,
+    ) -> ListingStatus | None:
+        """Hold evidence to one rule wherever it enters an odayplus record.
+
+        Parts may have been read separately, so each must belong to the tenant
+        of the record and be about the listing observed; that listing must be
+        neither contradicted nor withdrawn, also not by the document it came
+        with. Returns the effective status of the listing.
+        """
+        details: dict[str, Any] = {
+            "contract_id": "emgi.property-observation.v1",
+            "listing_obs_id": observation.listing_obs_id if observation is not None else None,
+        }
+        stated_tenants = extract_envelope_tenants(
+            (observation, property_entity, benchmark, status_history, document)
+        )
+        if any(stated_tenants - {tenant_id} for tenant_id in tenant_ids):
+            raise MarketDataAuthorizationError(
+                "Evidence belongs to another tenant than the record it is meant for",
+                code="cross_tenant_access_denied",
+                details={**details, "integrity_violations": ["tenant_id:conflict"]},
+            )
+        if observation is None:
+            return None
+
         violations: list[str] = []
         if property_entity is not None and property_entity.property_id != observation.property_id:
             violations.append("properties.property_id:mismatch")
@@ -249,34 +275,65 @@ class AssistedListingPlatformBridge:
         if violations:
             raise MarketDataValidationError(
                 "Evidence describes another property or listing than the observation",
-                details={
-                    "contract_id": "emgi.property-observation.v1",
-                    "listing_obs_id": observation.listing_obs_id,
-                    "integrity_violations": violations,
-                },
+                details={**details, "integrity_violations": violations},
             )
+
+        accounts = [observation]
+        histories = [status_history] if status_history is not None else []
+        if document is not None:
+            accounts += [
+                obs
+                for obs in document.listing_observations
+                if obs.listing_obs_id == observation.listing_obs_id
+            ]
+            histories += document.status_histories
+        conflicts = [
+            conflict
+            for account in accounts
+            for conflict in (account.metadata or {}).get(LISTING_EVIDENCE_CONFLICTS_KEY) or ()
+        ]
+        if conflicts:
+            raise MarketDataValidationError(
+                "Cannot use a listing with conflicting documents as evidence",
+                details={**details, "integrity_violations": list(dict.fromkeys(conflicts))},
+            )
+        for account in accounts:
+            for history in (None, *histories):
+                status = _resolve_effective_listing_status(account, history)
+                if status in _WITHDRAWN_LISTING_STATUSES:
+                    raise MarketDataValidationError(
+                        "Cannot use a withdrawn or inactive listing observation as evidence",
+                        details={
+                            **details,
+                            "effective_status": status.value,
+                            "integrity_violations": ["listing_status:withdrawn_or_inactive"],
+                        },
+                    )
+        return _resolve_effective_listing_status(observation, status_history)
 
     def enrich_candidate_site(
         self,
         draft: CandidateSiteDraft,
         enrichment: ObservationEnrichment,
     ) -> CandidateSiteDraft:
-        """Enrich a candidate site draft with platform observation metadata and rent benchmarks."""
-        if enrichment.listing_observation is not None:
-            self._require_one_listing(
-                enrichment.listing_observation,
-                enrichment.property_entity,
-                enrichment.status_history,
-            )
-        if not enrichment.is_evidentiary or (
-            enrichment.listing_observation is not None
-            and _resolve_effective_listing_status(
-                enrichment.listing_observation, enrichment.status_history
-            )
-            in _WITHDRAWN_LISTING_STATUSES
-        ):
+        """Enrich a candidate site draft with platform observation metadata and rent benchmarks.
+
+        The draft is left untouched when the evidence may not be used for it.
+        """
+        self._require_admissible_evidence(
+            enrichment.listing_observation,
+            property_entity=enrichment.property_entity,
+            benchmark=enrichment.rent_benchmark,
+            status_history=enrichment.status_history,
+            # A draft that states no tenant contradicts none.
+            tenant_ids=extract_envelope_tenants(
+                (getattr(draft, "listing", None), getattr(draft, "address", None))
+            ),
+            document=enrichment.observation_document,
+        )
+        if not enrichment.is_evidentiary:
             raise MarketDataValidationError(
-                "Cannot enrich candidate site from withdrawn or non-evidentiary listing observation",
+                "Cannot enrich candidate site from a non-evidentiary listing observation",
                 details={
                     "contract_id": "emgi.property-observation.v1",
                     "listing_obs_id": enrichment.listing_obs_id,
@@ -348,44 +405,14 @@ class AssistedListingPlatformBridge:
                 },
             )
 
-        stated_tenants = extract_envelope_tenants(
-            (observation, property_entity, benchmark, status_history)
+        effective_status = self._require_admissible_evidence(
+            observation,
+            property_entity=property_entity,
+            benchmark=benchmark,
+            status_history=status_history,
+            tenant_ids=(tenant_id,),
         )
-        if stated_tenants - {tenant_id}:
-            raise MarketDataAuthorizationError(
-                "Evidence belongs to another tenant than the requested intake payload",
-                code="cross_tenant_access_denied",
-                details={
-                    "contract_id": "emgi.property-observation.v1",
-                    "listing_obs_id": observation.listing_obs_id,
-                    "integrity_violations": ["tenant_id:conflict"],
-                },
-            )
-
-        self._require_one_listing(observation, property_entity, status_history)
-
-        conflicts = (observation.metadata or {}).get(LISTING_EVIDENCE_CONFLICTS_KEY)
-        if conflicts:
-            raise MarketDataValidationError(
-                "Cannot create evidentiary intake payload from a listing with conflicting documents",
-                details={
-                    "contract_id": "emgi.property-observation.v1",
-                    "listing_obs_id": observation.listing_obs_id,
-                    "integrity_violations": list(conflicts),
-                },
-            )
-
-        effective_status = _resolve_effective_listing_status(observation, status_history)
-        if effective_status in _WITHDRAWN_LISTING_STATUSES:
-            raise MarketDataValidationError(
-                "Cannot create evidentiary intake payload from withdrawn or inactive listing observation",
-                details={
-                    "contract_id": "emgi.property-observation.v1",
-                    "listing_obs_id": observation.listing_obs_id,
-                    "effective_status": effective_status.value,
-                    "integrity_violations": ["listing_status:withdrawn_or_inactive"],
-                },
-            )
+        assert effective_status is not None
 
         raw_address = (
             property_entity.normalized_address

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -5080,3 +5081,372 @@ def test_round19_listing_one_document_refuses_two_cells_under_one_id(
     conflict = read(cell_id="cell-a")
     assert _coverage_violations(conflict) == ["cells:ambiguous_target"]
     assert _served(read()) == ["cell-a", "cell-b"]
+
+
+# ---------------------------------------------------------------------------
+# Round 20: one verdict for one fact, whichever field, entry or time zone says it
+# ---------------------------------------------------------------------------
+
+
+def _assert_cells_schema_valid(doc: dict[str, Any]) -> None:
+    from packages.oday_data_product_contracts_client import load_release
+
+    release = load_release()
+    validator = Draft202012Validator(
+        release.schema_for(release.pin.contract("emgi.market-cell-profile.v1"))
+    )
+    assert [f"{list(err.absolute_path)}:{err.validator}" for err in validator.iter_errors(doc)] == []
+
+
+def _gapped_cell(
+    base: dict[str, Any],
+    domain: str,
+    values: dict[str, Any],
+    *,
+    state: str = "withheld",
+    said_by: str = "coverage",
+) -> dict[str, Any]:
+    """A cell document declaring one domain unusable while it publishes ``values``."""
+    doc = json.loads(json.dumps(base))
+    cell = doc["cells"][0]
+    cell["mobility"] = {"activity_population": 3000, "is_calibrated": False}
+    cell["coverage"].update(
+        {"overall_readiness": "usable_with_gaps", "has_gaps": True, "domain_freshness": {}}
+    )
+    if said_by == "coverage":
+        cell["coverage"]["domain_coverage"] = {domain: state}
+    elif said_by == "reason":
+        cell["coverage"]["readiness_reasons"] = [
+            {"code": "SOURCE_OFF", "detail": "off", "severity": "blocking", "domain": domain}
+        ]
+    else:
+        cell["coverage"]["domain_freshness"] = {domain: "stale"}
+    cell[domain.lower()] = values
+    _assert_cells_schema_valid(doc)
+    return doc
+
+
+def _read_cells(entry: str, doc: dict[str, Any], *, transport: Any = None, **query: str) -> Any:
+    """Read one cell document through the list, or the comparison, entry."""
+    transport = transport or InMemoryDataPlatformTransport()
+    transport.store_document("emgi.market-cell-profile.v1", doc["profile_id"], doc)
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    params = {"period_grain": "MONTHLY", "period_key": "2026-08", **query}
+    with TestClient(app) as client:
+        return client.get(
+            f"/api/v1/market-intelligence/{entry}", params=params, headers=HEADERS_EXPANSION_ALPHA
+        )
+
+
+@pytest.mark.parametrize("entry", ["cells", "compare"])
+@pytest.mark.parametrize(
+    "domain,support,measures",
+    [
+        (
+            "RENT",
+            {
+                "sample_count": 10,
+                "weighted_sample_count": 8.5,
+                "confidence_pct": 20.0,
+                "uncertainty_pct": 80.0,
+                "fallback_level": "COUNTY",
+                "property_tier": "GROUND_FLOOR",
+            },
+            {
+                "mean_rent_per_ping": 2500.0,
+                "median_rent_per_ping": "2400.5",
+                "p25_rent_per_ping": 2000.0,
+                "p75_rent_per_ping": 3000.0,
+            },
+        ),
+        (
+            "MOBILITY",
+            {"is_calibrated": False, "uncertainty_pct": 80.0},
+            {
+                "activity_population": 0,
+                "resident_population": 2000.0,
+                "visitor_population": 1.0,
+                "worker_population": 1500.0,
+                "dwell_time_minutes": 45.0,
+                "hourly_distribution": {"08": 0.2},
+            },
+        ),
+    ],
+)
+def test_round20_unusable_cell_domain_delivers_none_of_its_measures(
+    sample_market_cell_payload: dict[str, Any],
+    domain: str,
+    support: dict[str, Any],
+    measures: dict[str, Any],
+    entry: str,
+) -> None:
+    cell_id = "8928308280fffff"
+
+    def read(values: dict[str, Any], **kwargs: Any) -> Any:
+        doc = _gapped_cell(sample_market_cell_payload, domain, values, **kwargs)
+        return _read_cells(entry, doc, cell_ids=cell_id)
+
+    refused = f"{domain.lower()}:populated_when_unusable"
+    for name, value in measures.items():
+        assert refused in _coverage_violations(read({**support, name: value})), name
+    everything = {**support, **measures}
+    for state in ("missing", "quarantined", "stale", "unobserved"):
+        assert refused in _coverage_violations(read({**everything}, state=state)), state
+    for said_by in ("reason", "freshness"):
+        one_measure = {**support, list(measures)[-1]: list(measures.values())[-1]}
+        assert refused in _coverage_violations(read(one_measure, said_by=said_by)), said_by
+
+    # How much evidence there was, and how good, describes the gap itself.
+    for state in ("withheld", "missing", "quarantined"):
+        ok = read(support, state=state)
+        assert ok.status_code == 200, ok.text
+        if entry == "cells":
+            assert ok.json()["items"][0][domain.lower()].items() >= support.items()
+        else:
+            candidate = ok.json()["candidates"][0]
+            assert candidate[domain.lower()]["status"] == "unavailable"
+            assert domain.lower() in candidate["missing_domains"]
+    # A usable domain still delivers every measure.
+    for state in ("complete", "partial", "degraded"):
+        ok = read(everything, state=state)
+        assert ok.status_code == 200, ok.text
+        if entry == "cells":
+            assert ok.json()["items"][0][domain.lower()].items() >= measures.items()
+
+
+_AFFECTED_PLACES = ("cell", "surface")
+
+
+@pytest.mark.parametrize("severity", ["blocking", "degrading", "informational"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "code,state",
+    [
+        ("quarantined_partition", "fresh"),
+        ("stale_beyond_sla", "stale"),
+        ("freshness_unknown", "unknown"),
+    ],
+)
+def test_round20_affected_count_means_the_same_on_a_cell_and_on_the_surface(
+    sample_coverage_surface_payload: dict[str, Any],
+    code: str,
+    state: str,
+    reverse: bool,
+    severity: str,
+) -> None:
+    def read(place: str, affected: int, *, unlisted: int = 0, counted: int = 1) -> Any:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        blocked = surf["cells"][1]
+        blocked["freshness_state"] = state
+        if state != "fresh":
+            surf["freshness"].update({"state": state, f"{state}_cell_count": counted})
+        reason = {**_reason(code, severity), "affected_cell_count": affected}
+        if place == "cell":
+            blocked["reasons"] = [reason]
+        else:
+            surf["readiness_reasons"] = [reason]
+        surf["state_breakdown"]["complete"] += unlisted
+        if reverse:
+            surf["cells"].reverse()
+        return _read_ready(surf)
+
+    for place in _AFFECTED_PLACES:
+        # One of the two is affected: the other stays a legitimate partial result.
+        ok = read(place, 1)
+        assert ok.status_code == 200, (place, ok.text)
+        assert [cell["observed_count"] for cell in ok.json()["cells"]] == [150]
+        # Both are affected, so neither may be offered, whatever the surface counts.
+        for counted in (1, 2):
+            assert read(place, 2, counted=counted).status_code == 422, (place, counted)
+        # A cell left out of the list may be the second one.
+        assert read(place, 2, unlisted=1, counted=2).status_code == 200, place
+        assert read(place, 3, unlisted=1, counted=3).status_code == 422, place
+
+
+def test_round20_blocked_cells_may_each_state_how_many_are_affected(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """Two withdrawn cells both reporting "two cells" agree with each other."""
+    surf = _two_proof_surface(sample_coverage_surface_payload)
+    third = json.loads(json.dumps(surf["cells"][1]))
+    third.update({"cell_id": "89283082807ffff", "h3_index": "89283082807ffff"})
+    surf["cells"].append(third)
+    states = [cell["state"] for cell in surf["cells"]]
+    for name in surf["state_breakdown"]:
+        surf["state_breakdown"][name] = states.count(name)
+    for affected, status in ((1, 200), (2, 200), (3, 422)):
+        for cell in surf["cells"][1:]:
+            cell["reasons"] = [
+                {**_reason("quarantined_partition", "blocking"), "affected_cell_count": affected}
+            ]
+        assert _read_ready(surf).status_code == status, affected
+
+
+_SLA_PROOFS = {
+    "max_age_seconds": ("freshness", {"max_age_seconds": 7200}),
+    "oldest": ("freshness", {"oldest_knowledge_as_of": "2026-08-13T22:00:00Z"}),
+    "newest": ("freshness", {"newest_knowledge_as_of": "2026-08-13T22:00:00Z"}),
+    "surface": ("surface", {"knowledge_as_of": "2026-08-13T22:00:00Z"}),
+}
+
+
+@pytest.mark.parametrize("unlisted", [0, 1])
+@pytest.mark.parametrize("proof", [*_SLA_PROOFS, "max_age_and_oldest"])
+def test_round20_no_freshness_label_hides_evidence_proven_past_its_sla(
+    sample_coverage_surface_payload: dict[str, Any], proof: str, unlisted: int
+) -> None:
+    def read(state: str, *, cell_state: str = "fresh", expired: bool = True) -> Any:
+        surf = _scoped_surface(sample_coverage_surface_payload)
+        surf["state_breakdown"]["complete"] += unlisted
+        surf["freshness"]["state"] = state
+        surf["cells"][0]["freshness_state"] = cell_state
+        if expired:
+            names = ("max_age_seconds", "oldest") if proof == "max_age_and_oldest" else (proof,)
+            for name in names:
+                section, fields = _SLA_PROOFS[name]
+                (surf if section == "surface" else surf["freshness"]).update(fields)
+        return _read_ready(surf)
+
+    for state in ("fresh", "not_applicable"):
+        assert "freshness.state:exceeds_sla" in _coverage_violations(read(state)), state
+        assert read(state, expired=False).status_code == 200
+        # Nor can the label on the cell itself.
+        assert read(state, cell_state="not_applicable").status_code == 422, state
+    # Only evidence that some cell left out of the list may account for is usable.
+    all_expired = proof in ("newest", "surface")
+    usable = 200 if unlisted and not all_expired else 422
+    assert read("stale").status_code == usable
+    assert read("unknown").status_code == 422
+
+
+def test_round20_surface_cannot_count_expired_cells_and_call_itself_current(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    for state, status in (("fresh", 422), ("not_applicable", 422), ("stale", 200)):
+        surf = _scoped_surface(sample_coverage_surface_payload)
+        surf["state_breakdown"]["complete"] = 2
+        surf["freshness"].update({"state": state, "stale_cell_count": 1})
+        resp = _read_ready(surf)
+        assert resp.status_code == status, state
+        if status == 422:
+            assert _coverage_violations(resp) == ["freshness.state:contradicts_stale_cells"]
+
+
+_FALL_BACK = ("2025-11-02T05:15:00Z", "2025-11-02T06:30:00Z")
+
+
+@pytest.mark.parametrize("dated", [True, False])
+@pytest.mark.parametrize("timezone", ["UTC", "America/New_York", "Asia/Taipei"])
+@pytest.mark.parametrize(
+    "gap,usable",
+    [
+        (("2025-11-02T05:40:00Z", "2025-11-02T05:50:00Z"), False),  # inside, before the change
+        (("2025-11-02T06:05:00Z", "2025-11-02T06:10:00Z"), False),  # inside, the repeated hour
+        (("2025-11-02T05:00:00Z", "2025-11-02T05:16:00Z"), False),  # across the start
+        (("2025-11-02T06:29:00Z", "2025-11-02T07:00:00Z"), False),  # across the end
+        (("2025-11-02T05:15:00Z", "2025-11-02T05:15:00Z"), False),  # an instant at the start
+        (("2025-11-02T05:00:00Z", "2025-11-02T05:15:00Z"), True),  # ends where it starts
+        (("2025-11-02T06:30:00Z", "2025-11-02T06:45:00Z"), True),  # starts where it ends
+        # These read like 01:20-01:25 and 01:16-01:29 on the local clock, an hour off.
+        (("2025-11-02T06:40:00Z", "2025-11-02T06:50:00Z"), True),
+        (("2025-11-02T04:20:00Z", "2025-11-02T04:25:00Z"), True),
+    ],
+)
+def test_round20_windows_overlap_by_instant_not_by_the_local_clock(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    gap: tuple[str, str],
+    usable: bool,
+    timezone: str,
+    dated: bool,
+) -> None:
+    day = {"business_date": "2025-11-02"} if dated else {}
+    surf = _scoped_surface(sample_coverage_surface_payload, **_window(*_FALL_BACK))
+    surf["cells"][0].pop("business_date")
+    surf["cells"][0].update(day)
+    surf.update({"temporal_grain": "window", "store_timezone": timezone})
+    surf["blockers"] = [
+        _invalidating_gap(
+            sample_data_gap_payload,
+            "quarantined_partition",
+            "quarantined",
+            entity_type="store",
+            entity_id="store-101",
+            **_window(*gap),
+            **day,
+        )
+    ]
+    resp = _read_ready(surf)
+    if usable:
+        assert resp.status_code == 200, resp.text
+    else:
+        assert _coverage_violations(resp) == ["cells.readiness:contradicts_declared_gap"]
+
+
+@pytest.mark.parametrize("change", ["2025-11-02", "2025-03-09"])
+def test_round20_business_dates_stay_store_local_across_a_clock_change(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    change: str,
+) -> None:
+    """The store's own midnight bounds its day, 23, 24 or 25 hours later."""
+    first, last = {
+        "2025-11-02": ("2025-11-02T04:00:00Z", "2025-11-03T05:00:00Z"),
+        "2025-03-09": ("2025-03-09T05:00:00Z", "2025-03-10T04:00:00Z"),
+    }[change]
+
+    def at(stamp: str, minutes: int) -> str:
+        moved = datetime.fromisoformat(stamp) + timedelta(minutes=minutes)
+        return moved.isoformat().replace("+00:00", "Z")
+
+    def read(start: str, end: str) -> Any:
+        surf = _scoped_surface(sample_coverage_surface_payload, business_date=change)
+        surf["store_timezone"] = "America/New_York"
+        surf["blockers"] = [
+            _invalidating_gap(
+                sample_data_gap_payload,
+                "quarantined_partition",
+                "quarantined",
+                entity_type="store",
+                entity_id="store-101",
+                **_window(start, end),
+            )
+        ]
+        return _read_ready(surf)
+
+    for start, end in ((first, at(first, 30)), (at(last, -30), last)):
+        assert read(start, end).status_code == 422
+    for start, end in ((at(first, -30), first), (last, at(last, 30))):
+        resp = read(start, end)
+        assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+@pytest.mark.parametrize("transport_type", [_ParamsIgnoringTransport, InMemoryDataPlatformTransport])
+def test_round20_cells_of_another_period_are_never_served(
+    sample_market_cell_payload: dict[str, Any], transport_type: Any, by_id: bool
+) -> None:
+    doc = json.loads(json.dumps(sample_market_cell_payload))
+    doc["cells"][0]["mobility"]["is_calibrated"] = False
+    _assert_cells_schema_valid(doc)
+    ids = {"cell_ids": "8928308280fffff"} if by_id else {}
+
+    def read(**period: str) -> Any:
+        return _read_cells("cells", doc, transport=transport_type(), **ids, **period)
+
+    for period in (
+        {"period_key": "2026-07"},
+        {"period_grain": "DAILY"},
+        {"period_grain": "QUARTERLY", "period_key": "2026-Q3"},
+    ):
+        resp = read(**period)
+        assert (resp.status_code, resp.json()["items"]) == (200, []), period
+    ok = read()
+    assert ok.status_code == 200, ok.text
+    assert [(c["period_key"], c["rent"]["mean_rent_per_ping"]) for c in ok.json()["items"]] == [
+        ("2026-08", 2800.0)
+    ]
