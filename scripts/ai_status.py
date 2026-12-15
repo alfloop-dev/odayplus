@@ -6371,6 +6371,9 @@ def mark_handoffs_done_for_actor(state: dict[str, Any], task_id: str, actor: str
 # either, so it is not `pending` and the watcher wakes nobody for it.
 HANDOFF_SUPERSEDED = "superseded"
 FORMER_REVIEW_HANDOFF_SOURCE = "former_review_submission"
+OWNER_TRANSFER_HANDOFF_SOURCE = "owner_transfer"
+# What the scheduler logs after moving a task to another owner.
+OWNER_TRANSFER_LOG_TYPES = frozenset({"task_reassigned", "task_owner_reassigned", "review_churn_reassigned"})
 
 MERGE_GROUP_FAILURE_HANDOFF_REASON = "merge_group_failure"
 MERGE_GROUP_QUEUE_REF_PATTERN = re.compile(
@@ -7933,6 +7936,41 @@ def _matching_review_submission_events(
     ]
 
 
+def _recorded_as_owner_transfer(
+    task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]]
+) -> bool:
+    """Did the scheduler record sending `handoff` to hand its addressee the owner role?
+
+    `persist_task_reassignment` writes one message into the handoff and into
+    `assignment_note`, in the write that records the takeover authorization;
+    its callers then log that message with the owners it moved the task
+    between. Either record names the role. Holding the owner seat before or
+    after does not: the same addressee may have been sent the work to review.
+    """
+    message = handoff.get("message")
+    sender = canonical_agent_name(handoff.get("from"))
+    target = canonical_agent_name(handoff.get("to"))
+    if not (message and sender and target) or handoff.get("reason"):
+        return False
+    authorization = task.get("handoff_authorization")
+    if (
+        isinstance(authorization, dict)
+        and task.get("assignment_note") == message
+        and canonical_agent_name(authorization.get("authorized_successor")) == target
+        and canonical_agent_name(authorization.get("transferred_from")) == sender
+    ):
+        return True
+    return any(
+        isinstance(entry, dict)
+        and entry.get("type") in OWNER_TRANSFER_LOG_TYPES
+        and entry.get("task_id") == task.get("id")
+        and entry.get("message") == message
+        and canonical_agent_name(entry.get("to_owner")) == target
+        and canonical_agent_name(entry.get("from_owner")) == sender
+        for entry in logs
+    )
+
+
 def former_review_handoff_gap(
     task: dict[str, Any],
     handoff: dict[str, Any],
@@ -8020,25 +8058,26 @@ def retire_superseded_assignment_handoffs(
     and a lease or recovery either of them carries protects the handoff.
 
     `persist_task_reassignment` closes the replaced actor's handoffs in the same
-    write that moves a task; this is that rule for `assign`. A pending handoff is
-    closed only when its addressee provably lost the role it was sent for: this
-    assignment replaced them, an earlier one did and recorded it on the handoff,
-    or an older `assign` left it behind: they are the successor of a recorded
-    transfer and hold neither role now, or `submit_review` recorded sending it
-    to them as reviewer of the submission the task still carries. A handoff
-    matching a `review_submission` event retains its original `"reviewer"`
-    provenance even if its addressee later takes and leaves the `"owner"` seat.
-    Any other addressee stays pending; one who holds neither role is reported
-    as `unproven_handoffs` with the reason.
+    write that moves a task; this is that rule for `assign`. Which role a handoff
+    was sent for is read from what recorded sending it, never from a seat its
+    addressee held before, holds now or is leaving: the `review_submission` event
+    of the submission the task still carries, the scheduler's owner transfer, or
+    the merge_group failure the handoff itself names. It is closed only when its
+    addressee no longer holds that role, and a submitted one only when
+    `former_review_handoff_gap` finds nothing that contradicts the candidate the
+    current reviewer takes over. Without that evidence, because the log rotated
+    it out or because it names another candidate, the handoff stays as it is
+    and is reported as `unproven_handoffs` with the reason.
 
     The replaced handoffs of a live holder, and those a merge_group recovery is
     judged by, are kept as `superseded` instead of closed: the record and its
     authorization stay, but from this write on it wakes nobody, neither during
     the hold nor between its end and the next `assign`. They carry
-    `superseded_by_assignment` because nothing else on the board still says
-    which role was replaced: the actors already changed and a transfer may have
-    no authorization record. Regaining that role makes the handoff pending again
-    and drops the record.
+    `superseded_by_assignment` with the role and the evidence that named it, so
+    the role need not be proven again when the hold ends; the candidate still
+    has to be. A record an older `assign` wrote without that source is judged
+    like any other. Regaining the role makes the handoff pending again and drops
+    the record.
 
     Records are closed in place and the takeover authorization moves to history
     once its own handoff is settled; nothing is issued to the new actors.
@@ -8056,11 +8095,12 @@ def retire_superseded_assignment_handoffs(
         for record in (previous, task)
     )
 
-    replaced: dict[str, str] = {}
-    if previous_reviewer and previous_reviewer != reviewer:
-        replaced[previous_reviewer] = "reviewer"
-    if previous_owner and previous_owner != owner:
-        replaced[previous_owner] = "owner"
+    # Who lost a seat decides which handoffs are worth a report, not their role.
+    replaced = {
+        actor_name
+        for actor_name, current in ((previous_owner, owner), (previous_reviewer, reviewer))
+        if actor_name and actor_name != current
+    }
 
     authorization = task.get("handoff_authorization")
     successor = transferred_from = ""
@@ -8072,16 +8112,22 @@ def retire_superseded_assignment_handoffs(
     transfer_unsettled = False
     logs: list[dict[str, Any]] | None = None
 
-    def matching_review_submissions(handoff: dict[str, Any]) -> list[dict[str, Any]]:
-        nonlocal logs
-        if logs is None:
-            logs = load_logs()
-        return _matching_review_submission_events(task_id, handoff, logs)
+    def recorded_source(handoff: dict[str, Any], target: str, recorded: dict[str, Any]) -> tuple[str, str]:
+        """The role `handoff` was sent for and the record that says so, or two empty strings."""
+        if _matching_review_submission_events(task_id, handoff, logs):
+            return "reviewer", FORMER_REVIEW_HANDOFF_SOURCE
+        if handoff.get("reason") == MERGE_GROUP_FAILURE_HANDOFF_REASON and (
+            target == previous_reviewer or recorded.get("role") == "reviewer"
+        ):
+            # Its producer addresses the reviewer, and the owner only without one.
+            return "reviewer", MERGE_GROUP_FAILURE_HANDOFF_REASON
+        if (
+            recorded.get("role") == "owner" and recorded.get("source") == OWNER_TRANSFER_HANDOFF_SOURCE
+        ) or _recorded_as_owner_transfer(task, handoff, logs):
+            return "owner", OWNER_TRANSFER_HANDOFF_SOURCE
+        return "", ""
 
     def former_review_gap(handoff: dict[str, Any]) -> str | None:
-        nonlocal logs
-        if logs is None:
-            logs = load_logs()
         gap = former_review_handoff_gap(task, handoff, state["handoffs"], logs)
         if gap is None:
             gap = former_review_handoff_gap(
@@ -8096,104 +8142,61 @@ def retire_superseded_assignment_handoffs(
     for handoff in state.get("handoffs", []):
         if handoff.get("task_id") != task_id or handoff.get("status") == "done":
             continue
+        if logs is None:
+            logs = load_logs()
         target = canonical_agent_name(handoff.get("to"))
-        from_review_submission = bool(matching_review_submissions(handoff))
-        is_transfer = not from_review_submission and bool(
-            target
+        recorded = handoff.get("superseded_by_assignment")
+        if not isinstance(recorded, dict) or recorded.get("role") not in holders:
+            recorded = {}
+        role, source = recorded_source(handoff, target, recorded)
+        # The authorization stays while a handoff it may belong to does.
+        may_be_transfer = bool(
+            role != "reviewer"
+            and target
             and target == successor
             and canonical_agent_name(handoff.get("from")) == transferred_from
         )
-        recorded = handoff.get("superseded_by_assignment")
-        role = recorded.get("role") if isinstance(recorded, dict) else None
-        recorded_source = recorded.get("source") if isinstance(recorded, dict) else None
-        already_recorded = role in holders
-        is_former_review = False
-        if already_recorded:
-            if holders[role] == target:
+        if holders.get(role or recorded.get("role")) == target:
+            if recorded:
                 handoff.pop("superseded_by_assignment")
                 handoff["status"] = "pending"
-                role = None
-            elif role == "reviewer" and recorded_source == FORMER_REVIEW_HANDOFF_SOURCE:
-                is_former_review = True
-        elif from_review_submission:
-            if target != reviewer:
-                if replaced.get(target) == "reviewer":
-                    role = "reviewer"
-                else:
-                    gap = former_review_gap(handoff)
-                    if gap is None:
-                        role = "reviewer"
-                        is_former_review = True
-                    else:
-                        audit.setdefault("unproven_handoffs", []).append(
-                            {
-                                "from": handoff.get("from"),
-                                "to": handoff.get("to"),
-                                "created_at": handoff.get("created_at"),
-                                "reason": gap,
-                            }
-                        )
-        else:
-            role = replaced.get(target)
-            if role is None and is_transfer and target not in holders.values():
-                role = "owner"
-            if role is None and target != reviewer:
-                gap = former_review_gap(handoff)
-                if gap is None:
-                    role = "reviewer"
-                    is_former_review = True
-                elif target != owner:
-                    audit.setdefault("unproven_handoffs", []).append(
-                        {
-                            "from": handoff.get("from"),
-                            "to": handoff.get("to"),
-                            "created_at": handoff.get("created_at"),
-                            "reason": gap,
-                        }
-                    )
-        if not already_recorded and role is not None:
-            superseded_meta: dict[str, Any] = {
-                "role": role,
-                "replaced_by": holders[role],
-                "by": actor,
-            }
-            if is_former_review:
-                superseded_meta["source"] = FORMER_REVIEW_HANDOFF_SOURCE
-            handoff["superseded_by_assignment"] = superseded_meta
-        if role is None:
-            transfer_unsettled = transfer_unsettled or is_transfer
+            transfer_unsettled = transfer_unsettled or may_be_transfer
             continue
+        if not role and not recorded and target in holders.values() and target not in replaced:
+            transfer_unsettled = transfer_unsettled or may_be_transfer
+            continue
+        held = recovery_held or any(live_handoff_holder(rec, target) for rec in (previous, task))
         record = {
             "from": handoff.get("from"),
             "to": handoff.get("to"),
             "created_at": handoff.get("created_at"),
-            "role": role,
         }
-        if recovery_held or any(live_handoff_holder(rec, target) for rec in (previous, task)):
-            handoff["status"] = HANDOFF_SUPERSEDED
-            transfer_unsettled = transfer_unsettled or is_transfer
-            audit.setdefault("protected_handoffs", []).append(record)
-            continue
-        if is_former_review and already_recorded:
+        gap = None
+        if source in {"", FORMER_REVIEW_HANDOFF_SOURCE} and not (recorded and held):
             gap = former_review_gap(handoff)
-            if gap is not None:
-                handoff["status"] = HANDOFF_SUPERSEDED
-                audit.setdefault("unproven_handoffs", []).append(
-                    {
-                        "from": handoff.get("from"),
-                        "to": handoff.get("to"),
-                        "created_at": handoff.get("created_at"),
-                        "status": HANDOFF_SUPERSEDED,
-                        "reason": gap,
-                    }
-                )
-                continue
+            if gap is not None and not source and not handoff.get("reason"):
+                gap = f"no recorded owner transfer sent it, and {gap}"
+        if gap is not None:
+            transfer_unsettled = transfer_unsettled or may_be_transfer
+            if str(task.get("status") or "").strip().lower() == "review_approved":
+                continue  # `normalize_handoffs` settles all but the owner's in this same write.
+            if recorded:
+                record["status"] = HANDOFF_SUPERSEDED
+            audit.setdefault("unproven_handoffs", []).append({**record, "reason": gap})
+            continue
+        if not (recorded and held):
             handoff["superseded_by_assignment"] = {
                 "role": role,
                 "replaced_by": holders[role],
                 "by": actor,
-                "source": FORMER_REVIEW_HANDOFF_SOURCE,
+                "source": source,
             }
+        record["role"] = role or recorded["role"]
+        if held:
+            handoff["status"] = HANDOFF_SUPERSEDED
+            transfer_unsettled = transfer_unsettled or may_be_transfer
+            audit.setdefault("protected_handoffs", []).append(record)
+            continue
         handoff["status"] = "done"
         handoff["resolved_at"] = timestamp
         audit.setdefault("superseded_handoffs", []).append(record)
