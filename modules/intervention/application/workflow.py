@@ -187,7 +187,8 @@ def _locked_outcome_evaluation(method):
     def locked(self, intervention_id, **kwargs):
         initial = self._require(intervention_id)
         if "campaign_budget_binding" not in initial.action_spec:
-            return method(self, intervention_id, **kwargs)
+            with self.priceops_source_context(intervention_id):
+                return method(self, intervention_id, **kwargs)
         authority = self.campaign_budget_authority
         if authority is None:
             raise InterventionError("canonical campaign authority required for bound case")
@@ -238,6 +239,42 @@ class InterventionWorkflow:
             yield
         finally:
             self._verified_command_context.reset(token)
+
+    @contextmanager
+    def priceops_source_context(self, intervention_id: str):
+        """Hold the original source before taking native row locks.
+
+        Routers enter this before command_target(lock=True); collectors and
+        evaluators use it too, including the observation worker. The initial
+        native read selects a lock only; the binding is reread under that lock.
+        """
+        initial = self._require(intervention_id)
+        binding = self._action_binding(initial)
+        if (initial.kind is not InterventionKind.PRICE_CHANGE
+                or not binding.get("handoff_id")):
+            yield
+            return
+        engine = getattr(getattr(self.repository, "_store", None), "engine", None)
+        if engine is None:
+            yield  # Explicit in-memory domain fixtures are not SQL authority.
+            return
+        from shared.infrastructure.persistence.repositories import DurablePriceOpsRepository
+
+        source = self.priceops_repository
+        if not isinstance(source, DurablePriceOpsRepository):
+            raise InterventionError("priceops canonical source owner required")
+        if source._store.engine is not engine:
+            raise InterventionError("priceops same-engine source owner required")
+        plan_id = binding.get("action_ref")
+        if not isinstance(plan_id, str) or not plan_id:
+            raise InterventionError("priceops outcome source binding changed")
+        with source.source_transaction(plan_id):
+            current = self._require(intervention_id, for_update=True)
+            if (current.intervention_id != initial.intervention_id
+                    or current.store_id != initial.store_id or current.kind != initial.kind
+                    or self._action_binding(current) != binding):
+                raise InterventionError("priceops outcome source binding changed")
+            yield
 
     @contextmanager
     def verified_lifecycle_transition(self, transition: _VerifiedLifecycleTransition):
@@ -1367,7 +1404,7 @@ class InterventionWorkflow:
         With no supplied evaluation, recheck the collected source projection.
         Unbound in-memory domain fixtures retain their explicit-input contract;
         durable handoffs must resolve the original same-engine business records.
-        These reads do not yet fence concurrent source writers.
+        Callers hold priceops_source_context through native, label and audit saves.
         """
         binding = self._action_binding(intervention)
         native_engine = getattr(getattr(self.repository, "_store", None), "engine", None)
@@ -1475,6 +1512,7 @@ class InterventionWorkflow:
             raise InterventionError("priceops observed store actuals invalid")
         return actuals
 
+    @_locked_outcome_evaluation
     def collect_priceops_outcome(
         self,
         intervention_id: str,

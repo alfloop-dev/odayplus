@@ -4958,6 +4958,58 @@ def test_priceops_immature_retry_rechecks_original_source_digest(priceops_native
     assert mature.label.outcome_window_end == source.outcome_window[1]
 
 
+@pytest.mark.parametrize("priceops_native_handoff", [1], indirect=True)
+def test_priceops_source_replacement_waits_through_native_evaluation(priceops_native_handoff, monkeypatch):
+    """Independent SQL writer cannot replace an already-verified source mid-write."""
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from threading import Event
+
+    from shared.infrastructure.persistence.repositories import DurablePriceOpsRepository
+    from tests.integration.test_priceops_activation_feature_flag import PLAN
+
+    c = priceops_native_handoff
+    [iid] = _priceops_activate_and_observe(c)
+    response = c.client.post(PLAN + "/evaluate", json=_priceops_observed_evaluation())
+    assert response.status_code == 200, response.text
+    source = c.repository.get_evaluation("durable-plan")
+    reader = SqliteEngine(c.path)
+    writer = DurablePriceOpsRepository(SqliteDocumentStore(reader))
+    checked, release, attempted, saved = Event(), Event(), Event(), Event()
+    original = c.workflow._require_priceops_source
+
+    def pause_after_verification(*args, **kwargs):
+        original(*args, **kwargs)
+        checked.set()
+        assert release.wait(10), "consumer release timed out"
+
+    def replace_source():
+        attempted.set()
+        writer.save_evaluation(replace(source, generated_at=source.generated_at + timedelta(seconds=1)))
+        saved.set()
+
+    monkeypatch.setattr(c.workflow, "_require_priceops_source", pause_after_verification)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            consumer = pool.submit(c.workflow.evaluate_effect, iid, actor="observation-worker",
+                now=EXEC_TIME + timedelta(days=35), tenant_id=c.tenant)
+            try:
+                assert checked.wait(10), "source verification was not reached"
+                replacement = pool.submit(replace_source)
+                assert attempted.wait(10)
+                assert not saved.wait(0.25), "source changed before native label/audit committed"
+            finally:
+                release.set()
+            result = consumer.result(timeout=10)
+            replacement.result(timeout=10)
+        assert result.intervention.status is InterventionStatus.COMPLETED
+        assert saved.is_set()
+        assert c.labels.get(iid).audit_event_id
+        assert c.audit.verify_chain().ok
+    finally:
+        reader.close()
+
+
 def test_priceops_sweep_reads_persisted_store_actuals_without_revenue_override(priceops_native_handoff):
     from dataclasses import replace
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -435,7 +435,7 @@ else:
         @contextmanager
         def command_transaction(engine: Any, queue: Any, request: Request):
             """Recheck locked ownership and atomically persist every command effect."""
-            with engine.transaction():
+            with engine.transaction(), ExitStack() as stack:
                 postgres = getattr(engine, "dialect", "") == "postgresql"
                 if not postgres and not engine._conn.in_transaction:
                     engine.execute("BEGIN IMMEDIATE")
@@ -444,10 +444,8 @@ else:
                 plan_ids = {p.plan_id for p in proposals if p.plan_id}
                 if plan_id:
                     plan_ids.add(plan_id)
-                if postgres:
-                    for identity in sorted(plan_ids):
-                        engine.query_one("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
-                                         ("priceops-plan:" + identity,))
+                for identity in sorted(plan_ids):
+                    stack.enter_context(price_repository.source_transaction(identity))
                 plan = service.repository.get_plan(plan_id) if plan_id else None
                 items = [item for proposal in proposals for item in proposal.items]
                 if plan is not None:

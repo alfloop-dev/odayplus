@@ -140,8 +140,14 @@ class AdLiftCampaignBudgetAuthority:
         token = self._context.set((principal, correlation_id))
         try:
             self._lock(tenant, campaign_id)
-            self._configuration(principal, campaign_id, action)
-            yield
+            if (not isinstance(self.reports, DurableAdLiftRepository)
+                    or self.reports._store.engine is not self._engine()):
+                raise CampaignUnavailable("CAMPAIGN_OUTCOME_SAME_SQL_OWNER_REQUIRED")
+            # Native commands and outcome writeback share campaign -> report
+            # -> store/native ordering, never acquire a report after native rows.
+            with self.reports.source_transaction(campaign_id):
+                self._configuration(principal, campaign_id, action)
+                yield
         finally:
             self._context.reset(token)
 

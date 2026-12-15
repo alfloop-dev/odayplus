@@ -358,6 +358,9 @@ else:
                     stack.enter_context(budget_owner.native_command_context(principal=trusted,
                         scope=scope, payload=payload, correlation_id=request.state.correlation_id,
                         native_repository=repo, actual_queue=queue))
+                if scope != "interventions:create":
+                    intervention_id = scope.removeprefix("interventions:").rsplit(":", 1)[0]
+                    stack.enter_context(active_workflow.priceops_source_context(intervention_id))
                 # Resolve and authorize the locked canonical store before any
                 # command reservation or replay; its tenant must match this
                 # Principal, including when a WORM outbox is bound above.
