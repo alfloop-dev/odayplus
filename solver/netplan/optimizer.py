@@ -84,10 +84,15 @@ class NetworkPlanCandidate:
     # as "verified against nothing" rather than as a missing declaration.
     modelled_constraint_classes: tuple[ConstraintClass, ...]
     unmodelled_constraint_classes: tuple[ConstraintClass, ...]
+    # Legacy durable single-period candidates predate this field. Their bare
+    # entity keys remain valid; old multi-period candidates fail the independent
+    # context comparison below and must be re-solved, never inferred from a
+    # possibly truncated selection.
+    is_multiperiod: bool = False
 
     @property
     def action_signature(self) -> tuple[tuple[str, str], ...]:
-        return _action_signature_for_actions(self.actions)
+        return _action_signature_for_actions(self.actions, is_multiperiod=self.is_multiperiod)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -692,15 +697,15 @@ def _lease_source_site_id(option: ActionOption) -> str | None:
 
 def _action_slot_key_pairs(
     actions: Sequence[ActionOption],
+    *,
+    is_multiperiod: bool,
 ) -> tuple[tuple[str, NetworkAction], ...]:
-    """Build unique slot keys ``entity_id`` or ``entity_id@period_key`` for selected actions."""
-    non_empty_periods = {
-        _normalized_period_key(action.period_key)
-        for action in actions
-        if _normalized_period_key(action.period_key)
-    }
-    has_duplicate_entities = len({action.entity_id for action in actions}) != len(actions)
-    use_period_key = len(non_empty_periods) > 1 or has_duplicate_entities
+    """Build slot keys using the FULL problem's period domain, never the selected subset.
+
+    An early EXIT still belongs to a multi-period problem even though no later
+    actions are selected. Single-period problems retain the bare entity contract.
+    """
+    use_period_key = is_multiperiod
     pairs: list[tuple[str, NetworkAction]] = []
     seen_keys: set[str] = set()
     for action in actions:
@@ -718,9 +723,13 @@ def _action_slot_key_pairs(
 
 def _action_signature_for_actions(
     actions: Sequence[ActionOption],
+    *,
+    is_multiperiod: bool,
 ) -> tuple[tuple[str, str], ...]:
     return tuple(
-        sorted((key, action.value) for key, action in _action_slot_key_pairs(actions))
+        sorted((key, action.value) for key, action in _action_slot_key_pairs(
+            actions, is_multiperiod=is_multiperiod
+        ))
     )
 
 
@@ -1159,6 +1168,8 @@ def _candidate_from_selected(
     selected: Sequence[ActionOption],
     constraints: NetPlanConstraints,
     risk_penalty: float,
+    *,
+    options_by_entity: Mapping[str, Sequence[ActionOption]],
 ) -> NetworkPlanCandidate:
     expected_gm = float(_decimal_sum([option.expected_gross_margin for option in selected]))
     budget = float(_decimal_sum([_effective_budget_cost(option, constraints) for option in selected]))
@@ -1187,6 +1198,7 @@ def _candidate_from_selected(
         ),
         modelled_constraint_classes=constraints.modelled_classes(),
         unmodelled_constraint_classes=constraints.unmodelled_classes(),
+        is_multiperiod=_is_multiperiod_domain(options_by_entity),
     )
 
 
@@ -1290,7 +1302,9 @@ def _solve_scip_reference_mip(
         if status == "feasible":
             saw_feasible_only = True
         assert selected is not None
-        candidate = _candidate_from_selected(selected, constraints, risk_penalty)
+        candidate = _candidate_from_selected(
+            selected, constraints, risk_penalty, options_by_entity=options_by_entity
+        )
         if best_candidate is None or _candidate_rank_key(
             candidate, risk_penalty=risk_penalty
         ) < _candidate_rank_key(best_candidate, risk_penalty=risk_penalty):
@@ -1955,10 +1969,8 @@ def build_feasible_candidates(
         trajectories_by_entity.append(trajs)
     for chosen_trajs in product(*trajectories_by_entity):
         selected = tuple(option for traj in chosen_trajs for option in traj)
-        candidate = _candidate(
-            selected,
-            constraints=constraints,
-            risk_penalty=risk_penalty,
+        candidate = _candidate_from_selected(
+            selected, constraints, risk_penalty, options_by_entity=options_by_entity,
         )
         if _is_feasible(candidate, constraints, options_by_entity=options_by_entity):
             candidates.append(candidate)
@@ -2514,7 +2526,6 @@ def diagnose_infeasible(
             lambda option: float(option.labour_headcount or 0.0),
         ),
     ):
-        diagnosed_single_periods: list[str] = []
         for period_key, period_cap in sorted(cap_map.items()):
             period_min = _sum_period_min_floor(
                 eval_options_by_entity,
@@ -2533,7 +2544,6 @@ def diagnose_infeasible(
                 period_min = max(period_min, req_period_min)
             period_cap_dec = _decimal_value(period_cap)
             if period_min > period_cap_dec:
-                diagnosed_single_periods.append(period_key)
                 diagnostics.append(
                     InfeasibilityDiagnosis(
                         violated_constraint=f"{label}.{period_key}",
@@ -2549,81 +2559,29 @@ def diagnose_infeasible(
                         ),
                     )
                 )
-        if len(cap_map) > 1 and not diagnosed_single_periods:
-            has_missing_attr = attr_name is not None and any(
-                getattr(opt, attr_name) is None
-                for opts in eval_options_by_entity.values()
-                for opt in opts
-                if _normalized_period_key(opt.period_key) in cap_map
+
+    if floors.joint_resource_conflicts:
+        conflicts = ", ".join(floors.joint_resource_conflicts)
+        policy_parts = [
+            f"min_action_counts.{action.value}={minimum}"
+            for action, minimum in sorted(constraints.min_action_counts.items(), key=lambda item: item[0].value)
+        ] + [
+            f"max_action_counts.{action.value}={maximum}"
+            for action, maximum in sorted(constraints.max_action_counts.items(), key=lambda item: item[0].value)
+        ]
+        families = {label.split(".", 1)[0] for label in floors.joint_resource_conflicts}
+        diagnostics.append(
+            InfeasibilityDiagnosis(
+                violated_constraint=next(iter(families)) if len(families) == 1 else "joint_resource_caps",
+                affected_stores=tuple(sorted(options_by_entity)),
+                required_relaxation=f"relax resource caps ({conflicts}) or action requirements ({', '.join(policy_parts)})",
+                business_impact=(
+                    f"every complete trajectory satisfying {', '.join(policy_parts)} violates at least one of "
+                    f"{conflicts}; different trajectories may violate different caps, with no jointly feasible portfolio"
+                ),
+                suggested_action="inspect these resource/period conflicts together; this is not a minimal conflict core or a sufficient relaxation",
             )
-            req_excess = floors.min_period_cap_excess.get(label)
-            joint_excess: Decimal | None = None
-            conflict_periods: tuple[str, ...] = ()
-            from_action_policy = False
-            if req_excess is not None and req_excess > Decimal("0"):
-                joint_excess = req_excess
-                conflict_periods = (
-                    floors.min_period_cap_excess_periods.get(label)
-                    or tuple(sorted(cap_map, key=_period_sort_key))
-                )
-                from_action_policy = True
-            elif is_multiperiod and not has_missing_attr:
-                dp_capped_min = _sum_trajectory_bound(
-                    eval_options_by_entity,
-                    options_by_entity,
-                    metric=lambda opt, target_map=cap_map, fn=metric: (
-                        float(fn(opt)) if _normalized_period_key(opt.period_key) in target_map else 0.0
-                    ),
-                    take_max=False,
-                    constraints=constraints,
-                    is_multiperiod=is_multiperiod,
-                )
-                total_cap = sum((_decimal_value(cap) for cap in cap_map.values()), Decimal("0"))
-                if dp_capped_min > total_cap:
-                    joint_excess = dp_capped_min - total_cap
-                    conflict_periods = tuple(sorted(cap_map, key=_period_sort_key))
-            if joint_excess is not None and joint_excess > Decimal("0"):
-                policy_parts = [
-                    f"min_action_counts.{action.value}={minimum}"
-                    for action, minimum in sorted(
-                        constraints.min_action_counts.items(),
-                        key=lambda item: item[0].value,
-                    )
-                ] + [
-                    f"max_action_counts.{action.value}={maximum}"
-                    for action, maximum in sorted(
-                        constraints.max_action_counts.items(),
-                        key=lambda item: item[0].value,
-                    )
-                ]
-                policy_clause = (
-                    f" under {', '.join(policy_parts)}"
-                    if from_action_policy and policy_parts
-                    else ""
-                )
-                relax_policy_clause = (
-                    f" or relax {', '.join(policy_parts)}"
-                    if from_action_policy and policy_parts
-                    else ""
-                )
-                periods_str = ", ".join(conflict_periods)
-                diagnostics.append(
-                    InfeasibilityDiagnosis(
-                        violated_constraint=label,
-                        affected_stores=tuple(sorted(options_by_entity)),
-                        required_relaxation=(
-                            f"increase {label} across periods {periods_str} by at least "
-                            f"{round(float(joint_excess), 4)}{relax_policy_clause}"
-                        ),
-                        business_impact=(
-                            f"minimum feasible resource consumption across periods {periods_str} "
-                            f"exceeds {label}{policy_clause}"
-                        ),
-                        suggested_action=(
-                            f"raise {label} in at least one of {periods_str}{relax_policy_clause}"
-                        ),
-                    )
-                )
+        )
 
     for attribute, cap, label in (
         ("construction_days", constraints.max_construction_days, "max_construction_days"),
@@ -2970,19 +2928,6 @@ def diagnose_infeasible(
     ]
 
 
-def _candidate(
-    selected: tuple[ActionOption, ...],
-    *,
-    constraints: NetPlanConstraints,
-    risk_penalty: float,
-) -> NetworkPlanCandidate:
-    return _candidate_from_selected(
-        selected,
-        constraints,
-        risk_penalty,
-    )
-
-
 def _is_feasible(
     candidate: NetworkPlanCandidate,
     constraints: NetPlanConstraints,
@@ -3283,6 +3228,7 @@ def _candidate_fields_match(
 ) -> bool:
     return (
         actual.actions == expected.actions
+        and actual.is_multiperiod == expected.is_multiperiod
         and actual.objective_value == expected.objective_value
         and actual.expected_gross_margin == expected.expected_gross_margin
         and actual.budget_usage == expected.budget_usage
@@ -3383,6 +3329,7 @@ def _verify_feasible_invariants(
         sorted_selected,
         constraints,
         risk_penalty,
+        options_by_entity=options_by_entity,
     )
     if not _is_feasible(recomputed, constraints, options_by_entity=options_by_entity):
         violations.append("selected_actions_infeasible")
@@ -3443,6 +3390,7 @@ def _verify_alternatives_direct(
             ),
             constraints,
             risk_penalty,
+            options_by_entity=options_by_entity,
         )
         if not _is_feasible(
             recomputed_alternative, constraints, options_by_entity=options_by_entity
@@ -3530,6 +3478,7 @@ def _verify_solve_result(
             list(scip_selected),
             constraints,
             risk_penalty,
+            options_by_entity=options_by_entity,
         )
         if _has_state_continuity_violation(
             scip_selected, options_by_entity, constraints=constraints
@@ -3799,29 +3748,11 @@ def compare_solver_against_management_baseline(
         missing_matches = []
         extra_keys: list[str] = []
         requested_by_entity: defaultdict[str, dict[str, NetworkAction]] = defaultdict(dict)
-        use_period_key = not all(
-            raw_key in options_by_entity
-            and not (
-                RESERVED_PERIOD_KEY_DELIMITER in raw_key
-                and raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)[0] in options_by_entity
-                and any(
-                    _normalized_period_key(opt.period_key)
-                    == _normalized_period_key(raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)[1])
-                    for opt in options_by_entity[raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)[0]]
-                )
-            )
-            for raw_key in baseline.actions_by_entity
-        )
         for raw_key, target_action in sorted(baseline.actions_by_entity.items()):
-            if use_period_key and RESERVED_PERIOD_KEY_DELIMITER in raw_key:
-                entity_id, period_key = raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)
-            else:
-                entity_id = raw_key
-                entity_opts = options_by_entity.get(entity_id, ())
-                distinct_periods = {
-                    _normalized_period_key(opt.period_key) for opt in entity_opts
-                }
-                period_key = next(iter(distinct_periods)) if len(distinct_periods) == 1 else ""
+            if RESERVED_PERIOD_KEY_DELIMITER not in raw_key:
+                extra_keys.append(raw_key)
+                continue
+            entity_id, period_key = raw_key.rsplit(RESERVED_PERIOD_KEY_DELIMITER, 1)
             if entity_id not in options_by_entity:
                 extra_keys.append(raw_key)
                 continue
@@ -3897,7 +3828,7 @@ def compare_solver_against_management_baseline(
                 approval_receipt_hash=approval_receipt_hash,
             )
         baseline_candidate = _candidate_from_selected(
-            baseline_options, constraints, risk_penalty
+            baseline_options, constraints, risk_penalty, options_by_entity=options_by_entity,
         )
         is_feasible = _is_feasible(baseline_candidate, constraints, options_by_entity=options_by_entity)
     else:
@@ -3946,7 +3877,9 @@ def compare_solver_against_management_baseline(
                 approval_receipt_hash=approval_receipt_hash,
             )
 
-        baseline_candidate = _candidate_from_selected(baseline_options, constraints, risk_penalty)
+        baseline_candidate = _candidate_from_selected(
+            baseline_options, constraints, risk_penalty, options_by_entity=options_by_entity,
+        )
         is_feasible = _is_feasible(
             baseline_candidate, constraints, options_by_entity=options_by_entity
         )
@@ -3968,6 +3901,19 @@ def compare_solver_against_management_baseline(
                 period_cap,
             ):
                 violations.append(f"max_budget_by_period.{period_key}")
+        for attr, cap, period_caps in (
+            ("construction_days", constraints.max_construction_days, constraints.max_construction_days_by_period),
+            ("equipment_units", constraints.max_equipment_units, constraints.max_equipment_units_by_period),
+            ("labour_headcount", constraints.max_labour_headcount, constraints.max_labour_headcount_by_period),
+        ):
+            if cap is not None:
+                values = [getattr(opt, attr) for opt in baseline_options]
+                if any(value is None for value in values) or _decimal_exceeds_cap(values, cap):
+                    violations.append(f"max_{attr}")
+            for pk, period_cap in sorted(period_caps.items()):
+                values = [getattr(opt, attr) for opt in baseline_options if _normalized_period_key(opt.period_key) == pk]
+                if any(value is None for value in values) or _decimal_exceeds_cap(values, period_cap):
+                    violations.append(f"max_{attr}_by_period.{pk}")
         if (
             constraints.min_expected_gross_margin is not None
             and _decimal_below_floor(
@@ -4233,8 +4179,9 @@ class _RequiredActionPolicyFloors:
     min_period_budget: dict[str, Decimal] = field(default_factory=dict)
     min_resource: dict[str, Decimal] = field(default_factory=dict)
     min_period_resource: dict[tuple[str, str], Decimal] = field(default_factory=dict)
-    min_period_cap_excess: dict[str, Decimal] = field(default_factory=dict)
-    min_period_cap_excess_periods: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Union of actual violated resource caps across whole policy-compatible
+    # portfolios, only published if NONE meets all resource caps together.
+    joint_resource_conflicts: tuple[str, ...] = ()
     site_conflict_only: bool = False
     site_conflict_entities: tuple[str, ...] = ()
     lease_reuse_conflict_only: bool = False
@@ -4464,8 +4411,8 @@ def _required_action_policy_floors(
     min_period_budget: dict[str, Decimal] = {}
     min_resource: dict[str, Decimal] = {}
     min_period_resource: dict[tuple[str, str], Decimal] = {}
-    min_period_cap_excess: dict[str, Decimal] = {}
-    min_period_cap_excess_periods: dict[str, set[str]] = {}
+    joint_resource_conflicts: set[str] = set()
+    found_resource_feasible = False
     found_ignoring_conflicts = False
     conflict_entities: set[str] = set()
     lease_reuse_entities: set[str] = set()
@@ -4579,48 +4526,42 @@ def _required_action_policy_floors(
                     if key not in min_period_resource
                     else min(min_period_resource[key], pk_val)
                 )
+        # Evaluate every declared resource on THIS same complete portfolio.
+        # Independent minima can come from incompatible choices (e.g. Q4
+        # IMPROVE clears budget, Q1 IMPROVE clears labour). They prove no
+        # joint feasibility and cannot diagnose such a conflict.
+        portfolio_conflicts: set[str] = set()
+        missing_resource = False
+        if effective > _decimal_value(constraints.max_budget):
+            portfolio_conflicts.add("max_budget")
+        for attr, cap in global_res_caps:
+            if cap is None:
+                continue
+            if any(getattr(opt, attr) is None for opt in selected):
+                missing_resource = True
+            elif _decimal_exceeds_cap([getattr(opt, attr) for opt in selected], cap):
+                portfolio_conflicts.add(f"max_{attr}")
         for cap_label, attr_name, cap_map, metric in period_excess_specs:
-            if len(cap_map) <= 1:
-                continue
-            if attr_name is not None and any(
-                getattr(opt, attr_name) is None
-                for opt in selected
-                if _normalized_period_key(opt.period_key) in cap_map
-            ):
-                continue
-            total_excess = Decimal("0")
-            over_periods: set[str] = set()
             for pk, period_cap in cap_map.items():
-                pk_val = _decimal_sum(
-                    [
-                        metric(opt)
-                        for opt in selected
-                        if _normalized_period_key(opt.period_key) == pk
-                    ]
-                )
-                cap_dec = _decimal_value(period_cap)
-                if pk_val > cap_dec:
-                    total_excess += pk_val - cap_dec
-                    over_periods.add(pk)
-            if (
-                cap_label not in min_period_cap_excess
-                or total_excess < min_period_cap_excess[cap_label]
-            ):
-                min_period_cap_excess[cap_label] = total_excess
-                min_period_cap_excess_periods[cap_label] = set(over_periods)
-            elif total_excess == min_period_cap_excess[cap_label]:
-                min_period_cap_excess_periods[cap_label].update(over_periods)
+                pk_opts = [opt for opt in selected if _normalized_period_key(opt.period_key) == pk]
+                if attr_name is not None and any(getattr(opt, attr_name) is None for opt in pk_opts):
+                    missing_resource = True
+                elif _decimal_exceeds_cap([metric(opt) for opt in pk_opts], period_cap):
+                    portfolio_conflicts.add(f"{cap_label}.{pk}")
+        # Missing inputs are not evidence of resource infeasibility. The input
+        # boundary rejects them; do not manufacture a diagnosis here.
+        if missing_resource or not portfolio_conflicts:
+            found_resource_feasible = True
+        joint_resource_conflicts.update(portfolio_conflicts)
     return _RequiredActionPolicyFloors(
         min_effective_budget=best_effective,
         min_base_budget=best_base,
         min_period_budget=min_period_budget,
         min_resource=min_resource,
         min_period_resource=min_period_resource,
-        min_period_cap_excess=min_period_cap_excess,
-        min_period_cap_excess_periods={
-            label: tuple(sorted(periods, key=_period_sort_key))
-            for label, periods in min_period_cap_excess_periods.items()
-        },
+        joint_resource_conflicts=(
+            tuple(sorted(joint_resource_conflicts)) if not found_resource_feasible else ()
+        ),
         site_conflict_only=(
             found_ignoring_conflicts and best_effective is None and bool(conflict_entities)
         ),

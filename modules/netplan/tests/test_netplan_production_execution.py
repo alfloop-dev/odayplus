@@ -995,7 +995,7 @@ def test_single_period_nine_stores_four_options_solves_verifies_and_approves(
     # Suboptimal tampered result must still be rejected by independent SCIP proof.
     suboptimal_actions = tuple(options[f"STR-{i:02d}"][0] for i in range(9))
     suboptimal_candidate = optimizer._candidate_from_selected(
-        list(suboptimal_actions), constraints, 100_000.0
+        list(suboptimal_actions), constraints, 100_000.0, options_by_entity=options,
     )
     tampered = replace(
         executed,
@@ -3404,6 +3404,7 @@ def test_candidate_cannot_defer_after_open_and_requires_operating_store_lease(
         (forged_q4_open, forged_q1_defer),
         constraints_d,
         100_000.0,
+        options_by_entity=_scn_d.options_by_entity,
     )
     forged_result = replace(
         solve_d.result,
@@ -3662,6 +3663,7 @@ def test_relocation_blocks_double_occupancy_of_destination_store_and_preserves_s
         (forged_a_move, forged_a_keep_b, forged_b_keep),
         c_free,
         100_000.0,
+        options_by_entity=scn_1c.options_by_entity,
     )
     forged_primary_res = replace(
         solve_1c.result,
@@ -4222,6 +4224,7 @@ def test_terminated_store_lease_cannot_be_reused_across_entities_or_periods(
             (move_a_q4, exit_a_at_b_q1, b_q2),
             c_free,
             100_000.0,
+            options_by_entity=scn_free.options_by_entity,
         )
         forged_primary = replace(
             solve_free.result,
@@ -4529,6 +4532,34 @@ def _compare_raw_management_actions(scenario, result, actions):
     )
 
 
+@pytest.mark.parametrize("resource", ["labour_headcount", "construction_days", "equipment_units"])
+def test_management_baseline_reports_individual_period_resource_violation(monkeypatch, resource) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    service = NetPlanService(repository=InMemoryNetPlanRepository())
+    constraints = NetPlanConstraints(
+        max_budget=100, enforce_multiperiod_sequencing=True,
+        **{f"max_{resource}_by_period": {"2027Q1": 0}},
+    )
+    scenario = service.create_scenario(
+        tenant_id="sim-resource", scenario_name="baseline-resource",
+        planning_horizon="2026-10-01..2027-03-31", constraints=constraints,
+        existing_stores=[{
+            "store_id": "STR-A", "period_key": pk, "baseline_gross_margin": 100,
+            "keep_risk": 0, "improve_risk": 0, "improve_cost": 1,
+            resource: {"KEEP": 0, "IMPROVE": 1, "MOVE": 0, "EXIT": 0},
+            "source_snapshot_ids": [f"sim-{pk}"],
+        } for pk in ("2026Q4", "2027Q1")], correlation_id="sim-resource",
+    )
+    service.solve(scenario.scenario_id, alternative_limit=2)
+    mip = planning.solve_network_plan(options_by_entity=scenario.options_by_entity, constraints=constraints, alternative_limit=2)
+    comparison = _compare_raw_management_actions(scenario, mip, {
+        "STR-A@2026Q4": NetworkAction.KEEP, "STR-A@2027Q1": NetworkAction.IMPROVE,
+    })
+    assert comparison.baseline_feasible is False
+    assert comparison.baseline_constraint_violations == (f"max_{resource}_by_period.2027Q1",)
+    assert comparison.approval_verified is True
+
+
 def test_first_period_exit_raw_signature_replays_management_baseline(monkeypatch) -> None:
     monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
     service = NetPlanService(repository=InMemoryNetPlanRepository())
@@ -4548,7 +4579,10 @@ def test_first_period_exit_raw_signature_replays_management_baseline(monkeypatch
     mip = planning.solve_network_plan(options_by_entity=scenario.options_by_entity, constraints=scenario.constraints, alternative_limit=2)
     for result in (cp, mip):
         assert [(a.period_key, a.action) for a in result.selected_actions] == [("2026Q4", NetworkAction.EXIT)]
-        actions = dict(optimizer._action_slot_key_pairs(result.selected_actions))
+        actions = dict(optimizer._action_slot_key_pairs(
+            result.selected_actions, is_multiperiod=optimizer._is_multiperiod_domain(scenario.options_by_entity)
+        ))
+        assert actions == {"STR-A@2026Q4": NetworkAction.EXIT}
         comparison = _compare_raw_management_actions(scenario, mip, actions)
         assert comparison.baseline_feasible is True
         assert comparison.baseline_constraint_violations == ()
@@ -4672,9 +4706,13 @@ def test_multiperiod_period_key_delimiter_rejected_and_at_in_entity_id_preserved
         )
         == ()
     )
-    slot_keys = dict(optimizer._action_slot_key_pairs(solve.result.selected_actions))
+    slot_keys = dict(optimizer._action_slot_key_pairs(
+        solve.result.selected_actions, is_multiperiod=optimizer._is_multiperiod_domain(valid_scn.options_by_entity)
+    ))
     assert set(slot_keys) == {"A@P", "A@P@Q"}
-    assert optimizer._action_signature_for_actions(solve.result.selected_actions) == (
+    assert optimizer._action_signature_for_actions(
+        solve.result.selected_actions, is_multiperiod=optimizer._is_multiperiod_domain(valid_scn.options_by_entity)
+    ) == (
         ("A@P", "KEEP"),
         ("A@P@Q", "KEEP"),
     )
@@ -4762,6 +4800,8 @@ def test_multiperiod_period_key_delimiter_rejected_and_at_in_entity_id_preserved
     single_solve = service.solve(single_at.scenario_id, alternative_limit=2)
     assert single_solve.result.solver_status == "optimal"
     assert single_solve.result.expected_gross_margin == 100.0
-    assert optimizer._action_signature_for_actions(single_solve.result.selected_actions) == (
+    assert optimizer._action_signature_for_actions(
+        single_solve.result.selected_actions, is_multiperiod=optimizer._is_multiperiod_domain(single_at.options_by_entity)
+    ) == (
         ("A@P", "KEEP"),
     )

@@ -467,7 +467,9 @@ def _solve_cp_sat_alternatives(
     keeps the alternatives feasible and avoids calling the library solver to
     manufacture production evidence.
     """
-    excluded = {_selected_action_signature(primary.selected_actions)}
+    excluded = {_action_signature_for_actions(
+        primary.selected_actions, is_multiperiod=_is_multiperiod_domain(scenario.options_by_entity)
+    )}
     excluded_selections = {_selection_key_set(scenario.options_by_entity, primary.selected_actions)}
     alternatives: list[NetworkPlanCandidate] = []
     for _ in range(alternative_limit):
@@ -484,6 +486,7 @@ def _solve_cp_sat_alternatives(
             ),
             scenario.constraints,
             100_000.0,
+            options_by_entity=scenario.options_by_entity,
         )
         if candidate.action_signature in excluded:
             break
@@ -493,12 +496,6 @@ def _solve_cp_sat_alternatives(
             _selection_key_set(scenario.options_by_entity, candidate.actions)
         )
     return tuple(alternatives)
-
-
-def _selected_action_signature(
-    selected_actions: tuple[ActionOption, ...],
-) -> tuple[tuple[str, str], ...]:
-    return _action_signature_for_actions(selected_actions)
 
 
 def _solve_ortools_cp_sat(
@@ -548,7 +545,9 @@ def _solve_ortools_cp_sat(
         if status == cp_model.FEASIBLE:
             saw_feasible_only = True
         assert selected is not None
-        candidate = _candidate_from_selected(selected, scenario.constraints, 100_000.0)
+        candidate = _candidate_from_selected(
+            selected, scenario.constraints, 100_000.0, options_by_entity=scenario.options_by_entity,
+        )
         if best_candidate is None or _candidate_rank_key(
             candidate, risk_penalty=100_000.0
         ) < _candidate_rank_key(best_candidate, risk_penalty=100_000.0):
