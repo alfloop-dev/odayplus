@@ -759,19 +759,37 @@ class DurableAdLiftRepository:
     def __init__(self, store: SqliteDocumentStore) -> None:
         self._store = store
 
+    @contextmanager
+    def source_transaction(self, campaign_id: str) -> Iterator[None]:
+        """Fence source saves and native consumers across independent engines.
+
+        Canonical commands acquire campaign authority first, this report lock
+        second, and native cases last. Standalone report saves need only this
+        lock; version allocation and persistence are one transaction.
+        """
+        engine = self._store.engine
+        with _atomic_write(engine):
+            if getattr(engine, "dialect", "") == "postgresql":
+                engine.query_one("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+                    (f"adlift-report:{campaign_id}",))
+            elif not engine._conn.in_transaction:
+                engine.execute("BEGIN IMMEDIATE")
+            yield
+
     def save_report(self, report: IncrementalityReport) -> IncrementalityReport:
-        version = self._store.count_in_group(self._C, report.campaign_id) + 1
-        versioned = report.with_version(
-            report_version=version,
-            report_id=f"adlift-report-{uuid4()}",
-        )
-        self._store.append_version(
-            self._C,
-            versioned.report_id,
-            versioned,
-            group_key=versioned.campaign_id,
-        )
-        return versioned
+        with self.source_transaction(report.campaign_id):
+            version = self._store.count_in_group(self._C, report.campaign_id) + 1
+            versioned = report.with_version(
+                report_version=version,
+                report_id=f"adlift-report-{uuid4()}",
+            )
+            self._store.append_version(
+                self._C,
+                versioned.report_id,
+                versioned,
+                group_key=versioned.campaign_id,
+            )
+            return versioned
 
     def latest_reports(self) -> list[IncrementalityReport]:
         return self._store.latest_per_group(self._C)
@@ -1423,10 +1441,27 @@ class DurablePriceOpsRepository:
         self._store = store
         self.canonical_exploration = canonical_exploration
 
+    @contextmanager
+    def source_transaction(self, plan_id: str) -> Iterator[None]:
+        """Fence the original plan/execution/handoff/evaluation before native locks.
+
+        Use the existing PriceOps command identity, including for standalone
+        source saves. Nested entries stay in the caller's SQL transaction.
+        """
+        engine = self._store.engine
+        with _atomic_write(engine):
+            if getattr(engine, "dialect", "") == "postgresql":
+                engine.query_one("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+                    (f"priceops-plan:{plan_id}",))
+            elif not engine._conn.in_transaction:
+                engine.execute("BEGIN IMMEDIATE")
+            yield
+
     def insert_plan(self, plan: PricingPlan) -> PricingPlan:
-        if not self._store.put_if_absent(self._PLANS, plan.plan_id, plan, group_key=plan.tenant_id):
-            raise PlanAlreadyExistsError("plan id already exists")
-        return plan
+        with self.source_transaction(plan.plan_id):
+            if not self._store.put_if_absent(self._PLANS, plan.plan_id, plan, group_key=plan.tenant_id):
+                raise PlanAlreadyExistsError("plan id already exists")
+            return plan
 
     def save_scenario_simulation(self, scenario: PlanScenarioSimulation) -> PlanScenarioSimulation:
         self._store.put(self._SCENARIOS, scenario.scenario_id, scenario, group_key=scenario.plan_id)
@@ -1443,8 +1478,9 @@ class DurablePriceOpsRepository:
         return self._store.list_by_group(self._WRITEBACKS, plan_id)
 
     def save_plan(self, plan: PricingPlan) -> PricingPlan:
-        self._store.put(self._PLANS, plan.plan_id, plan, group_key=plan.tenant_id)
-        return plan
+        with self.source_transaction(plan.plan_id):
+            self._store.put(self._PLANS, plan.plan_id, plan, group_key=plan.tenant_id)
+            return plan
 
     def get_plan(self, plan_id: str) -> PricingPlan | None:
         return self._store.get(self._PLANS, plan_id)
@@ -1489,18 +1525,20 @@ class DurablePriceOpsRepository:
         return self._store.get(self._ROLLBACKS, plan_id)
 
     def save_execution(self, execution: PricingExecution) -> PricingExecution:
-        self._store.put(
-            self._EXECUTIONS, execution.execution_id, execution, group_key=execution.plan_id
-        )
-        return execution
+        with self.source_transaction(execution.plan_id):
+            self._store.put(
+                self._EXECUTIONS, execution.execution_id, execution, group_key=execution.plan_id
+            )
+            return execution
 
     def get_execution(self, plan_id: str) -> PricingExecution | None:
         executions = self._store.list_by_group(self._EXECUTIONS, plan_id)
         return executions[-1] if executions else None
 
     def save_handoff(self, handoff: InterventionTreatmentHandoff) -> InterventionTreatmentHandoff:
-        self._store.put(self._HANDOFFS, handoff.handoff_id, handoff, group_key=handoff.plan_id)
-        return handoff
+        with self.source_transaction(handoff.plan_id):
+            self._store.put(self._HANDOFFS, handoff.handoff_id, handoff, group_key=handoff.plan_id)
+            return handoff
 
     def list_handoffs(self, plan_id: str) -> list[InterventionTreatmentHandoff]:
         return self._store.list_by_group(self._HANDOFFS, plan_id)
@@ -1513,8 +1551,9 @@ class DurablePriceOpsRepository:
         return self._store.list_by_group(self._LABELS, plan_id)
 
     def save_evaluation(self, evaluation: PricingEffectEvaluation) -> PricingEffectEvaluation:
-        self._store.put(self._EVALUATIONS, evaluation.plan_id, evaluation)
-        return evaluation
+        with self.source_transaction(evaluation.plan_id):
+            self._store.put(self._EVALUATIONS, evaluation.plan_id, evaluation)
+            return evaluation
 
     def get_evaluation(self, plan_id: str) -> PricingEffectEvaluation | None:
         return self._store.get(self._EVALUATIONS, plan_id)
