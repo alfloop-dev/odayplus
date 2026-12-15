@@ -1767,6 +1767,47 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             self.assertEqual(len(started), 1)
             self.assertEqual(len(list(self._copy_record(status_root).iterdir())), 1)
 
+    def test_cached_ready_does_not_requeue_logged_out_inbox_until_recovery(self) -> None:
+        import runtime_state
+
+        with tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
+            root = Path(tmpdir)
+            config, slot, events, state = self._queue_case(root, renewed=False)
+            self._cache_ready_report(config, root)
+            queue = root / "queue.jsonl"
+            queue.write_text(json.dumps(events[0]) + "\n", encoding="utf-8")
+            config["paths"]["event_queue"] = str(queue)
+            (slot / "mode").write_text("logged_out", encoding="utf-8")
+            inbox_runs = []
+            for _ in range(4):
+                self._queue_rounds(config, events, state, rounds=1, cached_report=True, pid_alive=None)
+                state = runtime_state.load_runtime_state(config)
+                [worker] = state["workers"].values()
+                inbox_runs.append(worker["run_id"])
+
+            self.assertEqual(self._work_runs(slot), 0)
+            self.assertEqual(self.runs, [])
+            self.assertEqual(len(set(inbox_runs)), 1)
+            self.assertEqual(state["queue"]["events"]["wake-1"]["attempt_count"], 1)
+            self.assertEqual((worker["status"], worker["mode"]), ("manual_pending", "file_inbox"))
+            types = [a["type"] for a in self._activity(config)]
+            self.assertEqual(types.count("worker_started"), 1)
+            self.assertEqual(types.count("worker_requeued"), 0)
+            self.assertTrue((root / ".llm-inbox" / "claude.md").is_file())
+            self.assertFalse(self._copy_record(root).exists())
+
+            (slot / "mode").write_text("renew", encoding="utf-8")
+            self._queue_rounds(config, events, state, rounds=1, cached_report=True, pid_alive=None)
+            self._queue_rounds(config, events, state, rounds=2, cached_report=True, pid_alive=True)
+            self.assertEqual([a["type"] for a in self._activity(config)].count("worker_requeued"), 1)
+            self.assertEqual(self._work_runs(slot), 1)
+            self.assertEqual(len(self.runs), 1)
+            self.assertEqual(self.runs[0]["returncode"], 0)
+            self.assertIn('"result": "work done"', self.runs[0]["output"])
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", self.runs[0]["env"])
+            self.assertEqual(state["queue"]["events"]["wake-1"]["status"], "started")
+            self.assertNotIn("sk-ant-oat01-old", json.dumps(state) + json.dumps(self._activity(config)))
+
     def test_hung_login_status_fails_the_wake_once_then_delivers_once_after_it_answers(self) -> None:
         """A status check that hangs is no missing login, so the wake-up is not cycled through the inbox.
 

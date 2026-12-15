@@ -4296,7 +4296,17 @@ def manual_pending_inbox_can_auto_redeliver(
     agent_capability = (provider_report or {}).get("agent_adapters", {}).get(str(request.agent_id) or "", {}) or {}
     if not agent_capability.get("can_auto_deliver"):
         return False
-    return str(agent_capability.get("delivery_mode") or "") != "file_inbox"
+    if agent_capability.get("delivery_mode") == "file_inbox":
+        return False
+    # A cached ready report can predate a logout. Confirm this slot through
+    # the existing read-only adapter probe before discarding its pending inbox
+    # delivery and resetting the queue event. A probe never records login
+    # copies or starts work; those remain the launcher's responsibility.
+    agent = (config.get("agents") or {}).get(request.agent_id) or {}
+    if agent.get("adapter") == "claude_cli":
+        adapter = build_adapter(agent["adapter"], config=config, provider_capabilities=provider_report)
+        return adapter.capability(request.agent_id).can_auto_deliver
+    return True
 
 @_entrypoint
 def requeue_stale_manual_pending_worker(
