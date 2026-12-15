@@ -7,7 +7,8 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -489,6 +490,20 @@ def _branch_creation_refusal(repo_root: Path, branch: str) -> str | None:
     return _held_git_lock(repo_root, (ref,))
 
 
+def _creation_writes_shared_config(repo_root: Path, command: tuple[str, ...], branch: str) -> bool:
+    """Whether creating a checkout writes the repository's shared config file.
+
+    Starting from a remote-tracking branch records its upstream there. Every
+    creation also installs the protected sparse exclusion, and the first one in
+    a repository turns per-worktree config on in that same file; once it is on,
+    the sparse settings go only to the new checkout's own config.
+    """
+    if command[-1] == f"origin/{branch}":
+        return True
+    returncode, enabled = _git_output(repo_root, "config", "--type=bool", "--get", "extensions.worktreeConfig")
+    return returncode != 0 or enabled != "true"
+
+
 class _WorktreeCreationPlan(NamedTuple):
     """What ``git worktree add`` would register for a task, or why it may not."""
 
@@ -535,13 +550,11 @@ def _plan_worker_worktree_creation(
         command = ("git", "worktree", "add", "--no-checkout", "-b", branch, str(path), expected_sha)
     if not expected_sha:
         return _WorktreeCreationPlan(f"Worker branch {branch} has no resolvable commit")
-    if "-b" in command:
-        # Starting from a remote-tracking branch also records its upstream.
-        refusal = _branch_creation_refusal(repo_root, branch) or (
-            _held_git_lock(repo_root, ("config",)) if command[-1] == f"origin/{branch}" else None
-        )
-        if refusal:
-            return _WorktreeCreationPlan(f"Failed to create worker worktree {path} for {branch}: {refusal}")
+    refusal = (_branch_creation_refusal(repo_root, branch) if "-b" in command else None) or (
+        _held_git_lock(repo_root, ("config",)) if _creation_writes_shared_config(repo_root, command, branch) else None
+    )
+    if refusal:
+        return _WorktreeCreationPlan(f"Failed to create worker worktree {path} for {branch}: {refusal}")
     # Git refuses to add a path or branch another registration still holds,
     # including one whose directory was deleted without `git worktree prune`.
     for record in _git_worktree_records(repo_root):
@@ -1514,10 +1527,16 @@ def _attached_branch(worktree_path: Path) -> str | None:
 
 
 def _lease_base_relation(git_dir: Path, head: str, base_sha: str) -> tuple[str | None, str | None, int]:
-    """``(refusal, base commit, rc)``; rc 0 means ``head`` fast-forwards to the base."""
+    """``(refusal, base commit, rc)``; rc 0 means ``head`` fast-forwards to the base.
+
+    A head already at the base has nothing to fast-forward: no merge runs, so
+    neither the refresh nor the question about it needs the branch's lock.
+    """
     base_head = _git_commit_oid(git_dir, base_sha)
     if not base_head:
         return "unverifiable_refs: missing local HEAD or immutable base", None, 1
+    if head == base_head:
+        return None, base_head, 1
     returncode, _ = _git_output(git_dir, "merge-base", "--is-ancestor", head, base_head)
     if returncode not in {0, 1}:
         return "unverifiable_refs: cannot compare local HEAD with immutable base", base_head, returncode
@@ -3086,7 +3105,7 @@ def _new_worktree_lease_refusal(target: WorkerLeaseTarget, base_sha: str) -> str
         if refusal:
             return refusal
         if relation == 0 and base_head:
-            destination, advances_branch = base_head, base_head != creation.expected_sha
+            destination, advances_branch = base_head, True
     if advances_branch:
         # The checkout's own HEAD and index are still to be made; the branch is not.
         refusal = _held_git_lock(target.repo_root, (f"refs/heads/{target.branch}",))
@@ -3095,6 +3114,24 @@ def _new_worktree_lease_refusal(target: WorkerLeaseTarget, base_sha: str) -> str
     return _protected_commit_refusal(
         target.repo_root, destination, target.protected_paths, frozen_base=target.frozen_base
     )
+
+
+@contextmanager
+def _without_optional_git_locks() -> Iterator[None]:
+    """Git as a reader: no index refresh or other optional write as a side effect.
+
+    A plain ``git status`` rewrites the index whenever a file's stat data moved,
+    which would make a question about someone else's checkout change it.
+    """
+    previous = os.environ.get("GIT_OPTIONAL_LOCKS")
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("GIT_OPTIONAL_LOCKS", None)
+        else:
+            os.environ["GIT_OPTIONAL_LOCKS"] = previous
 
 
 @_entrypoint
@@ -3109,11 +3146,22 @@ def worker_workspace_lease_refusal(
 
     The same target, checkout, branch, commit, creation and owner-continuation
     rules the preparation itself runs, asked without creating, moving, sealing
-    or recording anything, so it may be repeated every poll while another
-    worker still holds the slot.  The base is the default branch as last
-    fetched: preparation fetches it first, a question about taking over does
-    not touch the network.
+    or recording anything -- not even an index refresh -- so it may be repeated
+    every poll while another worker still holds the slot.  The base is the
+    default branch as last fetched: preparation fetches it first, a question
+    about taking over does not touch the network.
     """
+    with _without_optional_git_locks():
+        return _worker_workspace_lease_refusal(config, state, request, target_agent=target_agent)
+
+
+def _worker_workspace_lease_refusal(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    request: DeliveryRequest,
+    *,
+    target_agent: str | None,
+) -> str | None:
     target, refusal, _ = _resolve_worker_lease_target(config, request, worker_worktree_settings(config))
     if target is None:
         return refusal

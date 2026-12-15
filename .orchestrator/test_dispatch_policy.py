@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import uuid
@@ -6536,9 +6537,9 @@ class _NativeFleet:
         self.save_board()
 
     @staticmethod
-    def git(cwd: Path, *args: str) -> str:
+    def git(cwd: Path, *args: str, check: bool = True) -> str:
         return subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+            ["git", *args], cwd=cwd, capture_output=True, text=True, check=check
         ).stdout.strip()
 
     def identify(self, repo: Path) -> None:
@@ -6705,14 +6706,32 @@ class _NativeFleet:
         self.poll()
         self.dispatch()
 
+    def index_bytes(self, tree: Path) -> bytes | None:
+        index = Path(self.git(tree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        return index.read_bytes() if index.exists() else None
+
     def footprint(self) -> tuple:
-        """Everything a read-only question must leave as it found it."""
-        return (
-            self.git(self.checkout, "for-each-ref"),
-            self.git(self.checkout, "worktree", "list", "--porcelain"),
-            worker_workspace.compute_worktree_state_identity(self.worktree),
-            self.git(self.worktree, "status", "--porcelain=v2", "--branch") if self.worktree.exists() else None,
-        )
+        """Everything a read-only question must leave as it found it.
+
+        The index files are read first and every later Git read runs without
+        optional locks: a plain status refreshes the index, so it would repair
+        exactly the write this is meant to catch.
+        """
+        trees = [self.checkout] + ([self.worktree] if self.worktree.exists() else [])
+        indexes = tuple(self.index_bytes(tree) for tree in trees)
+        with mock.patch.dict("os.environ", {"GIT_OPTIONAL_LOCKS": "0"}):
+            return (
+                indexes,
+                self.git(self.checkout, "for-each-ref"),
+                self.git(self.checkout, "worktree", "list", "--porcelain"),
+                self.git(self.checkout, "config", "--list", "--local"),
+                worker_workspace.compute_worktree_state_identity(self.worktree),
+                self.git(self.worktree, "status", "--porcelain=v2", "--branch") if self.worktree.exists() else None,
+            )
+
+    def git_lock(self, name: str) -> Path:
+        """Where Git itself would take the lock on `name` in the registry checkout."""
+        return Path(self.git(self.checkout, "rev-parse", "--path-format=absolute", "--git-path", f"{name}.lock"))
 
 
 def _wrong_branch(fleet: _NativeFleet):
@@ -6907,6 +6926,158 @@ def test_a_refusal_nothing_records_still_never_ends_a_worker(tmp_path: Path, obs
     lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
     assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
     assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
+
+
+def _leftover_config_lock(fleet: _NativeFleet):
+    """The first checkout in a repository turns per-worktree config on in the shared file."""
+    assert fleet.git(fleet.checkout, "config", "--get", "extensions.worktreeConfig", check=False) == ""
+    lock = fleet.git_lock("config")
+    lock.touch()
+    return "git_lock_held: config.lock", lock.unlink
+
+
+def _leftover_branch_lock_behind_base(fleet: _NativeFleet):
+    """A local task branch behind dev is fast-forwarded, which writes its ref."""
+    fleet.git(fleet.checkout, "branch", TAKEOVER_BRANCH, "origin/dev")
+    fleet.commit(fleet.author, "advanced.txt", "advanced\n")
+    fleet.git(fleet.author, "push", "origin", "dev")
+    fleet.git(fleet.checkout, "fetch", "origin")
+    lock = fleet.git_lock(f"refs/heads/{TAKEOVER_BRANCH}")
+    lock.touch()
+    return f"git_lock_held: refs/heads/{TAKEOVER_BRANCH}.lock", lock.unlink
+
+
+@pytest.mark.parametrize("obstruct", [_leftover_config_lock, _leftover_branch_lock_behind_base])
+def test_a_lock_the_takeover_must_write_through_keeps_the_worker_until_removed(tmp_path: Path, obstruct) -> None:
+    """Creation and refresh refuse a lock left by a dead Git; so does asking.
+
+    The question used to check the shared config lock only for a checkout
+    started from a remote-tracking branch, and the branch lock only when the
+    commit moved -- while the sparse exclusion and the fast-forward still took
+    them. Each ended the finalize worker for a P0 that then never launched.
+    """
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    expected_refusal, repair = obstruct(fleet)
+
+    fleet.dispatch()
+    assert fleet.launched == []
+    assert fleet.block is not None
+    assert expected_refusal in fleet.block["refresh_status"]
+
+    worker = fleet.occupy("Codex2")
+    untouched = fleet.footprint()
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert worker["status"] == "running"
+        assert fleet.launched == []
+        assert expected_refusal in fleet.block["refresh_status"]
+    # The retry time passing repairs nothing either.
+    fleet.block["last_at"] = (datetime.now(UTC) - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fleet.tick()
+    assert fleet.terminated == []
+    assert fleet.footprint() == untouched
+
+    repair()
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [worker["pid"]]
+        assert len(fleet.launched) == 1
+    assert worker["status"] == "superseded"
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+    assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
+    assert fleet.git(fleet.worktree, "rev-parse", "HEAD") == fleet.git(fleet.checkout, "rev-parse", "origin/dev")
+    assert fleet.block is None
+
+
+def _config_lock_after_worktree_config(fleet: _NativeFleet) -> Path:
+    """Per-worktree config is already on: a new checkout's sparse settings stay its own."""
+    fleet.git(fleet.checkout, "config", "extensions.worktreeConfig", "true")
+    return fleet.git_lock("config")
+
+
+def _branch_lock_at_base(fleet: _NativeFleet) -> Path:
+    """The local task branch already sits on dev: nothing fast-forwards it."""
+    fleet.git(fleet.checkout, "branch", TAKEOVER_BRANCH, "origin/dev")
+    return fleet.git_lock(f"refs/heads/{TAKEOVER_BRANCH}")
+
+
+@pytest.mark.parametrize("unneeded_lock", [_config_lock_after_worktree_config, _branch_lock_at_base])
+def test_a_lock_the_takeover_never_writes_does_not_hold_it_back(tmp_path: Path, unneeded_lock) -> None:
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    lock = unneeded_lock(fleet)
+    lock.touch()
+    worker = fleet.occupy("Codex2")
+
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [worker["pid"]]
+        assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+    assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
+    assert fleet.git(fleet.worktree, "rev-parse", "HEAD") == fleet.base
+    assert lock.exists()
+
+
+def test_asking_about_a_checkout_leaves_its_index_unwritten(tmp_path: Path) -> None:
+    """A moved mtime alone makes a plain `git status` rewrite the index.
+
+    Nothing runs status before the bytes are read: that would refresh the
+    index itself and hide the write being looked for.
+    """
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    fleet.git(fleet.checkout, "worktree", "add", "-b", TAKEOVER_BRANCH, str(fleet.worktree), "origin/dev")
+    readme = fleet.worktree / "README.md"
+    later = readme.stat().st_mtime + 120
+    os.utime(readme, (later, later))
+    before = fleet.index_bytes(fleet.worktree)
+
+    with fleet._native():
+        refusal = dispatch_engine.worktree_takeover_refusal(
+            fleet.config, fleet.state, fleet.candidate, REASON_OWNED_IN_PROGRESS, "Codex2"
+        )
+
+    assert refusal is None
+    assert fleet.index_bytes(fleet.worktree) == before
+    assert "GIT_OPTIONAL_LOCKS" not in os.environ
+
+
+def test_a_wake_the_prune_drops_as_stale_neither_serves_nor_occupies(tmp_path: Path) -> None:
+    """Queued for one agent, then reassigned before it launched.
+
+    It is not an orphan yet, but the prune that runs before the next dispatch
+    completes it as stale. Counting it as a held slot ended a healthy P1 while
+    the agent still had room for the P0.
+    """
+    fleet = _NativeFleet(tmp_path, _takeover_task(), slot_count=2)
+    other = _takeover_task(id="P2-REASSIGNED-001", priority="P2")
+    fleet.tasks = [other]
+    fleet.save_board()
+    with fleet._native():
+        supervisor.dispatch_ready_tasks(fleet.config, fleet.state, agent_ids_override=["codex2"])
+    [queued] = supervisor.load_event_queue(fleet.config)
+    assert queued["task_id"] == other["id"]
+
+    other["owner"] = "Claude"
+    fleet.tasks = [fleet.candidate, other]
+    fleet.save_board()
+    worker = fleet.occupy("Codex2")
+    task_map = supervisor.task_index_from_status(fleet.config, supervisor.load_status(fleet.config))
+    record = fleet.state["queue"]["events"].get(queued["event_id"], {})
+    assert not supervisor.queue_event_is_orphaned(fleet.config, queued, record, [])
+    assert supervisor.stale_dispatch_skip_message(fleet.config, queued, task_map)
+
+    for _round in range(4):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert worker["status"] == "running"
+        assert len(fleet.launched) == 1
+    assert fleet.launched[0]["reason"] == REASON_OWNED_IN_PROGRESS
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+    assert [event["task_id"] for event in supervisor.load_event_queue(fleet.config)] != [other["id"]]
 
 
 def test_an_orphaned_event_neither_serves_nor_occupies_and_ends_no_worker(tmp_path: Path) -> None:

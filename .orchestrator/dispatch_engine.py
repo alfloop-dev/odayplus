@@ -2679,26 +2679,23 @@ def higher_priority_ready_task_exists(
     # is. A P0 its helper already executes is not waiting for its owner's slot.
     # Only capacity below is counted per agent.
     _active_agents, served_task_agents = active_worker_indexes(effective_state, active_statuses, config)
+    served_task_ids = {task_id for task_id, _agent in served_task_agents}
     try:
         queued_events = load_event_queue(config)
-        _pending_agents, pending_task_agents, _event_keys = outstanding_delivery_indexes(config, effective_state)
-        served_task_agents = served_task_agents | pending_task_agents
     except KeyError:
         queued_events = []
     for event in queued_events:
         event_id = str(event.get("event_id") or "")
-        if not event_id or event_id in active_event_ids:
+        if not event_id:
             continue
         record = queue_records.get(event_id, {})
         if record.get("status") in {"completed", "failed"}:
             continue
-        target_agent = str(event.get("target_display_name") or display_name_for(config, str(event.get("target_agent") or "")))
-        if target_agent != agent_name:
-            continue
-        # The same live-event judgement that decides whether the event serves
-        # its task: an orphan the queue prune is about to drop neither serves
-        # its task nor holds a slot, and counting it would end a worker for
-        # capacity that is already free.
+        # Live means the queue prune, which runs before the next dispatch, keeps
+        # it: not an orphan, and not a wake gone stale (reassigned, gated, out of
+        # policy) with no active worker holding it. One the prune drops neither
+        # serves its task nor holds a slot, and counting it would end a worker
+        # for capacity that is already free.
         related_workers = [
             other
             for other in (effective_state.get("workers", {}) or {}).values()
@@ -2706,11 +2703,21 @@ def higher_priority_ready_task_exists(
         ]
         if queue_event_is_orphaned(config, event, record, related_workers):
             continue
-        occupied_count += 1
+        # The prune's own staleness question (owner notifications included),
+        # not this module's execution-only half of it.
+        if _supervisor_module().stale_dispatch_skip_message(config, event, task_map) and not any(
+            holder.get("status") in active_statuses for holder in queue_event_holders(effective_state, event_id)
+        ):
+            continue
+        if event.get("task_id"):
+            served_task_ids.add(str(event["task_id"]))
+        target_agent = str(event.get("target_display_name") or display_name_for(config, str(event.get("target_agent") or "")))
+        if target_agent == agent_name and event_id not in active_event_ids:
+            occupied_count += 1
 
     agent_capacity = agent_dispatch_capacity(config, logical_agent_id)
     free_slots = max(0, agent_capacity - occupied_count)
-    unserved_higher_priority = higher_priority_task_ids - {task_id for task_id, _agent in served_task_agents}
+    unserved_higher_priority = higher_priority_task_ids - served_task_ids
     if len(unserved_higher_priority) <= free_slots:
         return False
     # The worktree half of the dispatcher's gate. A candidate the workspace
