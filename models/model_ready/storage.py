@@ -308,6 +308,22 @@ class PostgresModelReadySource:
             raise ModelReadyDataError(
                 f"{spec.key}: no eligible labeled rows exist inside the requested bounds"
             )
+        _, relation = _relation_parts(spec.relation)
+        for row in rows:
+            if str(row.get("view_name") or "") != relation:
+                raise ModelReadyDataError(
+                    f"{spec.key}: loaded row view_name {row.get('view_name')!r} "
+                    f"does not match {relation!r}"
+                )
+            if str(row.get("view_version") or "") != spec.expected_view_version:
+                raise ModelReadyDataError(
+                    f"{spec.key}: loaded row view_version {row.get('view_version')!r} "
+                    f"does not match {spec.expected_view_version!r}"
+                )
+            if row.get("is_training_eligible") is not True:
+                raise ModelReadyDataError(
+                    f"{spec.key}: loaded row is not training eligible"
+                )
         import hashlib
 
         query_fingerprint = hashlib.sha256(

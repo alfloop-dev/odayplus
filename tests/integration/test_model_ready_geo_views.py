@@ -3096,6 +3096,111 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
             (late_row,) = source.load(spec, bounds).rows
             assert late_row["feature_snapshot_time"] == prior_eof_at
 
+        # A mature target whose 28-day prior feature window only reaches EOF in
+        # the future (relative to PostgreSQL CURRENT_TIMESTAMP) must be refused
+        # with PRIOR_FEATURE_NOT_MATURE, while keeping real clocks and lineage.
+        db_now = connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+        with connection.transaction(force_rollback=True):
+            _set_run(connection, prior_run, "partition_complete = FALSE")
+            assert_target_refused("PRIOR_SOURCE_NOT_COMPLETE")
+            future_prior_eof_at = db_now + timedelta(days=1)
+            _insert_run(
+                connection,
+                name="forecast-prior-future-eof",
+                resumed_from=f"forecast-cursor:{FORECAST_PRIOR_DAY.isoformat()}",
+                source_kind="orders",
+                partition_key=FORECAST_PRIOR_DAY.isoformat(),
+                started_at=future_prior_eof_at - timedelta(minutes=1),
+                finished_at=future_prior_eof_at,
+            )
+            future = _forecast_rows(connection, tenant_id, store_id)
+            assert future[FORECAST_PRIOR_DAY]["label_maturity_time"] == future_prior_eof_at
+            future_target = future[FORECAST_TARGET_DAY]
+            assert (
+                future_target["label_maturity_time"]
+                == baseline[FORECAST_TARGET_DAY]["label_maturity_time"]
+            )
+            assert future_target["label_maturity_time"] <= db_now
+            assert future_target["feature_snapshot_time"] == future_prior_eof_at
+            assert future_target["prediction_origin_time"] == (
+                future_prior_eof_at + timedelta(microseconds=1)
+            )
+            assert (
+                future_target["source_snapshot_ids"]
+                == baseline[FORECAST_TARGET_DAY]["source_snapshot_ids"]
+            )
+            assert future_target["is_training_eligible"] is False
+            assert future_target["exclusion_reason"] == "PRIOR_FEATURE_NOT_MATURE"
+            future_inventory = source.inventory(spec)
+            assert future_inventory.eligible_row_count == 0
+            assert future_inventory.labeled_row_count == 0
+            assert future_inventory.ready is False
+            assert_target_refused("PRIOR_FEATURE_NOT_MATURE")
+
+            # When a second healthy store has an eligible mature window, the
+            # loader must admit only that store and still exclude the store
+            # whose prior features are not yet mature.
+            with connection.transaction(force_rollback=True):
+                healthy_tenant_id, healthy_store_id, _ = _insert_store(
+                    connection,
+                    tenant="forecast-healthy",
+                    store="store",
+                    opened_on=date(2024, 1, 1),
+                )
+                healthy_first_day = FORECAST_FIRST_DAY - timedelta(days=30)
+                healthy_target_day = healthy_first_day + timedelta(days=28)
+                healthy_daily_runs: dict[date, UUID] = {}
+                for offset in range(29):
+                    day = healthy_first_day + timedelta(days=offset)
+                    closed_at = _at(day + timedelta(days=1), 0)
+                    healthy_daily_runs[day] = _insert_run(
+                        connection,
+                        name=f"forecast-healthy-orders:{day.isoformat()}",
+                        source_kind="orders",
+                        partition_key=day.isoformat(),
+                        started_at=closed_at,
+                        finished_at=closed_at + timedelta(minutes=2),
+                        processed_count=1,
+                        valid_loaded=1,
+                        final_cursor=f"forecast-healthy-cursor:{day.isoformat()}",
+                    )
+                    _insert_transaction(
+                        connection,
+                        tenant_id=healthy_tenant_id,
+                        store_id=healthy_store_id,
+                        name=f"forecast-healthy:{day.isoformat()}",
+                        event_time=_at(day, 10),
+                        amount=200.0 + offset,
+                        daily_runs=healthy_daily_runs,
+                    )
+                healthy_inventory = source.inventory(spec)
+                assert healthy_inventory.ready is True
+                assert healthy_inventory.eligible_row_count == 1
+                multi_bounds = DataBounds(
+                    _at(healthy_first_day, 0),
+                    _at(FORECAST_TARGET_DAY + timedelta(days=1), 0),
+                    10,
+                )
+                loaded_multi = source.load(spec, multi_bounds)
+                assert [
+                    (row["store_id"], row["date"]) for row in loaded_multi.rows
+                ] == [(healthy_store_id, healthy_target_day)]
+
+            # Target label immaturity remains higher priority than prior feature
+            # immaturity when both target and prior EOFs are in the future.
+            _set_run(connection, target_run, "partition_complete = FALSE")
+            future_target_eof_at = db_now + timedelta(days=2)
+            _insert_run(
+                connection,
+                name="forecast-target-future-eof",
+                resumed_from=f"forecast-cursor:{FORECAST_TARGET_DAY.isoformat()}",
+                source_kind="orders",
+                partition_key=FORECAST_TARGET_DAY.isoformat(),
+                started_at=future_target_eof_at - timedelta(minutes=1),
+                finished_at=future_target_eof_at,
+            )
+            assert_target_refused("LABEL_NOT_MATURE")
+
         assert _forecast_rows(connection, tenant_id, store_id) == baseline
 
 

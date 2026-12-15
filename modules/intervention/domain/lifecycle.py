@@ -345,6 +345,11 @@ class InterventionOutcome:
     measurement_method: str = MEASUREMENT_METHOD_DEFAULT
 
     @property
+    def has_valid_control_group(self) -> bool:
+        """A declared control must contain actual stores to support L2+ evidence."""
+        return self.has_control_group and self.control_store_count > 0
+
+    @property
     def iromi(self) -> float | None:
         """Incremental ROMI = Incremental GM / Ad Spend (ODP-ML-05 §4)."""
         if self.ad_spend <= 0:
@@ -731,26 +736,24 @@ def detect_conflicts(
 def resolve_evidence_level(
     *,
     mature: bool,
-    has_control_group: bool,
-    pretrend_status: PretrendStatus,
-    randomized: bool,
+    outcome: InterventionOutcome,
     replicated: bool = False,
 ) -> EvidenceLevel:
     """Map outcome conditions to an Evidence Level (ODP-ML-05 §5, §8.3).
 
     - Not mature → L0: before/after over an immature window is anecdotal.
-    - No control group → at most L1 (before/after).
+    - No declared control with a positive store count → at most L1 (before/after).
     - Control but pre-trend not passing → at most L2 (matched descriptive).
     - Control + passing pre-trend → L3 (DiD validated), or L4 if randomized.
     - Replicated / policy-ready can promote L3/L4 to L5.
     """
     if not mature:
         return EvidenceLevel.L0_ANECDOTAL
-    if not has_control_group:
+    if not outcome.has_valid_control_group:
         return EvidenceLevel.L1_BEFORE_AFTER
-    if pretrend_status is not PretrendStatus.PASS:
+    if outcome.pretrend_status is not PretrendStatus.PASS:
         return EvidenceLevel.L2_MATCHED_DESCRIPTIVE
-    base = EvidenceLevel.L4_RANDOMIZED if randomized else EvidenceLevel.L3_DID_VALIDATED
+    base = EvidenceLevel.L4_RANDOMIZED if outcome.randomized else EvidenceLevel.L3_DID_VALIDATED
     if replicated:
         return EvidenceLevel.L5_POLICY_READY
     return base
