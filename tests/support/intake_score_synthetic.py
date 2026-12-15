@@ -162,6 +162,7 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         "outside_intake_id": ids["intake"], "context_property_ids": [ids["target"], ids["split_target"]],
         "append_property_id": append_property, "append_receipt_probe": append_receipt_probe,
         "url_manual": None,
+        "pure_manual": None,
         "policy_sources": policy_sources,
         "find_areas_zone_ids": [str(uuid4()), str(uuid4())] if product_browser_phase else [],
         # Explicit test URLs, not admitted sources or a fixture retrieval path.
@@ -211,6 +212,21 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             assert source_id.startswith("native-parser-") and source_id.endswith(".manual")
             credentials["url_manual"] = {"original_url": original_url.rsplit("/", 1)[0] + "/BrowserFreshListing-" + uuid4().hex,
                 "fields": {"address": "Explicit synthetic browser manual address 29", "rent": 43210, "areaPing": 42.5}}
+            # A separate no-URL source premise for the same web form. It has no
+            # host to match, so only the submitted identifier can select it.
+            from modules.listing.application.native_intake_source_policy_rules import (
+                NATIVE_MANUAL_SOURCE_RULE_VERSION,
+            )
+
+            manual_source = source_id.removesuffix(".manual") + ".browser-no-url"
+            connection.execute("INSERT INTO intake.source_registry (source_id,display_name,allowed_hosts,"
+                "canonicalization_rule_version,retrieval_mode,legal_approval_ref,license_approval_ref,review_expires_at,"
+                "policy_owner_subject_id,production_enabled,kill_switch,requests_per_minute,concurrent_requests) "
+                "VALUES (%s,%s,ARRAY[]::text[],%s,'ASSISTED_ENTRY_ONLY','synthetic-browser-legal','synthetic-browser-license',"
+                "clock_timestamp()+interval '1 hour',%s,true,false,0,0)",
+                (manual_source, SCOPE, NATIVE_MANUAL_SOURCE_RULE_VERSION, ids["actor"]))
+            credentials["pure_manual"] = {"source_id": manual_source,
+                "fields": {"address": "Explicit synthetic browser no-URL address 31", "rent": 38765, "areaPing": 27.5}}
         scope_keys = ("brand_id", "region_id", "assigned_area_id", "heat_zone_id")
         actual_scope = connection.execute("SELECT brand_id,region_id,assigned_area_id,heat_zone_id FROM intake.intakes "
             "WHERE tenant_id=%s AND intake_id=%s", (ids["tenant"], parsed["intake_id"])).fetchone()
@@ -303,6 +319,7 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
     metadata_server = None
     metadata_thread = None
     url_admissions = []
+    pure_manual_admissions = []
     url_parser_admissions = []
     url_matches = []
     policy_admissions = {policy: [] for policy in ("SOURCE_BLOCKED", "POLICY_UNKNOWN")}
@@ -362,12 +379,13 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         admissions = [worker_bundle.canonical_intake_start, worker_bundle.canonical_intake_identity,
             worker_bundle.canonical_intake_source_policy, worker_bundle.canonical_intake_assisted_entry]
 
-        def admit_browser_event(connection, original_url, receipts, phases, *, retrieval=False):
+        def admit_browser_event(connection, locator, receipts, phases, *, retrieval=False, column="original_url"):
             if len(receipts) == phases:
                 return
             if not receipts:
-                row = connection.execute("SELECT intake_id FROM intake.intakes WHERE tenant_id=%s AND original_url=%s",
-                    (ids["tenant"], original_url)).fetchall()
+                assert column in {"original_url", "source_id"}
+                row = connection.execute(f"SELECT intake_id FROM intake.intakes WHERE tenant_id=%s AND {column}=%s",
+                    (ids["tenant"], locator)).fetchall()
                 if not row:
                     return
                 assert len(row) == 1
@@ -473,6 +491,9 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                     if credentials["url_manual"] is not None:
                         admit_browser_event(connection, credentials["url_manual"]["original_url"], url_admissions, 4)
                         match_browser_manual(connection)
+                    if credentials["pure_manual"] is not None:
+                        admit_browser_event(connection, credentials["pure_manual"]["source_id"], pure_manual_admissions, 4,
+                            column="source_id")
                     for policy, receipts in policy_admissions.items():
                         admit_browser_event(connection, policy_sources[policy]["original_url"], receipts, 3)
                     for policy, receipts in fetch_policy_admissions.items():
@@ -568,7 +589,9 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         assert len(recovered) == len(expected_variants)
         submissions = reload["submission_command_recoveries"]
         assert [entry["variant"] for entry in submissions] == (["url-submit", "manual-entry"] if credentials["url_manual"] else [])
-        for entry in submissions:
+        pure_manual = reload["pure_manual_command_recoveries"]
+        assert [entry["variant"] for entry in pure_manual] == (["manual-submit", "manual-entry"] if credentials["pure_manual"] else [])
+        for entry in [*submissions, *pure_manual]:
             assert (entry["actor_id"], entry["tenant_id"]) == (ids["reviewer"], ids["tenant"])
             assert entry["post_keys_seen"] == [entry["key"]] and entry["postCount"] == 1
             assert entry["whole_page_reload"] and entry["recovered_by_exact_GET"] and not entry["same_provider_receipt_before_reload"]
@@ -586,22 +609,23 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                 _current_native_requester_profile,
             )
 
-            submitted, manual = submissions
-            assert submitted["receipt"]["intake_id"] == submitted["intake_id"] == manual["intake_id"] == manual["receipt"]["intake_id"]
-            saved = worker_bundle.assisted_intake_store.read_command_replay(
-                ids["tenant"], ids["reviewer"], "submitCanonicalIntake", submitted["key"])
-            assert saved is not None and saved[1] == submitted["receipt"] and saved[2] == 201
-            owner = NativeAssistedEntryRequestOwner(worker_bundle.canonical_identity_graph())
-            with owner.graph.transaction(ids["tenant"]):
-                before = NativeIntakeCommandBudget(owner.source.source)
-                row = owner.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=?",
-                    (ids["tenant"], manual["intake_id"]))
-                principal = _current_native_requester_profile(owner.engine, ids["reviewer"], row, before=before)
-                readback = owner.read_receipt(principal, manual["intake_id"], manual["key"], before=before)
-                assert readback is not None and set(readback) == set(manual["receipt"])
-                assert CanonicalIntakeAssistedEntryRequestReceipt.model_validate(readback).model_dump(mode="json") == manual["receipt"]
-            assert len(url_admissions) == 4 and len({entry["job_id"] for entry in url_admissions}) == 4
-            assert all(worker_bundle.job_queue.get(entry["job_id"]).status == JobStatus.SUCCEEDED for entry in url_admissions)
+            # URL recovery stays last: its pair is the one confirmed to READY below.
+            for (submitted, manual), admissions in ((pure_manual, pure_manual_admissions), (submissions, url_admissions)):
+                assert submitted["receipt"]["intake_id"] == submitted["intake_id"] == manual["intake_id"] == manual["receipt"]["intake_id"]
+                saved = worker_bundle.assisted_intake_store.read_command_replay(
+                    ids["tenant"], ids["reviewer"], "submitCanonicalIntake", submitted["key"])
+                assert saved is not None and saved[1] == submitted["receipt"] and saved[2] == 201
+                owner = NativeAssistedEntryRequestOwner(worker_bundle.canonical_identity_graph())
+                with owner.graph.transaction(ids["tenant"]):
+                    before = NativeIntakeCommandBudget(owner.source.source)
+                    row = owner.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=?",
+                        (ids["tenant"], manual["intake_id"]))
+                    principal = _current_native_requester_profile(owner.engine, ids["reviewer"], row, before=before)
+                    readback = owner.read_receipt(principal, manual["intake_id"], manual["key"], before=before)
+                    assert readback is not None and set(readback) == set(manual["receipt"])
+                    assert CanonicalIntakeAssistedEntryRequestReceipt.model_validate(readback).model_dump(mode="json") == manual["receipt"]
+                assert len(admissions) == 4 and len({entry["job_id"] for entry in admissions}) == 4
+                assert all(worker_bundle.job_queue.get(entry["job_id"]).status == JobStatus.SUCCEEDED for entry in admissions)
         for entry in recovered:
             is_review = entry["variant"] == "identity-review"
             actor = independent_reviewer if is_review else ids["reviewer"]
@@ -810,6 +834,37 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                     assert count == (1 if table in {"workflow.assignments", "workflow.sla_instances"} else 0)
                 assert connection.execute("SELECT count(*) FROM odp_runtime.durable_documents WHERE doc_id=%s AND "
                     "collection IN ('operator.assisted_intakes','assisted_intake.intakes')", (policy_id,)).fetchone()[0] == 0
+            if pure_manual:
+                # The browser's explicit source selected this one Intake; no URL
+                # was invented and assisted entry stayed on the same identity.
+                # It stops before parsing: no parser release exists for it here.
+                creation, entry = pure_manual
+                source, fields = credentials["pure_manual"]["source_id"], credentials["pure_manual"]["fields"]
+                assert creation["body"]["source_id"] == source and "original_url" not in creation["body"]
+                row, = connection.execute("SELECT intake_id,intake_method,submitter_subject_id,processing_state,source_policy_state,"
+                    "original_url,canonical_url,canonical_url_sha256,resolved_listing_id FROM intake.intakes "
+                    "WHERE tenant_id=%s AND source_id=%s", (ids["tenant"], source)).fetchall()
+                manual_id = creation["intake_id"]
+                assert tuple(map(str, row[:5])) == (manual_id, "MANUAL", ids["reviewer"], "PARSING", "ASSISTED_ENTRY_ONLY")
+                assert row[5:] == (None, None, None, None)
+                assert [item[0] for item in connection.execute("SELECT to_state FROM intake.intake_stage_transitions "
+                    "WHERE tenant_id=%s AND intake_id=%s ORDER BY sequence_no", (ids["tenant"], manual_id)).fetchall()] == [
+                    "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "AWAITING_ASSISTED_ENTRY", "PARSING"]
+                snapshot, = connection.execute("SELECT source_snapshot_id,source_id,capture_method FROM intake.source_snapshots "
+                    "WHERE tenant_id=%s AND intake_id=%s", (ids["tenant"], manual_id)).fetchall()
+                assert snapshot[1:] == (source, "MANUAL_ENTRY")
+                corrections = connection.execute("SELECT correction_id,field_path,corrected_value,source_snapshot_id,proposed_by "
+                    "FROM intake.human_corrections WHERE tenant_id=%s AND intake_id=%s", (ids["tenant"], manual_id)).fetchall()
+                assert sorted(str(item[0]) for item in corrections) == sorted(entry["receipt"]["correction_ids"])
+                assert {item[1]: item[2] for item in corrections} == fields
+                assert all(item[3] == snapshot[0] and str(item[4]) == ids["reviewer"] for item in corrections)
+                for recovery, action in ((creation, "intake.create"), (entry, "intake.assisted_entry_requested.v1")):
+                    assert [str(item[0]) for item in connection.execute("SELECT audit_event_id FROM audit.audit_events "
+                        "WHERE tenant_id=%s AND resource_type='intake' AND resource_id=%s AND actor_subject_id=%s AND action=%s",
+                        (ids["tenant"], manual_id, ids["reviewer"], action)).fetchall()] == [recovery["receipt"]["audit_event_id"]]
+                for table in ("identity.match_cases", "intake.parser_runs"):
+                    assert connection.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s AND intake_id=%s",
+                        (ids["tenant"], manual_id)).fetchone()[0] == 0
             confirmed_intake = submitted["intake_id"] if submissions else parsed["intake_id"]
             if submissions:
                 new_intake = submitted["intake_id"]
@@ -953,6 +1008,7 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             "initial_assignment": initial_assignment,
             "manual_context_appended": bool(append_property),
             "new_url_manual_admissions": url_admissions,
+            "pure_manual_admissions": pure_manual_admissions,
             "new_url_parser_admissions": url_parser_admissions,
             "new_url_matches": url_matches,
             "confirmed_intake_id": confirmed_intake,
