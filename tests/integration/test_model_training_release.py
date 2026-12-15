@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import tomllib
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any
 
@@ -4036,6 +4038,145 @@ def test_release_during_training_keeps_the_released_receipt(
                 spec=spec, version="1.0.0", bounds=loaded.bounds
             )
         assert service.repository.get_backtest_receipt(spec.model_name, "1.0.0") == approved
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+class _InterleavingTransport(FakeGcsTransport):
+    """Run one action while the first artifact of a kind is being verified."""
+
+    def __init__(self, kind: str, action: Callable[[], None]) -> None:
+        super().__init__()
+        self.kind = kind
+        self.action: Callable[[], None] | None = action
+
+    def head(self, *, bucket: str, key: str) -> GcsObject | None:
+        if self.action is not None and self.kind in key:
+            action, self.action = self.action, None
+            action()
+        return super().head(bucket=bucket, key=key)
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_release_inside_the_pipeline_keeps_the_approved_and_rollback_evidence(
+    tmp_path: Path, durable: bool
+) -> None:
+    """The pipeline writes a receipt itself, after the last check made before it."""
+    pytest.importorskip("lightgbm")
+    spec = MODEL_SPECS["forecastops"]
+    loaded = _loaded(_constant_store_rows())
+    engine, service = _release_backend(tmp_path, durable)
+    repository = service.repository
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        for version in ("1.0.0", "1.1.0"):
+            prepare_candidate(
+                service, version, decision_policy=default_model_performance_drift_policy()
+            )
+        approved = repository.get_backtest_receipt(spec.model_name, "1.0.0")
+        released: list[tuple[Any, ...]] = []
+
+        def evidence() -> tuple[Any, ...]:
+            return (
+                repository.get_model_version(spec.model_name, "1.0.0"),
+                repository.get_model_card(spec.model_name, "1.0.0"),
+                repository.get_backtest_receipt(spec.model_name, "1.0.0"),
+            )
+
+        def release() -> None:
+            _request_isolated_release(
+                service,
+                version="1.0.0",
+                release_type=ReleaseType.FULL,
+                rollback_target="1.0.0",
+                approval_id="approval-concurrent",
+            )
+            released.append(evidence())
+
+        application = _policy_application(service, loaded)
+        application.artifact_store = GcsArtifactStore(
+            "gs://oday-model-artifacts/production",
+            _InterleavingTransport("validation_report", release),
+        )
+        with pytest.raises(ModelTrainingConfigurationError, match="already released"):
+            application.train(spec=spec, version="1.0.0", bounds=loaded.bounds)
+        assert released == [evidence()]
+        assert repository.get_backtest_receipt(spec.model_name, "1.0.0") == approved
+        # The refused run left no second receipt behind, not even by its id.
+        assert [
+            receipt.receipt_id
+            for receipt in repository.list_backtest_receipts(spec.model_name)
+            if receipt.model_version == "1.0.0"
+        ] == [approved.receipt_id]
+
+        # The version still works as the rollback target it was approved as.
+        _request_isolated_release(
+            service,
+            version="1.1.0",
+            release_type=ReleaseType.FULL,
+            rollback_target="1.0.0",
+            approval_id="approval-next",
+        )
+        decision = _request_isolated_release(
+            service,
+            version="1.1.0",
+            release_type=ReleaseType.ROLLBACK,
+            rollback_target="1.0.0",
+            approval_id="approval-rollback",
+        )
+        production = repository.get_alias(spec.model_name, ModelAlias.PRODUCTION)
+        assert production.version == decision.to_version == "1.0.0"
+        assert production.monitoring_config["backtest_status"] == "PASSED"
+        assert (
+            production.monitoring_config["backtest_receipt_id"]
+            == decision.backtest_receipt_id
+            == approved.receipt_id
+        )
+        assert (
+            production.dataset_snapshot_id
+            == decision.dataset_snapshot_id
+            == approved.dataset_snapshot_id
+        )
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_candidate_registration_excludes_a_concurrent_release(
+    tmp_path: Path, durable: bool
+) -> None:
+    """No release may start between the last check and the registered version."""
+    pytest.importorskip("lightgbm")
+    spec = MODEL_SPECS["forecastops"]
+    loaded = _loaded(_stationary_forecast_rows())
+    engine, service = _release_backend(tmp_path, durable)
+    entered = Event()
+    entered_during_registration: list[bool] = []
+
+    def release() -> None:
+        with service.repository.release_recovery_guard(spec.model_name):
+            entered.set()
+
+    other_worker = Thread(target=release, daemon=True)
+    register = service.register_model_version
+
+    def observed_register(**kwargs: Any) -> Any:
+        other_worker.start()
+        entered_during_registration.append(entered.wait(timeout=0.5))
+        return register(**kwargs)
+
+    service.register_model_version = observed_register
+    try:
+        result = _policy_application(service, loaded).train(
+            spec=spec, version="1.0.0", bounds=loaded.bounds
+        )
+        assert entered_during_registration == [False]
+        other_worker.join(timeout=10)
+        assert entered.is_set()
+        receipt = service.repository.get_backtest_receipt(spec.model_name, "1.0.0")
+        assert receipt.passed and receipt.receipt_id == result.backtest_receipt_id
     finally:
         if engine is not None:
             engine.close()

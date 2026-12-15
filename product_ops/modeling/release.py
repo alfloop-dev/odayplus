@@ -189,6 +189,36 @@ class _TrainingAttempt:
     rejected: bool = False
 
 
+class _UnreleasedVersionService:
+    """The Learning Hub as the training pipeline may use it for one candidate.
+
+    The pipeline records this version's receipt itself. That write runs the same
+    unreleased check, under the same model writer guard, as the receipts this
+    module records, so a release completed while the pipeline trains keeps the
+    evidence it was approved on.
+    """
+
+    def __init__(
+        self,
+        service: LearningHubService,
+        assert_version_unreleased: Callable[[str, str], None],
+    ) -> None:
+        self._service = service
+        self._assert_version_unreleased = assert_version_unreleased
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._service, name)
+
+    def evaluate_backtest(
+        self, *, model_name: str, model_version: str, **evaluation: Any
+    ) -> BacktestReceipt:
+        with self._service.repository.release_recovery_guard(model_name):
+            self._assert_version_unreleased(model_name, model_version)
+            return self._service.evaluate_backtest(
+                model_name=model_name, model_version=model_version, **evaluation
+            )
+
+
 class RegressionTrainer(Protocol):
     def __call__(
         self,
@@ -379,8 +409,7 @@ class BoundedModelTrainingRelease:
             actor=self.actor,
             run_id=f"feature-{spec.model_name}-{version}-{snapshot_id}",
         )
-        # The pipeline writes this version's receipt itself, so a release that
-        # completed since the first check has to be seen before it runs.
+        # Stop before the expensive fit; every later write checks again.
         self._assert_version_unreleased(spec.model_name, version)
         attempt.rule_name = "backtest:full_dataset_training"
         attempt.failure = "full-dataset training failed"
@@ -434,6 +463,18 @@ class BoundedModelTrainingRelease:
         with self.service.repository.release_recovery_guard(receipt.model_name):
             self._assert_version_unreleased(receipt.model_name, receipt.model_version)
             return self.service.register_backtest_receipt(receipt)
+
+    def _register_candidate(
+        self, model_version: ModelVersion, card: ModelCard, validation: ValidationRun
+    ) -> ModelVersion:
+        """Replace the candidate unless it was released in the meantime."""
+        with self.service.repository.release_recovery_guard(model_version.model_name):
+            self._assert_version_unreleased(model_version.model_name, model_version.version)
+            return self.service.register_model_version(
+                model_version=model_version,
+                model_card=card,
+                validation_run=validation,
+            )
 
     def _record_rejection(
         self, attempt: _TrainingAttempt, interruption: str | None = None
@@ -835,7 +876,7 @@ class BoundedModelTrainingRelease:
         spec, version, snapshot_id = attempt.spec, attempt.version, attempt.snapshot_id
         run_id = f"training-{spec.model_name}-{version}-{snapshot_id}"
         result = TrainingPipelineRunner(
-            service=self.service,
+            service=_UnreleasedVersionService(self.service, self._assert_version_unreleased),
             artifact_store=self.artifact_store,
         ).run(
             model_name=spec.model_name,
@@ -845,6 +886,9 @@ class BoundedModelTrainingRelease:
             feature_schema_version=spec.feature_schema_version,
             label_version=spec.label_version,
             thresholds=_performance_thresholds(spec),
+            # The pipeline labels these segments by this one column, so equal
+            # store ids of two tenants share a row in ValidationRun.segment_metrics.
+            # No gate reads it; the cohorts that are gated are in ``temporal``.
             segment_field=spec.segment_column,
             algorithm=spec.algorithm,
             backtest_group_fields=spec.backtest_group_columns,
@@ -894,12 +938,7 @@ class BoundedModelTrainingRelease:
             metrics=metrics,
             bounds=(self.service.repository.get_dataset_snapshot(snapshot_id).time_range),
         )
-        self._assert_version_unreleased(spec.model_name, version)
-        registered = self.service.register_model_version(
-            model_version=model_version,
-            model_card=card,
-            validation_run=result.validation_run,
-        )
+        registered = self._register_candidate(model_version, card, result.validation_run)
         return TrainingReleaseResult(
             model_name=registered.model_name,
             version=registered.version,
@@ -1002,12 +1041,7 @@ class BoundedModelTrainingRelease:
             metrics=metrics,
             bounds=(self.service.repository.get_dataset_snapshot(snapshot_id).time_range),
         )
-        self._assert_version_unreleased(spec.model_name, version)
-        registered = self.service.register_model_version(
-            model_version=model_version,
-            model_card=card,
-            validation_run=validation,
-        )
+        registered = self._register_candidate(model_version, card, validation)
         return TrainingReleaseResult(
             model_name=registered.model_name,
             version=registered.version,
