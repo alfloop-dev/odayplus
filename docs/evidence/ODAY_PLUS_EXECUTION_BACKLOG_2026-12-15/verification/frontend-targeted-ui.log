@@ -1,0 +1,43 @@
+COMMAND: ["npm", "run", "test", "--workspace=@oday-plus/web", "--", "src/app/__tests__/productionRoutes.test.ts", "features/operator/__tests__/AVMDealRoomWorkspace.test.tsx", "features/operator/__tests__/OperatorConsole.test.tsx", "features/shell/__tests__/resource.test.ts", "features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx"]
+STARTED_AT_UTC: 2026-12-15T01:04:37.236114+00:00
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> @oday-plus/web@0.1.0 test
+> vitest run src/app/__tests__/productionRoutes.test.ts features/operator/__tests__/AVMDealRoomWorkspace.test.tsx features/operator/__tests__/OperatorConsole.test.tsx features/shell/__tests__/resource.test.ts features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx
+
+
+ RUN  v4.1.12 /workspace/scratch/f8a25c82770d/odayplus/apps/web
+
+AggregateError: 
+    at internalConnectMultiple (node:net:1492:18)
+    at afterConnectMultiple (node:net:2161:7) {
+  code: 'ECONNREFUSED',
+  [errors]: [
+    Error: connect ECONNREFUSED ::1:3000
+        at createConnectionError (node:net:2124:14)
+        at afterConnectMultiple (node:net:2154:16) {
+      errno: -111,
+      code: 'ECONNREFUSED',
+      syscall: 'connect',
+      address: '::1',
+      port: 3000
+    },
+    Error: connect ECONNREFUSED 127.0.0.1:3000
+        at createConnectionError (node:net:2124:14)
+        at afterConnectMultiple (node:net:2154:16) {
+      errno: -111,
+      code: 'ECONNREFUSED',
+      syscall: 'connect',
+      address: '127.0.0.1',
+      port: 3000
+    }
+  ]
+}
+
+ Test Files  5 passed (5)
+      Tests  184 passed (184)
+   Start at  09:04:37
+   Duration  8.12s (transform 2.83s, setup 0ms, import 3.75s, tests 7.53s, environment 1.55s)
+
+
+EXIT_CODE: 0

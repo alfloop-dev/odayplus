@@ -138,12 +138,6 @@ def _require_nonnegative_number(value: Any, field_name: str) -> float:
     return 0.0 if amount == 0.0 else amount
 
 
-def _optional_nonnegative_number(value: Any, field_name: str) -> float | None:
-    if value is None:
-        return None
-    return _require_nonnegative_number(value, field_name)
-
-
 # Monetary columns are stored as NUMERIC(14, 2). Inputs with more precision or
 # magnitude than the column holds are rejected here instead of being rounded by
 # the database, and signed zero (-0.0) is canonicalized to 0.0, so a stored

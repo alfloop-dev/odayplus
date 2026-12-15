@@ -1,0 +1,15 @@
+{
+  "base_sha": "33a04ad810d378e46829439f298e2305e70a0de0",
+  "code_scope": [
+    "apps/web",
+    "modules/heatzone/application/absorption_inputs.py",
+    "modules/opsboard/application/network_scoring.py",
+    "modules/site_economics/domain/format_conversion.py",
+    "tests/domain/test_canonical_measurement_nullable.py"
+  ],
+  "diff_sha256": "d1ad2208bc596932040be5ed6c0739a83bbf6a3858a86373e7cc63c54f3abf90",
+  "changed_files": 18,
+  "insertions": 7,
+  "deletions": 1781,
+  "source": "原始程式diff及同範圍測試；不包含文件/自動產生inventory；後續程式diff變更需重新核對。"
+}

@@ -43,10 +43,7 @@ from modules.opsboard.application.network_read_scope import (
     visible_candidate_ids,
 )
 from modules.site_economics.domain.formats import DEFAULT_FORMAT_REGISTRY, TargetFormatRegistry
-from modules.sitescore.application.candidate_features import (
-    feature_from_candidate,
-    none_safe_min,
-)
+from modules.sitescore.application.candidate_features import feature_from_candidate
 from modules.sitescore.domain.scoring import SiteScoreReport
 from shared.auth import Action, DataClassification, Principal
 from shared.auth.rbac import rbac_allows
@@ -71,10 +68,6 @@ def _has_scalar_score(card: dict[str, Any]) -> bool:
 def _score_order(card: dict[str, Any]) -> tuple[bool, float, str]:
     measured = _has_scalar_score(card)
     return not measured, -card["score"] if measured else 0.0, card["id"]
-
-
-def _none_safe_min(*values: float | None) -> float | None:
-    return none_safe_min(*values)
 
 
 def _finite_real_measurement(value: Any) -> bool:

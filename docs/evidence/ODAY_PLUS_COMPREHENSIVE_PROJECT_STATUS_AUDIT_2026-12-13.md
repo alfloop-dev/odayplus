@@ -1,5 +1,9 @@
 # ODay Plus 全面專案盤點與下一階段執行基準
 
+> **2026-12-15 執行更新：** 本文保留 12/13 的歷史盤點。開發派工請改讀 [詳細工作卡、單一入口及實際清理交付](ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/README.md)，以及同內容的 [work-items.json](ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/work-items.json)。新版逐項核對了後續合併與開啟中的 PR，列出 34 個工作項目、16 來源子卡、驗收條件、現行 owner／caller 與刪碼證據。
+>
+> 沿用使用者決定：**本階段營業資料先模擬，外部資料真實採集並使用獨立 Collector 主機**。真實營業資料／租約及商用準確率是後續校準，不列為目前工程前置。#1900 已合併，12/11 billing 記錄不代表現在仍受阻；統一模擬清單、財務基準與部分 Forecast／EMGI／干預修正也已合併。Collector 四卡已在 data-platform #86 編目，沿用 `DPF-COLLECTOR-*`，不要再按本文舊提案另開一套任務。
+
 - 文件類型：Project Status Audit / Engineering Gap Assessment
 - 盤點日期：2026-12-13（Asia/Taipei）
 - 文件狀態：提交審查；不是產品驗收、release approval 或 production GO
@@ -650,6 +654,8 @@ Core-ops 的設計決策不代表 production GO，也不取代 Gate 3 Model and 
 ---
 
 ## 12. 建議 Task Backlog（待 canonical registry 去重後建立）
+
+**以下是 12/13 的歷史提案，不能再直接照表重開任務。** 目前已有任務／PR的接回、新增缺口及具體檔案、實作、依賴與驗收，以 [12/15 工作卡與去重表](ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/README.md) 為準；本文件不作第二套 dispatcher 或現役台帳。
 
 | Proposed Task | Scope | Repo | Priority | Dependency |
 |---|---|---|---|---|

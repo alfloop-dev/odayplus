@@ -1,0 +1,51 @@
+{
+  "base_sha": "33a04ad810d378e46829439f298e2305e70a0de0",
+  "document_date": "2026-12-15",
+  "code_diff_sha256": "d1ad2208bc596932040be5ed6c0739a83bbf6a3858a86373e7cc63c54f3abf90",
+  "work_item_count": 34,
+  "source_subtask_count": 16,
+  "unique_ids": true,
+  "all_local_paths_links_valid": true,
+  "dependency_graph": "acyclic",
+  "readme_json_card_content": "matched",
+  "checks": [
+    {
+      "name": "diff-check",
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "name": "boundaries",
+      "command": [
+        "python3",
+        "delivery_toolchain/governance/check_code_boundaries.py"
+      ],
+      "exit_code": 0,
+      "stdout": "Code boundary checks passed for 1760 files.\n- archived: 14\n- development_delivery_tooling: 83\n- development_platform_system: 67\n- evidence_artifact: 42\n- product_operations_tooling: 61\n- product_system: 746\n- verification: 747\n",
+      "stderr": ""
+    },
+    {
+      "name": "ruff",
+      "command": [
+        "/workspace/scratch/f8a25c82770d/backend-venv/bin/python",
+        "-m",
+        "ruff",
+        "check",
+        "modules/heatzone/application/absorption_inputs.py",
+        "modules/opsboard/application/network_scoring.py",
+        "modules/site_economics/domain/format_conversion.py",
+        "tests/domain/test_canonical_measurement_nullable.py"
+      ],
+      "exit_code": 0,
+      "stdout": "All checks passed!\n",
+      "stderr": ""
+    }
+  ],
+  "problems": []
+}

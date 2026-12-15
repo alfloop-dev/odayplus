@@ -325,45 +325,6 @@ def _parse_observation_window(
     return start, end
 
 
-def _retain_complete_store_windows(
-    observations: Sequence[AbsorbingStoreObservation],
-    window: tuple[date, date],
-) -> list[AbsorbingStoreObservation]:
-    """Keep only stores with one admitted observation for every active day.
-
-    A caller may page through StoreDailyPerformance. Treating a partial page as
-    a complete period would make absorption depend on page size, so a store is
-    measured only when its requested period is fully represented by daily rows.
-    """
-    by_store: dict[str, list[AbsorbingStoreObservation]] = {}
-    for observation in observations:
-        by_store.setdefault(observation.store_id, []).append(observation)
-
-    window_start, window_end = window
-    complete: list[AbsorbingStoreObservation] = []
-    for store_observations in by_store.values():
-        dates = {observation.business_date for observation in store_observations}
-        if len(dates) != len(store_observations):
-            # Duplicate store-days must not be summed twice.
-            continue
-        opened_on = min(observation.opened_on for observation in store_observations)
-        active_start = max(window_start, opened_on)
-        if active_start > window_end:
-            continue
-        expected_dates = {
-            date.fromordinal(day)
-            for day in range(active_start.toordinal(), window_end.toordinal() + 1)
-        }
-        if not expected_dates.issubset(dates):
-            continue
-        complete.extend(
-            observation
-            for observation in store_observations
-            if active_start <= observation.business_date <= window_end
-        )
-    return complete
-
-
 def assemble_zone_absorption(
     *,
     store_ids: Sequence[str] | set[str],
