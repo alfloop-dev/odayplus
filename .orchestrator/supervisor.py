@@ -584,8 +584,12 @@ from runtime_state import (
 from task_archive import TaskResolver, load_archived_task
 from watch_events import (
     enqueue_runtime_events_enabled,
+    handoff_key,
+    is_role_notification,
+    pending_handoffs,
     queue_delivery_event,
     run_scan,
+    stale_role_notification_reason,
     trim_seen_events,
 )
 
@@ -5630,8 +5634,20 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
     return True
 
 
+class BoardTaskIndex(dict[str, dict[str, Any]]):
+    """Tasks by id, with the handoffs that were pending in the same board read.
+
+    A queued handoff has to be judged by the snapshot its task is judged by. An
+    index built any other way has no pending handoffs, so it supports none.
+    """
+
+    pending_handoff_keys: frozenset[str] = frozenset()
+
+
 def task_index_from_status(config: dict[str, Any], status: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return dispatch_ops.task_index_from_status(config, status)
+    index = BoardTaskIndex(dispatch_ops.task_index_from_status(config, status))
+    index.pending_handoff_keys = frozenset(handoff_key(item) for item in pending_handoffs(config, status))
+    return index
 
 
 def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> str | None:
@@ -5823,8 +5839,11 @@ def worker_matches_current_assignment(
             and owner_notification_block_reason(config, event, task_map) is None
             and launch_protection_refusal(config, task_map.get(event["task_id"]) or {}, event["metadata"]) is None
         )
+    # A live review or handoff run is held by the role its task gives it, not by the
+    # handoff: the run itself settles that as soon as it starts working.
     if has_explicit_reason and not (
         dispatch_reason_role(reason) is not None
+        or is_role_notification(config, reason)
         or worker_is_discussion_planning(worker)
         or worker_is_coordination_dispatch(worker)
     ):
@@ -5842,6 +5861,22 @@ def stale_dispatch_skip_message(
         block_reason = owner_notification_block_reason(config, event, task_map)
         if block_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {block_reason}"
+        return None
+    if is_role_notification(config, reason):
+        stale_reason = stale_role_notification_reason(
+            config, event, task_map, getattr(task_map, "pending_handoff_keys", frozenset())
+        )
+        # A pending handoff can outlive its addressee's role. `poll_workers` ends a
+        # run by this same predicate, so starting one it rejects only wakes the
+        # wrong agent.
+        if not stale_reason and not dispatch_ops.worker_matches_current_assignment(
+            config,
+            {"task_id": event.get("task_id"), "logical_agent_id": event.get("target_agent")},
+            task_map,
+        ):
+            stale_reason = "its addressee no longer holds the task in its current status."
+        if stale_reason:
+            return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
         return None
     skip_message = dispatch_ops.stale_dispatch_skip_message(config, event, task_map)
     if skip_message:

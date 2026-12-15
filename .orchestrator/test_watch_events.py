@@ -1,10 +1,31 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from typing import Any
 from unittest import mock
 
+THIS_DIR = Path(__file__).resolve().parent
+SCRIPTS_DIR = THIS_DIR.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import ai_status
+import dispatch_policy
+import runtime_state
+import status_transition
+import supervisor
+import task_archive
 import watch_events
+import worker_failure_policy
+from adapters.base import DeliveryResult
 
 
 class WatcherBookkeepingTests(unittest.TestCase):
@@ -255,6 +276,333 @@ class WatcherBookkeepingTests(unittest.TestCase):
         nonmutating_msg = watch_events.render_wakeup_message(base, nonmutating_event, "antigravity4")
         self.assertIn("明確禁止執行 pytest、npm test、build、lint、security scan 與 E2E 等不必要的測試或驗證命令", nonmutating_msg)
         self.assertIn("測試執行與完成判定規範（僅在任務允許驗證時啟動測試）", nonmutating_msg)
+
+
+_STATUS_ROOT_PATHS = {
+    ai_status: {
+        "STATUS_ROOT": "", "STATUS_FILE": "ai-status.json", "LOG_FILE": "ai-activity-log.jsonl",
+        "CURRENT_WORK_FILE": "current-work.md", "DOCS_SITE_DIR": "docs-site",
+        "CONFIG_FILE": ".orchestrator/config.json",
+        "STATUS_ROOT_CONFIG_LOCAL_FILE": ".orchestrator/config.local.json",
+        "PLANNING_STATE_FILE": ".orchestrator/planning-state.json",
+        "ORCHESTRATOR_STATE_FILE": ".orchestrator/state.json",
+        "APPROVAL_QUEUE_FILE": ".orchestrator/approval-queue.json",
+        "DASHBOARD_BUNDLE_FILE": "dashboard-bundle.json", "ARCHIVE_TASKS_DIR": "ai-task-archive/tasks",
+    },
+    task_archive: {
+        "STATUS_ROOT": "", "ARCHIVE_DIR": "ai-task-archive", "ARCHIVE_TASKS_DIR": "ai-task-archive/tasks",
+        "ARCHIVE_INDEX_FILE": "ai-task-archive/index.json",
+    },
+}
+
+
+class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
+    """A review or handoff wake queued before `assign` follows the board at launch.
+
+    The assignment is the real CLI command, the events come from the real watcher
+    into the real queue file, and each tick runs the supervisor's own stages in
+    `run_once` order. Only the boundary is replaced: no worktree is prepared and
+    no process is spawned or signalled, so `launched` is what would have run.
+    """
+
+    TASK, OTHER = "ODP-STALE-NOTIFY-001", "ODP-STALE-NOTIFY-002"
+    OWNER, OLD, NEW = "Antigravity4", "Codex2", "Codex"
+    HEAD = "a" * 40
+    WATCHER_STATE = ("initialized_at", "tasks", "pending_handoff_keys", "seen_event_keys")
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(prefix="watch-events-reassign-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        (root / ".orchestrator").mkdir()
+        example = str(THIS_DIR / "config.example.json")
+        patches = [mock.patch.dict(os.environ, {
+            "ORCH_STATUS_ROOT": str(root), "PANTHEON_STATUS_ROOT": str(root),
+            "ORCH_CONFIG_PATH": example, "PANTHEON_CONFIG_PATH": example,
+        })]
+        for module, paths in _STATUS_ROOT_PATHS.items():
+            patches += [mock.patch.object(module, name, root / path) for name, path in paths.items()]
+        patches += [
+            mock.patch.object(ai_status, name)
+            for name in ("emit_status_checks_for_changed_tasks", "reconcile_status_check_outbox")
+        ]
+        patches += [
+            mock.patch.object(module, "sync_status_pipeline", side_effect=lambda *_a, **_k: self.sync())
+            for module in (supervisor, status_transition)
+        ]
+        # The submitted head is synthetic: no remote branch, pull request or Git
+        # range backs it, so only those three readers are stood in for.
+        patches += [
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=self.HEAD),
+            mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+            mock.patch.object(
+                dispatch_policy, "immutable_review_source_authors",
+                side_effect=lambda _config, _task, submission: (tuple(submission["source_authors"]), None),
+            ),
+        ]
+        patches += [
+            mock.patch.object(supervisor, "prepare_worker_workspace", side_effect=self.prepare_workspace),
+            mock.patch.object(supervisor, "launch_protection_refusal", return_value=None),
+            mock.patch.object(supervisor, "build_adapter", return_value=mock.Mock(deliver=self.deliver)),
+            mock.patch.object(supervisor, "sync_dispatched_task_status", return_value=False),
+            mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
+            mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None),
+            mock.patch.object(supervisor, "preserve_dead_worker_worktree", return_value=False),
+            mock.patch.object(supervisor, "terminate_worker_pid", side_effect=self.signalled),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        ai_status.clear_ai_status_caches()
+        self.addCleanup(ai_status.clear_ai_status_caches)
+        self.launched: list[tuple[str, str, str]] = []
+        self.terminated: list[int] = []
+        self.while_preparing: list[Any] = []
+
+    def fresh(self) -> None:
+        self.doCleanups()
+        self.setUp()
+
+    def prepare_workspace(self, *_args: Any, **_kwargs: Any) -> tuple[bool, None]:
+        if self.while_preparing:
+            self.while_preparing.pop()()
+        return True, None
+
+    def signalled(self, pid: int, *_args: Any, **_kwargs: Any) -> bool:
+        self.terminated.append(pid)
+        return True
+
+    def deliver(self, request: Any) -> DeliveryResult:
+        agent = supervisor.display_name_for(self.config, request.metadata.get("logical_agent_id") or request.agent_id)
+        self.launched.append((request.task_id, agent, request.reason))
+        run_id = f"run-{len(self.launched)}"
+        return DeliveryResult(
+            ok=True, target=request.agent_id, adapter="fake", mode="fake", auto_delivered=True,
+            manual_confirmation_required=False, run_id=run_id, session_id=run_id, resume_token=run_id,
+            pid=os.getpid(), command=["fake"], log_path=None, notes="delivered", metadata={},
+        )
+
+    def sync(self) -> bool:
+        return ai_status.main(["ai_status.py", "sync"]) == 0
+
+    def command(self, actor: str, *args: str) -> None:
+        with mock.patch.dict(os.environ, {"AI_NAME": actor}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ai_status.main(["ai_status.py", *args]), 0)
+
+    def assign(self, task_id: str, owner: str, reviewer: str) -> None:
+        self.command("Orchestrator", "assign", task_id, owner, reviewer, "Review me")
+
+    def board(self, *, watcher: bool = True) -> dict[str, Any]:
+        """Two submitted reviews of OLD, each with its pending handoff, and an empty queue."""
+        self.config = ai_status.status_runtime_config()
+        self.config["events"] = {
+            **self.config["events"], "enqueue_runtime_events": watcher, "watch_handoffs": True,
+        }
+        self.config["worker_runtime"] = {**self.config.get("worker_runtime", {}), "supersede_grace_seconds": 0}
+        for task_id in (self.TASK, self.OTHER):
+            self.assign(task_id, self.OWNER, self.OLD)
+        state = ai_status.load_state()
+        state["tasks"] = [task for task in state["tasks"] if task["id"] in {self.TASK, self.OTHER}]
+        for task in state["tasks"]:
+            task["status"] = "review"
+            task["review_submission"] = {
+                "pr_number": 99, "pr_url": "https://github.com/example/repo/pull/99",
+                "branch": f"task/{task['id']}", "base_branch": "dev",
+                "remote_sha": self.HEAD, "source_head": self.HEAD, "source_base": "b" * 40,
+                "submitted_by": self.OWNER, "source_authors": [self.OWNER],
+                "submitted_at": "2026-12-14T13:00:00Z",
+            }
+            state["handoffs"].append({
+                "task_id": task["id"], "from": self.OWNER, "to": self.OLD, "message": "Please review",
+                "status": "pending", "created_at": "2026-12-14T13:00:00Z",
+            })
+        ai_status.save_state(state)
+        return runtime_state.load_runtime_state(self.config)
+
+    def scan(self, runtime: dict[str, Any], *, replay: bool = False) -> None:
+        """One watching pass, whatever this supervisor's own watcher switch says."""
+        watching = {**self.config, "events": {**self.config["events"], "enqueue_runtime_events": True}}
+        watch_events.run_scan(watching, runtime, replay)
+
+    def edit(self, mutate: Any) -> None:
+        state = ai_status.load_state()
+        mutate(state, ai_status.get_task(state, self.TASK))
+        ai_status.save_state(state)
+
+    def agents(self, task_id: str) -> list[str]:
+        return [agent for task, agent, _ in self.launched if task == task_id]
+
+    def queued(self) -> list[tuple[str, str, str]]:
+        return [
+            (event["task_id"], event["target_display_name"], event["reason"])
+            for event in runtime_state.load_event_queue(self.config)
+        ]
+
+    def tick(self, runtime: dict[str, Any], *, replay: bool = False) -> None:
+        report = {"agent_adapters": {
+            agent: {"can_auto_deliver": True, "supported": True, "delivery_mode": "fake"}
+            for agent in self.config["agents"]
+        }}
+        if watch_events.enqueue_runtime_events_enabled(self.config):
+            watch_events.run_scan(self.config, runtime, replay)
+        supervisor.poll_workers(self.config, runtime, provider_report=report)
+        supervisor.reconcile_queue_records(self.config, runtime)
+        supervisor.prune_event_queue(self.config, runtime)
+        supervisor.dispatch_ready_tasks(self.config, runtime, provider_report=report)
+        supervisor.process_queue(self.config, runtime, report)
+        supervisor.poll_workers(self.config, runtime, provider_report=report)
+        supervisor.reconcile_queue_records(self.config, runtime)
+        supervisor.prune_event_queue(self.config, runtime)
+
+    def restarted(self, runtime: dict[str, Any], *, lost: bool) -> dict[str, Any]:
+        runtime = json.loads(json.dumps(runtime))
+        if lost:
+            for key in self.WATCHER_STATE:
+                runtime.pop(key, None)
+        supervisor.reconcile_runtime_on_boot(self.config, runtime)
+        return runtime
+
+    def test_reassignment_before_consumption_never_wakes_the_former_reviewer(self) -> None:
+        for watcher in (True, False):
+            for lost in (False, True):
+                with self.subTest(watcher=watcher, watcher_state_lost=lost):
+                    self.fresh()
+                    runtime = self.board(watcher=watcher)
+                    # Queued while OLD was the reviewer. With the watcher off these
+                    # are what an earlier, watching supervisor left in the file.
+                    self.scan(runtime, replay=True)
+                    before = self.queued()
+                    self.assertEqual(sorted(before), sorted(
+                        (task, self.OLD, reason)
+                        for task in (self.TASK, self.OTHER) for reason in ("status:review", "handoff_pending")
+                    ))
+                    seen = dict(runtime["seen_event_keys"])
+
+                    self.assign(self.TASK, self.OWNER, self.NEW)
+                    self.assertEqual(self.queued(), before)  # `assign` owns the board, not the queue
+                    for _round in range(3):
+                        self.sync()
+                        self.tick(runtime)
+                    self.assertEqual(runtime["seen_event_keys"], {**runtime["seen_event_keys"], **seen})
+                    runtime = self.restarted(runtime, lost=lost)
+                    for replay in (True, False, False):
+                        self.tick(runtime, replay=replay)
+
+                    self.assertEqual(self.agents(self.TASK), [self.NEW], self.launched)
+                    self.assertNotIn((self.TASK, self.OLD), {row[:2] for row in self.queued()})
+                    # The same person's other, still valid handover is untouched.
+                    self.assertEqual(self.agents(self.OTHER), [self.OLD])
+                    self.assertEqual(self.terminated, [])
+
+    def test_reassignment_between_the_first_check_and_launch_stops_the_former_reviewer(self) -> None:
+        for reason in ("status:review", "handoff_pending"):
+            with self.subTest(reason=reason):
+                self.fresh()
+                runtime = self.board()
+                self.scan(runtime, replay=True)
+                events = runtime_state.load_event_queue(self.config)
+                runtime_state.replace_event_queue(
+                    self.config, original_events=events,
+                    retained_events=[e for e in events if (e["task_id"], e["reason"]) == (self.TASK, reason)],
+                )
+                (event,) = runtime_state.load_event_queue(self.config)
+                self.while_preparing = [lambda: self.assign(self.TASK, self.OWNER, self.NEW)]
+                supervisor.process_queue(self.config, runtime, {"agent_adapters": {}})
+                self.assertEqual(self.while_preparing, [])  # the first check let it through
+                self.assertEqual(self.launched, [])
+                record = runtime["queue"]["events"][event["event_id"]]
+                self.assertEqual((record["status"], record["skip_reason"]), ("completed", "stale_dispatch_event"))
+                for _round in range(3):
+                    self.tick(runtime)
+                self.assertEqual(self.agents(self.TASK), [self.NEW])
+
+    def test_a_current_notification_is_delivered_once_and_its_run_is_kept(self) -> None:
+        for reason in ("status:review", "handoff_pending"):
+            with self.subTest(reason=reason):
+                self.fresh()
+                runtime = self.board()
+                self.scan(runtime, replay=True)
+                events = runtime_state.load_event_queue(self.config)
+                first = next(e for e in events if (e["task_id"], e["reason"]) == (self.TASK, reason))
+                runtime_state.replace_event_queue(
+                    self.config, original_events=events, retained_events=[first, *(e for e in events if e is not first)]
+                )
+                for replay in (False, False, True):
+                    self.sync()
+                    self.tick(runtime, replay=replay)
+                self.assertEqual([row for row in self.launched if row[0] == self.TASK], [(self.TASK, self.OLD, reason)])
+                run = next(w for w in runtime["workers"].values() if w["task_id"] == self.TASK)
+                self.assertEqual((run["status"], self.terminated), ("running", []))
+
+                # Reviewed: nothing still queued about that review may start again.
+                self.command(self.OLD, "reopen", self.TASK, "Finding", "--reason=review_finding")
+                run["status"] = "completed"
+                for _round in range(3):
+                    self.tick(runtime)
+                self.assertEqual(self.agents(self.TASK), [self.OLD, self.OWNER])
+                self.assertNotIn((self.TASK, self.OLD), {row[:2] for row in self.queued()})
+
+    def test_a_handoff_wake_answers_only_for_the_handoff_it_was_queued_for(self) -> None:
+        runtime = self.board()
+        self.scan(runtime, replay=True)
+        (first,) = [e for e in runtime_state.load_event_queue(self.config)
+                    if (e["task_id"], e["reason"]) == (self.TASK, "handoff_pending")]
+
+        def resubmitted(state: dict[str, Any], _task: dict[str, Any]) -> None:
+            (sent,) = [h for h in state["handoffs"] if h["task_id"] == self.TASK]
+            state["handoffs"].append({**sent, "created_at": "2026-12-14T15:00:00Z"})
+            sent["status"] = "done"
+
+        self.edit(resubmitted)
+        self.scan(runtime)
+        second = [e for e in runtime_state.load_event_queue(self.config)
+                  if (e["task_id"], e["reason"]) == (self.TASK, "handoff_pending")][-1]
+        self.assertNotEqual(first["event_key"], second["event_key"])
+        index = supervisor.task_index_from_status(self.config, supervisor.load_status(self.config))
+        self.assertIn("no longer pending", supervisor.stale_dispatch_skip_message(self.config, first, index) or "")
+        self.assertIsNone(supervisor.stale_dispatch_skip_message(self.config, second, index))
+        # Without the handoffs of the same read, or the original one, nothing supports it.
+        self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, second, dict(index)))
+        self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, {**second, "metadata": {}}, index))
+
+    def test_a_handoff_left_pending_for_a_former_reviewer_does_not_wake_them(self) -> None:
+        """An `assign` that could not settle the handoff leaves it pending on the board."""
+        runtime = self.board()
+        self.scan(runtime, replay=True)
+        self.edit(lambda _state, task: task.update(reviewer=self.NEW))
+        self.assertEqual(
+            [(h["to"], h["status"]) for h in ai_status.load_state()["handoffs"] if h["task_id"] == self.TASK],
+            [(self.OLD, "pending")],
+        )
+        for replay in (False, False, False, True):
+            self.tick(runtime, replay=replay)
+        self.assertEqual(self.agents(self.TASK), [self.NEW])
+        self.assertNotIn((self.TASK, self.OLD), {row[:2] for row in self.queued()})
+
+    def test_boot_recovery_and_retry_judge_a_notification_by_the_same_rule(self) -> None:
+        for reassigned in (True, False):
+            with self.subTest(reassigned=reassigned):
+                self.fresh()
+                runtime = self.board()
+                self.scan(runtime, replay=True)
+                self.tick(runtime)
+                run = next(w for w in runtime["workers"].values() if w["task_id"] == self.TASK)
+                self.assertIsNone(worker_failure_policy._execution_authority_refusal(self.config, run))
+                # The supervisor stops, its run is gone, and the board moves on.
+                runtime["workers"].pop(run["run_id"])
+                Path(self.config["paths"]["state_file"]).write_text(json.dumps(runtime), encoding="utf-8")
+                event_id = run["queue_event_id"]
+                self.assertEqual(runtime["queue"]["events"][event_id]["status"], "started")
+                if reassigned:
+                    self.assign(self.TASK, self.OWNER, self.NEW)
+                    self.assertIsNotNone(worker_failure_policy._execution_authority_refusal(self.config, run))
+                supervisor.reconcile_runtime_on_boot(self.config, runtime)
+                self.assertEqual(
+                    runtime["queue"]["events"][event_id]["status"], "completed" if reassigned else "queued"
+                )
+                for _round in range(3):
+                    self.tick(runtime)
+                self.assertEqual(self.agents(self.TASK), [self.OLD, self.NEW if reassigned else self.OLD])
 
 
 if __name__ == "__main__":
