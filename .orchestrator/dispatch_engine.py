@@ -2568,6 +2568,7 @@ def higher_priority_ready_task_exists(
     current_task_rank = task_priority_rank(current_task)
     current_key = (current_task_rank, current_priority)
     higher_priority_task_ids: set[str] = set()
+    candidate_reasons: dict[str, str] = {}
     slot_count = len(logical_worker_slot_ids(config, logical_agent_id))
     urgent_priority_cutoff = dispatch_reason_priority(REASON_OWNED_FINALIZE)
 
@@ -2648,17 +2649,8 @@ def higher_priority_ready_task_exists(
                 and candidate_task_rank >= current_task_rank
             ):
                 continue
-            # The worktree half of the dispatcher's gate. A candidate whose
-            # worktree lease was refused (uncommitted changes, an unfinished git
-            # operation, a missing checkout) is refused again at launch, so
-            # ending a worker for it only frees a slot nobody fills -- the same
-            # card then re-dispatches and is preempted again. Only a verified
-            # repair lifts this; reaching the dispatch retry time or reassigning
-            # the card does not touch the worktree. Checked last because it is
-            # the one condition here that reads the filesystem.
-            if unrepaired_worktree_lease_block(state, task) is not None:
-                continue
             higher_priority_task_ids.add(str(task_id))
+            candidate_reasons[str(task_id)] = dispatch_priority_reason(candidate_priority)
 
     if not higher_priority_task_ids:
         return False
@@ -2726,7 +2718,27 @@ def higher_priority_ready_task_exists(
     agent_capacity = agent_dispatch_capacity(config, logical_agent_id)
     free_slots = max(0, agent_capacity - occupied_count)
     unserved_higher_priority = higher_priority_task_ids - served_higher_priority_task_ids
-    return len(unserved_higher_priority) > free_slots
+    if len(unserved_higher_priority) <= free_slots:
+        return False
+    # The worktree half of the dispatcher's gate. A candidate the workspace
+    # preparation would refuse (uncommitted changes, an unfinished git
+    # operation, the wrong branch, an unresolvable submitted commit) is refused
+    # again at launch, so ending a worker for it only frees a slot nobody fills
+    # -- the same card then re-dispatches and is preempted again. Asked last,
+    # and only once a worker would otherwise be ended, because it is the one
+    # condition here that reads the candidate's checkout.
+    takeable = 0
+    for task_id in sorted(unserved_higher_priority):
+        if (
+            worktree_takeover_refusal(
+                config, effective_state, task_map[task_id], candidate_reasons[task_id], agent_name
+            )
+            is None
+        ):
+            takeable += 1
+            if takeable > free_slots:
+                return True
+    return False
 
 @_entrypoint
 
@@ -2994,32 +3006,74 @@ def lease_block_retry_after_seconds(config: dict[str, Any]) -> float:
     return value if value > 0 else LEASE_BLOCK_RETRY_AFTER_SECONDS
 
 
+def _worktree_lease_block_entry(state: dict[str, Any] | None, task: dict[str, Any]) -> dict[str, Any] | None:
+    task_id = str(task.get("id") or "")
+    entry = ((state or {}).get("worker_worktree_lease_blocks") or {}).get(normalize_agent_id(task_id) or task_id)
+    return entry if isinstance(entry, dict) else None
+
+
+@_entrypoint
+def worktree_takeover_refusal(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    task: dict[str, Any],
+    reason: str,
+    target_agent: str | None,
+) -> str | None:
+    """Why this agent could not lease the task's worktree now, or None.
+
+    This is the one worktree-takeover judgement shared by dispatch and by
+    priority preemption: the read-only half of the preparation every launch
+    runs. It needs no recorded block, so a candidate is confirmed before the
+    first worker is ended for it, and nothing but the checkout, branch and
+    commits themselves changes its answer -- not an elapsed retry window, and
+    not a reassignment.
+
+    A fleet that names no worktree root leases no worktrees at all, so there
+    is nothing about the candidate to judge unless a refusal is on record.
+    """
+    if (
+        not worker_workspace.worker_worktree_settings(config)["root_configured"]
+        and _worktree_lease_block_entry(state, task) is None
+    ):
+        return None
+    return worker_workspace.worker_workspace_lease_refusal(
+        config,
+        state,
+        DeliveryRequest(
+            agent_id=normalize_agent_id(str(target_agent or "")),
+            provider="",
+            delivery_mode="",
+            message="",
+            task_id=str(task.get("id") or ""),
+            reason=reason,
+            metadata={"task": task},
+        ),
+        target_agent=target_agent,
+    )
+
+
 @_entrypoint
 def unrepaired_worktree_lease_block(
     state: dict[str, Any] | None,
     task: dict[str, Any],
+    reason: str,
+    *,
+    config: dict[str, Any] | None = None,
+    target_agent: str | None = None,
 ) -> dict[str, Any] | None:
-    """The recorded lease block on this task's worktree that is not verified repaired.
+    """The recorded lease block on this task that is not verified repaired.
 
-    This is the one worktree-takeover judgement shared by dispatch and by
-    priority preemption. The repair check reads the recorded worktree directly
-    (`is_worktree_lease_block_repaired`), so it can be re-run every poll without
-    stopping whichever worker currently holds a slot, and it is the only thing
-    that lifts the block here: an elapsed retry window or a changed owner,
-    reviewer or status alters nothing about the worktree the lease refused.
-
-    Dispatch layers its retry window and dispatch signature on top of this so a
-    free slot can still re-attempt the lease. Preemption does not: ending a
-    running worker for a candidate whose worktree is still refused only empties
-    a slot the candidate cannot take.
+    Verified means the workspace preparation would accept the task now. Without
+    the config that names the repository and branch nothing can be verified, so
+    the block stands and only its retry window or signature can expire it.
     """
-    task_id = str(task.get("id") or "")
-    entry = ((state or {}).get("worker_worktree_lease_blocks") or {}).get(
-        normalize_agent_id(task_id) or task_id
-    )
-    if not isinstance(entry, dict):
+    entry = _worktree_lease_block_entry(state, task)
+    if entry is None:
         return None
-    if worker_workspace.is_worktree_lease_block_repaired(entry):
+    if config is not None and (
+        worktree_takeover_refusal(config, state or {}, task, reason, target_agent) is None
+    ):
         return None
     return entry
 
@@ -3032,6 +3086,8 @@ def worktree_block_still_matches_dispatch(
     task_map: dict[str, dict[str, Any]],
     *,
     retry_after_seconds: float = LEASE_BLOCK_RETRY_AFTER_SECONDS,
+    config: dict[str, Any] | None = None,
+    target_agent: str | None = None,
 ) -> bool:
     """Do not recreate an identical wake after a fail-closed worktree block.
 
@@ -3048,10 +3104,12 @@ def worktree_block_still_matches_dispatch(
     back on its own while a genuinely stuck one still costs one attempt per
     window rather than one per tick.
     """
-    entry = unrepaired_worktree_lease_block(state, task)
+    entry = _worktree_lease_block_entry(state, task)
     if entry is None:
         return False
     if str(entry.get("dispatch_signature") or "") != ready_dispatch_signature(task, reason, task_map):
+        return False
+    if unrepaired_worktree_lease_block(state, task, reason, config=config, target_agent=target_agent) is None:
         return False
     if entry.get("escalated"):
         # An escalated block retries on a much longer window -- it does not stop.
@@ -3965,6 +4023,8 @@ def dispatch_ready_tasks(
                         reason,
                         task_map,
                         retry_after_seconds=lease_block_retry_after_seconds(config),
+                        config=config,
+                        target_agent=target_agent,
                     ):
                         # An escalated block is terminal until something changes, so it
                         # has to appear where an owner looks. Between 2026-08-19 and
@@ -4197,6 +4257,8 @@ def dispatch_ready_tasks(
                 reason,
                 task_map,
                 retry_after_seconds=lease_block_retry_after_seconds(config),
+                config=config,
+                target_agent=target_agent,
             ):
                 agent_deferred_task_ids.add(task_id)
                 continue

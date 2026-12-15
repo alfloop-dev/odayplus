@@ -190,15 +190,18 @@ def _init_test_git_repo(path: Path) -> str:
     return head_proc.stdout.strip()
 
 
+def _registered_task_checkout(tmp_path: Path, task: dict) -> tuple[dict, Path, str]:
+    """The task's own registered worktree, and the config that leases it."""
+    fleet = _NativeFleet(tmp_path, task)
+    branch = f"task/{task['id']}"
+    worktree = tmp_path / "worktrees" / "pantheon" / task["id"].lower()
+    fleet.git(fleet.checkout, "worktree", "add", "-b", branch, str(worktree), "origin/dev")
+    return fleet.config, worktree, fleet.base
+
+
 def test_worktree_lease_block_with_zero_byte_ai_status_lock_suppresses_and_clearing_recovers_immediately(
     tmp_path: Path,
 ) -> None:
-    repo_path = tmp_path / "worktree"
-    _init_test_git_repo(repo_path)
-
-    lock_file = repo_path / "ai-status.json.lock"
-    lock_file.write_bytes(b"")
-
     task = {
         "id": "ORCH-DISPATCH-RETRY-AUTHORITY-001",
         "status": "in_progress",
@@ -209,7 +212,9 @@ def test_worktree_lease_block_with_zero_byte_ai_status_lock_suppresses_and_clear
     task_map = {task["id"]: task}
     reason = "owned_in_progress_dispatch"
 
-    config: dict = {"worker_runtime": {"lease_block_escalate_after": 5}}
+    config, repo_path, _head_sha = _registered_task_checkout(tmp_path, task)
+    lock_file = repo_path / "ai-status.json.lock"
+    lock_file.write_bytes(b"")
     state: dict = {}
 
     count = worker_workspace._record_worktree_lease_block(
@@ -234,6 +239,8 @@ def test_worktree_lease_block_with_zero_byte_ai_status_lock_suppresses_and_clear
             reason,
             task_map,
             retry_after_seconds=1800.0,
+            config=config,
+            target_agent=task["owner"],
         )
         is True
     )
@@ -247,6 +254,8 @@ def test_worktree_lease_block_with_zero_byte_ai_status_lock_suppresses_and_clear
             reason,
             task_map,
             retry_after_seconds=1800.0,
+            config=config,
+            target_agent=task["owner"],
         )
         is False
     )
@@ -363,12 +372,6 @@ def test_first_dirty_block_fails_closed_and_records_state_without_provider_slot(
 def test_dirty_worktree_committed_locally_recovers_immediately_without_remote_push(
     tmp_path: Path,
 ) -> None:
-    repo_path = tmp_path / "worktree_commit"
-    _init_test_git_repo(repo_path)
-
-    task_file = repo_path / "task_work.py"
-    task_file.write_text("x = 1\n", encoding="utf-8")
-
     task = {
         "id": "TASK-LOCAL-COMMIT-001",
         "status": "in_progress",
@@ -378,7 +381,8 @@ def test_dirty_worktree_committed_locally_recovers_immediately_without_remote_pu
     }
     task_map = {task["id"]: task}
     reason = "owned_in_progress_dispatch"
-    config: dict = {}
+    config, repo_path, _head_sha = _registered_task_checkout(tmp_path, task)
+    (repo_path / "task_work.py").write_text("x = 1\n", encoding="utf-8")
     state: dict = {}
 
     worker_workspace._record_worktree_lease_block(
@@ -396,7 +400,9 @@ def test_dirty_worktree_committed_locally_recovers_immediately_without_remote_pu
 
     # Still dirty
     assert (
-        dispatch_engine.worktree_block_still_matches_dispatch(state, task, reason, task_map) is True
+        dispatch_engine.worktree_block_still_matches_dispatch(
+            state, task, reason, task_map, config=config, target_agent=task["owner"]
+        ) is True
     )
 
     # Operator commits task-owned dirt locally
@@ -410,7 +416,9 @@ def test_dirty_worktree_committed_locally_recovers_immediately_without_remote_pu
 
     # Now clean -> immediately eligible
     assert (
-        dispatch_engine.worktree_block_still_matches_dispatch(state, task, reason, task_map)
+        dispatch_engine.worktree_block_still_matches_dispatch(
+            state, task, reason, task_map, config=config, target_agent=task["owner"]
+        )
         is False
     )
 
@@ -418,12 +426,6 @@ def test_dirty_worktree_committed_locally_recovers_immediately_without_remote_pu
 def test_unresolved_git_operation_suppresses_and_finishing_recovers_immediately(
     tmp_path: Path,
 ) -> None:
-    repo_path = tmp_path / "worktree_git_op"
-    head_sha = _init_test_git_repo(repo_path)
-
-    merge_head = repo_path / ".git" / "MERGE_HEAD"
-    merge_head.write_text(head_sha + "\n", encoding="utf-8")
-
     task = {
         "id": "TASK-GIT-OP-001",
         "status": "in_progress",
@@ -433,7 +435,9 @@ def test_unresolved_git_operation_suppresses_and_finishing_recovers_immediately(
     }
     task_map = {task["id"]: task}
     reason = "owned_in_progress_dispatch"
-    config: dict = {}
+    config, repo_path, head_sha = _registered_task_checkout(tmp_path, task)
+    merge_head = Path(_NativeFleet.git(repo_path, "rev-parse", "--absolute-git-dir")) / "MERGE_HEAD"
+    merge_head.write_text(head_sha + "\n", encoding="utf-8")
     state: dict = {}
 
     worker_workspace._record_worktree_lease_block(
@@ -451,7 +455,9 @@ def test_unresolved_git_operation_suppresses_and_finishing_recovers_immediately(
 
     # In-progress git operation -> suppressed
     assert (
-        dispatch_engine.worktree_block_still_matches_dispatch(state, task, reason, task_map) is True
+        dispatch_engine.worktree_block_still_matches_dispatch(
+            state, task, reason, task_map, config=config, target_agent=task["owner"]
+        ) is True
     )
 
     # Git operation finishes (e.g. merge completed / MERGE_HEAD cleared)
@@ -459,7 +465,9 @@ def test_unresolved_git_operation_suppresses_and_finishing_recovers_immediately(
 
     # Now clean and no git op -> immediately eligible
     assert (
-        dispatch_engine.worktree_block_still_matches_dispatch(state, task, reason, task_map)
+        dispatch_engine.worktree_block_still_matches_dispatch(
+            state, task, reason, task_map, config=config, target_agent=task["owner"]
+        )
         is False
     )
 
@@ -586,14 +594,6 @@ def test_missing_or_deleted_worktree_path_maintains_suppression(tmp_path: Path) 
 
 
 def test_worktree_with_materialized_context_seed_recovers_immediately(tmp_path: Path) -> None:
-    repo_path = tmp_path / "worktree_mat_context"
-    head_sha = _init_test_git_repo(repo_path)
-
-    # Materialized seed file allowed by orchestrator
-    guide_file = repo_path / "AI_COLLABORATION_GUIDE.md"
-    guide_file.write_text("# Guide\n", encoding="utf-8")
-    mat_paths = ["AI_COLLABORATION_GUIDE.md"]
-
     task = {
         "id": "TASK-MAT-SEED-001",
         "status": "in_progress",
@@ -603,8 +603,12 @@ def test_worktree_with_materialized_context_seed_recovers_immediately(tmp_path: 
     }
     task_map = {task["id"]: task}
     reason = "owned_in_progress_dispatch"
-    config: dict = {}
-    state: dict = {}
+    config, repo_path, head_sha = _registered_task_checkout(tmp_path, task)
+    # Materialized seed file allowed by orchestrator
+    guide_file = repo_path / "AI_COLLABORATION_GUIDE.md"
+    guide_file.write_text("# Guide\n", encoding="utf-8")
+    mat_paths = ["AI_COLLABORATION_GUIDE.md"]
+    state: dict = {"worker_worktrees": {"leases": {task["id"]: {"materialized_context_files": mat_paths}}}}
 
     worker_workspace._record_worktree_lease_block(
         config,
@@ -627,7 +631,9 @@ def test_worktree_with_materialized_context_seed_recovers_immediately(tmp_path: 
     assert identity.startswith("orchestrator_seed_only:")
     assert identity.endswith(f":{head_sha}")
     assert (
-        dispatch_engine.worktree_block_still_matches_dispatch(state, task, reason, task_map)
+        dispatch_engine.worktree_block_still_matches_dispatch(
+            state, task, reason, task_map, config=config, target_agent=task["owner"]
+        )
         is False
     )
 
@@ -6431,273 +6437,398 @@ def test_approved_pr_with_unfinished_dependency_is_not_admitted() -> None:
 
 # --- Preemption shares the dispatcher's worktree takeover judgement ----------
 #
-# A P0 card whose worktree lease kept being refused for uncommitted changes
-# never reached a worker, yet `higher_priority_ready_task_exists` kept counting
-# it as ready, so a clean P1 finalize worker on the same agent was ended again
-# and again for a slot the P0 could not take. Preemption now asks the same
-# `unrepaired_worktree_lease_block` question the dispatcher's lease gate asks.
+# A P0 card whose worktree lease kept being refused never reached a worker, yet
+# `higher_priority_ready_task_exists` kept counting it as ready, so a clean P1
+# finalize worker was ended again and again for a slot the P0 could not take.
+# Judging the checkout by cleanliness alone left two holes: a clean checkout on
+# the wrong branch looked repaired and kept ending the worker, and a task with
+# no checkout never looked repaired once its submitted commit had arrived.
+#
+# These run the native loop -- `poll_workers`, `dispatch_ready_tasks`,
+# `process_queue`, `prepare_worker_workspace` -- against real repositories.
+# Every lease block is one the preparation itself recorded. Only the provider
+# delivery, the process signals and the canonical board writer are stood in for.
 
-DIRTY_P0_TASK_ID = "P0-DIRTY-WORKTREE"
-DIRTY_P0_REASON = REASON_OWNED_IN_PROGRESS
-DIRTY_P0_HEAD = "c0ffee00" * 5
+TAKEOVER_TASK_ID = "P0-TAKEOVER-001"
+TAKEOVER_BRANCH = f"task/{TAKEOVER_TASK_ID}"
 
 
-def _dirty_p0_candidate(owner: str = "Codex2") -> dict:
+def _takeover_task(**extra) -> dict:
     return {
-        "id": DIRTY_P0_TASK_ID,
+        "id": TAKEOVER_TASK_ID,
         "status": "in_progress",
-        "owner": owner,
-        "reviewer": "Claude",
+        "owner": "Codex2",
+        "reviewer": "Antigravity7",
         "priority": "P0",
         "depends_on": [],
+        **extra,
     }
 
 
-def _codex2_finalize_worker(run_id: str = "run-codex2-finalize") -> dict:
-    now_iso = supervisor.utc_now()
-    return {
-        "run_id": run_id,
-        "task_id": "P1-FINALIZE-001",
-        "provider": "codex",
-        "agent_id": "codex2_slot_1",
-        "logical_agent_id": "codex2",
-        "status": "running",
-        "queue_event_id": f"evt-{run_id}",
-        "pid": 4244,
-        "last_event_at": now_iso,
-        "last_heartbeat_at": now_iso,
-        "request_snapshot": {"reason": REASON_OWNED_FINALIZE},
-    }
+class _NativeFleet:
+    """One supervisor over an isolated origin, registry checkout and worktree root."""
 
+    def __init__(self, tmp_path: Path, candidate: dict, *, slot_count: int = 1) -> None:
+        self.root = tmp_path
+        self.origin = tmp_path / "origin.git"
+        self.checkout = tmp_path / "checkout"
+        self.author = tmp_path / "author"
+        self.git(tmp_path, "init", "--bare", "-b", "dev", str(self.origin))
+        self.git(tmp_path, "clone", str(self.origin), str(self.author))
+        self.identify(self.author)
+        self.git(self.author, "checkout", "-B", "dev")
+        # The context every P0 launch must find, tracked as it is in the fleet's
+        # own repository.
+        for name in ("worker-anchor-commit.md", "task-closeout-finalization.md"):
+            skill = self.author / ".orchestrator" / "skills" / name
+            skill.parent.mkdir(parents=True, exist_ok=True)
+            skill.write_text(f"# {name}\n", encoding="utf-8")
+        self.git(self.author, "add", ".orchestrator")
+        self.commit(self.author, "README.md", "base\n")
+        self.git(self.author, "push", "origin", "dev")
+        self.git(tmp_path, "clone", "--branch", "dev", str(self.origin), str(self.checkout))
+        self.identify(self.checkout)
+        self.base = self.git(self.checkout, "rev-parse", "HEAD")
 
-def _finalize_task() -> dict:
-    return {
-        "id": "P1-FINALIZE-001",
-        "status": "review_approved",
-        "owner": "Codex2",
-        "reviewer": "Claude",
-        "priority": "P1",
-        "depends_on": [],
-        "approved_head": PREEMPT_REVIEW_HEAD,
-    }
-
-
-def _refuse_dirty_lease(config: dict, state: dict, task: dict, task_map: dict, repo: Path) -> None:
-    """One lease refusal, recorded the way `prepare_worker_workspace` and the
-    queue preflight record it."""
-    worker_workspace._record_worktree_lease_block(
-        config,
-        state,
-        task_id=task["id"],
-        refresh_status="skipped_dirty_worktree: 1 dirty change (1 untracked): wip.py",
-        message="Cannot lease isolated worker worktree: dirty changes",
-        worktree_path=repo,
-    )
-    entry = state["worker_worktree_lease_blocks"][supervisor.normalize_agent_id(task["id"])]
-    entry["dispatch_signature"] = dispatch_engine.ready_dispatch_signature(task, DIRTY_P0_REASON, task_map)
-
-
-def _dispatch_round(cfg: dict, task_map: dict, lease_blocks: dict) -> list[dict]:
-    """One real `dispatch_ready_tasks` tick for Codex2 with a free slot."""
-    idle_state = {"workers": {}, "queue": {"events": {}}, "worker_worktree_lease_blocks": lease_blocks}
-    queued: list[dict] = []
-    with (
-        mock.patch.object(supervisor, "load_status", return_value={"tasks": list(task_map.values())}),
-        mock.patch.object(supervisor, "load_event_queue", return_value=[]),
-        mock.patch.object(supervisor, "commit_canonical_task_transition", return_value=True),
-        mock.patch.object(supervisor, "write_activity_log"),
-        mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
-        mock.patch.object(
-            supervisor, "queue_delivery_event", side_effect=lambda _c, evt: queued.append(evt) or True
-        ),
-    ):
-        supervisor.dispatch_ready_tasks(cfg, idle_state, agent_ids_override=["codex2"])
-    return [evt for evt in queued if evt.get("task_id") == DIRTY_P0_TASK_ID]
-
-
-def _lease_block_fixture(tmp_path: Path, slot_count: int = 1):
-    cfg = _preemption_config(slot_count=slot_count)
-    cfg["worker_runtime"]["lease_block_escalate_after"] = 5
-    repo = tmp_path / "p0-dirty-worktree"
-    _init_test_git_repo(repo)
-    (repo / "wip.py").write_text("x = 1\n", encoding="utf-8")
-    candidate = _dirty_p0_candidate()
-    task_map = {"P1-FINALIZE-001": _finalize_task(), DIRTY_P0_TASK_ID: candidate}
-    worker = _codex2_finalize_worker()
-    state = _codex2_state(worker)
-    return cfg, repo, candidate, task_map, worker, state
-
-
-def _set_block_age(state: dict, seconds: float) -> None:
-    entry = state["worker_worktree_lease_blocks"][supervisor.normalize_agent_id(DIRTY_P0_TASK_ID)]
-    entry["last_at"] = (datetime.now(UTC) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def test_unrepaired_worktree_block_never_preempts_a_finalize_across_rounds_retry_or_reassignment(
-    tmp_path: Path,
-) -> None:
-    cfg, repo, candidate, task_map, worker, state = _lease_block_fixture(tmp_path)
-
-    with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD):
-        # Positive control: with no lease block on record the P0 outranks the
-        # P1 finalize and the native dispatcher hands it out, so a refusal below
-        # is the lease block and nothing else.
-        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
-            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is True
-        assert len(_dispatch_round(cfg, task_map, {})) == 1
-
-        identity_before = worker_workspace.compute_worktree_state_identity(repo)
-        assert identity_before.startswith("owner_dirty:")
-
-        # The incident shape: consecutive lease refusals until escalation, each
-        # round both dispatching for real and asking whether to preempt.
-        for _round in range(6):
-            _refuse_dirty_lease(cfg, state, candidate, task_map, repo)
-            assert _dispatch_round(cfg, task_map, state["worker_worktree_lease_blocks"]) == []
-            with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
-                assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
-        entry = state["worker_worktree_lease_blocks"][supervisor.normalize_agent_id(DIRTY_P0_TASK_ID)]
-        assert entry["escalated"] is True
-        recorded = json.loads(json.dumps(entry))
-
-        # Reaching the retry time lets dispatch re-attempt the lease on a free
-        # slot, but it repairs nothing, so it is still no reason to end a worker.
-        _set_block_age(state, 3 * 3600)
-        recorded["last_at"] = entry["last_at"]
-        assert not dispatch_engine.worktree_block_still_matches_dispatch(
-            state, candidate, DIRTY_P0_REASON, task_map
-        )
-        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
-            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
-
-        # A reassignment changes the dispatch signature, not the worktree.
-        _set_block_age(state, 10)
-        recorded["last_at"] = entry["last_at"]
-        entry["dispatch_signature"] = dispatch_engine.ready_dispatch_signature(
-            _dirty_p0_candidate(owner="Antigravity7"), DIRTY_P0_REASON, task_map
-        )
-        recorded["dispatch_signature"] = entry["dispatch_signature"]
-        assert not dispatch_engine.worktree_block_still_matches_dispatch(
-            state, candidate, DIRTY_P0_REASON, task_map
-        )
-        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
-            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
-
-    # The checks only read: the candidate worktree and its lease block are
-    # exactly as the refusal left them.
-    assert worker_workspace.compute_worktree_state_identity(repo) == identity_before
-    assert state["worker_worktree_lease_blocks"][supervisor.normalize_agent_id(DIRTY_P0_TASK_ID)] == recorded
-
-
-def test_repaired_worktree_restores_preemption_only_when_the_slot_is_needed(tmp_path: Path) -> None:
-    cfg, repo, candidate, task_map, worker, state = _lease_block_fixture(tmp_path)
-
-    with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD):
-        for _round in range(5):
-            _refuse_dirty_lease(cfg, state, candidate, task_map, repo)
-        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
-            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
-
-        # The candidate's owner commits the work; nothing else changes - not the
-        # retry clock, not the task record, not the block entry.
-        subprocess.run(["git", "add", "wip.py"], cwd=repo, capture_output=True, check=True)
-        subprocess.run(["git", "commit", "-m", "save wip"], cwd=repo, capture_output=True, check=True)
-        key = supervisor.normalize_agent_id(DIRTY_P0_TASK_ID)
-        assert key in state["worker_worktree_lease_blocks"]
-
-        # Re-checked without touching the running worker, the P0 regains its
-        # normal priority, and the native dispatcher hands it out again.
-        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
-            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is True
-        assert len(_dispatch_round(cfg, task_map, state["worker_worktree_lease_blocks"])) == 1
-        assert worker["status"] == "running"
-        assert key in state["worker_worktree_lease_blocks"]
-
-        # Already being served by a queued wake: nothing to free a slot for.
-        queued_wake = {
-            "event_id": "evt-p0-queued",
-            "task_id": DIRTY_P0_TASK_ID,
-            "target_agent": "codex2",
-            "target_display_name": "Codex2",
-            "reason": DIRTY_P0_REASON,
+        self.config = _preemption_config(slot_count=slot_count)
+        self.config["agents"]["claude"]["worker_slots"] = ["claude_slot_1"]
+        self.config["agents"]["claude_slot_1"] = {
+            "id": "claude_slot_1",
+            "display_name": "Claude",
+            "provider": "claude",
+            "dispatch_slot_for": "claude",
         }
-        with mock.patch.object(supervisor, "load_event_queue", return_value=[queued_wake]):
-            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
+        self.config["paths"] = {
+            "status_file": str(tmp_path / "ai-status.json"),
+            "activity_log": str(tmp_path / "activity.jsonl"),
+            "event_queue": str(tmp_path / "events.jsonl"),
+            "state_file": str(tmp_path / "state.json"),
+        }
+        self.config["branch_workflow"] = {"task_branch_prefix": "task/", "dev_branch": "dev"}
+        self.config["coordination"] = {
+            "repositories": {
+                "pantheon": {"repo": None, "local_path": str(self.checkout), "default_branch": "dev"}
+            }
+        }
+        self.config["worker_worktrees"] = {"root": str(tmp_path / "worktrees")}
+        self.config["ready_dispatcher"]["helper_execution_lease"]["enabled"] = False
+        self.config["supervisor"] = {"stall_after_seconds": 300}
+        self.worktree = tmp_path / "worktrees" / "pantheon" / TAKEOVER_TASK_ID.lower()
 
-    # A free slot takes it before a running worker is ended.
-    cfg2, _repo2, _c2, task_map2, worker2, state2 = _lease_block_fixture(tmp_path / "free-slot", slot_count=2)
-    with (
-        mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD),
-        mock.patch.object(supervisor, "load_event_queue", return_value=[]),
-    ):
-        assert supervisor.higher_priority_ready_task_exists(cfg2, worker2, task_map2, state2) is False
+        self.candidate = candidate
+        self.tasks = [candidate]
+        self.state: dict = {"workers": {}, "queue": {"events": {}}}
+        self.terminated: list[int] = []
+        self.launched: list[dict] = []
+        self.save_board()
 
-    # Already being served by another running worker of the same agent, with
-    # no slot left: the P0 is not waiting, so the finalize keeps its slot.
-    cfg3, _repo3, _c3, task_map3, worker3, state3 = _lease_block_fixture(tmp_path / "served")
-    serving = _codex2_finalize_worker(run_id="run-codex2-p0")
-    serving.update(
+    @staticmethod
+    def git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    def identify(self, repo: Path) -> None:
+        self.git(repo, "config", "user.name", "Test Runner")
+        self.git(repo, "config", "user.email", "test@example.invalid")
+
+    def commit(self, repo: Path, name: str, text: str) -> str:
+        (repo / name).write_text(text, encoding="utf-8")
+        self.git(repo, "add", name)
+        self.git(repo, "commit", "-m", f"write {name}")
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def save_board(self) -> None:
+        Path(self.config["paths"]["status_file"]).write_text(
+            json.dumps({"tasks": self.tasks}), encoding="utf-8"
+        )
+
+    def occupy(self, agent: str) -> dict:
+        """A healthy finalize worker holding one slot of `agent`."""
+        agent_id = agent.lower()
+        task_id = f"P1-FINALIZE-{agent.upper()}"
+        now_iso = supervisor.utc_now()
+        worker = {
+            "run_id": f"run-{agent_id}-finalize",
+            "task_id": task_id,
+            "provider": self.config["agents"][agent_id]["provider"],
+            "agent_id": f"{agent_id}_slot_1",
+            "logical_agent_id": agent_id,
+            "status": "running",
+            "queue_event_id": f"evt-{agent_id}-finalize",
+            "pid": 5000 + len(self.tasks),
+            "last_event_at": now_iso,
+            "last_heartbeat_at": now_iso,
+            "request_snapshot": {"reason": REASON_OWNED_FINALIZE},
+        }
+        self.tasks.append(
+            {
+                "id": task_id,
+                "status": "review_approved",
+                "owner": agent,
+                "reviewer": "Antigravity7",
+                "priority": "P1",
+                "depends_on": [],
+                "approved_head": self.base,
+            }
+        )
+        self.save_board()
+        self.state["workers"][worker["run_id"]] = worker
+        self.state["queue"]["events"][worker["queue_event_id"]] = {
+            "status": "started",
+            "run_id": worker["run_id"],
+        }
+        return worker
+
+    @property
+    def block(self) -> dict | None:
+        return (self.state.get("worker_worktree_lease_blocks") or {}).get(
+            supervisor.normalize_agent_id(TAKEOVER_TASK_ID)
+        )
+
+    def _launch(self, _config, state, _report, request, *, queue_event_id, **_kwargs):
+        run_id = f"run-takeover-{len(self.launched) + 1}"
+        self.launched.append({"reason": request.reason, "metadata": dict(request.metadata)})
+        now_iso = supervisor.utc_now()
+        state["workers"][run_id] = {
+            "run_id": run_id,
+            "task_id": request.task_id,
+            "provider": request.provider,
+            "agent_id": request.agent_id,
+            "logical_agent_id": request.metadata["logical_agent_id"],
+            "status": "running",
+            "queue_event_id": queue_event_id,
+            "pid": 9000 + len(self.launched),
+            "last_event_at": now_iso,
+            "last_heartbeat_at": now_iso,
+            "request_snapshot": {"reason": request.reason},
+        }
+        return True, run_id, {"auto_delivered": True}
+
+    def _native(self) -> ExitStack:
+        review_head = (self.candidate.get("review_submission") or {}).get("remote_sha")
+        stack = ExitStack()
+        for name, replacement in {
+            "load_approval_state": mock.Mock(return_value={"pending": [], "history": []}),
+            "load_provider_report": mock.Mock(return_value={}),
+            "retry_due_workers": mock.Mock(return_value=False),
+            "pid_is_alive": mock.Mock(return_value=True),
+            "detect_worker_failure": mock.Mock(return_value=None),
+            # The finalize workers sit at a clean terminal checkpoint, so all
+            # that protects them is whether a candidate can take their slot.
+            "worker_worktree_is_clean": mock.Mock(return_value=True),
+            "preserve_dead_worker_worktree": mock.Mock(),
+            "terminate_worker_pid": mock.Mock(side_effect=self.terminated.append),
+            "agent_auto_dispatch_block_reason": mock.Mock(return_value=None),
+            "sync_dispatched_task_status": mock.Mock(),
+            "sync_preempted_task_status": mock.Mock(),
+            "commit_canonical_task_transition": mock.Mock(return_value=True),
+            "start_worker_for_request": mock.Mock(side_effect=self._launch),
+        }.items():
+            stack.enter_context(mock.patch.object(supervisor, name, replacement))
+        stack.enter_context(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
+        stack.enter_context(
+            mock.patch.object(supervisor.runtime_ai_status, "resolve_task_sha", return_value=review_head)
+        )
+        stack.enter_context(
+            mock.patch.object(supervisor.runtime_ai_status, "task_pr_ci_status", return_value=("OPEN", "success"))
+        )
+        # The finalize cards sit at their approved heads; asking for real would
+        # fetch and query GitHub for this host's own repository.
+        stack.enter_context(
+            mock.patch.object(
+                supervisor.runtime_ai_status,
+                "resolve_task_checkout_sha",
+                side_effect=lambda task, *_args, **_kwargs: task.get("approved_head"),
+            )
+        )
+        return stack
+
+    def poll(self) -> None:
+        with self._native():
+            supervisor.poll_workers(self.config, self.state)
+
+    def dispatch(self) -> None:
+        """Queue and launch for the candidate's own agent, as one tick does."""
+        agent = self.candidate["reviewer" if self.candidate["status"] == "review" else "owner"]
+        with self._native():
+            supervisor.dispatch_ready_tasks(self.config, self.state, agent_ids_override=[agent.lower()])
+            supervisor.process_queue(self.config, self.state, {}, agent_ids_override=[agent.lower()])
+
+    def tick(self) -> None:
+        self.poll()
+        self.dispatch()
+
+    def footprint(self) -> tuple:
+        """Everything a read-only question must leave as it found it."""
+        return (
+            self.git(self.checkout, "for-each-ref"),
+            self.git(self.checkout, "worktree", "list", "--porcelain"),
+            worker_workspace.compute_worktree_state_identity(self.worktree),
+            self.git(self.worktree, "status", "--porcelain=v2", "--branch") if self.worktree.exists() else None,
+        )
+
+
+def _wrong_branch(fleet: _NativeFleet):
+    """A clean checkout at the task's path, on a branch that is not the task's."""
+    fleet.git(fleet.checkout, "worktree", "add", "-b", "task/SOMEONE-ELSE", str(fleet.worktree), "origin/dev")
+    return "wrong_branch", lambda: fleet.git(fleet.worktree, "switch", "-c", TAKEOVER_BRANCH)
+
+
+def _submitted_commit_missing(fleet: _NativeFleet):
+    """No checkout yet, and the submitted commit has not reached this repository."""
+    fleet.git(fleet.author, "switch", "-c", TAKEOVER_BRANCH)
+    head = fleet.commit(fleet.author, "submitted.txt", "submitted\n")
+    fleet.git(fleet.author, "push", "origin", TAKEOVER_BRANCH)
+    fleet.candidate.update(
         {
-            "task_id": DIRTY_P0_TASK_ID,
-            "agent_id": "codex2_slot_2",
-            "pid": 4245,
-            "request_snapshot": {"reason": DIRTY_P0_REASON},
+            "status": "review",
+            "owner": "Antigravity7",
+            "reviewer": "Codex2",
+            "review_submission": {
+                "pr_number": 4200,
+                "remote_sha": head,
+                **_source_evidence(head, "Antigravity7"),
+            },
         }
     )
-    state3["workers"][serving["run_id"]] = serving
-    state3["queue"]["events"][serving["queue_event_id"]] = {"status": "started", "run_id": serving["run_id"]}
-    with (
-        mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD),
-        mock.patch.object(supervisor, "load_event_queue", return_value=[]),
-        mock.patch.object(supervisor, "pid_is_alive", return_value=True),
-    ):
-        assert supervisor.higher_priority_ready_task_exists(cfg3, worker3, task_map3, state3) is False
+    fleet.save_board()
+    return "review_head_unavailable", lambda: fleet.git(
+        fleet.checkout, "fetch", "origin", f"+refs/heads/{TAKEOVER_BRANCH}:refs/remotes/origin/{TAKEOVER_BRANCH}"
+    )
 
 
-def test_poll_workers_keeps_the_finalize_worker_until_the_blocked_candidate_is_repaired(
-    tmp_path: Path,
-) -> None:
-    """The real `worker_lifecycle` preemption call, polled round after round."""
-    cfg, repo, candidate, task_map, worker, state = _lease_block_fixture(tmp_path)
-    cfg["supervisor"] = {"stall_after_seconds": 300}
-    status = {"tasks": list(task_map.values())}
+def _uncommitted_work(fleet: _NativeFleet):
+    fleet.git(fleet.checkout, "worktree", "add", "-b", TAKEOVER_BRANCH, str(fleet.worktree), "origin/dev")
+    (fleet.worktree / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    return "skipped_dirty_worktree", lambda: fleet.commit(fleet.worktree, "wip.py", "x = 1\n")
 
-    def poll() -> None:
-        with (
-            mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}),
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "load_event_queue", return_value=[]),
-            mock.patch.object(supervisor, "load_provider_report", return_value={}),
-            mock.patch.object(supervisor, "retry_due_workers", return_value=False),
-            mock.patch.object(supervisor, "pid_is_alive", return_value=True),
-            mock.patch.object(supervisor, "detect_worker_failure", return_value=None),
-            mock.patch.object(supervisor, "worker_matches_current_assignment", return_value=True),
-            # The finalize worker sits at a clean terminal checkpoint, so the
-            # only thing protecting it is whether a candidate can take its slot.
-            mock.patch.object(supervisor, "worker_worktree_is_clean", return_value=True),
-            mock.patch.object(supervisor, "preserve_dead_worker_worktree"),
-            mock.patch.object(supervisor, "sync_preempted_task_status"),
-            mock.patch.object(supervisor, "write_activity_log"),
-            mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
-        ):
-            supervisor.poll_workers(cfg, state)
-        return terminate
 
-    with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD):
-        for _round in range(6):
-            _refuse_dirty_lease(cfg, state, candidate, task_map, repo)
-            terminate = poll()
-            terminate.assert_not_called()
-            assert worker["status"] == "running"
-        # Past every retry window: still nothing repaired, still not preempted.
-        _set_block_age(state, 3 * 3600)
-        terminate = poll()
-        terminate.assert_not_called()
-        assert worker["status"] == "running"
+def _unfinished_git_operation(fleet: _NativeFleet):
+    fleet.git(fleet.checkout, "worktree", "add", "-b", TAKEOVER_BRANCH, str(fleet.worktree), "origin/dev")
+    fleet.commit(fleet.worktree, "ours.txt", "ours\n")
+    fleet.git(fleet.worktree, "switch", "-c", "task/INCOMING", "origin/dev")
+    fleet.commit(fleet.worktree, "theirs.txt", "theirs\n")
+    fleet.git(fleet.worktree, "switch", TAKEOVER_BRANCH)
+    fleet.git(fleet.worktree, "merge", "--no-ff", "--no-commit", "task/INCOMING")
+    return "unresolved_git_operation", lambda: fleet.git(fleet.worktree, "commit", "--no-edit")
 
-        subprocess.run(["git", "add", "wip.py"], cwd=repo, capture_output=True, check=True)
-        subprocess.run(["git", "commit", "-m", "save wip"], cwd=repo, capture_output=True, check=True)
-        terminate = poll()
-        terminate.assert_called_once_with(worker["pid"])
-        assert worker["status"] == "superseded"
-        assert "prioritize higher-priority" in worker["last_error"]
+
+@pytest.mark.parametrize(
+    "obstruct", [_wrong_branch, _submitted_commit_missing, _uncommitted_work, _unfinished_git_operation]
+)
+def test_a_refused_lease_never_ends_a_worker_and_a_repaired_one_ends_exactly_one(tmp_path: Path, obstruct) -> None:
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    expected_refusal, repair = obstruct(fleet)
+    role = "reviewer" if fleet.candidate["status"] == "review" else "owner"
+    untouched = fleet.footprint()
+
+    # With the slot free, the native dispatcher hands the P0 out and the real
+    # preparation refuses it. That refusal is the only source of the block.
+    fleet.dispatch()
+    assert fleet.launched == []
+    assert fleet.block is not None
+    assert fleet.block["refresh_status"].startswith(expected_refusal)
+    assert fleet.block["dispatch_signature"]
+
+    workers = [fleet.occupy("Codex2"), fleet.occupy("Claude")]
+
+    def still_refused() -> None:
+        fleet.tick()
+        assert fleet.terminated == []
+        assert [worker["status"] for worker in workers] == ["running", "running"]
+        assert fleet.launched == []
+
+    # Round one: inside the retry window.
+    still_refused()
+    # Round two: the retry time has passed, which repairs nothing.
+    fleet.block["last_at"] = (datetime.now(UTC) - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    still_refused()
+    # Round three: reassigned to another full agent, whose worker is as safe.
+    fleet.candidate[role] = "Claude"
+    fleet.save_board()
+    still_refused()
+    assert fleet.footprint() == untouched
+
+    # The obstruction is removed; nobody touches the block, the retry clock or
+    # the running workers.
+    repair()
+    assert fleet.block is not None
+    fleet.tick()
+    assert fleet.terminated == [workers[1]["pid"]]
+    assert [worker["status"] for worker in workers] == ["running", "superseded"]
+
+    # The freed slot is actually taken: the right checkout, under a lease.
+    assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+    assert lease["last_target_agent"] == "Claude"
+    assert fleet.block is None
+    if role == "reviewer":
+        assert fleet.git(fleet.worktree, "rev-parse", "HEAD") == fleet.candidate["review_submission"]["remote_sha"]
+        assert lease["base_relation"] == "review_head_pinned"
+    else:
+        assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
+
+    # Being served, it is not a reason to end anyone else.
+    for _round in range(3):
+        fleet.tick()
+    assert fleet.terminated == [workers[1]["pid"]]
+    assert len(fleet.launched) == 1
+
+
+@pytest.mark.parametrize("obstruct", [_wrong_branch, _submitted_commit_missing])
+def test_a_candidate_is_confirmed_before_the_first_worker_is_ended(tmp_path: Path, obstruct) -> None:
+    """No refusal is on record yet, so only asking can spare the first worker."""
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    _refusal, repair = obstruct(fleet)
+    worker = fleet.occupy("Codex2")
+    assert fleet.block is None
+
+    fleet.tick()
+    assert fleet.terminated == []
+
+    repair()
+    fleet.tick()
+    assert fleet.terminated == [worker["pid"]]
+    assert len(fleet.launched) == 1
+
+
+def test_a_task_without_any_checkout_or_branch_still_preempts(tmp_path: Path) -> None:
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    worker = fleet.occupy("Codex2")
+
+    fleet.tick()
+
+    assert fleet.terminated == [worker["pid"]]
+    assert fleet.git(fleet.worktree, "rev-parse", "HEAD") == fleet.base
+    assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
+
+
+def test_a_detached_checkout_left_by_a_reviewer_is_takeable(tmp_path: Path) -> None:
+    """Detached at a commit the task branch contains: preparation reattaches it."""
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    fleet.git(fleet.checkout, "worktree", "add", "-b", TAKEOVER_BRANCH, str(fleet.worktree), "origin/dev")
+    reviewed = fleet.commit(fleet.worktree, "reviewed.txt", "reviewed\n")
+    later = fleet.commit(fleet.worktree, "later.txt", "later\n")
+    fleet.git(fleet.worktree, "checkout", "--detach", reviewed)
+    worker = fleet.occupy("Codex2")
+
+    fleet.tick()
+
+    assert fleet.terminated == [worker["pid"]]
+    assert len(fleet.launched) == 1
+    assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
+    assert fleet.git(fleet.worktree, "rev-parse", "HEAD") == later
+
+
+def test_a_free_slot_takes_a_healthy_candidate_without_ending_a_worker(tmp_path: Path) -> None:
+    fleet = _NativeFleet(tmp_path, _takeover_task(), slot_count=2)
+    worker = fleet.occupy("Codex2")
+
+    for _round in range(3):
+        fleet.tick()
+
+    assert fleet.terminated == []
+    assert worker["status"] == "running"
+    assert len(fleet.launched) == 1
