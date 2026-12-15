@@ -15,6 +15,7 @@ if str(THIS_DIR) not in sys.path:
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import common
 import dispatch_engine
 import dispatch_policy
 import pytest
@@ -6586,6 +6587,9 @@ class _NativeFleet:
             supervisor.normalize_agent_id(TAKEOVER_TASK_ID)
         )
 
+    def _brief_path(self, task_id: str) -> Path:
+        return self.root / ".orchestrator" / "task-briefs" / f"{supervisor.normalize_agent_id(task_id)}.md"
+
     def _launch(self, _config, state, _report, request, *, queue_event_id, **_kwargs):
         run_id = f"run-takeover-{len(self.launched) + 1}"
         self.launched.append({"reason": request.reason, "metadata": dict(request.metadata)})
@@ -6626,6 +6630,8 @@ class _NativeFleet:
             "start_worker_for_request": mock.Mock(side_effect=self._launch),
         }.items():
             stack.enter_context(mock.patch.object(supervisor, name, replacement))
+        # Briefs belong to this fleet, not to the repository running the test.
+        stack.enter_context(mock.patch.object(common, "task_brief_path", side_effect=self._brief_path))
         stack.enter_context(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
         stack.enter_context(
             mock.patch.object(supervisor.runtime_ai_status, "resolve_task_sha", return_value=review_head)
