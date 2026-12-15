@@ -244,7 +244,7 @@ async function confirmNativePersistedResult({ page, request, browser }: {
     }> = [];
     if (input.url_manual) {
       await openNativeIntakeList(page);
-      await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+      await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
       await page.getByLabel("物件頁網址", { exact: true }).fill(input.url_manual.original_url);
       await page.getByRole("combobox", { name: /^正式收件範圍/ })
         .selectOption({ label: "不指定範圍（依目前帳號權限核對）" });
@@ -638,7 +638,7 @@ test("canonical native: 1 exact submission replay keeps one durable Intake witho
   const input = nativeBrowserInput();
   await loginNativeSession(page, input);
   await openNativeIntakeList(page);
-  await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+  await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
   const command = await submitNativeURL(page, input, input.fresh_urls.replay,
     "明確核對同一正式送件識別的合法重播，不能以相同網址猜測回執。");
   const replay = await page.request.post("/api/v1/canonical-intakes", {
@@ -1211,7 +1211,7 @@ test("canonical native: source policy fails closed for fresh blocked and unknown
   await openNativeIntakeList(page);
   for (const policy of ["SOURCE_BLOCKED", "POLICY_UNKNOWN"] as const) {
     const source = input.policy_sources[policy];
-    await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+    await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
     await expect(page.getByTestId("intake-submit-button")).toBeDisabled();
     await page.getByTestId("intake-url-input").fill(source.original_url);
     await page.getByRole("combobox", { name: /^正式收件範圍/ })
