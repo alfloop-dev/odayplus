@@ -5875,17 +5875,17 @@ def role_notification_execution_event(
     settings = ready_dispatch_settings(config)
     status = str(task.get("status") or "").lower()
     if status in normalized_status_set(settings.get("review_statuses"), ["review"]):
-        reason, head_field = REASON_REVIEW_READY, "review_head"
+        reason, observed_fields = REASON_REVIEW_READY, ("review_head", "pre_review_at")
     elif status in normalized_status_set(settings.get("finalize_statuses"), ["review_approved"]):
-        reason, head_field = REASON_OWNED_FINALIZE, "approved_head"
+        reason, observed_fields = REASON_OWNED_FINALIZE, ("approved_head",)
     else:
         return event
     target = display_name_for(config, str(event.get("target_agent") or ""))
     dispatch = build_dispatch_event(task, target, reason, task_map)
     metadata = dict(event.get("metadata") or {})
     queued_task = metadata.get("task") or {}
-    # Never fill a missing observed version from today's submission.
-    dispatch["task"][head_field] = queued_task.get(head_field)
+    # Never fill a missing observed version or pre-review from today's board.
+    dispatch["task"].update({field: queued_task.get(field) for field in observed_fields})
     metadata.update(task=dispatch["task"], notification_reason=event.get("reason"))
     return {
         **event,
@@ -5961,6 +5961,12 @@ def stale_dispatch_skip_message(
         )
         if not dispatched.get(head_field) or dispatched[head_field] != current_head:
             return f"Skipped stale queued wake event for {event.get('task_id')}: missing or changed {head_field}."
+        # A run is judged by whether a pre-review already existed when it was
+        # dispatched, so it may only start while the one it recorded still holds.
+        if reason == REASON_REVIEW_READY and dispatched.get("pre_review_at") != (
+            runtime_ai_status.current_pre_review(task) or {}
+        ).get("at"):
+            return f"Skipped stale queued wake event for {event.get('task_id')}: its pre-review changed."
     if reason == REASON_OWNED_FINALIZE and metadata.get("notification_reason"):
         target = display_name_for(config, str(event.get("target_agent") or ""))
         if dispatch_ops.dispatch_priority_for_task(config, task, target, task_map=task_map) != 1:

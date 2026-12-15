@@ -410,6 +410,12 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             **self.config["events"], "enqueue_runtime_events": watcher, "watch_handoffs": True,
         }
         self.config["worker_runtime"] = {**self.config.get("worker_runtime", {}), "supersede_grace_seconds": 0}
+        # The shipped config also lists `review` here. That credits any reviewer who
+        # exits from `review` before the rule under test (whether a pre-review is
+        # this run's own) is asked, so these boards use the in-code default.
+        self.config["ready_dispatcher"] = {
+            **self.config["ready_dispatcher"], "worker_terminal_statuses": ["done", "review_approved"],
+        }
         for task_id in (self.TASK, self.OTHER):
             self.assign(task_id, self.OWNER, self.OLD)
         state = ai_status.load_state()
@@ -449,13 +455,24 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
             for event in runtime_state.load_event_queue(self.config)
         ]
 
-    def tick(self, runtime: dict[str, Any], *, replay: bool = False) -> None:
+    def put_first(self, reason: str) -> dict[str, Any]:
+        """Let this task's latest `reason` wake be the next event consumed."""
+        events = runtime_state.load_event_queue(self.config)
+        first = [e for e in events if (e["task_id"], e["reason"]) == (self.TASK, reason)][-1]
+        runtime_state.replace_event_queue(
+            self.config, original_events=events, retained_events=[first, *(e for e in events if e is not first)],
+        )
+        return first
+
+    def tick(self, runtime: dict[str, Any], *, replay: bool = False, first: str | None = None) -> None:
         report = {"agent_adapters": {
             agent: {"can_auto_deliver": True, "supported": True, "delivery_mode": "fake"}
             for agent in self.config["agents"]
         }}
         if watch_events.enqueue_runtime_events_enabled(self.config):
             watch_events.run_scan(self.config, runtime, replay)
+        if first:
+            self.put_first(first)
         supervisor.poll_workers(self.config, runtime, provider_report=report)
         supervisor.reconcile_queue_records(self.config, runtime)
         supervisor.prune_event_queue(self.config, runtime)
@@ -542,11 +559,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 self.fresh()
                 runtime = self.board()
                 self.scan(runtime, replay=True)
-                events = runtime_state.load_event_queue(self.config)
-                first = next(e for e in events if (e["task_id"], e["reason"]) == (self.TASK, reason))
-                runtime_state.replace_event_queue(
-                    self.config, original_events=events, retained_events=[first, *(e for e in events if e is not first)]
-                )
+                self.put_first(reason)
                 for replay in (False, False, True):
                     self.sync()
                     self.tick(runtime, replay=replay)
@@ -565,9 +578,14 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
     def test_a_preliminary_review_is_not_repeated_on_its_head_before_ci_is_green(self) -> None:
         # How the reviewer was started: by the dispatcher after a reassignment, or
         # by either of the two wakes that are queued together without one.
+        # `wake` is the notification consumed first once CI is green.
         for started_by in ("review_ready_dispatch", "status:review", "handoff_pending"):
-            for watcher, lost in ((True, False), (True, True), (False, False)):
-                with self.subTest(started_by=started_by, watcher=watcher, watcher_state_lost=lost):
+            for (watcher, lost), wake in product(
+                ((True, False), (True, True), (False, False)), ("status:review", "handoff_pending"),
+            ):
+                if (started_by, wake) == ("review_ready_dispatch", "handoff_pending"):
+                    continue  # `assign` settled the only handoff and opened none
+                with self.subTest(started_by=started_by, watcher=watcher, watcher_state_lost=lost, wake=wake):
                     self.fresh()
                     ai_status.task_pr_ci_status.return_value = ("OPEN", "pending")
                     runtime = self.board(watcher=watcher)
@@ -582,12 +600,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                         reviewer = self.NEW
                         self.assign(self.TASK, self.OWNER, reviewer)
                     else:
-                        events = runtime_state.load_event_queue(self.config)
-                        first = next(e for e in events if (e["task_id"], e["reason"]) == (self.TASK, started_by))
-                        runtime_state.replace_event_queue(
-                            self.config, original_events=events,
-                            retained_events=[first, *(e for e in events if e is not first)],
-                        )
+                        self.put_first(started_by)
                     self.tick(runtime)
                     started = [(self.TASK, reviewer, "review_ready_dispatch")]
                     self.assertEqual([row for row in self.launched if row[0] == self.TASK], started)
@@ -613,7 +626,15 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                     self.assertIsNotNone(worker_failure_policy._execution_authority_refusal(self.config, run))
 
                     # Green CI on the same head is what the formal review waited for.
+                    # The first green tick is a restart replay, so a wake gets there
+                    # before the dispatcher can send its own request.
                     ai_status.task_pr_ci_status.return_value = ("OPEN", "success")
+                    runtime = self.restarted(runtime, lost=lost)
+                    if not watcher:
+                        self.scan(runtime, replay=True)
+                    self.tick(runtime, replay=True, first=wake)
+                    self.assert_formal_review_binding(runtime, wake)
+                    self.assertEqual(self.outcome(runtime), "no_progress")
                     for replay in (False, True, False):
                         self.tick(runtime, replay=replay)
                     self.assertEqual(self.agents(self.TASK), [reviewer, reviewer])
@@ -628,6 +649,155 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                         self.tick(runtime, replay=replay)
                     self.assertEqual(self.agents(self.TASK), [reviewer, reviewer])
                     self.assertEqual(self.terminated, [])
+
+    def outcome(self, runtime: dict[str, Any]) -> str:
+        """What a zero exit of the last run would be credited with on this board."""
+        return worker_failure_policy.successful_worker_exit_outcome(
+            self.last_run(runtime), ai_status.get_task(ai_status.load_state(), self.TASK),
+            terminal_statuses={"done", "review_approved"},
+        )
+
+    def assert_formal_review_binding(self, runtime: dict[str, Any], wake: str) -> None:
+        """One observed version and pre-review, from the board read to the stored run."""
+        status = ai_status.load_state()
+        bound = (self.HEAD, ai_status.get_task(status, self.TASK)["pre_review"]["at"])
+        run = self.last_run(runtime)
+        self.assertEqual(run["request_snapshot"]["metadata"]["notification_reason"], wake)
+        event = next(e for e in runtime_state.load_event_queue(self.config) if e["event_id"] == run["queue_event_id"])
+        self.assertNotEqual(run["agent_id"], event["target_agent"])  # launched on a selected slot
+        for stage, task in {
+            "build_snapshot": watch_events.build_snapshot(self.config, status)["tasks"][self.TASK],
+            "queued event": event["metadata"]["task"],
+            "build_request": supervisor.build_request(self.config, event).metadata["task"],
+            "slot rebuild": supervisor.build_request(
+                self.config, event, agent_id_override=run["agent_id"],
+            ).metadata["task"],
+            "delivered request": self.requests[-1].metadata["task"],
+            "worker_dispatch_task_snapshot": worker_failure_policy.worker_dispatch_task_snapshot(run),
+        }.items():
+            self.assertEqual((task.get("review_head"), task.get("pre_review_at")), bound, stage)
+
+    def pre_reviewed(self, *, watcher: bool, started_by: str = "review_ready_dispatch") -> dict[str, Any]:
+        """The reviewer left a valid pre-review while CI was pending; CI is green now.
+
+        Both wakes were queued before that note. The one that did not start the
+        reviewer is still in the queue unless the dispatcher did.
+        """
+        self.fresh()
+        ai_status.task_pr_ci_status.return_value = ("OPEN", "pending")
+        runtime = self.board(watcher=watcher)
+        self.edit(lambda state, _task: state.update({
+            "tasks": [t for t in state["tasks"] if t["id"] == self.TASK],
+            "handoffs": [h for h in state["handoffs"] if h["task_id"] == self.TASK],
+        }))
+        if started_by == "review_ready_dispatch":
+            self.config["events"]["enqueue_runtime_events"] = False
+            self.tick(runtime)
+            self.config["events"]["enqueue_runtime_events"] = watcher
+        else:
+            self.scan(runtime, replay=True)
+            self.put_first(started_by)
+            supervisor.process_queue(self.config, runtime, {})
+        self.assertEqual(self.agents(self.TASK), [self.OLD])
+        self.command(self.OLD, "pre_review", self.TASK, self.HEAD, "No blocking finding")
+        self.assertEqual(self.outcome(runtime), "review_decided")  # the note is this run's own work
+        self.exits(runtime)
+        supervisor.poll_workers(self.config, runtime, provider_report={})
+        self.assertEqual(self.last_run(runtime)["progress_outcome"], "review_decided")
+        ai_status.task_pr_ci_status.return_value = ("OPEN", "success")
+        return runtime
+
+    def reverify(self) -> None:
+        """The same head is submitted again, which ends the pre-review bound to the old submission."""
+        self.edit(lambda _state, task: task["review_submission"].update(verified_at="2026-12-14T15:00:00Z"))
+        self.assertIsNone(ai_status.current_pre_review(ai_status.get_task(ai_status.load_state(), self.TASK)))
+
+    def assert_discarded(self, runtime: dict[str, Any], event: dict[str, Any]) -> None:
+        record = runtime["queue"]["events"][event["event_id"]]
+        self.assertEqual((record["status"], record["skip_reason"]), ("completed", "stale_dispatch_event"))
+
+    def test_a_formal_review_that_decides_nothing_is_not_credited_with_the_earlier_pre_review(self) -> None:
+        for wake, watcher in product(("status:review", "handoff_pending"), (True, False)):
+            with self.subTest(wake=wake, watcher=watcher):
+                runtime = self.restarted(self.pre_reviewed(watcher=watcher), lost=True)
+                self.scan(runtime, replay=True)
+                self.put_first(wake)
+                supervisor.process_queue(self.config, runtime, {})
+                self.assertEqual(self.agents(self.TASK), [self.OLD, self.OLD])
+                self.assert_formal_review_binding(runtime, wake)
+                run_id = self.last_run(runtime)["run_id"]
+                self.exits(runtime)
+                supervisor.poll_workers(self.config, runtime, provider_report={})
+                run = runtime["workers"][run_id]
+                self.assertEqual(
+                    (run["status"], run["last_error"]), ("failed", supervisor.NO_PROGRESS_WORKER_EXIT_REASON)
+                )
+                self.assertNotIn("progress_outcome", run)
+                self.assertTrue(runtime["provider_guardrails"]["task_failure_streaks"])
+
+    def test_a_wake_queued_before_the_pre_review_changed_starts_nothing(self) -> None:
+        for wake, watcher, change in product(
+            ("status:review", "handoff_pending"), (True, False), ("recorded", "ended", "ended_while_preparing"),
+        ):
+            with self.subTest(wake=wake, watcher=watcher, change=change):
+                if change == "recorded":
+                    # Both wakes predate the note; the other one started its author.
+                    other = "handoff_pending" if wake == "status:review" else "status:review"
+                    runtime = self.pre_reviewed(watcher=watcher, started_by=other)
+                else:
+                    runtime = self.pre_reviewed(watcher=watcher)
+                    self.scan(runtime, replay=True)
+                stale = self.put_first(wake)
+                runtime_state.replace_event_queue(
+                    self.config, original_events=runtime_state.load_event_queue(self.config), retained_events=[stale],
+                )
+                if change == "ended":
+                    self.reverify()
+                elif change == "ended_while_preparing":
+                    self.while_preparing = [self.reverify]
+                supervisor.process_queue(self.config, runtime, {})
+                self.assertEqual((self.while_preparing, self.agents(self.TASK)), ([], [self.OLD]))
+                self.assert_discarded(runtime, stale)
+                # The board's current review still goes out, once, on its own terms.
+                for replay in (False, False, False):
+                    self.tick(runtime, replay=replay)
+                runtime = self.restarted(runtime, lost=True)
+                for replay in (True, False, False):
+                    self.tick(runtime, replay=replay)
+                self.assertEqual(self.agents(self.TASK), [self.OLD, self.OLD])
+                note = ai_status.current_pre_review(ai_status.get_task(ai_status.load_state(), self.TASK))
+                self.assertEqual(note is not None, change == "recorded")
+                self.assertEqual(self.requests[-1].metadata["task"]["pre_review_at"], (note or {}).get("at"))
+
+    def test_a_retry_keeps_the_pre_review_it_was_dispatched_with(self) -> None:
+        for wake, watcher, change in product(
+            ("status:review", "handoff_pending"), (True, False), ("unchanged", "ended", "recorded"),
+        ):
+            with self.subTest(wake=wake, watcher=watcher, change=change):
+                runtime = self.pre_reviewed(
+                    watcher=watcher, started_by=wake if change == "recorded" else "review_ready_dispatch",
+                )
+                if change != "recorded":
+                    self.scan(runtime, replay=True)
+                    self.put_first(wake)
+                    supervisor.process_queue(self.config, runtime, {})
+                launched = len(self.agents(self.TASK))
+                run = self.last_run(runtime)
+                # "recorded": the author of the note itself is the run to be retried.
+                runtime["queue"]["events"][run["queue_event_id"]]["status"] = "started"
+                supervisor.schedule_worker_retry(self.config, run, "transient failure")
+                run["next_retry_at"] = "2020-01-01T00:00:00Z"
+                if change == "ended":
+                    self.reverify()
+                supervisor.retry_due_workers(self.config, runtime, {}, datetime.now(UTC))
+                if change == "unchanged":
+                    self.assertEqual(len(self.agents(self.TASK)), launched + 1)
+                    self.assertEqual(self.last_run(runtime)["parent_run_id"], run["run_id"])
+                    self.assert_formal_review_binding(runtime, wake)
+                    self.assertEqual(self.outcome(runtime), "no_progress")
+                    continue
+                self.assertEqual(len(self.agents(self.TASK)), launched)
+                self.assertEqual(runtime["workers"][run["run_id"]]["status"], "superseded")
 
     def test_notification_requests_use_the_review_dispatch_contract(self) -> None:
         for reason in ("status:review", "handoff_pending"):

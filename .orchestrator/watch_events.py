@@ -12,7 +12,11 @@ from typing import Any
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
+SCRIPTS_DIR = THIS_DIR.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
+import ai_status as runtime_ai_status
 from common import (
     agent_config_for,
     display_name_for,
@@ -123,8 +127,9 @@ def build_snapshot(config: dict[str, Any], status: dict[str, Any]) -> dict[str, 
         for task in status.get(tasks_path, [])
         if task.get(schema["task_id_field"])
     }
-    # Role notifications carry the version they observed, including handoffs.
-    # A later submission by the same people cannot authorize an old wake/retry.
+    # Role notifications carry the version and pre-review they observed, including
+    # handoffs. A later submission by the same people cannot authorize an old
+    # wake/retry, and a run is not credited with a pre-review it started after.
     for task in status.get(tasks_path, []):
         snapshot = tasks.get(task.get(schema["task_id_field"]))
         if snapshot is None:
@@ -132,6 +137,7 @@ def build_snapshot(config: dict[str, Any], status: dict[str, Any]) -> dict[str, 
         submission = task.get("review_submission")
         if isinstance(submission, dict):
             snapshot["review_head"] = submission.get("remote_sha")
+            snapshot["pre_review_at"] = (runtime_ai_status.current_pre_review(task) or {}).get("at")
         if task.get("approved_head"):
             snapshot["approved_head"] = task["approved_head"]
     pending = pending_handoffs(config, status)
