@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -82,7 +83,8 @@ class AdLiftCampaignService:
             raise CampaignUnavailable("CAMPAIGN_SHARED_SQL_OWNER_REQUIRED")
         return engine
 
-    def _store_owners(self, tenant: str, store_ids: tuple[str, ...], *, lock: bool = False):
+    def _store_owners(self, tenant: str, store_ids: tuple[str, ...], *, lock: bool = False,
+                      on_scope_denied: Callable[[Any], None] | None = None) -> tuple[Any, ...]:
         """Resolve canonical current store/brand owners for commands and consumers.
 
         This is an ownership boundary, not actor authorization. Background
@@ -101,6 +103,8 @@ class AdLiftCampaignService:
             if store is None or store.store_id != store_id or not store.is_current:
                 raise CampaignNotFound("CAMPAIGN_STORE_NOT_FOUND")
             if store.tenant_id != tenant or not store.brand_id:
+                if on_scope_denied is not None:
+                    on_scope_denied(store)
                 raise CampaignForbidden("CAMPAIGN_STORE_SCOPE_DENIED")
             try:
                 if lock and getattr(engine, "dialect", "") == "postgresql":
@@ -114,24 +118,34 @@ class AdLiftCampaignService:
         return tuple(owners)
 
     def _stores(self, principal: Any, store_ids: tuple[str, ...], *, action: Action,
-                correlation_id: str, lock: bool = False, resource: str = "adlift"):
+                correlation_id: str, lock: bool = False,
+                resource: str = "adlift") -> tuple[tuple[str, str, str], ...]:
         tenant, _ = self._principal(principal, action, resource=resource)
-        owners = self._store_owners(tenant, store_ids, lock=lock)
-        authz = AuthorizationEngine(audit_log=self.audit_log)
-        for store in owners:
-            store_id = store.store_id
-            access = AccessRequest(principal=principal, action=action,
-                resource=ResourceDescriptor(type=resource, resource_id=store_id,
-                    tenant_id=store.tenant_id, brand_id=store.brand_id, store_id=store_id,
+
+        def access_request(store):
+            return AccessRequest(principal=principal, action=action,
+                resource=ResourceDescriptor(type=resource, resource_id=store.store_id,
+                    tenant_id=store.tenant_id, brand_id=store.brand_id, store_id=store.store_id,
                     region_id=store.region_code or None, module=resource,
                     data_classification=DataClassification.CONFIDENTIAL),
                 environment=Environment(attributes={"correlation_id": correlation_id}))
+
+        def record_scope_denied(store):
+            self.audit_log.record(build_security_event(access_request(store), Decision.deny(
+                "CAMPAIGN_STORE_SCOPE_DENIED", policy_id="adlift.object_scope")))
+
+        # Authenticated command denials retain their original security audit.
+        # Background source checks do not fabricate an authenticated actor.
+        owners = self._store_owners(tenant, store_ids, lock=lock, on_scope_denied=record_scope_denied)
+        authz = AuthorizationEngine(audit_log=self.audit_log)
+        for store in owners:
+            store_id = store.store_id
+            access = access_request(store)
             if (not check_tenant_isolation(principal, store.tenant_id,
                         resource_type="adlift", resource_id=store_id).allowed
                     or not principal.scope.permits_assigned_area(None)
                     or not principal.scope.permits_heat_zone(None)):
-                self.audit_log.record(build_security_event(access, Decision.deny(
-                    "CAMPAIGN_STORE_SCOPE_DENIED", policy_id="adlift.object_scope")))
+                record_scope_denied(store)
                 raise CampaignForbidden("CAMPAIGN_STORE_SCOPE_DENIED")
             if resource == "intervention":
                 # The original native router owns type-level RBAC, verified
