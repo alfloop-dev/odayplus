@@ -153,7 +153,6 @@ class AdLiftCampaignBudgetAuthority:
         if configuration.revision != revision:
             raise CampaignConflict("CAMPAIGN_CONFIGURATION_CHANGED")
         tenant = principal.tenant_id
-        repo = self._repo(tenant)
         proposal = configuration.proposals[-1]
         history = self.campaigns._verified_history(tenant, campaign_id)
         before = history[0].authorizations[-1] if history else None
@@ -167,39 +166,9 @@ class AdLiftCampaignBudgetAuthority:
                 or proposal.authorized_before_amount != (previous.binding.after_amount if previous else None)
                 or (previous and previous.binding.currency != proposal.currency)):
             raise CampaignConflict("CAMPAIGN_AUTHORIZED_BASELINE_CHANGED")
-        readiness = repo.readiness(campaign_id, revision)
-        if readiness is None:
-            raise CampaignUnavailable("CAMPAIGN_CANONICAL_PRETREND_REQUIRED")
-        ready = readiness[0]
+        configuration, ready = self._verified_readiness(tenant, campaign_id, revision)
         report = ready.report
-        if not isinstance(report, IncrementalityReport):
-            raise CampaignUnavailable("CAMPAIGN_CANONICAL_PRETREND_UNAVAILABLE")
-        if not isinstance(self.reports, DurableAdLiftRepository) or self.reports._store.engine is not self._engine():
-            raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
-        actual = [r for r in self.reports.history(campaign_id)
-            if isinstance(r, IncrementalityReport) and r.report_id == report.report_id
-            and r.report_version == report.report_version and content_digest(r.to_dict()) == ready.report_sha256]
-        provenance = [e for e in self.campaigns.audit_log.list_events(tenant_id=tenant)
-            if e.event_type == "adlift.campaign_pretrend_evaluated.v1"
-            and e.resource == f"adlift/campaign/{campaign_id}"
-            and e.metadata.get("actor_evidence") == "authenticated_principal.v1"
-            and e.metadata.get("configuration_sha256") == ready.configuration_sha256
-            and e.metadata.get("declared_data_version") == ready.declared_data_version
-            and e.metadata.get("report_id") == report.report_id
-            and e.metadata.get("report_sha256") == ready.report_sha256]
-        if len(actual) != 1 or len(provenance) != 1:
-            raise CampaignUnavailable("CAMPAIGN_ACTUAL_ANALYSIS_PROVENANCE_REQUIRED")
-        if (ready.tenant_id != tenant or ready.campaign_id != campaign_id
-                or ready.configuration_revision != revision
-                or ready.configuration_sha256 != content_digest(configuration.to_dict())
-                or ready.declared_data_version != proposal.declared_data_version
-                or not isinstance(report, IncrementalityReport)
-                or ready.report_sha256 != content_digest(report.to_dict())
-                or report.campaign_id != campaign_id
-                or tuple(report.treatment_store_ids) != configuration.treatment_store_ids
-                or report.pre_trend_status is not PreTrendStatus.PASS
-                or not report.source_snapshot_ids
-                or any(not isinstance(s, str) or not s.strip() for s in report.source_snapshot_ids)
+        if (report.pre_trend_status is not PreTrendStatus.PASS
                 or {m.treatment_store_id for m in report.matched_controls} != set(configuration.treatment_store_ids)):
             raise CampaignUnavailable("CAMPAIGN_CANONICAL_PRETREND_UNAVAILABLE")
         return NativeBudgetBinding(tenant_id=tenant, campaign_id=campaign_id,
@@ -208,9 +177,7 @@ class AdLiftCampaignBudgetAuthority:
             treatment_store_ids=configuration.treatment_store_ids,
             before_authorization_revision=proposal.based_on_authorized_budget_revision,
             before_amount=proposal.authorized_before_amount, after_amount=proposal.amount,
-            currency=proposal.currency, readiness_sha256=content_digest({
-                "report_id": report.report_id, "report_version": report.report_version,
-                "report_sha256": ready.report_sha256, "configuration_sha256": ready.configuration_sha256}))
+            currency=proposal.currency, readiness_sha256=self._readiness_digest(ready))
 
     def prepare_action(self, *, kind: Any, store_id: str, action_spec: Any,
                        existing: Any = None) -> dict[str, Any]:
@@ -402,6 +369,89 @@ class AdLiftCampaignBudgetAuthority:
                 spec = {**spec, **payload.get("action_spec", {})}
         return isinstance(spec, dict) and (SELECTOR in spec or BINDING in spec)
 
+    @staticmethod
+    def _readiness_digest(ready: CampaignReadiness) -> str:
+        return content_digest({"report_id": ready.report.report_id,
+            "report_version": ready.report.report_version, "report_sha256": ready.report_sha256,
+            "configuration_sha256": ready.configuration_sha256})
+
+    def _verified_readiness(self, tenant: str, campaign_id: str, revision: int):
+        """Shared source boundary for approval, report reads and outcome workers.
+
+        Callers still enforce their own authenticated scope or persisted case
+        binding. No global latest report and no synthetic principal is authority.
+        """
+        configuration = self.campaigns._require(tenant, campaign_id)
+        if configuration.revision != revision:
+            raise CampaignConflict("CAMPAIGN_CONFIGURATION_CHANGED")
+        row = self._repo(tenant).readiness(campaign_id, revision)
+        if row is None:
+            raise CampaignUnavailable("CAMPAIGN_CANONICAL_PRETREND_REQUIRED")
+        ready = row[0]
+        report, targets = ready.report, ready.analysis_store_ids
+        if (ready.tenant_id != tenant or ready.campaign_id != campaign_id
+                or ready.configuration_revision != revision
+                or ready.configuration_sha256 != content_digest(configuration.to_dict())
+                or ready.declared_data_version != configuration.proposals[-1].declared_data_version
+                or not isinstance(report, IncrementalityReport)
+                or report.campaign_id != campaign_id
+                or report.treatment_store_ids != configuration.treatment_store_ids
+                or ready.report_sha256 != content_digest(report.to_dict())
+                or not report.source_snapshot_ids
+                or any(not isinstance(s, str) or not s.strip() for s in report.source_snapshot_ids)
+                or not isinstance(targets, tuple) or not targets
+                or any(not isinstance(i, str) or not i for i in targets)
+                or not set((*report.treatment_store_ids, *report.control_store_ids)) <= set(targets)):
+            raise CampaignUnavailable("CAMPAIGN_CURRENT_REPORT_BINDING_INVALID")
+        if not isinstance(self.reports, DurableAdLiftRepository) or self.reports._store.engine is not self._engine():
+            raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
+        actual = [r for r in self.reports.history(campaign_id)
+            if isinstance(r, IncrementalityReport) and r.report_id == report.report_id
+            and r.report_version == report.report_version
+            and content_digest(r.to_dict()) == ready.report_sha256]
+        provenance = [e for e in self.campaigns.audit_log.list_events(tenant_id=tenant)
+            if e.event_type == "adlift.campaign_pretrend_evaluated.v1"
+            and e.resource == f"adlift/campaign/{campaign_id}"
+            and e.metadata.get("actor_evidence") == "authenticated_principal.v1"
+            and e.metadata.get("configuration_revision") == revision
+            and e.metadata.get("configuration_sha256") == ready.configuration_sha256
+            and e.metadata.get("declared_data_version") == ready.declared_data_version
+            and e.metadata.get("report_id") == report.report_id
+            and e.metadata.get("report_sha256") == ready.report_sha256]
+        if len(actual) != 1 or len(provenance) != 1:
+            raise CampaignUnavailable("CAMPAIGN_ACTUAL_ANALYSIS_PROVENANCE_REQUIRED")
+        return configuration, ready
+
+    def report_for_intervention(self, intervention: Any, *, tenant_id: str | None = None,
+                               report: IncrementalityReport | None = None):
+        """Resolve only the canonical case's frozen analysis, including on replay."""
+        raw = intervention.action_spec.get(BINDING)
+        if (intervention.kind is not InterventionKind.AD_CAMPAIGN or not isinstance(raw, dict)
+                or not isinstance(raw.get("tenant_id"), str)):
+            raise CampaignUnavailable("CAMPAIGN_NATIVE_CASE_BINDING_REQUIRED")
+        tenant = raw["tenant_id"]
+        if tenant_id is not None and tenant_id != tenant:
+            raise CampaignForbidden("CAMPAIGN_NATIVE_CASE_TENANT_CHANGED")
+        persisted = self.interventions.get(intervention.intervention_id)
+        if persisted != intervention:
+            raise CampaignConflict("CAMPAIGN_NATIVE_CASE_CHANGED")
+        configuration, ready = self._verified_readiness(tenant, raw.get("campaign_id"),
+            raw.get("configuration_revision"))
+        row = self._repo(tenant).native_round(configuration.campaign_id, configuration.revision)
+        if (row is None or row[0].binding.to_dict() != raw
+                or dict(row[0].cases).get(intervention.store_id) != intervention.intervention_id
+                or raw.get("configuration_sha256") != ready.configuration_sha256
+                or raw.get("declared_data_version") != ready.declared_data_version
+                or raw.get("readiness_sha256") != self._readiness_digest(ready)
+                or intervention.store_id not in ready.report.treatment_store_ids):
+            raise CampaignConflict("CAMPAIGN_NATIVE_CASE_ANALYSIS_CHANGED")
+        if verified_creator_subject(intervention, tenant_id=tenant,
+                audit_log=self.campaigns.audit_log) != intervention.created_by:
+            raise CampaignUnavailable("CAMPAIGN_NATIVE_CREATOR_UNVERIFIED")
+        if report is not None and content_digest(report.to_dict()) != ready.report_sha256:
+            raise CampaignConflict("CAMPAIGN_NATIVE_CASE_REPORT_CHANGED")
+        return ready.report, ready.declared_data_version
+
     def current_reports(self, principal: Any, *, correlation_id: str,
                         campaign_id: str | None = None, evidence_level: str | None = None):
         """Only this tenant's real readiness, never global latest, admits a report."""
@@ -419,34 +469,10 @@ class AdLiftCampaignBudgetAuthority:
                     configuration = self.campaigns._require(tenant, ready.campaign_id)
                     if ready.configuration_revision != configuration.revision:
                         continue  # A previous configuration is not the current report.
+                    _, ready = self._verified_readiness(tenant, ready.campaign_id, ready.configuration_revision)
                     report = ready.report
-                    targets = ready.analysis_store_ids
-                    if (not isinstance(report, IncrementalityReport)
-                            or ready.configuration_sha256 != content_digest(configuration.to_dict())
-                            or ready.declared_data_version != configuration.proposals[-1].declared_data_version
-                            or report.campaign_id != configuration.campaign_id
-                            or report.treatment_store_ids != configuration.treatment_store_ids
-                            or ready.report_sha256 != content_digest(report.to_dict())
-                            or not isinstance(targets, tuple) or not targets
-                            or any(not isinstance(i, str) or not i for i in targets)
-                            or not set((*report.treatment_store_ids, *report.control_store_ids)) <= set(targets)):
-                        raise CampaignUnavailable("CAMPAIGN_CURRENT_REPORT_BINDING_INVALID")
-                    self.campaigns._stores(principal, targets, action=Action.VIEW,
+                    self.campaigns._stores(principal, ready.analysis_store_ids, action=Action.VIEW,
                         correlation_id=correlation_id)
-                    actual = [r for r in self.reports.history(configuration.campaign_id)
-                        if isinstance(r, IncrementalityReport) and r.report_id == report.report_id
-                        and r.report_version == report.report_version
-                        and content_digest(r.to_dict()) == ready.report_sha256]
-                    provenance = [e for e in self.campaigns.audit_log.list_events(tenant_id=tenant)
-                        if e.event_type == "adlift.campaign_pretrend_evaluated.v1"
-                        and e.resource == f"adlift/campaign/{configuration.campaign_id}"
-                        and e.metadata.get("actor_evidence") == "authenticated_principal.v1"
-                        and e.metadata.get("configuration_sha256") == ready.configuration_sha256
-                        and e.metadata.get("declared_data_version") == ready.declared_data_version
-                        and e.metadata.get("report_id") == report.report_id
-                        and e.metadata.get("report_sha256") == ready.report_sha256]
-                    if len(actual) != 1 or len(provenance) != 1:
-                        raise CampaignUnavailable("CAMPAIGN_ACTUAL_ANALYSIS_PROVENANCE_REQUIRED")
                     if evidence_level is None or (report.evidence_level is not None
                             and report.evidence_level.value == evidence_level):
                         visible.append(report)

@@ -14,6 +14,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from modules.adlift.domain.campaign import (
+    CampaignConflict,
+    CampaignForbidden,
+    CampaignNotFound,
+    CampaignUnavailable,
+)
 from modules.intervention.application.workflow import InterventionWorkflow
 from modules.intervention.domain.lifecycle import (
     ConfounderEvent,
@@ -52,20 +58,6 @@ class ObservationSweepResult:
             "skipped_ids": list(self.skipped_ids),
             "skip_reasons": dict(self.skip_reasons),
         }
-
-
-def _resolve_adlift_campaign_id(intervention: Intervention) -> str | None:
-    budget_binding = intervention.action_spec.get("campaign_budget_binding")
-    if isinstance(budget_binding, dict) and budget_binding.get("campaign_id"):
-        return str(budget_binding["campaign_id"])
-    action_binding = intervention.action_spec.get("action_outcome_binding")
-    if isinstance(action_binding, dict) and action_binding.get("action_ref"):
-        return str(action_binding["action_ref"])
-    if intervention.action_spec.get("campaign_id"):
-        return str(intervention.action_spec["campaign_id"])
-    if intervention.trigger_ref.startswith("adlift:"):
-        return intervention.trigger_ref.removeprefix("adlift:") or None
-    return None
 
 
 def _resolve_priceops_plan_id(intervention: Intervention) -> str | None:
@@ -141,35 +133,51 @@ def run_observation_sweep(
             continue
 
         current = intervention
+        report = None
+        declared_version = ""
+        if current.kind is InterventionKind.AD_CAMPAIGN and (
+            current.outcome is None or "campaign_budget_binding" in current.action_spec
+        ):
+            try:
+                authority = workflow.campaign_budget_authority
+                if authority is None:
+                    raise InterventionError("canonical campaign authority required for auto-collection")
+                if adlift_repository is not None and adlift_repository is not authority.reports:
+                    raise InterventionError("AdLift sweep requires the canonical report owner")
+                report, declared_version = authority.report_for_intervention(current, tenant_id=tenant_id)
+                if current.outcome is not None and (
+                    current.outcome.report_id != report.report_id
+                    or current.outcome.report_version != report.report_version
+                    or current.outcome.dataset_version != declared_version
+                ):
+                    raise InterventionError("version drift detected: collected AdLift outcome differs from readiness")
+            except (InterventionError, CampaignConflict, CampaignForbidden, CampaignNotFound, CampaignUnavailable) as exc:
+                skipped.append(current.intervention_id)
+                skip_reasons[current.intervention_id] = str(exc)
+                continue
         if current.outcome is None:
-            if current.kind is InterventionKind.AD_CAMPAIGN and adlift_repository is not None:
-                campaign_id = _resolve_adlift_campaign_id(current)
-                report = (
-                    adlift_repository.latest_for_campaign(campaign_id)
-                    if campaign_id
-                    else None
-                )
-                if report is not None:
-                    try:
-                        current = workflow.collect_adlift_outcome(
-                            current.intervention_id,
-                            report=report,
-                            actor=actor,
-                            extra_confounders=confounder_list,
-                            expected_policy_version=expected_policy_version,
-                            expected_dataset_version=expected_dataset_version,
-                            tenant_id=tenant_id,
-                            idempotency_key=(
-                                f"sweep:{job_id}:{current.intervention_id}"
-                                f":{report.report_id}:v{report.report_version}"
-                            ),
-                            correlation_id=effective_cid,
-                        )
-                        collected.append(current.intervention_id)
-                    except InterventionError as exc:
-                        skipped.append(current.intervention_id)
-                        skip_reasons[current.intervention_id] = str(exc)
-                        continue
+            if report is not None:
+                try:
+                    current = workflow.collect_adlift_outcome(
+                        current.intervention_id,
+                        report=report,
+                        actor=actor,
+                        dataset_version=declared_version,
+                        extra_confounders=confounder_list,
+                        expected_policy_version=expected_policy_version,
+                        expected_dataset_version=expected_dataset_version,
+                        tenant_id=tenant_id,
+                        idempotency_key=(
+                            f"adlift:{report.campaign_id}:{report.report_id}"
+                            f":v{report.report_version}:{current.intervention_id}"
+                        ),
+                        correlation_id=effective_cid,
+                    )
+                    collected.append(current.intervention_id)
+                except InterventionError as exc:
+                    skipped.append(current.intervention_id)
+                    skip_reasons[current.intervention_id] = str(exc)
+                    continue
             elif current.kind is InterventionKind.PRICE_CHANGE and priceops_repository is not None:
                 plan_id = _resolve_priceops_plan_id(current)
                 evaluation = (

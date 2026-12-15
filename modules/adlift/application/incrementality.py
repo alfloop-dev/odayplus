@@ -9,6 +9,12 @@ from models.shared_ml.production_runtime import (
     ProductionExecutionConfigurationError,
     production_execution_required,
 )
+from modules.adlift.domain.campaign import (
+    CampaignConflict,
+    CampaignForbidden,
+    CampaignNotFound,
+    CampaignUnavailable,
+)
 from modules.adlift.domain.incrementality import (
     AdCampaign,
     IncrementalityReport,
@@ -132,40 +138,52 @@ class AdLiftService:
         if active_workflow is None:
             raise ValueError("intervention_workflow is required for AdLift writeback")
 
-        active_report = report or self.repository.latest_for_campaign(campaign_id)
-        if active_report is None:
-            raise ValueError(f"no incrementality report found for campaign {campaign_id}")
+        existing = active_workflow.get(intervention_id)
+        if existing is None:
+            raise InterventionError(f"unknown intervention {intervention_id}")
+        authority = active_workflow.campaign_budget_authority
+        if authority is not None:
+            if self.repository is not authority.reports:
+                raise InterventionError("AdLift writeback requires the canonical report owner")
+            try:
+                active_report, declared_version = authority.report_for_intervention(
+                    existing, tenant_id=tenant_id, report=report)
+            except (CampaignConflict, CampaignForbidden, CampaignNotFound, CampaignUnavailable) as exc:
+                raise InterventionError(str(exc)) from exc
+            if dataset_version and dataset_version != declared_version:
+                raise InterventionError("version drift detected: dataset_version differs from readiness")
+            dataset_version = declared_version
+        else:
+            if "campaign_budget_binding" in existing.action_spec:
+                raise InterventionError("canonical campaign authority required for bound case")
+            if report is None:
+                raise InterventionError("explicit persisted report or canonical campaign authority required")
+            active_report = report
         if active_report.campaign_id != campaign_id:
             raise InterventionError(
                 f"version drift detected: report campaign {active_report.campaign_id!r} != {campaign_id!r}"
             )
-        persisted_matches = [
-            item
-            for item in self.repository.history(campaign_id)
-            if item.report_id == active_report.report_id
-            and item.report_version == active_report.report_version
-        ]
-        if not persisted_matches:
-            raise InterventionError(
-                f"unpersisted AdLift report {active_report.report_id!r} v{active_report.report_version}"
-            )
-        if len(persisted_matches) != 1 or persisted_matches[0] != active_report:
-            raise InterventionError(
-                f"AdLift report content differs from persisted report {active_report.report_id!r} v{active_report.report_version}"
-            )
-        # Identity alone cannot authorize caller-supplied estimates or erase
-        # persisted contamination, including on the completed replay path.
-        active_report = persisted_matches[0]
+        if authority is None:
+            persisted_matches = [
+                item for item in self.repository.history(campaign_id)
+                if item.report_id == active_report.report_id
+                and item.report_version == active_report.report_version
+            ]
+            if not persisted_matches:
+                raise InterventionError(
+                    f"unpersisted AdLift report {active_report.report_id!r} v{active_report.report_version}"
+                )
+            if len(persisted_matches) != 1 or persisted_matches[0] != active_report:
+                raise InterventionError(
+                    f"AdLift report content differs from persisted report {active_report.report_id!r} v{active_report.report_version}"
+                )
+            active_report = persisted_matches[0]
 
         effective_idem_key = (
             idempotency_key
             or f"adlift:{active_report.campaign_id}:{active_report.report_id}:v{active_report.report_version}:{intervention_id}"
         )
         eval_time = now or active_report.generated_at
-        existing = active_workflow.get(intervention_id)
-        if existing is None:
-            raise InterventionError(f"unknown intervention {intervention_id}")
-
         if existing.status in {InterventionStatus.COMPLETED, InterventionStatus.CLOSED}:
             bound_tenant = active_workflow._resolve_bound_tenant(existing)
             if tenant_id is not None and bound_tenant is not None and tenant_id != bound_tenant:

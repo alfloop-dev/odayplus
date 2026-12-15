@@ -631,11 +631,13 @@ def test_control_count_gates_evidence_across_evaluation_entrypoints(
     assert effect.evidence_level is expected
     assert effect.observation_mature and effect.can_claim_effect
     assert effect.can_claim_causal is (control_store_count > 0)
-    assert effect.limitations == (() if control_store_count > 0 else ("no_control_group",))
+    assert effect.limitations == (() if control_store_count > 0 else ("empty_control_group",))
     assert effect.incremental_revenue == 50_000.0
     assert effect.incremental_gross_margin == 20_000.0
     assert effect.iromi == 1.0
-    assert effect.recommendation is Recommendation.CONTINUE  # Existing L1 contract.
+    assert effect.recommendation is (
+        Recommendation.CONTINUE if control_store_count > 0 else Recommendation.INCONCLUSIVE
+    )
     assert effect.evaluation_method is collected.outcome.evaluation_method
 
     label = registry.get(iid)
@@ -3715,8 +3717,9 @@ def test_priceops_rejects_invalid_source_period_without_writes(invalid_period, i
 @pytest.mark.parametrize(
     "control_count,control_ids,group_ids,qualified",
     [
-        (0, ("control-store",), None, True),
-        (0, (), ("control-store",), True),
+        (0, ("control-store",), None, False),
+        (0, (), ("control-store",), False),
+        (1, ("control-store",), None, True),
         (2, (), (), False),
         (2, ("control-store",), (), False),
     ],

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 
+import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.oday_api.main import create_app
@@ -660,6 +661,7 @@ def test_adlift_writeback_respects_maturity_and_reads_back_from_durable_reposito
             case.intervention_id,
             campaign_id="camp-durable-1",
             actor="adlift-worker",
+            report=report,
             now=immature_time,
             tenant_id=tenant_id,
             dataset_version="sim-v2026.12",
@@ -834,7 +836,7 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
             label_hooks=[label_reg],
         )
         svc = AdLiftService(repository=adlift_repo, intervention_workflow=wf)
-        svc.evaluate([campaign], generated_at=GENERATED_AT)
+        report = svc.evaluate([campaign], generated_at=GENERATED_AT).reports[0]
         case = _open_and_execute_ad_case(
             wf,
             store_id="t1",
@@ -846,6 +848,7 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
             case.intervention_id,
             campaign_id=campaign.campaign_id,
             actor="adlift-worker",
+            report=report,
             now=mature_time,
             tenant_id="tenant-a",
             dataset_version="sim-v2026.12",
@@ -931,7 +934,7 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
         label_hooks=[label_reg],
     )
     svc = AdLiftService(repository=adlift_repo, intervention_workflow=wf)
-    svc.evaluate([_campaign(clean_obs, campaign_id="camp-sweep-ad")], generated_at=GENERATED_AT)
+    report = svc.evaluate([_campaign(clean_obs, campaign_id="camp-sweep-ad")], generated_at=GENERATED_AT).reports[0]
     case_sw = _open_and_execute_ad_case(
         wf,
         store_id="t1",
@@ -944,6 +947,7 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
             case_sw.intervention_id,
             campaign_id="camp-sweep-ad",
             actor="adlift-worker",
+            report=report,
             now=mature_time,
             tenant_id="tenant-foreign",
         )
@@ -952,6 +956,7 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
             case_sw.intervention_id,
             campaign_id="camp-sweep-ad",
             actor="adlift-worker",
+            report=report,
             now=mature_time,
             tenant_id="tenant-a",
             expected_dataset_version="ds-drifted",
@@ -965,10 +970,14 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
         adlift_repository=adlift_repo,
         auto_evaluate=True,
     )
-    assert sweep_res.collected_ids == (case_sw.intervention_id,)
-    assert sweep_res.evaluated_ids == (case_sw.intervention_id,)
-    assert sweep_res.qualified_ids == (case_sw.intervention_id,)
-    assert label_reg.get(case_sw.intervention_id).outcome_qualified is True
+    assert sweep_res.collected_ids == ()
+    assert sweep_res.evaluated_ids == ()
+    assert sweep_res.skipped_ids == (case_sw.intervention_id,)
+    assert "canonical campaign authority required" in sweep_res.skip_reasons[case_sw.intervention_id]
+    assert label_reg.get(case_sw.intervention_id) is None
+    # The explicit local/POC report path remains available, not a global latest fallback.
+    svc.writeback_to_intervention(case_sw.intervention_id, campaign_id="camp-sweep-ad",
+        actor="adlift-worker", report=report, now=mature_time, tenant_id="tenant-a")
     # Repeat sweep is idempotent (no-op).
     assert (
         run_observation_sweep(
@@ -981,3 +990,100 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
         ).evaluated_ids
         == ()
     )
+
+
+@pytest.mark.parametrize("fault", ["clean", "new_readiness", "dataset_drift", "source_drift",
+    "foreign_report", "foreign_tenant"])
+def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_path, monkeypatch, fault):
+    """Real authenticated native case + SQL report/readiness/audit, no ad delivery.
+
+    An independent analysis or a same-campaign foreign report must never become
+    this case's result merely by being the globally newest report.
+    """
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from modules.adlift.domain.campaign_authority import content_digest
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from modules.intervention.domain.lifecycle import InterventionError
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from tests.integration.test_adlift_campaign_budget_authority import (
+        TENANT,
+        analyze,
+        case,
+        initialize_authority,
+        lifecycle,
+    )
+
+    with case(tmp_path / (fault + ".sqlite3"), monkeypatch) as c:
+        campaign, native = initialize_authority(c)
+        executed_at = datetime(2026, 5, 11, tzinfo=UTC)
+        response = lifecycle(c, native, "execute", actor="executor",
+            extra={"executed_at": executed_at.isoformat()})
+        assert response.status_code == 200, response.text
+        workflow = InterventionWorkflow(repository=c.bundle.intervention_repository,
+            audit_log=c.bundle.audit_log, label_hooks=[c.bundle.intervention_label_registry],
+            campaign_budget_authority=c.authority)
+        service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
+        repo = c.bundle.adlift_campaign_repository.for_tenant(TENANT)
+        ready, version = repo.readiness(campaign["campaign_id"], campaign["revision"])
+        selected_report = None
+        tenant = TENANT
+        if fault == "new_readiness":
+            assert analyze(c, campaign, key="later-analysis").status_code == 202
+        elif fault == "dataset_drift":
+            repo.save_readiness(replace(ready, declared_data_version="unbound-data-version"), expected=version)
+        elif fault == "source_drift":
+            changed = replace(ready.report, source_snapshot_ids=("foreign-source",))
+            repo.save_readiness(replace(ready, report=changed,
+                report_sha256=content_digest(changed.to_dict())), expected=version)
+        elif fault == "foreign_report":
+            selected_report = c.bundle.adlift_repository.save_report(replace(ready.report,
+                source_snapshot_ids=("other-tenant-source",)))
+        elif fault == "foreign_tenant":
+            tenant = "foreign-tenant"
+
+        mature_at = executed_at + timedelta(days=30)
+        before = workflow.get(native)
+        result_events = [e for e in c.bundle.audit_log.list_events() if e.resource == f"intervention/{native}"]
+        kwargs = dict(campaign_id=campaign["campaign_id"], actor="outcome-worker",
+            tenant_id=tenant, report=selected_report, now=mature_at)
+        if fault != "clean":
+            with pytest.raises(InterventionError):
+                service.writeback_to_intervention(native, **kwargs)
+            assert workflow.get(native) == before
+            assert c.bundle.intervention_label_registry.get(native) is None
+            assert [e for e in c.bundle.audit_log.list_events()
+                if e.resource == f"intervention/{native}"] == result_events
+        else:
+            first = service.writeback_to_intervention(native, **kwargs)
+            assert first.outcome_qualified and first.observation_mature
+            assert not first.external_delivery_executed
+            frozen = workflow.get(native)
+            events = c.bundle.audit_log.list_events()
+            replay = service.writeback_to_intervention(native, **kwargs)
+            assert replay.replayed and replay.audit_event_id == first.audit_event_id
+            assert workflow.get(native) == frozen
+            assert c.bundle.audit_log.list_events() == events
+            readback = workflow.get_action_outcome_readback(native, tenant_id=TENANT)
+            assert readback.outcome.report_id == ready.report.report_id
+            assert readback.outcome.dataset_version == ready.declared_data_version
+            assert readback.label.audit_event_id == readback.effect.audit_event_id == first.audit_event_id
+            return
+
+        sweep = run_observation_sweep(workflow, job_id="canonical-source-check", now=mature_at,
+            tenant_id=tenant, auto_evaluate=True, adlift_repository=c.bundle.adlift_repository)
+        if fault == "foreign_report":
+            # Global latest is foreign; the case's original canonical report is used.
+            assert sweep.evaluated_ids == (native,)
+            assert sweep.qualified_ids == (native,)
+            assert workflow.get(native).outcome.report_id == ready.report.report_id
+            assert workflow.get(native).outcome.report_version == ready.report.report_version
+            assert workflow.get(native).outcome.source_snapshot_ids == ready.report.source_snapshot_ids
+        else:
+            assert sweep.evaluated_ids == ()
+            assert sweep.skipped_ids == (native,)
+            assert workflow.get(native) == before
+            assert c.bundle.intervention_label_registry.get(native) is None
+            assert [e for e in c.bundle.audit_log.list_events()
+                if e.resource == f"intervention/{native}"] == result_events
