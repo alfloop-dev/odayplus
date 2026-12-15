@@ -265,6 +265,32 @@ INTAKE_TARGET_FIELDS = (
     "areaPing",
     "floor",
 )
+#: ``INTAKE_STAGES`` of modules/external_data/application/assisted_intake.py.
+INTAKE_STAGES = frozenset(
+    {
+        "SUBMITTED",
+        "CHECKING_IDENTITY",
+        "CHECKING_SOURCE_POLICY",
+        "AWAITING_ASSISTED_ENTRY",
+        "RETRIEVING",
+        "PARSING",
+        "MATCHING",
+        "NEEDS_REVIEW",
+        "READY",
+        "QUARANTINED",
+        "FAILED",
+    }
+)
+#: The match verdict kept in the receipt. The signals and the summary describe
+#: other listings in free text: the runner checks the signals, neither is kept.
+INTAKE_MATCH_FIELDS = ("targetListingId", "outcome", "outcomeLabel", "confidence")
+INTAKE_MATCH_SIGNALS = ("agreeingSignals", "contradictingSignals")
+#: Target listing field -> the intake field ``decide_intake`` writes into it.
+INTAKE_FACT_FIELDS: Mapping[str, str] = {
+    "rentPerMonth": "rent",
+    "areaPing": "areaPing",
+    "floor": "floor",
+}
 AUDIT_EVENTS_PATH = "/api/v1/audit/events"
 #: ``event_type`` of the API's RBAC allow/deny decisions (shared/audit/policy.py).
 SECURITY_EVENT_TYPE = "security.authorization"
@@ -1418,7 +1444,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         tenant_paths=("tenantId",),
         state_paths=(
             "stage",
-            "matchResult.targetListingId",
+            *(f"matchResult.{name}" for name in INTAKE_MATCH_FIELDS),
             "auditEvents",
             "version",
             "sourceId",
@@ -1434,6 +1460,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         provenance_paths=("id", "tenantId", "sourceId", "policy", "intakeMethod", "stage"),
         allowed_values={
             "policy": (frozenset({"APPROVED_RETRIEVAL", "ASSISTED_ENTRY_ONLY"}), "source"),
+            "stage": (INTAKE_STAGES, "business-data"),
         },
         policy=PolicySpec(
             submit=Step(
@@ -2822,74 +2849,172 @@ INTAKE_DECISION_STAGES: Mapping[str, str] = {
 }
 
 
+def intake_decision_admissible(
+    state: Mapping[str, Any], action: Any, scoped_target_listing_id: Any
+) -> bool:
+    """Whether ``decide_intake`` may act on this state, checked before the write."""
+
+    target = state.get("matchResult.targetListingId")
+    if not isinstance(action, str) or action not in INTAKE_DECISION_STAGES:
+        return False
+    if target is not None and not _nonempty_str(target):
+        return False
+    if action in {"revise", "duplicate"} and not _nonempty_str(scoped_target_listing_id):
+        return False
+    # A merge confirms the match held before it, never a fresh one.
+    return action != "duplicate" or target == scoped_target_listing_id
+
+
+def intake_match_after(
+    action: str, before: Mapping[str, Any], target_listing_id: Any
+) -> dict[str, Any]:
+    """The match ``decide_intake`` leaves behind, without its free-text summary.
+
+    Only ``create`` and ``revise`` may name another listing, and a measurement
+    of the old match is dropped with it. The other actions keep the target.
+    """
+
+    held = {key: before.get(key) for key in INTAKE_MATCH_FIELDS}
+    held.update({key: before.get(key) for key in INTAKE_MATCH_SIGNALS})
+    unmatched = all(held[key] is None for key in INTAKE_MATCH_FIELDS)
+    retargeted = {
+        "targetListingId": target_listing_id,
+        "confidence": None,
+        **dict.fromkeys(INTAKE_MATCH_SIGNALS, []),
+    }
+    if action == "create":
+        held.update(retargeted, outcome="NEW", outcomeLabel="新物件")
+    elif action == "revise" and unmatched:
+        held["targetListingId"] = target_listing_id
+    elif action == "revise" and held["targetListingId"] != target_listing_id:
+        held.update(retargeted)
+    elif action in {"quarantine", "reject"} and unmatched:
+        held.update(retargeted, targetListingId=None, confidence=0.0,
+                    outcome="QUARANTINED", outcomeLabel="已隔離")
+    elif action == "quarantine":
+        held["outcome"] = "QUARANTINED"
+    return held
+
+
+def _intake_match_same(
+    served: Mapping[str, Any], expected: Mapping[str, Any], keys: Collection[str]
+) -> bool:
+    return all(
+        _same_json(served.get(key), expected[key])
+        # 0 and 0.0 are one confidence; ``false`` is none.
+        or (key == "confidence" and _measure_equal(served.get(key), expected[key]))
+        for key in keys
+    )
+
+
 def intake_decision_outcome_valid(
     *,
     action: Any,
-    before_version: Any,
-    after_stage: Any,
-    after_version: Any,
-    after_target_listing_id: Any,
-    audit_metadata: Mapping[str, Any],
-    captured_target_listing_id: Any = _MISSING,
-    scoped_target_listing_id: Any = None,
-    before_target_listing_id: Any = _MISSING,
+    before_state: Mapping[str, Any],
+    after_state: Mapping[str, Any],
+    scoped_target_listing_id: Any,
 ) -> bool:
-    """Validate durable Intake decision stage, version and target listing consistency."""
-    if not isinstance(action, str) or action not in INTAKE_DECISION_STAGES:
+    """One decision, as ``decide_intake`` persists it, between two served states.
+
+    The states are the spec's ``state_paths``, so the runner (before it reports
+    the readback) and the receipt verifier ask exactly the same question.
+    """
+
+    if not intake_decision_admissible(before_state, action, scoped_target_listing_id):
         return False
-    expected_stage = INTAKE_DECISION_STAGES[action]
+    before_version, after_version = before_state.get("version"), after_state.get("version")
+    prior, trail = before_state.get("auditEvents"), after_state.get("auditEvents")
+    target = after_state.get("matchResult.targetListingId")
+    stage = INTAKE_DECISION_STAGES[action]
     if (
         type(before_version) is not int
         or before_version < 1
         or type(after_version) is not int
         or after_version != before_version + 1
+        or not allowed_value_served(before_state.get("stage"), INTAKE_STAGES)
+        or after_state.get("stage") != stage
+        # A decision never rewrites where the intake came from.
+        or not all(
+            _same_json(before_state.get(key), after_state.get(key))
+            for key in ("sourceId", "policy", "intakeMethod", "snapshotId")
+        )
+        # It appends its own audit row to the trail and touches no other.
+        or not isinstance(prior, list)
+        or not isinstance(trail, list)
+        or len(trail) != len(prior) + 1
+        or not _same_json(trail[:-1], prior)
     ):
         return False
+    if action in {"create", "revise", "duplicate"} and not _nonempty_str(target):
+        return False
+    before_match, after_match = (
+        {key: state.get(f"matchResult.{key}") for key in INTAKE_MATCH_FIELDS}
+        for state in (before_state, after_state)
+    )
     if (
-        after_stage != expected_stage
-        or audit_metadata.get("decision") != action
-        or audit_metadata.get("stage") != expected_stage
-        or audit_metadata.get("targetListingId") != after_target_listing_id
+        (action == "create" and before_match["targetListingId"] == target)
+        or (action in {"revise", "duplicate"} and target != scoped_target_listing_id)
+        or not _intake_match_same(
+            after_match, intake_match_after(action, before_match, target), INTAKE_MATCH_FIELDS
+        )
     ):
         return False
-    if action in {"create", "revise", "duplicate"}:
-        if not _nonempty_str(after_target_listing_id):
-            return False
-        if (
-            captured_target_listing_id is not _MISSING
-            and captured_target_listing_id != after_target_listing_id
+    metadata = _as_dict(_as_dict(trail[-1]).get("metadata"))
+    changes = _as_dict(metadata.get("beforeAfter"))
+    if (
+        metadata.get("decision") != action
+        or metadata.get("stage") != stage
+        or "targetListingId" not in metadata
+        or metadata["targetListingId"] != target
+        or not _same_json(
+            changes.get("stage"), {"before": before_state.get("stage"), "after": stage}
+        )
+    ):
+        return False
+    if "matchResult" in changes:
+        # ``mask_intake`` withholds this history from every HTTP reply, so its
+        # absence is not a gap. A copy that is there may not say anything else.
+        copied = _as_dict(changes["matchResult"])
+        if set(copied) != {"before", "after"} or not all(
+            _intake_match_same(_as_dict(copied[side]), match, INTAKE_MATCH_FIELDS)
+            for side, match in (("before", before_match), ("after", after_match))
         ):
             return False
-        if (
-            action == "create"
-            and before_target_listing_id is not _MISSING
-            and before_target_listing_id == after_target_listing_id
-        ):
-            return False
-        if action in {"revise", "duplicate"} and (
-            not _nonempty_str(scoped_target_listing_id)
-            or after_target_listing_id != scoped_target_listing_id
-        ):
-            return False
-        if (
-            # A merge confirms the match held before it, never a fresh one.
-            action == "duplicate"
-            and before_target_listing_id is not _MISSING
-            and before_target_listing_id != scoped_target_listing_id
-        ):
-            return False
+    if action == "create":
+        listed = _as_dict(changes.get("listings_count"))
+        count = listed.get("before")
+        return (
+            type(count) is int
+            and count >= 0
+            and _same_json(listed, {"before": count, "after": count + 1})
+        )
     return True
 
 
 def _measure_equal(left: Any, right: Any) -> bool:
     """Equal facts across JSON/SQL number and numeric-string representations."""
 
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
     if left == right:
         return True
     try:
-        return not isinstance(left, bool) and not isinstance(right, bool) and float(left) == float(right)
+        return float(left) == float(right)
     except (OverflowError, TypeError, ValueError):
         return False
+
+
+def intake_effective_facts(parsed_fields: Any) -> dict[str, Any]:
+    """The submitted facts a decision copies; a correction wins, as in the owner's
+    ``effective_fields``. A field the intake never had is left out."""
+
+    facts: dict[str, Any] = {}
+    for name, field_name in INTAKE_FACT_FIELDS.items():
+        cell = _as_dict(parsed_fields).get(field_name)
+        if isinstance(cell, dict):
+            corrected = cell.get("correctedValue")
+            facts[name] = cell.get("normalizedValue") if corrected in (None, "") else corrected
+    return facts
 
 
 def intake_target_listing_valid(
@@ -2901,22 +3026,27 @@ def intake_target_listing_valid(
     tenant_id: Any,
     source_id: Any,
     snapshot_id: Any,
+    intake_facts: Any,
     audit_metadata: Mapping[str, Any],
 ) -> bool:
     """The decision's durable listing, as ``decide_intake`` writes it.
 
-    ``create`` stores the intake's source and its snapshot. ``revise`` and
-    ``duplicate`` append the intake's own ``snapshotId`` to the target's
-    existing ``sourceEvidence`` and put it on watch; there is no other marker.
+    ``create`` stores the intake's source, its snapshot (a manual entry may have
+    none) and its facts as a ``new`` listing. ``revise`` and ``duplicate``
+    append the intake's own ``snapshotId`` to the target's existing
+    ``sourceEvidence`` and put it on watch; there is no other marker.
     """
 
     if (
         not isinstance(after_listing, dict)
+        or set(after_listing) != set(INTAKE_TARGET_FIELDS)
+        or find_surrogate_values([before_listing, after_listing])
         or not _nonempty_str(target_listing_id)
         or after_listing.get("id") != target_listing_id
         or _canonical_uuid(tenant_id) is None
         or _canonical_uuid(after_listing.get("tenantId")) != _canonical_uuid(tenant_id)
         or (snapshot_id is not None and not _nonempty_str(snapshot_id))
+        or not isinstance(intake_facts, dict)
     ):
         return False
     evidence = after_listing.get("sourceEvidence")
@@ -2927,6 +3057,14 @@ def intake_target_listing_valid(
             and after_listing.get("sourceId") == source_id
             and evidence == ([snapshot_id] if snapshot_id else [])
             and (after_listing.get("snapshotId") or None) == snapshot_id
+            and after_listing.get("status") == "new"
+            and _finite_numbers(after_listing, "rentPerMonth", "areaPing")
+            and all(
+                after_listing[name] > 0
+                and _measure_equal(after_listing[name], intake_facts.get(name))
+                for name in ("rentPerMonth", "areaPing")
+            )
+            and _measure_equal(after_listing["floor"] or "", intake_facts.get("floor") or "")
         )
     if action not in {"revise", "duplicate"} or not isinstance(before_listing, dict):
         return False
@@ -2935,6 +3073,7 @@ def intake_target_listing_valid(
         before_listing.get("id") != target_listing_id
         or _canonical_uuid(before_listing.get("tenantId")) != _canonical_uuid(tenant_id)
         or after_listing.get("sourceId") != before_listing.get("sourceId")
+        or after_listing.get("snapshotId") != before_listing.get("snapshotId")
         or not isinstance(prior, list)
         or not all(_nonempty_str(item) for item in prior)
         or not snapshot_id
@@ -2946,17 +3085,19 @@ def intake_target_listing_valid(
     changes = _as_dict(audit_metadata.get("beforeAfter"))
     if action == "duplicate":
         # A merge only adds evidence; the target's own facts stay as they were.
-        return changes.get("target_evidence_count") == {
-            "before": len(prior),
-            "after": len(evidence),
-        } and all(
+        return _same_json(
+            changes.get("target_evidence_count"),
+            {"before": len(prior), "after": len(evidence)},
+        ) and all(
             _measure_equal(after_listing.get(name), before_listing.get(name))
-            for name in ("rentPerMonth", "areaPing", "floor")
+            for name in INTAKE_FACT_FIELDS
         )
     return all(
         {"before", "after"} <= set(_as_dict(changes.get(change)))
         and _measure_equal(changes[change]["before"], before_listing.get(name))
         and _measure_equal(changes[change]["after"], after_listing.get(name))
+        # A fact the intake does not carry leaves the target's own in place.
+        and _measure_equal(after_listing.get(name), intake_facts.get(name, before_listing.get(name)))
         for change, name in (
             ("target_rent", "rentPerMonth"),
             ("target_area", "areaPing"),
@@ -4432,6 +4573,21 @@ class JourneyRunner:
                 dependency,
             ):
                 return None
+        if self.spec.journey_id == "intake":
+            held_match = payload.get("matchResult")
+            if not self.result.check(
+                (held_match is None or isinstance(held_match, dict))
+                and intake_decision_admissible(
+                    _as_dict(_as_dict(self.identity(payload)).get("state")),
+                    _as_dict(self.scope.writes.get("decide")).get("action"),
+                    self.scope.records.get("target_listing_id"),
+                ),
+                "read:decision_admission",
+                "the match held before the decision must admit it; a duplicate must already "
+                "match the authorized existing listing",
+                "scope-authorization",
+            ):
+                return None
         if self.spec.journey_id == "intake" and _as_dict(self.scope.writes.get("decide")).get(
             "action"
         ) in {"create", "revise", "duplicate"}:
@@ -4464,18 +4620,6 @@ class JourneyRunner:
                 "read:target_listing_binding",
                 "target listing must exist in the authorized tenant",
                 "business-data",
-            ):
-                return None
-        if (
-            self.spec.journey_id == "intake"
-            and _as_dict(self.scope.writes.get("decide")).get("action") == "duplicate"
-        ):
-            if not self.result.check(
-                dig(payload, "matchResult.targetListingId")
-                == self.scope.records.get("target_listing_id"),
-                "read:duplicate_target_binding",
-                "duplicate target must match the authorized existing listing",
-                "scope-authorization",
             ):
                 return None
         if self.spec.journey_id == "intake" and _as_dict(self.scope.writes.get("decide")).get(
@@ -6223,9 +6367,9 @@ class JourneyRunner:
             not isinstance(before_audits, list)
             or not isinstance(post_audits, list)
             or len(post_audits) != len(before_audits) + 1
-            or post_audits[:-1] != before_audits
+            or not _same_json(post_audits[:-1], before_audits)
             or not isinstance(post_audits[-1], dict)
-            or post_audits[-1] != row
+            or not _same_json(post_audits[-1], row)
         ):
             return self.result.check(
                 False,
@@ -6247,24 +6391,26 @@ class JourneyRunner:
         self.captured["intake_post_target_listing_id"] = post_target_id
         self.result.captured["intake_post_target_listing_id"] = post_target_id
         target_id = dig(payload, "matchResult.targetListingId")
+        before_match = _as_dict(self.before_payload.get("matchResult"))
+        after_match = _as_dict(payload.get("matchResult"))
         ok = (
-            post_version == payload.get("version")
+            _same_json(post_version, payload.get("version"))
             and post_stage == payload.get("stage")
-            and post_target_id == target_id
-            # A decision never rewrites where the intake came from.
+            and _same_json(post_payload.get("matchResult"), payload.get("matchResult"))
             and all(
-                payload.get(key) == self.before_payload.get(key) == post_payload.get(key)
+                _same_json(post_payload.get(key), payload.get(key))
                 for key in ("sourceId", "policy", "intakeMethod", "snapshotId")
             )
             and intake_decision_outcome_valid(
                 action=action,
-                before_version=self.captured.get("intake_version"),
-                after_stage=payload.get("stage"),
-                after_version=payload.get("version"),
-                after_target_listing_id=target_id,
-                audit_metadata=metadata,
+                before_state=_as_dict(_as_dict(self.result.before).get("state")),
+                after_state=_as_dict(_as_dict(self.identity(payload)).get("state")),
                 scoped_target_listing_id=self.scope.records.get("target_listing_id"),
-                before_target_listing_id=dig(self.before_payload, "matchResult.targetListingId"),
+            )
+            and _intake_match_same(
+                after_match,
+                intake_match_after(action, before_match, target_id),
+                INTAKE_MATCH_SIGNALS,
             )
         )
         if action in {"create", "revise", "duplicate"}:
@@ -6275,6 +6421,9 @@ class JourneyRunner:
                 if isinstance(rows, list)
                 else []
             )
+            # The whole served row, before it is reduced to the retained fields.
+            listing_markers = find_surrogate_values(matches)
+            facts = intake_effective_facts(self.before_payload.get("parsedFields"))
             before_listing, after_listing = (
                 {key: copy.deepcopy(row.get(key)) for key in INTAKE_TARGET_FIELDS}
                 if isinstance(row, dict)
@@ -6284,10 +6433,18 @@ class JourneyRunner:
                     matches[0] if len(matches) == 1 else None,
                 )
             )
+            # A created listing cites the intake's own address; no decision edits
+            # an existing one's. Compared here, never written to the receipt.
+            source_url = (
+                self.before_payload.get("originalUrl")
+                if action == "create"
+                else self.before_listings.get(str(target_id), {}).get("sourceUrl")
+            )
             ok = (
                 ok
                 and not snapshot.failed
                 and snapshot.status == 200
+                and all(_same_json(row.get("sourceUrl"), source_url) for row in matches)
                 and intake_target_listing_valid(
                     action=action,
                     before_listing=before_listing,
@@ -6296,12 +6453,21 @@ class JourneyRunner:
                     tenant_id=self.scope.tenant_id,
                     source_id=self.before_payload.get("sourceId"),
                     snapshot_id=self.before_payload.get("snapshotId"),
+                    intake_facts=facts,
                     audit_metadata=metadata,
                 )
             )
+            self.result.captured["intake_effective_facts"] = facts
             self.result.captured["intake_target_before"] = before_listing
             self.result.captured["intake_target_after"] = after_listing
             self.result.captured["intake_target_listing_id"] = target_id
+            if not self.result.check(
+                not listing_markers,
+                "readback:target_listing_live",
+                "none" if not listing_markers else f"surrogatePaths={listing_markers[:5]}",
+                "data-binding",
+            ):
+                return False
         return self.result.check(bool(ok), "readback:intake_decision_outcome",
                                  "fresh decision must bind the durable target/stage", "durable-readback")
 
@@ -7814,6 +7980,18 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
     ]
     if refused_before:
         problems.append(f"state before the write does not admit it: {refused_before}")
+    missing_before = [
+        path
+        for path in (*spec.provenance_paths, *spec.model_provenance_paths)
+        if path in spec.state_paths and not _present(_as_dict(before_state_dict).get(path))
+    ]
+    if missing_before:
+        problems.append(f"state before the write lacks provenance: {missing_before}")
+    state_markers = find_surrogate_values(
+        {"before": before_state_dict, "after": after_state_dict}
+    )
+    if state_markers:
+        problems.append(f"before/after state is not live: {state_markers[:5]}")
     raw_audit_refs = entry.get("audit_refs")
     audit_refs = [ref for ref in raw_audit_refs if isinstance(ref, dict)] if isinstance(raw_audit_refs, list) else []
     captures = _as_dict(entry.get("captured"))
@@ -7836,9 +8014,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 != after_state.get("matchResult.targetListingId")):
             problems.append("observed legacy Intake decision version missing or different")
         if any(
-            before_state.get(key) != after_state.get(key)
-            for key in ("sourceId", "policy", "intakeMethod", "snapshotId")
-        ) or any(
             not _nonempty_str(captures.get(capture))
             or captures.get(capture) != after_state.get(key)
             for capture, key in (
@@ -7847,7 +8022,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 ("intake_method", "intakeMethod"),
             )
         ):
-            problems.append("intake source, policy or method differs across the decision")
+            problems.append("captured intake source, policy or method differs from the decision")
         audit_id = captures.get("intake_audit_id")
         prior_audits = before_state.get("auditEvents")
         audits = after_state.get("auditEvents")
@@ -7885,14 +8060,9 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             problems.append("durable intake decision audit binding missing")
         outcome_ok = intake_decision_outcome_valid(
             action=action,
-            before_version=version,
-            after_stage=after_state.get("stage"),
-            after_version=after_version,
-            after_target_listing_id=after_state.get("matchResult.targetListingId"),
-            audit_metadata=audit_meta,
-            captured_target_listing_id=captures.get("intake_target_listing_id"),
+            before_state=before_state,
+            after_state=after_state,
             scoped_target_listing_id=records.get("target_listing_id"),
-            before_target_listing_id=before_state.get("matchResult.targetListingId"),
         )
         if not outcome_ok:
             problems.append("durable intake decision outcome mismatch")
@@ -7907,6 +8077,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 tenant_id=scope.get("tenant_id"),
                 source_id=before_state.get("sourceId"),
                 snapshot_id=before_state.get("snapshotId"),
+                intake_facts=captures.get("intake_effective_facts"),
                 audit_metadata=audit_meta,
             )
         ):
@@ -8783,11 +8954,15 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             elif str(authorized_actions.get("price_action")) in PRICEOPS_RESULTS:
                 required_checks.append("write:price_action:result")
         if spec.journey_id == "intake":
-            required_checks.append("readback:intake_decision_outcome")
+            required_checks.extend(
+                ["read:decision_admission", "readback:intake_decision_outcome"]
+            )
             if str(authorized_actions.get("decide")) in {"create", "revise", "duplicate"}:
-                required_checks.append("read:listing_inventory")
+                required_checks.extend(["read:listing_inventory", "readback:target_listing_live"])
             if str(authorized_actions.get("decide")) in {"revise", "duplicate"}:
-                required_checks.append("read:target_listing_binding")
+                required_checks.extend(
+                    ["read:target_listing_binding", "read:target_snapshot_evidence"]
+                )
         if spec.journey_id == "expansion":
             required_checks.extend(
                 [

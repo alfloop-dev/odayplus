@@ -367,6 +367,7 @@ class BusinessWeb:
         self.listings = [{"id": "L-2024", "tenantId": TENANT,
                           "sourceId": "broker-desk", "status": "new", "snapshotId": "snap-0",
                           "sourceEvidence": ["snap-0"],
+                          "sourceUrl": "https://broker.example.invalid/listing/2024",
                           "rentPerMonth": 52000.0, "areaPing": 20.0, "floor": "1F"}]
         self.governance = {
             "approvals": [
@@ -430,6 +431,7 @@ class BusinessWeb:
             "sourceId": "broker-desk",
             "policy": "ASSISTED_ENTRY_ONLY",
             "intakeMethod": "ASSISTED_MANUAL",
+            "originalUrl": "https://broker.example.invalid/listing/6001",
             "snapshotId": "snap-1",
             "parsedFields": {
                 "rent": {"normalizedValue": 54000.0},
@@ -439,7 +441,20 @@ class BusinessWeb:
             "stage": "READY",
             "version": 3,
             "auditEvents": [],
-            "matchResult": {"targetListingId": "L-2024"},
+            # MatchResult.to_dict of modules/external_data assisted_intake.
+            "matchResult": {
+                "outcome": "REVISION",
+                "outcomeLabel": "版本更新",
+                "confidence": 0.92,
+                "targetListingId": "L-2024",
+                "agreeingSignals": [
+                    {"key": "normalizedAddress", "label": "地址", "agrees": True, "detail": "相同"}
+                ],
+                "contradictingSignals": [
+                    {"key": "rent", "label": "租金", "agrees": False, "detail": "不同"}
+                ],
+                "summary": "與既有物件 L-2024 相同，欄位有更新。",
+            },
         }
         # OFFLINE metadata only: shaped like the existing native DTOs. This
         # does not execute a worker, create a SQL graph or qualify live policy.
@@ -1203,7 +1218,9 @@ class BusinessWeb:
             if ctx.headers["if-match"] != f'W/"{self.intake["version"]}"':
                 return Resp(409, {"detail": "VERSION_CONFLICT"})
             action = ctx.body["action"]
-            before_after: dict[str, Any] = {}
+            # Follows NetworkListingService.decide_intake as mask_intake serves
+            # it; test_intake_double_follows_the_native_decision compares both.
+            before_after: dict[str, Any] = {"stage": {"before": self.intake["stage"]}}
             if "intake" not in self.non_durable:
                 self.intake["version"] += 1
                 self.intake["stage"] = {"quarantine": "QUARANTINED", "reject": "FAILED"}.get(action, "READY")
@@ -1211,19 +1228,26 @@ class BusinessWeb:
                 facts = {
                     key: value["normalizedValue"] for key, value in self.intake["parsedFields"].items()
                 }
+                match = self.intake.get("matchResult")
+                retarget = {"confidence": None, "agreeingSignals": [], "contradictingSignals": []}
                 if action == "create":
                     target_id = "L-2030"
                     self.listings.append({
                         "id": target_id, "tenantId": TENANT, "sourceId": self.intake["sourceId"],
                         "status": "new", "snapshotId": snapshot_id,
                         "sourceEvidence": [snapshot_id] if snapshot_id else [],
+                        "sourceUrl": self.intake["originalUrl"],
                         "rentPerMonth": facts["rent"], "areaPing": facts["areaPing"],
                         "floor": facts["floor"],
                     })
-                    self.intake["matchResult"]["targetListingId"] = target_id
+                    match = {**(match or {}), **retarget, "targetListingId": target_id,
+                             "outcome": "NEW", "outcomeLabel": "新物件",
+                             "summary": f"已手動建立為新物件 {target_id}。"}
+                    before_after["listings_count"] = {
+                        "before": len(self.listings) - 1, "after": len(self.listings)}
                 elif action in {"revise", "duplicate"}:
-                    # network_listings.decide_intake: the intake's own snapshot
-                    # joins the target's evidence; only revise edits the facts.
+                    # The intake's own snapshot joins the target's evidence;
+                    # only revise edits the facts.
                     target = self.listings[0]
                     prior = deepcopy(target)
                     if snapshot_id and snapshot_id not in target["sourceEvidence"]:
@@ -1232,15 +1256,31 @@ class BusinessWeb:
                     if action == "revise":
                         target.update(rentPerMonth=facts["rent"], areaPing=facts["areaPing"],
                                       floor=facts["floor"])
-                        before_after = {
+                        before_after.update({
                             change: {"before": prior[name], "after": target[name]}
                             for change, name in (("target_rent", "rentPerMonth"),
                                                  ("target_area", "areaPing"), ("target_floor", "floor"))
-                        }
+                        })
+                        if not match:
+                            match = {"targetListingId": target["id"], "confidence": None}
+                        elif match.get("targetListingId") != target["id"]:
+                            match = {**match, **retarget, "targetListingId": target["id"]}
+                        match["summary"] = f"已手動將版本更新至既有物件 {target['id']}。"
                     else:
-                        before_after = {"target_evidence_count": {
+                        before_after["target_evidence_count"] = {
                             "before": len(prior["sourceEvidence"]),
-                            "after": len(target["sourceEvidence"])}}
+                            "after": len(target["sourceEvidence"])}
+                        match["summary"] = f"已手動標記為重複並合併至 {target['id']}。"
+                else:
+                    match = dict(match) if match else {
+                        "outcome": "QUARANTINED", "outcomeLabel": "已隔離", "confidence": 0.0,
+                        "targetListingId": None, "agreeingSignals": [], "contradictingSignals": []}
+                    if action == "quarantine":
+                        match["outcome"] = "QUARANTINED"
+                    match["summary"] = {"quarantine": "已手動送交隔離。原因：",
+                                        "reject": "已拒絕此送件。原因："}[action] + ctx.body["reason"].strip()
+                self.intake["matchResult"] = match
+            before_after["stage"]["after"] = self.intake["stage"]
             if "intake" not in self.drop_audit:
                 self.intake["auditEvents"].append(
                     {
@@ -1251,7 +1291,7 @@ class BusinessWeb:
                         "correlationId": ctx.headers.get("x-correlation-id"),
                         "metadata": {"decision": action, "stage": self.intake["stage"],
                                      "reason": str(ctx.body.get("reason") or "").strip(),
-                                     "targetListingId": self.intake["matchResult"]["targetListingId"],
+                                     "targetListingId": (self.intake["matchResult"] or {}).get("targetListingId"),
                                      "beforeAfter": before_after},
                     }
                 )

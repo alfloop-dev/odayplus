@@ -5778,51 +5778,173 @@ def test_intake_revision_without_attributable_snapshot_blocks_before_writes(snap
     assert not web.writes_to("/network-listings/") and not web.writes_to("/canonical-intakes")
 
 
-@pytest.mark.parametrize("action", ["create", "revise", "duplicate"])
-def test_intake_target_rules_accept_the_native_service_output(action: str) -> None:
-    from modules.opsboard.application.network_listings import (
-        InMemoryAssistedIntakeRepository,
-        NetworkListingService,
+def _native_decision(path: Any, action: str, held: str, snapshot: str | None) -> dict[str, Any]:
+    """One real ``decide_intake`` through its durable repository, as HTTP serves it.
+
+    ``held`` names the match before the decision: the durable listing this
+    decision may target ("same"), another listing ("other") or no match ("none").
+    """
+
+    from modules.listing.application.intake_authorization import (
+        authorize_intake_action,
+        mask_intake,
+        mask_listing,
+    )
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from shared.auth import Principal, Role, Scope
+    from shared.infrastructure.persistence.factory import _durable_bundle
+
+    bundle = _durable_bundle(path / "offline-intake.sqlite3")
+    principal = Principal(
+        fixtures.account_id("intake.manager"), frozenset({Role.SITE_REVIEWER}),
+        Scope(tenant_id=fixtures.TENANT),
+    )
+    service = NetworkListingService(
+        bundle.listing_repository, bundle.operator_intake_repository,
+        seed_fixtures=False, tenant_id=fixtures.TENANT,
     )
 
-    repository = InMemoryAssistedIntakeRepository()
-    repository.save_intake(
-        {
-            "id": "OFFLINE-INTAKE", "sourceId": "OFFLINE-SOURCE", "tenantId": fixtures.TENANT,
-            "heatZoneId": "HZ-01", "originalUrl": "https://example.invalid/offline",
-            "stage": "READY", "version": 1, "snapshotId": "snap-native",
+    def listings() -> dict[str, dict[str, Any]]:
+        rows = service.snapshot(tenant_id=fixtures.TENANT)["listings"]
+        return {row["id"]: mask_listing(principal, deepcopy(row)) for row in rows}
+
+    def decide(intake_id: str, action: str, rent: str, snapshot: str | None, match: Any,
+               target: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        bundle.operator_intake_repository.save_intake({
+            "id": intake_id, "sourceId": "broker-desk", "tenantId": fixtures.TENANT,
+            "heatZoneId": "HZ-01", "originalUrl": f"https://broker.example.invalid/{intake_id}",
+            "policy": "ASSISTED_ENTRY_ONLY", "intakeMethod": "ASSISTED_MANUAL",
+            "stage": "READY", "version": 1, "snapshotId": snapshot, "auditEvents": [],
             "parsedFields": {
-                "address": {"normalizedValue": "Synthetic manual address"},
-                "rent": {"normalizedValue": "54000"},
-                "areaPing": {"normalizedValue": "22"},
+                "address": {"normalizedValue": "Manual address 1"},
+                "rent": {"normalizedValue": "1", "correctedValue": rent},
+                "areaPing": {"normalizedValue": "22.5"},
             },
-            "auditEvents": [], "matchResult": {"targetListingId": "L-2024"},
-        }
-    )
-    service = NetworkListingService(intake_repository=repository, tenant_id=fixtures.TENANT)
-    before = {row["id"]: row for row in deepcopy(service.snapshot()["listings"])}
-    result = service.decide_intake(
-        intake_id="OFFLINE-INTAKE", action=action, reason="Offline decision test",
-        risk_summary="Offline risk disclosure", risk_acknowledged=True,
-        actor_role_id="expansionManager", actor_name="offline-actor",
-        idempotency_key=f"offline-{action}", correlation_id="offline-intake-corr",
-    )
-    target_id = result["matchResult"]["targetListingId"]
-    after = next(row for row in service.snapshot()["listings"] if row["id"] == target_id)
-    arguments = {
-        "action": action, "before_listing": before.get(target_id), "after_listing": after,
-        "target_listing_id": target_id, "tenant_id": fixtures.TENANT,
-        "source_id": "OFFLINE-SOURCE", "snapshot_id": "snap-native",
-        "audit_metadata": result["auditEvents"][-1]["metadata"],
+            "matchResult": match,
+        })
+        before = mask_intake(principal, service.get_intake(intake_id))
+        service.decide_intake(
+            intake_id=intake_id, action=action, reason="Offline decision test",
+            risk_summary="Offline risk disclosure", risk_acknowledged=True,
+            actor_role_id="site_reviewer", actor_name=principal.subject_id,
+            idempotency_key=f"offline-{intake_id}", correlation_id=f"corr-{intake_id}",
+            if_match='W/"1"', target_listing_id=target,
+            authorize_existing=lambda record: authorize_intake_action(
+                principal, "decide", resource=record, operator_role_id="expansion-manager",
+                risk_summary="Offline risk disclosure", risk_acknowledged=True),
+        )
+        return before, mask_intake(principal, service.get_intake(intake_id))
+
+    _, first = decide("INTAKE-A", "create", "52000", "snap-a", None)
+    listed = first["matchResult"]["targetListingId"]
+    match = None if held == "none" else {
+        "outcome": "REVISION", "outcomeLabel": "版本更新", "confidence": 0.92,
+        "targetListingId": listed if held == "same" else "L-other",
+        "agreeingSignals": [{"key": "address"}], "contradictingSignals": [{"key": "rent"}],
+        "summary": "held",
     }
-    assert fixtures.bj.intake_target_listing_valid(**arguments) is True
-    for field, value in (("sourceEvidence", []), ("tenantId", fixtures.FOREIGN_TENANT)):
-        tampered = {**arguments, "after_listing": {**after, field: value}}
-        assert fixtures.bj.intake_target_listing_valid(**tampered) is False
+    rows_before = listings()
+    before, after = decide("INTAKE-B", action, "54000", snapshot, match,
+                           listed if action == "revise" else None)
+    rows_after = listings()
+    bundle.engine.close()
+    return {"before": before, "after": after, "rows_before": rows_before,
+            "rows_after": rows_after, "scoped": listed}
+
+
+_NATIVE_DECISIONS = [
+    *((action, held, "snap-b") for action in ("create", "revise", "quarantine", "reject")
+      for held in ("same", "other", "none")),
+    ("duplicate", "same", "snap-b"),
+    ("create", "none", None),  # a manual entry without any snapshot
+]
+
+
+@pytest.mark.parametrize("action,held,snapshot", _NATIVE_DECISIONS)
+def test_intake_rules_accept_what_the_native_owner_persists(
+    tmp_path: Any, action: str, held: str, snapshot: str | None
+) -> None:
+    bj = fixtures.bj
+    native = _native_decision(tmp_path, action, held, snapshot)
+    states = {
+        side: {path: bj.dig(native[side], path)
+               for path in bj.JOURNEYS_BY_ID["intake"].state_paths}
+        for side in ("before", "after")
+    }
+    metadata = native["after"]["auditEvents"][-1]["metadata"]
+    # The owner records the match history; mask_intake never serves it.
+    assert "matchResult" not in metadata["beforeAfter"]
+    decision = {
+        "action": action, "before_state": states["before"], "after_state": states["after"],
+        "scoped_target_listing_id": native["scoped"],
+    }
+    assert bj.intake_decision_outcome_valid(**decision) is True
+    target_id = native["after"]["matchResult"]["targetListingId"]
+    expected = bj.intake_match_after(action, native["before"]["matchResult"] or {}, target_id)
+    assert {k: native["after"]["matchResult"].get(k) for k in expected} == expected
+
+    for path, value in {
+        "matchResult.targetListingId": "L-9999", "matchResult.outcome": "EXACT_DUPLICATE",
+        "matchResult.outcomeLabel": "x", "matchResult.confidence": True, "stage": "PARSING",
+        "version": 3, "snapshotId": "snap-x", "sourceId": "other",
+    }.items():
+        assert states["after"][path] != value
+        tampered = {**decision, "after_state": {**states["after"], path: value}}
+        assert bj.intake_decision_outcome_valid(**tampered) is False, path
+
+    # The offline double serves the same evidence shape as the owner.
+    web = fixtures.BusinessWeb()
+    fixtures.run(web, scope=_intake_scope(action))
+    double = web.intake["auditEvents"][-1]["metadata"]
+    assert set(double["beforeAfter"]) == set(metadata["beforeAfter"])
+    if held == "same":
+        assert set(web.intake["matchResult"]) == set(native["after"]["matchResult"])
+
+    if action not in {"create", "revise", "duplicate"}:
+        assert native["rows_after"] == native["rows_before"]
+        return
+    row = native["rows_after"][target_id]
+    prior = native["rows_before"].get(target_id)
+    assert bj.find_surrogate_values(row) == []
+    expected_url = native["before"]["originalUrl"] if action == "create" else prior["sourceUrl"]
+    assert row["sourceUrl"] == expected_url
+    facts = bj.intake_effective_facts(native["before"]["parsedFields"])
+    assert facts == {"rentPerMonth": "54000", "areaPing": "22.5"}
+    kept_before, kept_after = (
+        None if source is None else {key: source.get(key) for key in bj.INTAKE_TARGET_FIELDS}
+        for source in (prior, row)
+    )
+    arguments = {
+        "action": action, "before_listing": kept_before, "after_listing": kept_after,
+        "target_listing_id": target_id, "tenant_id": fixtures.TENANT,
+        "source_id": "broker-desk", "snapshot_id": snapshot, "intake_facts": facts,
+        "audit_metadata": metadata,
+    }
+    assert bj.intake_target_listing_valid(**arguments) is True
+    for field, value in (
+        ("sourceEvidence", ["snap-x"]), ("tenantId", fixtures.FOREIGN_TENANT),
+        ("status", "archived"), ("areaPing", None), ("rentPerMonth", True), ("floor", "fixture"),
+    ):
+        tampered = {**arguments, "after_listing": {**kept_after, field: value}}
+        assert bj.intake_target_listing_valid(**tampered) is False, field
     if action != "create":
-        foreign = {**before[target_id], "tenantId": fixtures.FOREIGN_TENANT}
-        tampered = {**arguments, "before_listing": foreign}
-        assert fixtures.bj.intake_target_listing_valid(**tampered) is False
+        foreign = {**kept_before, "tenantId": fixtures.FOREIGN_TENANT}
+        assert bj.intake_target_listing_valid(
+            **{**arguments, "before_listing": foreign}
+        ) is False
+
+
+def test_intake_constants_are_the_owners() -> None:
+    from modules.external_data.application import assisted_intake
+
+    assert fixtures.bj.INTAKE_STAGES == frozenset(assisted_intake.INTAKE_STAGES)
+    cells = {
+        "rent": {"normalizedValue": "1", "correctedValue": "2"},
+        "areaPing": {"normalizedValue": "3", "correctedValue": ""},
+    }
+    owner = assisted_intake.effective_fields(cells)
+    facts = fixtures.bj.intake_effective_facts(cells)
+    assert facts == {"rentPerMonth": owner["rent"], "areaPing": owner["areaPing"]}
 
 
 @pytest.mark.parametrize("target", ["policy", "sourceId", "captured", "evidence", "target_dropped"])
@@ -6344,3 +6466,290 @@ def test_resealed_job_counts_are_numbers(key: str) -> None:
     fixtures.reseal(receipt)
     assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
     _assert_gate_refuses(receipt, "growth")
+
+
+# Intake decision, listing and audit agree (review round 20) ------------------
+
+LIVE, OUTCOME = "readback:target_listing_live", "readback:intake_decision_outcome"
+
+
+def _resealed_refusal(receipt: dict[str, Any], journey_id: str = "intake") -> None:
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {f"business_journey:{journey_id}"}
+    _assert_gate_refuses(receipt, journey_id)
+
+
+_LISTING_FAULTS = [
+    ("floor", "fixture", LIVE),
+    ("sourceUrl", "https://fixture.invalid/asset", LIVE),
+    ("sourceUrl", "https://other-portal.example.invalid/1", OUTCOME),
+    ("hardRuleSummary", "fixture", LIVE),
+    ("status", "archived", OUTCOME),
+    ("status", "watching", OUTCOME),
+    ("areaPing", None, OUTCOME),
+    ("areaPing", "22.0", OUTCOME),
+    ("areaPing", float("nan"), OUTCOME),
+    ("areaPing", True, OUTCOME),
+    ("rentPerMonth", 1.0, OUTCOME),
+    ("rentPerMonth", -54000.0, OUTCOME),
+    ("floor", "9F", OUTCOME),
+    ("floor", None, OUTCOME),
+]
+
+
+@pytest.mark.parametrize("field,value,check", _LISTING_FAULTS)
+def test_created_listing_readback_must_be_the_one_the_owner_writes(
+    field: str, value: Any, check: str
+) -> None:
+    web = _OneReplyWeb(
+        "GET",
+        LISTINGS_PATH,
+        lambda p: next(row for row in p["listings"] if row["id"] == "L-2030").update({field: value}),
+        lambda p: any(row["id"] == "L-2030" for row in p["listings"]),
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", check)
+
+    if field in fixtures.bj.INTAKE_TARGET_FIELDS:
+        receipt, _, _ = fixtures.run()
+        receipt["journeys"]["intake"]["captured"]["intake_target_after"][field] = value
+        _resealed_refusal(receipt)
+
+
+@pytest.mark.parametrize("action", ["revise", "duplicate"])
+@pytest.mark.parametrize("field,check", [("sourceUrl", OUTCOME), ("snapshotId", OUTCOME), ("note", LIVE)])
+def test_existing_target_keeps_its_own_provenance(action: str, field: str, check: str) -> None:
+    value = "fixture" if check == LIVE else "https://other-portal.example.invalid/1"
+    web = _OneReplyWeb(
+        "GET",
+        LISTINGS_PATH,
+        lambda p: p["listings"][0].update({field: value}),
+        lambda p: p["listings"][0]["status"] == "watching",
+    )
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", check)
+
+
+@pytest.mark.parametrize("name", ["rentPerMonth", "areaPing"])
+@pytest.mark.parametrize("action", ["create", "revise"])
+def test_resealed_listing_must_carry_the_intakes_own_facts(action: str, name: str) -> None:
+    receipt, _, _ = fixtures.run(scope=_intake_scope(action))
+    captured = receipt["journeys"]["intake"]["captured"]
+    facts = captured["intake_effective_facts"]
+    assert facts == {"rentPerMonth": 54000.0, "areaPing": 22.0, "floor": "2F"}
+    for value in (facts[name] + 1, True, None):
+        captured["intake_effective_facts"] = {**facts, name: value}
+        _resealed_refusal(receipt)
+    del captured["intake_effective_facts"]
+    _resealed_refusal(receipt)
+
+
+def test_manual_intake_without_snapshot_still_creates_its_listing() -> None:
+    web = fixtures.BusinessWeb()
+    web.intake["snapshotId"] = None
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    after = receipt["journeys"]["intake"]["captured"]["intake_target_after"]
+    assert (after["snapshotId"], after["sourceEvidence"], after["status"]) == (None, [], "new")
+
+
+class _DecidedWeb(fixtures.BusinessWeb):
+    """The decide reply and the durable record agree on the same wrong outcome."""
+
+    def __init__(self, change: Any) -> None:
+        super().__init__()
+        self.change = change
+        self.changed = 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+        resp = super().request(method, path, **kwargs)
+        if method == "POST" and path == f"{INTAKE_PATH}/decide" and resp.status == 200:
+            self.change(self.intake)
+            self.changed += 1
+            resp = fixtures.Resp(200, deepcopy(self.intake))
+        return resp
+
+
+def _retarget(intake: dict[str, Any]) -> None:
+    intake["matchResult"]["targetListingId"] = "L-9999"
+    intake["auditEvents"][-1]["metadata"]["targetListingId"] = "L-9999"
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["matched", "unmatched"])
+@pytest.mark.parametrize("action", ["reject", "quarantine"])
+def test_refusing_an_intake_keeps_the_match_it_had(action: str, held: bool) -> None:
+    web = fixtures.BusinessWeb()
+    if not held:
+        web.intake["matchResult"] = None
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    _assert_full(receipt)
+    entry = receipt["journeys"]["intake"]
+    for side in ("before", "after"):
+        target = entry[side]["state"]["matchResult.targetListingId"]
+        assert target == ("L-2024" if held else None)
+
+    wrong = _DecidedWeb(_retarget)
+    if not held:
+        wrong.intake["matchResult"] = None
+    failed, _, _ = fixtures.run(wrong, scope=_intake_scope(action))
+    assert wrong.changed == 1
+    _assert_only_journey_fails(failed, "intake", OUTCOME)
+
+    entry["before"]["state"]["matchResult.targetListingId"] = "L-9999"
+    _resealed_refusal(receipt)
+
+
+@pytest.mark.parametrize("action", ["create", "revise", "duplicate", "quarantine", "reject"])
+@pytest.mark.parametrize(
+    "key,value",
+    [("outcome", "POSSIBLE_MATCH"), ("outcomeLabel", "疑似重複"), ("confidence", 0.5),
+     ("confidence", False), ("agreeingSignals", [{"key": "other"}]),
+     ("contradictingSignals", [{"key": "other"}])],
+)
+def test_decision_leaves_the_match_the_owner_would(action: str, key: str, value: Any) -> None:
+    web = _DecidedWeb(lambda intake: intake["matchResult"].update({key: value}))
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", OUTCOME)
+
+
+def _changes(intake: dict[str, Any]) -> dict[str, Any]:
+    return intake["auditEvents"][-1]["metadata"]["beforeAfter"]
+
+
+_AUDIT_FAULTS = [
+    ("create", "stage", {"before": "FAILED", "after": "FAILED"}),
+    ("create", "stage", {"before": "PARSING", "after": "READY"}),
+    ("create", "stage", {"after": "READY"}),
+    ("reject", "stage", {"before": "READY", "after": "READY"}),
+    ("quarantine", "stage", None),
+    ("create", "listings_count", None),
+    ("create", "listings_count", {"before": True, "after": 2}),
+    ("create", "listings_count", {"before": 1.0, "after": 2}),
+    ("create", "listings_count", {"before": 1, "after": 1}),
+    ("create", "listings_count", {"before": -1, "after": 0}),
+    ("duplicate", "target_evidence_count", {"before": True, "after": 2}),
+    ("duplicate", "target_evidence_count", {"before": 1, "after": 2.0}),
+    ("duplicate", "target_evidence_count", {"before": 1, "after": 3}),
+    ("revise", "target_rent", {"before": True, "after": 54000.0}),
+    ("revise", "target_area", {"before": 20.0, "after": 20.0}),
+    # Never served over HTTP; a copy may not contradict the served match.
+    ("reject", "matchResult", {"before": {}, "after": {}}),
+    ("create", "matchResult", None),
+]
+
+
+@pytest.mark.parametrize("action,change,value", _AUDIT_FAULTS)
+def test_decision_audit_must_tell_the_same_story_as_the_record(
+    action: str, change: str, value: Any
+) -> None:
+    web = _DecidedWeb(lambda intake: _changes(intake).update({change: value}))
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", OUTCOME)
+
+    receipt, _, _ = fixtures.run(scope=_intake_scope(action))
+    _assert_full(receipt)
+    _changes(receipt["journeys"]["intake"]["after"]["state"])[change] = value
+    _resealed_refusal(receipt)
+
+
+@pytest.mark.parametrize("fault", ["extra_row", "rewritten_row", "lost_row"])
+def test_decision_appends_one_row_to_an_unchanged_trail(fault: str) -> None:
+    old = {"id": "AUD-INTAKE-0", "action": "intake.correct", "metadata": {"count": 1}}
+    web = fixtures.BusinessWeb()
+    web.intake["auditEvents"] = [deepcopy(old)]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    trail = receipt["journeys"]["intake"]["after"]["state"]["auditEvents"]
+    assert trail[0] == old and len(trail) == 2
+    if fault == "extra_row":
+        trail.insert(1, {**old, "id": "AUD-INTAKE-X"})
+    elif fault == "rewritten_row":
+        trail[0]["metadata"]["count"] = True
+    else:
+        del trail[0]
+    _resealed_refusal(receipt)
+
+
+@pytest.mark.parametrize(
+    "path,value,check",
+    [
+        ("stage", None, "read:read_intake:provenance"),
+        ("stage", "INVENTED", "read:read_intake:stage"),
+        ("stage", ["READY"], "read:read_intake:stage"),
+        ("matchResult", ["L-2024"], "read:decision_admission"),
+        ("matchResult", {"targetListingId": 2024}, "read:decision_admission"),
+        ("matchResult", {"targetListingId": ""}, "read:decision_admission"),
+    ],
+)
+def test_intake_state_the_decision_cannot_start_from(path: str, value: Any, check: str) -> None:
+    web = fixtures.BusinessWeb()
+    web.intake[path] = value
+    receipt, _, _ = fixtures.run(web)
+    _assert_only_journey_fails(receipt, "intake", check, status="BLOCKED")
+    requests = receipt["journeys"]["intake"]["requests"]
+    assert requests["business_writes"] == requests["worker_or_provider_triggers"] == 0
+    assert not web.writes_to("/network-listings/") and not web.writes_to("/canonical-intakes")
+
+    receipt, _, _ = fixtures.run()
+    entry = receipt["journeys"]["intake"]
+    if path == "stage":  # the audit says the same
+        entry["before"]["state"]["stage"] = value
+        _changes(entry["after"]["state"])["stage"]["before"] = value
+    else:
+        served = value.get("targetListingId") if isinstance(value, dict) else value
+        entry["before"]["state"]["matchResult.targetListingId"] = served
+    _resealed_refusal(receipt)
+
+
+def test_duplicate_of_another_match_is_refused_before_any_write() -> None:
+    web = fixtures.BusinessWeb()
+    web.intake["matchResult"]["targetListingId"] = "L-9999"
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope("duplicate"))
+    _assert_only_journey_fails(receipt, "intake", "read:decision_admission", status="BLOCKED")
+    requests = receipt["journeys"]["intake"]["requests"]
+    assert requests["business_writes"] == requests["worker_or_provider_triggers"] == 0
+
+
+@pytest.mark.parametrize(
+    "journey_id,path",
+    [
+        (spec.journey_id, path)
+        for spec in fixtures.bj.JOURNEYS
+        for path in (*spec.provenance_paths, *spec.model_provenance_paths)
+        if path in spec.state_paths
+    ],
+)
+def test_resealed_state_before_the_write_needs_its_provenance(journey_id: str, path: str) -> None:
+    receipt, _, _ = fixtures.run()
+    spec = fixtures.bj.JOURNEYS_BY_ID[journey_id]
+    state = receipt["journeys"][journey_id]["before"]["state"]
+    for value in (None, "fixture"):
+        state[path] = value
+        problems = fixtures.bj.journey_receipt_problems(spec, receipt["journeys"][journey_id])
+        wanted = "lacks provenance" if value is None else "is not live"
+        assert any(wanted in problem for problem in problems)
+        _resealed_refusal(receipt, journey_id)
+
+
+@pytest.mark.parametrize(
+    "action,check",
+    [
+        ("create", "read:read_intake:stage"),
+        ("create", "read:decision_admission"),
+        ("create", LIVE),
+        ("revise", "read:target_snapshot_evidence"),
+        ("reject", "read:decision_admission"),
+    ],
+)
+def test_intake_receipt_without_a_required_check_is_blocked(action: str, check: str) -> None:
+    receipt, _, _ = fixtures.run(scope=_intake_scope(action))
+    _assert_full(receipt)
+    entry = receipt["journeys"]["intake"]
+    kept = [row for row in entry["checks"] if row["name"] != check]
+    assert len(kept) == len(entry["checks"]) - 1
+    entry["checks"] = kept
+    _resealed_refusal(receipt)
