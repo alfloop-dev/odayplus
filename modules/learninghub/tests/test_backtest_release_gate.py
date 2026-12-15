@@ -9,6 +9,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from threading import Event
@@ -3032,6 +3033,220 @@ def test_same_id_replay_keeps_nan_idempotent_and_rejects_other_non_finite_eviden
 
 @pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
 @pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
+def test_tenant_legacy_pass_cannot_release_a_failed_version(tmp_path, entry, release_type):
+    db = str(tmp_path / "tenant-legacy.db")
+    policy = default_model_performance_drift_policy()
+    partitions = ("tenant-a", "tenant-b", None)
+
+    def connect(engine, tenant):
+        store = SqliteDocumentStore(engine)
+        if tenant is not None:
+            store = TenantScopedDocumentStore(store, tenant)
+        repo = DurableLearningHubRepository(store)
+        service, _ = _setup_service(repo, audit_log=DurableAuditLog(engine))
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        return store, service, repo
+
+    engine = SqliteEngine(db)
+    try:
+        legacy = {}
+        for tenant in partitions:
+            store, service, repo = connect(engine, tenant)
+            candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+            name, version = candidate.model_name, candidate.version
+            passed = repo.get_backtest_receipt(name, version)
+            # Rebuild this partition as the pre-split layout: an older receipt
+            # under the same ID in every partition, then the candidate's own.
+            older = _legacy_receipt("legacy", "1.0.0", metrics={"w4_smape": len(legacy) / 10})
+            for collection in (_LEGACY_RECEIPTS, _RECEIPTS_BY_ID, _MIGRATIONS):
+                store.delete_collection(collection)
+            for receipt in (older, passed):
+                _legacy_save(store, receipt)
+            legacy[tenant] = [older, passed]
+    finally:
+        engine.close()
+
+    engine = SqliteEngine(db)
+    try:
+        # Converting one partition neither reads nor converts the others.
+        _, service_a, repo_a = connect(engine, "tenant-a")
+        older, passed = legacy["tenant-a"]
+        assert repo_a.get_backtest_receipt_by_id("legacy") == older
+        for tenant in ("tenant-b", None):
+            store, _, _ = connect(engine, tenant)
+            assert store.list_all(_RECEIPTS_BY_ID) == store.list_all(_MIGRATIONS) == []
+
+        failed = _submit_backtest_via_entry(
+            service_a,
+            entry=entry,
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            receipt_id="failed-1",
+            horizon_metrics={4: {"mae": math.nan}},
+        )
+        assert failed.status is ValidationStatus.FAILED
+        # Replaying the converted pass keeps the failure as latest evidence.
+        assert service_a.register_backtest_receipt(passed) == passed
+        assert repo_a.get_backtest_receipt(name, version).receipt_id == "failed-1"
+        assert [r.receipt_id for r in repo_a.list_backtest_receipts(name)] == [
+            "legacy",
+            passed.receipt_id,
+            "failed-1",
+        ]
+        release = _release_kwargs(name, version, release_type, "approval-tenant")
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            _request_release(service_a, **release)
+        alias = ModelAlias.PRODUCTION if release_type is ReleaseType.FULL else ModelAlias.CANARY
+        assert repo_a.get_alias(name, alias) is None
+
+        for tenant in ("tenant-b", None):
+            _, service, repo = connect(engine, tenant)
+            older, passed = legacy[tenant]
+            assert repo.get_backtest_receipt_by_id("failed-1") is None
+            assert repo.list_backtest_receipts(name) == [older, passed]
+            assert repo.get_backtest_receipt(name, version) == passed
+            # All partitions share one model registry, so only one may release here.
+            if tenant is not None:
+                decision = _request_release(service, **release)
+                assert decision.backtest_receipt_id == passed.receipt_id
+        assert repo_a.get_alias(name, alias) is None
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_refused_replay_keeps_receipt_history_order(tmp_path, durable):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        passed = repo.get_backtest_receipt(name, version)
+        _submit_backtest_via_entry(
+            service,
+            entry="register_backtest_receipt",
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            receipt_id="failed-1",
+            horizon_metrics={4: {"mae": math.nan}},
+        )
+        other_model = replace(passed, receipt_id="other", model_name="forecast_b", audit_event_id=None)
+        service.register_backtest_receipt(other_model)
+        expected = [passed.receipt_id, "failed-1", "other"]
+        assert [r.receipt_id for r in repo.list_backtest_receipts()] == expected
+        events = len(audit_log.list_events())
+
+        for changes in ({"code_version": "other"}, {"model_name": "forecast_b"}):
+            with pytest.raises(LearningHubConflictError, match="different evidence"):
+                service.register_backtest_receipt(replace(passed, **changes))
+            assert [r.receipt_id for r in repo.list_backtest_receipts()] == expected
+            assert [r.receipt_id for r in repo.list_backtest_receipts(name)] == expected[:2]
+            assert repo.get_backtest_receipt_by_id(passed.receipt_id) == passed
+            assert repo.get_backtest_receipt(name, version).receipt_id == "failed-1"
+            assert len(audit_log.list_events()) == events
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+_DIFFERENT_NUMBERS = {
+    "float32": (np.float32(0.1), 0.100000004),
+    "float16": (np.float16(0.1), 0.09998),
+    "float64-int": (np.float64(2**53), 2**53 + 1),
+    "float32-int": (np.float32(2**24), 2**24 + 1),
+    "longdouble": (np.nextafter(np.longdouble(1), np.longdouble(2)), 1.0),
+    "complex64": (np.complex64(0.1), complex(0.100000004)),
+    "decimal": (Decimal("0.1"), 0.1),
+    "bool": (True, 1.0),
+    "opposite-infinities": (np.float32("inf"), -math.inf),
+    "infinity-nan": (np.float32("inf"), math.nan),
+    "tiny-zero": (np.float64(5e-324), np.float32(0.0)),
+}
+_SAME_NUMBERS = {
+    "float32": (np.float32(0.1), float(np.float32(0.1))),
+    "longdouble": (np.longdouble(0.1), 0.1),
+    "int64": (np.int64(2**53 + 1), 2**53 + 1),
+    "decimal": (Decimal("0.5"), np.float32(0.5)),
+    "nan": (np.float32("nan"), math.nan),
+    "complex-nan": (complex(math.nan, 1), np.complex64(complex(math.nan, 1))),
+    "positive-inf": (np.float32("inf"), math.inf),
+    "negative-inf": (np.longdouble("-inf"), -math.inf),
+    "zero": (np.float32(0.0), 0.0),
+    "signed-zero": (np.float32(-0.0), 0),
+}
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("swapped", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize(
+    ("pair", "same"),
+    [(pair, False) for pair in _DIFFERENT_NUMBERS.values()]
+    + [(pair, True) for pair in _SAME_NUMBERS.values()],
+    ids=[f"differs-{key}" for key in _DIFFERENT_NUMBERS] + [f"same-{key}" for key in _SAME_NUMBERS],
+)
+def test_same_id_replay_compares_exact_numeric_evidence(tmp_path, durable, swapped, pair, same):
+    registered, replayed = reversed(pair) if swapped else pair
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        # calibration_summary carries no gate rule, so only the raw value differs.
+        def receipt(value):
+            return _legacy_receipt(
+                "numeric",
+                "1.0.0",
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                status=ValidationStatus.FAILED,
+                calibration_summary={"nested": [{"value": value}]},
+            )
+
+        first = service.register_backtest_receipt(receipt(registered))
+        assert service.register_backtest_receipt(receipt(registered)).audit_event_id == first.audit_event_id
+        if same:
+            replay = service.register_backtest_receipt(receipt(replayed))
+            assert replay.audit_event_id == first.audit_event_id
+        else:
+            with pytest.raises(LearningHubConflictError, match="different evidence"):
+                service.register_backtest_receipt(receipt(replayed))
+        assert len(audit_log.list_events(correlation_id="numeric")) == 1
+        stored = repo.get_backtest_receipt_by_id("numeric")
+        (kept,) = stored.calibration_summary["nested"]
+        assert type(kept["value"]) is type(registered)
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("swapped", [False, True], ids=["forward", "reverse"])
+def test_same_id_replay_rejects_rounded_horizon_metric(tmp_path, durable, swapped):
+    registered, replayed = np.float32(0.1), 0.100000004
+    if swapped:
+        registered, replayed = replayed, registered
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        receipt = _legacy_receipt("rounded", "1.0.0", horizon_metrics={4: {"mae": registered}})
+        first = service.register_backtest_receipt(receipt)
+        assert first.passed
+        assert service.register_backtest_receipt(receipt).audit_event_id == first.audit_event_id
+        with pytest.raises(LearningHubConflictError, match="different evidence"):
+            service.register_backtest_receipt(
+                replace(receipt, horizon_metrics={4: {"mae": replayed}})
+            )
+        (event,) = audit_log.list_events(correlation_id="rounded")
+        stored = repo.get_backtest_receipt_by_id("rounded").to_dict()["horizon_metrics"]
+        assert stored == event.metadata["horizon_metrics"] == {"4": {"mae": float(registered)}}
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
 def test_overwritten_legacy_pass_cannot_be_registered_again_as_a_new_backtest(
     tmp_path, entry, release_type
 ):
@@ -3304,7 +3519,7 @@ def test_constructing_the_repository_writes_nothing_until_receipts_are_used(tmp_
         assert repo.get_backtest_receipt(DEFAULT_MODEL_NAME, "1.0.0") is None
         assert engine.query("SELECT doc_id FROM durable_documents") == []
 
-        # A tenant-scoped store has no key listing; an empty partition needs none.
+        # An empty tenant partition has nothing to convert.
         tenant_repo = DurableLearningHubRepository(TenantScopedDocumentStore(store, "tenant-a"))
         receipt = _legacy_receipt("tenant-receipt", "1.0.0")
         tenant_repo.save_backtest_receipt(receipt)

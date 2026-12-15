@@ -4,6 +4,7 @@ import math
 import numbers
 from collections.abc import Callable
 from decimal import Decimal
+from fractions import Fraction
 
 
 def calculate_mape(actuals: list[float], predictions: list[float]) -> float:
@@ -427,20 +428,46 @@ def _serialize_horizon_metrics(horizon_metrics: Any) -> Any:
     return serialized
 
 
-def _is_nan_value(value: Any) -> bool:
-    if _is_bool_value(value) or not isinstance(value, (numbers.Number, Decimal)):
-        return False
-    if isinstance(value, Decimal):
-        return value.is_nan()
+def _exact_real(value: Any) -> Any:
+    """Lower a real number to a builtin or Fraction holding exactly the same value.
+
+    Python compares int, float, Decimal and Fraction exactly. NumPy scalars round
+    the other operand to their own precision first, so ``np.float32(0.1)`` would
+    equal ``0.100000004``.
+    """
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    if isinstance(value, (Decimal, Fraction)):
+        return value
     try:
-        return math.isnan(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
+        return Fraction(*value.as_integer_ratio())
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+    except ValueError:
+        return math.nan
+
+
+def _same_number(left: Any, right: Any) -> bool:
+    if not all(isinstance(value, (numbers.Real, Decimal)) for value in (left, right)):
+        return _same_number(left.real, right.real) and _same_number(left.imag, right.imag)
+    left, right = _exact_real(left), _exact_real(right)
+    left_nan, right_nan = (
+        value.is_nan() if isinstance(value, Decimal) else value != value
+        for value in (left, right)
+    )
+    if left_nan or right_nan:
+        return left_nan and right_nan
+    return left == right
 
 
 def _same_backtest_value(left: Any, right: Any) -> bool:
-    if _is_nan_value(left) or _is_nan_value(right):
-        return _is_nan_value(left) and _is_nan_value(right)
+    # Horizon and gate rules reject booleans, so True is not the evidence 1.0.
+    if _is_bool_value(left) or _is_bool_value(right):
+        return _is_bool_value(left) and _is_bool_value(right) and bool(left) == bool(right)
+    if isinstance(left, numbers.Number) and isinstance(right, numbers.Number):
+        return _same_number(left, right)
     if is_dataclass(left) and not isinstance(left, type):
         return type(left) is type(right) and all(
             _same_backtest_value(getattr(left, f.name), getattr(right, f.name))
@@ -467,7 +494,8 @@ def backtest_receipts_match(left: BacktestReceipt, right: BacktestReceipt) -> bo
     ``to_dict`` maps NaN and infinities to ``None`` for strict JSON audit, so it
     cannot tell a NaN replay from an infinity rewrite. Durable readback also
     yields a fresh NaN object, which breaks dataclass equality. Compare the raw
-    values instead: NaN matches only NaN, and every other value keeps ``==``.
+    values instead: NaN matches only NaN, numbers match only at the same exact
+    value whatever their type, and every other value keeps ``==``.
     """
     return _same_backtest_value(left, right)
 

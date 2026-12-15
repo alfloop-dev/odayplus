@@ -452,10 +452,17 @@ class InMemoryLearningHubRepository:
             try:
                 yield
             except BaseException:
-                self._backtest_receipts_by_id.pop(receipt_id, None)
-                if registered is not None:
+                # Restore in place: history is listed in insertion order, so only
+                # entries this registration added may leave the index.
+                if registered is None:
+                    self._backtest_receipts_by_id.pop(receipt_id, None)
+                else:
                     self._backtest_receipts_by_id[receipt_id] = registered
-                for key in [key for key in self._backtest_receipts if key[0] == model_name]:
+                for key in [
+                    key
+                    for key in self._backtest_receipts
+                    if key[0] == model_name and key not in latest
+                ]:
                     del self._backtest_receipts[key]
                 self._backtest_receipts.update(latest)
                 raise
