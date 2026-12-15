@@ -1115,6 +1115,26 @@ class InterventionWorkflow:
         )
         return updated
 
+    @staticmethod
+    def _require_adlift_store_report(intervention: Intervention, report: Any) -> None:
+        """A native case owns one store, not a campaign's aggregate actuals.
+
+        Shared by collection and writeback (including completed replays). Do not
+        split totals or narrow report identities to manufacture store results.
+        """
+        if intervention.kind is not InterventionKind.AD_CAMPAIGN:
+            raise InterventionError(
+                f"adlift outcome requires AD_CAMPAIGN intervention, got {intervention.kind.value}"
+            )
+        if intervention.store_id not in tuple(report.treatment_store_ids):
+            raise InterventionError(
+                f"adlift report {report.campaign_id} does not include store {intervention.store_id}"
+            )
+        if tuple(report.treatment_store_ids) != (intervention.store_id,):
+            raise InterventionError(
+                "AdLift store-level results required: campaign aggregate cannot be written to a single-store case"
+            )
+
     def collect_adlift_outcome(
         self,
         intervention_id: str,
@@ -1134,14 +1154,7 @@ class InterventionWorkflow:
     ) -> Intervention:
         """Consume an AdLift IncrementalityReport into InterventionOutcome."""
         intervention = self._require(intervention_id)
-        if intervention.kind is not InterventionKind.AD_CAMPAIGN:
-            raise InterventionError(
-                f"adlift outcome requires AD_CAMPAIGN intervention, got {intervention.kind.value}"
-            )
-        if intervention.store_id not in tuple(report.treatment_store_ids):
-            raise InterventionError(
-                f"adlift report {report.campaign_id} does not include store {intervention.store_id}"
-            )
+        self._require_adlift_store_report(intervention, report)
         budget_binding = intervention.action_spec.get("campaign_budget_binding")
         action_binding = self._action_binding(intervention)
         bound_campaign_id = (

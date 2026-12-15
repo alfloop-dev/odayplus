@@ -640,7 +640,10 @@ def test_adlift_writeback_respects_maturity_and_reads_back_from_durable_reposito
             control_pre=1_000,
             control_post=1_100,
         )
-        campaign = _campaign(observations, campaign_id="camp-durable-1")
+        # This native case is one store: compute actuals for that store only.
+        observations = [metric for metric in observations if metric.store_id in {"t1", "c1"}]
+        campaign = _campaign(observations, treatment_stores=("t1",), control_stores=("c1",),
+            campaign_id="camp-durable-1")
         evaluated = service.evaluate([campaign], generated_at=GENERATED_AT)
         report = evaluated.reports[0]
 
@@ -744,10 +747,10 @@ def test_adlift_writeback_respects_maturity_and_reads_back_from_durable_reposito
         assert rb.intervention.status is InterventionStatus.COMPLETED
         assert rb.effect is not None
         assert rb.effect.evidence_level is EvidenceLevel.L3_DID_VALIDATED
-        assert rb.effect.incremental_gross_margin == 2_000.0
+        assert rb.effect.incremental_gross_margin == 1_000.0
         assert rb.label is not None
         assert rb.label.audit_event_id == rb.effect.audit_event_id
-        assert rb.label.control_store_ids == ("c1", "c2")
+        assert rb.label.control_store_ids == ("c1",)
         assert rb.label.external_delivery_executed is False
     finally:
         engine.close()
@@ -768,8 +771,8 @@ def test_adlift_writeback_rejects_same_version_changed_report_before_and_after_c
     service = AdLiftService(intervention_workflow=workflow)
     campaign = _campaign(_flat_observations(
         treatment_pre=1_000, treatment_post=1_300, control_pre=1_000, control_post=1_100,
-        contaminated_store="t1",
-    ), campaign_id="camp-contam")
+        contaminated_store="t1", treatment_stores=("t1",), control_stores=("c1",),
+    ), treatment_stores=("t1",), control_stores=("c1",), campaign_id="camp-contam")
     report = service.evaluate([campaign], generated_at=GENERATED_AT).reports[0]
     assert report.contamination
     exec_time = datetime(2026, 5, 11, 9, 0, tzinfo=UTC)
@@ -859,10 +862,11 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
     # 1. No control group -> disqualified, L1, INCONCLUSIVE.
     no_ctrl_obs = [
         _metric(store, day, 1_000 if day <= 10 else 1_300)
-        for store in ("t1", "t2")
+        for store in ("t1",)
         for day in (*PRE_DAYS, *CAMPAIGN_DAYS)
     ]
-    wf_nc, _, _, case_nc, wb_nc = _run_case(_campaign(no_ctrl_obs, control_stores=(), campaign_id="camp-nc"))
+    wf_nc, _, _, case_nc, wb_nc = _run_case(_campaign(no_ctrl_obs,
+        treatment_stores=("t1",), control_stores=(), campaign_id="camp-nc"))
     assert wb_nc.outcome_qualified is False
     assert "no_control_group" in wb_nc.disqualification_reasons
     assert wf_nc.get(case_nc.intervention_id).effect.can_claim_causal is False
@@ -876,8 +880,10 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
         control_post=1_100,
         contaminated_store="t1",
         contaminating_intervention_id="promo-concurrent-1",
+        treatment_stores=("t1",), control_stores=("c1",),
     )
-    wf_ct, reg_ct, _, case_ct, wb_ct = _run_case(_campaign(contam_obs, campaign_id="camp-contam"))
+    wf_ct, reg_ct, _, case_ct, wb_ct = _run_case(_campaign(contam_obs,
+        treatment_stores=("t1",), control_stores=("c1",), campaign_id="camp-contam"))
     assert wb_ct.outcome_qualified is False
     assert "confounder:contamination" in wb_ct.disqualification_reasons
     assert wf_ct.get(case_ct.intervention_id).effect.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
@@ -890,6 +896,7 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
         treatment_post=1_300,
         control_pre=1_000,
         control_post=1_100,
+        treatment_stores=("t1",), control_stores=("c1",),
     )
     outage = ConfounderEvent(
         event_id="outage-t1-1",
@@ -899,7 +906,7 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
         ended_at=exec_time + timedelta(days=3),
     )
     wf_out, _, _, case_out, wb_out = _run_case(
-        _campaign(clean_obs, campaign_id="camp-outage"),
+        _campaign(clean_obs, treatment_stores=("t1",), control_stores=("c1",), campaign_id="camp-outage"),
         extra_confounders=(outage,),
     )
     assert wb_out.outcome_qualified is False
@@ -910,14 +917,15 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
     # 4. Unassessable (NO_TREATMENT_DATA) -> L0, cannot claim effect or causal, zeroed figures.
     dark_obs = [
         _metric(store, day, 1_000)
-        for store in ("t1", "t2", "c1", "c2")
+        for store in ("t1", "c1")
         for day in PRE_DAYS
     ] + [
         _metric(store, day, 1_100)
-        for store in ("c1", "c2")
+        for store in ("c1",)
         for day in CAMPAIGN_DAYS
     ]
-    wf_dk, _, _, case_dk, wb_dk = _run_case(_campaign(dark_obs, campaign_id="camp-dark-wb"))
+    wf_dk, _, _, case_dk, wb_dk = _run_case(_campaign(dark_obs,
+        treatment_stores=("t1",), control_stores=("c1",), campaign_id="camp-dark-wb"))
     assert wb_dk.outcome_qualified is False
     assert "unassessable:NO_TREATMENT_DATA" in wb_dk.disqualification_reasons
     dark_eff = wf_dk.get(case_dk.intervention_id).effect
@@ -934,7 +942,8 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
         label_hooks=[label_reg],
     )
     svc = AdLiftService(repository=adlift_repo, intervention_workflow=wf)
-    report = svc.evaluate([_campaign(clean_obs, campaign_id="camp-sweep-ad")], generated_at=GENERATED_AT).reports[0]
+    report = svc.evaluate([_campaign(clean_obs, treatment_stores=("t1",), control_stores=("c1",),
+        campaign_id="camp-sweep-ad")], generated_at=GENERATED_AT).reports[0]
     case_sw = _open_and_execute_ad_case(
         wf,
         store_id="t1",
@@ -1092,6 +1101,86 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
             assert c.bundle.intervention_label_registry.get(native) == before_label
             assert [e for e in c.bundle.audit_log.list_events()
                 if e.resource == f"intervention/{native}"] == result_events
+
+
+@pytest.mark.parametrize("entry", ["writeback", "collection", "sweep"])
+def test_canonical_adlift_multi_store_totals_are_not_copied_into_native_cases(
+    tmp_path, monkeypatch, entry,
+):
+    """Authenticated API -> real model/SQL report, then fail closed per case.
+
+    Campaign-level analysis and native approvals still work for several stores.
+    Until the original report persists attributable store results, its aggregate
+    cannot be divided, copied into each case, or admitted by the sweep.
+    """
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from modules.intervention.domain.lifecycle import InterventionError
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import DurableAdLiftRepository
+    from tests.integration.test_adlift_campaign_budget_authority import (
+        CONTROLS,
+        TENANT,
+        analyze,
+        case,
+        create,
+        decide,
+        lifecycle,
+        pending,
+    )
+    from tests.integration.test_adlift_campaign_configuration_authority import OTHER, STORE
+
+    path = tmp_path / (entry + "-multi-store.sqlite3")
+    with case(path, monkeypatch) as c:
+        campaign = create(c, stores=(STORE, OTHER))
+        metrics = _flat_observations(treatment_pre=1000, treatment_post=1300,
+            control_pre=1000, control_post=1100, treatment_stores=(STORE,), control_stores=(CONTROLS[0],))
+        metrics += _flat_observations(treatment_pre=1000, treatment_post=1700,
+            control_pre=1000, control_post=1100, treatment_stores=(OTHER,), control_stores=(CONTROLS[1],))
+        analyzed = analyze(c, campaign, changes={"observations": [m.to_dict() for m in metrics]})
+        assert analyzed.status_code == 202, analyzed.text
+        report = c.bundle.adlift_repository.history(campaign["campaign_id"])[0]
+        assert report.incremental_revenue == 8000.0
+        assert report.incremental_gross_margin == 4000.0
+        natives = [pending(c, campaign, store) for store in (STORE, OTHER)]
+        for native in natives:
+            assert decide(c, native).status_code == 200
+        for native in natives:
+            executed = lifecycle(c, native, "execute", actor="executor",
+                extra={"executed_at": datetime(2026, 5, 11, tzinfo=UTC).isoformat()})
+            assert executed.status_code == 200, executed.text
+        reader = SqliteEngine(path)
+        try:
+            assert DurableAdLiftRepository(SqliteDocumentStore(reader)).history(campaign["campaign_id"]) == [report]
+        finally:
+            reader.close()
+        workflow = InterventionWorkflow(repository=c.bundle.intervention_repository,
+            audit_log=c.bundle.audit_log, label_hooks=[c.bundle.intervention_label_registry],
+            campaign_budget_authority=c.authority)
+        service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
+        tables = ("durable_documents", "interventions", "durable_audit_events", "durable_jobs",
+            "durable_sequences", "durable_outbox_events")
+        before = {table: [tuple(r) for r in c.bundle.engine.query("SELECT * FROM " + table)] for table in tables}
+        if entry == "sweep":
+            swept = run_observation_sweep(workflow, job_id="multi-store-aggregate", now=GENERATED_AT,
+                tenant_id=TENANT, auto_evaluate=True, adlift_repository=c.bundle.adlift_repository)
+            assert set(swept.skipped_ids) == set(natives)
+            assert swept.collected_ids == swept.evaluated_ids == swept.qualified_ids == ()
+            assert all("store-level results required" in swept.skip_reasons[n] for n in natives)
+        else:
+            for native in natives:
+                with pytest.raises(InterventionError, match="store-level results required"):
+                    if entry == "collection":
+                        workflow.collect_adlift_outcome(native, report=report, actor="outcome-worker", tenant_id=TENANT)
+                    else:
+                        service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
+                            report=report, actor="outcome-worker", tenant_id=TENANT, now=GENERATED_AT)
+        assert {table: [tuple(r) for r in c.bundle.engine.query("SELECT * FROM " + table)] for table in tables} == before
+        for native in natives:
+            readback = workflow.get_action_outcome_readback(native, tenant_id=TENANT)
+            assert readback.outcome is readback.effect is readback.label is None
+        assert c.bundle.audit_log.verify_chain().ok
 
 
 @pytest.fixture

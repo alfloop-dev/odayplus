@@ -226,6 +226,7 @@ class AdLiftService:
                 )
             active_report = persisted_matches[0]
 
+        active_workflow._require_adlift_store_report(existing, active_report)
         effective_idem_key = (
             idempotency_key
             or f"adlift:{active_report.campaign_id}:{active_report.report_id}:v{active_report.report_version}:{intervention_id}"
