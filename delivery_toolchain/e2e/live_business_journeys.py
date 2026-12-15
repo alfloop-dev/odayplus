@@ -8728,11 +8728,12 @@ def _release_drift(
         drift[key].append(f"scope:{key}")
     expected = ReleaseBinding(expected_sha, expected_digest, RELEASE_PROFILE_FULL, "")
     served = [("api", _as_dict(receipt.get("release")).get("api_identity"), False)]
-    # A journey absent from the receipt is already refused as missing.
+    # A journey that is missing or did not pass is already refused by its own
+    # check, with its own first failure; it may never have reached the BFF.
     served.extend(
         (journey_id, _as_dict(entry).get("release_identity"), True)
         for journey_id, entry in _as_dict(receipt.get("journeys")).items()
-        if journey_id in JOURNEYS_BY_ID
+        if journey_id in JOURNEYS_BY_ID and _as_dict(entry).get("status") == STATUS_PASSED
     )
     for source, identity, include_web in served:
         for name, _, _ in release_identity_failures(
