@@ -908,6 +908,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
             "issue.relatedGrowthId",
             "issue.workflowRecords",
             "issue.outcomeReviews",
+            "issue.replyReviews",
         ),
         provenance_paths=("issue.id", "issue.storeId", "issue.status"),
     ),
@@ -1582,14 +1583,22 @@ def _object_rows(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(row, dict) for row in value)
 
 
-def replayed_write_markers(payload: Mapping[str, Any]) -> list[str]:
+def replayed_write_markers(
+    payload: Mapping[str, Any], *, headers: Mapping[str, Any] | None = None
+) -> list[str]:
     """What a write reply says against having written anything new."""
 
-    return [
+    markers = [
         f"{name}={payload[name]!r}"
         for name, fresh in FRESH_WRITE_MARKERS.items()
         if name in payload and payload[name] is not fresh
     ]
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if str(key).lower() == "idempotency-replayed":
+                if not isinstance(value, str) or value.strip().lower() != "false":
+                    markers.append(f"header:Idempotency-Replayed={value!r}")
+    return markers
 
 
 def _blank_to_none(value: Any) -> Any:
@@ -2041,6 +2050,10 @@ def _operations_workflow_record_valid(
     written_rows: Any = _MISSING,
     before_other: Any = None,
     after_other: Any = None,
+    written_other: Any = _MISSING,
+    before_replies: Any = None,
+    after_replies: Any = None,
+    written_replies: Any = _MISSING,
     workflow_audit_id: Any,
     expected_audit_event_id: Any = None,
     issue_id: Any,
@@ -2049,24 +2062,38 @@ def _operations_workflow_record_valid(
     expected_correlation_id: Any,
     expected_reason: Any,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
+    def _unchanged_history(before_val: Any, after_val: Any, written_val: Any) -> bool:
+        if before_val is None:
+            if after_val not in (None, []):
+                return False
+            if written_val is not _MISSING and (
+                written_val not in (None, []) or not _same_json(written_val, after_val)
+            ):
+                return False
+            return True
+        if not _object_rows(before_val) or not _same_json(after_val, before_val):
+            return False
+        if written_val is not _MISSING and not _same_json(written_val, before_val):
+            return False
+        return True
+
     if not isinstance(action, str) or action not in STORE_OPS_SUBMISSION_ALLOWED_FIELDS:
         return False, None, None
     if before_rows is None:
         prior: list[Any] = []
-    elif isinstance(before_rows, list):
+    elif _object_rows(before_rows):
         prior = before_rows
     else:
         return False, None, None
-    if not isinstance(after_rows, list) or len(after_rows) != len(prior) + 1:
+    if not _object_rows(after_rows) or len(after_rows) != len(prior) + 1:
         return False, None, None
     if not _same_json(after_rows[:-1], prior):
         return False, None, None
     if written_rows is not _MISSING and not _same_json(written_rows, after_rows):
         return False, None, None
-    if before_other is None:
-        if after_other not in (None, []):
-            return False, None, None
-    elif not isinstance(before_other, list) or not _same_json(after_other, before_other):
+    if not _unchanged_history(before_other, after_other, written_other):
+        return False, None, None
+    if not _unchanged_history(before_replies, after_replies, written_replies):
         return False, None, None
     rec = after_rows[-1]
     if not isinstance(rec, dict):
@@ -2180,7 +2207,7 @@ def operations_transition_admissible(
         and all(
             # An issue without any history yet may leave it out.
             state.get(key) is None or _object_rows(state.get(key))
-            for key in ("issue.workflowRecords", "issue.outcomeReviews")
+            for key in ("issue.workflowRecords", "issue.outcomeReviews", "issue.replyReviews")
         )
         and operations_expected_state(core, str(action), body) != core
     )
@@ -2189,13 +2216,14 @@ def operations_transition_admissible(
 def netplan_draft_admissible(state: Mapping[str, Any], store_id: Any) -> bool:
     """Only a draft holding this store's options may be solved and submitted.
 
-    Its approvals must be readable: the new one is told apart from them.
+    Its approvals and status_history must be readable: the new ones are told apart from them.
     """
 
     return (
         state.get("status") == "draft"
         and _netplan_options_by_entity_valid(state.get("options_by_entity"), store_id)
         and _object_rows(state.get("approvals"))
+        and _object_rows(state.get("status_history"))
     )
 
 
@@ -3067,6 +3095,17 @@ def _optional_fact(value: Any) -> bool:
     return value is None or isinstance(value, str) or _finite_numbers({"fact": value}, "fact")
 
 
+def _finite_float(value: Any) -> bool:
+    """Whether ``value`` converts to a finite float (as ``_dict_to_listing`` converts)."""
+
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def _malformed_masks(row: Mapping[str, Any]) -> set[str]:
     """Fields of ``row`` whose mask flag is no boolean, or withholds nothing."""
 
@@ -3178,19 +3217,23 @@ def intake_unusable_fields(
 def intake_malformed_target(action: Any, listing: Mapping[str, Any]) -> list[str]:
     """Fields (names only) of the target listing this decision cannot work on.
 
-    ``revise`` reads each fact of the target before it writes it. Any fact the
-    intake does not replace is compared with the listing served afterwards.
+    Both ``revise`` and ``duplicate`` persist the target through
+    ``_sync_listing_to_repo -> _dict_to_listing``, which reads ``status``,
+    ``floor``, and ``float(...)`` of ``rentPerMonth`` and ``areaPing``.
     """
 
-    return sorted(
-        _malformed_masks(listing)
-        | {
-            name
-            for name in INTAKE_FACT_FIELDS
-            if not _optional_fact(listing.get(name))
-            or (action == "revise" and name not in listing)
-        }
-    )
+    malformed = set(_malformed_masks(listing))
+    if not _nonempty_str(listing.get("status")):
+        malformed.add("status")
+    for name in ("rentPerMonth", "areaPing"):
+        if name not in listing or not _finite_float(listing[name]):
+            malformed.add(name)
+    if "floor" not in listing or not _optional_fact(listing["floor"]):
+        malformed.add("floor")
+    for name in ("address", "sourceUrl", "sourceListingId", "heatZoneId", "snapshotId", "sourceId"):
+        if listing.get(name) is not None and not isinstance(listing[name], str):
+            malformed.add(name)
+    return sorted(malformed)
 
 
 def intake_submission_changes(before: Any, served: Any) -> list[str]:
@@ -3321,14 +3364,24 @@ def intake_target_listing_valid(
     changes = _as_dict(audit_metadata.get("beforeAfter"))
     if action == "duplicate":
         # A merge only adds evidence; the target's own facts stay as they were.
-        return _same_json(
-            changes.get("target_evidence_count"),
-            {"before": len(prior), "after": len(evidence)},
-        ) and all(
-            _measure_equal(after_listing.get(name), before_listing.get(name))
-            for name in INTAKE_FACT_FIELDS
+        return (
+            all(
+                _finite_float(before_listing.get(name)) and _finite_float(after_listing.get(name))
+                for name in ("rentPerMonth", "areaPing")
+            )
+            and _same_json(
+                changes.get("target_evidence_count"),
+                {"before": len(prior), "after": len(evidence)},
+            )
+            and all(
+                _measure_equal(after_listing.get(name), before_listing.get(name))
+                for name in INTAKE_FACT_FIELDS
+            )
         )
     return all(
+        _finite_float(before_listing.get(name)) and _finite_float(after_listing.get(name))
+        for name in ("rentPerMonth", "areaPing")
+    ) and all(
         {"before", "after"} <= set(_as_dict(changes.get(change)))
         and _measure_equal(changes[change]["before"], before_listing.get(name))
         and _measure_equal(changes[change]["after"], after_listing.get(name))
@@ -4922,6 +4975,14 @@ class JourneyRunner:
                 # Optional pre-write state (e.g. the latest report before the job).
                 self.captured[name] = dig(extra_response.payload, self.path_of(dotted))
         if self.spec.journey_id == "growth":
+            prev_id = self.captured.get("previous_report_id")
+            if not self.result.check(
+                _nonempty_str(prev_id),
+                "read:read_adlift_report:report_id",
+                f"report_id={prev_id!r} (expected non-empty string)",
+                "business-data",
+            ):
+                return None
             prev_version = self.captured.get("previous_report_version")
             if not self.result.check(
                 type(prev_version) is int and prev_version >= 1,
@@ -5087,7 +5148,7 @@ class JourneyRunner:
                 # The owner starts a history that is missing, never one that is null.
                 and not any(
                     key in issue and issue[key] is None
-                    for key in ("workflowRecords", "outcomeReviews")
+                    for key in ("workflowRecords", "outcomeReviews", "replyReviews")
                 ),
                 "read:transition_admission", "authorized transition needs an admissible, non-noop business outcome", "business-data",
             ):
@@ -5519,7 +5580,7 @@ class JourneyRunner:
             self.result.write_readbacks[step.name] = self._served_bindings(
                 payload, step.response_bindings
             )
-            replayed = replayed_write_markers(payload)
+            replayed = replayed_write_markers(payload, headers=getattr(response, "headers", None))
             problems = (
                 (f" replayed={replayed}" if replayed else "")
                 + (f" missing={missing}" if missing else "")
@@ -5566,6 +5627,8 @@ class JourneyRunner:
                     after_rows=written_issue.get(history_key),
                     before_other=before_issue.get(other_key),
                     after_other=written_issue.get(other_key),
+                    before_replies=before_issue.get("replyReviews"),
+                    after_replies=written_issue.get("replyReviews"),
                     workflow_audit_id=self.captured.get("workflow_audit_id"),
                     issue_id=self.scope.records.get("issue_id"),
                     store_id=self.captured.get("issue_store_id"),
@@ -5897,6 +5960,8 @@ class JourneyRunner:
                         before_solved_at=dig(self.before_payload, "solve.solved_at"),
                         previous_completed_at=self.captured.get("previous_solve_completed_at"),
                     )
+                    and _object_rows(canonical.payload.get("approvals"))
+                    and _object_rows(canonical.payload.get("status_history"))
                     and dig(canonical.payload, "solve.solved_at") == completed_at,
                     "write:solve:fresh_projection", "projection must match this fresh canonical solve",
                     "disclosure",
@@ -6041,6 +6106,8 @@ class JourneyRunner:
                         self.scope.tenant_id,
                         require_selected_candidate=True,
                     )
+                    and _object_rows(submitted.payload.get("approvals"))
+                    and _object_rows(submitted.payload.get("status_history"))
                     and all(
                         dig(submitted.payload, f"approval_disclosure_readiness.{key}")
                         == dig(self.before_payload, f"approval_disclosure_readiness.{key}")
@@ -6057,6 +6124,9 @@ class JourneyRunner:
                     "durable-readback",
                 ):
                     return False
+                self.result.captured["submitted_approvals"] = copy.deepcopy(
+                    submitted.payload["approvals"]
+                )
             if self.spec.journey_id == "expansion" and step.name == "decide":
                 decide_markers = [
                     *find_surrogate_values(payload),
@@ -6355,6 +6425,10 @@ class JourneyRunner:
                 written_rows=written.get(history_key),
                 before_other=before.get(other_key),
                 after_other=after.get(other_key),
+                written_other=written.get(other_key),
+                before_replies=before.get("issue.replyReviews"),
+                after_replies=after.get("issue.replyReviews"),
+                written_replies=written.get("issue.replyReviews"),
                 workflow_audit_id=self.captured.get("workflow_audit_id"),
                 expected_audit_event_id=self.captured.get("transition_audit_event_id"),
                 issue_id=self.scope.records.get("issue_id"),
@@ -6438,9 +6512,9 @@ class JourneyRunner:
             identifier = self.captured.get("decision_id")
             written = _as_dict(self.write_responses.get("decision", {}).get("decision"))
             rows = payload.get("decisions")
-            matches = [row for row in rows if isinstance(row, dict) and row.get("id") == identifier] if isinstance(rows, list) else []
+            matches = [row for row in rows if row.get("id") == identifier] if _object_rows(rows) else []
             old = self.before_payload.get("decisions")
-            fresh = _present(identifier) and isinstance(old, list) and all(isinstance(row, dict) and row.get("id") != identifier for row in old)
+            fresh = _present(identifier) and _object_rows(old) and all(row.get("id") != identifier for row in old)
             keys = ("id", "approvalId", "finalDecision", "reason", "actor", "decidedAt")
             before_approval = _as_dict(dig(self.before_payload, self.path_of("approvals[id={record.approval_id}]")))
             after_approval = _as_dict(dig(payload, self.path_of("approvals[id={record.approval_id}]")))
@@ -6457,7 +6531,8 @@ class JourneyRunner:
                 and expected_entity_ref == self.captured.get("governance_entity_ref")
             )
             same = (
-                len(matches) == 1
+                _object_rows(rows)
+                and len(matches) == 1
                 and entity_ref_bound
                 and all(_present(written.get(key)) and written.get(key) == matches[0].get(key) for key in keys)
             )
@@ -6481,14 +6556,25 @@ class JourneyRunner:
         durable_rows, before_rows = payload.get(list_key), self.before_payload.get(list_key)
         keys = ("approval_id", "scenario_id", "actor_id", "approval_principal_id", "approval_receipt_id", "decision", "reason", "decided_at", "solver_problem_hash", "selected_candidate_id", "disclosure_policy_version_id") if is_approval else ("reportId", "storeId", "subjectId", "category", "message", "status", "createdAt", "correlationId")
         def matching(rows: Any) -> list[dict[str, Any]]:
-            return [row for row in rows if isinstance(row, dict) and row.get(id_key) == identifier] if isinstance(rows, list) else []
+            return [row for row in rows if row.get(id_key) == identifier] if _object_rows(rows) else []
         written, durable = matching(written_rows), matching(durable_rows)
-        fresh = _present(identifier) and isinstance(before_rows, list) and not matching(before_rows)
-        same = len(written) == len(durable) == 1 and all(
+        submitted_rows = self.result.captured.get("submitted_approvals")
+        fresh = (
+            _present(identifier)
+            and _object_rows(before_rows)
+            and not matching(before_rows)
+            and (
+                not is_approval
+                or (_object_rows(submitted_rows) and not matching(submitted_rows))
+            )
+        )
+        same = _object_rows(durable_rows) and len(written) == len(durable) == 1 and all(
             _present(written[0].get(key)) and written[0].get(key) == durable[0].get(key) for key in keys
         )
         authentic = not is_approval or (
             same
+            and _object_rows(self.before_payload.get("status_history"))
+            and _object_rows(payload.get("status_history"))
             and durable[0].get("authentic_approval_verified") is True
             # POST and GET serialize the same stored ApprovalRecord.
             and _same_json(durable[0], self.result.captured.get("decide_approval_record"))
@@ -6644,11 +6730,10 @@ class JourneyRunner:
         before_audits = self.before_payload.get("auditEvents")
         post_audits = post_payload.get("auditEvents")
         if (
-            not isinstance(before_audits, list)
-            or not isinstance(post_audits, list)
+            not _object_rows(before_audits)
+            or not _object_rows(post_audits)
             or len(post_audits) != len(before_audits) + 1
             or not _same_json(post_audits[:-1], before_audits)
-            or not isinstance(post_audits[-1], dict)
             or not _same_json(post_audits[-1], row)
         ):
             return self.result.check(
@@ -6696,21 +6781,26 @@ class JourneyRunner:
         if action in {"create", "revise", "duplicate"}:
             snapshot, _ = self.send(Step("durable_target_listing", "GET", f"{V1}/operator/network-listings"))
             rows = snapshot.payload.get("listings")
+            rows_valid = _object_rows(rows)
             matches = (
-                [row for row in rows if isinstance(row, dict) and row.get("id") == target_id]
-                if isinstance(rows, list)
+                [row for row in rows if row.get("id") == target_id]
+                if rows_valid
                 else []
+            )
+            malformed_after_masks = sorted(
+                {field for row in matches for field in _malformed_masks(row)}
             )
             # The whole served row, before it is reduced to the retained fields.
             listing_markers = find_surrogate_values(matches)
             facts = intake_effective_facts(self.before_payload["parsedFields"])
+            matched_row = matches[0] if len(matches) == 1 and not malformed_after_masks else None
             before_listing, after_listing = (
                 {key: copy.deepcopy(row.get(key)) for key in INTAKE_TARGET_FIELDS}
                 if isinstance(row, dict)
                 else None
                 for row in (
                     self.before_listings.get(str(target_id)),
-                    matches[0] if len(matches) == 1 else None,
+                    matched_row,
                 )
             )
             source = intake_listing_source(
@@ -6720,6 +6810,8 @@ class JourneyRunner:
                 ok
                 and not snapshot.failed
                 and snapshot.status == 200
+                and rows_valid
+                and not malformed_after_masks
                 and all(intake_listing_source_kept(row, source) for row in matches)
                 and intake_target_listing_valid(
                     action=action,
@@ -6768,16 +6860,13 @@ class JourneyRunner:
 
         before_rows = dig(self.before_payload, self.path_of(audit.list_path))
         after_rows = dig(self.after_payload, self.path_of(audit.list_path))
-        seen = {
-            str(row.get(audit.id_field))
-            for row in (before_rows if isinstance(before_rows, list) else [])
-            if isinstance(row, dict)
-        }
+        if not _object_rows(before_rows) or not _object_rows(after_rows):
+            return None
+        seen = {str(row.get(audit.id_field)) for row in before_rows}
         wanted = {key: self.path_of(template) for key, template in audit.match.items()}
-        for row in after_rows if isinstance(after_rows, list) else []:
+        for row in after_rows:
             if (
-                isinstance(row, dict)
-                and _present(row.get(audit.id_field))
+                _present(row.get(audit.id_field))
                 and str(row.get(audit.id_field)) not in seen
                 and all(str(row.get(key)) == value for key, value in wanted.items())
             ):
@@ -7118,11 +7207,18 @@ class JourneyRunner:
         # The original native admission owner creates a SUBMITTED graph. It
         # does not synchronously evaluate source policy or return legacy READY.
         submitted = response.payload
+        replayed = replayed_write_markers(
+            submitted if not response.failed else {},
+            headers=getattr(response, "headers", None),
+        )
         outcome: dict[str, Any] = {"status": response.status, "correlation_id": correlation_id,
                                   "mode": "quarantined", "durable": False}
+        if replayed:
+            outcome["replayed"] = replayed
         receipt_keys = ("intake_id", "transition_id", "audit_event_id", "outbox_event_id", "correlation_id")
         admitted = (
             not response.failed and response.status in policy.submit.expect
+            and not replayed
             and submitted.get("processing_state") == "SUBMITTED"
             and submitted.get("intake_method") == "URL"
             and type(submitted.get("version")) is int and submitted["version"] == 1
@@ -8319,8 +8415,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         prior_audits = before_state.get("auditEvents")
         audits = after_state.get("auditEvents")
         matched_audits = (
-            [item for item in audits if isinstance(item, dict) and item.get("id") == audit_id]
-            if isinstance(audits, list)
+            [item for item in audits if item.get("id") == audit_id]
+            if _object_rows(audits)
             else []
         )
         audit_row = matched_audits[0] if len(matched_audits) == 1 else {}
@@ -8332,8 +8428,9 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         audit_bound = (
             _present(audit_id)
             and captures.get("intake_post_audit_id") == audit_id
-            and isinstance(prior_audits, list)
-            and all(isinstance(item, dict) and item.get("id") != audit_id for item in prior_audits)
+            and _object_rows(prior_audits)
+            and _object_rows(audits)
+            and all(item.get("id") != audit_id for item in prior_audits)
             and _canonical_uuid(account) is not None
             and audit_row.get("actorName") == account
             and _present(action)
@@ -8398,6 +8495,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             after_rows=after_state.get(history_key),
             before_other=before_state.get(other_key),
             after_other=after_state.get(other_key),
+            before_replies=before_state.get("issue.replyReviews"),
+            after_replies=after_state.get("issue.replyReviews"),
             workflow_audit_id=captures.get("workflow_audit_id"),
             expected_audit_event_id=captures.get("transition_audit_event_id"),
             issue_id=records.get("issue_id"),
@@ -8466,8 +8565,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         identifier = captures.get("decision_id")
         before_state, after_state = _as_dict(before.get("state")), _as_dict(after.get("state"))
         old, rows = before_state.get("decisions"), after_state.get("decisions")
-        matches = [row for row in rows if isinstance(row, dict) and row.get("id") == identifier] if isinstance(rows, list) else []
-        fresh = _present(identifier) and isinstance(old, list) and all(isinstance(row, dict) and row.get("id") != identifier for row in old)
+        matches = [row for row in rows if row.get("id") == identifier] if _object_rows(rows) else []
+        fresh = _present(identifier) and _object_rows(old) and _object_rows(rows) and all(row.get("id") != identifier for row in old)
         row = matches[0] if len(matches) == 1 else {}
         action = str(_as_dict(scope.get("authorized_actions")).get("decision") or "")
         expected = governance_outcome(action, {})
@@ -8497,11 +8596,13 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         )
         audit_id = captures.get("governance_audit_id")
         prior_audits, audits = before_state.get("auditRows"), after_state.get("auditRows")
-        matched_audits = [item for item in audits if isinstance(item, dict) and item.get("id") == audit_id] if isinstance(audits, list) else []
+        matched_audits = [item for item in audits if item.get("id") == audit_id] if _object_rows(audits) else []
         audit_row = matched_audits[0] if len(matched_audits) == 1 else {}
         audit_bound = (
-            _present(audit_id) and isinstance(prior_audits, list)
-            and all(isinstance(item, dict) and item.get("id") != audit_id for item in prior_audits)
+            _present(audit_id)
+            and _object_rows(prior_audits)
+            and _object_rows(audits)
+            and all(item.get("id") != audit_id for item in prior_audits)
             and _present(expected_entity_ref)
             and audit_row.get("category") == "approval" and audit_row.get("actor") == account
             and audit_row.get("action") == expected["audit_action"]
@@ -8519,9 +8620,20 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         identifier = captures.get("approval_id" if approval else "report_id")
         before_rows = _as_dict(before.get("state")).get(list_key)
         after_rows = _as_dict(after.get("state")).get(list_key)
-        matched = [row for row in after_rows if isinstance(row, dict) and row.get(id_key) == identifier] if isinstance(after_rows, list) else []
-        fresh = _present(identifier) and isinstance(before_rows, list) and all(
-            isinstance(row, dict) and row.get(id_key) != identifier for row in before_rows
+        matched = [row for row in after_rows if row.get(id_key) == identifier] if _object_rows(after_rows) else []
+        submitted_rows = captures.get("submitted_approvals")
+        fresh = (
+            _present(identifier)
+            and _object_rows(before_rows)
+            and _object_rows(after_rows)
+            and all(row.get(id_key) != identifier for row in before_rows)
+            and (
+                not approval
+                or (
+                    _object_rows(submitted_rows)
+                    and all(row.get(id_key) != identifier for row in submitted_rows)
+                )
+            )
         )
         row = matched[0] if len(matched) == 1 else {}
         accounts = _as_dict(scope.get("account_ids"))
@@ -8619,6 +8731,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 not find_netplan_simulated_lease_markers(pre_state)
                 and not find_netplan_simulated_lease_markers(post_state)
                 and not find_netplan_simulated_lease_markers(captures)
+                and _object_rows(post_state.get("status_history"))
                 and _nonempty_str(captures.get("solve_workflow_audit_id"))
                 and netplan_draft_admissible(pre_state, records.get("rebalance_store_id"))
                 and post_state.get("options_by_entity") == pre_state.get("options_by_entity")
@@ -9130,6 +9243,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         write_corr_set = {value for value in write_correlations if _nonempty_str(value)}
         policy_proven = (
             probes.get("policy_rejected") is True
+            and not policy.get("replayed")
+            and not replayed_write_markers(submitted)
             and policy.get("status") == 201 and policy.get("readback_status") == 200
             and policy.get("mode") == "quarantined" and policy.get("durable") is True
             and _nonempty_str(policy_corr)
@@ -9279,6 +9394,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         if spec.journey_id == "growth":
             required_checks.extend(
                 [
+                    "read:read_adlift_report:report_id",
                     "read:read_adlift_report:version",
                     "read:read_adlift_report:treatment_scope",
                     "read:price_action_admission",

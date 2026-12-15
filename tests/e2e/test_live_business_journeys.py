@@ -70,6 +70,7 @@ class Resp:
     cookies: dict[str, str] = field(default_factory=dict)
     error: str = ""
     location: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def failed(self) -> bool:
@@ -276,6 +277,7 @@ class BusinessWeb:
             "evidenceIds": [],
             "workflowRecords": [],
             "outcomeReviews": [],
+            "replyReviews": [],
             "history": [{"status": "new", "at": "2026-10-07T09:00:00Z"}],
         }
         self.plan = {
@@ -318,7 +320,7 @@ class BusinessWeb:
             "scenario_id": "NP-SCN-31",
             "tenant_id": TENANT,
             "status": "draft",
-            "status_history": ["draft"],
+            "status_history": [],
             "options_by_entity": {"RB-801": ["C-1", "C-2"]},
             "model_version": "sitescore-2026.09",
             "feature_version": "fs-14",
@@ -911,6 +913,7 @@ class BusinessWeb:
                 return refused
             step = ctx.match.group(2)
             durable = "expansion" not in self.non_durable
+            prev_status = self.scenario["status"]
             if step == "solve" and durable:
                 self.scenario.update(
                     {
@@ -953,7 +956,16 @@ class BusinessWeb:
                     }
                 )
             if durable:
-                self.scenario["status_history"].append(self.scenario["status"])
+                self.scenario["status_history"].append(
+                    {
+                        "from_status": prev_status,
+                        "to_status": self.scenario["status"],
+                        "actor": account_id(ctx.actor),
+                        "reason": str(ctx.body.get("reason") or "submitted for network planning approval").strip(),
+                        "occurred_at": NOW,
+                        "correlation_id": ctx.headers.get("x-correlation-id"),
+                    }
+                )
             event_type = {"solve": "netplan.solved", "submit": "netplan.submitted"}.get(
                 step, f"netplan.{ctx.body.get('decision')}"
             )
@@ -993,6 +1005,7 @@ class BusinessWeb:
             if ctx.match.group(1) != self.rebalance["id"]:
                 return Resp(404, {})
             if "expansion" not in self.non_durable:
+                prev_status = self.scenario["status"]
                 prev_exec_meta = deepcopy(
                     self.scenario.get("solve", {}).get("execution_metadata", {})
                 )
@@ -1024,7 +1037,18 @@ class BusinessWeb:
                                          "unmodelled_constraint_classes": ["LEASE"]},
                               "execution_metadata": exec_meta},
                 })
-                self.scenario["status_history"].append("solved")
+                self.scenario["status_history"].append(
+                    {
+                        "from_status": prev_status,
+                        "to_status": "solved",
+                        "actor": account_id(ctx.actor),
+                        "reason": ctx.body["reason"].strip()
+                        if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                        else "",
+                        "occurred_at": NOW,
+                        "correlation_id": ctx.headers.get("x-correlation-id"),
+                    }
+                )
                 self.rebalance.update({
                     "status": "netplanreview", "selectedScenarioId": None,
                     "netPlanJob": {
@@ -1283,6 +1307,10 @@ class BusinessWeb:
                             "before": len(prior["sourceEvidence"]),
                             "after": len(target["sourceEvidence"])}
                         match["summary"] = f"已手動標記為重複並合併至 {target['id']}。"
+                    # Sync through the same Listing persistence contract as NetworkListingService.
+                    target["rentPerMonth"] = float(target["rentPerMonth"])
+                    target["areaPing"] = float(target["areaPing"])
+                    _ = target["floor"]
                 else:
                     match = dict(match) if match else {
                         "outcome": "QUARANTINED", "outcomeLabel": "已隔離", "confidence": 0.0,
@@ -1337,7 +1365,7 @@ class BusinessWeb:
                         },
                     }
                 )
-            return Resp(201, self.policy_submission)
+            return Resp(201, self.policy_submission, headers={"idempotency-replayed": "false"})
 
         def read_native_intake(ctx: Ctx) -> Resp:
             assert ctx.query == {"include_source": "true", "include_history": "true", "include_evidence": "true"}
@@ -3699,7 +3727,7 @@ def test_expansion_approval_without_approved_scenario_cannot_pass() -> None:
             response = super().request(method, path, **kwargs)
             if method == "POST" and path.endswith("/decide") and response.status == 200:
                 self.scenario["status"] = "pending_approval"
-                self.scenario["status_history"][-1] = "pending_approval"
+                self.scenario["status_history"][-1]["to_status"] = "pending_approval"
             return response
     receipt, _, _ = run(web=PendingScenario(), selection=["expansion"])
     assert receipt["journeys"]["expansion"]["status"] == "FAILED"
@@ -3710,7 +3738,8 @@ def test_resealed_expansion_needs_existing_prerequisite_and_terminal_status(faul
     receipt, _, _ = run()
     entry = receipt["journeys"]["expansion"]
     if fault == "status":
-        entry["after"]["state"].update(status="pending_approval", status_history=["draft", "pending_approval"])
+        entry["after"]["state"]["status"] = "pending_approval"
+        entry["after"]["state"]["status_history"] = entry["after"]["state"]["status_history"][:-1]
     elif fault in {"before_proof", "after_proof"}:
         entry["before" if fault == "before_proof" else "after"]["state"].pop("approval_disclosure_readiness")
     elif fault in {"before_observation", "after_observation"}:
