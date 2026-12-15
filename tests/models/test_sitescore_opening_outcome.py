@@ -5,14 +5,22 @@ from __future__ import annotations
 import copy
 import json
 import math
+import random
 from datetime import UTC, datetime, timedelta, timezone
+from fractions import Fraction
+from itertools import product
 from typing import Any
 
+import pytest
+
 from models.shared_ml.model_card import ModelCard
+from models.sitescore import opening_outcome
 from models.sitescore.opening_outcome import (
     GATE2_RECEIPT_KIND,
     GATE2_RECEIPT_SCHEMA_VERSION,
     SiteScoreOpeningOutcomeBenchmarkResult,
+    _NoManifestMaeBounds,
+    _segment_mae_feasible,
     build_sitescore_gate2_receipt,
     build_sitescore_opening_outcome_model_card,
     compute_gate2_receipt_sha256,
@@ -3973,6 +3981,8 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         normalized_mae: float,
         measured_90d_mae: float,
         segment_mae: float,
+        split_coverage: float | None = None,
+        second_mae: float | None = None,
         unmatched_mean_y: float = 0.0,
         mature_count: int = 2003,
         matched_count: int = 2003,
@@ -3983,6 +3993,7 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         provenance: str = "authenticated_governed_records",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         matched_cov = matched_count / mature_count
+        formats = ("A", "B") if split_coverage is not None else ("CONVENIENCE_STANDARD",)
         res = SiteScoreOpeningOutcomeBenchmarkResult(
             observed_count=mature_count,
             eligible_count=mature_count,
@@ -4010,18 +4021,19 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
             provenance=provenance,
             prediction_source_verified=True,
             prediction_receipt_hash="a" * 64,
-            segment_metrics=(
+            segment_metrics=tuple(
                 {
                     "segment_name": "target_format_code",
-                    "segment_value": "CONVENIENCE_STANDARD",
-                    "record_count": mature_count,
+                    "segment_value": fmt,
+                    "record_count": mature_count // len(formats),
                     "metrics": {
-                        "mae": segment_mae,
+                        "mae": second_mae if fmt == "B" and second_mae is not None else segment_mae,
                         "m6_coverage": m6_mature_count / mature_count,
                         "m12_coverage": m12_mature_count / mature_count,
-                        "prediction_coverage": matched_cov,
+                        "prediction_coverage": matched_cov if split_coverage is None else split_coverage,
                     },
-                },
+                }
+                for fmt in formats
             ),
             calibration_summary={
                 "measured_90d_mae": measured_90d_mae,
@@ -4046,6 +4058,54 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         receipt_rt = json.loads(json.dumps(receipt))
         mc_rt = json.loads(json.dumps(mc.to_dict()))
         return receipt_rt, mc_rt
+
+    for size, matches, coverage, mae, valid in (
+        (19_998, 19_998, 1.0, 149.96, True),
+        (19_998, 19_998, 1.0, 150.01, False),
+        (20_000, 20_000, 1.0, 149.96, True),
+        (20_000, 20_000, 1.0, 150.01, False),
+        (40_000, 30_000, 0.7500, 149.96, True),
+        (40_000, 30_000, 0.7499, 149.96, False),
+    ):
+        receipt, card = _build_no_manifest_roundtrip(
+            matched_mean_y=600.0, unmatched_mean_y=600.0 if matches < size else 0.0,
+            realized_revenue_sum=600.0 * size, mean_realized_revenue=600.0,
+            normalized_mae=0.2499, measured_90d_mae=149.96, segment_mae=mae,
+            mature_count=size, m6_mature_count=size, m12_mature_count=size,
+            matched_count=matches, m6_matched_count=matches, m12_matched_count=matches,
+            split_coverage=coverage,
+        )
+        assert receipt["gate_status"] == "PASSED"
+        result = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
+        assert result.is_valid is valid, (size, coverage, mae, result.errors)
+        if not valid:
+            expected = "weighted segment MAE" if coverage == 1.0 else "prediction_coverage"
+            assert any(expected in err for err in result.errors)
+
+    # One extra match in B changes the weighted MAE by 0.02. The midpoint
+    # cannot round to an odd cent when both segment values round to even cents.
+    for measured, valid in ((600.0, True), (600.01, False), (600.02, True)):
+        receipt, card = _build_no_manifest_roundtrip(
+            matched_mean_y=3000.0, unmatched_mean_y=3000.0,
+            realized_revenue_sum=240_000_000.0, mean_realized_revenue=3000.0,
+            normalized_mae=0.2, measured_90d_mae=measured,
+            segment_mae=0.0, second_mae=1200.0, split_coverage=0.75,
+            mature_count=80_000, m6_mature_count=80_000, m12_mature_count=80_000,
+            matched_count=60_000, m6_matched_count=60_000, m12_matched_count=60_000,
+        )
+        assert receipt["gate_status"] == "PASSED"
+        result = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
+        assert result.is_valid is valid, (measured, result.errors)
+        if not valid:
+            assert any("weighted segment MAE" in err for err in result.errors)
+
+    # An undecided search still fails closed, but must not be reported as a contradiction.
+    with monkeypatch.context() as patched:
+        patched.setattr(opening_outcome, "_segment_mae_feasible", lambda *_: None)
+        result = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
+    assert result.is_valid is False
+    assert any("cannot be confirmed without dataset_manifest" in err for err in result.errors)
+    assert not any("drifts from main MAE" in err for err in result.errors)
 
     # 1. Reopen Finding 1: 25.10 with matched_mean_y=100, normalized_mae=0.25 must be rejected without manifest
     bad_2510_rec, bad_2510_mc = _build_no_manifest_roundtrip(
@@ -4826,3 +4886,72 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     assert receipt_h3["gate_status"] == "REJECTED_GOVERNED_DISABLED"
     assert verif_h3.is_valid is True, verif_h3.errors
     assert verif_h3.reason_code == "RECEIPT_VALIDATED"
+
+
+def test_many_segment_cent_gaps_and_reachable_neighbors():
+    # 30,000 rows per group: 22,499 to 22,501 matches all display as 0.7500.
+    bounds = _NoManifestMaeBounds("bounded", Fraction(0), Fraction(100_000))
+    even = tuple((Fraction(i * 10_000), 22_499, 22_501) for i in range(1, 13))
+    one_off = (*even[:-1], (Fraction("120000.01"), 22_499, 22_501))
+    two_off = ((Fraction("10000.02"), 22_499, 22_501), *one_off[1:])
+    for groups, measured, expected in (
+        (even, "65000.00", True), (even, "65000.01", False), (even, "65000.04", True),
+        (one_off, "65000.00", True), (one_off, "65000.02", False), (one_off, "65000.04", True),
+        (two_off, "65000.00", True), (two_off, "65000.02", False), (two_off, "65000.04", True),
+    ):
+        assert _segment_mae_feasible(groups, 270_000, Fraction(measured), bounds) is expected
+
+
+def _enumerated_segment_mae_feasible(groups, matched, measured, bounds):
+    """Reference answer: try every allocation, using the producer's half-even rounding."""
+    half = Fraction(1, 200)
+    low = max(Fraction(0), measured - half, bounds.min_mae)
+    high = min(measured + half, bounds.max_mae)
+    for counts in product(*(range(lo, hi + 1) for _, lo, hi in groups)):
+        if sum(counts) != matched:
+            continue
+        used = [(mae, n) for (mae, _, _), n in zip(groups, counts, strict=True) if n]
+        lower = sum(n * max(Fraction(0), mae - half) for mae, n in used) / matched
+        upper = sum(n * (mae + half) for mae, n in used) / matched
+        ends_attained = all(round(mae + half, 2) == mae for mae, _ in used)
+        left, right = max(low, lower), min(high, upper)
+        if left < right or (
+            left == right and round(left, 2) == measured and (ends_attained or lower < left < upper)
+        ):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("state_limit", [10_000, 2])
+def test_segment_mae_search_matches_exhaustive_allocations(monkeypatch, state_limit):
+    monkeypatch.setattr(opening_outcome, "_SEGMENT_MAE_STATE_LIMIT", state_limit)
+    _segment_mae_feasible.cache_clear()
+    rng = random.Random(1937)
+    outcomes = {True: 0, False: 0, None: 0}
+    for _ in range(1500):
+        top = rng.choice([3, 12, 60, 400])
+        groups = []
+        for _ in range(rng.randint(1, 5)):
+            cents = rng.randint(0, top)
+            lo = rng.randint(1 if cents else 0, 4)
+            groups.append((Fraction(cents, 100), lo, lo + rng.randint(0, 3)))
+        counts = [rng.randint(lo, hi) for _, lo, hi in groups]
+        matched = sum(counts)
+        if not matched:
+            continue
+        mean = sum(n * mae for n, (mae, _, _) in zip(counts, groups, strict=True)) / matched
+        measured = max(Fraction(0), round(mean, 2) + Fraction(rng.randint(-3, 3), 100))
+        half = Fraction(1, 200)
+        bounds = _NoManifestMaeBounds(
+            "bounded",
+            max(Fraction(0), rng.choice([Fraction(0), measured - half, measured, measured + half])),
+            rng.choice([measured + half, measured, measured + Fraction(1, 700), Fraction(1000)]),
+        )
+        expected = _enumerated_segment_mae_feasible(groups, matched, measured, bounds)
+        actual = _segment_mae_feasible(tuple(groups), matched, measured, bounds)
+        outcomes[actual] += 1
+        # Reaching the state limit may leave the answer open, never make it wrong.
+        assert actual is expected or (actual is None and state_limit == 2), (groups, matched, measured, bounds)
+    _segment_mae_feasible.cache_clear()
+    assert outcomes[True] and outcomes[False]
+    assert bool(outcomes[None]) is (state_limit == 2)
