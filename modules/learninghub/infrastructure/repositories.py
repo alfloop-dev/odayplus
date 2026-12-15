@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -181,6 +182,15 @@ class LearningHubRepository(Protocol):
         self,
         model_name: str,
     ) -> AbstractContextManager[None]: ...
+    def release_execution_guard(
+        self,
+        model_name: str,
+    ) -> AbstractContextManager[None]: ...
+    def backtest_receipt_guard(
+        self,
+        model_name: str,
+        receipt_id: str,
+    ) -> AbstractContextManager[None]: ...
     def save_monitoring_evaluation(
         self, evaluation: MonitoringEvaluation
     ) -> MonitoringEvaluation: ...
@@ -233,6 +243,7 @@ class InMemoryLearningHubRepository:
     _release_revisions: dict[str, int] = field(default_factory=dict, repr=False)
     _release_locks: dict[str, RLock] = field(default_factory=dict, repr=False)
     _release_locks_guard: RLock = field(default_factory=RLock, repr=False)
+    _backtest_receipt_lock: RLock = field(default_factory=RLock, repr=False)
 
     def save_dataset_snapshot(self, snapshot: DatasetSnapshot) -> DatasetSnapshot:
         self._datasets[snapshot.dataset_snapshot_id] = snapshot
@@ -283,24 +294,30 @@ class InMemoryLearningHubRepository:
         return self._validation_runs.get(validation_run_id)
 
     def save_backtest_receipt(self, receipt: BacktestReceipt) -> BacktestReceipt:
-        self._backtest_receipts[(receipt.model_name, receipt.model_version)] = receipt
-        self._backtest_receipts_by_id[receipt.receipt_id] = receipt
+        # A frozen receipt still holds mutable mappings. Store and return private
+        # copies, as the durable repository's serialization does, so nothing a
+        # caller holds can rewrite registered evidence. deepcopy, not replace():
+        # readback must return what was stored without re-running receipt rules.
+        self._backtest_receipts[(receipt.model_name, receipt.model_version)] = deepcopy(receipt)
+        self._backtest_receipts_by_id[receipt.receipt_id] = deepcopy(receipt)
         return receipt
 
     def get_backtest_receipt(self, model_name: str, version: str) -> BacktestReceipt | None:
-        return self._backtest_receipts.get((model_name, version))
+        return deepcopy(self._backtest_receipts.get((model_name, version)))
 
     def get_backtest_receipt_by_id(self, receipt_id: str) -> BacktestReceipt | None:
-        return self._backtest_receipts_by_id.get(receipt_id)
+        return deepcopy(self._backtest_receipts_by_id.get(receipt_id))
 
     def list_backtest_receipts(
         self, model_name: str | None = None
     ) -> list[BacktestReceipt]:
-        if model_name is not None:
-            return [
-                r for r in self._backtest_receipts.values() if r.model_name == model_name
-            ]
-        return list(self._backtest_receipts.values())
+        # Registered history by ID, like the durable repository, not only the
+        # latest receipt of each version.
+        return [
+            deepcopy(receipt)
+            for receipt in list(self._backtest_receipts_by_id.values())
+            if model_name is None or receipt.model_name == model_name
+        ]
 
     def set_alias(self, model_name: str, alias: ModelAlias, version: str) -> ModelVersion:
         model_version = self.get_model_version(model_name, version)
@@ -413,6 +430,42 @@ class InMemoryLearningHubRepository:
             lock = self._release_locks.setdefault(model_name, RLock())
         with lock:
             yield
+
+    def release_execution_guard(self, model_name: str) -> AbstractContextManager[None]:
+        """Exclude other writers of the model for a whole multi-step release."""
+        return self.release_recovery_guard(model_name)
+
+    @contextmanager
+    def backtest_receipt_guard(self, model_name: str, receipt_id: str) -> Iterator[None]:
+        """Hold the model writer key, then the receipt-ID index shared by all models.
+
+        A failed registration leaves neither index changed, like the durable
+        repository's rollback.
+        """
+        with self.release_recovery_guard(model_name), self._backtest_receipt_lock:
+            registered = self._backtest_receipts_by_id.get(receipt_id)
+            latest = {
+                key: receipt
+                for key, receipt in self._backtest_receipts.items()
+                if key[0] == model_name
+            }
+            try:
+                yield
+            except BaseException:
+                # Restore in place: history is listed in insertion order, so only
+                # entries this registration added may leave the index.
+                if registered is None:
+                    self._backtest_receipts_by_id.pop(receipt_id, None)
+                else:
+                    self._backtest_receipts_by_id[receipt_id] = registered
+                for key in [
+                    key
+                    for key in self._backtest_receipts
+                    if key[0] == model_name and key not in latest
+                ]:
+                    del self._backtest_receipts[key]
+                self._backtest_receipts.update(latest)
+                raise
 
     def save_monitoring_evaluation(self, evaluation: MonitoringEvaluation) -> MonitoringEvaluation:
         self._monitoring_evaluations[evaluation.evaluation_id] = evaluation

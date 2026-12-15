@@ -30,6 +30,7 @@ from models.shared_ml.artifact_store import (
     compute_content_digest,
     make_artifact_id,
 )
+from models.shared_ml.backtest import backtest_receipts_match
 from models.shared_ml.model_card import ModelCard
 from models.shared_ml.registry import ModelAlias, ModelRegistryError, ModelVersion
 from models.shared_ml.validation import ValidationRun
@@ -1739,6 +1740,7 @@ class DurableLearningHubRepository:
     _CARDS = "learninghub.model_cards"
     _VALIDATIONS = "learninghub.validation_runs"
     _BACKTEST_RECEIPTS = "learninghub.backtest_receipts"
+    _BACKTEST_RECEIPTS_BY_ID = "learninghub.backtest_receipts_by_id"
     _ALIASES = "learninghub.aliases"
     _RELEASES = "learninghub.release_decisions"
     _RELEASE_SAGAS = "learninghub.release_sagas"
@@ -1747,6 +1749,8 @@ class DurableLearningHubRepository:
     _MONITORING = "learninghub.monitoring_evaluations"
     _RETRAINING = "learninghub.retraining_requests"
     _COMPARISONS = "learninghub.inference_comparisons"
+    _MIGRATIONS = "learninghub.migrations"
+    _BACKTEST_RECEIPT_ID_MIGRATION = "backtest_receipts_by_id.v1"
 
     def __init__(self, store: SqliteDocumentStore) -> None:
         self._store = store
@@ -1832,7 +1836,13 @@ class DurableLearningHubRepository:
     # -- backtest receipts ------------------------------------------------
 
     def save_backtest_receipt(self, receipt: BacktestReceipt) -> BacktestReceipt:
+        # The latest pointer and the receipt-ID history live in separate
+        # collections: a caller-chosen ID such as "<model>:<version>" must not
+        # overwrite, or be read back as, another receipt's latest pointer.
         with self.release_recovery_guard(receipt.model_name):
+            # Convert first: this write may replace the only surviving copy of
+            # a pre-split receipt.
+            self.reconcile_backtest_receipt_ids()
             self._store.put(
                 self._BACKTEST_RECEIPTS,
                 f"{receipt.model_name}:{receipt.model_version}",
@@ -1840,7 +1850,7 @@ class DurableLearningHubRepository:
                 group_key=receipt.model_name,
             )
             self._store.put(
-                self._BACKTEST_RECEIPTS,
+                self._BACKTEST_RECEIPTS_BY_ID,
                 receipt.receipt_id,
                 receipt,
                 group_key=receipt.model_name,
@@ -1848,25 +1858,190 @@ class DurableLearningHubRepository:
             return receipt
 
     def get_backtest_receipt(self, model_name: str, version: str) -> BacktestReceipt | None:
-        return self._store.get(self._BACKTEST_RECEIPTS, f"{model_name}:{version}")
+        receipt = self._store.get(self._BACKTEST_RECEIPTS, f"{model_name}:{version}")
+        # Before the split a receipt-ID row could overwrite a pointer whose key
+        # had the same "<model>:<version>" shape. Such a row is not this
+        # version's evidence: refuse it so the release gate fails closed.
+        if (
+            isinstance(receipt, BacktestReceipt)
+            and receipt.model_name == model_name
+            and receipt.model_version == version
+        ):
+            return receipt
+        return None
 
     def get_backtest_receipt_by_id(self, receipt_id: str) -> BacktestReceipt | None:
-        return self._store.get(self._BACKTEST_RECEIPTS, receipt_id)
+        self.reconcile_backtest_receipt_ids()
+        return self._store.get(self._BACKTEST_RECEIPTS_BY_ID, receipt_id)
 
     def list_backtest_receipts(
         self, model_name: str | None = None
     ) -> list[BacktestReceipt]:
+        self.reconcile_backtest_receipt_ids()
         if model_name is None:
-            records = self._store.list_all(self._BACKTEST_RECEIPTS)
-        else:
-            records = self._store.list_by_group(self._BACKTEST_RECEIPTS, model_name)
-        seen: set[str] = set()
-        unique: list[BacktestReceipt] = []
-        for r in records:
-            if r is not None and isinstance(r, BacktestReceipt) and r.receipt_id not in seen:
-                seen.add(r.receipt_id)
-                unique.append(r)
-        return unique
+            return self._store.list_all(self._BACKTEST_RECEIPTS_BY_ID)
+        return self._store.list_by_group(self._BACKTEST_RECEIPTS_BY_ID, model_name)
+
+    def reconcile_backtest_receipt_ids(self) -> dict[str, Any]:
+        """Move pre-split receipt-ID rows into the receipt-ID collection once.
+
+        Runs on the first receipt-ID access, not at construction: opening a
+        repository must not write to the store or require a migrated schema.
+
+        Before the split, ``save_backtest_receipt`` wrote both the
+        ``<model>:<version>`` latest pointer and the receipt-ID row into one
+        collection, so a pointer-shaped ID and a pointer could overwrite each
+        other. This copies every row that provably is the receipt registered
+        under its ID into ``_BACKTEST_RECEIPTS_BY_ID`` and records the outcome.
+
+        * A row keyed by its own ``receipt_id`` is the last registration of that
+          ID and is authoritative.
+        * A latest pointer only supplies its receipt when no ID row survived and
+          every surviving pointer for that ID carries the same evidence.
+        * Rows that are neither, IDs whose surviving copies disagree, and
+          entries already in the ID collection with different evidence are not
+          copied or overwritten. Originals stay where they are and are listed
+          in the report.
+        * A receipt whose every row was overwritten cannot be recovered or even
+          named here. Its registration audit event still identifies it, and
+          ``LearningHubService.register_backtest_receipt`` refuses its replay.
+
+        The marker document is written in the same transaction, so the copy is
+        all-or-nothing and a rerun returns the recorded report. Inserts use
+        ``put_if_absent`` and never replace a receipt registered by current
+        code, so a concurrent first run is also safe.
+        """
+        existing_report = self._store.get(self._MIGRATIONS, self._BACKTEST_RECEIPT_ID_MIGRATION)
+        if existing_report is not None:
+            return existing_report
+        engine = self._store.engine
+        with _atomic_write(engine):
+            # Same cross-connection locks as release_recovery_guard: a second
+            # process re-checks the marker only after this commits, so it cannot
+            # replace the recorded report with its own "already present" one.
+            if getattr(engine, "dialect", None) == "postgresql":
+                engine.query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
+                    (f"{self._MIGRATIONS}:{self._BACKTEST_RECEIPT_ID_MIGRATION}",),
+                )
+            elif not engine._conn.in_transaction:
+                engine.execute("BEGIN IMMEDIATE")
+            existing_report = self._store.get(
+                self._MIGRATIONS, self._BACKTEST_RECEIPT_ID_MIGRATION
+            )
+            if existing_report is not None:
+                return existing_report
+            legacy_items = self._store.list_items(self._BACKTEST_RECEIPTS)
+            id_rows: dict[str, BacktestReceipt] = {}
+            pointer_copies: dict[str, list[tuple[str, BacktestReceipt]]] = {}
+            unattributed: list[str] = []
+            pointer_keys: set[str] = set()
+            for doc_id, receipt in legacy_items:
+                if not isinstance(receipt, BacktestReceipt):
+                    unattributed.append(doc_id)
+                    continue
+                pointer_key = f"{receipt.model_name}:{receipt.model_version}"
+                pointer_keys.add(pointer_key)
+                if doc_id == receipt.receipt_id:
+                    id_rows[doc_id] = receipt
+                elif doc_id == pointer_key:
+                    pointer_copies.setdefault(receipt.receipt_id, []).append((doc_id, receipt))
+                else:
+                    unattributed.append(doc_id)
+
+            # Keep registration order: an ID row's position, or the first
+            # surviving pointer's position when the ID row was overwritten.
+            candidates: dict[str, BacktestReceipt] = {}
+            conflicts: list[dict[str, Any]] = []
+            visited: set[str] = set()
+            for doc_id, receipt in legacy_items:
+                if not isinstance(receipt, BacktestReceipt):
+                    continue
+                receipt_id = receipt.receipt_id
+                is_id_row = doc_id == receipt_id
+                is_pointer = doc_id == f"{receipt.model_name}:{receipt.model_version}"
+                if receipt_id in visited or not (is_id_row or is_pointer):
+                    continue
+                if not is_id_row and receipt_id in id_rows:
+                    continue
+                visited.add(receipt_id)
+                copies = pointer_copies.get(receipt_id, [])
+                authoritative = id_rows.get(receipt_id)
+                if authoritative is None:
+                    authoritative = copies[0][1]
+                    if any(not backtest_receipts_match(authoritative, r) for _, r in copies):
+                        conflicts.append(
+                            {
+                                "receipt_id": receipt_id,
+                                "reason": "latest pointers disagree and no receipt-ID row survived",
+                                "legacy_doc_ids": [key for key, _ in copies],
+                            }
+                        )
+                        continue
+                else:
+                    stale = [
+                        key for key, r in copies if not backtest_receipts_match(authoritative, r)
+                    ]
+                    if stale:
+                        # The ID row is authoritative for the ID; the pointer
+                        # stays as that version's latest evidence.
+                        conflicts.append(
+                            {
+                                "receipt_id": receipt_id,
+                                "reason": "latest pointer differs from receipt-ID row; ID row kept",
+                                "legacy_doc_ids": stale,
+                            }
+                        )
+                candidates[receipt_id] = authoritative
+
+            migrated: list[str] = []
+            already_present: list[str] = []
+            for receipt_id, receipt in candidates.items():
+                inserted = self._store.put_if_absent(
+                    self._BACKTEST_RECEIPTS_BY_ID,
+                    receipt_id,
+                    receipt,
+                    group_key=receipt.model_name,
+                )
+                if inserted:
+                    migrated.append(receipt_id)
+                    continue
+                current = self._store.get(self._BACKTEST_RECEIPTS_BY_ID, receipt_id)
+                if isinstance(current, BacktestReceipt) and backtest_receipts_match(
+                    current, receipt
+                ):
+                    already_present.append(receipt_id)
+                else:
+                    conflicts.append(
+                        {
+                            "receipt_id": receipt_id,
+                            "reason": "receipt-ID collection already holds different evidence; kept",
+                            "legacy_doc_ids": [receipt_id]
+                            if receipt_id in id_rows
+                            else [key for key, _ in pointer_copies.get(receipt_id, [])],
+                        }
+                    )
+
+            # ID rows sitting on another version's pointer key: that version's
+            # latest pointer was lost, so get_backtest_receipt refuses it.
+            mismatched_pointers = sorted(
+                doc_id
+                for doc_id, receipt in id_rows.items()
+                if doc_id in pointer_keys
+                and doc_id != f"{receipt.model_name}:{receipt.model_version}"
+            )
+            report: dict[str, Any] = {
+                "migration": self._BACKTEST_RECEIPT_ID_MIGRATION,
+                "legacy_rows": len(legacy_items),
+                "migrated": migrated,
+                "already_present": already_present,
+                "conflicts": conflicts,
+                "unattributed_doc_ids": unattributed,
+                "mismatched_pointer_doc_ids": mismatched_pointers,
+                "completed_at": datetime.now(UTC).isoformat(),
+            }
+            self._store.put(self._MIGRATIONS, self._BACKTEST_RECEIPT_ID_MIGRATION, report)
+            return report
 
     # -- aliases ----------------------------------------------------------
 
@@ -2038,7 +2213,55 @@ class DurableLearningHubRepository:
                         "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
                         (f"learninghub.release:{model_name}",),
                     )
+                elif not engine._conn.in_transaction:
+                    # SQLite has no advisory key; the instance locks above do
+                    # not span connections. Take the database write lock before
+                    # any read so check-then-write cannot interleave.
+                    engine.execute("BEGIN IMMEDIATE")
                 yield
+
+    @contextmanager
+    def release_execution_guard(self, model_name: str) -> Iterator[None]:
+        """Exclude this process's other writers for a whole multi-step release.
+
+        This deliberately opens no transaction: every saga checkpoint, audit
+        event and receipt written inside must commit on its own so that a
+        process exit leaves them behind for recovery. Other processes are
+        excluded only within each ``release_recovery_guard`` step, so a caller
+        must re-check its evidence at the start of every such step.
+
+        Lock order matches ``release_recovery_guard``: engine, then model.
+        """
+        engine = self._store.engine
+        # PostgreSQL's ``engine.lock`` opens a transaction on entry; take only
+        # the process lock underneath it, which its transactions re-enter.
+        process_lock = (
+            engine.lock._lock
+            if getattr(engine, "dialect", None) == "postgresql"
+            else engine.lock
+        )
+        with process_lock:
+            with self._release_locks_guard:
+                lock = self._release_locks.setdefault(model_name, RLock())
+            with lock:
+                yield
+
+    @contextmanager
+    def backtest_receipt_guard(self, model_name: str, receipt_id: str) -> Iterator[None]:
+        """Hold the model writer key, then the receipt ID shared by all models.
+
+        Receipt IDs are global, so the model key alone lets two models pass the
+        same lookup and overwrite each other. SQLite already holds the database
+        write lock here; PostgreSQL needs a key for the ID itself.
+        """
+        engine = self._store.engine
+        with self.release_recovery_guard(model_name):
+            if getattr(engine, "dialect", None) == "postgresql":
+                engine.query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
+                    (f"{self._BACKTEST_RECEIPTS_BY_ID}:{receipt_id}",),
+                )
+            yield
 
     def _guard_release_revision(
         self,
