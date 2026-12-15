@@ -4204,3 +4204,234 @@ def test_action_outcome_guards_idempotency_tenant_version_drift_and_no_bandit() 
             tenant_id="tenant-alpha",
             idempotency_key="collect-idem-2",
         )
+
+
+@pytest.fixture
+def priceops_native_handoff(tmp_path, monkeypatch):
+    """Authenticated PriceOps commands, canonical masters, native SQL owner.
+
+    Entirely synthetic SQLite engineering proof, not external price execution.
+    """
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from apps.api.app.routes.interventions import create_interventions_router
+    from apps.api.app.routes.priceops import create_priceops_router
+    from apps.api.oday_api.routes.feature_flags import create_feature_flags_router
+    from apps.api.oday_api.security import dependencies
+    from modules.opsboard.auth import AuthBoundaryConfig, AuthenticationBoundary
+    from shared.api.errors import install_error_handlers
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.feature_flags import DurableFeatureFlagRegistry
+    from shared.infrastructure.persistence.job_queue import DurableJobQueue
+    from shared.infrastructure.persistence.repositories import (
+        DurableBrandRepository,
+        DurableLabelRegistry,
+        DurablePriceOpsRepository,
+        DurableStoreRepository,
+    )
+    from tests.integration.test_priceops_activation_feature_flag import (
+        ISSUER,
+        SIGNING_KEY,
+        headers,
+    )
+    from tests.integration.test_priceops_command_authority import proposal
+
+    engine = SqliteEngine(tmp_path / "native-handoff.sqlite")
+    tenant = "00000000-0000-0000-0000-000000000001"
+    brand = "00000000-0000-0000-0000-000000000002"
+    try:
+        for identity in ("native-store-a", "native-store-b"):
+            _seed_store(engine, identity)
+        store = SqliteDocumentStore(engine)
+        audit = DurableAuditLog(engine)
+        flags = DurableFeatureFlagRegistry(store)
+        flags.initialize_defaults()
+        queue = DurableJobQueue(engine, flags=flags)
+        prices = DurablePriceOpsRepository(store)
+        natives = DurableInterventionRepository(store)
+        labels = DurableLabelRegistry(store)
+        workflow = InterventionWorkflow(repository=natives, audit_log=audit, label_hooks=[labels])
+        stores, brands = DurableStoreRepository(engine), DurableBrandRepository(engine)
+        boundary = AuthenticationBoundary(AuthBoundaryConfig(
+            issuer=ISSUER, audiences=frozenset({"activation-api"}),
+            signing_keys={SIGNING_KEY.kid: SIGNING_KEY},
+            principal_mappings={
+                actor: {"roles": [role], "scope": {"tenant_id": scope_tenant}}
+                for actor, role, scope_tenant in (
+                    ("pricer", "pricing_manager", tenant),
+                    ("reviewer", "pricing_manager", tenant),
+                    ("operations", "operations_manager", tenant),
+                    ("foreign-pricer", "pricing_manager", "foreign-tenant"),
+                    ("admin-a", "platform_admin", tenant),
+                    ("admin-b", "platform_admin", tenant),
+                )
+            },
+        ))
+        monkeypatch.setattr(dependencies, "default_boundary", lambda: boundary)
+        app = FastAPI()
+        app.state.feature_flag_registry = flags
+        app.state.job_queue = queue
+        install_error_handlers(app)
+
+        @app.middleware("http")
+        async def correlation(request, call_next):
+            request.state.correlation_id = request.headers.get("x-correlation-id", "synthetic-native-handoff")
+            return await call_next(request)
+
+        app.include_router(create_feature_flags_router(
+            registry=flags, audit_log=audit, boundary=boundary, queue=queue,
+        ))
+        app.include_router(create_priceops_router(
+            repository=prices, audit_log=audit, job_queue=queue,
+            require_durable_commands=True, runtime_mode="poc",
+            store_repository=stores, brand_repository=brands, intervention_workflow=workflow,
+        ))
+        app.include_router(create_interventions_router(
+            workflow=workflow, store_repository=stores, brand_repository=brands,
+            label_registry=labels, job_queue=queue, require_durable_commands=True,
+        ))
+        client = TestClient(app, headers=headers("pricer"), raise_server_exceptions=False)
+        body = proposal("durable-plan", store_id="native-store-a", brand_id=brand)
+        body["tenant_id"] = tenant
+        body["items"][0]["source_snapshot_ids"] = ["synthetic-price-input-a"]
+        body["items"].append({**body["items"][0], "item_id": "second-item",
+            "store_id": "native-store-b", "source_snapshot_ids": ["synthetic-price-input-b"]})
+        # A fixed-price item has no executed treatment and must not create a case.
+        body["items"].append({**body["items"][0], "item_id": "unchanged-item",
+            "machine_type": "washer", "min_price": 80, "max_price": 80})
+        response = client.post("/priceops/plans", json=body)
+        assert response.status_code == 201, response.text
+        for suffix in ("simulate", "optimize", "submit"):
+            response = client.post(f"/priceops/plans/durable-plan/{suffix}",
+                json={"reason": "synthetic handoff preparation"})
+            assert response.status_code == 200, response.text
+        response = client.post("/priceops/plans/durable-plan/approve", headers=headers("reviewer"),
+            json={"actor_id": "forged", "reason": "independent synthetic price approval"})
+        assert response.status_code == 200, response.text
+        yield SimpleNamespace(engine=engine, client=client, repository=prices, workflow=workflow,
+            audit=audit, flags=flags, tenant=tenant, labels=labels, path=tmp_path / "native-handoff.sqlite")
+    finally:
+        engine.close()
+
+
+def test_priceops_activate_native_candidates_are_atomic_scoped_and_replayable(priceops_native_handoff):
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from tests.integration.test_priceops_activation_feature_flag import (
+        PLAN,
+        enable_with_two_verified_admins,
+        headers,
+    )
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    before = effects(c.engine)
+    body = {"executor": "forged", "executed_at": EXEC_TIME.isoformat()}
+    denied = c.client.post(PLAN + "/activate", json=body)
+    assert denied.status_code == 403
+    assert effects(c.engine) == before and c.workflow.list_all() == []
+    enable_with_two_verified_admins(c)
+    before = effects(c.engine)
+    denied = c.client.post(PLAN + "/activate", headers=headers("foreign-pricer"), json=body)
+    assert denied.status_code == 404
+    assert effects(c.engine) == before
+    first = c.client.post(PLAN + "/activate", headers={"Idempotency-Key": "native-activation"}, json=body)
+    assert first.status_code == 200, first.text
+    payload = first.json()
+    assert len(payload["intervention_ids"]) == 2
+    cases = c.workflow.list_all()
+    assert {case.store_id for case in cases} == {"native-store-a", "native-store-b"}
+    assert len(payload["handoff"]["treatments"]) == 2
+    for case in cases:
+        assert case.status is InterventionStatus.CANDIDATE
+        assert case.created_by == "pricer" and case.approval is None and case.execution is None
+        assert case.outcome is None and c.labels.get(case.intervention_id) is None
+        binding = case.action_spec["action_outcome_binding"]
+        assert binding["execution_id"] == payload["execution"]["execution_id"]
+        assert binding["handoff_id"] == payload["handoff"]["handoff_id"]
+        assert binding["tenant_id"] == c.tenant and binding["exploration_enabled"] is False
+        assert binding["external_delivery_executed"] is False
+        assert binding["source_snapshot_ids"] == ["synthetic-price-input-" + case.store_id[-1]]
+        readback = c.client.get("/interventions/" + case.intervention_id, headers=headers("operations"))
+        assert readback.status_code == 200, readback.text
+        assert readback.json()["action_spec"] == case.to_dict()["action_spec"]
+        # A pricing role does not acquire native execution/approval permissions.
+        refused = c.client.post(f"/interventions/{case.intervention_id}/execute", json={"executor": "forged"})
+        assert refused.status_code == 403, refused.text
+        events = [event for event in c.audit.list_events(tenant_id=c.tenant)
+            if event.resource == f"intervention/{case.intervention_id}"]
+        assert len(events) == 1 and events[0].action == "create"
+        assert events[0].actor == "pricer"
+        assert events[0].metadata["actor_evidence"] == "authenticated_principal.v1"
+
+    before = effects(c.engine)
+    replay = c.client.post(PLAN + "/activate", headers={"Idempotency-Key": "native-activation"}, json=body)
+    assert replay.status_code == 200 and replay.json()["idempotent_replay"] is True
+    assert replay.json()["intervention_ids"] == payload["intervention_ids"]
+    assert replay.json()["audit_event_id"] == payload["audit_event_id"]
+    assert effects(c.engine) == before and c.workflow.list_all() == cases
+    # A separate durable reader, not the writer's in-memory object, sees the cases/audit.
+    reopened = SqliteEngine(c.path)
+    try:
+        repository = DurableInterventionRepository(SqliteDocumentStore(reopened))
+        for case in cases:
+            assert repository.get(case.intervention_id) == case
+        assert DurableAuditLog(reopened).verify_chain().ok
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("fault", ["second_case_write", "missing_lineage", "wrong_native_engine", "exploration"])
+def test_priceops_activate_handoff_failure_rolls_back_business_audit_and_receipt(
+    priceops_native_handoff, tmp_path, monkeypatch, fault,
+):
+    from dataclasses import replace
+
+    from tests.integration.test_priceops_activation_feature_flag import (
+        PLAN,
+        enable_with_two_verified_admins,
+    )
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    enable_with_two_verified_admins(c)
+    other = None
+    if fault == "second_case_write":
+        original = c.workflow.repository.save
+        count = 0
+
+        def fail_second(case):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise RuntimeError("synthetic second native write failure")
+            return original(case)
+
+        monkeypatch.setattr(c.workflow.repository, "save", fail_second)
+    elif fault == "missing_lineage":
+        plan = c.repository.get_plan("durable-plan")
+        c.repository.save_plan(replace(plan, items=tuple(
+            replace(item, source_snapshot_ids=()) if item.store_id == "native-store-b" else item
+            for item in plan.items)))
+    elif fault == "wrong_native_engine":
+        other = SqliteEngine(tmp_path / "unrelated-native.sqlite")
+        c.workflow.repository = DurableInterventionRepository(SqliteDocumentStore(other))
+    else:
+        optimization = c.repository.get_optimization("durable-plan")
+        # The real service rejects incomplete exploration authorization before
+        # it can be activated; this is not an authorized bandit execution.
+        c.repository.save_optimization(replace(optimization,
+            solver_metadata={**optimization.solver_metadata, "exploration_enabled": True}))
+    try:
+        before = effects(c.engine)
+        response = c.client.post(PLAN + "/activate", headers={"Idempotency-Key": "failed-native"},
+            json={"executor": "forged", "executed_at": EXEC_TIME.isoformat()})
+        assert response.status_code == (503 if fault == "wrong_native_engine" else 500 if fault == "second_case_write" else 422), response.text
+        assert effects(c.engine) == before
+        assert c.repository.get_execution("durable-plan") is None
+        assert c.repository.get_plan("durable-plan").status.value == "approved_for_pilot"
+        assert c.workflow.list_all() == []
+    finally:
+        if other is not None:
+            other.close()

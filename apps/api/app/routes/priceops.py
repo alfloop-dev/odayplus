@@ -306,6 +306,7 @@ else:
         runtime_mode: str | None = None,
         store_repository: Any = None,
         brand_repository: Any = None,
+        intervention_workflow: Any = None,
     ) -> APIRouter:
         from apps.api.app.routes._common import runtime_binding_guard
         from apps.api.oday_api.security.dependencies import (
@@ -395,10 +396,25 @@ else:
                         raise _durable_store_required(
                             "PriceOps canonical ownership must share the command transaction"
                         )
+                if intervention_workflow is not None:
+                    from shared.infrastructure.persistence.repositories import (
+                        DurableInterventionRepository,
+                    )
+
+                    native = intervention_workflow.repository
+                    if (not isinstance(native, DurableInterventionRepository)
+                            or native._store.engine is not engine
+                            or intervention_workflow.audit_log is not active_audit_log
+                            or store_repository is None or brand_repository is None):
+                        raise _durable_store_required(
+                            "PriceOps handoff requires the canonical same-engine intervention and master owners"
+                        )
                 store = TenantScopedCommandReceiptStore(
                     queue=active_queue, service="priceops",
                     transaction_factory=lambda: command_transaction(engine, active_queue, request),
                 )
+            if intervention_workflow is not None and not store.is_durable:
+                raise _durable_store_required("PriceOps intervention handoff requires durable commands")
             return store
 
         @contextmanager
@@ -978,6 +994,46 @@ else:
                 body=body,
             )
 
+        def activation_handoff(result: Any, request: Request) -> dict[str, Any]:
+            """Consume only actual treatments under the existing command transaction.
+
+            PriceOps approval is not native intervention approval. The created
+            cases remain candidates and carry no external execution claim.
+            """
+            from modules.intervention.domain.lifecycle import InterventionError
+
+            if result.receipt is None or result.receipt.exploration_enabled:
+                raise HTTPException(422, detail="PRICEOPS_INTERVENTION_EXPLORATION_PROHIBITED")
+            principal = request.state.operator_principal
+            case_ids = []
+            try:
+                with intervention_workflow.verified_command_context(
+                    tenant_id=principal.tenant_id, actor_subject_id=principal.subject_id,
+                ):
+                    for store_id in sorted({item.store_id for item in result.handoff.treatments}):
+                        snapshots = tuple(dict.fromkeys(
+                            snapshot for item in result.plan.items if item.store_id == store_id
+                            for snapshot in item.source_snapshot_ids
+                        ))
+                        if not snapshots:
+                            raise InterventionError("priceops handoff requires source snapshot lineage")
+                        case = intervention_workflow.open_case_from_priceops(
+                            handoff=result.handoff, store_id=store_id,
+                            created_by=principal.subject_id, tenant_id=principal.tenant_id,
+                            planned_start=result.execution.executed_at,
+                            planned_end=result.label_entry.label_maturity_time,
+                            expected_outcome="observe price treatment incremental gross margin",
+                            source_snapshot_ids=snapshots,
+                            action_version=result.execution.execution_id,
+                            rollback_plan_id=result.rollback_plan.rollback_plan_id,
+                            correlation_id=request.state.correlation_id,
+                            idempotency_key=f"priceops:{result.handoff.handoff_id}:{store_id}",
+                        )
+                        case_ids.append(case.intervention_id)
+            except InterventionError as exc:
+                raise HTTPException(422, detail=str(exc)) from exc
+            return {"intervention_ids": case_ids}
+
         @router.post("/plans/{plan_id}/activate", dependencies=[Depends(require_plan_permission(Action.EXECUTE))])
         def activate(
             plan_id: str,
@@ -1000,6 +1056,10 @@ else:
                 "priceops.activated.v1",
                 "execute",
                 plan_id,
+                result_projection=(
+                    (lambda result: activation_handoff(result, request))
+                    if intervention_workflow is not None else None
+                ),
                 command_store=command_store(request),
                 tenant_id=tenant_id(request),
                 idempotency_key=idempotency_key,
@@ -1441,6 +1501,7 @@ else:
         tenant_id: str | None = None,
         idempotency_key: str | None = None,
         body: Any = None,
+        result_projection: Any = None,
     ) -> dict[str, Any]:
         """Execute a plan transition, audit it, and return the plan payload.
 
@@ -1553,6 +1614,8 @@ else:
                     detail=f"PriceOps plan transition failed; correlation_id={correlation_id}",
                 ) from exc
             payload = result.to_dict()
+            if result_projection is not None:
+                payload.update(result_projection(result))
             submission_metadata = {}
             if event_type == "priceops.submitted.v1":
                 submission_metadata["reason"] = payload["status_history"][-1]["reason"]
