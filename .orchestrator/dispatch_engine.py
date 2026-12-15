@@ -2660,11 +2660,9 @@ def higher_priority_ready_task_exists(
         "queue": {"events": {}},
     }
     occupied_count = 0
-    served_higher_priority_task_ids: set[str] = set()
     active_event_ids: set[str] = set()
-    current_run_id = str(worker.get("run_id") or "")
 
-    for run_id, other in (effective_state.get("workers", {}) or {}).items():
+    for other in (effective_state.get("workers", {}) or {}).values():
         if not worker_counts_as_active_capacity(config, other, active_statuses):
             continue
         other_agent_id = worker_logical_dispatch_agent_id(config, other)
@@ -2674,23 +2672,17 @@ def higher_priority_ready_task_exists(
         event_id = str(other.get("queue_event_id") or "")
         if event_id:
             active_event_ids.add(event_id)
-        other_priority = dispatch_reason_priority(
-            other.get("request_snapshot", {}).get("reason") or other.get("reason")
-        )
-        other_task_id = str(other.get("task_id") or "")
-        other_task = task_map.get(other_task_id)
-        other_task_rank = task_priority_rank(other_task)
-        if (
-            str(run_id) != current_run_id
-            and other_priority is not None
-            and (other_task_rank, other_priority) < current_key
-            and other_task_id
-        ):
-            served_higher_priority_task_ids.add(other_task_id)
 
     queue_records = (effective_state.get("queue", {}) or {}).get("events", {}) or {}
+    # Whether a task is served is the dispatcher's own fleet-wide answer: it skips
+    # any task a worker is running or a live event will deliver, whoever the agent
+    # is. A P0 its helper already executes is not waiting for its owner's slot.
+    # Only capacity below is counted per agent.
+    _active_agents, served_task_agents = active_worker_indexes(effective_state, active_statuses, config)
     try:
         queued_events = load_event_queue(config)
+        _pending_agents, pending_task_agents, _event_keys = outstanding_delivery_indexes(config, effective_state)
+        served_task_agents = served_task_agents | pending_task_agents
     except KeyError:
         queued_events = []
     for event in queued_events:
@@ -2704,20 +2696,10 @@ def higher_priority_ready_task_exists(
         if target_agent != agent_name:
             continue
         occupied_count += 1
-        event_priority = dispatch_reason_priority(str(event.get("reason") or ""))
-        event_task_id = str(event.get("task_id") or "")
-        event_task = task_map.get(event_task_id)
-        event_task_rank = task_priority_rank(event_task)
-        if (
-            event_priority is not None
-            and (event_task_rank, event_priority) < current_key
-            and event_task_id
-        ):
-            served_higher_priority_task_ids.add(event_task_id)
 
     agent_capacity = agent_dispatch_capacity(config, logical_agent_id)
     free_slots = max(0, agent_capacity - occupied_count)
-    unserved_higher_priority = higher_priority_task_ids - served_higher_priority_task_ids
+    unserved_higher_priority = higher_priority_task_ids - {task_id for task_id, _agent in served_task_agents}
     if len(unserved_higher_priority) <= free_slots:
         return False
     # The worktree half of the dispatcher's gate. A candidate the workspace
@@ -3030,16 +3012,9 @@ def worktree_takeover_refusal(
     not a reassignment.
 
     Branch, commit and protection come from the canonical record, under the
-    fleet's worktree root. Where either does not exist -- no root configured,
-    or a task map that is not the board's -- there is nothing to judge, and
-    only a refusal already on record holds the candidate back. The supervisor
-    reads its task map from that same board, so its candidates are all judged.
+    fleet's worktree root. Without either the takeover cannot be confirmed, and
+    an unconfirmed takeover is a refusal: the running worker keeps its slot.
     """
-    if _worktree_lease_block_entry(state, task) is None and (
-        not worker_workspace.worker_worktree_settings(config)["root_configured"]
-        or worker_workspace.canonical_task_record(config, str(task.get("id") or "")) is None
-    ):
-        return None
     request = DeliveryRequest(
         agent_id=normalize_agent_id(str(target_agent or "")),
         provider="",

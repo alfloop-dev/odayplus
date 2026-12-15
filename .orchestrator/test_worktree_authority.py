@@ -495,6 +495,115 @@ class LeaseRefusalParityTests(unittest.TestCase):
         (self.worktree / "foreign.txt").unlink()
         self._assert_parity(None)
 
+    def _lock(self, repo: Path, name: str) -> Path:
+        lock = repo / self._out(repo, "rev-parse", "--git-path", f"{name}.lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        return lock
+
+    def test_branch_names_git_could_not_create_are_refused(self) -> None:
+        for other in (f"{self.BRANCH}/wip", "task"):
+            for packed in (False, True):
+                with self.subTest(other=other, packed=packed):
+                    self._git(self.checkout, "branch", other, self.base_one)
+                    if packed:
+                        self._git(self.checkout, "pack-refs", "--all")
+                    self._assert_parity(f"refs/heads/{other} exists")
+                    self._git(self.checkout, "branch", "-D", other)
+        # Nothing Git lists as a ref, yet the path is taken all the same.
+        heads = self.checkout / ".git" / "refs" / "heads"
+        leftover = self._lock(self.checkout, f"refs/heads/{self.BRANCH}/wip")
+        self._assert_parity("is occupied")
+        leftover.unlink()
+        leftover.parent.rmdir()
+        (heads / self.BRANCH).write_text("not a commit\n", encoding="utf-8")
+        self._assert_parity("is occupied")
+        (heads / self.BRANCH).unlink()
+        # Git clears an empty directory out of its own way.
+        (heads / self.BRANCH / "empty").mkdir(parents=True)
+        self._assert_parity(None)
+
+    def test_reattaching_to_a_branch_only_origin_has_needs_the_name_free(self) -> None:
+        self._git(self.checkout, "update-ref", f"refs/remotes/origin/{self.BRANCH}", self.base_one)
+        self._git(self.checkout, "worktree", "add", "--detach", str(self.worktree), self.base_one)
+        self._git(self.checkout, "branch", f"{self.BRANCH}/wip", self.base_one)
+        self._assert_parity("branch_ref_conflict")
+        self._git(self.checkout, "branch", "-D", f"{self.BRANCH}/wip")
+        self._assert_parity(None)
+
+    def test_locks_that_stop_creating_a_checkout_are_refused(self) -> None:
+        lock = self._lock(self.checkout, f"refs/heads/{self.BRANCH}")
+        self._assert_parity("git_lock_held")
+        lock.unlink()
+        # Tracking origin's branch writes the shared config as well.
+        self._git(self.checkout, "update-ref", f"refs/remotes/origin/{self.BRANCH}", self.base_one)
+        lock = self._lock(self.checkout, "config")
+        self._assert_parity("git_lock_held: config.lock")
+        lock.unlink()
+        self._assert_parity(None)
+
+    def test_branch_lock_stops_a_new_checkout_only_when_the_base_moves_the_branch(self) -> None:
+        self._git(self.checkout, "branch", self.BRANCH, self.base_one)
+        self._advance_dev("advance.txt")
+        lock = self._lock(self.checkout, f"refs/heads/{self.BRANCH}")
+        self._assert_parity("git_lock_held")
+        lock.unlink()
+        self._git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+        self._git(self.checkout, "branch", "-f", self.BRANCH, "origin/dev")
+        self._commit_on_branch_ahead_of_base()
+        self._lock(self.checkout, f"refs/heads/{self.BRANCH}")
+        self._assert_parity(None)
+
+    def _commit_on_branch_ahead_of_base(self) -> None:
+        self._git(self.checkout, "checkout", self.BRANCH)
+        self._commit(self.checkout, "ahead.txt")
+        self._git(self.checkout, "checkout", "dev")
+
+    def test_checkout_locks_stop_every_move_and_only_a_move(self) -> None:
+        worktree = self._checkout_task()
+        tip = self._commit(worktree, "task.txt")
+        # Already on its branch and ahead of the base: nothing to write.
+        for name in ("HEAD", "index"):
+            lock = self._lock(worktree, name)
+            self._assert_parity(None)
+            lock.unlink()
+        # Detached at the branch's own commit: no file moves, HEAD still does.
+        for name in ("HEAD", "index"):
+            with self.subTest(attach=name):
+                self._git(worktree, "checkout", "--detach", tip)
+                lock = self._lock(worktree, name)
+                self._assert_parity(f"git_lock_held: {name}.lock")
+                self.assertTrue(lock.exists())
+                lock.unlink()
+                self._assert_parity(None)
+                self.assertEqual(self._out(worktree, "symbolic-ref", "--short", "HEAD"), self.BRANCH)
+
+    def test_branch_and_orig_head_locks_stop_a_fast_forward_but_not_a_review_pin(self) -> None:
+        worktree = self._checkout_task()
+        head = self._advance_dev("advance.txt")
+        for name in ("ORIG_HEAD", f"refs/heads/{self.BRANCH}"):
+            with self.subTest(name=name):
+                lock = self._lock(worktree, name)
+                self._assert_parity("git_lock_held")
+                lock.unlink()
+        self._assert_parity(None)
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+        self._lock(worktree, "ORIG_HEAD")
+        self._lock(worktree, f"refs/heads/{self.BRANCH}")
+        self._assert_parity(None, **self._review(self.base_one))
+
+    def test_an_unconfigured_root_or_unreadable_board_confirms_nothing(self) -> None:
+        request = self._assert_parity(None)
+        ask = worker_workspace.worker_workspace_lease_refusal
+        config = self._config()
+        self.assertIsNone(ask(config, self.state, request, target_agent="Codex"))
+        self.assertIn("root is not configured", ask({**config, "worker_worktrees": {}}, {}, request, target_agent="Codex"))
+        board = Path(config["paths"]["status_file"])
+        for text in ("{torn", "", json.dumps({"tasks": []})):
+            board.write_text(text, encoding="utf-8")
+            with mock.patch("time.sleep"):
+                self.assertIn("is unavailable", ask(config, self.state, request, target_agent="Codex") or "(takeable)")
+
     def test_finalization_needs_the_canonical_approved_head(self) -> None:
         self._assert_parity("no canonical approved head", reason="owned_finalize_dispatch")
         self._assert_parity(None, reason="owned_finalize_dispatch", approved_head=self.base_one)

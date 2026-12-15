@@ -446,6 +446,49 @@ def _existing_worktree_for_branch(
 
 
 
+def _held_git_lock(git_dir: Path, names: Iterable[str]) -> str | None:
+    """The first lock file already sitting where Git must create its own.
+
+    Git never waits for or reclaims one of these, so a lock a killed process
+    left behind refuses the write until somebody removes it.
+    """
+    for name in names:
+        returncode, raw_path = _git_output(git_dir, "rev-parse", "--git-path", f"{name}.lock")
+        if returncode != 0 or not raw_path:
+            return f"git_lock_unverifiable: {name}.lock"
+        if os.path.lexists(git_dir / raw_path):
+            return f"git_lock_held: {name}.lock"
+    return None
+
+
+def _branch_creation_refusal(repo_root: Path, branch: str) -> str | None:
+    """Why Git could not create this local branch, from its refs alone.
+
+    A ref is a path: `task/X` cannot exist beside `task` or `task/X/wip`,
+    whether those are loose or packed. A loose path that holds anything else
+    -- a broken ref, a lock left by a dead process -- blocks it the same way.
+    """
+    ref = f"refs/heads/{branch}"
+    parts = branch.split("/")
+    for depth in range(1, len(parts)):
+        parent = "refs/heads/" + "/".join(parts[:depth])
+        if _git_ref_exists(repo_root, parent):
+            return f"branch_ref_conflict: {parent} exists; cannot create {ref}"
+    returncode, children = _git_output(repo_root, "for-each-ref", "--count=1", "--format=%(refname)", f"{ref}/")
+    if returncode != 0:
+        return f"branch_ref_conflict: cannot list refs under {ref}"
+    if children:
+        return f"branch_ref_conflict: {children} exists; cannot create {ref}"
+    returncode, raw_path = _git_output(repo_root, "rev-parse", "--git-path", ref)
+    if returncode != 0 or not raw_path:
+        return f"branch_ref_conflict: cannot locate {ref}"
+    loose = repo_root / raw_path
+    # Git removes empty directories itself; anything inside one stops it.
+    if any(not entry.is_dir() for entry in loose.rglob("*")) if loose.is_dir() else os.path.lexists(loose):
+        return f"branch_ref_conflict: {loose} is occupied; cannot create {ref}"
+    return _held_git_lock(repo_root, (ref,))
+
+
 class _WorktreeCreationPlan(NamedTuple):
     """What ``git worktree add`` would register for a task, or why it may not."""
 
@@ -492,6 +535,13 @@ def _plan_worker_worktree_creation(
         command = ("git", "worktree", "add", "--no-checkout", "-b", branch, str(path), expected_sha)
     if not expected_sha:
         return _WorktreeCreationPlan(f"Worker branch {branch} has no resolvable commit")
+    if "-b" in command:
+        # Starting from a remote-tracking branch also records its upstream.
+        refusal = _branch_creation_refusal(repo_root, branch) or (
+            _held_git_lock(repo_root, ("config",)) if command[-1] == f"origin/{branch}" else None
+        )
+        if refusal:
+            return _WorktreeCreationPlan(f"Failed to create worker worktree {path} for {branch}: {refusal}")
     # Git refuses to add a path or branch another registration still holds,
     # including one whose directory was deleted without `git worktree prune`.
     for record in _git_worktree_records(repo_root):
@@ -1443,7 +1493,19 @@ def _plan_lease_head(
                 f"wrong_branch: expected {expected_branch} ({expected_head}), "
                 f"found detached HEAD at {local_head} with unmerged commits"
             )
+    if not _git_ref_exists(repo_root, f"refs/heads/{expected_branch}"):
+        refusal = _branch_creation_refusal(repo_root, expected_branch)
+        if refusal:
+            return _LeaseHeadPlan(refusal)
     return _LeaseHeadPlan(None, expected_head, "attach")
+
+
+def _lease_move_lock_refusal(worktree_path: Path, action: str, branch: str) -> str | None:
+    """A lock that would stop this move, even one that stays on the same commit."""
+    names = ["HEAD", "index"]
+    if action == "merge":
+        names += ["ORIG_HEAD", f"refs/heads/{branch}"]
+    return _held_git_lock(worktree_path, names)
 
 
 def _attached_branch(worktree_path: Path) -> str | None:
@@ -1504,14 +1566,16 @@ def _refresh_reused_worker_worktree(
         return False, refusal or "unverifiable_refs: missing local HEAD"
     precheck_ref = _git_output(worktree_path, "symbolic-ref", "--quiet", "HEAD")
 
-    def _drift_or_refusal(target: str) -> str | None:
+    def _drift_or_refusal(target: str, action: str) -> str | None:
         """Re-prove HEAD and the target immediately before Git mutates files."""
         if (
             _git_output(worktree_path, "symbolic-ref", "--quiet", "HEAD") != precheck_ref
             or _git_commit_oid(worktree_path, "HEAD") != local_head
         ):
             return "head_drift_after_precheck"
-        return _checkout_metadata_refusal(worktree_path, target, protected, frozen_base)
+        return _checkout_metadata_refusal(
+            worktree_path, target, protected, frozen_base
+        ) or _lease_move_lock_refusal(worktree_path, action, expected_branch)
 
     plan = _plan_lease_head(
         repo_root, worktree_path, local_head, _attached_branch(worktree_path), expected_branch, required_head
@@ -1520,7 +1584,7 @@ def _refresh_reused_worker_worktree(
         return False, plan.refusal or "unverifiable_refs: missing lease target"
     expected_head = plan.target
     if plan.action != "keep":
-        refusal = _drift_or_refusal(expected_head)
+        refusal = _drift_or_refusal(expected_head, plan.action)
         if refusal:
             return False, refusal
 
@@ -1596,7 +1660,7 @@ def _refresh_reused_worker_worktree(
     if refusal or not base_head:
         return False, refusal or "unverifiable_refs: missing local HEAD or immutable base"
     if base_contains_rc == 0:
-        refusal = _drift_or_refusal(base_head)
+        refusal = _drift_or_refusal(base_head, "merge")
         if refusal:
             return False, refusal
         merge_proc = subprocess.run(
@@ -2977,17 +3041,19 @@ def _reused_worktree_lease_refusal(
     )
     if plan.refusal or not plan.target:
         return plan.refusal or "unverifiable_refs: missing lease target"
-    moves = [plan.target] if plan.action != "keep" else []
+    moves = [(plan.action, plan.target)] if plan.action != "keep" else []
     if not target.required_head:
         refusal, base_head, relation = _lease_base_relation(worktree_path, plan.target, base_sha)
         if refusal:
             return refusal
         if relation == 0 and base_head:
-            moves.append(base_head)
-    for commit in moves:
-        refusal = _checkout_metadata_refusal(
-            worktree_path, commit, protected, frozen_base
-        ) or _checkout_move_refusal(worktree_path, local_head, commit)
+            moves.append(("merge", base_head))
+    for action, commit in moves:
+        refusal = (
+            _checkout_metadata_refusal(worktree_path, commit, protected, frozen_base)
+            or _lease_move_lock_refusal(worktree_path, action, target.branch)
+            or _checkout_move_refusal(worktree_path, local_head, commit)
+        )
         if refusal:
             return refusal
     return None
@@ -3014,13 +3080,18 @@ def _new_worktree_lease_refusal(target: WorkerLeaseTarget, base_sha: str) -> str
     )
     if plan.refusal or not plan.target:
         return plan.refusal or "unverifiable_refs: missing lease target"
-    destination = plan.target
+    destination, advances_branch = plan.target, plan.action == "merge"
     if not target.required_head:
         refusal, base_head, relation = _lease_base_relation(target.repo_root, destination, base_sha)
         if refusal:
             return refusal
         if relation == 0 and base_head:
-            destination = base_head
+            destination, advances_branch = base_head, base_head != creation.expected_sha
+    if advances_branch:
+        # The checkout's own HEAD and index are still to be made; the branch is not.
+        refusal = _held_git_lock(target.repo_root, (f"refs/heads/{target.branch}",))
+        if refusal:
+            return refusal
     return _protected_commit_refusal(
         target.repo_root, destination, target.protected_paths, frozen_base=target.frozen_base
     )
@@ -3046,6 +3117,10 @@ def worker_workspace_lease_refusal(
     target, refusal, _ = _resolve_worker_lease_target(config, request, worker_worktree_settings(config))
     if target is None:
         return refusal
+    if target.canonical_record is None:
+        # A caller's copy of the task is no confirmation of its branch, commit
+        # or protection, and a failed board read looks exactly like this.
+        return f"canonical task record for {target.workspace_task_id} is unavailable"
     base, base_error = (
         _resolve_frozen_lease_base(target)
         if target.frozen_evidence

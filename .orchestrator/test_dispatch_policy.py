@@ -4744,6 +4744,11 @@ def _readiness_probe(
     return mock.Mock(side_effect=fake_sha), mock.Mock(side_effect=fake_ci)
 
 
+def _confirmed_worktree_takeover():
+    """For readiness cases with no repository: the worktree half says yes."""
+    return mock.patch.object(worker_workspace, "worker_workspace_lease_refusal", return_value=None)
+
+
 def test_dispatch_priority_reason_round_trips_every_lane() -> None:
     for reason in (
         REASON_REVIEW_READY,
@@ -4832,10 +4837,16 @@ def test_dispatchable_p0_review_still_preempts_when_no_slot_is_free() -> None:
         mock.patch.object(supervisor.runtime_ai_status, "resolve_task_sha", resolve_sha),
         mock.patch.object(supervisor.runtime_ai_status, "task_pr_ci_status", pr_ci_status),
     ):
+        # No worktree root is configured here, so the takeover cannot be confirmed.
         assert (
             supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state)
-            is True
+            is False
         )
+        with _confirmed_worktree_takeover():
+            assert (
+                supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state)
+                is True
+            )
 
 
 def test_a_free_slot_is_used_before_a_running_worker_is_killed() -> None:
@@ -4963,7 +4974,7 @@ def test_p0_owned_work_preempts_only_once_its_dependencies_are_done() -> None:
     }
     task_map = {t["id"]: t for t in (current, blocker, waiting)}
 
-    with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
+    with mock.patch.object(supervisor, "load_event_queue", return_value=[]), _confirmed_worktree_takeover():
         assert (
             supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state)
             is False
@@ -6521,6 +6532,7 @@ class _NativeFleet:
         self.state: dict = {"workers": {}, "queue": {"events": {}}}
         self.terminated: list[int] = []
         self.launched: list[dict] = []
+        self.board_reread_fails = False
         self.save_board()
 
     @staticmethod
@@ -6652,7 +6664,29 @@ class _NativeFleet:
 
     def poll(self) -> None:
         with self._native():
-            supervisor.poll_workers(self.config, self.state)
+            if not self.board_reread_fails:
+                supervisor.poll_workers(self.config, self.state)
+                return
+            # The poll has its task map; the board then stops being readable
+            # for exactly as long as the preemption question is being answered.
+            ask = supervisor.higher_priority_ready_task_exists
+            board = Path(self.config["paths"]["status_file"])
+            aside = board.with_name("ai-status.aside.json")
+
+            def ask_without_board(*args, **kwargs):
+                board.rename(aside)
+                board.mkdir()
+                try:
+                    return ask(*args, **kwargs)
+                finally:
+                    board.rmdir()
+                    aside.rename(board)
+
+            with mock.patch.object(
+                supervisor, "higher_priority_ready_task_exists", side_effect=ask_without_board
+            ) as asked:
+                supervisor.poll_workers(self.config, self.state)
+            assert asked.called
 
     def dispatch(self) -> None:
         """Queue and launch for the candidate's own agent, as one tick does."""
@@ -6720,8 +6754,19 @@ def _unfinished_git_operation(fleet: _NativeFleet):
     return "unresolved_git_operation", lambda: fleet.git(fleet.worktree, "commit", "--no-edit")
 
 
+def _leftover_head_lock(fleet: _NativeFleet):
+    """Detached at the branch's own commit, so reattaching moves no file -- but writes HEAD."""
+    fleet.git(fleet.checkout, "worktree", "add", "-b", TAKEOVER_BRANCH, str(fleet.worktree), "origin/dev")
+    fleet.git(fleet.worktree, "checkout", "--detach")
+    lock = Path(fleet.git(fleet.worktree, "rev-parse", "--absolute-git-dir")) / "HEAD.lock"
+    lock.touch()
+    # A plain unlink: it raises if anything but this repair removed the lock.
+    return "git_lock_held: HEAD.lock", lock.unlink
+
+
 @pytest.mark.parametrize(
-    "obstruct", [_wrong_branch, _submitted_commit_missing, _uncommitted_work, _unfinished_git_operation]
+    "obstruct",
+    [_wrong_branch, _submitted_commit_missing, _uncommitted_work, _unfinished_git_operation, _leftover_head_lock],
 )
 def test_a_refused_lease_never_ends_a_worker_and_a_repaired_one_ends_exactly_one(tmp_path: Path, obstruct) -> None:
     fleet = _NativeFleet(tmp_path, _takeover_task())
@@ -6783,7 +6828,7 @@ def test_a_refused_lease_never_ends_a_worker_and_a_repaired_one_ends_exactly_one
     assert len(fleet.launched) == 1
 
 
-@pytest.mark.parametrize("obstruct", [_wrong_branch, _submitted_commit_missing])
+@pytest.mark.parametrize("obstruct", [_wrong_branch, _submitted_commit_missing, _leftover_head_lock])
 def test_a_candidate_is_confirmed_before_the_first_worker_is_ended(tmp_path: Path, obstruct) -> None:
     """No refusal is on record yet, so only asking can spare the first worker."""
     fleet = _NativeFleet(tmp_path, _takeover_task())
@@ -6798,6 +6843,116 @@ def test_a_candidate_is_confirmed_before_the_first_worker_is_ended(tmp_path: Pat
     fleet.tick()
     assert fleet.terminated == [worker["pid"]]
     assert len(fleet.launched) == 1
+
+
+def _no_worktree_root(fleet: _NativeFleet):
+    configured = fleet.config.pop("worker_worktrees")
+    return lambda: fleet.config.update(worker_worktrees=configured)
+
+
+def _conflicting_local_branch(fleet: _NativeFleet):
+    """`task/X/wip` makes `task/X` impossible to create; its work is kept."""
+    fleet.git(fleet.checkout, "branch", f"{TAKEOVER_BRANCH}/wip", "origin/dev")
+    return lambda: fleet.git(fleet.checkout, "branch", "-m", f"{TAKEOVER_BRANCH}/wip", "kept/wip")
+
+
+def _unreadable_board(fleet: _NativeFleet):
+    fleet.board_reread_fails = True
+    return lambda: setattr(fleet, "board_reread_fails", False)
+
+
+@pytest.mark.parametrize("obstruct", [_no_worktree_root, _conflicting_local_branch, _unreadable_board])
+def test_a_refusal_nothing_records_still_never_ends_a_worker(tmp_path: Path, obstruct) -> None:
+    """The preparation refuses these without leaving a block for the next poll to read."""
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    repair = obstruct(fleet)
+    untouched = fleet.footprint()
+
+    if obstruct is not _unreadable_board:
+        for _round in range(2):
+            fleet.dispatch()
+            assert fleet.launched == []
+            assert fleet.block is None
+
+    workers = [fleet.occupy("Codex2"), fleet.occupy("Claude")]
+    for owner in ("Codex2", "Codex2", "Claude", "Claude"):
+        fleet.candidate["owner"] = owner
+        fleet.save_board()
+        fleet.tick()
+        assert fleet.terminated == []
+        assert [worker["status"] for worker in workers] == ["running", "running"]
+        assert fleet.launched == []
+    assert fleet.footprint() == untouched
+
+    repair()
+    for _round in range(4):
+        fleet.tick()
+        assert fleet.terminated == [workers[1]["pid"]]
+        assert len(fleet.launched) == 1
+    assert [worker["status"] for worker in workers] == ["running", "superseded"]
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+    assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
+
+
+@pytest.mark.parametrize("delivery", ["running", "queued"])
+def test_a_candidate_its_helper_already_serves_does_not_end_the_owners_worker(tmp_path: Path, delivery) -> None:
+    """Served is fleet-wide, as in dispatch; only capacity belongs to one agent."""
+    claim = {
+        "claimed_by": "Claude",
+        "lease_expires_at": (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    fleet = _NativeFleet(tmp_path, _takeover_task(helper_execution_lease=claim))
+    fleet.git(fleet.checkout, "worktree", "add", "-b", TAKEOVER_BRANCH, str(fleet.worktree), "origin/dev")
+    owner_worker = fleet.occupy("Codex2")
+    now_iso = supervisor.utc_now()
+    if delivery == "running":
+        fleet.state["workers"]["run-helper"] = {
+            "run_id": "run-helper",
+            "task_id": TAKEOVER_TASK_ID,
+            "provider": "claude",
+            "agent_id": "claude_slot_1",
+            "logical_agent_id": "claude",
+            "status": "running",
+            "queue_event_id": "evt-helper",
+            "pid": 7000,
+            "last_event_at": now_iso,
+            "last_heartbeat_at": now_iso,
+            "request_snapshot": {"reason": REASON_HELPER_CLAIM},
+        }
+        fleet.state["queue"]["events"]["evt-helper"] = {"status": "started", "run_id": "run-helper"}
+    else:
+        supervisor.enqueue_event(
+            fleet.config,
+            {
+                "event_id": "evt-helper",
+                "event_key": "helper-key",
+                "created_at": now_iso,
+                "target_agent": "claude",
+                "target_display_name": "Claude",
+                "provider": "claude",
+                "task_id": TAKEOVER_TASK_ID,
+                "reason": REASON_HELPER_CLAIM,
+                "message": "help",
+            },
+        )
+
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert owner_worker["status"] == "running"
+        assert fleet.launched == []
+
+    # The helper is gone and nobody serves the P0: now it needs its owner.
+    if delivery == "running":
+        fleet.state["workers"]["run-helper"]["status"] = "completed"
+    fleet.state["queue"]["events"]["evt-helper"] = {"status": "completed"}
+    del fleet.candidate["helper_execution_lease"]
+    fleet.save_board()
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [owner_worker["pid"]]
+        assert len(fleet.launched) == 1
 
 
 def test_a_task_without_any_checkout_or_branch_still_preempts(tmp_path: Path) -> None:
