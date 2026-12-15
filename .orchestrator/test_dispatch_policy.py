@@ -6534,6 +6534,9 @@ class _NativeFleet:
         self.terminated: list[int] = []
         self.launched: list[dict] = []
         self.board_reread_fails = False
+        # Whether the launch's own agent gate runs unreplaced: pauses, pools,
+        # provider readiness and slot occupancy as the fleet records them.
+        self.native_agent_gate = False
         self.save_board()
 
     @staticmethod
@@ -6605,7 +6608,9 @@ class _NativeFleet:
 
     def _launch(self, _config, state, _report, request, *, queue_event_id, **_kwargs):
         run_id = f"run-takeover-{len(self.launched) + 1}"
-        self.launched.append({"reason": request.reason, "metadata": dict(request.metadata)})
+        self.launched.append(
+            {"task_id": request.task_id, "reason": request.reason, "metadata": dict(request.metadata)}
+        )
         now_iso = supervisor.utc_now()
         state["workers"][run_id] = {
             "run_id": run_id,
@@ -6636,7 +6641,11 @@ class _NativeFleet:
             "worker_worktree_is_clean": mock.Mock(return_value=True),
             "preserve_dead_worker_worktree": mock.Mock(),
             "terminate_worker_pid": mock.Mock(side_effect=self.terminated.append),
-            "agent_auto_dispatch_block_reason": mock.Mock(return_value=None),
+            **(
+                {}
+                if self.native_agent_gate
+                else {"agent_auto_dispatch_block_reason": mock.Mock(return_value=None)}
+            ),
             "sync_dispatched_task_status": mock.Mock(),
             "sync_preempted_task_status": mock.Mock(),
             "commit_canonical_task_transition": mock.Mock(return_value=True),
@@ -7267,3 +7276,131 @@ def test_an_unreadable_candidate_neither_ends_a_worker_nor_breaks_the_poll(tmp_p
 
     fleet.tick()
     assert fleet.terminated == [worker["pid"]]
+
+
+def _open_events(fleet: _NativeFleet) -> list[dict]:
+    records = fleet.state["queue"]["events"]
+    return [
+        event
+        for event in supervisor.load_event_queue(fleet.config)
+        if records.get(event["event_id"], {}).get("status") not in {"completed", "failed"}
+    ]
+
+
+def test_a_queued_retry_its_lease_refuses_holds_no_slot_and_ends_no_worker(tmp_path: Path) -> None:
+    """The launch marks a refused preparation failed and leases nothing.
+
+    The refused P0's retry is queued and not yet launched when a healthy P0
+    for the same agent appears. One slot is held by the P1, the other only by a
+    wake that cannot take it, so the healthy card fits without ending anyone.
+    """
+    fleet = _NativeFleet(tmp_path, _takeover_task(), slot_count=2)
+    _uncommitted_work(fleet)
+    fleet.dispatch()
+    assert fleet.launched == []
+    assert fleet.block["refresh_status"].startswith("skipped_dirty_worktree")
+    fleet.block["last_at"] = (datetime.now(UTC) - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    worker = fleet.occupy("Codex2")
+    fleet.poll()
+    assert fleet.terminated == []
+    with fleet._native():
+        supervisor.dispatch_ready_tasks(fleet.config, fleet.state, agent_ids_override=["codex2"])
+    [retry] = _open_events(fleet)
+    assert retry["task_id"] == TAKEOVER_TASK_ID
+    assert not any(
+        other.get("queue_event_id") == retry["event_id"] for other in fleet.state["workers"].values()
+    )
+
+    healthy_id = "P0-TAKEOVER-002"
+    fleet.tasks.append(_takeover_task(id=healthy_id))
+    fleet.save_board()
+    for _round in range(4):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert worker["status"] == "running"
+    assert [launch["task_id"] for launch in fleet.launched] == [healthy_id]
+    leases = fleet.state["worker_worktrees"]["leases"]
+    healthy_tree = tmp_path / "worktrees" / "pantheon" / healthy_id.lower()
+    assert fleet.launched[0]["metadata"]["workspace_path"] == leases[healthy_id]["path"] == str(healthy_tree)
+    # The refused card kept its work and was never launched twice.
+    assert (fleet.worktree / "wip.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert TAKEOVER_TASK_ID not in leases
+
+
+def test_a_base_merge_a_moved_mtime_alone_does_not_hold_up_ends_one_worker(tmp_path: Path) -> None:
+    """The checkout only looks stale to an index nobody refreshed."""
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    fleet.git(fleet.checkout, "worktree", "add", "-b", TAKEOVER_BRANCH, str(fleet.worktree), "origin/dev")
+    advanced = fleet.commit(fleet.author, "README.md", "advanced\n")
+    fleet.git(fleet.author, "push", "origin", "dev")
+    fleet.git(fleet.checkout, "fetch", "origin")
+    readme = fleet.worktree / "README.md"
+    later = readme.stat().st_mtime + 120
+    os.utime(readme, (later, later))
+    before = fleet.index_bytes(fleet.worktree)
+    worker = fleet.occupy("Codex2")
+
+    with fleet._native():
+        refusal = dispatch_engine.worktree_takeover_refusal(
+            fleet.config, fleet.state, fleet.candidate, REASON_OWNED_IN_PROGRESS, "Codex2"
+        )
+    assert refusal is None
+    assert fleet.index_bytes(fleet.worktree) == before
+
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [worker["pid"]]
+        assert len(fleet.launched) == 1
+    assert fleet.git(fleet.worktree, "rev-parse", "HEAD") == advanced
+    assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
+
+
+def test_a_tracking_ref_without_its_remote_ends_no_worker(tmp_path: Path) -> None:
+    """The launch refuses `missing_origin_remote` before it fetches; so does asking."""
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    fleet.git(fleet.checkout, "config", "--remove-section", "remote.origin")
+    assert fleet.git(fleet.checkout, "rev-parse", "refs/remotes/origin/dev") == fleet.base
+    worker = fleet.occupy("Codex2")
+
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert worker["status"] == "running"
+        assert fleet.launched == []
+
+    fleet.git(fleet.checkout, "remote", "add", "origin", str(fleet.origin))
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [worker["pid"]]
+        assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+
+
+def test_a_paused_agent_ends_no_worker_and_its_own_full_slot_is_no_pause(tmp_path: Path) -> None:
+    """The launch's own agent gate, unreplaced: a provider pause holds the P0 back.
+
+    The P1 filling the only slot is what preemption frees, so that alone is not
+    a reason to keep it -- once the pause has gone, the P0 takes over once.
+    """
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    fleet.native_agent_gate = True
+    worker = fleet.occupy("Codex2")
+    until = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fleet.state["provider_guardrails"] = {"dispatch_pauses": {"codex": {"blocked_until": until}}}
+    with fleet._native():
+        assert supervisor.agent_auto_dispatch_block_reason(fleet.config, fleet.state, "codex2", {})
+
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert worker["status"] == "running"
+        assert fleet.launched == []
+
+    del fleet.state["provider_guardrails"]["dispatch_pauses"]["codex"]
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [worker["pid"]]
+        assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)

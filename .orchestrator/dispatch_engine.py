@@ -2538,6 +2538,27 @@ def is_sidecar_review_of_current_parent(
     task_class = str(candidate_task.get("task_class") or "").lower()
     return task_class == "sidecar" or bool(candidate_task.get("helper_kind"))
 
+
+def _persisted_provider_report(config: dict[str, Any]) -> dict[str, Any]:
+    """The provider report the running loop last wrote, without rebuilding it.
+
+    The poll that asks about preemption refreshed and wrote it moments before;
+    rebuilding it per worker would probe every provider again.
+    """
+    try:
+        return load_json(config_path(config, "provider_capabilities"), default={}) or {}
+    except (KeyError, OSError, ValueError):
+        return {}
+
+
+def _is_worker_occupancy_block(reason: str) -> bool:
+    """A refusal only because live workers fill the agent, which callers count themselves.
+
+    A full quota group is not one of them: it is shared with other agents, so
+    ending this worker need not make room in it.
+    """
+    return auto_dispatch_block_is_temporary_capacity(reason) and not reason.startswith("quota group")
+
 @_entrypoint
 
 def higher_priority_ready_task_exists(
@@ -2661,6 +2682,7 @@ def higher_priority_ready_task_exists(
     }
     occupied_count = 0
     active_event_ids: set[str] = set()
+    unheld_events: list[dict[str, Any]] = []
 
     for other in (effective_state.get("workers", {}) or {}).values():
         if not worker_counts_as_active_capacity(config, other, active_statuses):
@@ -2714,12 +2736,47 @@ def higher_priority_ready_task_exists(
         target_agent = str(event.get("target_display_name") or display_name_for(config, str(event.get("target_agent") or "")))
         if target_agent == agent_name and event_id not in active_event_ids:
             occupied_count += 1
+            unheld_events.append(event)
 
     agent_capacity = agent_dispatch_capacity(config, logical_agent_id)
-    free_slots = max(0, agent_capacity - occupied_count)
     unserved_higher_priority = higher_priority_task_ids - served_task_ids
-    if len(unserved_higher_priority) <= free_slots:
+    if len(unserved_higher_priority) <= max(0, agent_capacity - occupied_count):
         return False
+    # The agent half of the dispatcher's gate: the launch asks
+    # `agent_auto_dispatch_block_reason`, then for a slot, before it prepares
+    # anything. A paused or unready agent gets nothing from a freed slot. Asked
+    # of the fleet as it would be with this worker ended, so the slot it holds
+    # is not itself the reason; the slots are counted here, not by that answer.
+    worker_run_id = str(worker.get("run_id") or "")
+    freed_state = {
+        **effective_state,
+        "workers": {
+            run_id: other
+            for run_id, other in (effective_state.get("workers", {}) or {}).items()
+            if other is not worker and not (worker_run_id and str(other.get("run_id") or run_id) == worker_run_id)
+        },
+    }
+    report = _persisted_provider_report(config)
+    agent_block = agent_auto_dispatch_block_reason(config, freed_state, logical_agent_id, report)
+    if agent_block and not _is_worker_occupancy_block(agent_block):
+        return False
+    if select_dispatch_agent_id(config, freed_state, logical_agent_id, active_statuses, report) is None:
+        return False
+    # A queued wake with no worker yet holds a slot only if its own launch
+    # would: the launch marks a refused preparation failed and leases nothing.
+    # Its task stays served -- the retry is still on its way, and is not sent
+    # twice -- but the slot it was counted for is free for another card.
+    for event in unheld_events:
+        event_task = task_map.get(str(event.get("task_id") or ""))
+        if event_task is None:
+            continue
+        if worktree_takeover_refusal(
+            config, effective_state, event_task, str(event.get("reason") or ""), agent_name
+        ) is not None:
+            occupied_count -= 1
+            if len(unserved_higher_priority) <= max(0, agent_capacity - occupied_count):
+                return False
+    free_slots = max(0, agent_capacity - occupied_count)
     # The worktree half of the dispatcher's gate. A candidate the workspace
     # preparation would refuse (uncommitted changes, an unfinished git
     # operation, the wrong branch, an unresolvable submitted commit) is refused

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -138,6 +139,17 @@ def _worker_base_cache_key(repo_root: Path, repository_id: str, default_branch: 
     return f"{common}|{repository_id}|{default_branch}"
 
 
+def _origin_remote_refusal(repo_root: Path) -> str | None:
+    """The remote a non-frozen base is fetched from, configured in this repository.
+
+    A tracking ref can outlive its remote: ``refs/remotes/origin/<branch>``
+    still resolves after ``remote.origin`` is removed, yet nothing can fetch
+    it again. The launch fetches, so it refuses here; a takeover question
+    does not fetch, so it has to ask the same thing without the network.
+    """
+    return None if "origin" in _git_output(repo_root, "remote")[1].splitlines() else "missing_origin_remote"
+
+
 def _tracked_worker_base(
     repo_root: Path, repository_id: str, branch: str
 ) -> tuple[WorkerBaseResolution | None, str | None]:
@@ -177,9 +189,8 @@ def resolve_worker_base(
     if isinstance(cached, str):
         return None, cached
 
-    has_origin = "origin" in _git_output(repo_root, "remote")[1].splitlines()
-    if not has_origin:
-        error = "missing_origin_remote"
+    error = _origin_remote_refusal(repo_root)
+    if error:
         cache[key] = error
         return None, error
     fetch_proc, network_error = _run_git_network_command(
@@ -679,7 +690,7 @@ def _classify_worktree_dirt(
     return "real", []
 
 @_entrypoint
-def _git_output(cwd: Path, *args: str) -> tuple[int, str]:
+def _git_output(cwd: Path, *args: str, env: dict[str, str] | None = None) -> tuple[int, str]:
     if not cwd or not Path(cwd).exists():
         return 1, ""
     try:
@@ -689,6 +700,7 @@ def _git_output(cwd: Path, *args: str) -> tuple[int, str]:
             capture_output=True,
             text=True,
             check=False,
+            env={**os.environ, **env} if env else None,
         )
         return proc.returncode, (proc.stdout or "").strip()
     except (OSError, ValueError):
@@ -3040,7 +3052,19 @@ def _checkout_move_refusal(worktree_path: Path, local_head: str, target: str) ->
     """
     if local_head == target:
         return None
-    returncode, _ = _git_output(worktree_path, "read-tree", "-n", "-m", "-u", local_head, target)
+    # The real merge or checkout refreshes the index's stat data before it
+    # compares files, so a file whose mtime alone moved is not "not uptodate"
+    # to it. A reader may not refresh the checkout's own index, so the dry run
+    # gets a refreshed copy: content changes and untracked files in the way are
+    # still refused, a pure timestamp difference is not.
+    returncode, index = _git_output(worktree_path, "rev-parse", "--git-path", "index")
+    index_path = Path(index) if Path(index).is_absolute() else Path(worktree_path) / index
+    with tempfile.TemporaryDirectory(prefix="lease-probe-index-") as scratch:
+        probe = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        if returncode == 0 and index and index_path.is_file():
+            shutil.copyfile(index_path, probe["GIT_INDEX_FILE"])
+            _git_output(worktree_path, "update-index", "-q", "--refresh", env=probe)
+        returncode, _ = _git_output(worktree_path, "read-tree", "-n", "-m", "-u", local_head, target, env=probe)
     return None if returncode == 0 else f"checkout_move_refused: {local_head} -> {target}"
 
 
@@ -3169,11 +3193,17 @@ def _worker_workspace_lease_refusal(
         # A caller's copy of the task is no confirmation of its branch, commit
         # or protection, and a failed board read looks exactly like this.
         return f"canonical task record for {target.workspace_task_id} is unavailable"
-    base, base_error = (
-        _resolve_frozen_lease_base(target)
-        if target.frozen_evidence
-        else _tracked_worker_base(target.repo_root, target.repository_id, target.default_branch)
-    )
+    if target.frozen_evidence:
+        base, base_error = _resolve_frozen_lease_base(target)
+    else:
+        # What `resolve_worker_base` checks before its fetch, then the base as
+        # last fetched: the question itself never touches the network.
+        base_error = _origin_remote_refusal(target.repo_root)
+        base, base_error = (
+            (None, base_error)
+            if base_error
+            else _tracked_worker_base(target.repo_root, target.repository_id, target.default_branch)
+        )
     if base is None:
         return f"failed to resolve worker base ({base_error or 'unknown error'})"
     if target.frozen_base is not None:

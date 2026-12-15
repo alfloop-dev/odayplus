@@ -480,6 +480,50 @@ class LeaseRefusalParityTests(unittest.TestCase):
         self._assert_parity(None)
         self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
 
+    def test_a_moved_mtime_alone_does_not_refuse_a_base_merge(self) -> None:
+        """The merge refreshes stat data first; the question may not refresh the index.
+
+        Only the timestamp of a file the base changes has moved. Asking is done
+        before anything runs `status`, which would refresh the index itself and
+        hide the stale entry; the index bytes must be what they were.
+        """
+        worktree = self._checkout_task()
+        head = self._advance_dev("README.md")
+        readme = worktree / "README.md"
+        later = readme.stat().st_mtime + 120
+        os.utime(readme, (later, later))
+        index = Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        before = index.read_bytes()
+        record = {"id": self.TASK, "owner": "Codex"}
+        config = self._config()
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="codex",
+            provider="codex",
+            delivery_mode="codex",
+            message="wake",
+            task_id=self.TASK,
+            reason="owned_in_progress_dispatch",
+            metadata={"task": record},
+        )
+        with mock.patch.object(supervisor, "_run_git_network_command") as network:
+            asked = worker_workspace.worker_workspace_lease_refusal(config, self.state, request, target_agent="Codex")
+        network.assert_not_called()
+        self.assertIsNone(asked)
+        self.assertEqual(index.read_bytes(), before)
+        self._assert_parity(None)
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+
+    def test_a_tracking_ref_without_its_remote_is_refused_without_a_fetch(self) -> None:
+        """`refs/remotes/origin/dev` outlives `remote.origin`; the launch cannot fetch it."""
+        self._git(self.checkout, "config", "--remove-section", "remote.origin")
+        self.assertEqual(self._out(self.checkout, "rev-parse", "refs/remotes/origin/dev"), self.base_one)
+        self._assert_parity("missing_origin_remote")
+        self._checkout_task()
+        self._assert_parity("missing_origin_remote")
+        self._git(self.checkout, "remote", "add", "origin", str(self.origin))
+        self._assert_parity(None)
+
     def test_paths_and_branches_git_would_not_add_are_refused(self) -> None:
         self._git(self.checkout, "checkout", "-b", self.BRANCH)
         self._assert_parity("branch_checked_out_in_root")
