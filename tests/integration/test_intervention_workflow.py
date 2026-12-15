@@ -4642,3 +4642,196 @@ def test_priceops_multi_store_evaluation_never_replicates_an_aggregate(priceops_
     assert response.status_code == 422 and response.json()["detail"] == "PRICEOPS_STORE_LEVEL_EVALUATION_REQUIRED"
     assert effects(c.engine) == before and c.repository.get_evaluation("durable-plan") is None
     assert all(c.workflow.get(iid).outcome is None for iid in ids)
+
+
+def _priceops_store_actuals(c):
+    """Unequal synthetic observations; baseline stays owned by the simulation."""
+    simulation = c.repository.get_simulation("durable-plan")
+    rows = []
+    for store_id, revenue, delta in (("native-store-a", 0.0, 150.0), ("native-store-b", 4500.0, -75.0)):
+        baseline = sum(item.simulation.expected_gross_margin for item in simulation.items if item.store_id == store_id)
+        rows.append({"store_id": store_id, "incremental_revenue": revenue,
+            "actual_gross_margin": baseline + delta, "source_snapshot_ids": ["synthetic-observed-" + store_id[-1]]})
+    return {**_priceops_observed_evaluation(), "store_actuals": rows,
+        "actual_gross_margin": sum(row["actual_gross_margin"] for row in rows), "incremental_revenue": 4500.0}
+
+
+def test_priceops_store_actuals_api_persists_unequal_values_and_replays_once(priceops_native_handoff):
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.repositories import DurableLabelRegistry, DurablePriceOpsRepository
+    from tests.integration.test_priceops_activation_feature_flag import PLAN, headers
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    ids = _priceops_activate_and_observe(c)
+    body = _priceops_store_actuals(c)
+    request_headers = {"Idempotency-Key": "store-observed", "x-correlation-id": "store-observed-source"}
+    response = c.client.post(PLAN + "/evaluate", json=body, headers=request_headers)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert set(payload["intervention_ids"]) == set(ids)
+    expected = {"native-store-a": (0.0, 150.0), "native-store-b": (4500.0, -75.0)}
+    reader = SqliteEngine(c.path)
+    try:
+        store = SqliteDocumentStore(reader)
+        source = DurablePriceOpsRepository(store).get_evaluation("durable-plan")
+        assert source.to_dict() == payload["evaluation"]
+        assert source.actual_incremental_gross_margin == 75.0
+        assert source.store_ids == ("native-store-a", "native-store-b")
+        assert {row.store_id: (row.incremental_revenue, row.actual_incremental_gross_margin)
+            for row in source.store_results} == expected
+        native = DurableInterventionRepository(store)
+        for iid in ids:
+            case = native.get(iid)
+            revenue, margin = expected[case.store_id]
+            assert case.status is InterventionStatus.OBSERVING
+            assert (case.outcome.incremental_revenue, case.outcome.incremental_gross_margin) == (revenue, margin)
+            assert case.outcome.treatment_store_ids == (case.store_id,)
+            assert case.outcome.report_id == source.evaluation_id
+            assert case.outcome.source_outcome_window == source.outcome_window
+            assert "synthetic-observed-" + case.store_id[-1] in case.outcome.source_snapshot_ids
+            assert "synthetic-observed-" + ("b" if case.store_id.endswith("a") else "a") not in case.outcome.source_snapshot_ids
+        before = effects(c.engine)
+        replay = c.client.post(PLAN + "/evaluate", json=body, headers=request_headers)
+        assert replay.status_code == 200 and replay.json()["idempotent_replay"] is True
+        assert replay.json()["audit_event_id"] == payload["audit_event_id"]
+        assert effects(c.engine) == before
+        changed = {**body, "store_actuals": [{**body["store_actuals"][0], "incremental_revenue": 1.0}, body["store_actuals"][1]]}
+        conflict = c.client.post(PLAN + "/evaluate", json=changed, headers=request_headers)
+        assert conflict.status_code == 409 and effects(c.engine) == before
+        foreign = c.client.post(PLAN + "/evaluate", json=body, headers=headers("foreign-pricer"))
+        assert foreign.status_code == 404 and effects(c.engine) == before
+        early = run_observation_sweep(c.workflow, job_id="store-price-29", now=EXEC_TIME + timedelta(days=29),
+            tenant_id=c.tenant, auto_evaluate=True, priceops_repository=c.repository)
+        assert set(early.pending_ids) == set(ids) and not early.evaluated_ids
+        mature = run_observation_sweep(c.workflow, job_id="store-price-35", now=EXEC_TIME + timedelta(days=35),
+            tenant_id=c.tenant, auto_evaluate=True, priceops_repository=c.repository)
+        assert set(mature.evaluated_ids) == set(mature.disqualified_ids) == set(ids)
+        assert not mature.qualified_ids
+        for iid in ids:
+            case = native.get(iid)
+            label = DurableLabelRegistry(store).get(iid)
+            assert case.status is InterventionStatus.COMPLETED
+            assert (label.incremental_revenue, label.incremental_gross_margin) == expected[case.store_id]
+            assert not label.can_claim_causal and "no_control_group" in label.disqualification_reasons
+            assert label.outcome_window_end == source.outcome_window[1]
+            events = DurableAuditLog(reader).list_events(tenant_id=c.tenant)
+            assert any(event.event_id == label.audit_event_id for event in events)
+            assert len([event for event in events if event.resource == f"intervention/{iid}"
+                and event.action == "collect_outcome"]) == 1
+        after = effects(c.engine)
+        again = c.client.post(PLAN + "/evaluate", json=body, headers=request_headers)
+        assert again.status_code == 200 and again.json()["idempotent_replay"] is True
+        assert effects(c.engine) == after
+        assert DurableAuditLog(reader).verify_chain().ok
+    finally:
+        reader.close()
+
+
+def test_priceops_store_actuals_invalid_sets_and_second_write_are_atomic(priceops_native_handoff, monkeypatch):
+    from copy import deepcopy
+
+    from tests.integration.test_priceops_activation_feature_flag import PLAN
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    ids = _priceops_activate_and_observe(c)
+    body = _priceops_store_actuals(c)
+    before = effects(c.engine)
+    for fault in ("missing", "duplicate", "foreign", "no_revenue", "no_lineage", "margin_total", "revenue_total"):
+        invalid = deepcopy(body)
+        if fault == "missing":
+            invalid["store_actuals"].pop()
+        elif fault == "duplicate":
+            invalid["store_actuals"][1] = invalid["store_actuals"][0]
+        elif fault == "foreign":
+            invalid["store_actuals"][1]["store_id"] = "unrelated-store"
+        elif fault == "no_revenue":
+            invalid["store_actuals"][0].pop("incremental_revenue")
+        elif fault == "no_lineage":
+            invalid["store_actuals"][0]["source_snapshot_ids"] = []
+        elif fault == "margin_total":
+            invalid["actual_gross_margin"] += 1
+        else:
+            invalid["incremental_revenue"] += 1
+        denied = c.client.post(PLAN + "/evaluate", json=invalid, headers={"Idempotency-Key": "store-atomic"})
+        assert denied.status_code == 422, (fault, denied.text)
+        assert effects(c.engine) == before
+        assert c.repository.get_evaluation("durable-plan") is None
+        assert all(c.workflow.get(iid).outcome is None for iid in ids)
+    original = c.workflow.repository.save_transition
+    count = 0
+
+    def fail_second(*args, **kwargs):
+        nonlocal count
+        result = original(*args, **kwargs)
+        count += 1
+        if count == 2:
+            raise RuntimeError("synthetic second store outcome failure")
+        return result
+
+    monkeypatch.setattr(c.workflow.repository, "save_transition", fail_second)
+    failed = c.client.post(PLAN + "/evaluate", json=body, headers={"Idempotency-Key": "store-atomic"})
+    assert failed.status_code == 500, failed.text
+    assert effects(c.engine) == before
+    assert c.repository.get_evaluation("durable-plan") is None
+    assert all(c.workflow.get(iid).outcome is None for iid in ids)
+    monkeypatch.setattr(c.workflow.repository, "save_transition", original)
+    retry = c.client.post(PLAN + "/evaluate", json=body, headers={"Idempotency-Key": "store-atomic"})
+    assert retry.status_code == 200, retry.text
+    assert set(retry.json()["intervention_ids"]) == set(ids)
+
+
+def test_priceops_sweep_reads_persisted_store_actuals_without_revenue_override(priceops_native_handoff):
+    from dataclasses import replace
+
+    from modules.priceops.application.pricing import PriceOpsService
+    from shared.infrastructure.persistence.repositories import DurablePriceOpsRepository
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    ids = _priceops_activate_and_observe(c)
+    body = _priceops_store_actuals(c)
+    # The original source service can finish before a native collector runs.
+    # A separate SQL reader, not a passed-in revenue override, feeds the worker.
+    result = PriceOpsService(repository=c.repository, runtime_mode="poc").evaluate("durable-plan",
+        actual_gross_margin=body["actual_gross_margin"], incremental_revenue=body["incremental_revenue"],
+        store_actuals=body["store_actuals"], generated_at=EXEC_TIME + timedelta(days=22),
+        outcome_window=(EXEC_TIME, EXEC_TIME + timedelta(days=35)))
+    source = result.evaluation
+    case = next(c.workflow.get(iid) for iid in ids if c.workflow.get(iid).store_id == "native-store-a")
+    first, second = source.store_results
+    for rows in ((), (first,), (first, first), (replace(first, store_id="other-store"), second),
+            (replace(first, source_snapshot_ids=()), second)):
+        before = effects(c.engine)
+        with pytest.raises(InterventionError, match="priceops .*actuals"):
+            c.workflow.collect_priceops_outcome(case.intervention_id, evaluation=replace(source, store_results=rows),
+                actor="observation-worker", tenant_id=c.tenant)
+        assert effects(c.engine) == before and c.workflow.get(case.intervention_id).outcome is None
+    with pytest.raises(InterventionError, match="revenue differs"):
+        c.workflow.collect_priceops_outcome(case.intervention_id, evaluation=source, incremental_revenue=999,
+            actor="observation-worker", tenant_id=c.tenant)
+    reader = SqliteEngine(c.path)
+    try:
+        source_repository = DurablePriceOpsRepository(SqliteDocumentStore(reader))
+        assert source_repository.get_evaluation("durable-plan") == source
+        early = run_observation_sweep(c.workflow, job_id="source-price-29", now=EXEC_TIME + timedelta(days=29),
+            tenant_id=c.tenant, auto_evaluate=True, priceops_repository=source_repository)
+        assert set(early.collected_ids) == set(early.pending_ids) == set(ids)
+        assert not early.evaluated_ids
+        for iid in ids:
+            outcome = c.workflow.get(iid).outcome
+            expected = (0.0, 150.0) if c.workflow.get(iid).store_id.endswith("a") else (4500.0, -75.0)
+            assert (outcome.incremental_revenue, outcome.incremental_gross_margin) == expected
+            assert c.labels.get(iid) is None
+        mature = run_observation_sweep(c.workflow, job_id="source-price-35", now=EXEC_TIME + timedelta(days=35),
+            tenant_id=c.tenant, auto_evaluate=True, priceops_repository=source_repository)
+        assert set(mature.evaluated_ids) == set(mature.disqualified_ids) == set(ids)
+        assert not mature.collected_ids
+        before = effects(c.engine)
+        replay = run_observation_sweep(c.workflow, job_id="source-price-replay", now=EXEC_TIME + timedelta(days=36),
+            tenant_id=c.tenant, auto_evaluate=True, priceops_repository=source_repository)
+        assert not replay.collected_ids and not replay.evaluated_ids
+        assert effects(c.engine) == before
+    finally:
+        reader.close()

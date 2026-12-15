@@ -1346,13 +1346,19 @@ class InterventionWorkflow:
         if resolved_treatment != (intervention.store_id,):
             raise InterventionError("priceops outcome requires the native store's actuals, not aggregate treatment")
         rows = getattr(evaluation, "store_results", ())
+        source_store_ids = getattr(evaluation, "store_ids", ())
         store_actuals = None
-        if rows:
+        if rows or source_store_ids:
             from modules.priceops.domain.pricing import StorePricingActuals
 
-            if (any(not isinstance(row, StorePricingActuals) or not isinstance(row.store_id, str)
-                    or not row.store_id.strip() for row in rows)
-                    or len({row.store_id for row in rows}) != len(rows)):
+            if (not isinstance(rows, tuple) or not isinstance(source_store_ids, tuple)
+                    or not source_store_ids
+                    or any(not isinstance(s, str) or not s.strip() for s in source_store_ids)
+                    or len(set(source_store_ids)) != len(source_store_ids)
+                    or any(not isinstance(row, StorePricingActuals) or not isinstance(row.store_id, str)
+                        or not row.store_id.strip() for row in rows)
+                    or len({row.store_id for row in rows}) != len(rows)
+                    or {row.store_id for row in rows} != set(source_store_ids)):
                 raise InterventionError("priceops store actuals set invalid")
             matching = [row for row in rows if row.store_id == intervention.store_id]
             if len(matching) != 1:

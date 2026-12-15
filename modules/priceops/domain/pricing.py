@@ -850,6 +850,7 @@ class PricingEffectEvaluation:
     recommended_next_status: PlanStatus
     generated_at: datetime
     store_results: tuple[StorePricingActuals, ...] = ()
+    store_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -872,6 +873,7 @@ class PricingEffectEvaluation:
             "recommended_next_status": self.recommended_next_status.value,
             "generated_at": self.generated_at.isoformat(),
             "store_results": [row.to_dict() for row in self.store_results],
+            "store_ids": list(self.store_ids),
         }
 
 

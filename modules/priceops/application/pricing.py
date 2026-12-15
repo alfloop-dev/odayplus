@@ -1074,7 +1074,8 @@ class PriceOpsService:
             negative_impact_threshold=negative_impact_threshold,
             generated_at=now,
         )
-        evaluation = replace(evaluation, store_results=tuple(store_results))
+        evaluation = replace(evaluation, store_results=tuple(store_results),
+            store_ids=tuple(sorted(store_ids)) if store_results else ())
         self.repository.save_evaluation(evaluation)
 
         evaluated = self._advance(
