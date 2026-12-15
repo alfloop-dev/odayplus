@@ -3383,6 +3383,23 @@ def _request_isolated_release(
     )
 
 
+def _assert_release_blocked(service: LearningHubService, version: str, *reasons: str) -> None:
+    for release_type in (ReleaseType.CANARY, ReleaseType.FULL):
+        with pytest.raises(LearningHubError, match="backtest gate failed") as blocked:
+            _request_isolated_release(
+                service,
+                version=version,
+                release_type=release_type,
+                rollback_target="1.0.0",
+                approval_id=f"approval-blocked-{release_type.value}",
+            )
+        assert all(reason in str(blocked.value) for reason in reasons)
+    assert (
+        service.repository.get_alias(DEFAULT_MODEL_NAME, ModelAlias.PRODUCTION).version == "1.0.0"
+    )
+    assert service.repository.get_alias(DEFAULT_MODEL_NAME, ModelAlias.CANARY) is None
+
+
 @pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
 def test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons(
     tmp_path: Path, durable: bool
@@ -3578,14 +3595,13 @@ def test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted(
         enable_model_publish(service, tenant_id="tenant-modeling")
         good = prepare_candidate(service, "1.0.0", decision_policy=policy)
         bad = prepare_candidate(service, "1.1.0", decision_policy=policy)
-        for version in (good.version, bad.version):
-            _request_isolated_release(
-                service,
-                version=version,
-                release_type=ReleaseType.FULL,
-                rollback_target=good.version,
-                approval_id=f"approval-full-{version}",
-            )
+        _request_isolated_release(
+            service,
+            version=good.version,
+            release_type=ReleaseType.FULL,
+            rollback_target=good.version,
+            approval_id="approval-full-good",
+        )
         previous = repository.get_backtest_receipt(spec.model_name, bad.version)
         assert previous.passed
 
@@ -3628,29 +3644,7 @@ def test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted(
         assert event.outcome == "failed"
         assert event.metadata["failed_rules"] == receipt.to_dict()["failed_rules"]
 
-        for release_type in (ReleaseType.FULL, ReleaseType.CANARY):
-            with pytest.raises(LearningHubError) as blocked:
-                _request_isolated_release(
-                    service,
-                    version=bad.version,
-                    release_type=release_type,
-                    rollback_target=good.version,
-                    approval_id=f"approval-retry-{release_type.value}",
-                )
-            assert "backtest gate failed" in str(blocked.value)
-            assert reason in str(blocked.value)
-        assert repository.get_alias(spec.model_name, ModelAlias.PRODUCTION).version == bad.version
-        assert repository.get_alias(spec.model_name, ModelAlias.CANARY) is None
-
-        # The failed receipt blocks promotion but not recovery to the good version.
-        _request_isolated_release(
-            service,
-            version=bad.version,
-            release_type=ReleaseType.ROLLBACK,
-            rollback_target=good.version,
-            approval_id="approval-rollback",
-        )
-        assert repository.get_alias(spec.model_name, ModelAlias.PRODUCTION).version == good.version
+        _assert_release_blocked(service, bad.version, reason)
         assert repository.get_backtest_receipt(spec.model_name, good.version).passed
     finally:
         if engine is not None:
@@ -3917,6 +3911,328 @@ def test_full_dataset_training_failure_replaces_the_passing_receipt() -> None:
     ]
     assert "at least two distinct groups" in receipt.failed_rules[0].message
     assert receipt.calibration_summary["temporal_validation"]["passed"] is True
+
+
+def _constant_store_rows() -> list[dict[str, Any]]:
+    """Two constant stores: the time split is exact, the unseen store is not."""
+    rows = _raw_forecast_rows(200)
+    for row in rows:
+        level = 1000.0 if row["store_id"] == "store-1" else 3000.0
+        for name in (
+            "daily_net_revenue",
+            "revenue_lag_1",
+            "revenue_lag_7",
+            "rolling_mean_7",
+            "rolling_mean_28",
+        ):
+            row[name] = level
+    return rows
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_released_and_rollback_versions_cannot_be_retrained(
+    tmp_path: Path, durable: bool
+) -> None:
+    """A released version keeps its data set, receipt and rollback evidence."""
+    spec = MODEL_SPECS["forecastops"]
+    policy = default_model_performance_drift_policy()
+    loaded = _loaded(_raw_forecast_rows(200)[::2])
+    engine, service = _release_backend(tmp_path, durable)
+    repository = service.repository
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        for version in ("1.0.0", "1.1.0", "1.2.0", "1.3.0"):
+            prepare_candidate(service, version, decision_policy=policy)
+        for version, release_type in (
+            ("1.0.0", ReleaseType.FULL),
+            ("1.1.0", ReleaseType.FULL),
+            ("1.2.0", ReleaseType.CANARY),
+            ("1.3.0", ReleaseType.SHADOW),
+        ):
+            _request_isolated_release(
+                service,
+                version=version,
+                release_type=release_type,
+                rollback_target="1.0.0",
+                approval_id=f"approval-{version}",
+            )
+
+        def evidence(version: str) -> tuple[Any, ...]:
+            return (
+                repository.get_model_version(spec.model_name, version),
+                repository.get_model_card(spec.model_name, version),
+                repository.get_backtest_receipt(spec.model_name, version),
+            )
+
+        def refuse_retraining(version: str) -> None:
+            before = evidence(version)
+            application = _policy_application(service, loaded)
+            application.source = SimpleNamespace(
+                load=lambda *_args: pytest.fail("a released version must not be loaded")
+            )
+            with pytest.raises(ModelTrainingConfigurationError, match="already released"):
+                application.train(spec=spec, version=version, bounds=loaded.bounds)
+            assert evidence(version) == before
+
+        for version in ("1.0.0", "1.1.0", "1.2.0", "1.3.0"):
+            refuse_retraining(version)
+
+        approved = repository.get_backtest_receipt(spec.model_name, "1.0.0")
+        decision = _request_isolated_release(
+            service,
+            version="1.1.0",
+            release_type=ReleaseType.ROLLBACK,
+            rollback_target="1.0.0",
+            approval_id="approval-rollback",
+        )
+        production = repository.get_alias(spec.model_name, ModelAlias.PRODUCTION)
+        assert production.version == decision.to_version == "1.0.0"
+        assert production.monitoring_config["backtest_status"] == "PASSED"
+        assert (
+            production.monitoring_config["backtest_receipt_id"]
+            == decision.backtest_receipt_id
+            == approved.receipt_id
+        )
+        assert (
+            production.dataset_snapshot_id
+            == decision.dataset_snapshot_id
+            == approved.dataset_snapshot_id
+        )
+        # Both sides of the completed rollback stay closed to retraining.
+        for version in ("1.0.0", "1.1.0"):
+            refuse_retraining(version)
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_release_during_training_keeps_the_released_receipt(
+    tmp_path: Path, durable: bool
+) -> None:
+    """The version is released after training started and before it is rejected."""
+    spec = MODEL_SPECS["forecastops"]
+    loaded = _loaded(_raw_forecast_rows(200))
+    engine, service = _release_backend(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        prepare_candidate(
+            service, "1.0.0", decision_policy=default_model_performance_drift_policy()
+        )
+        approved = service.repository.get_backtest_receipt(spec.model_name, "1.0.0")
+
+        def release_then_fit(**kwargs: Any) -> Any:
+            _request_isolated_release(
+                service,
+                version="1.0.0",
+                release_type=ReleaseType.FULL,
+                rollback_target="1.0.0",
+                approval_id="approval-concurrent",
+            )
+            return _estimator_trainer(factor=2.0)(**kwargs)
+
+        with pytest.raises(ModelTrainingConfigurationError, match="already released"):
+            _policy_application(service, loaded, regression_trainer=release_then_fit).train(
+                spec=spec, version="1.0.0", bounds=loaded.bounds
+            )
+        assert service.repository.get_backtest_receipt(spec.model_name, "1.0.0") == approved
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+class _LosingTransport(FakeGcsTransport):
+    """Accept uploads but lose every object of one artifact kind."""
+
+    def __init__(self, lost_kind: str) -> None:
+        super().__init__()
+        self.lost_kind = lost_kind
+
+    def head(self, *, bucket: str, key: str) -> GcsObject | None:
+        return None if self.lost_kind in key else super().head(bucket=bucket, key=key)
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize(
+    ("rows", "lost_kind", "rule_names", "reasons", "temporal_passed"),
+    [
+        pytest.param(
+            [{**row, "daily_net_revenue": 0.0} for row in _raw_forecast_rows(200)],
+            "temporal_validation",
+            {"backtest:temporal_validation", "backtest:evidence_storage"},
+            ("zero actual denominator", "evidence could not be stored"),
+            False,
+            id="rejected-temporal-report",
+        ),
+        pytest.param(
+            _stationary_forecast_rows(),
+            "temporal_validation",
+            {"backtest:evidence_storage"},
+            ("evidence could not be stored",),
+            True,
+            id="passing-temporal-report",
+        ),
+        pytest.param(
+            _stationary_forecast_rows(),
+            "validation_report",
+            {"backtest:full_dataset_training"},
+            ("full-dataset training failed",),
+            True,
+            id="pipeline-validation-report",
+        ),
+        pytest.param(
+            # The pipeline already rejected the out-of-fold score when its own
+            # report is lost; that reason has to survive the storage failure.
+            _constant_store_rows(),
+            "backtest_report",
+            {
+                "backtest:normalized_mae",
+                "backtest:full_dataset_training",
+            },
+            ("normalized_mae", "full-dataset training failed"),
+            True,
+            id="pipeline-backtest-report",
+        ),
+    ],
+)
+def test_lost_report_never_leaves_the_previous_receipt_in_force(
+    tmp_path: Path,
+    durable: bool,
+    rows: list[dict[str, Any]],
+    lost_kind: str,
+    rule_names: set[str],
+    reasons: tuple[str, ...],
+    temporal_passed: bool,
+) -> None:
+    pytest.importorskip("lightgbm")
+    spec = MODEL_SPECS["forecastops"]
+    policy = default_model_performance_drift_policy()
+    loaded = _loaded(rows)
+    engine, service = _release_backend(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        for version in ("1.0.0", "1.1.0"):
+            prepare_candidate(service, version, decision_policy=policy)
+        _request_isolated_release(
+            service,
+            version="1.0.0",
+            release_type=ReleaseType.FULL,
+            rollback_target="1.0.0",
+            approval_id="approval-good",
+        )
+        previous = service.repository.get_backtest_receipt(spec.model_name, "1.1.0")
+        assert previous.passed
+
+        application = _policy_application(service, loaded)
+        application.artifact_store = GcsArtifactStore(
+            "gs://oday-model-artifacts/production", _LosingTransport(lost_kind)
+        )
+        with pytest.raises(ModelReadyDataError) as failed:
+            application.train(spec=spec, version="1.1.0", bounds=loaded.bounds)
+        assert all(reason in str(failed.value) for reason in reasons)
+
+        receipt = service.repository.get_backtest_receipt(spec.model_name, "1.1.0")
+        assert receipt.status is ValidationStatus.FAILED
+        assert receipt.dataset_snapshot_id != previous.dataset_snapshot_id
+        assert {failure.rule_name for failure in receipt.failed_rules} >= rule_names
+        assert receipt.calibration_summary["temporal_validation"]["passed"] is temporal_passed
+        assert receipt.metrics["mae"] >= 0.0
+        if lost_kind == "temporal_validation":
+            # An unverified upload is never cited as the receipt's report.
+            assert receipt.report_artifact_uri is None
+            assert receipt.report_sha256 is None
+        else:
+            assert receipt.report_artifact_uri and receipt.report_sha256
+        _assert_release_blocked(service, "1.1.0", *reasons)
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_full_dataset_rejection_keeps_the_temporal_evidence(
+    tmp_path: Path, durable: bool
+) -> None:
+    pytest.importorskip("lightgbm")
+    spec = MODEL_SPECS["forecastops"]
+    loaded = _loaded(_constant_store_rows())
+    transport = FakeGcsTransport()
+    engine, service = _release_backend(tmp_path, durable)
+    repository = service.repository
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        for version in ("1.0.0", "1.1.0"):
+            prepare_candidate(
+                service, version, decision_policy=default_model_performance_drift_policy()
+            )
+        _request_isolated_release(
+            service,
+            version="1.0.0",
+            release_type=ReleaseType.FULL,
+            rollback_target="1.0.0",
+            approval_id="approval-good",
+        )
+        registered = repository.get_model_version(spec.model_name, "1.1.0")
+        application = _policy_application(service, loaded)
+        application.artifact_store = GcsArtifactStore(
+            "gs://oday-model-artifacts/production", transport
+        )
+        with pytest.raises(ModelReadyDataError, match="full-dataset validation failed"):
+            application.train(spec=spec, version="1.1.0", bounds=loaded.bounds)
+
+        receipt = repository.get_backtest_receipt(spec.model_name, "1.1.0")
+        assert receipt.status is ValidationStatus.FAILED
+        # The rejection is the grouped out-of-fold score of the unseen store.
+        assert receipt.metrics["normalized_mae"] == pytest.approx(1.0)
+        assert "backtest:normalized_mae" in {rule.rule_name for rule in receipt.failed_rules}
+        evidence = receipt.calibration_summary
+        assert evidence["metrics_basis"] == "grouped_out_of_fold_backtest"
+        pipeline = repository.get_backtest_receipt_by_id(evidence["pipeline_receipt_id"])
+        assert pipeline.receipt_id != receipt.receipt_id
+        assert dict(pipeline.metrics) == dict(receipt.metrics)
+        # The horizon and cohort scores that did pass stay on the same receipt.
+        temporal = evidence["temporal_validation"]
+        assert temporal["passed"] is True
+        assert [entry["segment_value"] for entry in temporal["segments"]] == ["store-1", "store-2"]
+        assert [entry["horizon_weeks"] for entry in temporal["horizons"]] == [4, 8, 12, 24]
+        assert set(receipt.horizon_metrics) == {"4"}
+        bucket, key = receipt.report_artifact_uri.removeprefix("gs://").split("/", 1)
+        report = transport.download(bucket=bucket, key=key)
+        assert compute_content_digest(report) == receipt.report_sha256
+        assert json.loads(report)["passed"] is True
+
+        # Nothing was registered for the rejected run and it cannot be released.
+        assert repository.get_model_version(spec.model_name, "1.1.0") == registered
+        _assert_release_blocked(service, "1.1.0", "normalized_mae")
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def test_registration_failure_does_not_leave_a_passing_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("lightgbm")
+    spec = MODEL_SPECS["forecastops"]
+    loaded = _loaded(_stationary_forecast_rows())
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+
+    def unavailable(_model_version: Any) -> Any:
+        raise ConnectionError("registry is unreachable")
+
+    monkeypatch.setattr(service.registry, "register_model_version", unavailable)
+    with pytest.raises(ModelReadyDataError, match="candidate could not be registered"):
+        _policy_application(service, loaded).train(
+            spec=spec, version="1.0.0", bounds=loaded.bounds
+        )
+    receipt = service.repository.get_backtest_receipt(spec.model_name, "1.0.0")
+    assert receipt.status is ValidationStatus.FAILED
+    assert [rule.rule_name for rule in receipt.failed_rules] == ["backtest:candidate_registration"]
+    evaluated = service.repository.get_backtest_receipt_by_id(
+        receipt.calibration_summary["pipeline_receipt_id"]
+    )
+    assert evaluated.passed
+    assert service.repository.get_model_version(spec.model_name, "1.0.0") is None
 
 
 @pytest.mark.parametrize(

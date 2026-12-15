@@ -20,12 +20,14 @@ from models.shared_ml import (
     ArtifactKind,
     ArtifactRecord,
     MetricThreshold,
+    ModelAlias,
     ModelCard,
     ModelCardApproval,
     ModelRiskLevel,
     ModelStage,
     ModelVersion,
     ValidationRuleFailure,
+    ValidationRun,
     ValidationStatus,
     compute_content_digest,
 )
@@ -50,7 +52,6 @@ from modules.learninghub import (
 )
 from pipelines.features import FeaturePipelineRunner
 from pipelines.training import TrainingPipelineRunner
-from pipelines.training.model_training import TrainingPipelineError
 from shared.governance import (
     MODEL_PERFORMANCE_DRIFT_POLICY_KIND,
     MODEL_PERFORMANCE_DRIFT_POLICY_TENANT_ID,
@@ -169,6 +170,25 @@ class TrainingReleaseResult:
         }
 
 
+@dataclass
+class _TrainingAttempt:
+    """One training run of a version and the evidence it has produced so far."""
+
+    spec: ModelSpec
+    version: str
+    snapshot_id: str
+    decision_policy: DecisionPolicy
+    code_version: str
+    previous_receipt_id: str | None
+    sample_quality: Mapping[str, Any]
+    temporal: TemporalValidationReport | None = None
+    temporal_record: ArtifactRecord | None = None
+    # The gate that fails, and how it is described, if the run stops here.
+    rule_name: str = "backtest:temporal_validation"
+    failure: str = "temporal validation could not be evaluated"
+    rejected: bool = False
+
+
 class RegressionTrainer(Protocol):
     def __call__(
         self,
@@ -241,6 +261,7 @@ class BoundedModelTrainingRelease:
         if not version.strip():
             raise ModelTrainingConfigurationError("model version is required")
         decision_policy = self._resolve_performance_policy()
+        self._assert_version_unreleased(spec.model_name, version)
         loaded = self.source.load(spec, bounds)
         prepared = prepare_model_rows(spec, loaded)
         # The snapshot is bound before validation so a rejected candidate still
@@ -252,65 +273,82 @@ class BoundedModelTrainingRelease:
             dataset_snapshot_id=_content_snapshot_id(snapshot_payload),
             require_training_eligible=True,
         )
-        sample_quality = _sample_quality_evidence(loaded.rows)
-        try:
-            if len(prepared) < spec.minimum_rows:
-                raise ModelReadyDataError(
-                    f"{spec.key}: {len(prepared)} clean rows are below minimum {spec.minimum_rows}"
-                )
-            temporal = self._temporal_validation(spec, prepared)
-        except Exception as exc:
-            # The split, the estimator and the scoring run here and nothing else
-            # does, so any failure means this version was not validated.
-            rejection = (
-                exc
-                if isinstance(exc, ModelReadyDataError)
-                else ModelReadyDataError(
-                    f"{spec.key}: temporal validation could not be evaluated: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-            )
-            self._record_rejection(
-                spec=spec,
-                version=version,
-                snapshot_id=snapshot.dataset_snapshot_id,
-                decision_policy=decision_policy,
-                reasons=(str(rejection),),
-                sample_quality=sample_quality,
-            )
-            if rejection is exc:
-                raise
-            raise rejection from exc
-        temporal = _apply_performance_policy(
-            spec,
-            temporal,
-            decision_policy,
+        previous = self.service.repository.get_backtest_receipt(spec.model_name, version)
+        attempt = _TrainingAttempt(
+            spec=spec,
             version=version,
             snapshot_id=snapshot.dataset_snapshot_id,
+            decision_policy=decision_policy,
             code_version=self.git_sha or "unversioned-dev",
+            previous_receipt_id=previous.receipt_id if previous else None,
+            sample_quality=_sample_quality_evidence(loaded.rows),
         )
-        temporal_record = self.artifact_store.put_artifact(
+        try:
+            return self._train_candidate(
+                attempt,
+                loaded=loaded,
+                prepared=prepared,
+                bounds=bounds,
+                snapshot_payload=snapshot_payload,
+            )
+        except Exception as exc:
+            # A run that stops anywhere leaves this version unvalidated, so the
+            # receipt of an earlier run must not stay in force.
+            if attempt.rejected:
+                raise
+            # Before scoring, a ModelReadyDataError already states the data
+            # problem. Afterwards the artifact store raises it as well.
+            explained = attempt.temporal is None and isinstance(exc, ModelReadyDataError)
+            rejection = self._record_rejection(
+                attempt,
+                str(exc)
+                if explained
+                else f"{spec.key}: {attempt.failure}: {type(exc).__name__}: {exc}",
+            )
+            if explained:
+                raise
+            raise ModelReadyDataError(
+                "; ".join(failure.message for failure in rejection.failed_rules)
+            ) from exc
+
+    def _train_candidate(
+        self,
+        attempt: _TrainingAttempt,
+        *,
+        loaded: LoadedModelReadyRows,
+        prepared: Sequence[PreparedRow],
+        bounds: DataBounds,
+        snapshot_payload: bytes,
+    ) -> TrainingReleaseResult:
+        spec, version, snapshot_id = attempt.spec, attempt.version, attempt.snapshot_id
+        if len(prepared) < spec.minimum_rows:
+            raise ModelReadyDataError(
+                f"{spec.key}: {len(prepared)} clean rows are below minimum {spec.minimum_rows}"
+            )
+        temporal = _apply_performance_policy(
+            spec,
+            self._temporal_validation(spec, prepared),
+            attempt.decision_policy,
+            version=version,
+            snapshot_id=snapshot_id,
+            code_version=attempt.code_version,
+        )
+        attempt.temporal = temporal
+        attempt.rule_name = "backtest:evidence_storage"
+        attempt.failure = "training evidence could not be stored"
+        attempt.temporal_record = self.artifact_store.put_artifact(
             model_name=spec.model_name,
             version=version,
             kind="temporal_validation",
             data=_canonical_json(temporal.to_dict()),
             content_type="application/json",
             metadata={
-                "dataset_snapshot_id": snapshot.dataset_snapshot_id,
+                "dataset_snapshot_id": snapshot_id,
                 "query_sha256": loaded.query_sha256,
             },
         )
         if not temporal.passed:
-            self._record_rejection(
-                spec=spec,
-                version=version,
-                snapshot_id=snapshot.dataset_snapshot_id,
-                decision_policy=decision_policy,
-                reasons=temporal.failed_rules,
-                sample_quality=sample_quality,
-                temporal=temporal,
-                temporal_record=temporal_record,
-            )
+            self._record_rejection(attempt)
             raise ModelReadyDataError(
                 f"{spec.key}: temporal validation failed: " + "; ".join(temporal.failed_rules)
             )
@@ -322,12 +360,12 @@ class BoundedModelTrainingRelease:
             data=gzip.compress(snapshot_payload, compresslevel=9, mtime=0),
             content_type="application/gzip",
             metadata={
-                "dataset_snapshot_id": snapshot.dataset_snapshot_id,
+                "dataset_snapshot_id": snapshot_id,
                 "source_relation": loaded.relation,
                 "query_sha256": loaded.query_sha256,
                 "bounds_start": bounds.start.isoformat(),
                 "bounds_end": bounds.end.isoformat(),
-                "row_count": len(snapshot_rows),
+                "row_count": len(prepared),
             },
         )
         feature = FeaturePipelineRunner(
@@ -335,89 +373,140 @@ class BoundedModelTrainingRelease:
             artifact_store=self.artifact_store,
         ).run(
             model_name=spec.model_name,
-            dataset_snapshot_id=snapshot.dataset_snapshot_id,
+            dataset_snapshot_id=snapshot_id,
             feature_schema_version=spec.feature_schema_version,
             feature_set_id=spec.feature_set_id,
             actor=self.actor,
-            run_id=f"feature-{spec.model_name}-{version}-{snapshot.dataset_snapshot_id}",
+            run_id=f"feature-{spec.model_name}-{version}-{snapshot_id}",
         )
+        # The pipeline writes this version's receipt itself, so a release that
+        # completed since the first check has to be seen before it runs.
+        self._assert_version_unreleased(spec.model_name, version)
+        attempt.rule_name = "backtest:full_dataset_training"
+        attempt.failure = "full-dataset training failed"
         if spec.kind is ModelKind.REGRESSION:
             return self._train_regression_candidate(
-                spec=spec,
-                version=version,
-                snapshot_id=snapshot.dataset_snapshot_id,
+                attempt,
                 feature=feature,
                 temporal=temporal,
-                temporal_record=temporal_record,
-                sample_quality=sample_quality,
+                temporal_record=attempt.temporal_record,
                 snapshot_artifact_sha256=snapshot_record.content_digest,
-                decision_policy=decision_policy,
             )
         return self._train_survival_candidate(
-            spec=spec,
-            version=version,
+            attempt,
             prepared=prepared,
-            snapshot_id=snapshot.dataset_snapshot_id,
             feature=feature,
             temporal=temporal,
-            temporal_record=temporal_record,
-            sample_quality=sample_quality,
+            temporal_record=attempt.temporal_record,
             snapshot_artifact_sha256=snapshot_record.content_digest,
-            decision_policy=decision_policy,
         )
 
+    def _assert_version_unreleased(self, model_name: str, version: str) -> None:
+        """Refuse to retrain a version that a release has ever put in service.
+
+        Its data set, receipt and card are what the release was approved on and
+        what a rollback returns to. A release in flight counts as well; only one
+        that was fully compensated leaves the version an unreleased candidate.
+        """
+        repository = self.service.repository
+        registered = repository.get_model_version(model_name, version)
+        released = (
+            (registered is not None and registered.stage is not ModelStage.DEV)
+            or any(
+                current is not None and current.version == version
+                for current in (repository.get_alias(model_name, alias) for alias in ModelAlias)
+            )
+            or any(
+                snapshot.version == version
+                for saga in repository.list_release_sagas(model_name)
+                if saga.state is not ReleaseSagaState.COMPENSATED
+                for snapshot in saga.version_snapshots
+            )
+        )
+        if released:
+            raise ModelTrainingConfigurationError(
+                f"{model_name}:{version} is already released; its approved data set and "
+                "backtest receipt are immutable, so train a new version instead"
+            )
+
+    def _register_receipt(self, receipt: BacktestReceipt) -> BacktestReceipt:
+        """Replace the version's receipt unless it was released in the meantime."""
+        with self.service.repository.release_recovery_guard(receipt.model_name):
+            self._assert_version_unreleased(receipt.model_name, receipt.model_version)
+            return self.service.register_backtest_receipt(receipt)
+
     def _record_rejection(
-        self,
-        *,
-        spec: ModelSpec,
-        version: str,
-        snapshot_id: str,
-        decision_policy: DecisionPolicy,
-        reasons: Sequence[str],
-        sample_quality: Mapping[str, Any],
-        temporal: TemporalValidationReport | None = None,
-        temporal_record: ArtifactRecord | None = None,
-        rule_name: str = "backtest:temporal_validation",
+        self, attempt: _TrainingAttempt, interruption: str | None = None
     ) -> BacktestReceipt:
         """Persist why a version was rejected as its current backtest receipt.
 
         The release gate reads the latest receipt of a version, so an earlier
         passing receipt can no longer admit a version that was retrained and
-        rejected. Metrics stay empty when validation stopped before scoring.
+        rejected. Metrics stay empty when validation stopped before scoring, and
+        the temporal report is cited only once its upload was verified.
         """
-        return self.service.register_backtest_receipt(
+        temporal, temporal_record = attempt.temporal, attempt.temporal_record
+        # An interrupted pipeline may already have rejected its own score.
+        pipeline_receipt = self.service.repository.get_backtest_receipt(
+            attempt.spec.model_name, attempt.version
+        )
+        if (
+            pipeline_receipt is not None
+            and pipeline_receipt.receipt_id == attempt.previous_receipt_id
+        ):
+            pipeline_receipt = None
+        receipt = self._register_receipt(
             BacktestReceipt(
                 receipt_id=f"backtest-{uuid4()}",
-                model_name=spec.model_name,
-                model_version=version,
-                dataset_snapshot_id=snapshot_id,
-                code_version=self.git_sha or "unversioned-dev",
-                decision_policy_version_id=decision_policy.policy_version_id,
+                model_name=attempt.spec.model_name,
+                model_version=attempt.version,
+                dataset_snapshot_id=attempt.snapshot_id,
+                code_version=attempt.code_version,
+                decision_policy_version_id=attempt.decision_policy.policy_version_id,
                 status=ValidationStatus.FAILED,
                 metrics=_numeric_metrics(temporal.metrics) if temporal else {},
                 baseline_metrics=_numeric_metrics(temporal.baseline_metrics) if temporal else {},
                 thresholds=tuple(
                     effective_thresholds(
-                        _performance_thresholds(spec),
-                        decision_policy,
-                        model_name=spec.model_name,
+                        _performance_thresholds(attempt.spec),
+                        attempt.decision_policy,
+                        model_name=attempt.spec.model_name,
                     )
                 ),
-                failed_rules=tuple(
-                    ValidationRuleFailure(
-                        rule_name=rule_name,
-                        severity=ValidationStatus.FAILED,
-                        message=reason,
-                    )
-                    for reason in reasons
+                failed_rules=(
+                    *(
+                        ValidationRuleFailure(
+                            rule_name="backtest:temporal_validation",
+                            severity=ValidationStatus.FAILED,
+                            message=reason,
+                        )
+                        for reason in (temporal.failed_rules if temporal else ())
+                    ),
+                    *(pipeline_receipt.failed_rules if pipeline_receipt else ()),
+                    *(
+                        (
+                            ValidationRuleFailure(
+                                rule_name=attempt.rule_name,
+                                severity=ValidationStatus.FAILED,
+                                message=interruption,
+                            ),
+                        )
+                        if interruption
+                        else ()
+                    ),
                 ),
                 horizon_metrics=_horizon_receipt_metrics(temporal) if temporal else {},
                 calibration_summary={
                     "metrics_basis": "temporal_holdout" if temporal else "not_evaluated",
-                    "sample_quality": dict(sample_quality),
+                    "sample_quality": dict(attempt.sample_quality),
                     **(
                         {"temporal_validation": _temporal_receipt_evidence(temporal)}
                         if temporal
+                        else {}
+                    ),
+                    **(
+                        {"pipeline_receipt_id": pipeline_receipt.receipt_id}
+                        if pipeline_receipt
                         else {}
                     ),
                 },
@@ -426,6 +515,65 @@ class BoundedModelTrainingRelease:
                 report_sha256=temporal_record.content_digest if temporal_record else None,
             )
         )
+        attempt.rejected = True
+        return receipt
+
+    def _record_full_dataset_evaluation(
+        self,
+        attempt: _TrainingAttempt,
+        *,
+        validation: ValidationRun,
+        calibration_summary: Mapping[str, Any],
+        run_id: str,
+    ) -> BacktestReceipt:
+        """Record the receipt the release gate reads, then refuse a failed one.
+
+        The approved gate inputs are stored with the temporal holdout, horizon
+        and cohort evidence, so accepted and rejected candidates both trace to
+        every evaluation that ran.
+        """
+        temporal, temporal_record = attempt.temporal, attempt.temporal_record
+        receipt = evaluate_backtest_run(
+            model_name=attempt.spec.model_name,
+            model_version=attempt.version,
+            dataset_snapshot_id=attempt.snapshot_id,
+            code_version=attempt.code_version,
+            metrics=validation.metrics,
+            baseline_metrics=validation.baseline_metrics,
+            thresholds=_performance_thresholds(attempt.spec),
+            decision_policy=attempt.decision_policy,
+            horizon_metrics=_horizon_receipt_metrics(temporal),
+            calibration_summary={
+                **calibration_summary,
+                "sample_quality": dict(attempt.sample_quality),
+                "temporal_validation": _temporal_receipt_evidence(temporal),
+            },
+            requested_by=self.actor,
+            report_artifact_uri=temporal_record.uri,
+            report_sha256=temporal_record.content_digest,
+        )
+        if not validation.passed:
+            # Validation also covers rules the backtest gate does not evaluate.
+            known = {failure.message for failure in receipt.failed_rules}
+            receipt = replace(
+                receipt,
+                status=ValidationStatus.FAILED,
+                failed_rules=(
+                    *receipt.failed_rules,
+                    *(rule for rule in validation.failed_rules if rule.message not in known),
+                ),
+            )
+        receipt = self._register_receipt(receipt)
+        attempt.rejected = not receipt.passed
+        attempt.rule_name = "backtest:candidate_registration"
+        attempt.failure = "candidate could not be registered"
+        self._put_backtest_report(receipt, run_id=run_id)
+        if not receipt.passed:
+            raise ModelReadyDataError(
+                f"{attempt.spec.key}: full-dataset validation failed: "
+                + "; ".join(failure.message for failure in receipt.failed_rules)
+            )
+        return receipt
 
     def _put_backtest_report(self, receipt: BacktestReceipt, *, run_id: str) -> None:
         self.artifact_store.put_artifact(
@@ -677,83 +825,47 @@ class BoundedModelTrainingRelease:
 
     def _train_regression_candidate(
         self,
+        attempt: _TrainingAttempt,
         *,
-        spec: ModelSpec,
-        version: str,
-        snapshot_id: str,
         feature: Any,
         temporal: TemporalValidationReport,
         temporal_record: ArtifactRecord,
-        sample_quality: Mapping[str, Any],
         snapshot_artifact_sha256: str,
-        decision_policy: DecisionPolicy,
     ) -> TrainingReleaseResult:
+        spec, version, snapshot_id = attempt.spec, attempt.version, attempt.snapshot_id
         run_id = f"training-{spec.model_name}-{version}-{snapshot_id}"
-        try:
-            result = TrainingPipelineRunner(
-                service=self.service,
-                artifact_store=self.artifact_store,
-            ).run(
-                model_name=spec.model_name,
-                model_version=version,
-                feature_artifact=feature,
-                label_name=spec.label_name,
-                feature_schema_version=spec.feature_schema_version,
-                label_version=spec.label_version,
-                thresholds=_performance_thresholds(spec),
-                segment_field=spec.segment_column,
-                algorithm=spec.algorithm,
-                backtest_group_fields=spec.backtest_group_columns,
-                actor=self.actor,
-                run_id=run_id,
-                git_sha=self.git_sha,
-                decision_policy=decision_policy,
-            )
-        except TrainingPipelineError as exc:
-            reason = f"{spec.key}: full-dataset training failed: {exc}"
-            self._record_rejection(
-                spec=spec,
-                version=version,
-                snapshot_id=snapshot_id,
-                decision_policy=decision_policy,
-                reasons=(reason,),
-                sample_quality=sample_quality,
-                temporal=temporal,
-                temporal_record=temporal_record,
-                rule_name="backtest:full_dataset_training",
-            )
-            raise ModelReadyDataError(reason) from exc
-        if not result.accepted:
-            failures = "; ".join(failure.message for failure in result.validation_run.failed_rules)
-            raise ModelReadyDataError(f"{spec.key}: full-dataset validation failed: {failures}")
-        # The pipeline receipt scores grouped out-of-fold predictions only. The
-        # same approved gate inputs are re-recorded with the temporal holdout,
-        # horizon and cohort evidence so the receipt the release gate reads
-        # traces to both evaluations.
-        pipeline_receipt = result.backtest_receipt
-        backtest_receipt = self.service.evaluate_backtest(
+        result = TrainingPipelineRunner(
+            service=self.service,
+            artifact_store=self.artifact_store,
+        ).run(
             model_name=spec.model_name,
             model_version=version,
-            dataset_snapshot_id=snapshot_id,
-            code_version=pipeline_receipt.code_version,
-            metrics=pipeline_receipt.metrics,
-            baseline_metrics=pipeline_receipt.baseline_metrics,
+            feature_artifact=feature,
+            label_name=spec.label_name,
+            feature_schema_version=spec.feature_schema_version,
+            label_version=spec.label_version,
             thresholds=_performance_thresholds(spec),
-            decision_policy=decision_policy,
-            horizon_metrics=_horizon_receipt_metrics(temporal),
+            segment_field=spec.segment_column,
+            algorithm=spec.algorithm,
+            backtest_group_fields=spec.backtest_group_columns,
+            actor=self.actor,
+            run_id=run_id,
+            git_sha=self.git_sha,
+            decision_policy=attempt.decision_policy,
+        )
+        # The pipeline receipt scores grouped out-of-fold predictions only.
+        pipeline_receipt = result.backtest_receipt
+        backtest_receipt = self._record_full_dataset_evaluation(
+            attempt,
+            validation=result.validation_run,
             calibration_summary={
                 **dict(pipeline_receipt.calibration_summary),
                 "metrics_basis": "grouped_out_of_fold_backtest",
                 "pipeline_receipt_id": pipeline_receipt.receipt_id,
                 "model_artifact_sha256": result.model_artifact.content_digest,
-                "sample_quality": dict(sample_quality),
-                "temporal_validation": _temporal_receipt_evidence(temporal),
             },
-            requested_by=self.actor,
-            report_artifact_uri=temporal_record.uri,
-            report_sha256=temporal_record.content_digest,
+            run_id=run_id,
         )
-        self._put_backtest_report(backtest_receipt, run_id=run_id)
         metrics = {
             **dict(result.model_version.metrics),
             **{
@@ -782,6 +894,7 @@ class BoundedModelTrainingRelease:
             metrics=metrics,
             bounds=(self.service.repository.get_dataset_snapshot(snapshot_id).time_range),
         )
+        self._assert_version_unreleased(spec.model_name, version)
         registered = self.service.register_model_version(
             model_version=model_version,
             model_card=card,
@@ -801,38 +914,20 @@ class BoundedModelTrainingRelease:
 
     def _train_survival_candidate(
         self,
+        attempt: _TrainingAttempt,
         *,
-        spec: ModelSpec,
-        version: str,
         prepared: Sequence[PreparedRow],
-        snapshot_id: str,
         feature: Any,
         temporal: TemporalValidationReport,
         temporal_record: ArtifactRecord,
-        sample_quality: Mapping[str, Any],
         snapshot_artifact_sha256: str,
-        decision_policy: DecisionPolicy,
     ) -> TrainingReleaseResult:
+        spec, version, snapshot_id = attempt.spec, attempt.version, attempt.snapshot_id
         survival_rows = [
             _liquidity_training_record(row, spec)
             for row in prepared
         ]
-        try:
-            adapter = LifelinesLiquiditySurvivalAdapter(model_version=version).fit(survival_rows)
-        except Exception as exc:
-            reason = f"{spec.key}: full-dataset training failed: {type(exc).__name__}: {exc}"
-            self._record_rejection(
-                spec=spec,
-                version=version,
-                snapshot_id=snapshot_id,
-                decision_policy=decision_policy,
-                reasons=(reason,),
-                sample_quality=sample_quality,
-                temporal=temporal,
-                temporal_record=temporal_record,
-                rule_name="backtest:full_dataset_training",
-            )
-            raise ModelReadyDataError(reason) from exc
+        adapter = LifelinesLiquiditySurvivalAdapter(model_version=version).fit(survival_rows)
         model_record = self.artifact_store.put_artifact(
             model_name=spec.model_name,
             version=version,
@@ -857,10 +952,8 @@ class BoundedModelTrainingRelease:
             thresholds=_performance_thresholds(spec),
             min_training_records=spec.minimum_rows,
             calibration_summary={"temporal_validation": True},
-            decision_policy=decision_policy,
+            decision_policy=attempt.decision_policy,
         )
-        if not validation.passed:
-            raise ModelReadyDataError(f"{spec.key}: survival validation did not pass release gates")
         validation_record = self.artifact_store.put_artifact(
             model_name=spec.model_name,
             version=version,
@@ -870,19 +963,15 @@ class BoundedModelTrainingRelease:
             metadata={"validation_run_id": validation.validation_run_id},
         )
         run_id = f"training-{spec.model_name}-{version}-{snapshot_id}"
-        backtest_receipt = self.service.evaluate_backtest(
-            model_name=spec.model_name,
-            model_version=version,
-            dataset_snapshot_id=snapshot_id,
-            code_version=self.git_sha or "unversioned-dev",
-            metrics=metrics,
-            baseline_metrics=baseline_metrics,
-            thresholds=_performance_thresholds(spec),
-            decision_policy=decision_policy,
-            calibration_summary={"temporal_validation": True},
-            requested_by=self.actor,
+        backtest_receipt = self._record_full_dataset_evaluation(
+            attempt,
+            validation=validation,
+            calibration_summary={
+                "metrics_basis": "temporal_holdout",
+                "model_artifact_sha256": model_record.content_digest,
+            },
+            run_id=run_id,
         )
-        self._put_backtest_report(backtest_receipt, run_id=run_id)
         model_version = ModelVersion(
             model_name=spec.model_name,
             version=version,
@@ -913,6 +1002,7 @@ class BoundedModelTrainingRelease:
             metrics=metrics,
             bounds=(self.service.repository.get_dataset_snapshot(snapshot_id).time_range),
         )
+        self._assert_version_unreleased(spec.model_name, version)
         registered = self.service.register_model_version(
             model_version=model_version,
             model_card=card,
