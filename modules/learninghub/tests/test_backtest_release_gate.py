@@ -3132,6 +3132,9 @@ _POSTGRES_BACKEND = pytest.param(
 def test_two_models_cannot_interleave_registration_of_one_receipt_id(
     tmp_path, monkeypatch, backend, first
 ):
+    if backend == "postgresql":
+        # PostgreSQL has no local path to place the default tracking store by.
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
     engines = []
     # Unique per run: a shared test database keeps earlier receipts and audit.
     suffix = uuid4().hex if backend == "postgresql" else ""
