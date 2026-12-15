@@ -805,9 +805,8 @@ SELECT
         AND rolling_mean_7 IS NOT NULL
         AND rolling_mean_28 IS NOT NULL
         AND label_maturity_time <= CURRENT_TIMESTAMP
-        AND greatest(label_maturity_time, prior_feature_maturity_time)
-            < greatest(label_maturity_time, prior_feature_maturity_time)
-                + interval '1 microsecond'
+        AND prior_feature_maturity_time IS NOT NULL
+        AND prior_feature_maturity_time <= CURRENT_TIMESTAMP
     ) AS is_training_eligible,
     FALSE AS is_scoring_eligible,
     CASE
@@ -820,6 +819,9 @@ SELECT
         WHEN revenue_lag_1 IS NULL OR revenue_lag_7 IS NULL
             THEN 'DAILY_HISTORY_GAP'
         WHEN label_maturity_time > CURRENT_TIMESTAMP THEN 'LABEL_NOT_MATURE'
+        WHEN prior_feature_maturity_time IS NULL
+          OR prior_feature_maturity_time > CURRENT_TIMESTAMP
+            THEN 'PRIOR_FEATURE_NOT_MATURE'
         -- Keep known target/prior defects precise before reporting unknown
         -- source scope; do not relabel a known bad prior input as target failure.
         WHEN NOT source_scope_settled THEN 'SOURCE_RUN_NOT_COMPLETE'
