@@ -6,7 +6,7 @@ amount/actor, treat null as zero, or acknowledge external advertising execution.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -457,10 +457,12 @@ class AdLiftCampaignBudgetAuthority:
             # The existing report_for_intervention boundary is now called by
             # writeback after both locks, never from an earlier unlocked read.
             sink = self.campaigns.audit_log._worm_sink
-            with self.campaigns.audit_log.transactional_worm_sink(
-                DurableAuditDelivery(engine, tenant, self.campaigns.job_queue, sink)
-                if sink is not None else None
-            ):
+            delivery = (
+                self.campaigns.audit_log.transactional_worm_sink(
+                    DurableAuditDelivery(engine, tenant, self.campaigns.job_queue, sink))
+                if sink is not None else nullcontext()
+            )
+            with delivery:
                 yield
 
     def report_for_intervention(self, intervention: Any, *, tenant_id: str | None = None,

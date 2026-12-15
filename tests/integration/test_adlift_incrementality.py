@@ -1092,3 +1092,279 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
             assert c.bundle.intervention_label_registry.get(native) == before_label
             assert [e for e in c.bundle.audit_log.list_events()
                 if e.resource == f"intervention/{native}"] == result_events
+
+
+@pytest.fixture
+def canonical_adlift_writeback(tmp_path, monkeypatch):
+    """Real authenticated native setup and durable source, no ad delivery."""
+    from types import SimpleNamespace
+
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from tests.integration.test_adlift_campaign_budget_authority import (
+        TENANT,
+        case,
+        initialize_authority,
+        lifecycle,
+    )
+
+    path = tmp_path / "atomic-writeback.sqlite3"
+    with case(path, monkeypatch) as c:
+        campaign, native = initialize_authority(c)
+        response = lifecycle(c, native, "execute", actor="executor",
+            extra={"executed_at": datetime(2026, 5, 11, tzinfo=UTC).isoformat()})
+        assert response.status_code == 200, response.text
+        workflow = InterventionWorkflow(repository=c.bundle.intervention_repository,
+            audit_log=c.bundle.audit_log, label_hooks=[c.bundle.intervention_label_registry],
+            campaign_budget_authority=c.authority)
+        service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
+        yield SimpleNamespace(c=c, campaign=campaign, native=native, tenant=TENANT,
+            path=path, workflow=workflow, service=service)
+
+
+@pytest.mark.parametrize("entry", ["writeback", "sweep"])
+@pytest.mark.parametrize("failure", ["collection_audit", "label", "evaluation_audit", "delivery_job"])
+def test_canonical_adlift_result_failure_rolls_back_every_effect_and_retries(
+    canonical_adlift_writeback, tmp_path, monkeypatch, entry, failure,
+):
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from shared.audit.durable_delivery import JOB_TYPE
+    from shared.audit.worm import LocalAppendOnlyWormSink
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import (
+        DurableInterventionRepository,
+        DurableLabelRegistry,
+    )
+
+    f = canonical_adlift_writeback
+    c = f.c
+    worm = tmp_path / "synthetic-worm"
+    c.bundle.audit_log._worm_sink = LocalAppendOnlyWormSink(worm)
+
+    def invoke():
+        if entry == "writeback":
+            return f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
+                actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+        return run_observation_sweep(f.workflow, job_id="atomic-adlift", now=GENERATED_AT,
+            actor="outcome-worker", tenant_id=f.tenant, auto_evaluate=True,
+            adlift_repository=c.bundle.adlift_repository)
+
+    tables = ("durable_documents", "interventions", "durable_audit_events", "durable_jobs",
+        "durable_sequences", "durable_outbox_events")
+    before = {table: [tuple(r) for r in c.bundle.engine.query("SELECT * FROM " + table)] for table in tables}
+    with monkeypatch.context() as patch:
+        if failure == "label":
+            original = DurableLabelRegistry.__call__
+
+            def fail(self, label):
+                original(self, label)
+                raise RuntimeError("synthetic label failure after write")
+
+            patch.setattr(DurableLabelRegistry, "__call__", fail)
+        elif failure == "delivery_job":
+            original = c.bundle.job_queue.enqueue
+
+            def fail(request, **kwargs):
+                result = original(request, **kwargs)
+                if request.job_type == JOB_TYPE:
+                    raise RuntimeError("synthetic delivery failure after write")
+                return result
+
+            patch.setattr(c.bundle.job_queue, "enqueue", fail)
+        else:
+            original = c.bundle.audit_log.record
+
+            def fail(event):
+                result = original(event)
+                if event.action == ("collect_outcome" if failure == "collection_audit" else "evaluate_effect"):
+                    raise RuntimeError("synthetic audit failure after write")
+                return result
+
+            patch.setattr(c.bundle.audit_log, "record", fail)
+        with pytest.raises(RuntimeError, match="synthetic"):
+            invoke()
+    assert {table: [tuple(r) for r in c.bundle.engine.query("SELECT * FROM " + table)] for table in tables} == before
+    assert not list(worm.rglob("*.json"))
+    reader = SqliteEngine(f.path)
+    try:
+        repository = DurableInterventionRepository(SqliteDocumentStore(reader))
+        assert repository.get(f.native) == f.workflow.get(f.native)
+        assert repository.get(f.native).outcome is None
+        assert DurableLabelRegistry(SqliteDocumentStore(reader)).get(f.native) is None
+        assert DurableAuditLog(reader).verify_chain().ok
+    finally:
+        reader.close()
+    result = invoke()
+    if entry == "writeback":
+        assert result.outcome_qualified and result.observation_mature
+        replay = invoke()
+        assert replay.replayed and replay.audit_event_id == result.audit_event_id
+    else:
+        assert result.collected_ids == result.evaluated_ids == result.qualified_ids == (f.native,)
+        assert invoke().evaluated_ids == ()
+    readback = f.workflow.get_action_outcome_readback(f.native, tenant_id=f.tenant)
+    assert readback.label.audit_event_id == readback.effect.audit_event_id
+    assert not list(worm.rglob("*.json"))  # Only same-transaction delivery intents, never external calls.
+    assert c.bundle.audit_log.verify_chain().ok
+
+
+@pytest.mark.parametrize("second_entry", ["writeback", "analysis"])
+def test_canonical_adlift_source_lock_survives_concurrent_real_engine_writer(
+    canonical_adlift_writeback, monkeypatch, second_entry,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from modules.intervention.application.workflow import InterventionWorkflow
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import DurableInterventionRepository
+    from tests.integration.test_adlift_campaign_budget_authority import analyze, case
+
+    f = canonical_adlift_writeback
+    verified, release, attempted = Event(), Event(), Event()
+    with case(f.path, monkeypatch, seed=False) as right:
+        reader = SqliteEngine(f.path)
+        right_workflow = InterventionWorkflow(repository=right.bundle.intervention_repository,
+            audit_log=right.bundle.audit_log, label_hooks=[right.bundle.intervention_label_registry],
+            campaign_budget_authority=right.authority)
+        right_service = AdLiftService(repository=right.bundle.adlift_repository, intervention_workflow=right_workflow)
+        original_verify = f.c.authority.report_for_intervention
+        original_execute = right.bundle.engine.execute
+
+        def pause_after_source_verification(*args, **kwargs):
+            result = original_verify(*args, **kwargs)
+            verified.set()
+            assert release.wait(10), "test failed to release canonical source writer"
+            return result
+
+        def mark_attempted_write(sql, params=()):
+            if sql == "BEGIN IMMEDIATE":
+                attempted.set()
+            return original_execute(sql, params)
+
+        monkeypatch.setattr(f.c.authority, "report_for_intervention", pause_after_source_verification)
+        monkeypatch.setattr(right.bundle.engine, "execute", mark_attempted_write)
+
+        def write(service):
+            return service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
+                actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(write, f.service)
+                try:
+                    assert verified.wait(10), "first writer never reached canonical report boundary"
+                    second = pool.submit(write, right_service) if second_entry == "writeback" else pool.submit(
+                        analyze, right, f.campaign, key="concurrent-report-refresh")
+                    assert attempted.wait(10), "second writer never attempted SQL writer lock"
+                    assert not second.done()
+                    # A third real WAL reader sees no uncommitted outcome or
+                    # label while a source has been verified but not consumed.
+                    stored = DurableInterventionRepository(SqliteDocumentStore(reader)).get(f.native)
+                    assert stored.outcome is None and stored.effect is None
+                finally:
+                    release.set()
+                result = first.result(timeout=15)
+                concurrent = second.result(timeout=15)
+            assert result.outcome_qualified and result.observation_mature
+            if second_entry == "writeback":
+                assert concurrent.replayed and concurrent.audit_event_id == result.audit_event_id
+            else:
+                assert concurrent.status_code == 202, concurrent.text
+            readback = right_workflow.get_action_outcome_readback(f.native, tenant_id=f.tenant)
+            assert readback.label.audit_event_id == readback.effect.audit_event_id == result.audit_event_id
+            events = [e for e in readback.audit_events if e.action == "evaluate_effect"]
+            assert len(events) == 1
+            assert right.bundle.audit_log.verify_chain().ok
+        finally:
+            release.set()
+            reader.close()
+
+
+@pytest.mark.parametrize("owner", ["missing_labels", "foreign_labels", "foreign_audit", "foreign_native", "foreign_reports"])
+def test_canonical_adlift_writeback_rejects_nonatomic_owners(canonical_adlift_writeback, tmp_path, owner):
+    from modules.intervention.domain.lifecycle import InterventionError
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import (
+        DurableAdLiftRepository,
+        DurableInterventionRepository,
+        DurableLabelRegistry,
+    )
+
+    f = canonical_adlift_writeback
+    engine = SqliteEngine(tmp_path / "foreign-owner.sqlite3")
+    try:
+        store = SqliteDocumentStore(engine)
+        before = f.c.bundle.intervention_repository.get(f.native)
+        events = f.c.bundle.audit_log.list_events()
+        if owner == "missing_labels":
+            f.workflow.label_hooks = []
+        elif owner == "foreign_labels":
+            f.workflow.label_hooks = [DurableLabelRegistry(store)]
+        elif owner == "foreign_audit":
+            f.workflow.audit_log = DurableAuditLog(engine)
+        elif owner == "foreign_native":
+            f.workflow.repository = DurableInterventionRepository(store)
+        else:
+            f.service.repository = DurableAdLiftRepository(store)
+        with pytest.raises(InterventionError, match="SAME_SQL_OWNER_REQUIRED|canonical report owner"):
+            f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
+                actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+        assert f.c.bundle.intervention_repository.get(f.native) == before
+        assert f.c.bundle.intervention_label_registry.get(f.native) is None
+        assert f.c.bundle.audit_log.list_events() == events
+    finally:
+        engine.close()
+
+
+def test_canonical_adlift_writeback_revalidates_source_after_waiting_for_analysis(
+    canonical_adlift_writeback, monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from modules.intervention.domain.lifecycle import InterventionError
+    from tests.integration.test_adlift_campaign_budget_authority import analyze, case
+
+    f = canonical_adlift_writeback
+    saved, release, attempted = Event(), Event(), Event()
+    with case(f.path, monkeypatch, seed=False) as right:
+        original_save = right.bundle.adlift_repository.save_report
+        original_execute = f.c.bundle.engine.execute
+
+        def pause_after_report_save(report):
+            result = original_save(report)
+            saved.set()
+            assert release.wait(10), "test failed to release source analysis"
+            return result
+
+        def mark_attempted_write(sql, params=()):
+            if sql == "BEGIN IMMEDIATE":
+                attempted.set()
+            return original_execute(sql, params)
+
+        monkeypatch.setattr(right.bundle.adlift_repository, "save_report", pause_after_report_save)
+        monkeypatch.setattr(f.c.bundle.engine, "execute", mark_attempted_write)
+        before = f.workflow.get(f.native)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            analysis = pool.submit(analyze, right, f.campaign, key="winning-source-analysis")
+            try:
+                assert saved.wait(10), "analysis never acquired source transaction"
+                writeback = pool.submit(f.service.writeback_to_intervention, f.native,
+                    campaign_id=f.campaign["campaign_id"], actor="outcome-worker", tenant_id=f.tenant,
+                    now=GENERATED_AT)
+                assert attempted.wait(10), "writeback never attempted source transaction"
+                assert not writeback.done()
+            finally:
+                release.set()
+            assert analysis.result(timeout=15).status_code == 202
+            with pytest.raises(InterventionError, match="CAMPAIGN_NATIVE_CASE_ANALYSIS_CHANGED"):
+                writeback.result(timeout=15)
+        assert f.workflow.get(f.native) == before
+        assert f.c.bundle.intervention_label_registry.get(f.native) is None
+        assert not [e for e in f.c.bundle.audit_log.list_events()
+            if e.resource == f"intervention/{f.native}" and e.action in {"collect_outcome", "evaluate_effect"}]
