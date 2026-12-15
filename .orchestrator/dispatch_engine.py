@@ -2695,6 +2695,17 @@ def higher_priority_ready_task_exists(
         target_agent = str(event.get("target_display_name") or display_name_for(config, str(event.get("target_agent") or "")))
         if target_agent != agent_name:
             continue
+        # The same live-event judgement that decides whether the event serves
+        # its task: an orphan the queue prune is about to drop neither serves
+        # its task nor holds a slot, and counting it would end a worker for
+        # capacity that is already free.
+        related_workers = [
+            other
+            for other in (effective_state.get("workers", {}) or {}).values()
+            if other.get("queue_event_id") == event_id
+        ]
+        if queue_event_is_orphaned(config, event, record, related_workers):
+            continue
         occupied_count += 1
 
     agent_capacity = agent_dispatch_capacity(config, logical_agent_id)
@@ -4053,7 +4064,22 @@ def dispatch_ready_tasks(
                 break
 
             candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-            _, _, _, candidate_task, reason = candidates[0]
+            chosen = candidates[0]
+            if len(candidates) > 1:
+                # The slot goes to the first candidate that could take it -- the
+                # same worktree judgement preemption used to free it. Without
+                # it a refused card with no block recorded yet keeps winning
+                # board order, fails in preparation, and the healthy card the
+                # slot was freed for never runs. Only when none can be taken
+                # does the first go out, as its ordinary retry attempt.
+                for candidate in candidates:
+                    if (
+                        worktree_takeover_refusal(config, state, candidate[3], candidate[4], target_agent)
+                        is None
+                    ):
+                        chosen = candidate
+                        break
+            _, _, _, candidate_task, reason = chosen
             task_id = str(candidate_task.get(task_id_field) or "")
             if not task_id:
                 break

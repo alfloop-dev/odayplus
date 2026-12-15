@@ -3524,6 +3524,20 @@ def prepare_worker_workspace(
         )
         if not created:
             message = error or f"Failed to create worker worktree for {workspace_task_id}."
+            # A refused creation is a lease block like any refused refresh: the
+            # dispatcher holds the identical wake until the checkout, branch or
+            # commits change instead of re-sending it every tick.
+            _record_worktree_lease_block(
+                config,
+                state,
+                task_id=str(request.task_id or workspace_task_id),
+                refresh_status=message,
+                message=message,
+                worktree_path=worktree_path,
+                materialized_paths=materialized_paths,
+                protected_paths=protected_paths,
+                **({"frozen_base": frozen_base} if frozen_base is not None else {}),
+            )
             write_activity_log(
                 config,
                 {

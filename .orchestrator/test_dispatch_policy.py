@@ -6663,30 +6663,36 @@ class _NativeFleet:
         return stack
 
     def poll(self) -> None:
+        """The loop's first stage: poll the workers, then settle and prune the queue."""
         with self._native():
-            if not self.board_reread_fails:
-                supervisor.poll_workers(self.config, self.state)
-                return
-            # The poll has its task map; the board then stops being readable
-            # for exactly as long as the preemption question is being answered.
-            ask = supervisor.higher_priority_ready_task_exists
-            board = Path(self.config["paths"]["status_file"])
-            aside = board.with_name("ai-status.aside.json")
+            self._poll_workers()
+            supervisor.reconcile_queue_records(self.config, self.state)
+            supervisor.prune_event_queue(self.config, self.state)
 
-            def ask_without_board(*args, **kwargs):
-                board.rename(aside)
-                board.mkdir()
-                try:
-                    return ask(*args, **kwargs)
-                finally:
-                    board.rmdir()
-                    aside.rename(board)
+    def _poll_workers(self) -> None:
+        if not self.board_reread_fails:
+            supervisor.poll_workers(self.config, self.state)
+            return
+        # The poll has its task map; the board then stops being readable
+        # for exactly as long as the preemption question is being answered.
+        ask = supervisor.higher_priority_ready_task_exists
+        board = Path(self.config["paths"]["status_file"])
+        aside = board.with_name("ai-status.aside.json")
 
-            with mock.patch.object(
-                supervisor, "higher_priority_ready_task_exists", side_effect=ask_without_board
-            ) as asked:
-                supervisor.poll_workers(self.config, self.state)
-            assert asked.called
+        def ask_without_board(*args, **kwargs):
+            board.rename(aside)
+            board.mkdir()
+            try:
+                return ask(*args, **kwargs)
+            finally:
+                board.rmdir()
+                aside.rename(board)
+
+        with mock.patch.object(
+            supervisor, "higher_priority_ready_task_exists", side_effect=ask_without_board
+        ) as asked:
+            supervisor.poll_workers(self.config, self.state)
+        assert asked.called
 
     def dispatch(self) -> None:
         """Queue and launch for the candidate's own agent, as one tick does."""
@@ -6863,7 +6869,12 @@ def _unreadable_board(fleet: _NativeFleet):
 
 @pytest.mark.parametrize("obstruct", [_no_worktree_root, _conflicting_local_branch, _unreadable_board])
 def test_a_refusal_nothing_records_still_never_ends_a_worker(tmp_path: Path, obstruct) -> None:
-    """The preparation refuses these without leaving a block for the next poll to read."""
+    """No block the next poll could read decides these; asking does.
+
+    A missing worktree root is refused before any checkout is named, so nothing
+    is recorded. A refused creation is recorded, but the block is read only as
+    "not verified repaired" -- the live answer is what spares the worker.
+    """
     fleet = _NativeFleet(tmp_path, _takeover_task())
     repair = obstruct(fleet)
     untouched = fleet.footprint()
@@ -6872,7 +6883,10 @@ def test_a_refusal_nothing_records_still_never_ends_a_worker(tmp_path: Path, obs
         for _round in range(2):
             fleet.dispatch()
             assert fleet.launched == []
-            assert fleet.block is None
+            assert (fleet.block is not None) == (obstruct is _conflicting_local_branch)
+        if obstruct is _conflicting_local_branch:
+            assert "branch_ref_conflict" in fleet.block["refresh_status"]
+            assert fleet.block["dispatch_signature"]
 
     workers = [fleet.occupy("Codex2"), fleet.occupy("Claude")]
     for owner in ("Codex2", "Codex2", "Claude", "Claude"):
@@ -6895,11 +6909,82 @@ def test_a_refusal_nothing_records_still_never_ends_a_worker(tmp_path: Path, obs
     assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
 
 
+def test_an_orphaned_event_neither_serves_nor_occupies_and_ends_no_worker(tmp_path: Path) -> None:
+    """A workerless hour-old wake the prune drops is no capacity of anyone's.
+
+    Counting it as a held slot while not counting it as serving the P0 ended a
+    healthy P1 for a slot that was already free.
+    """
+    fleet = _NativeFleet(tmp_path, _takeover_task(), slot_count=2)
+    worker = fleet.occupy("Codex2")
+    stale = {
+        "event_id": "evt-orphan",
+        "event_key": "orphan-key",
+        "created_at": (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "target_agent": "codex2",
+        "target_display_name": "Codex2",
+        "provider": "codex",
+        "task_id": TAKEOVER_TASK_ID,
+        "reason": "owned_in_progress_dispatch",
+        "message": "wake",
+    }
+    supervisor.enqueue_event(fleet.config, stale)
+    record = fleet.state["queue"]["events"].get("evt-orphan", {})
+    assert supervisor.queue_event_is_orphaned(fleet.config, stale, record, [])
+
+    for _round in range(4):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert worker["status"] == "running"
+        assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+
+
+def test_the_slot_freed_for_a_takeable_card_goes_to_it_not_to_a_refused_one_ahead(tmp_path: Path) -> None:
+    """Preemption and selection give the same answer about the same two cards.
+
+    The refused card is first on the board and has no block on record yet. The
+    worker is ended because the second can take over; the slot must then go to
+    the second, the same round, while the first's conflicting branch is kept.
+    """
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    _conflicting_local_branch(fleet)
+    healthy_id = "P0-TAKEOVER-002"
+    fleet.tasks.append(_takeover_task(id=healthy_id))
+    fleet.save_board()
+    worker = fleet.occupy("Codex2")
+    assert [task["id"] for task in fleet.tasks] == [TAKEOVER_TASK_ID, healthy_id, worker["task_id"]]
+    assert fleet.block is None
+    wip = f"refs/heads/{TAKEOVER_BRANCH}/wip"
+    kept = fleet.git(fleet.checkout, "rev-parse", "--verify", wip)
+
+    fleet.tick()
+    assert fleet.terminated == [worker["pid"]]
+    assert worker["status"] == "superseded"
+    assert len(fleet.launched) == 1
+    leases = fleet.state["worker_worktrees"]["leases"]
+    assert set(leases) == {healthy_id}
+    healthy_tree = tmp_path / "worktrees" / "pantheon" / healthy_id.lower()
+    assert fleet.launched[0]["metadata"]["workspace_path"] == leases[healthy_id]["path"] == str(healthy_tree)
+    assert fleet.git(healthy_tree, "symbolic-ref", "--short", "HEAD") == f"task/{healthy_id}"
+
+    # Served and at the same rank as the refused card: nothing more to end,
+    # nothing more to launch, and the conflicting work is still where it was.
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [worker["pid"]]
+        assert len(fleet.launched) == 1
+    assert fleet.git(fleet.checkout, "rev-parse", "--verify", wip) == kept
+    assert not fleet.worktree.exists()
+
+
 @pytest.mark.parametrize("delivery", ["running", "queued"])
 def test_a_candidate_its_helper_already_serves_does_not_end_the_owners_worker(tmp_path: Path, delivery) -> None:
     """Served is fleet-wide, as in dispatch; only capacity belongs to one agent."""
     claim = {
         "claimed_by": "Claude",
+        "generation": 1,
         "lease_expires_at": (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     fleet = _NativeFleet(tmp_path, _takeover_task(helper_execution_lease=claim))
@@ -6934,6 +7019,9 @@ def test_a_candidate_its_helper_already_serves_does_not_end_the_owners_worker(tm
                 "task_id": TAKEOVER_TASK_ID,
                 "reason": REASON_HELPER_CLAIM,
                 "message": "help",
+                # The queue prune keeps a helper wake only while it carries the
+                # claim it was queued under.
+                "metadata": {"task": dict(fleet.candidate)},
             },
         )
 
