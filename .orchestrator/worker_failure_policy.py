@@ -4305,7 +4305,7 @@ def manual_pending_inbox_can_auto_redeliver(
     agent = agent_config_for(config, request.agent_id)
     if agent.get("adapter") == "claude_cli":
         adapter = build_adapter(agent["adapter"], config=config, provider_capabilities=provider_report)
-        return adapter.capability(request.agent_id).can_auto_deliver
+        return adapter.capability(request.agent_id, provider_id=request.provider).can_auto_deliver
     return True
 
 @_entrypoint

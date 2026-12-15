@@ -58,8 +58,8 @@ def _login_held_back(env: dict[str, str], *, ready: bool) -> str | None:
 class ClaudeCLIAdapter(FileInboxAdapter):
     name = "claude_cli"
 
-    def capability(self, agent_id: str) -> DeliveryCapability:
-        provider_id = provider_key(self.config, default="claude", agent_id=agent_id)
+    def capability(self, agent_id: str, *, provider_id: str | None = None) -> DeliveryCapability:
+        provider_id = provider_key(self.config, default="claude", agent_id=agent_id, provider_id=provider_id)
         cli = configured_provider_binary(
             self.config, provider_id=provider_id, section="runtime", default="claude"
         )

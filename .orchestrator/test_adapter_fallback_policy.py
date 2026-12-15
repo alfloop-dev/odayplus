@@ -1671,7 +1671,11 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
 
         with (
             mock.patch.object(supervisor, "load_event_queue", return_value=events),
-            mock.patch.object(supervisor, "build_request", side_effect=request_for),
+            (
+                contextlib.nullcontext()
+                if any(agent.get("worker_slots") for agent in config["agents"].values())
+                else mock.patch.object(supervisor, "build_request", side_effect=request_for)
+            ),
             mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
             mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value=None),
             mock.patch.object(supervisor, "queue_event_is_orphaned", return_value=False),
@@ -1687,7 +1691,7 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             for _ in range(rounds):
                 if cached_report:
                     report = supervisor.load_provider_report(config)
-                    reports.append(report["agent_adapters"]["claude"])
+                    reports.append(report["agent_adapters"][events[0]["target_agent"]])
                     supervisor.poll_workers(config, state, report)
                     supervisor.process_queue(config, state, report)
                 else:
@@ -1768,12 +1772,50 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             self.assertEqual(len(list(self._copy_record(status_root).iterdir())), 1)
 
     def test_cached_ready_does_not_requeue_logged_out_inbox_until_recovery(self) -> None:
+        self._check_cached_inbox(shared=False)
+
+    def test_shared_slot_rechecks_the_logical_provider_before_requeue(self) -> None:
+        # Either provider may own the slot, and the slot's own login says
+        # nothing about the recovery of the one that delivers.
+        for logical in ("claude", "claude2"):
+            for other_mode in ("renew", "logged_out"):
+                with self.subTest(logical=logical, slot_login_at_recovery=other_mode):
+                    self.runs.clear()
+                    self._check_cached_inbox(shared=True, logical=logical, other_mode=other_mode)
+
+    def _check_cached_inbox(self, *, shared: bool, logical: str = "claude", other_mode: str = "renew") -> None:
         import runtime_state
 
         with tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
             root = Path(tmpdir)
             config, slot, events, state = self._queue_case(root, renewed=False)
             self._cache_ready_report(config, root)
+            if shared:
+                physical = "claude2" if logical == "claude" else "claude"
+                other = self._slot(f"{root.name}-{physical}", **self._lapsed("fresh"))
+                config["providers"] = {
+                    logical: config["providers"]["claude"],
+                    **self._config({physical: other})["providers"],
+                }
+                config["agents"] = {
+                    logical: {"provider": logical, "adapter": "claude_cli", "worker_slots": ["claude_slot_1"]},
+                    "claude_slot_1": {
+                        "dispatch_slot_for": logical, "provider": physical, "adapter": "claude_cli",
+                    },
+                }
+                events[0].update(
+                    target_agent=logical, provider=logical,
+                    message="do the task", context_files=[], metadata={"workspace_path": str(root)},
+                )
+                (root / "ai-status.json").write_text(
+                    json.dumps({"tasks": [{"id": "Q-1", "owner": logical, "status": "in_progress"}]}), encoding="utf-8"
+                )
+                adapter = ClaudeCLIAdapter(config=config, provider_capabilities={})
+                cached = {agent: adapter.capability(agent).as_dict() for agent in config["agents"]}
+                self.assertTrue(all(entry["can_auto_deliver"] for entry in cached.values()))
+                Path(config["paths"]["provider_capabilities"]).write_text(
+                    json.dumps({"agent_adapters": cached}), encoding="utf-8"
+                )
             queue = root / "queue.jsonl"
             queue.write_text(json.dumps(events[0]) + "\n", encoding="utf-8")
             config["paths"]["event_queue"] = str(queue)
@@ -1785,6 +1827,8 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 [worker] = state["workers"].values()
                 inbox_runs.append(worker["run_id"])
 
+            self.assertEqual(worker["agent_id"], "claude_slot_1" if shared else "claude")
+            self.assertEqual(worker["provider"], logical)
             self.assertEqual(self._work_runs(slot), 0)
             self.assertEqual(self.runs, [])
             self.assertEqual(len(set(inbox_runs)), 1)
@@ -1793,12 +1837,16 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             types = [a["type"] for a in self._activity(config)]
             self.assertEqual(types.count("worker_started"), 1)
             self.assertEqual(types.count("worker_requeued"), 0)
-            self.assertTrue((root / ".llm-inbox" / "claude.md").is_file())
+            self.assertTrue((root / ".llm-inbox" / f"{worker['agent_id']}.md").is_file())
             self.assertFalse(self._copy_record(root).exists())
 
+            if shared:
+                (other / "mode").write_text(other_mode, encoding="utf-8")
             (slot / "mode").write_text("renew", encoding="utf-8")
             self._queue_rounds(config, events, state, rounds=1, cached_report=True, pid_alive=None)
             self._queue_rounds(config, events, state, rounds=2, cached_report=True, pid_alive=True)
+            if shared:
+                self.assertEqual(self._work_runs(other), 0)
             self.assertEqual([a["type"] for a in self._activity(config)].count("worker_requeued"), 1)
             self.assertEqual(self._work_runs(slot), 1)
             self.assertEqual(len(self.runs), 1)
@@ -1990,11 +2038,12 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
 
     def test_approved_resume_refused_by_the_launch_gate_is_failed_not_reported_resumed(self) -> None:
         """The poll that resumes an approved worker reports a resume only when one started."""
+        import runtime_state
         import supervisor
         import worker_failure_policy
 
-        for fault in ("write", "none"):
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
+        for fault, live in (("write", False), ("none", False), ("write", True)):
+            with self.subTest(fault=fault, live=live), tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
                 status_root = Path(tmpdir)
                 config, config_dir = self._copy_case(status_root, renewed=False)
                 status = {"tasks": [{"id": "RES-1", "owner": "claude", "status": "in_progress"}]}
@@ -2037,6 +2086,23 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                             worker_failure_policy, "spawn_background_process", return_value=(mock.Mock(pid=77), None)
                         ) as spawn,
                     ):
+                        if live:
+                            queue = status_root / "queue.jsonl"
+                            queue.write_text(json.dumps({"event_id": "evt-1", "task_id": "RES-1"}) + "\n")
+                            config["paths"]["event_queue"] = str(queue)
+                            with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) as runner:
+                                try:
+                                    worker["pid"] = runner.pid
+                                    supervisor.poll_workers(config, state, {})
+                                    runtime_state.save_runtime_state(config, state)
+                                    state = runtime_state.load_runtime_state(config)
+                                    supervisor.poll_workers(config, state, {})
+                                    self.assertIsNone(runner.poll())
+                                    self.assertEqual(state["workers"]["run-1"]["pid"], runner.pid)
+                                    self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "manual_pending")
+                                    spawn.assert_not_called()
+                                finally:
+                                    runner.terminate()
                         supervisor.poll_workers(config, state, {})
                 finally:
                     if restore is not None:

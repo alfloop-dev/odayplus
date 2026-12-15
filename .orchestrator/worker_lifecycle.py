@@ -1582,7 +1582,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 changed = True
             continue
 
-        if worker.get("status") in {"waiting_approval", "suspended_approval"} and resolved:
+        if worker.get("status") in {"waiting_approval", "suspended_approval"} and resolved and not worker.get("protected_resume_refused"):
             latest = resolved[-1]
             if latest.get("approval_id") != worker.get("last_approval_id"):
                 worker["last_approval_id"] = latest.get("approval_id")
@@ -1618,26 +1618,6 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                             },
                         )
                         continue
-                    refused = worker.pop("protected_resume_refused", None)
-                    if refused:
-                        # No sandbox, no session: the protected worker ends
-                        # here rather than waiting forever or resuming bare.
-                        worker["status"] = "failed"
-                        worker["last_event_at"] = utc_now()
-                        message = f"Protected resume refused: {refused}"
-                        write_activity_log(
-                            config,
-                            {
-                                "type": "worker_failed",
-                                "provider": worker.get("provider"),
-                                "task_id": worker.get("task_id"),
-                                "message": message,
-                                "worker_run_id": worker["run_id"],
-                                "approval_id": latest.get("approval_id"),
-                            },
-                        )
-                        finalize_queue_event_record(config, state, worker, "failed", message)
-                        continue
                 if latest.get("decision") == "deny":
                     worker["status"] = "failed"
                     worker["last_event_at"] = utc_now()
@@ -1656,6 +1636,29 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     changed = True
                     continue
             changed = True
+
+        if worker.get("protected_resume_refused"):
+            # Keep the original runner and its slot tracked across polls until exit.
+            if process_alive:
+                continue
+            refused = worker.pop("protected_resume_refused")
+            changed = True
+            worker["status"] = "failed"
+            worker["last_event_at"] = utc_now()
+            message = f"Protected resume refused: {refused}"
+            write_activity_log(
+                config,
+                {
+                    "type": "worker_failed",
+                    "provider": worker.get("provider"),
+                    "task_id": worker.get("task_id"),
+                    "message": message,
+                    "worker_run_id": worker["run_id"],
+                    "approval_id": worker.get("last_approval_id"),
+                },
+            )
+            finalize_queue_event_record(config, state, worker, "failed", message)
+            continue
 
         current_status = worker.get("status")
         if current_status in {"waiting_approval", "suspended_approval"} and not pending:
