@@ -467,7 +467,7 @@ def _claude_provider_report(
     provider_binary = configured_provider_binary(
         config, provider_id=provider_id, section="runtime", default="claude"
     )
-    provider_auth_ready = claude_auth_ready(provider_binary, env=runtime_env, refresh_if_needed=False)
+    provider_auth_ready = claude_auth_ready(provider_binary, env=runtime_env)
     # Auth readiness is read off credential files and never executes the binary,
     # so on its own it cannot tell a working CLI from a wrapper whose target is
     # gone. `installed` stays broad here because Claude falls back to inbox

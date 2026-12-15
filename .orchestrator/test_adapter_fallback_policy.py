@@ -840,7 +840,7 @@ class ClaudeAuthProbeRefreshTests(unittest.TestCase):
                 return_value={"ok": True, "verdict": "ran", "returncode": 0, "error": None},
             ),
             mock.patch.object(common, "run_command", return_value=status),
-            mock.patch.object(common.urllib.request, "urlopen") as urlopen,
+            mock.patch("urllib.request.urlopen") as urlopen,
             mock.patch.object(common, "write_json") as write_json,
         ):
             capability = ClaudeCLIAdapter(config=config, provider_capabilities={}).capability("claude")
@@ -928,6 +928,278 @@ class ClaudeAuthProbeRefreshTests(unittest.TestCase):
                 write_json.assert_not_called()
                 if credentials is None:
                     self.assertFalse(credentials_path.exists())
+
+
+
+# Isolated stand-in for the official Claude CLI. It only ever touches the
+# CLAUDE_CONFIG_DIR it is launched with, never prints a credential, and plays
+# the CLI's own login lifecycle: `-p` renews a lapsed access token from the
+# stored refresh token itself, the way the real CLI does on its next run.
+FAKE_CLAUDE_CLI = """#!{python}
+import json, os, pathlib, sys, time
+cfg = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
+argv = sys.argv[1:]
+mode_file = cfg / "mode"
+mode = mode_file.read_text().strip() if mode_file.exists() else "renew"
+with (cfg / "cli-calls.jsonl").open("a") as fh:
+    fh.write(json.dumps({{"argv": argv[:2], "env_token": bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))}}) + "\\n")
+creds_path = cfg / ".credentials.json"
+if argv[:2] == ["auth", "status"]:
+    if mode == "hang":
+        time.sleep(30)
+    print(json.dumps({{"loggedIn": creds_path.exists()}}))
+    sys.exit(0)
+if mode == "revoked":
+    print('Failed to authenticate. API Error: 401 {{"type":"error","error":{{"type":"authentication_error","message":"OAuth token has been revoked"}}}}')
+    sys.exit(1)
+if mode == "quota":
+    print("You've hit your limit - resets later")
+    sys.exit(1)
+data = json.loads(creds_path.read_text())
+oauth = data["claudeAiOauth"]
+if oauth.get("expiresAt", 0) <= time.time() * 1000:
+    oauth["accessToken"] = "sk-ant-oat01-renewed-by-cli"
+    oauth["expiresAt"] = int(time.time() * 1000) + 3_600_000
+    creds_path.write_text(json.dumps(data))
+print(json.dumps({{"type": "result", "subtype": "success", "result": "work done"}}))
+"""
+
+
+class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
+    """Delivery leaves login renewal to each slot's own CLI and starts it once."""
+
+    SECRETS = ("sk-ant-oat01-old", "sk-ant-oat01-fresh", "old-refresh", "fresh-refresh", "sk-ant-oat01-renewed-by-cli")
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cli = self.root / "bin" / "claude"
+        self.cli.parent.mkdir()
+        self.cli.write_text(FAKE_CLAUDE_CLI.format(python=sys.executable), encoding="utf-8")
+        self.cli.chmod(0o755)
+        self.now_ms = int(common.time.time() * 1000)
+        self.runs: list[dict] = []
+        # The orchestrator must never call the token endpoint itself.
+        urlopen = mock.patch("urllib.request.urlopen", side_effect=AssertionError("network used"))
+        urlopen.start()
+        self.addCleanup(urlopen.stop)
+
+    def _slot(self, name: str, *, mode: str = "renew", **oauth: object) -> Path:
+        config_dir = self.root / f"{name}-config"
+        config_dir.mkdir()
+        (config_dir / "mode").write_text(mode, encoding="utf-8")
+        if oauth:
+            (config_dir / ".credentials.json").write_text(json.dumps({"claudeAiOauth": oauth}), encoding="utf-8")
+        return config_dir
+
+    def _config(self, slots: dict[str, Path], *, inbox_fallback: bool = False) -> dict:
+        return {
+            "paths": {"status_file": str(self.root / "ai-status.json")},
+            "providers": {
+                name: {
+                    "allow_inbox_fallback": inbox_fallback,
+                    "runtime": {
+                        "cli": str(self.cli),
+                        "env": {"CLAUDE_CONFIG_DIR": str(config_dir)},
+                        "output_format": "stream-json",
+                        "include_hook_events": True,
+                    },
+                }
+                for name, config_dir in slots.items()
+            },
+        }
+
+    def _cli_calls(self, config_dir: Path) -> list[dict]:
+        path = config_dir / "cli-calls.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def _work_runs(self, config_dir: Path) -> int:
+        return sum(1 for call in self._cli_calls(config_dir) if call["argv"][:1] == ["-p"])
+
+    def _fake_spawn(self, command, *, cwd, log_path, env, **_kwargs):
+        """Run the stand-in CLI to completion so its work report is observable."""
+        config_dir = Path(env["CLAUDE_CONFIG_DIR"])
+        credentials = config_dir / ".credentials.json"
+        before = credentials.read_bytes() if credentials.exists() else None
+        completed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        self.runs.append(
+            {
+                "config_dir": config_dir,
+                "credentials_before_cli": before,
+                "env": dict(env),
+                "returncode": completed.returncode,
+                "output": completed.stdout + completed.stderr,
+            }
+        )
+        return mock.Mock(pid=4242 + len(self.runs)), Path(log_path)
+
+    def _deliver(self, config: dict, slot: str, *, os_env: dict | None = None):
+        adapter = ClaudeCLIAdapter(config=config, provider_capabilities={})
+        request = DeliveryRequest(agent_id=slot, provider=slot, delivery_mode="claude_cli", message="do the task")
+        with (
+            mock.patch.dict(os.environ, os_env or {}, clear=False),
+            mock.patch("adapters.base.spawn_background_process", side_effect=self._fake_spawn) as spawn,
+        ):
+            capability = adapter.capability(slot)
+            result = adapter.deliver(request)
+        return capability, result, spawn
+
+    def _assert_no_secret(self, result) -> None:
+        blob = json.dumps(
+            {
+                "notes": result.notes,
+                "error": result.error,
+                "command": result.command,
+                "metadata": result.metadata,
+            },
+            default=str,
+        )
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, blob)
+
+    def test_two_idle_slots_each_run_once_and_cli_renews_its_own_login(self) -> None:
+        idle = self._slot(
+            "claude",
+            accessToken="sk-ant-oat01-old",
+            refreshToken="old-refresh",
+            expiresAt=self.now_ms - 6 * 3_600_000,
+            refreshTokenExpiresAt=self.now_ms + 86_400_000,
+        )
+        fresh = self._slot(
+            "claude2",
+            accessToken="sk-ant-oat01-fresh",
+            refreshToken="fresh-refresh",
+            expiresAt=self.now_ms + 3_600_000,
+        )
+        idle_before = (idle / ".credentials.json").read_bytes()
+        fresh_before = (fresh / ".credentials.json").read_bytes()
+        config = self._config({"claude": idle, "claude2": fresh})
+        # A stale mirror of the idle slot's access token in the supervisor env
+        # must not reach either worker: it would override the CLI's own login.
+        stale_mirror = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}
+
+        for slot, config_dir, before in (("claude", idle, idle_before), ("claude2", fresh, fresh_before)):
+            with self.subTest(slot=slot):
+                self.runs.clear()
+                capability, result, spawn = self._deliver(config, slot, os_env=stale_mirror)
+
+                self.assertTrue(capability.can_auto_deliver)
+                self.assertEqual(capability.delivery_mode, "claude_cli")
+                self.assertTrue(result.ok)
+                self.assertTrue(result.auto_delivered)
+                self.assertEqual(result.mode, "claude_cli")
+                spawn.assert_called_once()
+                self.assertEqual(self._work_runs(config_dir), 1)
+                run = self.runs[0]
+                self.assertEqual(run["config_dir"], config_dir)
+                self.assertEqual(run["returncode"], 0)
+                self.assertIn('"result": "work done"', run["output"])
+                self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", run["env"])
+                # Probe and delivery left the credentials alone; only the CLI renewed them.
+                self.assertEqual(run["credentials_before_cli"], before)
+                self._assert_no_secret(result)
+                self.assertFalse(any(call["env_token"] for call in self._cli_calls(config_dir)))
+
+        renewed = json.loads((idle / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
+        self.assertEqual(renewed["accessToken"], "sk-ant-oat01-renewed-by-cli")
+        # The fresh slot is neither renewed nor touched by the other slot's run.
+        self.assertEqual((fresh / ".credentials.json").read_bytes(), fresh_before)
+
+    def test_unrenewable_or_missing_login_never_starts_work(self) -> None:
+        cases = {
+            "no_refresh_token": {"accessToken": "sk-ant-oat01-old", "expiresAt": self.now_ms - 60_000},
+            "refresh_expired": {
+                "accessToken": "sk-ant-oat01-old",
+                "refreshToken": "old-refresh",
+                "expiresAt": self.now_ms - 60_000,
+                "refreshTokenExpiresAt": self.now_ms - 60_000,
+            },
+            "logged_out": {},
+        }
+        for name, oauth in cases.items():
+            with self.subTest(case=name):
+                config_dir = self._slot(f"claude-{name}", **oauth)
+                before = (config_dir / ".credentials.json").read_bytes() if oauth else None
+                capability, result, spawn = self._deliver(self._config({"claude": config_dir}), "claude")
+
+                self.assertFalse(capability.can_auto_deliver)
+                self.assertFalse(result.ok)
+                self.assertFalse(result.auto_delivered)
+                self.assertIn("not authenticated", result.error or "")
+                spawn.assert_not_called()
+                self.assertEqual(self._work_runs(config_dir), 0)
+                if before is not None:
+                    self.assertEqual((config_dir / ".credentials.json").read_bytes(), before)
+                self._assert_no_secret(result)
+
+    def test_hung_auth_status_is_not_ready_and_starts_no_work(self) -> None:
+        config_dir = self._slot(
+            "claude", mode="hang", accessToken="sk-ant-oat01-fresh", expiresAt=self.now_ms + 3_600_000
+        )
+        with mock.patch.object(common, "CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS", 0.5):
+            capability, result, spawn = self._deliver(self._config({"claude": config_dir}), "claude")
+        self.assertFalse(capability.can_auto_deliver)
+        self.assertFalse(result.ok)
+        spawn.assert_not_called()
+        self.assertEqual(self._work_runs(config_dir), 0)
+
+    def test_inbox_only_delivery_is_not_reported_as_started_work(self) -> None:
+        config_dir = self._slot("claude", accessToken="sk-ant-oat01-old", expiresAt=self.now_ms - 60_000)
+        workspace = self.root / "worktree"
+        workspace.mkdir()
+        config = self._config({"claude": config_dir}, inbox_fallback=True)
+        adapter = ClaudeCLIAdapter(config=config, provider_capabilities={})
+        request = DeliveryRequest(
+            agent_id="claude",
+            provider="claude",
+            delivery_mode="claude_cli",
+            message="do the task",
+            metadata={"workspace_path": str(workspace)},
+        )
+        with mock.patch("adapters.base.spawn_background_process", side_effect=self._fake_spawn) as spawn:
+            capability = adapter.capability("claude")
+            result = adapter.deliver(request)
+
+        self.assertFalse(capability.can_auto_deliver)
+        self.assertEqual(capability.delivery_mode, "file_inbox")
+        self.assertEqual(result.mode, "file_inbox")
+        self.assertFalse(result.auto_delivered)
+        self.assertTrue(result.manual_confirmation_required)
+        spawn.assert_not_called()
+        self.assertEqual(self._work_runs(config_dir), 0)
+
+    def test_revoked_login_or_quota_fails_the_single_run_into_existing_classification(self) -> None:
+        import worker_failure_policy
+
+        for mode, expected_kind in (("revoked", "auth"), ("quota", "quota_terminal")):
+            with self.subTest(mode=mode):
+                self.runs.clear()
+                config_dir = self._slot(
+                    f"claude-{mode}",
+                    mode=mode,
+                    accessToken="sk-ant-oat01-old",
+                    refreshToken="old-refresh",
+                    expiresAt=self.now_ms - 60_000,
+                )
+                config = self._config({"claude": config_dir})
+                capability, result, spawn = self._deliver(config, "claude")
+
+                # Offline the login still looks renewable, so exactly one run starts.
+                self.assertTrue(capability.can_auto_deliver)
+                self.assertTrue(result.ok)
+                spawn.assert_called_once()
+                self.assertEqual(self._work_runs(config_dir), 1)
+                run = self.runs[0]
+                self.assertNotEqual(run["returncode"], 0)
+                self.assertNotIn("work done", run["output"])
+                classified = worker_failure_policy.classify_worker_failure(
+                    config, {"provider": "claude", "agent_id": "claude"}, run["output"]
+                )
+                self.assertEqual(classified["kind"], expected_kind)
+                self.assertFalse(classified["transient"])
 
 
 if __name__ == "__main__":

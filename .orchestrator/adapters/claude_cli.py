@@ -27,9 +27,7 @@ class ClaudeCLIAdapter(FileInboxAdapter):
         cli = configured_provider_binary(
             self.config, provider_id=provider_id, section="runtime", default="claude"
         )
-        auth_ready = claude_auth_ready(
-            cli, env=claude_runtime_env(self.config, provider_id), refresh_if_needed=False
-        )
+        auth_ready = claude_auth_ready(cli, env=claude_runtime_env(self.config, provider_id))
         if cli and auth_ready:
             return DeliveryCapability(
                 adapter=self.name,
@@ -76,6 +74,8 @@ class ClaudeCLIAdapter(FileInboxAdapter):
             self.config, provider_id=provider_id, section="runtime", default="claude"
         )
         env = claude_runtime_env(self.config, provider_id)
+        # Same offline rule as capability(): no token refresh happens here. The
+        # CLI renews its own login during the one run launched below.
         auth_ready = claude_auth_ready(cli, env=env)
         if not cli or not auth_ready:
             if not inbox_fallback_enabled(self.config, default="claude", provider_id=provider_id):
@@ -159,6 +159,10 @@ class ClaudeCLIAdapter(FileInboxAdapter):
             notes="Claude CLI wake-up started in the background.",
             workspace_root=workspace_root,
             env_overrides=env,
+            # claude_auth_ready() may have removed a mirrored access token so
+            # the CLI renews its own login; the worker env starts from
+            # os.environ, which must not bring that token back.
+            remove_env=() if "CLAUDE_CODE_OAUTH_TOKEN" in env else ("CLAUDE_CODE_OAUTH_TOKEN",),
             metadata={
                 "shell_command": shell_quote(command),
             },

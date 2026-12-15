@@ -12,8 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from collections.abc import Mapping
 from copy import deepcopy
@@ -58,24 +56,6 @@ DEFAULT_PLANNING_SHARED_FILES = [
     ROOT / "docs" / "02-architecture" / "consensus" / "phase1" / "planning-session.json",
     ROOT / "docs" / "02-architecture" / "consensus" / "phase1" / "pantheon-backend-completion-checklist.md",
 ]
-CLAUDE_OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
-CLAUDE_OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-CLAUDE_OAUTH_SCOPES = (
-    "user:profile",
-    "user:inference",
-    "user:sessions:claude_code",
-    "user:mcp_servers",
-    "user:file_upload",
-)
-CLAUDE_OAUTH_REFRESH_HEADERS = {
-    "Content-Type": "application/json",
-    "Accept": "application/json",
-    "Origin": "https://claude.ai",
-    "Referer": "https://claude.ai/",
-    "User-Agent": "claude-code/2.1.117",
-}
-
-
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -676,53 +656,6 @@ def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) 
     return env
 
 
-def refresh_claude_oauth_tokens(env: dict[str, str] | None = None, *, timeout: float = 15.0) -> dict[str, Any] | None:
-    loaded = load_claude_oauth_tokens(env)
-    if not loaded:
-        return None
-    payload, oauth, credentials_path = loaded
-    refresh_token = str(oauth.get("refreshToken") or "").strip()
-    if not refresh_token:
-        return None
-    request_body = json.dumps(
-        {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": CLAUDE_OAUTH_CLIENT_ID,
-            "scope": " ".join(CLAUDE_OAUTH_SCOPES),
-        }
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        CLAUDE_OAUTH_TOKEN_URL,
-        data=request_body,
-        headers=CLAUDE_OAUTH_REFRESH_HEADERS,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            response_payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-        return None
-
-    updated = deepcopy(oauth)
-    updated["accessToken"] = response_payload.get("access_token") or updated.get("accessToken") or ""
-    updated["refreshToken"] = response_payload.get("refresh_token") or refresh_token
-    expires_in = response_payload.get("expires_in")
-    if expires_in is not None:
-        try:
-            updated["expiresAt"] = int(time.time() * 1000) + (int(expires_in) * 1000)
-        except (TypeError, ValueError):
-            pass
-    scopes = response_payload.get("scope")
-    if isinstance(scopes, str) and scopes.strip():
-        updated["scopes"] = scopes.split()
-    elif not updated.get("scopes"):
-        updated["scopes"] = list(CLAUDE_OAUTH_SCOPES)
-    payload["claudeAiOauth"] = updated
-    write_json(credentials_path, payload)
-    return updated
-
-
 CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
@@ -749,33 +682,53 @@ def claude_model_selection_args(runtime: dict[str, Any]) -> list[str]:
     return args
 
 
-def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None, refresh_if_needed: bool = True) -> bool:
+CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS = 30
+
+
+def _drop_mirrored_claude_env_token(env: dict[str, str] | None) -> None:
+    # Only a caller-owned env is edited; `env=None` reads os.environ, which
+    # belongs to the supervisor process and must not change under it.
+    if env is not None:
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+
+
+def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) -> bool:
+    """Whether this Claude slot's own CLI login can run a worker.
+
+    One offline, read-only rule shared by the dispatch probe and `deliver()`:
+    it never contacts the token endpoint and never rewrites credentials. The
+    official CLI owns its login lifecycle and renews a lapsed access token
+    itself on the next run, so an access token that expired while the slot sat
+    idle is ready as long as the stored refresh token is still usable. A
+    refresh the server rejects (revoked login) fails that single run, and the
+    worker-failure classifier hands it to the existing unavailable/reroute flow.
+
+    `CLAUDE_CODE_OAUTH_TOKEN` overrides the CLI's stored login and cannot be
+    renewed by it. When the env token is the stored access token, or the
+    stored login is still fresh, the variable is removed from the caller's env
+    so the CLI uses, and renews, the slot's own credentials; a distinct
+    long-lived token stays the login when the stored one has lapsed.
+    """
     if not binary:
         return False
+    loaded = load_claude_oauth_tokens(env)
+    oauth = loaded[1] if loaded else None
     env_token = claude_oauth_token_from_env(env)
     if env_token:
-        loaded = load_claude_oauth_tokens(env)
-        if not loaded:
-            return True
-        _, oauth, _ = loaded
-        stored_token = str(oauth.get("accessToken") or "").strip()
-        if stored_token and stored_token != env_token:
-            if not claude_oauth_token_expired(oauth):
-                if env is not None:
-                    env["CLAUDE_CODE_OAUTH_TOKEN"] = stored_token
-            return True
-        if stored_token and stored_token == env_token and not claude_oauth_token_expired(oauth):
-            return True
-        if not refresh_if_needed:
-            return False
-        refreshed = refresh_claude_oauth_tokens(env)
-        if refreshed and not claude_oauth_token_expired(refreshed, skew_seconds=0):
-            refreshed_token = str(refreshed.get("accessToken") or "").strip()
-            if refreshed_token.startswith("sk-ant-") and env is not None:
-                env["CLAUDE_CODE_OAUTH_TOKEN"] = refreshed_token
-            return True
+        stored_token = str((oauth or {}).get("accessToken") or "").strip()
+        if oauth is not None and stored_token == env_token:
+            _drop_mirrored_claude_env_token(env)
+            return not claude_oauth_token_expired(oauth) or claude_oauth_refreshable(oauth)
+        if oauth is not None and stored_token and not claude_oauth_token_expired(oauth):
+            _drop_mirrored_claude_env_token(env)
+        return True
+    try:
+        status = run_command(
+            [binary, "auth", "status"], env=env, timeout=CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        # A hung or vanished CLI is not a login this slot can run on.
         return False
-    status = run_command([binary, "auth", "status"], env=env)
     if status.returncode != 0 or not status.stdout:
         return False
     try:
@@ -784,18 +737,10 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None, 
         return False
     if not payload.get("loggedIn"):
         return False
-    loaded = load_claude_oauth_tokens(env)
-    if not loaded:
-        # `loggedIn` alone is not proof of credentials; the probe stays offline
-        # and reports not-ready, while delivery keeps letting the CLI decide.
-        return refresh_if_needed
-    _, oauth, _ = loaded
-    if not claude_oauth_token_expired(oauth):
-        return True
-    if not refresh_if_needed:
-        return claude_oauth_refreshable(oauth)
-    refreshed = refresh_claude_oauth_tokens(env)
-    return bool(refreshed and not claude_oauth_token_expired(refreshed, skew_seconds=0))
+    if oauth is None:
+        # `loggedIn` alone is not proof of credentials this slot can renew.
+        return False
+    return not claude_oauth_token_expired(oauth) or claude_oauth_refreshable(oauth)
 
 
 # Every provider wrapper in `.orchestrator/bin/` reports a missing target with
