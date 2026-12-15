@@ -16,6 +16,7 @@ pytest.importorskip(
     reason="ForecastOps train-to-runtime verification requires MLflow",
 )
 
+from models.model_ready.storage import PostgresModelReadySource
 from models.shared_ml import (
     InMemoryArtifactStore,
     MlflowProductionModelRuntime,
@@ -503,6 +504,82 @@ def test_prepare_model_rows_enforces_forecast_source_and_temporal_contracts() ->
             spec,
             _loaded_rows(raw_rows, as_of=as_of_time - timedelta(seconds=1)),
         )
+
+
+def test_forecast_horizon_rejects_duplicate_dates_and_ineligible_rows() -> None:
+    duplicate_rows = _forecast_daily_rows(days=28)
+    duplicate_rows.append(dict(duplicate_rows[0]))
+    with pytest.raises(ForecastHorizonContractError, match="duplicate dates"):
+        expand_forecast_horizon_rows(duplicate_rows)
+
+    ineligible_rows = _forecast_daily_rows(days=28)
+    ineligible_rows[10]["is_training_eligible"] = False
+    with pytest.raises(ForecastHorizonContractError, match="training eligible"):
+        expand_forecast_horizon_rows(ineligible_rows)
+
+
+def test_forecast_horizon_accepts_zero_net_revenue_and_rejects_non_finite_values() -> None:
+    zero_rows = _forecast_daily_rows(days=168)
+    for row in zero_rows:
+        row["daily_net_revenue"] = 0.0
+    expanded = expand_forecast_horizon_rows(zero_rows)
+    w24_row = next(row for row in expanded if row["horizon_weeks"] == 24)
+    assert w24_row["daily_net_revenue"] == 0.0
+
+    for bad_revenue in (None, True, "not-a-number", float("nan"), float("inf")):
+        bad_rows = _forecast_daily_rows(days=28)
+        bad_rows[0]["daily_net_revenue"] = bad_revenue
+        with pytest.raises(ForecastHorizonContractError, match="must be finite"):
+            expand_forecast_horizon_rows(bad_rows)
+
+
+def test_postgres_model_ready_source_load_rejects_wrong_view_name_version_and_ineligible_rows() -> None:
+    spec = MODEL_SPECS["forecastops"]
+    bounds = DataBounds(
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2026, 2, 1, tzinfo=UTC),
+        10,
+    )
+
+    class _StubClient:
+        def __init__(self, row_overrides: dict[str, object]) -> None:
+            self.row_overrides = row_overrides
+
+        def query_one(self, sql: str, params: tuple[object, ...] = ()) -> dict[str, object] | None:
+            if "to_regclass" in sql:
+                return {"relation": params[0]}
+            if "FROM model_ready.view_contracts" in sql:
+                return {
+                    "view_version": spec.expected_view_version,
+                    "contract_state": "ACTIVE",
+                    "training_enabled": True,
+                    "blocked_reason": None,
+                    "installer_sha256": "a" * 64,
+                }
+            return {
+                "eligible_count": 1,
+                "labeled_count": 1,
+                "temporal_min": "2026-01-01",
+                "temporal_max": "2026-01-01",
+            }
+
+        def query(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, object]]:
+            if "information_schema.columns" in sql:
+                return [{"column_name": name} for name in spec.required_columns]
+            row = dict(_forecast_daily_rows(days=1)[0])
+            row.update(self.row_overrides)
+            return [row]
+
+    with pytest.raises(ModelReadyDataError, match="does not match 'forecast_training_view'"):
+        PostgresModelReadySource(_StubClient({"view_name": "wrong_view"})).load(spec, bounds)
+
+    with pytest.raises(ModelReadyDataError, match=spec.expected_view_version):
+        PostgresModelReadySource(_StubClient({"view_version": "forecast-training-view-v1"})).load(
+            spec, bounds
+        )
+
+    with pytest.raises(ModelReadyDataError, match="not training eligible"):
+        PostgresModelReadySource(_StubClient({"is_training_eligible": False})).load(spec, bounds)
 
 
 class _UnexpectedRuntime:
