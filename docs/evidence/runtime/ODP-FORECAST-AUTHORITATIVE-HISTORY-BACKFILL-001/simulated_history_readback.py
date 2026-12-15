@@ -3278,7 +3278,7 @@ def _iso_or_none(value: datetime | None) -> str | None:
 
 
 def _snapshot_content_sha256_excluding_clocks(rows: Sequence[Mapping[str, Any]]) -> str:
-    """Digest snapshot rows without the availability clocks that a replay may move."""
+    """Digest snapshot rows without availability clocks, to tell data drift from clock drift."""
     digest = hashlib.sha256()
     for row in sorted(rows, key=lambda item: str(item["entity_id"])):
         content = {
@@ -3644,6 +3644,12 @@ def evaluate_rerun_idempotency(
         ),
         "canonical_counts": first_state.get("canonical") == second_state.get("canonical")
         and bool(second_state.get("canonical", {}).get("every_order_landed_once")),
+        # An exact replay is not a new observation: the canonical store must keep
+        # the first availability of unchanged rows.
+        "canonical_availability_clocks": (
+            first_state.get("canonical_clocks") is not None
+            and first_state.get("canonical_clocks") == second_state.get("canonical_clocks")
+        ),
         "forecast_store_days_utc": (
             first_state.get("forecast_store_days_utc") == second_state.get("forecast_store_days_utc")
         ),
@@ -3705,8 +3711,8 @@ def evaluate_rerun_idempotency(
             second_snapshot.get("dataset_snapshot_id"),
         ],
         "lineage_record_count": second_snapshot.get("lineage_record_count"),
-        # Evidence only (never relaxes a check): which availability clocks the
-        # replay moved.  dataset_snapshot_id hashes feature_snapshot_time.
+        # Raw values behind the clock checks; dataset_snapshot_id hashes
+        # feature_snapshot_time, so any drift here changes the snapshot identity.
         "clock_drift": {
             "canonical": [first_state.get("canonical_clocks"), second_state.get("canonical_clocks")],
             "feature_snapshot_time": [

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
+import pytest
+
 from apps.data_platform.contracts import SourceKind
+from apps.data_platform.mapping import SourceContractError
 from apps.data_platform.serialization import aggregate_checksum
 from apps.data_platform.store import PsycopgCanonicalStore, _PostgresLookup
 
@@ -128,14 +132,18 @@ class _LookupConnection:
 
 
 class _AuthorityConnection:
-    def __init__(self, *, accepted: bool) -> None:
+    def __init__(self, *, accepted: bool, replayed: bool = False) -> None:
         self.accepted = accepted
+        self.replayed = replayed
         self.statements: list[str] = []
+        self.params: list[tuple[object, ...]] = []
 
-    def execute(self, sql: str, _params: tuple[object, ...]) -> _Result:
+    def execute(self, sql: str, params: tuple[object, ...]) -> _Result:
+        assert sql.count("%s") == len(params)
         self.statements.append(sql)
+        self.params.append(params)
         if "RETURNING source_kind, authority_rank" in sql:
-            return _Result(one=("orders", 1) if self.accepted else None)
+            return _Result(one=("orders", 1, self.replayed) if self.accepted else None)
         if "SELECT source_kind, authority_rank" in sql:
             return _Result(one=("orders", 1))
         return _Result()
@@ -350,13 +358,9 @@ def test_place_lookup_is_cached_within_a_projection_batch() -> None:
     assert connection.execute_count == 1
 
 
-def test_transaction_authority_check_and_upsert_share_one_round_trip(
-    envelope_factory,
-) -> None:
-    store = _store()
-    connection = _AuthorityConnection(accepted=True)
-    envelope = _envelope(envelope_factory, SourceKind.ORDERS)
-    projection = SimpleNamespace(
+def _transaction_projection(envelope) -> SimpleNamespace:
+    return SimpleNamespace(
+        tenant_id=UUID("00000000-0000-4000-8000-000000000001"),
         transaction_id=UUID("00000000-0000-4000-8000-000000000020"),
         source_id="order-1",
         store_id=UUID("00000000-0000-4000-8000-000000000011"),
@@ -372,10 +376,64 @@ def test_transaction_authority_check_and_upsert_share_one_round_trip(
         ingested_at=envelope.observed_at,
     )
 
-    store._upsert_transaction(connection, envelope, projection)
+
+def test_transaction_authority_check_and_upsert_share_one_round_trip(
+    envelope_factory,
+) -> None:
+    store = _store()
+    connection = _AuthorityConnection(accepted=True)
+    envelope = _envelope(envelope_factory, SourceKind.ORDERS)
+
+    store._upsert_transaction(connection, envelope, _transaction_projection(envelope))
 
     assert len(connection.statements) == 2
     assert "WITH ensured_transaction AS" in connection.statements[0]
     assert "ON CONFLICT (transaction_id) DO NOTHING" in connection.statements[0]
     assert "RETURNING source_kind, authority_rank" in connection.statements[0]
     assert "INSERT INTO core.transactions" in connection.statements[1]
+
+
+@pytest.mark.parametrize("replayed", [False, True])
+def test_transaction_replay_verdict_requires_exact_identity_and_gates_the_update(
+    envelope_factory, replayed: bool
+) -> None:
+    store = _store()
+    connection = _AuthorityConnection(accepted=True, replayed=replayed)
+    envelope = _envelope(envelope_factory, SourceKind.ORDERS)
+    projection = _transaction_projection(envelope)
+
+    store._upsert_transaction(connection, envelope, projection)
+
+    authority_sql, upsert_sql = connection.statements
+    verdict = authority_sql.split("replayed_authority AS (")[1].split("INSERT INTO")[0]
+    for predicate in (
+        "prior.transaction_id = %s",
+        "prior.source_kind = %s",
+        "prior.source_snapshot_id = %s",
+        "lineage.source_id = %s",
+        "lineage.content_sha256 = %s",
+        "lineage.tenant_id = %s",
+    ):
+        assert predicate in verdict
+    assert envelope.content_sha256 in connection.params[0]
+    assert projection.tenant_id in connection.params[0]
+    assert "WHERE NOT %s" in upsert_sql
+    assert connection.params[1][-1] is replayed
+    # Clocks never decide whether the content changed; every other column does.
+    assignments = upsert_sql.split("DO UPDATE SET")[1].split("WHERE NOT")[0]
+    comparison = upsert_sql.split("IS DISTINCT FROM")[1]
+    updated = {line.split("=")[0].strip() for line in assignments.splitlines() if "=" in line}
+    compared = set(re.findall(r"EXCLUDED\.(\w+)", comparison))
+    assert compared == updated - {"observation_time", "ingested_at"}
+
+
+def test_superseded_transaction_source_never_reaches_the_canonical_row(envelope_factory) -> None:
+    store = _store()
+    connection = _AuthorityConnection(accepted=False)
+    envelope = _envelope(envelope_factory, SourceKind.TRADE)
+
+    with pytest.raises(SourceContractError, match="superseded by authoritative orders"):
+        store._upsert_transaction(connection, envelope, _transaction_projection(envelope))
+
+    assert len(connection.statements) == 2
+    assert "SELECT source_kind, authority_rank" in connection.statements[1]

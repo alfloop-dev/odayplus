@@ -1099,6 +1099,7 @@ def _cli_pass(*, resume: bool, processed: int = 5, checksum: str = "c1") -> dict
 def _readback_state(snapshot_id: str = "ds_same", lineage_records: int = 1) -> dict[str, Any]:
     return {
         "canonical": {"transactions": 10, "order_lineage_rows": 10, "every_order_landed_once": True},
+        "canonical_clocks": {"max_observation_time": "2026-03-03T00:00:00+00:00"},
         "forecast_store_days_utc": {"rows": 4},
         "forecast_training_view": {"rows": 4, "eligible_rows": 3},
         "observation_status_audit": {"totals_by_status": {"positive_revenue": 4}},
@@ -1166,6 +1167,9 @@ def test_rerun_idempotency_requires_a_nonempty_full_replay_of_the_same_batch() -
     not_reloaded = _readback_state()
     not_reloaded["dataset_snapshot"]["reloaded_matches_original"] = False
     assert failed(second_state=not_reloaded) == ["snapshot_reloads_match"]
+    moved_clocks = _readback_state()
+    moved_clocks["canonical_clocks"] = {"max_observation_time": "2026-03-04T00:00:00+00:00"}
+    assert failed(second_state=moved_clocks) == ["canonical_availability_clocks"]
     drifted_segments = _readback_state()
     drifted_segments["segment_quality_report"] = {"by_horizon": {"4": {"row_count": 2}}}
     assert failed(second_state=drifted_segments) == ["segment_quality_report"]
@@ -1203,14 +1207,165 @@ def test_readback_main_exits_nonzero_when_rerun_is_not_idempotent(monkeypatch, t
     assert readback.main(argv) == 0
 
 
+def _order(source_id: str, *, amount: int = 100, **extra: Any) -> dict[str, Any]:
+    return {
+        "_id": source_id,
+        "orderId": source_id,
+        "merchant": "replay-merchant",
+        "place": "replay-place",
+        "state": "TRADE_SUCCESS",
+        "amount": amount,
+        "currency": "TWD",
+        "payment": {"payGateway": "linepay"},
+        "createdAt": "2026-03-01T02:00:00Z",
+        "updatedAt": "2026-03-01T02:05:00Z",
+        **extra,
+    }
+
+
 @pytest.mark.requires_live_env
-def test_readback_cli_full_replay_on_isolated_postgresql(intake_pg_server, tmp_path) -> None:
+def test_canonical_store_keeps_availability_only_for_exact_transaction_replays(
+    intake_blank_db,
+) -> None:
+    """Same tenant + same authority snapshot + same content keeps its clocks; updates advance them."""
+    from apps.data_platform.config import DataPlaneConfig
+    from apps.data_platform.contracts import SourceKind
+    from apps.data_platform.identifiers import transaction_id_for_source
+    from apps.data_platform.source import envelope_for_document
+    from apps.data_platform.store import PsycopgCanonicalStore
+
+    migrations = Path(__file__).resolve().parents[2] / "infra/db/migrations"
+    with intake_blank_db.connect() as connection:
+        for name in (
+            "000001_baseline_canonical_schema.sql",
+            "000002_data_domain_canonical_entities.sql",
+        ):
+            connection.execute((migrations / name).read_text(encoding="utf-8"))
+        connection.commit()
+    store = PsycopgCanonicalStore(
+        DataPlaneConfig(
+            mongo_uri="mongodb+srv://simulated@approved.example/fongniao_prod",
+            postgres_dsn="postgresql://simulated@sql.example/oday",
+        ),
+        connection_factory=intake_blank_db.connect,
+    )
+    store.install()
+    base = datetime(2026, 3, 2, tzinfo=UTC)
+
+    def land(kind: SourceKind, document: dict[str, Any], hour: int) -> Any:
+        run_id = str(uuid5(UUID(int=7), f"{kind.value}:{document['_id']}:{hour}"))
+        observed = base + timedelta(hours=hour)
+        store.begin_run(run_id, kind, "2026-03-01", None, observed)
+        envelope = envelope_for_document(kind, document, run_id=run_id, observed_at=observed)
+        return store.apply_batch(kind, [envelope], partition_key="2026-03-01")
+
+    def execute(statement: str, *params: Any) -> None:
+        with intake_blank_db.connect() as connection:
+            connection.execute(statement, params)
+            connection.commit()
+
+    def read(source_id: str) -> dict[str, Any]:
+        with intake_blank_db.connect() as connection:
+            row = connection.execute(
+                "SELECT txn.observation_time, txn.ingested_at, txn.net_amount, "
+                "txn.transaction_status, auth.source_kind, "
+                "(SELECT count(*) FROM data_plane.canonical_lineage AS lineage "
+                " WHERE lineage.canonical_id = txn.transaction_id) "
+                "FROM core.transactions AS txn "
+                "JOIN data_plane.transaction_authority AS auth USING (transaction_id) "
+                "WHERE txn.transaction_id = %s",
+                (transaction_id_for_source(source_id),),
+            ).fetchone()
+        assert row is not None
+        return dict(
+            zip(("observed", "ingested", "net", "status", "authority", "lineage"), row, strict=True)
+        )
+
+    def assert_available_at(source_id: str, hour: int) -> dict[str, Any]:
+        state = read(source_id)
+        assert state["observed"] == state["ingested"] == base + timedelta(hours=hour)
+        return state
+
+    assert land(
+        SourceKind.MERCHANT,
+        {"_id": "replay-merchant", "companyName": "Replay", "country": "TW", "currency": "TWD",
+         "operation": "active", "createdAt": "2026-01-01T00:00:00Z"},
+        0,
+    ).valid_loaded == 1
+    assert land(
+        SourceKind.PLACE,
+        {"_id": "replay-place", "merchant": "replay-merchant", "title": "Replay store",
+         "operation": "active", "type": "laundry", "address": "台北市信義區信義路五段7號",
+         "createdAt": "2026-01-01T00:00:00Z"},
+        0,
+    ).valid_loaded == 1
+
+    # Exact replay, twice: nothing about the stored transaction moves.
+    assert land(SourceKind.ORDERS, _order("order-1"), 1).valid_loaded == 1
+    first = assert_available_at("order-1", 1)
+    for hour in (2, 3):
+        assert land(SourceKind.ORDERS, _order("order-1"), hour).valid_loaded == 1
+        assert read("order-1") == first
+    assert first["lineage"] == 1
+
+    # Changed content is an update, and so is a later return to the old content.
+    land(SourceKind.ORDERS, _order("order-1", amount=120), 4)
+    assert assert_available_at("order-1", 4)["net"] == 120
+    land(SourceKind.ORDERS, _order("order-1"), 5)
+    assert assert_available_at("order-1", 5)["net"] == 100
+
+    # New source evidence is an update even when every projected value is equal.
+    land(SourceKind.ORDERS, _order("order-2"), 1)
+    land(SourceKind.ORDERS, _order("order-2", transactionId="gateway-2"), 6)
+    assert assert_available_at("order-2", 6)["lineage"] == 2
+
+    # A stored row that no longer matches the projection is corrected, not skipped.
+    land(SourceKind.ORDERS, _order("order-3"), 1)
+    execute(
+        "UPDATE core.transactions SET transaction_status = 'voided' WHERE transaction_id = %s",
+        transaction_id_for_source("order-3"),
+    )
+    land(SourceKind.ORDERS, _order("order-3"), 7)
+    assert assert_available_at("order-3", 7)["status"] == "succeeded"
+
+    # Promotion to a higher authority is an update; the superseded source is refused.
+    lower = {**_order("order-4"), "status": "succeeded", "amountPaid": 100, "payGateway": "linepay"}
+    assert land(SourceKind.TRANSACTION, lower, 1).valid_loaded == 1
+    assert assert_available_at("order-4", 1)["authority"] == "transaction"
+    land(SourceKind.ORDERS, _order("order-4"), 8)
+    assert assert_available_at("order-4", 8)["authority"] == "orders"
+    refused = land(SourceKind.TRANSACTION, lower, 9)
+    assert (refused.valid_loaded, refused.quarantined_count) == (0, 1)
+    assert assert_available_at("order-4", 8)["authority"] == "orders"
+
+    # Lineage recorded for another tenant is never accepted as a replay.
+    land(SourceKind.ORDERS, _order("order-5"), 1)
+    before = read("order-5")
+    other_tenant = _uuid("tenant:replay-other")
+    execute(
+        "INSERT INTO core.tenants (tenant_id, tenant_name) VALUES (%s, 'Replay other')",
+        other_tenant,
+    )
+    execute(
+        "UPDATE data_plane.canonical_lineage SET tenant_id = %s WHERE canonical_id = %s",
+        other_tenant,
+        transaction_id_for_source("order-5"),
+    )
+    with pytest.raises(ValueError, match="conflicts with its recorded canonical lineage"):
+        land(SourceKind.ORDERS, _order("order-5"), 10)
+    assert read("order-5") == before
+
+
+@pytest.mark.requires_live_env
+def test_readback_cli_full_replay_on_isolated_postgresql(
+    intake_pg_server, tmp_path, monkeypatch
+) -> None:
     """Drive the real readback CLI: backfill.main -> views -> load -> snapshot, twice.
 
-    The second pass is a full ``--no-resume`` replay. It reproduces the same batch
-    and every data count, but the canonical store refreshes observation_time and
-    ingested_at, which moves feature_snapshot_time and therefore dataset_snapshot_id.
-    The CLI must report that as non-idempotent and exit non-zero.
+    The second pass is a full ``--no-resume`` replay of the same batch. It must
+    re-project every record and still reproduce the same dataset_snapshot_id with
+    one lineage record. If the source content really changed in between, the same
+    command must report a non-idempotent rerun and exit non-zero.
     """
     import psycopg
 
@@ -1237,7 +1392,7 @@ def test_readback_cli_full_replay_on_isolated_postgresql(intake_pg_server, tmp_p
     rerun_out = tmp_path / "rerun.json"
     assert readback.main(
         [*common, "--verify-rerun", "--scratch", str(tmp_path / "s2"), "--out", str(rerun_out)]
-    ) == 1
+    ) == 0
     rerun_receipt = json.loads(rerun_out.read_text())
     first, second = (rerun_receipt["backfill_passes"][key] for key in ("first", "second"))
     assert "--no-resume" not in first["cli"][0]["argv"]
@@ -1248,13 +1403,47 @@ def test_readback_cli_full_replay_on_isolated_postgresql(intake_pg_server, tmp_p
         p["partition_key"] for p in first["partitions"]
     ]
     rerun = rerun_receipt["rerun_idempotency"]
-    assert rerun["failed_checks"] == ["dataset_snapshot_id", "single_lineage_record"]
-    assert all(
-        passed for name, passed in rerun["checks"].items() if name not in rerun["failed_checks"]
-    )
-    assert rerun["checks"]["dataset_snapshot_content_excluding_clocks"] is True
+    assert rerun["idempotent"] is True and rerun["failed_checks"] == []
+    assert all(rerun["checks"].values())
+    assert rerun["dataset_snapshot_ids"][0] == rerun["dataset_snapshot_ids"][1]
+    assert rerun["lineage_record_count"] == 1
     first_clocks, second_clocks = rerun["clock_drift"]["canonical"]
-    assert second_clocks["min_observation_time"] > first_clocks["max_observation_time"]
-    assert rerun_receipt["exit_failures"] == [
-        "RERUN_NOT_IDEMPOTENT:dataset_snapshot_id,single_lineage_record"
-    ]
+    assert first_clocks == second_clocks
+    assert rerun_receipt["exit_failures"] == []
+
+    # Counterexample: one order is corrected at the source between the passes.
+    databases: list[Any] = []
+
+    class _CapturedDatabase(readback._Database):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            databases.append(self)
+
+    real_backfill = readback.backfill.main
+    corrected: list[str] = []
+
+    def _correct_source_before_replay(argv: list[str]) -> int:
+        if "--no-resume" in argv and not corrected:
+            order = next(
+                doc for doc in databases[0]["orders"].documents if doc["state"] == "TRADE_SUCCESS"
+            )
+            order["amount"] += 1
+            corrected.append(str(order["_id"]))
+        return real_backfill(argv)
+
+    monkeypatch.setattr(readback, "_Database", _CapturedDatabase)
+    monkeypatch.setattr(readback.backfill, "main", _correct_source_before_replay)
+    changed_out = tmp_path / "changed.json"
+    assert readback.main(
+        [*common, "--verify-rerun", "--scratch", str(tmp_path / "s3"), "--out", str(changed_out)]
+    ) == 1
+    assert len(corrected) == 1
+    changed = json.loads(changed_out.read_text())["rerun_idempotency"]
+    assert changed["idempotent"] is False
+    assert {
+        "same_source_batch_checksums",
+        "canonical_availability_clocks",
+        "dataset_snapshot_id",
+        "single_lineage_record",
+    } <= set(changed["failed_checks"])
+    assert changed["dataset_snapshot_ids"][0] != changed["dataset_snapshot_ids"][1]
