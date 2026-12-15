@@ -422,6 +422,47 @@ class AdLiftCampaignBudgetAuthority:
             raise CampaignUnavailable("CAMPAIGN_ACTUAL_ANALYSIS_PROVENANCE_REQUIRED")
         return configuration, ready
 
+    @contextmanager
+    def outcome_write_context(self, workflow: Any, intervention_id: str, *, tenant_id: str | None):
+        """Hold canonical source authority through outcome, label and audit writes.
+
+        Match native commands' campaign-before-native lock order. A report
+        verified before these locks is not authority for a later mutation.
+        """
+        from shared.audit.durable_delivery import DurableAuditDelivery
+        from shared.infrastructure.persistence.repositories import DurableLabelRegistry
+
+        engine = self._engine()
+        if (workflow.repository is not self.interventions
+                or workflow.audit_log is not self.campaigns.audit_log
+                or not workflow.label_hooks
+                or any(not isinstance(hook, DurableLabelRegistry)
+                    or hook._store.engine is not engine for hook in workflow.label_hooks)):
+            raise CampaignUnavailable("CAMPAIGN_OUTCOME_SAME_SQL_OWNER_REQUIRED")
+        with engine.transaction():
+            if getattr(engine, "dialect", "") != "postgresql" and not engine._conn.in_transaction:
+                engine.execute("BEGIN IMMEDIATE")
+            initial = self.interventions.get(intervention_id)
+            raw = initial.action_spec.get(BINDING) if initial is not None else None
+            if (not isinstance(raw, dict) or not isinstance(raw.get("tenant_id"), str)
+                    or not isinstance(raw.get("campaign_id"), str)):
+                raise CampaignUnavailable("CAMPAIGN_NATIVE_CASE_BINDING_REQUIRED")
+            tenant, campaign_id = raw["tenant_id"], raw["campaign_id"]
+            if tenant_id is not None and tenant_id != tenant:
+                raise CampaignForbidden("CAMPAIGN_NATIVE_CASE_TENANT_CHANGED")
+            self._lock(tenant, campaign_id)
+            current = self.interventions.get(intervention_id, for_update=True)
+            if current is None or current.action_spec.get(BINDING) != raw:
+                raise CampaignConflict("CAMPAIGN_NATIVE_CASE_CHANGED")
+            # The existing report_for_intervention boundary is now called by
+            # writeback after both locks, never from an earlier unlocked read.
+            sink = self.campaigns.audit_log._worm_sink
+            with self.campaigns.audit_log.transactional_worm_sink(
+                DurableAuditDelivery(engine, tenant, self.campaigns.job_queue, sink)
+                if sink is not None else None
+            ):
+                yield
+
     def report_for_intervention(self, intervention: Any, *, tenant_id: str | None = None,
                                report: IncrementalityReport | None = None):
         """Resolve only the canonical case's frozen analysis, including on replay."""

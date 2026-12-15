@@ -133,52 +133,44 @@ def run_observation_sweep(
             continue
 
         current = intervention
-        report = None
-        declared_version = ""
         if current.kind is InterventionKind.AD_CAMPAIGN and (
             current.outcome is None or "campaign_budget_binding" in current.action_spec
         ):
+            # Use the same canonical source-to-result transaction as direct
+            # writeback. An unlocked source check followed by separate native
+            # saves can race a configuration/analysis/native command.
+            from modules.adlift.application.incrementality import AdLiftService
+
             try:
                 authority = workflow.campaign_budget_authority
                 if authority is None:
                     raise InterventionError("canonical campaign authority required for auto-collection")
                 if adlift_repository is not None and adlift_repository is not authority.reports:
                     raise InterventionError("AdLift sweep requires the canonical report owner")
-                report, declared_version = authority.report_for_intervention(current, tenant_id=tenant_id)
-                if current.outcome is not None and (
-                    current.outcome.report_id != report.report_id
-                    or current.outcome.report_version != report.report_version
-                    or current.outcome.dataset_version != declared_version
-                ):
-                    raise InterventionError("version drift detected: collected AdLift outcome differs from readiness")
+                binding = current.action_spec.get("campaign_budget_binding", {})
+                result = AdLiftService(repository=authority.reports, intervention_workflow=workflow).writeback_to_intervention(
+                    current.intervention_id,
+                    campaign_id=binding.get("campaign_id", ""),
+                    actor=actor, now=now, tenant_id=tenant_id,
+                    extra_confounders=confounder_list,
+                    expected_policy_version=expected_policy_version,
+                    expected_dataset_version=expected_dataset_version,
+                    correlation_id=effective_cid,
+                )
+                if current.outcome is None and not result.replayed:
+                    collected.append(current.intervention_id)
+                if not result.observation_mature:
+                    matured.remove(current.intervention_id)
+                    pending.append(current.intervention_id)
+                elif not result.replayed:
+                    evaluated.append(current.intervention_id)
+                    (qualified if result.outcome_qualified else disqualified).append(current.intervention_id)
             except (InterventionError, CampaignConflict, CampaignForbidden, CampaignNotFound, CampaignUnavailable) as exc:
                 skipped.append(current.intervention_id)
                 skip_reasons[current.intervention_id] = str(exc)
-                continue
+            continue
         if current.outcome is None:
-            if report is not None:
-                try:
-                    current = workflow.collect_adlift_outcome(
-                        current.intervention_id,
-                        report=report,
-                        actor=actor,
-                        dataset_version=declared_version,
-                        extra_confounders=confounder_list,
-                        expected_policy_version=expected_policy_version,
-                        expected_dataset_version=expected_dataset_version,
-                        tenant_id=tenant_id,
-                        idempotency_key=(
-                            f"adlift:{report.campaign_id}:{report.report_id}"
-                            f":v{report.report_version}:{current.intervention_id}"
-                        ),
-                        correlation_id=effective_cid,
-                    )
-                    collected.append(current.intervention_id)
-                except InterventionError as exc:
-                    skipped.append(current.intervention_id)
-                    skip_reasons[current.intervention_id] = str(exc)
-                    continue
-            elif current.kind is InterventionKind.PRICE_CHANGE and priceops_repository is not None:
+            if current.kind is InterventionKind.PRICE_CHANGE and priceops_repository is not None:
                 plan_id = _resolve_priceops_plan_id(current)
                 evaluation = (
                     priceops_repository.get_evaluation(plan_id)

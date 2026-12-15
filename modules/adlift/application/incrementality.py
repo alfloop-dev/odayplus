@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -133,8 +134,54 @@ class AdLiftService:
         idempotency_key: str | None = None,
         correlation_id: str = "",
     ) -> AdLiftWritebackOutcome:
-        """Write back a persisted AdLift report into InterventionWorkflow."""
+        """Atomically consume a canonical report and persist its native result."""
         active_workflow = workflow or self.intervention_workflow
+        if active_workflow is None:
+            raise ValueError("intervention_workflow is required for AdLift writeback")
+        authority = active_workflow.campaign_budget_authority
+        transaction = (
+            authority.outcome_write_context(active_workflow, intervention_id, tenant_id=tenant_id)
+            if authority is not None else nullcontext()
+        )
+        try:
+            with transaction:
+                return self._writeback_report(
+                    intervention_id, campaign_id=campaign_id, actor=actor, workflow=active_workflow,
+                    report=report, now=now, evaluate=evaluate, replicated=replicated,
+                    tenant_id=tenant_id, dataset_version=dataset_version, action_version=action_version,
+                    extra_confounders=extra_confounders, expected_policy_version=expected_policy_version,
+                    expected_action_version=expected_action_version,
+                    expected_dataset_version=expected_dataset_version,
+                    expected_snapshot_ids=expected_snapshot_ids, idempotency_key=idempotency_key,
+                    correlation_id=correlation_id,
+                )
+        except (CampaignConflict, CampaignForbidden, CampaignNotFound, CampaignUnavailable) as exc:
+            raise InterventionError(str(exc)) from exc
+
+    def _writeback_report(
+        self,
+        intervention_id: str,
+        *,
+        campaign_id: str,
+        actor: str,
+        workflow: Any,
+        report: IncrementalityReport | None,
+        now: datetime | None,
+        evaluate: bool,
+        replicated: bool,
+        tenant_id: str | None,
+        dataset_version: str,
+        action_version: str | None,
+        extra_confounders: Iterable[Any],
+        expected_policy_version: str | None,
+        expected_action_version: str | None,
+        expected_dataset_version: str | None,
+        expected_snapshot_ids: Iterable[str] | None,
+        idempotency_key: str | None,
+        correlation_id: str,
+    ) -> AdLiftWritebackOutcome:
+        """The existing writeback rules, under the canonical source/write lock."""
+        active_workflow = workflow
         if active_workflow is None:
             raise ValueError("intervention_workflow is required for AdLift writeback")
 
