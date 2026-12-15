@@ -16,12 +16,11 @@ Architectural Invariants:
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from datetime import datetime
+from collections.abc import Callable, Mapping
 from typing import Any, NoReturn
 
 from modules.external_data.infrastructure.data_platform_client import (
+    WITHDRAWN_LISTING_STATUSES,
     DataPlatformClient,
     DataPlatformClientError,
     DataPlatformDocumentNotFoundError,
@@ -29,19 +28,15 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformTenantConflictError,
     DataPlatformTransport,
     DataPlatformValidationError,
-    _compare_ts,
-    _parse_iso_timestamp,
+    PropertyListingEvidence,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
     resolve_effective_listing_status,
     select_matching_catchment_profile,
-    select_matching_listing_observation,
     select_matching_market_cell_profile,
     select_matching_property_entity,
     select_matching_site_market_context,
     select_matching_status_history,
-    validate_property_entity_cutoffs,
-    validate_status_history_cutoffs,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -1186,7 +1181,6 @@ class MarketDataFacade:
         tenant_id: str | None = None,
         principal: Principal | None = None,
         waiver: TenantAccessWaiver | str | None = None,
-        max_as_of_cutoffs: Sequence[tuple[str, datetime]] | None = None,
     ) -> PropertyEntity:
         """Authorized read of a canonical real estate property entity."""
         effective_tenant_id = self._authorize_read(
@@ -1216,22 +1210,6 @@ class MarketDataFacade:
                     f"PropertyEntity not found for property_id={property_id}",
                     details={"property_id": property_id, "tenant_id": effective_tenant_id},
                 )
-            if max_as_of_cutoffs:
-                violations: list[str] = []
-                validate_property_entity_cutoffs(
-                    prop,
-                    cutoffs=max_as_of_cutoffs,
-                    violations=violations,
-                    source_doc=doc,
-                )
-                if violations:
-                    raise DataPlatformValidationError(
-                        "PropertyEntity exceeds observation time cutoff",
-                        details={
-                            "contract_id": "emgi.property-observation.v1",
-                            "integrity_violations": violations,
-                        },
-                    )
             if pending_audit is not None:
                 resolved_tenant, decision = pending_audit
                 self._record_audit(
@@ -1270,72 +1248,169 @@ class MarketDataFacade:
         waiver: TenantAccessWaiver | str | None = None,
     ) -> PropertyListingObservation:
         """Authorized read of a property listing observation."""
-        effective_tenant_id = self._authorize_read(
+        evidence = self._read_property_listing_evidence(
             "listing_observation",
-            listing_id,
+            listing_id=listing_id,
+            tenant_id=tenant_id,
+            principal=principal,
+            waiver=waiver,
+        )
+        assert evidence.listing_observation is not None
+        return evidence.listing_observation
+
+    def get_property_listing_evidence(
+        self,
+        *,
+        listing_id: str | None = None,
+        source_listing_id: str | None = None,
+        property_id: str | None = None,
+        tenant_id: str | None = None,
+        principal: Principal | None = None,
+        waiver: TenantAccessWaiver | str | None = None,
+    ) -> PropertyListingEvidence:
+        """Authorized read of one listing/property with its status across related documents."""
+        return self._read_property_listing_evidence(
+            "property_observation_document",
+            listing_id=listing_id,
+            source_listing_id=source_listing_id,
+            property_id=property_id,
+            tenant_id=tenant_id,
+            principal=principal,
+            waiver=waiver,
+        )
+
+    def _read_property_listing_evidence(
+        self,
+        resource_type: str,
+        *,
+        listing_id: str | None = None,
+        source_listing_id: str | None = None,
+        property_id: str | None = None,
+        tenant_id: str | None = None,
+        principal: Principal | None = None,
+        waiver: TenantAccessWaiver | str | None = None,
+    ) -> PropertyListingEvidence:
+        """Resolve evidence, authorizing each contributing document before use.
+
+        An allow audit is recorded per contributing document, and only once the
+        evidence as a whole has been accepted.
+        """
+        resource_id = listing_id or source_listing_id or property_id
+        effective_tenant_id = self._authorize_read(
+            resource_type,
+            resource_id,
             tenant_id=tenant_id,
             principal=principal,
             waiver=waiver,
             record_allow_audit=False,
         )
-        try:
-            doc = self._client.get_property_observation_document(
-                listing_id=listing_id,
-                tenant_id=effective_tenant_id,
-            )
-            pending_audit = self._check_envelope_tenant(
-                "listing_observation",
-                listing_id,
-                doc,
-                requested_tenant_id=tenant_id,
-                principal=principal,
-                waiver=waiver,
-            )
-            obs = select_matching_listing_observation(
-                doc.listing_observations, listing_id=listing_id
-            )
-            if obs is not None:
-                status_hist = select_matching_status_history(
-                    doc.status_histories,
-                    listing_obs=obs,
-                    target_prop_id=obs.property_id,
-                )
-                effective_status = resolve_effective_listing_status(obs, status_hist)
-                if effective_status != obs.listing_status:
-                    obs = replace(obs, listing_status=effective_status)
-                if pending_audit is not None:
-                    resolved_tenant, decision = pending_audit
-                    self._record_audit(
-                        "listing_observation",
-                        listing_id,
-                        tenant_id=resolved_tenant,
-                        principal=principal,
-                        classification=DataClassification.CONFIDENTIAL,
-                        decision=decision,
-                    )
-                return obs
+        checked: list[
+            tuple[PropertyObservationDocument, tuple[str | None, Decision] | None]
+        ] = []
 
-            raise DataPlatformDocumentNotFoundError(
-                f"PropertyListingObservation not found for listing_id={listing_id}",
-                details={"listing_id": listing_id, "tenant_id": effective_tenant_id},
+        def check_document(doc: PropertyObservationDocument) -> None:
+            checked.append(
+                (
+                    doc,
+                    self._check_envelope_tenant(
+                        resource_type,
+                        resource_id,
+                        doc,
+                        requested_tenant_id=tenant_id,
+                        principal=principal,
+                        waiver=waiver,
+                    ),
+                )
+            )
+
+        try:
+            evidence = self._client.resolve_property_listing_evidence(
+                listing_id=listing_id,
+                source_listing_id=source_listing_id,
+                property_id=property_id,
+                tenant_id=effective_tenant_id,
+                document_check=check_document,
             )
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
-                f"Listing observation not found for listing_id={listing_id}: {err}",
+                f"Property listing evidence not found for {resource_id}: {err}",
                 details=err.details,
             ) from err
         except DataPlatformTenantConflictError as err:
             self._handle_tenant_conflict_error(
-                "listing_observation", listing_id, err, principal=principal
+                resource_type, resource_id, err, principal=principal
             )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
-                f"Invalid listing observation schema: {err}", details=err.details
+                f"Invalid property listing evidence: {err}", details=err.details
             ) from err
         except DataPlatformClientError as err:
             raise MarketDataFacadeError(
                 f"Data platform client error: {err}", details=err.details
             ) from err
+
+        for doc in evidence.documents:
+            pending_audit = next(pending for seen, pending in checked if seen == doc)
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    resource_type,
+                    resource_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
+        return evidence
+
+    def _reject_unseen_withdrawal(
+        self,
+        doc: PropertyObservationDocument,
+        *,
+        listing_id: str | None,
+        property_id: str | None,
+        tenant_id: str | None,
+        document_check: Callable[[PropertyObservationDocument], None],
+    ) -> None:
+        """Refuse a document whose matched listing is contradicted by a related document.
+
+        A whole document is returned verbatim, so a withdrawal published in
+        another document would otherwise be invisible to its reader.
+        """
+        for obs in doc.listing_observations:
+            if property_id is not None and obs.property_id != property_id:
+                continue
+            if listing_id is not None and listing_id not in (
+                obs.listing_obs_id,
+                obs.source_listing_id,
+            ):
+                continue
+            own_status = resolve_effective_listing_status(
+                obs,
+                select_matching_status_history(
+                    doc.status_histories, listing_obs=obs, target_prop_id=obs.property_id
+                ),
+            )
+            resolved = self._client.resolve_property_listing_evidence(
+                listing_id=obs.listing_obs_id,
+                source_listing_id=obs.source_listing_id,
+                property_id=obs.property_id,
+                tenant_id=tenant_id,
+                document_check=document_check,
+            ).listing_observation
+            if (
+                own_status not in WITHDRAWN_LISTING_STATUSES
+                and resolved is not None
+                and resolved.listing_status in WITHDRAWN_LISTING_STATUSES
+            ):
+                raise DataPlatformValidationError(
+                    "Listing observation is withdrawn by a related document",
+                    details={
+                        "contract_id": "emgi.property-observation.v1",
+                        "listing_obs_id": obs.listing_obs_id,
+                        "integrity_violations": ["listing_status:withdrawn_in_related_document"],
+                    },
+                )
 
     def get_property_observation_document(
         self,
@@ -1346,8 +1421,6 @@ class MarketDataFacade:
         tenant_id: str | None = None,
         principal: Principal | None = None,
         waiver: TenantAccessWaiver | str | None = None,
-        max_as_of_cutoffs: Sequence[tuple[str, datetime]] | None = None,
-        cutoff_listing_obs_id: str | None = None,
     ) -> PropertyObservationDocument:
         """Authorized read of a complete PropertyObservationDocument."""
         effective_tenant_id = self._authorize_read(
@@ -1373,55 +1446,21 @@ class MarketDataFacade:
                 principal=principal,
                 waiver=waiver,
             )
-            if max_as_of_cutoffs:
-                violations: list[str] = []
-                checked_doc_knowledge = False
-                if property_id is not None:
-                    prop = select_matching_property_entity(
-                        doc.properties, property_id=property_id
-                    )
-                    if prop is not None:
-                        validate_property_entity_cutoffs(
-                            prop,
-                            cutoffs=max_as_of_cutoffs,
-                            violations=violations,
-                            source_doc=doc,
-                        )
-                        checked_doc_knowledge = True
-                target_hist_listing_id = cutoff_listing_obs_id or listing_id
-                matched_histories = [
-                    hist
-                    for hist in doc.status_histories
-                    if (
-                        target_hist_listing_id is None
-                        or hist.listing_obs_id == target_hist_listing_id
-                    )
-                    and (property_id is None or hist.property_id == property_id)
-                ]
-                for hist in matched_histories:
-                    validate_status_history_cutoffs(
-                        hist,
-                        cutoffs=max_as_of_cutoffs,
-                        violations=violations,
-                    )
-                if (
-                    not checked_doc_knowledge
-                    and matched_histories
-                    and doc.knowledge_as_of is not None
-                ):
-                    doc_k_dt = _parse_iso_timestamp(doc.knowledge_as_of)
-                    if doc_k_dt is not None:
-                        for cutoff_label, cutoff_dt in max_as_of_cutoffs:
-                            if not _compare_ts(doc_k_dt, cutoff_dt):
-                                violations.append(f"knowledge_as_of:after_{cutoff_label}")
-                if violations:
-                    raise DataPlatformValidationError(
-                        "PropertyObservationDocument exceeds observation time cutoff",
-                        details={
-                            "contract_id": "emgi.property-observation.v1",
-                            "integrity_violations": violations,
-                        },
-                    )
+            if property_id is not None or listing_id is not None:
+                self._reject_unseen_withdrawal(
+                    doc,
+                    listing_id=listing_id,
+                    property_id=property_id,
+                    tenant_id=effective_tenant_id,
+                    document_check=lambda related: self._check_envelope_tenant(
+                        "property_observation_document",
+                        document_id or property_id or listing_id,
+                        related,
+                        requested_tenant_id=tenant_id,
+                        principal=principal,
+                        waiver=waiver,
+                    ),
+                )
             if pending_audit is not None:
                 resolved_tenant, decision = pending_audit
                 self._record_audit(

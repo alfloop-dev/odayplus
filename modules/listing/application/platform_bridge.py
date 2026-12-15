@@ -22,8 +22,8 @@ Architectural Invariants (ODP-LISTING-001):
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -37,13 +37,7 @@ from modules.external_data.application.market_data_facade import (
 )
 from modules.external_data.infrastructure.data_platform_client import (
     WITHDRAWN_LISTING_STATUSES,
-    DataPlatformValidationError,
-    extract_property_observation_cutoffs,
     resolve_effective_listing_status,
-    select_matching_listing_observation,
-    select_matching_property_entity,
-    select_matching_status_history,
-    validate_status_history_cutoffs,
 )
 from modules.listing.domain.identity_graph import (
     IdentityGraph,
@@ -134,56 +128,6 @@ class ObservationEnrichment:
         }
 
 
-def _select_matching_listing(
-    observations: Sequence[PropertyListingObservation],
-    *,
-    listing_id: str | None,
-    source_listing_id: str | None,
-    property_id: str | None,
-) -> PropertyListingObservation | None:
-    try:
-        return select_matching_listing_observation(
-            observations,
-            listing_id=listing_id,
-            source_listing_id=source_listing_id,
-            property_id=property_id,
-        )
-    except DataPlatformValidationError as err:
-        raise MarketDataValidationError(str(err), details=err.details) from err
-
-
-def _select_matching_property(
-    properties: Sequence[PropertyEntity],
-    *,
-    target_prop_id: str | None,
-    allow_singleton_fallback: bool = True,
-) -> PropertyEntity | None:
-    try:
-        return select_matching_property_entity(
-            properties,
-            property_id=target_prop_id,
-            allow_singleton_fallback=allow_singleton_fallback,
-        )
-    except DataPlatformValidationError as err:
-        raise MarketDataValidationError(str(err), details=err.details) from err
-
-
-def _select_matching_status_history(
-    histories: Sequence[ListingStatusHistory],
-    *,
-    listing_obs: PropertyListingObservation | None,
-    target_prop_id: str | None,
-) -> ListingStatusHistory | None:
-    try:
-        return select_matching_status_history(
-            histories,
-            listing_obs=listing_obs,
-            target_prop_id=target_prop_id,
-        )
-    except DataPlatformValidationError as err:
-        raise MarketDataValidationError(str(err), details=err.details) from err
-
-
 class AssistedListingPlatformBridge:
     """Bridge service connecting EMGI Property Observations to odayplus Listing Domain.
 
@@ -231,168 +175,30 @@ class AssistedListingPlatformBridge:
         if self._facade is None:
             return None
 
-        prop_entity: PropertyEntity | None = None
-        listing_obs: PropertyListingObservation | None = None
-        status_hist: ListingStatusHistory | None = None
-        obs_doc: PropertyObservationDocument | None = None
-
-        # 1. When querying by listing identity, look up by listing_id first so
-        #    cross-document ambiguity and withdrawn status_histories are always
-        #    surfaced even when property_id is also supplied across split docs.
-        has_listing_filter = listing_id is not None or source_listing_id is not None
-        target_listing_query = listing_id if listing_id is not None else source_listing_id
-        if target_listing_query is not None:
-            try:
-                obs_doc = self._facade.get_property_observation_document(
-                    listing_id=target_listing_query,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                )
-            except MarketDataNotFoundError:
-                pass
-            if obs_doc is None and property_id is not None:
-                try:
-                    obs_doc = self._facade.get_property_observation_document(
-                        property_id=property_id,
-                        listing_id=target_listing_query,
-                        tenant_id=tenant_id,
-                        principal=principal,
-                    )
-                except MarketDataNotFoundError:
-                    pass
-        else:
-            try:
-                obs_doc = self._facade.get_property_observation_document(
-                    property_id=property_id,
-                    listing_id=None,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                )
-            except MarketDataNotFoundError:
-                pass
-
-        if obs_doc is not None:
-            listing_obs = _select_matching_listing(
-                obs_doc.listing_observations,
+        # One resolution shared with the facade's direct reads: identity, status
+        # history and time limits are settled across every related document.
+        try:
+            evidence = self._facade.get_property_listing_evidence(
                 listing_id=listing_id,
                 source_listing_id=source_listing_id,
                 property_id=property_id,
+                tenant_id=tenant_id,
+                principal=principal,
             )
-            if has_listing_filter and listing_obs is None:
-                return None
-            doc_prop_id = (
-                property_id
-                if property_id is not None
-                else (listing_obs.property_id if listing_obs else None)
-            )
-            prop_entity = _select_matching_property(
-                obs_doc.properties,
-                target_prop_id=doc_prop_id,
-                allow_singleton_fallback=not has_listing_filter and property_id is None,
-            )
-            status_hist = _select_matching_status_history(
-                obs_doc.status_histories,
-                listing_obs=listing_obs,
-                target_prop_id=doc_prop_id,
-            )
-
-        # 2b. If document lookup did not return a document, try explicit listing lookup
-        if obs_doc is None and target_listing_query:
-            try:
-                candidate_obs = self._facade.get_listing_observation(
-                    target_listing_query,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                )
-                listing_obs = _select_matching_listing(
-                    [candidate_obs],
-                    listing_id=listing_id,
-                    source_listing_id=source_listing_id,
-                    property_id=property_id,
-                )
-                if listing_obs is None:
-                    return None
-            except MarketDataNotFoundError:
-                pass
-        if has_listing_filter and listing_obs is None:
+        except MarketDataNotFoundError:
             return None
 
-        # 3. If property entity not found from doc, fetch the full property document
-        #    so cutoffs and any status_histories on the property document are reconciled.
-        target_prop_id = (
-            property_id
-            if property_id is not None
-            else (listing_obs.property_id if listing_obs else None)
-        )
-        if prop_entity is None and target_prop_id:
-            obs_cutoffs = extract_property_observation_cutoffs(obs_doc, listing_obs=listing_obs)
-            try:
-                prop_doc = self._facade.get_property_observation_document(
-                    property_id=target_prop_id,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                    max_as_of_cutoffs=obs_cutoffs or None,
-                    cutoff_listing_obs_id=listing_obs.listing_obs_id
-                    if listing_obs is not None
-                    else None,
-                )
-                prop_entity = _select_matching_property(
-                    prop_doc.properties,
-                    target_prop_id=target_prop_id,
-                    allow_singleton_fallback=False,
-                )
-                prop_status_hist = _select_matching_status_history(
-                    prop_doc.status_histories,
-                    listing_obs=listing_obs,
-                    target_prop_id=target_prop_id,
-                )
-                if prop_status_hist is not None:
-                    if obs_cutoffs:
-                        hist_violations: list[str] = []
-                        validate_status_history_cutoffs(
-                            prop_status_hist,
-                            cutoffs=obs_cutoffs,
-                            violations=hist_violations,
-                        )
-                        if hist_violations:
-                            raise MarketDataValidationError(
-                                "ListingStatusHistory exceeds observation time cutoff",
-                                details={
-                                    "contract_id": "emgi.property-observation.v1",
-                                    "integrity_violations": hist_violations,
-                                },
-                            )
-                    if status_hist is None:
-                        status_hist = prop_status_hist
-                    elif status_hist != prop_status_hist:
-                        raise MarketDataValidationError(
-                            "ListingStatusHistory target match is ambiguous",
-                            details={
-                                "contract_id": "emgi.property-observation.v1",
-                                "integrity_violations": ["status_histories:ambiguous_target"],
-                            },
-                        )
-            except MarketDataNotFoundError:
-                pass
-
-        if prop_entity is None and listing_obs is None:
-            if target_listing_query is not None or property_id is not None or obs_doc is None:
-                return None
-
-        is_evidentiary = True
-        if listing_obs is not None:
-            effective_status = _resolve_effective_listing_status(listing_obs, status_hist)
-            if effective_status != listing_obs.listing_status:
-                listing_obs = replace(listing_obs, listing_status=effective_status)
-            is_evidentiary = effective_status not in _WITHDRAWN_LISTING_STATUSES
-
+        listing_obs = evidence.listing_observation
         return ObservationEnrichment(
-            property_entity=prop_entity,
+            property_entity=evidence.property_entity,
             listing_observation=listing_obs,
-            status_history=status_hist,
-            observation_document=obs_doc,
+            status_history=evidence.status_history,
+            observation_document=evidence.observation_document,
             source_url=canonical_url,
-            is_evidentiary=is_evidentiary,
+            is_evidentiary=(
+                listing_obs is None
+                or listing_obs.listing_status not in _WITHDRAWN_LISTING_STATUSES
+            ),
         )
 
     def reconcile_and_bind_identity(

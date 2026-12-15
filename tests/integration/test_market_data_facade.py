@@ -4349,7 +4349,8 @@ def test_listing_ambiguous_target_explicit_criteria_inner_identity_and_required_
         assert enrichment.listing_obs_id == "list-obs-001"
         assert enrichment.listing_observation.monthly_rent == 65000
 
-    # 2. Single observation with listing_id + mismatched source_listing_id must return None (1 read, not 2 allows).
+    # 2. Single observation with listing_id + mismatched source_listing_id must return None and
+    #    release nothing, so no allow is recorded.
     single_payload = copy.deepcopy(sample_property_observation_payload)
     single_payload["listing_observations"][0]["source_listing_id"] = "src-1"
     single_transport = InMemoryDataPlatformTransport()
@@ -4368,7 +4369,7 @@ def test_listing_ambiguous_target_explicit_criteria_inner_identity_and_required_
         )
         is None
     )
-    assert len([ev for ev in single_engine.audit_log.list_events() if ev.outcome == "allow"]) == 1
+    assert [ev.outcome for ev in single_engine.audit_log.list_events()] == []
 
     # 3. History transition inner identity mismatch (002 / prop-other) rejected across client/facade/bridge.
     bad_tr_payload = copy.deepcopy(sample_property_observation_payload)
@@ -4742,7 +4743,8 @@ def test_round7_cross_doc_listing_property_cutoffs_and_ambiguity(
         )
     assert "properties.updated_at:after_created_at" in future_exc.value.details["integrity_violations"]
     assert "properties.updated_at:after_knowledge_as_of" in future_exc.value.details["integrity_violations"]
-    assert [ev.outcome for ev in future_engine.audit_log.list_events()] == ["allow"]
+    # Evidence rejected as a whole leaves no allow, not even for Doc A.
+    assert [ev.outcome for ev in future_engine.audit_log.list_events()] == []
 
     # Negative 1b: Doc B with two distinct addresses for the same property_id must reject ambiguity.
     doc_b_ambig = copy.deepcopy(doc_b_ok)
@@ -4780,7 +4782,7 @@ def test_round7_cross_doc_listing_property_cutoffs_and_ambiguity(
             principal=site_reviewer_principal,
         )
     assert "properties:ambiguous_target" in b_ambig_exc.value.details["integrity_violations"]
-    assert [ev.outcome for ev in ambig_engine.audit_log.list_events()] == ["allow"]
+    assert [ev.outcome for ev in ambig_engine.audit_log.list_events()] == []
 
 
 def test_round7_market_cell_document_scope_mismatch_cannot_win_compare(
@@ -6284,7 +6286,7 @@ def test_round11_split_doc_future_status_history_cannot_override_cutoff_withdraw
         assert "status_histories.last_seen_at:after_knowledge_as_of" in violations
         assert "status_histories.transitions.transition_time:after_created_at" in violations
         assert "status_histories.transitions.transition_time:after_knowledge_as_of" in violations
-        assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"]
+        assert [ev.outcome for ev in engine.audit_log.list_events()] == []
 
     # Control 1: 8/14 withdrawn history placed on Doc B is rejected from active intake.
     doc_b_withdrawn = copy.deepcopy(sample_property_observation_payload)
@@ -6376,3 +6378,332 @@ def test_round11_split_doc_future_status_history_cannot_override_cutoff_withdraw
         )
         assert intake["listing_status"] == "active"
         assert intake["rent_amount"] == 65000.0
+
+
+# ===========================================================================
+# Round 12: one listing resolved across every related published document
+# ===========================================================================
+
+_PROP_OBS = "emgi.property-observation.v1"
+_IDENTITY_QUERIES = (
+    {"listing_id": "list-obs-001"},
+    {"property_id": "prop-tw-001"},
+    {"listing_id": "list-obs-001", "property_id": "prop-tw-001"},
+)
+
+
+def _round12_history(status: str, *, at: str = "2026-08-14T00:00:00Z") -> dict[str, Any]:
+    return {
+        "listing_obs_id": "list-obs-001",
+        "property_id": "prop-tw-001",
+        "current_status": status,
+        "days_on_market": 13.0,
+        "first_seen_at": "2026-08-01T00:00:00Z",
+        "last_seen_at": at,
+        "transitions": [
+            {
+                "listing_obs_id": "list-obs-001",
+                "property_id": "prop-tw-001",
+                "transition_id": "tr-r12-001",
+                "transition_time": at,
+                "from_status": "ACTIVE",
+                "to_status": status,
+            }
+        ],
+    }
+
+
+def _round12_doc(base: dict[str, Any], *sections: str, history: Any = None) -> dict[str, Any]:
+    """Copy ``base`` keeping only the named sections of evidence."""
+    doc = copy.deepcopy(base)
+    for section in ("properties", "listing_observations"):
+        if section not in sections:
+            doc[section] = []
+    doc["status_histories"] = [history] if history is not None else []
+    assert _raw_schema_errors(_PROP_OBS, doc) == []
+    return doc
+
+
+def _round12_stack(docs, *, transport=None, records=(), enforce_auth=True):
+    from modules.listing.application.platform_bridge import AssistedListingPlatformBridge
+
+    transport = transport or InMemoryDataPlatformTransport()
+    for idx, doc in enumerate(docs):
+        transport.store_document(_PROP_OBS, f"prop-r12-{idx}", doc)
+    for doc in records:
+        transport.store_record(_PROP_OBS, doc)
+    engine = AuthorizationEngine()
+    facade = MarketDataFacade(transport=transport, auth_engine=engine, enforce_auth=enforce_auth)
+    return facade, AssistedListingPlatformBridge(facade=facade), engine
+
+
+def _round12_intake(bridge, enrichment):
+    return bridge.create_evidentiary_intake_payload(
+        enrichment.listing_observation,
+        property_entity=enrichment.property_entity,
+        status_history=enrichment.status_history,
+        tenant_id="tenant-alpha",
+    )
+
+
+@pytest.mark.parametrize("withdrawn_status", ["REMOVED", "EXPIRED"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_round12_every_identity_query_rejects_the_same_split_ambiguity(
+    sample_property_observation_payload, site_reviewer_principal, withdrawn_status, reverse
+):
+    """A property_id-only query must not skip a document that omits ``properties``."""
+    doc_a = _round12_doc(
+        sample_property_observation_payload,
+        "listing_observations",
+        history=_round12_history(withdrawn_status),
+    )
+    doc_a["knowledge_as_of"] = doc_a["created_at"]
+    doc_b = _round12_doc(
+        sample_property_observation_payload, "properties", "listing_observations"
+    )
+    docs = [doc_b, doc_a] if reverse else [doc_a, doc_b]
+    facade, bridge, engine = _round12_stack(docs)
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    reads = [lambda: facade.get_listing_observation("list-obs-001", **scope)]
+    for query in _IDENTITY_QUERIES:
+        reads.append(lambda q=query: bridge.reconcile_observation_for_listing(**q, **scope))
+        reads.append(lambda q=query: facade.get_property_observation_document(**q, **scope))
+    for read in reads:
+        with pytest.raises(MarketDataValidationError) as exc:
+            read()
+        assert (
+            "listing_observations:ambiguous_target" in exc.value.details["integrity_violations"]
+        )
+    assert engine.audit_log.list_events() == []
+
+    # The same ambiguity holds when Doc A was published as a record.
+    _, record_bridge, _ = _round12_stack([doc_b], records=[doc_a])
+    with pytest.raises(MarketDataValidationError):
+        record_bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope)
+
+    # Doc B alone is a valid single document.
+    _, ok_bridge, ok_engine = _round12_stack([doc_b])
+    for query in _IDENTITY_QUERIES:
+        enrichment = ok_bridge.reconcile_observation_for_listing(**query, **scope)
+        assert enrichment.is_evidentiary is True
+        assert _round12_intake(ok_bridge, enrichment)["rent_amount"] == 65000.0
+    assert [ev.outcome for ev in ok_engine.audit_log.list_events()] == ["allow"] * 3
+
+
+@pytest.mark.parametrize("withdrawn_status", ["REMOVED", "EXPIRED"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("property_home", ["observation", "history", "own"])
+def test_round12_withdrawal_in_any_related_document_blocks_active_evidence(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+    withdrawn_status,
+    reverse,
+    property_home,
+):
+    """Where the property is published must not decide whether a withdrawal is seen."""
+    base = sample_property_observation_payload
+
+    def split(history):
+        docs = [
+            _round12_doc(
+                base,
+                "listing_observations",
+                *(["properties"] if property_home == "observation" else []),
+            ),
+            _round12_doc(
+                base, *(["properties"] if property_home == "history" else []), history=history
+            ),
+        ]
+        if property_home == "own":
+            docs.append(_round12_doc(base, "properties"))
+        return list(reversed(docs)) if reverse else docs
+
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    facade, bridge, _ = _round12_stack(split(_round12_history(withdrawn_status)))
+
+    direct = facade.get_listing_observation("list-obs-001", **scope)
+    assert direct.listing_status.value == withdrawn_status
+    with pytest.raises(MarketDataValidationError) as direct_exc:
+        bridge.create_evidentiary_intake_payload(direct, tenant_id="tenant-alpha")
+    assert direct_exc.value.details["integrity_violations"] == [
+        "listing_status:withdrawn_or_inactive"
+    ]
+    assert (
+        facade.client.get_listing_observation(
+            "list-obs-001", tenant_id="tenant-alpha"
+        ).listing_status.value
+        == withdrawn_status
+    )
+    for query in _IDENTITY_QUERIES:
+        enrichment = bridge.reconcile_observation_for_listing(**query, **scope)
+        assert enrichment.is_evidentiary is False
+        assert enrichment.property_entity.property_id == "prop-tw-001"
+        assert enrichment.status_history.current_status.value == withdrawn_status
+        with pytest.raises(MarketDataValidationError):
+            _round12_intake(bridge, enrichment)
+    # The observation document itself would still read ACTIVE, so it is refused.
+    with pytest.raises(MarketDataValidationError) as doc_exc:
+        facade.get_property_observation_document(listing_id="list-obs-001", **scope)
+    assert doc_exc.value.details["integrity_violations"] == [
+        "listing_status:withdrawn_in_related_document"
+    ]
+
+    # Control: the same split with an ACTIVE history stays usable on every path.
+    active_docs = split(_round12_history("ACTIVE"))
+    facade, bridge, engine = _round12_stack(active_docs)
+    assert facade.get_listing_observation("list-obs-001", **scope).listing_status.value == "ACTIVE"
+    assert facade.get_property_observation_document(
+        listing_id="list-obs-001", **scope
+    ).listing_observations
+    # One allow per contributing document, plus one for the document read itself.
+    assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"] * (
+        len(active_docs) + 1
+    )
+    for query in _IDENTITY_QUERIES:
+        enrichment = bridge.reconcile_observation_for_listing(**query, **scope)
+        assert enrichment.is_evidentiary is True
+        payload = _round12_intake(bridge, enrichment)
+        assert (payload["listing_status"], payload["rent_amount"]) == ("active", 65000.0)
+        assert payload["address_raw"] == "No. 1, Sec. 5, Xinyi Rd."
+
+
+def test_round12_related_documents_keep_version_time_and_identity_checks(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    """Each related document is validated on its own and against the observation's cutoff."""
+    base = sample_property_observation_payload
+    doc_a = _round12_doc(base, "listing_observations", "properties")
+
+    future = _round12_doc(base, history=_round12_history("ACTIVE"))
+    future["created_at"] = "2026-08-15T00:00:00Z"
+    future["status_histories"] = [_round12_history("ACTIVE", at="2026-08-15T00:00:00Z")]
+    late_knowledge = _round12_doc(base, history=_round12_history("ACTIVE"))
+    late_knowledge["created_at"] = late_knowledge["knowledge_as_of"] = "2026-08-15T00:00:00Z"
+    other_property = _round12_doc(base, history=_round12_history("ACTIVE"))
+    other_property["status_histories"][0]["property_id"] = "prop-other"
+    other_property["status_histories"][0]["transitions"] = []
+    moved = _round12_doc(base, "properties", history=_round12_history("ACTIVE"))
+    moved["properties"][0]["normalized_address"] = "No. 2, Conflicting Rd."
+    for doc in (future, late_knowledge, other_property, moved):
+        assert _raw_schema_errors(_PROP_OBS, doc) == []
+    wrong_contract = _round12_doc(base, history=_round12_history("ACTIVE"))
+    wrong_contract["contract_id"] = "emgi.property-observation.v2"
+
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    for related, expected in (
+        (future, "status_histories.last_seen_at:after_created_at"),
+        (late_knowledge, "knowledge_as_of:after_created_at"),
+        (other_property, "status_histories.property_id:mismatch"),
+        (moved, "properties:ambiguous_target"),
+        (wrong_contract, None),
+    ):
+        facade, bridge, engine = _round12_stack([doc_a, related])
+        reads = [lambda f=facade: f.get_listing_observation("list-obs-001", **scope)]
+        reads += [
+            lambda b=bridge, q=query: b.reconcile_observation_for_listing(**q, **scope)
+            for query in _IDENTITY_QUERIES
+        ]
+        for read in reads:
+            with pytest.raises(MarketDataValidationError) as exc:
+                read()
+            if expected is not None:
+                assert expected in exc.value.details["integrity_violations"]
+            else:
+                assert exc.value.details["version_envelope_violations"]
+        assert engine.audit_log.list_events() == []
+
+
+def test_round12_related_documents_stay_inside_the_tenant(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    """Another tenant's history neither withdraws nor supports this tenant's listing."""
+    base = sample_property_observation_payload
+    doc_a = _round12_doc(base, "listing_observations", "properties")
+    foreign = _round12_doc(base, history=_round12_history("REMOVED"))
+    foreign["metadata"] = {"tenant_id": "tenant-beta"}
+    unowned = _round12_doc(base, history=_round12_history("REMOVED"))
+    unowned["metadata"] = {}
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    facade, bridge, _ = _round12_stack([doc_a, foreign])
+    assert facade.get_listing_observation("list-obs-001", **scope).listing_status.value == "ACTIVE"
+    for query in _IDENTITY_QUERIES:
+        assert bridge.reconcile_observation_for_listing(**query, **scope).status_history is None
+    # Unauthenticated local replay without a tenant must not mix the two either.
+    unscoped, _, _ = _round12_stack([doc_a, foreign], enforce_auth=False)
+    assert unscoped.get_listing_observation("list-obs-001").listing_status.value == "ACTIVE"
+
+    class FilterIgnoringTransport(InMemoryDataPlatformTransport):
+        def query_records(self, contract_id, *, filter_params=None):
+            return list(self._documents.get(contract_id, {}).values())
+
+    for related, transport, code in (
+        (foreign, FilterIgnoringTransport(), "cross_tenant_access_denied"),
+        (unowned, InMemoryDataPlatformTransport(), "missing_tenant"),
+    ):
+        facade, bridge, engine = _round12_stack([doc_a, related], transport=transport)
+        for read in (
+            lambda f=facade: f.get_listing_observation("list-obs-001", **scope),
+            lambda b=bridge: b.reconcile_observation_for_listing(
+                property_id="prop-tw-001", **scope
+            ),
+        ):
+            with pytest.raises(MarketDataAuthorizationError) as exc:
+                read()
+            assert exc.value.code == code
+        assert {ev.outcome for ev in engine.audit_log.list_events()} == {"deny"}
+
+
+def test_round12_property_query_attributes_only_a_unique_listing(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    """Two different listings at one property are not ambiguous, but neither is *the* listing."""
+    base = sample_property_observation_payload
+    doc_a = _round12_doc(base, "listing_observations", "properties")
+    doc_b = _round12_doc(base, "listing_observations")
+    doc_b["listing_observations"][0]["listing_obs_id"] = "list-obs-002"
+    doc_b["listing_observations"][0]["monthly_rent"] = 88000
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    _, bridge, _ = _round12_stack([doc_a, doc_b])
+    by_property = bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope)
+    assert by_property.property_entity.property_id == "prop-tw-001"
+    assert by_property.listing_observation is None
+    for listing_id, rent in (("list-obs-001", 65000), ("list-obs-002", 88000)):
+        enrichment = bridge.reconcile_observation_for_listing(
+            listing_id=listing_id, property_id="prop-tw-001", **scope
+        )
+        assert enrichment.listing_observation.monthly_rent == rent
+        assert enrichment.property_entity.property_id == "prop-tw-001"
+    assert (
+        bridge.reconcile_observation_for_listing(
+            listing_id="list-obs-001", property_id="prop-other", **scope
+        )
+        is None
+    )
+
+
+def test_round12_transport_without_related_listing_fails_closed(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    """If related documents cannot be enumerated, absence of a withdrawal is unproven."""
+
+    class SingleDocumentTransport(InMemoryDataPlatformTransport):
+        def query_records(self, contract_id, *, filter_params=None):
+            return []
+
+    facade, bridge, engine = _round12_stack(
+        [sample_property_observation_payload], transport=SingleDocumentTransport()
+    )
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    for read in (
+        lambda: facade.get_listing_observation("list-obs-001", **scope),
+        lambda: bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope),
+    ):
+        with pytest.raises(MarketDataValidationError) as exc:
+            read()
+        assert exc.value.details["integrity_violations"] == [
+            "document:related_documents_unavailable"
+        ]
+    assert engine.audit_log.list_events() == []
