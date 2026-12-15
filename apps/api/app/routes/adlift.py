@@ -73,6 +73,7 @@ else:
         require_durable_jobs: bool | None = None,
         runtime_mode: str | None = None,
         campaign_budget_authority: Any = None,
+        intervention_workflow: Any = None,
         campaign_repository: Any = None,
         store_repository: Any = None,
         brand_repository: Any = None,
@@ -238,7 +239,7 @@ else:
                         payload, created = campaign_budget_authority.bound_job(principal=trusted,
                             campaigns=body.campaigns, generated_at=body.generated_at,
                             idempotency_key=effective_key, correlation_id=request.state.correlation_id,
-                            receipts=candidate_receipts,
+                            receipts=candidate_receipts, intervention_workflow=intervention_workflow,
                             compute=lambda: compute_campaigns(body, request, trusted))
                         return finalized_payload(payload, created, request, effective_key, len(body.campaigns), trusted.tenant_id)
                 except CampaignForbidden as exc:

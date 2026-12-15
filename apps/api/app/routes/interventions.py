@@ -340,7 +340,8 @@ else:
             return principal
 
         @contextmanager
-        def command_sources(request: Request, queue: Any, scope: str, payload: Any, principal: Any, *, audit_delivery: bool = True):
+        def command_sources(request: Request, queue: Any, scope: str, payload: Any, principal: Any, *,
+                            audit_delivery: bool = True, idempotency_key: str | None = None):
             """Commands and locked context reads use the same source-first order.
 
             Read-only contexts keep their existing authorization audit path;
@@ -352,7 +353,13 @@ else:
                     stack.enter_context(budget_owner.native_command_context(principal=principal,
                         scope=scope, payload=payload, correlation_id=request.state.correlation_id,
                         native_repository=active_workflow.repository, actual_queue=queue))
-                if scope != "interventions:create":
+                # A reserved key never runs the command again: its original receipt
+                # is returned or refused. Only a fresh command or a context read
+                # touches the native case, so only those need its source fence.
+                reserved = bool(idempotency_key) and queue.get_by_idempotency_key(
+                    TenantScopedCommandReceiptStore(queue=queue, service="interventions")._scoped_idempotency_key(
+                        tenant_id(request), scope, idempotency_key)) is not None
+                if scope != "interventions:create" and not reserved:
                     intervention_id = scope.removeprefix("interventions:").rsplit(":", 1)[0]
                     try:
                         stack.enter_context(active_workflow.priceops_source_context(intervention_id,
@@ -365,7 +372,7 @@ else:
                 yield
 
         @contextmanager
-        def durable_transaction(request: Request, queue: Any, scope: str, payload: Any):
+        def durable_transaction(request: Request, queue: Any, scope: str, payload: Any, idempotency_key: str | None):
             from shared.audit.durable_delivery import DurableAuditDelivery
             from shared.infrastructure.persistence.audit_log import DurableAuditLog
             from shared.infrastructure.persistence.repositories import DurableInterventionRepository
@@ -387,7 +394,8 @@ else:
                 if getattr(audit, "_worm_sink", None) is not None:
                     delivery = DurableAuditDelivery(engine, verified_tenant, queue, audit._worm_sink)
                     stack.enter_context(audit.transactional_worm_sink(delivery))
-                stack.enter_context(command_sources(request, queue, scope, payload, principal))
+                stack.enter_context(command_sources(request, queue, scope, payload, principal,
+                    idempotency_key=idempotency_key))
                 # Resolve and authorize the locked canonical store before any
                 # command reservation or replay; its tenant must match this
                 # Principal, including when a WORM outbox is bound above.
@@ -410,12 +418,14 @@ else:
                 )
             return active_queue
 
-        def command_store(request: Request, scope: str, payload: Any) -> TenantScopedCommandReceiptStore:
+        def command_store(request: Request, scope: str, payload: Any,
+                          idempotency_key: str | None) -> TenantScopedCommandReceiptStore:
             active_queue = command_queue(request)
             store = TenantScopedCommandReceiptStore(
                 queue=active_queue,
                 service="interventions",
-                transaction_factory=(lambda: durable_transaction(request, active_queue, scope, payload)) if strict_scope else None,
+                transaction_factory=(lambda: durable_transaction(request, active_queue, scope, payload,
+                    idempotency_key)) if strict_scope else None,
             )
             if strict_scope and not store.is_durable:
                 raise _durable_store_required(
@@ -470,7 +480,7 @@ else:
                             raise HTTPException(409, detail="INTERVENTION_VERSION_INVALID") from exc
                     return operation()
 
-                outcome = command_store(request, scope, payload).run(
+                outcome = command_store(request, scope, payload, idempotency_key).run(
                     tenant_id=tenant_id(request),
                     idempotency_key=idempotency_key,
                     scope=scope,
@@ -631,7 +641,7 @@ else:
                     raise HTTPException(422, detail=str(exc)) from exc
 
             try:
-                outcome = command_store(request, scope, immutable_payload).run(
+                outcome = command_store(request, scope, immutable_payload, idempotency_key).run(
                     tenant_id=tenant_id(request), idempotency_key=idempotency_key, scope=scope,
                     payload=immutable_payload, correlation_id=cid,
                     operation=lambda _receipt_id: execute_fresh())
@@ -664,6 +674,9 @@ else:
                 scope = f"interventions:{intervention_id}:{command}"
                 # Context reads also lock native/store rows. Share the command
                 # source-first order instead of racing source -> store -> native.
+                # As for the command itself, refuse a foreign object before its
+                # campaign or pricing source is looked up for this principal.
+                command_target(request, scope, {})
                 principal = command_principal(request, scope, {})
                 with active_workflow.repository.command_atomic(), command_sources(
                         request, command_queue(request), scope, {}, principal, audit_delivery=False):

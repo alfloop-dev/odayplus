@@ -293,13 +293,17 @@ class AdLiftService:
                 f"cannot write back AdLift report to intervention in status {existing.status.value}"
             )
 
+        # The analysis receipt may already have collected this exact report. Keep
+        # its stored confounders; a later caller's additions belong to evaluation.
+        collected = existing.outcome
+        already_collected = collected is not None and collected.idempotency_key == effective_idem_key
         updated = active_workflow.collect_adlift_outcome(
             intervention_id,
             report=active_report,
             actor=actor,
             dataset_version=dataset_version,
             action_version=action_version,
-            extra_confounders=extra_confounders,
+            extra_confounders=collected.confounders if already_collected else extra_confounders,
             expected_policy_version=expected_policy_version,
             expected_action_version=expected_action_version,
             expected_dataset_version=expected_dataset_version,

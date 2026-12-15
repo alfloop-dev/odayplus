@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from importlib.metadata import version
 from typing import Any
@@ -196,8 +196,11 @@ class AdCampaign:
     channel: str = "paid_search"
     audience: str | None = None
     creative: str | None = None
-    # The ad intervention's own id; excluded when scanning for contamination.
+    # Caller-declared reference. It is descriptive only and excludes nothing.
     campaign_intervention_id: str | None = None
+    # (treatment store, native case) pairs resolved by the campaign authority.
+    # Never read from a request: a caller cannot declare its own exposure clean.
+    verified_own_exposures: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AdCampaign:
@@ -401,6 +404,14 @@ class IncrementalityReport:
     campaign_period_start: date | None = None
     campaign_period_end: date | None = None
 
+    @property
+    def observed_window(self) -> tuple[datetime, datetime] | None:
+        """UTC bounds of the inclusive daily campaign panel, end exclusive."""
+        if self.campaign_period_start is None or self.campaign_period_end is None:
+            return None
+        return (datetime.combine(self.campaign_period_start, time.min, tzinfo=UTC),
+                datetime.combine(self.campaign_period_end + timedelta(days=1), time.min, tzinfo=UTC))
+
     def with_version(self, *, report_version: int, report_id: str) -> IncrementalityReport:
         return IncrementalityReport(
             **{**self.__dict__, "report_version": report_version, "report_id": report_id}
@@ -572,6 +583,9 @@ def detect_contamination(
 ) -> list[ContaminationFinding]:
     """Flag stores carrying non-ad interventions inside the campaign window.
 
+    Only the verified native case on its own treatment store is the campaign
+    itself. The same identifier on a control store is still contamination.
+
     Overlapping interventions make the effect unidentifiable (ODP-ML-05 §8.3,
     §15.3) and cap the evidence level at L2.
     """
@@ -582,7 +596,9 @@ def detect_contamination(
             intervention_ids: set[str] = set()
             for metric in _in_period(by_store.get(store_id, []), campaign, period="campaign"):
                 for intervention_id in metric.active_intervention_ids:
-                    if intervention_id and intervention_id != campaign.campaign_intervention_id:
+                    own = (role == "treatment"
+                        and (store_id, intervention_id) in campaign.verified_own_exposures)
+                    if intervention_id and not own:
                         intervention_ids.add(intervention_id)
             if intervention_ids:
                 findings.append(

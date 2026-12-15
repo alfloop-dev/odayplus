@@ -109,7 +109,7 @@ def case(path, monkeypatch, *, seed=True, restricted=False):
             audit_log=bundle.audit_log, job_queue=bundle.job_queue, runtime_mode="poc",
             campaign_repository=bundle.adlift_campaign_repository,
             store_repository=bundle.store_repository, brand_repository=bundle.brand_repository,
-            boundary=boundary, campaign_budget_authority=authority))
+            boundary=boundary, campaign_budget_authority=authority, intervention_workflow=workflow))
         app.include_router(create_interventions_router(workflow=workflow,
             store_repository=bundle.store_repository, brand_repository=bundle.brand_repository,
             label_registry=bundle.intervention_label_registry, job_queue=bundle.job_queue,

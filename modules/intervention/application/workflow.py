@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime
 from functools import wraps
 from math import isfinite
 from typing import Any, Protocol
@@ -663,6 +663,7 @@ class InterventionWorkflow:
     ) -> Intervention:
         intervention = self._require(intervention_id)
         self._require_status(intervention, {InterventionStatus.ELIGIBLE}, "propose action")
+        self._guard_source_binding(intervention, action_spec)
         self._guard_no_bandit_activation(action_spec)
         merged = {**intervention.action_spec, **action_spec}
         self._guard_no_bandit_activation(merged)
@@ -1119,6 +1120,10 @@ class InterventionWorkflow:
         )
         resolved_confounders = _merge_confounders(confounders)
 
+        source_owner = self._outcome_source_owner(intervention)
+        if source_owner is not None and (not source_record_sha256 or source_module != source_owner):
+            raise InterventionError(f"source-bound outcome is collected only from its {source_owner} record")
+
         candidate_outcome = InterventionOutcome(
             collected_at=datetime.now(UTC),
             incremental_revenue=incremental_revenue,
@@ -1166,6 +1171,8 @@ class InterventionWorkflow:
             )
 
         self._require_status(intervention, {InterventionStatus.OBSERVING}, "collect outcome")
+        if source_owner is not None and intervention.outcome is not None:
+            raise InterventionError("source-bound outcome is already collected and cannot be replaced")
         updated = intervention.with_transition(
             to_status=InterventionStatus.OBSERVING,
             actor=actor,
@@ -1402,11 +1409,7 @@ class InterventionWorkflow:
             report_id=str(report.report_id),
             report_version=int(report.report_version),
             source_outcome_window=(
-                (datetime.combine(report.campaign_period_start, time.min, tzinfo=UTC),
-                 datetime.combine(report.campaign_period_end + timedelta(days=1), time.min, tzinfo=UTC))
-                if self.campaign_budget_authority is not None
-                    and report.campaign_period_start is not None and report.campaign_period_end is not None
-                else None
+                report.observed_window if self.campaign_budget_authority is not None else None
             ),
             source_record_sha256=self._source_record_digest(report),
             evidence_assessable=store_result.evidence_assessable and bool(getattr(report, "evidence_assessable", True)),
@@ -1418,8 +1421,8 @@ class InterventionWorkflow:
             idempotency_key=idempotency_key,
         )
 
-    def _require_priceops_source(self, intervention: Intervention, evaluation: Any = None) -> None:
-        """Verify the original PriceOps owner at collection and evaluation.
+    def _require_priceops_source(self, intervention: Intervention, evaluation: Any = None) -> datetime | None:
+        """Verify the original PriceOps owner and return its label deadline.
 
         With no supplied evaluation, recheck the collected source projection.
         Unbound in-memory domain fixtures retain their explicit-input contract;
@@ -1428,12 +1431,13 @@ class InterventionWorkflow:
         """
         binding = self._action_binding(intervention)
         native_engine = getattr(getattr(self.repository, "_store", None), "engine", None)
+        explicit_deadline = getattr(evaluation, "label_maturity_time", None)
         if not binding.get("handoff_id") and self.priceops_repository is None:
-            return
+            return explicit_deadline
         source = self.priceops_repository
         if source is None:
             if native_engine is None:
-                return
+                return explicit_deadline
             raise InterventionError("priceops canonical source owner required")
         if native_engine is not None and getattr(getattr(source, "_store", None), "engine", None) is not native_engine:
             raise InterventionError("priceops same-engine source owner required")
@@ -1448,6 +1452,9 @@ class InterventionWorkflow:
         plan = source.get_plan(evaluation.plan_id)
         execution = source.get_execution(evaluation.plan_id)
         handoffs = source.list_handoffs(evaluation.plan_id)
+        # Read every entry of this plan: a duplicate or a foreign identity is
+        # not narrowed away into a seemingly valid label.
+        labels = source.list_label_entries(evaluation.plan_id)
         snapshots = list(dict.fromkeys(snapshot for item in plan.items if item.store_id == intervention.store_id
             for snapshot in item.source_snapshot_ids)) if plan is not None else []
         tenant = self._resolve_bound_tenant(intervention)
@@ -1466,11 +1473,23 @@ class InterventionWorkflow:
                 or binding.get("execution_id") != execution.execution_id
                 or binding.get("action_version") != execution.execution_id
                 or binding.get("handoff_id") != handoffs[0].handoff_id
+                or len(labels) != 1
+                or labels[0].plan_id != plan.plan_id
+                or labels[0].execution_id != execution.execution_id
+                or labels[0].entry_id != handoffs[0].label_registry_entry_id
+                or binding.get("label_registry_entry_id") != labels[0].entry_id
                 or not snapshots or binding.get("source_snapshot_ids") != snapshots
                 or binding.get("exploration_enabled") is not False
                 or (native_engine is not None and verified_creator_subject(intervention,
                     tenant_id=plan.tenant_id, audit_log=self.audit_log) != execution.executor)):
             raise InterventionError("priceops outcome source binding changed")
+        observed_until = evaluation.outcome_window[1]
+        if (observed_until.tzinfo is None or evaluation.generated_at.tzinfo is None
+                or observed_until > evaluation.generated_at or observed_until > datetime.now(UTC)):
+            # The case holds one outcome; days not yet observed must not fill it.
+            raise InterventionError("priceops source evaluation precedes the end of its outcome window")
+        # The evaluated window may close before the label the activation promised.
+        deadline = max(evaluation.label_maturity_time, labels[0].label_maturity_time)
         if recheck_outcome:
             outcome = intervention.outcome
             actuals = self._priceops_store_actuals(evaluation, intervention.store_id)
@@ -1482,7 +1501,7 @@ class InterventionWorkflow:
                     or not outcome.source_record_sha256
                     or outcome.source_record_sha256 != self._source_record_digest(evaluation)
                     or outcome.source_outcome_window != evaluation.outcome_window
-                    or outcome.source_label_maturity_time != evaluation.label_maturity_time
+                    or outcome.source_label_maturity_time != deadline
                     or outcome.measurement_method != evaluation.measurement_method
                     or outcome.calculation_version != f"{CALCULATION_VERSION}|priceops:{evaluation.measurement_method}"
                     or outcome.incremental_gross_margin != margin
@@ -1490,6 +1509,7 @@ class InterventionWorkflow:
                         outcome.incremental_revenue != actuals.incremental_revenue
                         or not set(actuals.source_snapshot_ids) <= set(outcome.source_snapshot_ids)))):
                 raise InterventionError("priceops collected outcome differs from current source actuals")
+        return deadline
 
     @staticmethod
     def _source_record_digest(record: Any) -> str:
@@ -1604,7 +1624,7 @@ class InterventionWorkflow:
 
         if incremental_revenue is None:
             raise InterventionError("priceops outcome requires observed incremental revenue; gross margin is not revenue")
-        self._require_priceops_source(intervention, evaluation)
+        label_deadline = self._require_priceops_source(intervention, evaluation)
         exp_start, exp_end = evaluation.outcome_window
         resolved_action_version = (
             action_version
@@ -1675,7 +1695,7 @@ class InterventionWorkflow:
             calculation_version=calc_version,
             report_id=str(getattr(evaluation, "evaluation_id", "") or "") or None,
             source_outcome_window=evaluation.outcome_window,
-            source_label_maturity_time=evaluation.label_maturity_time,
+            source_label_maturity_time=label_deadline,
             source_record_sha256=self._source_record_digest(evaluation),
             evidence_assessable=True,
             expected_policy_version=expected_policy_version,
@@ -2136,6 +2156,7 @@ class InterventionWorkflow:
         original = self._require(intervention_id)
         self._check_version(original, expected_version)
         self._require_status(original, ACTIVE_INTERVENTION_STATUSES, "adjust")
+        self._guard_source_binding(original, action_spec)
         if not reason.strip():
             raise InterventionError("adjusting an intervention requires a reason")
 
@@ -2533,6 +2554,28 @@ class InterventionWorkflow:
         nested = action_spec.get("action_outcome_binding")
         if isinstance(nested, dict) and nested.get("exploration_enabled") is True:
             raise InterventionError("bandit exploration activation is prohibited")
+
+    @staticmethod
+    def _guard_source_binding(intervention: Intervention, action_spec: dict[str, Any] | None) -> None:
+        """The PriceOps handoff owns this identity; repeating it unchanged is fine."""
+        for key in (
+            "action_outcome_binding",
+            "priceops_plan_id",
+            "priceops_handoff_id",
+            "priceops_execution_id",
+            "label_registry_entry_id",
+        ):
+            if key in (action_spec or {}) and (
+                key not in intervention.action_spec
+                or action_spec[key] != intervention.action_spec[key]
+            ):
+                raise InterventionError(f"source binding is server-owned and cannot be changed: {key}")
+
+    def _outcome_source_owner(self, intervention: Intervention) -> str | None:
+        """Which module's persisted record owns this case's single outcome."""
+        if "campaign_budget_binding" in intervention.action_spec:
+            return "adlift"
+        return "priceops" if self._action_binding(intervention).get("handoff_id") else None
 
     @staticmethod
     def _action_binding(intervention: Intervention) -> dict[str, Any]:

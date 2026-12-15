@@ -2666,6 +2666,7 @@ else:
                 require_durable_jobs=require_live_data,
                 runtime_mode=domain_runtime_mode,
                 campaign_budget_authority=campaign_budget_authority,
+                intervention_workflow=interventions_workflow if bundle.is_durable else None,
                 campaign_repository=getattr(bundle, "adlift_campaign_repository", None),
                 store_repository=bundle.store_repository,
                 brand_repository=bundle.brand_repository,

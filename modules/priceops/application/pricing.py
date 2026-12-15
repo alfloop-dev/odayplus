@@ -1068,7 +1068,10 @@ class PriceOpsService:
             expected_incremental_gross_margin=optimization.total_incremental_gross_margin,
             actual_gross_margin=actual_gross_margin,
             outcome_window=resolved_window,
-            label_maturity_time=resolved_window[1],
+            # An observed window that closes earlier never shortens the label
+            # deadline registered for this plan at activation.
+            label_maturity_time=max((resolved_window[1], *(
+                entry.label_maturity_time for entry in self.repository.list_label_entries(plan_id)))),
             measurement_method=measurement_method,
             evidence_level=evidence_level,
             negative_impact_threshold=negative_impact_threshold,

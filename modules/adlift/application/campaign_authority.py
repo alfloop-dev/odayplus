@@ -537,7 +537,7 @@ class AdLiftCampaignBudgetAuthority:
                 or outcome["selection"] not in binding.get("selections", [])):
             raise CampaignUnavailable("CAMPAIGN_POST_EXECUTION_RECEIPT_CHANGED")
         actual = self._verified_job_selection(tenant, outcome["selection"], receipt)
-        if (outcome["executions"] != self._round_executions(row[0], generated_at=actual.generated_at)
+        if (outcome["executions"] != self._round_executions(row[0], report=actual)
                 or actual.report_id == ready.report.report_id
                 or actual.report_version <= ready.report.report_version):
             raise CampaignConflict("CAMPAIGN_POST_EXECUTION_REPORT_CHANGED")
@@ -545,9 +545,18 @@ class AdLiftCampaignBudgetAuthority:
             raise CampaignConflict("CAMPAIGN_NATIVE_CASE_REPORT_CHANGED")
         return actual, ready.declared_data_version
 
-    def _round_executions(self, native: NativeCampaignRound, *, generated_at: datetime):
-        """Read every original case under the campaign-before-native lock order."""
+    def _round_executions(self, native: NativeCampaignRound, *, report: IncrementalityReport):
+        """Read every original case under the campaign-before-native lock order.
+
+        The daily panel must lie wholly after each execution and wholly before
+        both the report and the server clock. A round binds one outcome, so an
+        impossible period is refused before it can occupy that single slot.
+        """
         binding = native.binding
+        period = report.observed_window
+        if (period is None or report.generated_at.tzinfo is None
+                or period[1] > report.generated_at or period[1] > datetime.now(UTC)):
+            raise CampaignConflict("CAMPAIGN_OUTCOME_PERIOD_NOT_COMPLETE")
         self._native_approvals(binding, require_all=True)
         references = []
         if set(dict(native.cases)) != set(binding.treatment_store_ids):
@@ -556,17 +565,27 @@ class AdLiftCampaignBudgetAuthority:
             current = self.interventions.get(case_id, for_update=True)
             if (current is None or current.execution is None or current.observation_window is None
                     or current.status not in {InterventionStatus.OBSERVING, InterventionStatus.EVALUATING,
-                        InterventionStatus.COMPLETED, InterventionStatus.CLOSED}
-                    or generated_at < current.execution.executed_at):
+                        InterventionStatus.COMPLETED, InterventionStatus.CLOSED}):
                 raise CampaignConflict("CAMPAIGN_ALL_NATIVE_EXECUTIONS_REQUIRED")
             window = current.observation_window
+            if period[0] < max(current.execution.executed_at, window.opened_at):
+                raise CampaignConflict("CAMPAIGN_OUTCOME_PERIOD_PRECEDES_EXECUTION")
             references.append((store_id, case_id, current.execution.execution_id,
                 current.execution.executed_at.isoformat(), window.opened_at.isoformat(),
                 window.outcome_window_end.isoformat(), window.maturity_time.isoformat()))
         return tuple(references)
 
-    def _bind_outcome_job(self, tenant: str, payload: dict[str, Any]) -> None:
-        """Bind the original completed receipt to its existing native round, once."""
+    def _bind_outcome_job(self, principal: Any, payload: dict[str, Any], *,
+                          workflow: Any, correlation_id: str) -> None:
+        """Bind the completed receipt to its native round and collect it, once.
+
+        Binding, every store's outcome and their audit commit with the report
+        and receipt; the native /evaluate command then reads that outcome.
+        """
+        from modules.adlift.application.incrementality import AdLiftService
+        from modules.intervention.domain.lifecycle import InterventionError
+
+        tenant = principal.tenant_id
         for selected in payload["_canonical_adlift_bound_job"]["selections"]:
             repo = self._repo(tenant)
             row = repo.native_round(selected["campaign_id"], selected["configuration_revision"])
@@ -575,10 +594,24 @@ class AdLiftCampaignBudgetAuthority:
             report = self._verified_job_selection(tenant, selected, payload)
             native, version = row
             outcome = {"job_id": payload["job_id"], "receipt_sha256": content_digest(payload),
-                "selection": selected, "executions": self._round_executions(native, generated_at=report.generated_at)}
+                "selection": selected, "executions": self._round_executions(native, report=report)}
             if native.outcome is not None:
                 raise CampaignConflict("CAMPAIGN_OUTCOME_ALREADY_BOUND")
+            if workflow is None or workflow.campaign_budget_authority is not self:
+                raise CampaignUnavailable("CAMPAIGN_OUTCOME_NATIVE_WORKFLOW_REQUIRED")
             repo.save_native_round(replace(native, version=native.version + 1, outcome=outcome), expected=version)
+            service = AdLiftService(repository=self.reports, intervention_workflow=workflow)
+            try:
+                with workflow.verified_command_context(
+                        tenant_id=tenant, actor_subject_id=principal.subject_id):
+                    for _store_id, case_id in sorted(native.cases):
+                        service.writeback_to_intervention(case_id, campaign_id=report.campaign_id,
+                            actor=principal.subject_id, tenant_id=tenant, evaluate=False,
+                            correlation_id=correlation_id)
+            except InterventionError as exc:
+                if isinstance(exc.__cause__, (CampaignForbidden, CampaignUnavailable)):
+                    raise exc.__cause__ from exc
+                raise CampaignConflict("CAMPAIGN_OUTCOME_NATIVE_COLLECTION_REFUSED") from exc
 
     def current_reports(self, principal: Any, *, correlation_id: str,
                         campaign_id: str | None = None, evidence_level: str | None = None):
@@ -732,7 +765,8 @@ class AdLiftCampaignBudgetAuthority:
         return rows[0]
 
     def bound_job(self, *, principal: Any, campaigns: list[Any], generated_at: Any,
-                  idempotency_key: str | None, correlation_id: str, receipts: Any, compute: Any):
+                  idempotency_key: str | None, correlation_id: str, receipts: Any, compute: Any,
+                  intervention_workflow: Any = None):
         """Serialize canonical computation and receipt; replay is always read-only."""
         from shared.infrastructure.persistence.job_receipts import TenantScopedJobReceiptStore
 
@@ -765,7 +799,8 @@ class AdLiftCampaignBudgetAuthority:
                 correlation_id=correlation_id, build_receipt=lambda _job_id: payload)
             self.authorize_bound_job(principal, saved, action=Action.CREATE,
                 campaigns=campaigns, generated_at=generated_at, correlation_id=correlation_id)
-            self._bind_outcome_job(tenant, saved)
+            self._bind_outcome_job(principal, saved, workflow=intervention_workflow,
+                correlation_id=correlation_id)
             return saved, created
 
     def run_bound_analysis(self, *, principal: Any, campaigns: list[Any],
@@ -792,6 +827,7 @@ class AdLiftCampaignBudgetAuthority:
         if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
             raise CampaignInvalid("CAMPAIGN_ANALYSIS_SELECTOR_INVALID")
         selected = {}
+        panels = []
         with engine.transaction(), ExitStack() as stack:
             if getattr(engine, "dialect", "") != "postgresql" and not engine._conn.in_transaction:
                 engine.execute("BEGIN IMMEDIATE")
@@ -864,9 +900,16 @@ class AdLiftCampaignBudgetAuthority:
                 if len(seen) != len(store_ids) * expected_days:
                     raise CampaignInvalid("CAMPAIGN_ANALYSIS_PANEL_INCOMPLETE")
                 selected[campaign_id] = (configuration, actual.candidate_control_store_ids, store_ownership)
+                # The round's own cases are this campaign's exposure. Whatever the
+                # request calls itself, any other identifier stays contamination.
+                round_row = self._repo(tenant).native_round(campaign_id, configuration.revision)
+                own = () if round_row is None else round_row[0].cases
+                declared = actual.campaign_intervention_id
+                panels.append(replace(actual, verified_own_exposures=own,
+                    campaign_intervention_id=declared if declared in dict(own).values() else None))
             # The same shipped model/worker computes and stores the real report.
             # Its observed ad_spend remains an input, never the proposed budget.
-            result = compute(campaigns)
+            result = compute(panels)
             for output in result.result["reports"]:
                 campaign_id = output["campaign_id"]
                 if campaign_id not in selected:
@@ -884,7 +927,7 @@ class AdLiftCampaignBudgetAuthority:
                     # with post-execution actuals. Receipt binding follows in the
                     # same bound_job transaction, after receipt finalization.
                     self._verified_readiness(tenant, campaign_id, configuration.revision)
-                    self._round_executions(native[0], generated_at=report.generated_at)
+                    self._round_executions(native[0], report=report)
                     if native[0].outcome is not None:
                         raise CampaignConflict("CAMPAIGN_OUTCOME_ALREADY_BOUND")
                     continue
