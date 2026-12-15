@@ -20,6 +20,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -1342,6 +1343,33 @@ class InterventionWorkflow:
             )
 
         resolved_treatment = _dedupe_str_tuple(treatment_store_ids) or (intervention.store_id,)
+        if resolved_treatment != (intervention.store_id,):
+            raise InterventionError("priceops outcome requires the native store's actuals, not aggregate treatment")
+        rows = getattr(evaluation, "store_results", ())
+        store_actuals = None
+        if rows:
+            from modules.priceops.domain.pricing import StorePricingActuals
+
+            if (any(not isinstance(row, StorePricingActuals) or not isinstance(row.store_id, str)
+                    or not row.store_id.strip() for row in rows)
+                    or len({row.store_id for row in rows}) != len(rows)):
+                raise InterventionError("priceops store actuals set invalid")
+            matching = [row for row in rows if row.store_id == intervention.store_id]
+            if len(matching) != 1:
+                raise InterventionError("priceops store actuals required")
+            store_actuals = matching[0]
+            if (type(store_actuals.incremental_revenue) not in (int, float)
+                    or type(store_actuals.actual_incremental_gross_margin) not in (int, float)
+                    or not isfinite(store_actuals.incremental_revenue)
+                    or not isfinite(store_actuals.actual_incremental_gross_margin)
+                    or not isinstance(store_actuals.source_snapshot_ids, tuple)
+                    or not store_actuals.source_snapshot_ids
+                    or any(not isinstance(s, str) or not s.strip() for s in store_actuals.source_snapshot_ids)):
+                raise InterventionError("priceops observed store actuals invalid")
+            if incremental_revenue is not None and incremental_revenue != store_actuals.incremental_revenue:
+                raise InterventionError("priceops observed revenue differs from source evaluation")
+            incremental_revenue = store_actuals.incremental_revenue
+            source_snapshot_ids = (*source_snapshot_ids, *store_actuals.source_snapshot_ids)
         resolved_control = _dedupe_str_tuple(
             (
                 *(control_group.control_store_ids if control_group else ()),
@@ -1389,7 +1417,8 @@ class InterventionWorkflow:
             external_delivery_executed=False,
             exploration_enabled=False,
         )
-        actual_gm = float(evaluation.actual_incremental_gross_margin)
+        actual_gm = float(store_actuals.actual_incremental_gross_margin
+            if store_actuals is not None else evaluation.actual_incremental_gross_margin)
         resolved_rev = float(incremental_revenue)
         method_raw = str(getattr(evaluation, "measurement_method", "before_after"))
         eval_method = (
