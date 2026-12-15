@@ -319,6 +319,49 @@ else:
                 raise HTTPException(404, detail="intervention not found") from exc
             return authorize_store(request, intervention.store_id, lock=lock)
 
+        def command_principal(request: Request, scope: str, payload: Any):
+            # Verify the original campaign boundary before opening the SQL root.
+            # Its authorization audit must not hold the global audit-chain lock
+            # while waiting for campaign/report authority (which writes audit last).
+            principal = principal_for(request)
+            budget_owner = active_workflow.campaign_budget_authority
+            if budget_owner is not None and budget_owner.touches_native_command(scope, payload):
+                if budget_owner.boundary is None:
+                    raise HTTPException(401, detail="CAMPAIGN_AUTH_BOUNDARY_REQUIRED")
+                command = scope.rsplit(":", 1)[-1]
+                from modules.intervention.application.lifecycle_command_contract import COMMAND_ACTIONS
+                budget_action = Action.APPROVE if command == "decision" else Action[COMMAND_ACTIONS.get(command, "CREATE")]
+                trusted = require_permission("intervention", budget_action,
+                    engine=authz_engine, boundary=budget_owner.boundary)(request)
+                if trusted != principal:
+                    raise HTTPException(409, detail="CAMPAIGN_NATIVE_AUTH_CONTEXT_CHANGED")
+            return principal
+
+        @contextmanager
+        def command_sources(request: Request, queue: Any, scope: str, payload: Any, principal: Any, *, audit_delivery: bool = True):
+            """Commands and locked context reads use the same source-first order.
+
+            Read-only contexts keep their existing authorization audit path;
+            only business commands stage transactional audit delivery.
+            """
+            with ExitStack() as stack:
+                budget_owner = active_workflow.campaign_budget_authority
+                if budget_owner is not None and budget_owner.touches_native_command(scope, payload):
+                    stack.enter_context(budget_owner.native_command_context(principal=principal,
+                        scope=scope, payload=payload, correlation_id=request.state.correlation_id,
+                        native_repository=active_workflow.repository, actual_queue=queue))
+                if scope != "interventions:create":
+                    intervention_id = scope.removeprefix("interventions:").rsplit(":", 1)[0]
+                    try:
+                        stack.enter_context(active_workflow.priceops_source_context(intervention_id,
+                            audit_delivery=audit_delivery))
+                    except InterventionOwnerIntegrityError as exc:
+                        raise HTTPException(503, detail="CANONICAL_INTERVENTION_OWNER_INDEX_CONFLICT") from exc
+                    except InterventionError as exc:
+                        # Source fencing precedes both receipt operations/_run.
+                        raise HTTPException(422, detail=str(exc)) from exc
+                yield
+
         @contextmanager
         def durable_transaction(request: Request, queue: Any, scope: str, payload: Any):
             from shared.audit.durable_delivery import DurableAuditDelivery
@@ -334,40 +377,15 @@ else:
                     or getattr(store_repository, "_engine", None) is not engine
                     or getattr(brand_repository, "_engine", None) is not engine):
                 raise HTTPException(503, detail="INTERVENTION_SHARED_TRANSACTION_REQUIRED")
+            principal = command_principal(request, scope, payload)
             with repo.command_atomic(), ExitStack() as stack:
-                principal = principal_for(request)
                 verified_tenant = tenant_id(request)
                 stack.enter_context(active_workflow.verified_command_context(
                     tenant_id=verified_tenant, actor_subject_id=principal.subject_id))
                 if getattr(audit, "_worm_sink", None) is not None:
                     delivery = DurableAuditDelivery(engine, verified_tenant, queue, audit._worm_sink)
                     stack.enter_context(audit.transactional_worm_sink(delivery))
-                budget_owner = active_workflow.campaign_budget_authority
-                if budget_owner is not None and budget_owner.touches_native_command(scope, payload):
-                    if budget_owner.boundary is None:
-                        raise HTTPException(401, detail="CAMPAIGN_AUTH_BOUNDARY_REQUIRED")
-                    command = scope.rsplit(":", 1)[-1]
-                    from modules.intervention.application.lifecycle_command_contract import (
-                        COMMAND_ACTIONS,
-                    )
-                    budget_action = Action.APPROVE if command == "decision" else Action[COMMAND_ACTIONS.get(command, "CREATE")]
-                    trusted = require_permission("intervention", budget_action,
-                        engine=authz_engine, boundary=budget_owner.boundary)(request)
-                    if trusted != principal:
-                        raise HTTPException(409, detail="CAMPAIGN_NATIVE_AUTH_CONTEXT_CHANGED")
-                    stack.enter_context(budget_owner.native_command_context(principal=trusted,
-                        scope=scope, payload=payload, correlation_id=request.state.correlation_id,
-                        native_repository=repo, actual_queue=queue))
-                if scope != "interventions:create":
-                    intervention_id = scope.removeprefix("interventions:").rsplit(":", 1)[0]
-                    try:
-                        stack.enter_context(active_workflow.priceops_source_context(intervention_id))
-                    except InterventionOwnerIntegrityError as exc:
-                        raise HTTPException(503, detail="CANONICAL_INTERVENTION_OWNER_INDEX_CONFLICT") from exc
-                    except InterventionError as exc:
-                        # Source fencing precedes both receipt operations/_run.
-                        # Keep domain rejections distinct from SQL failures.
-                        raise HTTPException(422, detail=str(exc)) from exc
+                stack.enter_context(command_sources(request, queue, scope, payload, principal))
                 # Resolve and authorize the locked canonical store before any
                 # command reservation or replay; its tenant must match this
                 # Principal, including when a WORM outbox is bound above.
@@ -644,7 +662,9 @@ else:
                 scope = f"interventions:{intervention_id}:{command}"
                 # Context reads also lock native/store rows. Share the command
                 # source-first order instead of racing source -> store -> native.
-                with durable_transaction(request, command_queue(request), scope, {}):
+                principal = command_principal(request, scope, {})
+                with active_workflow.repository.command_atomic(), command_sources(
+                        request, command_queue(request), scope, {}, principal, audit_delivery=False):
                     store = command_target(request, scope, {}, lock=True)
                     if command in {"conflict-check", "submit"}:
                         active_workflow.repository.lifecycle_cohort_preflight(store.store_id)

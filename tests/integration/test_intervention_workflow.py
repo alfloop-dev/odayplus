@@ -4933,6 +4933,13 @@ def test_priceops_evaluation_rechecks_source_after_collection_without_writes(pri
         for iid in ids:
             case = c.workflow.get(iid)
             c.workflow.repository.save(replace(case, outcome=replace(case.outcome, source_record_sha256="")))
+        if entry == "api":
+            # Mutating native bytes invalidates the old transport digest too.
+            # Even a fresh context must not legitimize a missing source digest.
+            context = c.client.get(f"/interventions/{ids[0]}/command-context",
+                params={"command": "evaluate"}, headers=headers("supervisor"))
+            assert context.status_code == 200, context.text
+            snapshot = context.json()
     else:
         c.workflow.priceops_repository = None
 

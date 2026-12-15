@@ -243,7 +243,7 @@ class InterventionWorkflow:
             self._verified_command_context.reset(token)
 
     @contextmanager
-    def priceops_source_context(self, intervention_id: str):
+    def priceops_source_context(self, intervention_id: str, *, audit_delivery: bool = True):
         """Hold the original source before taking native row locks.
 
         Routers enter this before command_target(lock=True); collectors and
@@ -282,7 +282,7 @@ class InterventionWorkflow:
                     or self._action_binding(current) != binding):
                 raise InterventionError("priceops outcome source binding changed")
             sink = self.audit_log._worm_sink
-            if sink is not None:
+            if sink is not None and audit_delivery:
                 from shared.audit.durable_delivery import DurableAuditDelivery
                 if getattr(self.job_queue, "_engine", None) is not engine:
                     raise InterventionError("priceops same-engine audit delivery queue required")
