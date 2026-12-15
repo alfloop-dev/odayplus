@@ -8773,12 +8773,13 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         return ai_status.get_task(state if state is not None else ai_status.load_state(), self.TASK_ID)
 
     def pending(self, state: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Every unsettled handoff, including those kept as superseded."""
         state = state if state is not None else ai_status.load_state()
         return [h for h in state["handoffs"] if h["task_id"] == self.TASK_ID and h["status"] != "done"]
 
     def held(self, handoff: dict[str, Any], role: str, replaced_by: str) -> dict[str, Any]:
-        """A handoff kept for its holder: unchanged, plus which role was replaced."""
-        return {**handoff, "superseded_by_assignment": {
+        """A handoff kept for its holder: no longer pending, plus which role was replaced."""
+        return {**handoff, "status": "superseded", "superseded_by_assignment": {
             "role": role, "replaced_by": replaced_by, "by": "Orchestrator",
         }}
 
@@ -9196,6 +9197,113 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                         self.OLD, [e["target_display_name"] for e in self.runtime_state.load_event_queue(config)]
                     )
 
+    def test_a_handoff_kept_for_its_holder_never_launches_the_old_owner_again(self) -> None:
+        """From an empty queue: scanned while held, and again before any repeated assign."""
+        old, new = "Claude2", "Antigravity4"
+        for hold in ("live_run", "open_approval", "helper_lease"):
+            for assignees in (False, True):
+                for watcher_state in ("kept", "lost"):
+                    for repeat_first in (False, True):
+                        with self.subTest(hold=hold, watch_assignee_changes=assignees,
+                                          watcher_state=watcher_state, repeat_first=repeat_first):
+                            self.fresh()
+                            self.launch_after_hold(old, new, hold, assignees, watcher_state, repeat_first)
+
+    def launch_after_hold(
+        self, old: str, new: str, hold: str, assignees: bool, watcher_state: str, repeat_first: bool
+    ) -> None:
+        config = self.scan_config(assignees=assignees)
+        self.assign(self.FIRST)
+        self.only_this_task()
+        runtime = self.runtime_state.load_runtime_state(config)
+        self.watch_events.run_scan(config, runtime, False)
+        original = self.pending(self.quota_transfer(self.FIRST, old))[0]
+        if hold == "helper_lease":
+            self.edit_state(lambda _state, task: task.update(helper_execution_lease={
+                "claimed_by": old, "original_owner": self.FIRST, "generation": 1,
+                "lease_expires_at": "2099-01-01T00:00:00Z",
+            }))
+        else:
+            run = self.exited_waiting_run(old, session_id="sess-1", queue_event_id="evt-old")
+            if hold == "live_run":
+                run.update(status="running", pid=os.getpid())
+            runtime["workers"]["r"] = run
+        # The request comes first: saving drops a waiting run that has none.
+        approval_id = self.request_approval(old) if hold == "open_approval" else None
+        self.runtime_state.save_runtime_state(config, runtime)
+        self.assertEqual(self.runtime_state.load_event_queue(config), [])
+
+        def queued_for_old() -> list[dict[str, Any]]:
+            return [e for e in self.runtime_state.load_event_queue(config) if e["target_display_name"] == old]
+
+        def restarted(state: dict[str, Any]) -> dict[str, Any]:
+            state = json.loads(json.dumps(state))
+            if watcher_state == "lost":
+                for key in ("initialized_at", "tasks", "pending_handoff_keys", "seen_event_keys"):
+                    state.pop(key, None)
+            return state
+
+        self.assign(new)
+        launched: list[Any] = []
+        # Protected: scanned, restarted and replayed, with everything kept.
+        for replay in (False, False, False, True):
+            state = self.sync()
+            self.assertEqual(self.pending(state), [self.held(original, "owner", new)])
+            self.assertEqual(self.task(state)["handoff_authorization"], self.authorization(self.FIRST, old))
+            if hold == "helper_lease":
+                self.scan(config, runtime, replay=replay)  # its claimant may still be dispatched as helper
+            else:
+                self.tick(config, runtime, launched, replay=replay)
+            self.assertEqual(queued_for_old(), [])
+            runtime = restarted(runtime)
+        self.assertEqual(launched, [])
+
+        # The hold ends; the board is synced and replayed before anyone repeats the assign.
+        if hold == "helper_lease":
+            self.edit_state(lambda _state, task: task.pop("helper_execution_lease"))
+        else:
+            if approval_id:
+                self.approval_queue.resolve_approval(config, approval_id, decision="deny")
+            runtime["workers"]["r"]["status"] = "completed"
+            self.runtime_state.save_runtime_state(config, runtime)
+        self.assertEqual(self.pending(self.sync()), [self.held(original, "owner", new)])
+        self.scan(config, restarted(runtime), replay=True)
+        self.assertEqual(queued_for_old(), [])
+        if repeat_first:
+            state = self.assign(new)
+            self.assertEqual(self.pending(state), [])
+            self.assertNotIn("handoff_authorization", self.task(state))
+        for _round in range(3):
+            self.sync()
+            runtime = restarted(runtime)
+            self.tick(config, runtime, launched, replay=True)
+        self.assertEqual(self.launched_agents(launched), [new])
+        self.assertEqual(queued_for_old(), [])
+
+    def test_a_superseded_handoff_neither_outranks_nor_answers_for_a_current_one(self) -> None:
+        current = self.handoff(self.FIRST, self.NEW)
+        kept = self.held(self.handoff(self.FIRST, self.OLD), "owner", self.NEW)
+        for order in ((current, kept), (kept, current)):
+            with self.subTest(order=[h["to"] for h in order]):
+                self.fresh()
+                self.assign(self.NEW)
+                self.edit_state(lambda state, _task, order=order: state["handoffs"].extend(dict(h) for h in order))
+                self.assertEqual(self.pending(self.sync()), list(order))
+                self.assertEqual(self.replayed_handoff_targets(), [self.NEW])
+        # The scheduler gave the role back: finalizing still needs its own wake.
+        self.fresh()
+        self.assign(self.OLD)
+
+        def approved(state: dict[str, Any], task: dict[str, Any]) -> None:
+            task.update(status="review_approved", next="Finalize")
+            state["handoffs"].append(dict(kept))
+
+        self.edit_state(approved)
+        self.assertEqual(
+            [(h["from"], h["to"], h["status"]) for h in self.pending(self.sync())],
+            [(self.REVIEWER, self.OLD, "pending")],
+        )
+
     def test_an_event_queued_before_the_assignment_is_the_only_one_that_can_still_name_the_old_owner(self) -> None:
         """`assign` owns the board, not the queue: it neither edits nor repeats what was queued.
 
@@ -9322,6 +9430,10 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 self.assertEqual(self.pending(state), kept)
                 self.assertEqual(task["merge_route"]["head"], head)
                 self.assertEqual(ai_status.merge_group_recovery_cause(task, state["handoffs"]) is not None, bound)
+                # Evidence about a replaced actor is kept without waking them.
+                self.assertEqual(
+                    self.replayed_handoff_targets(), [h["to"] for h in kept if h["status"] == "pending"]
+                )
 
     def test_review_and_human_approval_records_are_neither_copied_nor_consumed(self) -> None:
         self.assign(self.OLD)

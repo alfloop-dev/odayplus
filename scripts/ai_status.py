@@ -4277,7 +4277,7 @@ def ensure_review_finalize_handoff(
             for handoff in state.get("handoffs", [])
             if handoff.get("task_id") == task.get("id")
             and handoff.get("to") == owner
-            and handoff.get("status") != "done"
+            and handoff.get("status") not in {"done", HANDOFF_SUPERSEDED}
         ),
         None,
     )
@@ -6327,6 +6327,11 @@ def mark_handoffs_done_for_actor(state: dict[str, Any], task_id: str, actor: str
             handoff["resolved_at"] = iso_now()
 
 
+# Replaced by an assignment while its holder, or a merge_group recovery, still
+# needs the record. Not settled, so it is not `done`; not waiting for anyone
+# either, so it is not `pending` and the watcher wakes nobody for it.
+HANDOFF_SUPERSEDED = "superseded"
+
 MERGE_GROUP_FAILURE_HANDOFF_REASON = "merge_group_failure"
 MERGE_GROUP_QUEUE_REF_PATTERN = re.compile(
     r"^(?:refs/heads/)?gh-readonly-queue/[^/]+/pr-(?P<pr>\d+)-[0-9a-fA-F]+$",
@@ -6414,7 +6419,7 @@ def merge_group_recovery_cause(
         for handoff in handoffs or []
         if isinstance(handoff, dict)
         and str(handoff.get("task_id") or "").strip() == task_id
-        and str(handoff.get("status") or "").strip().lower() == "pending"
+        and str(handoff.get("status") or "").strip().lower() in {"pending", HANDOFF_SUPERSEDED}
     ]
     # Recovery resolves every earlier handoff of the task in the same commit,
     # so its cause is the only pending one. Anything else pending means the
@@ -6484,7 +6489,7 @@ def merge_group_route_recovery_hold(task: dict[str, Any], handoffs: Any) -> str:
         for handoff in handoffs or []
         if isinstance(handoff, dict)
         and str(handoff.get("task_id") or "").strip() == task_id
-        and str(handoff.get("status") or "").strip().lower() == "pending"
+        and str(handoff.get("status") or "").strip().lower() in {"pending", HANDOFF_SUPERSEDED}
         and str(handoff.get("reason") or "") == MERGE_GROUP_FAILURE_HANDOFF_REASON
     ]
     if not task_id or not failures:
@@ -6569,7 +6574,11 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
                 continue
             if task_status == "review_approved":
                 owner = canonical_agent_name(task.get("owner"))
-                owner_handoffs = [handoff for handoff in pending if handoff.get("to") == owner]
+                owner_handoffs = [
+                    handoff
+                    for handoff in pending
+                    if handoff.get("to") == owner and handoff.get("status") != HANDOFF_SUPERSEDED
+                ]
                 for handoff in pending:
                     if handoff not in owner_handoffs:
                         handoff["status"] = "done"
@@ -6584,7 +6593,10 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
                     )
                 continue
 
-        for handoff in pending[:-1]:
+        # A superseded handoff neither outranks the current one nor is closed by
+        # it: `assign` settles it once its holder is gone.
+        current = [handoff for handoff in pending if handoff.get("status") != HANDOFF_SUPERSEDED]
+        for handoff in current[:-1]:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
 
@@ -7649,11 +7661,14 @@ def retire_superseded_assignment_handoffs(
     or they are the successor of a recorded transfer and hold neither role now
     (what an older `assign` left behind). Any other addressee stays pending.
 
-    The handoffs of a live holder, and those a merge_group recovery is judged by,
-    stay pending too, but carry `superseded_by_assignment`: once the hold ends
-    nothing else on the board still says which role was replaced, since the
-    actors already changed and a transfer may have no authorization record.
-    Regaining that role makes the handoff current again and drops the record.
+    The replaced handoffs of a live holder, and those a merge_group recovery is
+    judged by, are kept as `superseded` instead of closed: the record and its
+    authorization stay, but from this write on it wakes nobody, neither during
+    the hold nor between its end and the next `assign`. They carry
+    `superseded_by_assignment` because nothing else on the board still says
+    which role was replaced: the actors already changed and a transfer may have
+    no authorization record. Regaining that role makes the handoff pending again
+    and drops the record.
 
     Records are closed in place and the takeover authorization moves to history
     once its own handoff is settled; nothing is issued to the new actors.
@@ -7696,6 +7711,7 @@ def retire_superseded_assignment_handoffs(
         if role in holders:
             if holders[role] == target:
                 handoff.pop("superseded_by_assignment")
+                handoff["status"] = "pending"
                 role = None
         else:
             role = replaced.get(target)
@@ -7717,6 +7733,7 @@ def retire_superseded_assignment_handoffs(
             "role": role,
         }
         if recovery_held or live_handoff_holder(task, target):
+            handoff["status"] = HANDOFF_SUPERSEDED
             transfer_unsettled = transfer_unsettled or is_transfer
             audit.setdefault("protected_handoffs", []).append(record)
             continue
