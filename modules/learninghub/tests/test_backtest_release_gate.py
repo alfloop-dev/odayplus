@@ -2499,6 +2499,11 @@ def test_registration_uses_snapshot_when_horizon_metrics_mutate_while_waiting_fo
         assert saved.horizon_metrics == {4: {"mae": 0.1}}
         assert repo.get_backtest_receipt_by_id(saved.receipt_id) == saved
         assert repo.get_backtest_receipt(saved.model_name, saved.model_version) == saved
+        # The caller's mutated object is now different evidence under the same ID.
+        with pytest.raises(LearningHubConflictError, match="different evidence"):
+            service.register_backtest_receipt(replace(receipt))
+        assert len(audit_log.list_events(correlation_id=receipt.receipt_id)) == 1
+        assert repo.get_backtest_receipt_by_id(saved.receipt_id) == saved
     finally:
         if engine is not None:
             engine.close()
