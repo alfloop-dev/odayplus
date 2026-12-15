@@ -992,7 +992,7 @@ def test_adlift_writeback_counterexamples_and_guards() -> None:
     )
 
 
-@pytest.mark.parametrize("fault", ["clean", "new_readiness", "dataset_drift", "source_drift",
+@pytest.mark.parametrize("fault", ["clean", "new_readiness", "collected_new_readiness", "dataset_drift", "source_drift",
     "foreign_report", "foreign_tenant"])
 def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_path, monkeypatch, fault):
     """Real authenticated native case + SQL report/readiness/audit, no ad delivery.
@@ -1029,7 +1029,11 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
         ready, version = repo.readiness(campaign["campaign_id"], campaign["revision"])
         selected_report = None
         tenant = TENANT
-        if fault == "new_readiness":
+        if fault == "collected_new_readiness":
+            initial = service.writeback_to_intervention(native, campaign_id=campaign["campaign_id"],
+                actor="outcome-worker", tenant_id=TENANT, now=executed_at + timedelta(days=5))
+            assert not initial.observation_mature and not initial.outcome_qualified
+        if fault in {"new_readiness", "collected_new_readiness"}:
             assert analyze(c, campaign, key="later-analysis").status_code == 202
         elif fault == "dataset_drift":
             repo.save_readiness(replace(ready, declared_data_version="unbound-data-version"), expected=version)
@@ -1045,6 +1049,7 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
 
         mature_at = executed_at + timedelta(days=30)
         before = workflow.get(native)
+        before_label = c.bundle.intervention_label_registry.get(native)
         result_events = [e for e in c.bundle.audit_log.list_events() if e.resource == f"intervention/{native}"]
         kwargs = dict(campaign_id=campaign["campaign_id"], actor="outcome-worker",
             tenant_id=tenant, report=selected_report, now=mature_at)
@@ -1052,7 +1057,7 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
             with pytest.raises(InterventionError):
                 service.writeback_to_intervention(native, **kwargs)
             assert workflow.get(native) == before
-            assert c.bundle.intervention_label_registry.get(native) is None
+            assert c.bundle.intervention_label_registry.get(native) == before_label
             assert [e for e in c.bundle.audit_log.list_events()
                 if e.resource == f"intervention/{native}"] == result_events
         else:
@@ -1084,6 +1089,6 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
             assert sweep.evaluated_ids == ()
             assert sweep.skipped_ids == (native,)
             assert workflow.get(native) == before
-            assert c.bundle.intervention_label_registry.get(native) is None
+            assert c.bundle.intervention_label_registry.get(native) == before_label
             assert [e for e in c.bundle.audit_log.list_events()
                 if e.resource == f"intervention/{native}"] == result_events

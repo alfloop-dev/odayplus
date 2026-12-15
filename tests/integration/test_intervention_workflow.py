@@ -843,11 +843,13 @@ def test_observation_sweep_mature_retry_preserves_no_control_guardrail() -> None
     assert label.can_claim_causal is False
 
 
-@pytest.mark.parametrize("control_store_count", [0, -1, 4])
+@pytest.mark.parametrize("control_store_count", [None, 0, -1, 4])
 @pytest.mark.parametrize("promoted", [False, True])
 def test_api_drives_full_lifecycle_with_conflict_and_label(
-    control_store_count: int, promoted: bool
+    control_store_count: int | None, promoted: bool
 ) -> None:
+    omit_count = control_store_count is None
+    control_store_count = control_store_count or 0
     app = create_app()
     client = TestClient(app, headers=INTERVENTION_HEADERS)
 
@@ -945,7 +947,7 @@ def test_api_drives_full_lifecycle_with_conflict_and_label(
             "has_control_group": True,
             "pretrend_status": "PASS",
             "treatment_store_count": 1,
-            "control_store_count": control_store_count,
+            **({} if omit_count else {"control_store_count": control_store_count}),
             "evaluation_method": "RCT" if promoted else "DID",
             "randomized": promoted,
         },
@@ -961,10 +963,10 @@ def test_api_drives_full_lifecycle_with_conflict_and_label(
     expected = "L1" if control_store_count <= 0 else "L5" if promoted else "L3"
     assert eff["effect"]["evidence_level"] == expected
     assert eff["effect"]["can_claim_causal"] is (control_store_count > 0)
-    assert eff["effect"]["limitations"] == ([] if control_store_count > 0 else ["no_control_group"])
+    assert eff["effect"]["limitations"] == ([] if control_store_count > 0 else ["empty_control_group"])
     assert eff["effect"]["can_claim_effect"] is True
     assert eff["effect"]["incremental_gross_margin"] == 40_000
-    assert eff["effect"]["recommendation"] == "CONTINUE"
+    assert eff["effect"]["recommendation"] == ("CONTINUE" if control_store_count > 0 else "INCONCLUSIVE")
     assert eff["intervention"]["outcome"]["control_store_count"] == control_store_count
     assert eff["intervention"]["outcome"]["has_control_group"] is True
 
