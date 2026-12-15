@@ -254,6 +254,8 @@ else:
 
     class PriceOpsEvaluationPayload(BaseModel):
         actual_gross_margin: float
+        # Explicit observed revenue delta, never inferred from gross margin.
+        incremental_revenue: float | None = Field(default=None, allow_inf_nan=False)
         actor: str = Field(default="system", min_length=1)
         measurement_method: str = "before_after"
         evidence_level: EvidenceLevel | None = None
@@ -1091,6 +1093,70 @@ else:
                 body=body,
             )
 
+        def evaluation_handoff(result: Any, body: PriceOpsEvaluationPayload, request: Request) -> dict[str, Any]:
+            """Collect the canonical single-store evaluation in the source transaction.
+
+            PriceOps evaluations are plan aggregates. Until the source owns
+            store-level evaluations, distributing one aggregate across native
+            store cases would manufacture outcomes. Native approval/execution
+            must already have happened; this handoff never advances candidates.
+            The existing observation sweep owns maturity/effect/label writes.
+            """
+            from modules.intervention.application.approval_contract import verified_creator_subject
+            from modules.intervention.application.lifecycle_command_contract import _VerifiedLifecycleTransition
+            from modules.intervention.domain.lifecycle import InterventionError, InterventionStatus
+
+            store_ids = {item.store_id for item in result.plan.items}
+            if len(store_ids) != 1:
+                raise HTTPException(422, detail="PRICEOPS_STORE_LEVEL_EVALUATION_REQUIRED")
+            if body.incremental_revenue is None:
+                raise HTTPException(422, detail="PRICEOPS_OBSERVED_INCREMENTAL_REVENUE_REQUIRED")
+            execution = service.repository.get_execution(result.plan.plan_id)
+            handoffs = service.repository.list_handoffs(result.plan.plan_id)
+            if execution is None or len(handoffs) != 1 or handoffs[0].execution_id != execution.execution_id:
+                raise HTTPException(422, detail="PRICEOPS_EXECUTION_HANDOFF_REQUIRED")
+            handoff = handoffs[0]
+            store_id = next(iter(store_ids))
+            native = intervention_workflow.repository
+            cases = [case for case in native.list_by_store(store_id)
+                if case.action_spec.get("action_outcome_binding", {}).get("source_module") == "priceops"
+                and case.action_spec["action_outcome_binding"].get("action_ref") == result.plan.plan_id]
+            if len(cases) != 1:
+                raise HTTPException(422, detail="PRICEOPS_CANONICAL_INTERVENTION_REQUIRED")
+            principal = request.state.operator_principal
+            try:
+                current, raw = native.lifecycle_snapshot(cases[0].intervention_id, store_id=store_id)
+                binding = current.action_spec.get("action_outcome_binding", {})
+                snapshots = list(dict.fromkeys(snapshot for item in result.plan.items
+                    for snapshot in item.source_snapshot_ids))
+                if (binding.get("tenant_id") != principal.tenant_id
+                        or binding.get("execution_id") != execution.execution_id
+                        or binding.get("action_version") != execution.execution_id
+                        or binding.get("handoff_id") != handoff.handoff_id
+                        or binding.get("source_snapshot_ids") != snapshots
+                        or binding.get("exploration_enabled") is not False
+                        or verified_creator_subject(current, tenant_id=principal.tenant_id,
+                            audit_log=active_audit_log) != execution.executor):
+                    raise InterventionError("priceops outcome source binding changed")
+                if current.status is not InterventionStatus.OBSERVING or current.outcome is not None:
+                    raise InterventionError("priceops outcome requires an observing case without an outcome")
+                transition = _VerifiedLifecycleTransition(original=current, raw=raw,
+                    engine=native._store.engine, tenant_id=principal.tenant_id,
+                    actor_subject_id=principal.subject_id, command="outcomes",
+                    correlation_id=request.state.correlation_id)
+                with intervention_workflow.verified_command_context(
+                    tenant_id=principal.tenant_id, actor_subject_id=principal.subject_id,
+                ), intervention_workflow.verified_lifecycle_transition(transition):
+                    collected = intervention_workflow.collect_priceops_outcome(
+                        current.intervention_id, evaluation=result.evaluation,
+                        incremental_revenue=body.incremental_revenue, actor=principal.subject_id,
+                        tenant_id=principal.tenant_id, correlation_id=request.state.correlation_id,
+                        idempotency_key=f"priceops:{result.evaluation.evaluation_id}:{current.intervention_id}",
+                    )
+            except InterventionError as exc:
+                raise HTTPException(422, detail=str(exc)) from exc
+            return {"intervention_ids": [collected.intervention_id]}
+
         @router.post("/plans/{plan_id}/evaluate", dependencies=[Depends(require_plan_permission(Action.EXECUTE))])
         def evaluate(
             plan_id: str,
@@ -1120,6 +1186,10 @@ else:
                 "priceops.evaluated.v1",
                 "evaluate",
                 plan_id,
+                result_projection=(
+                    (lambda result: evaluation_handoff(result, body, request))
+                    if intervention_workflow is not None else None
+                ),
                 command_store=command_store(request),
                 tenant_id=tenant_id(request),
                 idempotency_key=idempotency_key,
@@ -1644,6 +1714,9 @@ else:
             return _execute()
 
         command_payload = body.model_dump(mode="json") if hasattr(body, "model_dump") else body
+        if isinstance(body, PriceOpsEvaluationPayload) and body.incremental_revenue is None:
+            # Preserve fingerprints for recorded pre-handoff evaluation receipts.
+            command_payload.pop("incremental_revenue")
         if isinstance(body, (PriceOpsSubmitPayload, PriceOpsDecisionWritebackPayload)) and body.expected_status_history_count is None:
             # Preserve original receipt fingerprints when older callers omit the precondition.
             command_payload.pop("expected_status_history_count")
