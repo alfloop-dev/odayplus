@@ -315,7 +315,15 @@ def test_geographic_feature_equal_to_origin_is_rejected(geographic_row) -> None:
     assert [issue.check_name for issue in issues] == ["feature_snapshot_not_before_prediction_origin"]
 
 
-@pytest.mark.parametrize("sources", ["omitted", [], None, "", [""], ["   "], ["canonical-orders", " "]])
+_QUERY_MARKER = "postgres:model_ready.candidate_site_view:sha256:" + "a" * 64
+_OTHER_QUERY_MARKER = "postgres:model_ready.heatzone_training_view:sha256:" + "B" * 64
+
+
+@pytest.mark.parametrize("sources", [
+    "omitted", [], None, "", [""], ["   "], ["canonical-orders", " "],
+    # The formal preparation's query marker identifies the view query only.
+    [_QUERY_MARKER], [f"  {_QUERY_MARKER} "], [_QUERY_MARKER, _OTHER_QUERY_MARKER],
+])
 def test_geographic_training_without_actual_source_lineage_is_rejected(
     geographic_row, sources,
 ) -> None:
@@ -328,6 +336,19 @@ def test_geographic_training_without_actual_source_lineage_is_rejected(
         build_dataset_snapshot([row])
     issues = validate_point_in_time([row])
     assert [issue.check_name for issue in issues] == ["geographic_source_lineage_missing"]
+
+
+@pytest.mark.parametrize("sources", [
+    ["canonical-orders"], [_QUERY_MARKER, "canonical-orders"],
+    [_QUERY_MARKER, "canonical-orders", "canonical-place"],
+])
+def test_geographic_actual_single_or_mixed_source_lineage_is_admitted(
+    geographic_row, sources,
+) -> None:
+    row = {**geographic_row, "source_snapshot_ids": sources}
+    assert validate_point_in_time([row]) == ()
+    snapshot = build_dataset_snapshot([row])
+    assert set(snapshot.source_snapshot_ids) == set(sources)
 
 
 def test_non_geographic_view_keeps_optional_source_and_equal_time_rules() -> None:

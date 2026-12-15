@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,10 @@ _GEOGRAPHIC_LABEL_WINDOWS = {
     "candidate_site_view": ("candidate-site-view-v2", "realized_90d_net_revenue", 90),
     "heatzone_training_view": ("heatzone-training-view-v2", "realized_28d_cell_net_revenue", 28),
 }
+# The formal preparation (product_ops.modeling.release.prepare_model_rows) adds
+# ``postgres:<relation>:sha256:<query_sha256>`` to every row. It identifies the
+# query that read the view, not a source snapshot, so it never counts as lineage.
+_QUERY_LINEAGE_MARKER = re.compile(r"postgres:[^:\s]+:sha256:[0-9a-fA-F]+")
 
 
 @dataclass(frozen=True)
@@ -315,12 +320,14 @@ def _future_label_maturity_issues(
                 row_index,
                 "feature_snapshot_time",
             ))
-        if not record.source_snapshot_ids or any(
-            not source_id.strip() for source_id in record.source_snapshot_ids
+        source_ids = tuple(source_id.strip() for source_id in record.source_snapshot_ids)
+        if not source_ids or not all(source_ids) or all(
+            _QUERY_LINEAGE_MARKER.fullmatch(source_id) for source_id in source_ids
         ):
             issues.append(PointInTimeIssue(
                 "geographic_source_lineage_missing",
-                "geographic training requires non-empty source_snapshot_ids lineage",
+                "geographic training requires actual source_snapshot_ids lineage "
+                "beyond the model-ready query marker",
                 row_index,
                 "source_snapshot_ids",
             ))

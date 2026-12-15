@@ -1026,10 +1026,19 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
     # lineage; the API snapshot gate must refuse equal time and absent sources.
     assert row["feature_snapshot_time"] < origin and row["source_snapshot_ids"]
     rejected_rows = [{**row, **corruption} for corruption in corruptions]
+    # The real prepared row carries the formal query marker plus raw source
+    # snapshot UUIDs. Stripping every raw UUID leaves only the marker, which
+    # identifies the SQL query, not a source; the API snapshot gate must refuse
+    # it exactly as prepare_model_rows does.
+    query_marker = f"postgres:{MODEL_SPECS[model_key].relation}:sha256:"
+    markers = [source for source in row["source_snapshot_ids"] if source.startswith(query_marker)]
+    actual_sources = [source for source in row["source_snapshot_ids"] if source not in markers]
+    assert len(markers) == 1 and actual_sources
     rejected_rows += [
         {**row, "feature_snapshot_time": origin},
         {key: value for key, value in row.items() if key != "source_snapshot_ids"},
         {**row, "source_snapshot_ids": []},
+        {**row, "source_snapshot_ids": markers},
     ]
     engine, service, _artifacts = _build_durable(db_path)
     try:
@@ -1038,6 +1047,13 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
             with pytest.raises(PointInTimeViolation):
                 service.register_dataset_snapshot([rejected], dataset_snapshot_id=snapshot_id)
             assert service.repository.get_dataset_snapshot(snapshot_id) is None
+        # Valid single actual source and the normal mixed lineage stay admitted.
+        for suffix, sources in (("single", actual_sources[:1]), ("mixed", row["source_snapshot_ids"])):
+            admitted = service.register_dataset_snapshot(
+                [{**row, "source_snapshot_ids": sources}],
+                dataset_snapshot_id=f"admitted-{model_key}-{suffix}",
+            )
+            assert set(admitted.source_snapshot_ids) == set(sources)
         assert not service.repository.list_model_versions(MODEL_SPECS[model_key].model_name)
         assert not service.registry._require_client().search_registered_models()
     finally:
@@ -1046,6 +1062,8 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
     try:
         assert all(service2.repository.get_dataset_snapshot(f"rejected-{model_key}-{index}") is None
                    for index in range(len(rejected_rows)))
+        assert all(service2.repository.get_dataset_snapshot(f"admitted-{model_key}-{suffix}")
+                   is not None for suffix in ("single", "mixed"))
         assert not service2.repository.list_model_versions(MODEL_SPECS[model_key].model_name)
         assert not service2.registry._require_client().search_registered_models()
     finally:
