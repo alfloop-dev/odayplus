@@ -34,6 +34,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     select_matching_catchment_profile,
     select_matching_market_cell_profile,
     select_matching_site_market_context,
+    with_document_tenant,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -761,8 +762,12 @@ class MarketDataFacade:
 
         def publication(doc: PropertyObservationDocument) -> PropertyObservationDocument:
             # Returned documents differ from the checked ones only in the settled
-            # status of their listings.
-            return replace(doc, listing_observations=[])
+            # status of their listings and the tenant restated on their properties.
+            return replace(
+                doc,
+                listing_observations=[],
+                properties=[with_document_tenant(prop, doc) for prop in doc.properties],
+            )
 
         def check(doc: PropertyObservationDocument) -> None:
             pending = self._check_envelope_tenant(

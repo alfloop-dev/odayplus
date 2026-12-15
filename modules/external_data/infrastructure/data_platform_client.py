@@ -795,6 +795,16 @@ def extract_envelope_tenants(envelope: Any) -> set[str]:
     return tenants
 
 
+def with_document_tenant[ItemT: (PropertyEntity, PropertyListingObservation)](
+    item: ItemT, doc: PropertyObservationDocument
+) -> ItemT:
+    """``item`` as used apart from ``doc``, carrying the tenant its document states."""
+    owner = next(iter(extract_authoritative_envelope_tenants(doc)), None)
+    if owner is None or extract_envelope_tenants(item):
+        return item
+    return replace(item, metadata={**item.metadata, "tenant_id": owner})
+
+
 def check_raw_tenant_integrity(contract_id: str, raw: Mapping[str, Any], doc: Any) -> None:
     """Reject conflicting or dropped tenant identifiers before decoded models lose them."""
     raw_tenants = extract_envelope_tenants(raw)
@@ -4063,6 +4073,37 @@ class DataPlatformClient:
         return []
 
     @staticmethod
+    def _window_names_unit(temporal_grain: str, window: tuple[datetime, datetime]) -> bool:
+        """Whether a window is short enough to stand for one day, week or month."""
+        # Store-local wall time, so a day of 25 hours is still one day.
+        length = window[1].replace(tzinfo=None) - window[0].replace(tzinfo=None)
+        return length <= timedelta(days={"week": 7, "month": 31}.get(temporal_grain, 1))
+
+    @staticmethod
+    def _reported_spans(
+        temporal_grain: str, timezone: ZoneInfo, entry: CoverageCell | DataGap
+    ) -> list[tuple[datetime, datetime]]:
+        """The time an entry speaks for: its window, and the whole unit it reports on.
+
+        Only a surface reporting by window tells parts of one unit apart, so in
+        any other grain part of a day stands for that day, dated or not. Where
+        no grain is declared the day is the smallest unit a date can name.
+        """
+        day, window = DataPlatformClient._published_period(entry, timezone)
+        spans = [] if window is None else [window]
+        if window is not None and temporal_grain == "window":
+            return spans
+        if (
+            day is None
+            and window is not None
+            and DataPlatformClient._window_names_unit(temporal_grain, window)
+        ):
+            day = window[0].date()
+        if day is not None:
+            spans.append(DataPlatformClient._calendar_span(temporal_grain, day, timezone))
+        return spans
+
+    @staticmethod
     def _coverage_cell_periods(temporal_grain: str, timezone: ZoneInfo, cell: CoverageCell) -> set[Any]:
         """Every name of the period a cell reports on, in the unit its surface declares.
 
@@ -4078,9 +4119,7 @@ class DataPlatformClient:
             return {window and tuple(bound.astimezone(UTC) for bound in window)}
         periods: set[Any] = set()
         if window is not None:
-            # Store-local wall time, so a day of 25 hours is still one day.
-            length = window[1].replace(tzinfo=None) - window[0].replace(tzinfo=None)
-            names_unit = length <= timedelta(days={"week": 7, "month": 31}.get(temporal_grain, 1))
+            names_unit = DataPlatformClient._window_names_unit(temporal_grain, window)
             if names_unit or day is None:
                 periods.add(tuple(bound.astimezone(UTC) for bound in window))
             if names_unit and day is None:
@@ -4226,20 +4265,21 @@ class DataPlatformClient:
                 )
                 if same or region.geometry_type == shape.geometry_type == "POINT":
                     verdicts.append(same)
-        spans = []
-        days = []
-        for entry, grain in ((gap, "day"), (cell, surface.temporal_grain)):
-            try:
-                day, window = DataPlatformClient._published_period(entry, timezone)
-                days.append(day)
-                if window is None and day is not None:
-                    window = DataPlatformClient._calendar_span(grain, day, timezone)
-            except OverflowError:
-                window = None
-            spans.append(window)
-        # Only a surface reporting by window tells parts of one business date apart.
-        one_day = surface.temporal_grain != "window" and None not in days and len(set(days)) == 1
-        if not one_day and None not in spans and not DataPlatformClient._spans_overlap(*spans):
+        try:
+            # A gap withdraws the time it names; the cell speaks for its whole unit.
+            withdrawn = DataPlatformClient._reported_spans("window", timezone, gap)
+            reported = DataPlatformClient._reported_spans(surface.temporal_grain, timezone, cell)
+        except OverflowError:
+            withdrawn = reported = []  # Reported with the entry's own period.
+        if (
+            withdrawn
+            and reported
+            and not any(
+                DataPlatformClient._spans_overlap(left, right)
+                for left in withdrawn
+                for right in reported
+            )
+        ):
             return False
         if not all(verdicts):
             return False
@@ -4247,12 +4287,13 @@ class DataPlatformClient:
         return True if verdicts and not names_evidence else None
 
     @staticmethod
-    def _withdrawn_evidence_violations(surface: CoverageSurface, *, fully_published: bool) -> list[str]:
+    def _withdrawn_evidence_violations(surface: CoverageSurface, *, unpublished: int) -> list[str]:
         """Find cells still offered although a gap or reason withdraws their evidence.
 
         Each declaration is followed to the cells it concerns; how many cells
         are blocked for other reasons says nothing about it. One that leaves the
-        cell open must, when every cell is published, be borne by one it may mean.
+        cell open must be borne by cells it may mean, of which at most
+        ``unpublished`` are counted by the surface without being listed.
         """
         try:
             timezone = ZoneInfo(surface.store_timezone)
@@ -4295,7 +4336,7 @@ class DataPlatformClient:
             concerned = concerned_by(gap)
             if any(cell.readiness == "ready" for cell in concerned):
                 violations.append("cells.readiness:contradicts_declared_gap")
-            elif fully_published and not concerned and gap.cell_id is None:
+            elif not unpublished and not concerned and gap.cell_id is None:
                 possible = [cell for cell in surface.cells if verdict(gap, cell) is None]
                 if possible and all(cell.readiness == "ready" for cell in possible):
                     violations.append("cells.readiness:unattributed_declared_gap")
@@ -4334,12 +4375,16 @@ class DataPlatformClient:
             ]
             if not all(bears(reason.code, cell) for cell in concerned):
                 violations.append("cells.readiness:contradicts_declared_reason")
-            elif fully_published and idx < len(surface.readiness_reasons):
-                bearing = [cell for cell in surface.cells if bears(reason.code, cell)]
-                if reason.affected_cell_count > len(bearing) or (
-                    not any(may_concern(reason, cell) for cell in bearing)
-                    and any(may_concern(reason, cell) for cell in surface.cells)
-                ):
+            elif idx < len(surface.readiness_reasons):
+                possible = [cell for cell in surface.cells if may_concern(reason, cell)]
+                bearing = [cell for cell in possible if bears(reason.code, cell)]
+                if len(bearing) == len(possible):
+                    # No cell on offer is in question; the count alone must add up.
+                    needed = reason.affected_cell_count
+                    bearing = [cell for cell in surface.cells if bears(reason.code, cell)]
+                else:
+                    needed = max(reason.affected_cell_count, 1)
+                if needed > len(bearing) + unpublished:
                     violations.append(_UNATTRIBUTED_REASON_VIOLATIONS[reason.code])
         return list(dict.fromkeys(violations))
 
@@ -4678,20 +4723,41 @@ class DataPlatformClient:
                 and freshness.stale_cell_count < max([actual_stale_cells, *declared_stale_counts])
             ):
                 violations.append("freshness.stale_cell_count:understates_stale_cells")
-        # When every cell is published, stale evidence the surface reports must be
-        # visible on a cell, or the expired one would be read as fresh.
+        # A surface may list only some of the cells it counts. What it reports as
+        # unusable beyond the listed ones must fit in the rest, or an expired cell
+        # would be read as fresh.
         breakdown = surface.state_breakdown
-        fully_published = sum(
-            getattr(breakdown, name) for name in _COVERAGE_STATE_COUNT_FIELDS
-        ) == len(surface.cells)
-        withdrawn = self._withdrawn_evidence_violations(surface, fully_published=fully_published)
-        if fully_published:
-            if freshness.stale_cell_count > actual_stale_cells or (
-                actual_stale_cells == 0 and freshness_state == "stale"
-            ):
-                withdrawn.append(_UNATTRIBUTED_REASON_VIOLATIONS[_STALE_REASON_CODE])
-            if freshness.unknown_cell_count > actual_unknown_cells:
-                withdrawn.append(_UNATTRIBUTED_REASON_VIOLATIONS[_UNKNOWN_FRESHNESS_REASON_CODE])
+        unpublished = 0
+        for name in _COVERAGE_STATE_COUNT_FIELDS:
+            unlisted = getattr(breakdown, name) - sum(cell.state == name for cell in surface.cells)
+            if unlisted < 0:
+                violations.append(f"state_breakdown.{name}:understates_published_cells")
+            unpublished += max(unlisted, 0)
+        withdrawn = self._withdrawn_evidence_violations(surface, unpublished=unpublished)
+        offered_as_fresh = any(cell.readiness == "ready" for cell in surface.cells) and all(
+            cell.freshness_state == "fresh" for cell in surface.cells
+        )
+        unseen = {
+            # A cell has one freshness state, so no unlisted cell counts for both.
+            _STALE_REASON_CODE: max(
+                freshness.stale_cell_count, *declared_stale_counts, int(freshness_state == "stale")
+            )
+            - actual_stale_cells,
+            _UNKNOWN_FRESHNESS_REASON_CODE: max(
+                freshness.unknown_cell_count,
+                *(
+                    reason.affected_cell_count
+                    for reason in surface.readiness_reasons
+                    if reason.code == _UNKNOWN_FRESHNESS_REASON_CODE
+                ),
+                int(freshness_state == "unknown" and offered_as_fresh),
+            )
+            - actual_unknown_cells,
+        }
+        if sum(max(count, 0) for count in unseen.values()) > unpublished:
+            withdrawn.extend(
+                _UNATTRIBUTED_REASON_VIOLATIONS[code] for code, count in unseen.items() if count > 0
+            )
         violations.extend(dict.fromkeys(withdrawn))
         if surface_readiness == "ready":
             if freshness_state in ("stale", "unknown"):
@@ -5326,7 +5392,11 @@ class DataPlatformClient:
                     },
                 )
             settled.append(settled_obs)
-        return replace(doc, listing_observations=settled)
+        return replace(
+            doc,
+            listing_observations=settled,
+            properties=[with_document_tenant(prop, doc) for prop in doc.properties],
+        )
 
     def _fetch_property_observation_document(
         self,
@@ -5398,7 +5468,7 @@ class DataPlatformClient:
             raise self._property_not_found(property_id)
         if accept is not None:
             accept(*publishers)
-        return prop
+        return with_document_tenant(prop, publishers[0])
 
     def get_listing_observation(
         self, listing_id: str, *, tenant_id: str | None = None
@@ -5590,12 +5660,11 @@ class DataPlatformClient:
         lone = select_matching_listing_observation(seed.listing_observations)
         if lone is not None:
             return self._listing_evidence(seed, lone, tenant_id=tenant_id, check=check)
+        entity = select_matching_property_entity(seed.properties, allow_singleton_fallback=True)
         return PropertyListingEvidence(
             observation_document=seed,
             documents=(seed,),
-            property_entity=select_matching_property_entity(
-                seed.properties, allow_singleton_fallback=True
-            ),
+            property_entity=entity and with_document_tenant(entity, seed),
             status_history=select_matching_status_history(
                 seed.status_histories, listing_obs=None, target_prop_id=None
             ),
@@ -5657,7 +5726,7 @@ class DataPlatformClient:
         return PropertyListingEvidence(
             observation_document=anchor,
             documents=tuple(documents),
-            property_entity=entity,
+            property_entity=with_document_tenant(entity, anchor),
             status_history=history,
         )
 
@@ -5805,17 +5874,11 @@ class DataPlatformClient:
         effective_status = resolve_effective_listing_status(observation, status_history)
         if effective_status != observation.listing_status:
             observation = replace(observation, listing_status=effective_status)
-        # The listing leaves its document here, so it carries the tenant stated there.
-        owner = next(iter(extract_authoritative_envelope_tenants(anchor)), None)
-        if owner is not None and not extract_envelope_tenants(observation):
-            observation = replace(
-                observation, metadata={**observation.metadata, "tenant_id": owner}
-            )
         return PropertyListingEvidence(
             observation_document=anchor,
             documents=tuple(evidence_docs),
-            listing_observation=observation,
-            property_entity=entity,
+            listing_observation=with_document_tenant(observation, anchor),
+            property_entity=entity and with_document_tenant(entity, property_docs[0]),
             status_history=status_history,
         )
 

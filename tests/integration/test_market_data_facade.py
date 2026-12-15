@@ -8021,3 +8021,127 @@ def test_round18_every_part_of_the_intake_evidence_is_held_to_the_tenant(
     for tenant_id in ("tenant-alpha", "tenant-beta"):
         payload = bridge.create_evidentiary_intake_payload(unowned, tenant_id=tenant_id)
         assert payload["metadata"]["tenant_id"] == tenant_id
+
+
+# ===========================================================================
+# Round 19: a property read on its own keeps its tenant and its identity
+# ===========================================================================
+
+
+def _round19_property_document(base, tenant_id, *, property_id="prop-tw-001"):
+    doc = _round12_doc(base, "properties")
+    doc["metadata"] = {"tenant_id": tenant_id}
+    doc["properties"][0].update(
+        {"property_id": property_id, "normalized_address": "Second address"}
+    )
+    assert _raw_schema_errors(_PROP_OBS, doc) == []
+    return doc
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_round19_property_of_another_tenant_cannot_supply_the_intake_address(
+    sample_property_observation_payload, site_reviewer_principal, foreign_tenant_principal, reverse
+):
+    docs = [
+        sample_property_observation_payload,
+        _round19_property_document(sample_property_observation_payload, "tenant-beta"),
+    ]
+    facade, bridge, engine = _round12_stack(docs[::-1] if reverse else docs)
+    alpha = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    beta = {"tenant_id": "tenant-beta", "principal": foreign_tenant_principal}
+
+    own = bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **alpha)
+    document_id = "prop-r12-0" if reverse else "prop-r12-1"
+    foreign_document = facade.get_property_observation_document(document_id, **beta)
+    foreign_evidence = facade.get_property_listing_evidence(property_id="prop-tw-001", **beta)
+    foreign = [
+        facade.get_property_entity("prop-tw-001", **beta),
+        foreign_evidence.property_entity,
+        foreign_evidence.observation_document.properties[0],
+        foreign_document.properties[0],
+    ]
+    for entity in foreign:
+        assert entity.normalized_address == "Second address"
+        for tenant_id in ("tenant-alpha", "tenant-beta"):
+            with pytest.raises(MarketDataAuthorizationError) as exc:
+                bridge.create_evidentiary_intake_payload(
+                    own.listing_observation, property_entity=entity, tenant_id=tenant_id
+                )
+            assert exc.value.code == "cross_tenant_access_denied"
+
+    # The tenant's own property, however it was read, still supplies the address.
+    own_document = facade.get_property_observation_document(
+        "prop-r12-1" if reverse else "prop-r12-0", **alpha
+    )
+    for entity in (
+        own.property_entity,
+        own.observation_document.properties[0],
+        own_document.properties[0],
+        facade.get_property_entity("prop-tw-001", **alpha),
+    ):
+        intake = bridge.create_evidentiary_intake_payload(
+            own.listing_observation, property_entity=entity, tenant_id="tenant-alpha"
+        )
+        assert intake["address_raw"] == "No. 1, Sec. 5, Xinyi Rd."
+        assert intake["is_evidentiary"] is True
+
+
+def test_round19_property_keeps_the_fields_and_tenant_it_was_published_with(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    base = copy.deepcopy(sample_property_observation_payload)
+    base["properties"][0]["metadata"] = {"survey": "2026-Q3"}
+    facade, _, _ = _round12_stack([base])
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    entity = facade.get_property_entity("prop-tw-001", **scope)
+    assert entity.metadata == {"survey": "2026-Q3", "tenant_id": "tenant-alpha"}
+
+    # A tenant nobody stated is not invented, even for a caller naming one.
+    unowned = copy.deepcopy(base)
+    unowned["metadata"] = {}
+    facade, _, _ = _round12_stack([unowned], enforce_auth=False)
+    assert facade.get_property_entity("prop-tw-001").metadata == {"survey": "2026-Q3"}
+
+
+def test_round19_intake_and_enrichment_need_evidence_of_the_observed_listing(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    from types import SimpleNamespace
+
+    base = copy.deepcopy(sample_property_observation_payload)
+    base["status_histories"] = [_round12_history("ACTIVE")]
+    other = _round19_property_document(base, "tenant-alpha", property_id="prop-other")
+    facade, bridge, _ = _round12_stack([base, other])
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    own = bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope)
+    elsewhere = facade.get_property_entity("prop-other", **scope)
+    assert elsewhere.normalized_address == "Second address"
+    assert own.status_history is not None
+
+    mixed = {
+        "properties.property_id:mismatch": {"property_entity": elsewhere},
+        "status_histories.listing_obs_id:mismatch": {
+            "status_history": replace(own.status_history, listing_obs_id="list-obs-002")
+        },
+        "status_histories.property_id:mismatch": {
+            "status_history": replace(own.status_history, property_id="prop-other")
+        },
+    }
+    for violation, part in mixed.items():
+        enrichment = replace(own, **part)
+        with pytest.raises(MarketDataValidationError) as exc:
+            _round12_intake(bridge, enrichment)
+        assert exc.value.details["integrity_violations"] == [violation]
+        draft = SimpleNamespace(property_entity_id=None, listing_observation_id=None)
+        with pytest.raises(MarketDataValidationError) as exc:
+            bridge.enrich_candidate_site(draft, enrichment)
+        assert exc.value.details["integrity_violations"] == [violation]
+        assert draft == SimpleNamespace(property_entity_id=None, listing_observation_id=None)
+
+    draft = SimpleNamespace(property_entity_id=None, listing_observation_id=None)
+    bridge.enrich_candidate_site(draft, own)
+    assert (draft.property_entity_id, draft.listing_observation_id) == (
+        "prop-tw-001",
+        "list-obs-001",
+    )
+    assert _round12_intake(bridge, own)["address_raw"] == "No. 1, Sec. 5, Xinyi Rd."

@@ -1161,6 +1161,9 @@ def _coverage_surface_with(
     payload["tenant_id"] = tenant_id
     payload["readiness"] = readiness
     payload["cells"] = cells
+    # The surface counts at least the cells it lists.
+    for cell in cells:
+        payload["state_breakdown"][cell["state"]] += 1
     return payload
 
 
@@ -2722,6 +2725,7 @@ def test_round7_coverage_cell_completeness_and_freshness_evaluated_at(
     valid_empty_ready["cells"][0]["is_complete"] = True
     valid_empty_ready["cells"][0]["negative_evidence_valid"] = True
     valid_empty_ready["cells"][0]["readiness"] = "ready"
+    valid_empty_ready["state_breakdown"]["empty"] = 1
 
     # Positive 2: legitimate blocked surface with source_error cell (is_complete=False, negative_evidence_valid=False, readiness=blocked) returns 200.
     valid_blocked_gap = _base_ready_surface()
@@ -2730,6 +2734,7 @@ def test_round7_coverage_cell_completeness_and_freshness_evaluated_at(
         {"code": "source_error", "severity": "blocking", "detail": "upstream source error"}
     ]
     valid_blocked_gap["cells"][0]["state"] = "source_error"
+    valid_blocked_gap["state_breakdown"]["source_error"] = 1
     valid_blocked_gap["cells"][0]["observed_count"] = 0
     valid_blocked_gap["cells"][0]["is_complete"] = False
     valid_blocked_gap["cells"][0]["negative_evidence_valid"] = False
@@ -4839,3 +4844,239 @@ def test_round18_batch_still_scopes_each_document_to_the_tenant(
     for documents in ([own, foreign], [foreign, own]):
         for order in (names, names[::-1]):
             assert _served(_read_batch(kind, documents, order)) == [names[0]]
+
+
+# ---------------------------------------------------------------------------
+# Round 19: totals bound what may be unseen; a batch names each cell once
+# ---------------------------------------------------------------------------
+
+
+def _counted_surface(
+    base: dict[str, Any], total: int, code: str, declared: int, *, by: str = "both"
+) -> dict[str, Any]:
+    """One ready cell of ``total``, of which ``declared`` are reported as unusable."""
+    surf = _scoped_surface(base)
+    surf["state_breakdown"]["complete"] = surf["search_completeness"]["complete"] = total
+    if by in ("both", "count"):
+        if code == "stale_beyond_sla":
+            surf["freshness"].update({"state": "stale", "stale_cell_count": declared})
+        elif code == "freshness_unknown":
+            surf["freshness"].update({"state": "unknown", "unknown_cell_count": declared})
+    if by in ("both", "reason"):
+        surf["readiness_reasons"] = [
+            {**_reason(code, "blocking"), "affected_cell_count": declared}
+        ]
+        if code == "stale_beyond_sla":
+            surf["freshness"].update({"state": "stale", "stale_cell_count": declared})
+    return surf
+
+
+@pytest.mark.parametrize(
+    "code,by",
+    [
+        *((code, by) for code in ("stale_beyond_sla", "freshness_unknown") for by in ("both", "count", "reason")),
+        ("quarantined_partition", "reason"),  # The surface has no count of its own for these.
+    ],
+)
+def test_round19_unpublished_cells_bound_what_may_be_unusable_elsewhere(
+    sample_coverage_surface_payload: dict[str, Any], code: str, by: str
+) -> None:
+    unattributed = {
+        "stale_beyond_sla": "freshness.stale_cell_count:unattributed_stale_cells",
+        "freshness_unknown": "freshness.unknown_cell_count:unattributed_unknown_cells",
+        "quarantined_partition": "cells.readiness:unattributed_quarantined_cells",
+    }[code]
+    for total, declared in ((1, 1), (2, 2), (2, 3), (5, 5), (5, 9)):
+        surf = _counted_surface(sample_coverage_surface_payload, total, code, declared, by=by)
+        assert _coverage_violations(_read_ready(surf)) == [unattributed], (total, declared)
+    # As long as the cells left out can account for all of them, this one is usable.
+    for total, declared in ((2, 1), (5, 1), (5, 4)):
+        surf = _counted_surface(sample_coverage_surface_payload, total, code, declared, by=by)
+        resp = _read_ready(surf)
+        assert resp.status_code == 200, resp.text
+        assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150]
+
+
+@pytest.mark.parametrize("state", ["stale", "unknown"])
+def test_round19_surface_freshness_needs_a_cell_that_may_account_for_it(
+    sample_coverage_surface_payload: dict[str, Any], state: str
+) -> None:
+    """A surface calling itself stale or undated cannot list only cells offered as fresh."""
+    for total, status in ((1, 422), (2, 200)):
+        surf = _scoped_surface(sample_coverage_surface_payload)
+        surf["state_breakdown"]["complete"] = surf["search_completeness"]["complete"] = total
+        surf["freshness"]["state"] = state
+        assert _read_ready(surf).status_code == status
+
+
+def test_round19_one_unseen_cell_is_not_both_stale_and_of_unknown_age(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    for total, usable in ((2, False), (3, True)):
+        surf = _counted_surface(sample_coverage_surface_payload, total, "stale_beyond_sla", 1)
+        surf["freshness"]["unknown_cell_count"] = 1
+        resp = _read_ready(surf)
+        assert (resp.status_code == 200) is usable, resp.text
+    # Evidence that expired may also be quarantined: one unseen cell can bear both.
+    surf = _counted_surface(sample_coverage_surface_payload, 2, "stale_beyond_sla", 1)
+    surf["readiness_reasons"].append(_reason("quarantined_partition", "blocking"))
+    assert _read_ready(surf).status_code == 200
+
+
+def test_round19_affected_count_is_not_borne_by_cells_the_reason_rules_out(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """A cell blocked over other evidence cannot stand in for one still offered."""
+    surf = _two_proof_surface(sample_coverage_surface_payload)
+    third = json.loads(json.dumps(surf["cells"][1]))
+    third.update({"cell_id": "89283082807ffff", "h3_index": "89283082807ffff"})
+    third["coverage_ids"] = ["proof-3"]
+    surf["cells"].append(third)
+    surf["cells"][0].pop("coverage_ids")  # It may rest on proof-2 too.
+    states = [cell["state"] for cell in surf["cells"]]
+    for name in surf["state_breakdown"]:
+        surf["state_breakdown"][name] = states.count(name)
+    for affected, usable in ((1, True), (2, False)):
+        surf["readiness_reasons"] = [
+            {
+                **_reason("quarantined_partition", "blocking"),
+                "affected_cell_count": affected,
+                "coverage_ids": ["proof-2"],
+            }
+        ]
+        resp = _read_ready(surf)
+        assert (resp.status_code == 200) is usable, resp.text
+
+
+def test_round19_state_counts_cover_every_published_cell(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    for counts in ({"complete": 0}, {"complete": 0, "empty": 1}, {"complete": 0, "unknown": 7}):
+        surf = _scoped_surface(sample_coverage_surface_payload)
+        surf["state_breakdown"].update(counts)
+        assert _coverage_violations(_read_ready(surf)) == [
+            "state_breakdown.complete:understates_published_cells"
+        ]
+    surf["state_breakdown"].update({"complete": 1, "unknown": 7})
+    assert _read_ready(surf).status_code == 200
+
+
+_HALF_DAYS = (
+    _window("2026-08-13T00:00:00+08:00", "2026-08-13T12:00:00+08:00"),
+    _window("2026-08-13T12:00:00+08:00", "2026-08-14T00:00:00+08:00"),
+)
+
+
+@pytest.mark.parametrize("gap_dated", [True, False])
+@pytest.mark.parametrize("cell_dated", [True, False])
+@pytest.mark.parametrize(
+    "code,kind", [("quarantined_partition", "quarantined"), ("stale_beyond_sla", "stale")]
+)
+def test_round19_gap_period_follows_the_grain_not_the_optional_date(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    code: str,
+    kind: str,
+    cell_dated: bool,
+    gap_dated: bool,
+) -> None:
+    def read(grain: str, cell: dict[str, Any], gap: dict[str, Any]) -> Any:
+        surf = _scoped_surface(sample_coverage_surface_payload)
+        surf["temporal_grain"] = grain
+        for entry_period in ("business_date", "time_window"):
+            surf["cells"][0].pop(entry_period, None)
+        surf["cells"][0].update(cell)
+        surf["blockers"] = [
+            _invalidating_gap(
+                sample_data_gap_payload,
+                code,
+                kind,
+                **{"entity_type": "store", "entity_id": "store-101", **gap},
+            )
+        ]
+        return _read_ready(surf)
+
+    def dated(window: dict[str, Any], on: bool, day: str = "2026-08-13") -> dict[str, Any]:
+        return {**window, **({"business_date": day} if on else {})}
+
+    refused = ["cells.readiness:contradicts_declared_gap"]
+    utc_morning = _window("2026-08-12T16:00:00Z", "2026-08-13T04:00:00Z")
+    overnight = _window("2026-08-12T18:00:00+08:00", "2026-08-13T06:00:00+08:00")
+    for first, second in (_HALF_DAYS, _HALF_DAYS[::-1], (utc_morning, _HALF_DAYS[1])):
+        cell, gap = dated(first, cell_dated), dated(second, gap_dated)
+        for grain in ("business_date", "day", "week", "month", "none"):
+            assert _coverage_violations(read(grain, cell, gap)) == refused, grain
+        resp = read("window", cell, gap)
+        assert resp.status_code == 200, resp.text
+
+    # A gap reaching into the day concerns it, also where the cell's own hours end.
+    cell = dated(_HALF_DAYS[1], cell_dated)
+    assert _coverage_violations(read("business_date", cell, overnight)) == refused
+
+    # A neighbouring day is another period, unless the surface reports by week or month.
+    day_before = dated(
+        _window("2026-08-12T12:00:00+08:00", "2026-08-13T00:00:00+08:00"), gap_dated, "2026-08-12"
+    )
+    cell = dated(_HALF_DAYS[0], cell_dated)
+    for grain, usable in (("business_date", True), ("day", True), ("week", False), ("month", False)):
+        assert (read(grain, cell, day_before).status_code == 200) is usable, grain
+    for grain in ("business_date", "day", "week", "month", "window", "none"):
+        resp = read(grain, cell, dated(_JULY, gap_dated, "2026-07-15"))
+        assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("layout", ["split", "merged"])
+def test_round19_one_batch_cannot_serve_two_cells_under_one_id(
+    sample_market_cell_payload: dict[str, Any], layout: str, reverse: bool
+) -> None:
+    h3_indexes = ["8928308280fffff", "89283082803ffff"]
+    order = h3_indexes[::-1] if reverse else h3_indexes
+
+    def documents(*cell_ids: str) -> list[dict[str, Any]]:
+        docs = [
+            _batch_document(sample_market_cell_payload, "cells", idx, "a", place="item")
+            for idx in range(2)
+        ]
+        for doc, cell_id, rent in zip(docs, cell_ids, (2500.0, 4000.0), strict=True):
+            doc["cells"][0]["cell_id"] = cell_id
+            doc["cells"][0]["rent"]["mean_rent_per_ping"] = rent
+        if layout == "merged":
+            docs[0]["cells"] += docs[1]["cells"]
+            docs = docs[:1]
+        return docs[::-1] if reverse else docs
+
+    for query in ({}, {"admin_code": "nowhere"}):
+        assert "cells:ambiguous_target" in _coverage_violations(
+            _read_batch("cells", documents("other-001", "other-001"), order, **query)
+        )
+    # Each is readable by its own place, and other IDs or aliases stay one batch.
+    if layout == "split":
+        for h3_index in order:
+            same_id = documents("other-001", "other-001")
+            assert _served(_read_batch("cells", same_id, [h3_index])) == ["other-001"]
+    distinct = documents("other-001", "other-002")
+    assert sorted(_served(_read_batch("cells", distinct, order))) == ["other-001", "other-002"]
+    assert _served(_read_batch("cells", distinct, ["other-001", h3_indexes[0]])) == [
+        "other-001",
+        "other-001",
+    ]
+
+
+def test_round19_listing_one_document_refuses_two_cells_under_one_id(
+    sample_market_cell_payload: dict[str, Any],
+) -> None:
+    """Reading a whole document is held to the same identity as reading by ID."""
+
+    def read(**second: Any) -> Any:
+        docs = [
+            _batch_document(sample_market_cell_payload, "cells", idx, "a", place="item")
+            for idx in range(2)
+        ]
+        docs[1]["cells"][0].update(second)
+        docs[0]["cells"] += docs[1]["cells"]
+        return _read_batch("cells", docs[:1], [])
+
+    conflict = read(cell_id="cell-a")
+    assert _coverage_violations(conflict) == ["cells:ambiguous_target"]
+    assert _served(read()) == ["cell-a", "cell-b"]

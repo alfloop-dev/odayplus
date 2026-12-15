@@ -232,12 +232,42 @@ class AssistedListingPlatformBridge:
             expected_version=expected_version,
         )
 
+    @staticmethod
+    def _require_one_listing(
+        observation: PropertyListingObservation,
+        property_entity: PropertyEntity | None,
+        status_history: ListingStatusHistory | None,
+    ) -> None:
+        """Refuse parts read separately unless each is about the observed listing."""
+        violations: list[str] = []
+        if property_entity is not None and property_entity.property_id != observation.property_id:
+            violations.append("properties.property_id:mismatch")
+        if status_history is not None:
+            for name in ("listing_obs_id", "property_id"):
+                if getattr(status_history, name) != getattr(observation, name):
+                    violations.append(f"status_histories.{name}:mismatch")
+        if violations:
+            raise MarketDataValidationError(
+                "Evidence describes another property or listing than the observation",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "listing_obs_id": observation.listing_obs_id,
+                    "integrity_violations": violations,
+                },
+            )
+
     def enrich_candidate_site(
         self,
         draft: CandidateSiteDraft,
         enrichment: ObservationEnrichment,
     ) -> CandidateSiteDraft:
         """Enrich a candidate site draft with platform observation metadata and rent benchmarks."""
+        if enrichment.listing_observation is not None:
+            self._require_one_listing(
+                enrichment.listing_observation,
+                enrichment.property_entity,
+                enrichment.status_history,
+            )
         if not enrichment.is_evidentiary or (
             enrichment.listing_observation is not None
             and _resolve_effective_listing_status(
@@ -290,7 +320,8 @@ class AssistedListingPlatformBridge:
 
         Maintains Single Listing Authority: this produces an evidentiary intake record
         subject to normal odayplus intake validation, review, and promotion.
-        Evidence stating a tenant can only become an intake record of that tenant.
+        Evidence stating a tenant can only become an intake record of that tenant,
+        and its address and status only come from the property and listing observed.
         """
         violations: list[str] = []
         for req_field in ("listing_obs_id", "property_id", "channel"):
@@ -330,6 +361,8 @@ class AssistedListingPlatformBridge:
                     "integrity_violations": ["tenant_id:conflict"],
                 },
             )
+
+        self._require_one_listing(observation, property_entity, status_history)
 
         conflicts = (observation.metadata or {}).get(LISTING_EVIDENCE_CONFLICTS_KEY)
         if conflicts:

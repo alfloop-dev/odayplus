@@ -388,6 +388,7 @@ class MarketIntelligenceService:
         if cell_ids:
             results: list[MarketCellProfile] = []
             seen_digests: dict[tuple[str, ...], str] = {}
+            seen_cells: dict[str, MarketCellProfile] = {}
             for cell_id in cell_ids:
                 try:
                     cell = self._read_cell(
@@ -398,6 +399,8 @@ class MarketIntelligenceService:
                         principal=principal,
                         seen_digests=seen_digests,
                     )
+                    # Before filtering: a filter must not choose between two cells.
+                    self._already_read(cell.cell_id, cell, seen_cells, collection="cells")
                     if h3_resolution is not None and cell.h3_resolution != h3_resolution:
                         continue
                     if admin_code is not None and cell.admin_code != admin_code:
@@ -416,6 +419,9 @@ class MarketIntelligenceService:
                 principal=principal,
             )
             filtered = list(doc.cells)
+            listed: dict[str, MarketCellProfile] = {}
+            for cell in filtered:
+                self._already_read(cell.cell_id, cell, listed, collection="cells")
             if h3_resolution is not None:
                 filtered = [c for c in filtered if c.h3_resolution == h3_resolution]
             if admin_code is not None:
@@ -446,6 +452,28 @@ class MarketIntelligenceService:
                 "Documents read together publish conflicting component manifests",
                 details={"resource_id": item_id, "integrity_violations": violations},
             )
+
+    @staticmethod
+    def _already_read(
+        item_id: str, item: Any, seen: dict[str, Any], *, collection: str
+    ) -> bool:
+        """Whether one result already holds this item, refusing two items under one ID.
+
+        An item may be asked for twice, by its ID and by its H3 index; but two
+        places, or two accounts of one, cannot share an ID within a result.
+        """
+        if item_id not in seen:
+            seen[item_id] = item
+            return False
+        if seen[item_id] != item:
+            raise MarketIntelligenceValidationError(
+                f"Ambiguous duplicate identifier in {collection}: {item_id}",
+                details={
+                    "candidate_id": item_id,
+                    "integrity_violations": [f"{collection}:ambiguous_target"],
+                },
+            )
+        return True
 
     def _read_site(
         self,
@@ -639,18 +667,8 @@ class MarketIntelligenceService:
                     "Candidate identifier must be a non-empty string",
                     details={"integrity_violations": ["candidate_id:invalid"]},
                 )
-            existing = seen_candidates.get(cand_id)
-            if existing is not None:
-                if existing != c:
-                    raise MarketIntelligenceValidationError(
-                        f"Ambiguous duplicate candidate identifier: {cand_id}",
-                        details={
-                            "candidate_id": cand_id,
-                            "integrity_violations": ["candidates:ambiguous_target"],
-                        },
-                    )
+            if self._already_read(cand_id, c, seen_candidates, collection="candidates"):
                 continue
-            seen_candidates[cand_id] = c
             deduped_candidates.append(c)
             readiness_breakdown[cand_id] = c.overall_readiness
             missing_domains_by_candidate[cand_id] = list(c.missing_domains)
