@@ -4450,6 +4450,110 @@ def test_joint_multiperiod_period_caps_diagnose_resource_periods_and_required_ac
     assert all(d.violated_constraint != "combined_constraints" for d in budget_inf.diagnostics)
 
 
+def test_cross_resource_period_caps_preserve_joint_trajectory_conflict(monkeypatch) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    service = NetPlanService(repository=InMemoryNetPlanRepository())
+    rows = [
+        {
+            "store_id": "STR-A", "period_key": pk,
+            "baseline_gross_margin": 100.0, "keep_risk": 0.0, "improve_risk": 0.0,
+            "improve_cost": 1.0,
+            "labour_headcount": {"KEEP": 0, "IMPROVE": 1, "MOVE": 0, "EXIT": 0},
+            "source_snapshot_ids": [f"sim-{pk}"],
+        }
+        for pk in ("2026Q4", "2027Q1")
+    ]
+    for raised in (None, "labour", "budget"):
+        constraints = NetPlanConstraints(
+            max_budget=100, enforce_multiperiod_sequencing=True,
+            min_action_counts={NetworkAction.IMPROVE: 1},
+            max_labour_headcount_by_period={"2026Q4": int(raised == "labour"), "2027Q1": 1},
+            max_budget_by_period={"2026Q4": 1, "2027Q1": int(raised == "budget")},
+        )
+        scenario = service.create_scenario(
+            tenant_id="sim-joint", scenario_name="cross-resource",
+            planning_horizon="2026-10-01..2027-03-31", constraints=constraints,
+            existing_stores=rows, correlation_id="sim-joint",
+        )
+        cp = service.solve(scenario.scenario_id, alternative_limit=2).result
+        mip = planning.solve_network_plan(
+            options_by_entity=scenario.options_by_entity, constraints=constraints, alternative_limit=2,
+        )
+        for result in (cp, mip):
+            assert validate_network_plan_solve_result(
+                options_by_entity=scenario.options_by_entity, constraints=constraints,
+                solve_result=result, alternative_limit=None, expected_solver_version=result.solver_version,
+            ) == ()
+            if raised is None:
+                assert result.infeasible
+                text = " | ".join(str(d) for d in result.diagnostics)
+                for required in ("max_labour_headcount_by_period.2026Q4", "max_budget_by_period.2027Q1", "min_action_counts.IMPROVE=1"):
+                    assert required in text
+                assert "combined_constraints" not in text
+            else:
+                assert result.solver_status == "optimal"
+                assert [(a.period_key, a.action) for a in result.selected_actions] == [
+                    ("2026Q4", NetworkAction.IMPROVE if raised == "labour" else NetworkAction.KEEP),
+                    ("2027Q1", NetworkAction.KEEP if raised == "labour" else NetworkAction.IMPROVE),
+                ]
+
+
+def _compare_raw_management_actions(scenario, result, actions):
+    baseline = ManagementBaselineInput(
+        baseline_id=scenario.scenario_id, baseline_name=scenario.scenario_name,
+        scenario_id=scenario.scenario_id, actions_by_entity=actions,
+        approval_receipt_id="SIM-APR", source_snapshot_ids=tuple(sorted({
+            snap for a in result.selected_actions for snap in a.source_snapshot_ids
+        })), scope=f"tenant:{scenario.tenant_id}", release_id=scenario.planning_horizon,
+    )
+    receipt = ManagementApprovalReceipt(
+        receipt_id="SIM-APR", source_system="govern", principal_id="exec-1",
+        principal_role="executive", decision="APPROVED", approval_reference_id="SIM-GOV",
+        issued_at="2026-10-01T00:00:00Z", expires_at="2027-10-01T00:00:00Z",
+        scenario_id=scenario.scenario_id, baseline_id=baseline.baseline_id,
+        baseline_name=baseline.baseline_name, scope=baseline.scope, release_id=baseline.release_id,
+        policy_version=scenario.constraints.policy_version, actions_by_entity=actions,
+        source_snapshot_ids=baseline.source_snapshot_ids,
+        baseline_content_hash=baseline.compute_canonical_hash(constraints=scenario.constraints, risk_penalty=100_000.0),
+        solver_problem_hash=compute_solver_problem_hash(scenario.options_by_entity, scenario.constraints, 100_000.0, 2),
+        receipt_hash="",
+    )
+    receipt = replace(receipt, receipt_hash=receipt.compute_receipt_hash())
+    return compare_solver_against_management_baseline(
+        options_by_entity=scenario.options_by_entity, constraints=scenario.constraints,
+        solve_result=result, baseline=baseline, alternative_limit=2,
+        approval_verifier=FixedManagementApprovalReceiptVerifier(
+            receipts={receipt.receipt_id: receipt}, source_system="govern", principal_id="exec-1",
+            principal_role="executive", clock=lambda: datetime(2026, 10, 2, tzinfo=UTC),
+        ),
+    )
+
+
+def test_first_period_exit_raw_signature_replays_management_baseline(monkeypatch) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    service = NetPlanService(repository=InMemoryNetPlanRepository())
+    scenario = service.create_scenario(
+        tenant_id="sim-exit", scenario_name="first-exit", planning_horizon="2026-10-01..2027-03-31",
+        constraints=NetPlanConstraints(
+            max_budget=100, enforce_multiperiod_sequencing=True,
+            min_action_counts={NetworkAction.EXIT: 1},
+            max_action_counts={NetworkAction.KEEP: 0, NetworkAction.IMPROVE: 0, NetworkAction.MOVE: 0},
+        ),
+        existing_stores=[{
+            "store_id": "STR-A", "period_key": pk, "baseline_gross_margin": 100,
+            "source_snapshot_ids": [f"sim-{pk}"],
+        } for pk in ("2026Q4", "2027Q1")], correlation_id="sim-exit",
+    )
+    cp = service.solve(scenario.scenario_id, alternative_limit=2).result
+    mip = planning.solve_network_plan(options_by_entity=scenario.options_by_entity, constraints=scenario.constraints, alternative_limit=2)
+    for result in (cp, mip):
+        assert [(a.period_key, a.action) for a in result.selected_actions] == [("2026Q4", NetworkAction.EXIT)]
+        actions = dict(optimizer._action_slot_key_pairs(result.selected_actions))
+        comparison = _compare_raw_management_actions(scenario, mip, actions)
+        assert comparison.baseline_feasible is True
+        assert comparison.baseline_constraint_violations == ()
+
+
 def test_multiperiod_period_key_delimiter_rejected_and_at_in_entity_id_preserved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
