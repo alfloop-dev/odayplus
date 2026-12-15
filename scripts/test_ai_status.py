@@ -10179,6 +10179,226 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             if event["target_display_name"] == self.FORMER:
                 self.assertIn(event["event_id"], earlier)
 
+    def test_remote_head_or_pr_drift_keeps_the_handoff_while_merged_deleted_branch_settles(self) -> None:
+        """Remote branch/PR SHA must still match the submission; merged deleted branches still settle."""
+        real_task_pr_ci_status = ai_status.task_pr_ci_status
+
+        # Case A: Remote branch moved from H1 to H2 while board and local H1 stayed unchanged.
+        sent = self.left_behind()
+        h2 = "2" * 40
+        config = self.scan_config()
+        runtime = self.runtime_state.load_runtime_state(config)
+        launched: list[Any] = []
+        with mock.patch.object(ai_status, "resolve_task_sha", return_value=h2):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [sent])
+            entry = ai_status.load_logs()[-1]
+            self.assertNotIn("superseded_handoffs", entry)
+            (reported,) = entry["unproven_handoffs"]
+            self.assertIn(h2[:12], reported["reason"])
+            self.assertIn(self.head[:12], reported["reason"])
+            self.assertIn(reported["reason"], output.getvalue())
+            # Dispatcher also refuses stale H1 so the new reviewer never gets a mismatched candidate.
+            self.tick(config, runtime, launched)
+            self.assertEqual(launched, [])
+
+        # Case B: Remote branch missing or unverifiable for an unmerged submission.
+        for name, patch_kwargs, expected in (
+            ("branch_missing", {"return_value": None}, "missing on origin"),
+            ("ls_remote_error", {"side_effect": RuntimeError("git ls-remote timed out")}, "could not be verified"),
+        ):
+            with self.subTest(case=name):
+                with mock.patch.object(ai_status, "resolve_task_sha", **patch_kwargs):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        state = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                entry = ai_status.load_logs()[-1]
+                self.assertNotIn("superseded_handoffs", entry)
+                (reported,) = entry["unproven_handoffs"]
+                self.assertIn(expected, reported["reason"])
+                self.assertIn(reported["reason"], output.getvalue())
+
+        # Case C: PR head drifted or PR state is unverifiable / non-OPEN; OPEN with pending CI still settles.
+        with self.subTest(case="real_task_pr_ci_status_head_drift"):
+            drifted_pr = {
+                "number": 4242,
+                "state": "OPEN",
+                "headRefOid": "3" * 40,
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "CI/orchestrator", "status": "COMPLETED", "conclusion": "SUCCESS"}
+                ],
+            }
+            with (
+                mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                mock.patch.object(ai_status, "run_gh_json_command", return_value=drifted_pr),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [sent])
+            (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+            self.assertIn("PR #4242", reported["reason"])
+            self.assertIn(reported["reason"], output.getvalue())
+
+        for name, ci_patch, expected in (
+            ("pr_unverifiable", {"return_value": (None, "unknown")}, "PR #4242"),
+            ("pr_closed", {"return_value": ("CLOSED", "success")}, "state is 'CLOSED'"),
+            ("pr_merged_on_open_submission", {"return_value": ("MERGED", "success")}, "state is 'MERGED'"),
+            ("pr_lookup_error", {"side_effect": RuntimeError("gh failed")}, "could not be verified"),
+        ):
+            with self.subTest(case=name):
+                with (
+                    mock.patch.object(ai_status, "task_pr_ci_status", **ci_patch),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                ):
+                    state = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+                self.assertIn(expected, reported["reason"])
+                self.assertIn(reported["reason"], output.getvalue())
+
+        with self.subTest(case="pr_open_ci_pending_settles"):
+            with mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "pending")):
+                state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+            self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+
+        # Case D: Merged submission preserves deleted-branch judgment while still rejecting drift/tampering.
+        self.fresh()
+        sent = self.left_behind()
+        branch = f"task/{self.TASK_ID}"
+        subprocess.run(["git", "checkout", "-q", "dev"], cwd=self.source_repo, check=True)
+        subprocess.run(
+            [
+                "git", "merge", "--no-ff", "-q", "-m",
+                f"Merge pull request #4242 from alfloop-dev/{branch}\n\n"
+                f"LLM-Agent: Claude\nTask-ID: {self.TASK_ID}\nReviewer: {self.CURRENT}\n",
+                branch,
+            ],
+            cwd=self.source_repo,
+            check=True,
+        )
+        merge_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.source_repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/dev", merge_commit], cwd=self.source_repo, check=True)
+        subprocess.run(["git", "checkout", "-q", branch], cwd=self.source_repo, check=True)
+
+        merged_pr = {
+            "number": 4242,
+            "state": "MERGED",
+            "url": "https://github.com/alfloop-dev/odayplus/pull/4242",
+            "headRefName": branch,
+            "headRefOid": self.head,
+            "baseRefName": "dev",
+            "isDraft": False,
+            "mergedAt": "2026-12-14T14:00:00Z",
+            "mergeCommit": {"oid": merge_commit},
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "CI/orchestrator", "status": "COMPLETED", "conclusion": "SUCCESS"}
+            ],
+        }
+        with mock.patch.object(ai_status, "run_gh_json_command", return_value=merged_pr):
+            state = self.run_as("Claude", "submit_review", self.TASK_ID, "4242", "Merged recovery")
+        self.assertEqual(self.task(state)["review_submission"]["merge_commit"], merge_commit)
+        self.assertEqual(self.pending(state), [sent])
+
+        with self.subTest(case="merged_retained_branch_drifted"):
+            with mock.patch.object(ai_status, "resolve_task_sha", return_value="4" * 40):
+                state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [sent])
+            self.assertIn("drifted to", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+
+        with self.subTest(case="merged_deleted_branch_unreachable_merge_commit"):
+            self.edit_state(lambda _s, task: task["review_submission"].update(merge_commit="5" * 40))
+            with (
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=None),
+                mock.patch.object(ai_status, "task_pr_ci_status", return_value=("MERGED", "success")),
+            ):
+                state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [sent])
+            self.assertIn("could not be verified in git history", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+            self.edit_state(lambda _s, task, mc=merge_commit: task["review_submission"].update(merge_commit=mc))
+
+        for name, pr_status in (("merged_pr_unknown", None), ("merged_pr_closed", "CLOSED")):
+            with self.subTest(case=name):
+                with (
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=None),
+                    mock.patch.object(ai_status, "task_pr_ci_status", return_value=(pr_status, "unknown")),
+                ):
+                    state = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+
+        with self.subTest(case="merged_deleted_branch_settles"):
+            with (
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=None),
+                mock.patch.object(ai_status, "task_pr_ci_status", return_value=("MERGED", "success")),
+            ):
+                state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+            self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+
+    def test_origin_remote_mismatch_never_leaks_raw_url_to_stdout_log_or_mirror(self) -> None:
+        """Rejection reasons report only the repo slug/category, never raw origin URLs."""
+        secret_marker = "TEST-ONLY-ORIGIN-CRED-7E4B9C"
+        cases = (
+            (
+                "foreign_github_with_userinfo_phase1",
+                f"https://x-access-token:{secret_marker}@github.com/other-org/other-repo.git",
+                "repository_checkout_mismatch",
+            ),
+            (
+                "foreign_github_with_userinfo_phase2",
+                f"https://x-access-token:{secret_marker}@github.com/other-org/other-repo.git/",
+                "other-org/other-repo",
+            ),
+            (
+                "non_github_with_userinfo",
+                f"https://deploy:{secret_marker}@git-private.internal.example/alfloop-dev/odayplus.git",
+                "does not identify GitHub repository",
+            ),
+            (
+                "local_path_with_marker",
+                f"file:///private/{secret_marker}/odayplus",
+                "repository_checkout_mismatch",
+            ),
+            (
+                "relative_local_with_marker",
+                f"local-origin-{secret_marker}",
+                "does not identify GitHub repository",
+            ),
+        )
+        for name, remote_url, expected_reason in cases:
+            with self.subTest(case=name):
+                self.fresh()
+                sent = self.left_behind()
+                subprocess.run(
+                    ["git", "remote", "set-url", "origin", remote_url],
+                    cwd=self.source_repo,
+                    check=True,
+                )
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    state = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                entry = ai_status.load_logs()[-1]
+                self.assertNotIn("superseded_handoffs", entry)
+                (reported,) = entry["unproven_handoffs"]
+                self.assertIn(expected_reason, reported["reason"])
+                self.assertIn(reported["reason"], output.getvalue())
+
+                log_text = ai_status.LOG_FILE.read_text(encoding="utf-8")
+                mirror_log_path = ai_status.DOCS_SITE_DIR / "ai-activity-log.jsonl"
+                self.assertTrue(mirror_log_path.is_file())
+                mirror_log_text = mirror_log_path.read_text(encoding="utf-8")
+                self.assertIn(reported["reason"], mirror_log_text)
+                status_text = ai_status.STATUS_FILE.read_text(encoding="utf-8")
+                mirror_status_text = (ai_status.DOCS_SITE_DIR / "ai-status.json").read_text(encoding="utf-8")
+
+                for surface in (output.getvalue(), log_text, mirror_log_text, status_text, mirror_status_text):
+                    self.assertNotIn(secret_marker, surface)
+                    self.assertNotIn(secret_marker.lower(), surface)
+                    self.assertNotIn(remote_url, surface)
+
 
 class ActivityLogRotationTests(unittest.TestCase):
     def _make_log(self, *, size_per_line: int = 200, line_count: int = 100) -> Path:
