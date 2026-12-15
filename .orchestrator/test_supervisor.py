@@ -9737,6 +9737,7 @@ class PollWorkersRecoveryTests(unittest.TestCase):
             mock.patch.object(supervisor, "write_activity_log") as write_activity_log,
             mock.patch("ai_status.resolve_task_sha", return_value="1111111122222222333333334444444455555555"),
             mock.patch("ai_status.task_pr_ci_status", return_value=("MERGED", "success")),
+            _confirmed_worktree_takeover(),
         ):
             changed = supervisor.poll_workers(config, state)
 
@@ -13754,8 +13755,20 @@ class WorkerPreemptionSyncTests(unittest.TestCase):
 DISPATCHABLE_REVIEW_HEAD = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
 
 
+def _confirmed_worktree_takeover():
+    """For preemption cases with no repository: the worktree half says yes."""
+    return mock.patch.object(worker_workspace, "worker_workspace_lease_refusal", return_value=None)
+
+
 class WorkerPreemptionSafeBoundaryTests(unittest.TestCase):
     def setUp(self) -> None:
+        # These fleets have no repository, so the worktree half of preemption
+        # cannot confirm any takeover and would keep every worker. They test the
+        # priority half; the worktree half says yes here and is exercised against
+        # real checkouts by the native-fleet cases in test_dispatch_policy.py.
+        takeover = _confirmed_worktree_takeover()
+        takeover.start()
+        self.addCleanup(takeover.stop)
         self.config = {
             "paths": {"status_file": "ai-status.json"},
             "schema": {
@@ -17775,10 +17788,18 @@ class ReviewHeadFreezeTests(unittest.TestCase):
              unittest.mock.patch("ai_status.task_pr_ci_status", return_value=("MERGED", "pending")):
             self.assertFalse(supervisor.higher_priority_ready_task_exists(config, worker, task_map))
 
-        # Positive control: matching head + green CI -> returns True (preempts)
+        # Matching head + green CI, but no worktree root: the takeover cannot be
+        # confirmed, so the running worker keeps its slot.
         with unittest.mock.patch("ai_status.resolve_task_sha", return_value=approved_head), \
              unittest.mock.patch("ai_status.task_pr_ci_status", return_value=("MERGED", "success")), \
              unittest.mock.patch("supervisor.agent_dispatch_capacity", return_value=1):
+            self.assertFalse(supervisor.higher_priority_ready_task_exists(config, worker, task_map))
+
+        # Positive control: matching head + green CI + confirmed takeover -> preempts
+        with unittest.mock.patch("ai_status.resolve_task_sha", return_value=approved_head), \
+             unittest.mock.patch("ai_status.task_pr_ci_status", return_value=("MERGED", "success")), \
+             unittest.mock.patch("supervisor.agent_dispatch_capacity", return_value=1), \
+             _confirmed_worktree_takeover():
             self.assertTrue(supervisor.higher_priority_ready_task_exists(config, worker, task_map))
 
     def test_supervisor_suppresses_finalize_dispatch_on_pending_ci(self) -> None:
