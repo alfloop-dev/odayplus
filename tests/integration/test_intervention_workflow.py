@@ -4263,6 +4263,7 @@ def priceops_native_handoff(tmp_path, monkeypatch, request):
                     ("pricer", "pricing_manager", tenant),
                     ("reviewer", "pricing_manager", tenant),
                     ("operations", "operations_manager", tenant),
+                    ("supervisor", "regional_supervisor", tenant),
                     ("foreign-pricer", "pricing_manager", "foreign-tenant"),
                     ("admin-a", "platform_admin", tenant),
                     ("admin-b", "platform_admin", tenant),
@@ -4457,16 +4458,17 @@ def _priceops_activate_and_observe(c, *, native_observe=True):
     if not native_observe:
         return ids
     for iid in ids:
-        def command(route, extra):
+        def command(route, extra, iid=iid):
+            actor = "supervisor" if route == "execute" else "operations"
             context = c.client.get(f"/interventions/{iid}/command-context",
-                params={"command": route}, headers=headers("operations"))
+                params={"command": route}, headers=headers(actor))
             assert context.status_code == 200, context.text
             snapshot = context.json()
-            response = c.client.post(f"/interventions/{iid}/{route}", json={**extra,
+            response = c.client.post(f"/interventions/{iid}/{route}", json={"actor": "forged", "executor": "forged", **extra,
                 "expected_version": snapshot["version"], "command_context": snapshot,
-                "expectedActorSubjectId": "operations", "expectedTenantId": c.tenant},
-                headers={**headers("operations"), "Idempotency-Key": str(uuid4()),
-                    "If-Match": f'W/"{snapshot["version"]}"', "If-Actor-Match": "operations",
+                "expectedActorSubjectId": actor, "expectedTenantId": c.tenant},
+                headers={**headers(actor), "Idempotency-Key": str(uuid4()),
+                    "If-Match": f'W/"{snapshot["version"]}"', "If-Actor-Match": actor,
                     "x-correlation-id": str(uuid4())})
             assert response.status_code == 200, response.text
 
@@ -4611,13 +4613,19 @@ def test_priceops_evaluation_handoff_refusal_or_failure_is_atomic_and_retryable(
         monkeypatch.setattr(c.engine, "execute", fail)
     before, case = effects(c.engine), c.workflow.get(iid)
     response = c.client.post(PLAN + "/evaluate", json=body, headers={"Idempotency-Key": "retry-evaluation"})
-    assert response.status_code == (422 if fault in {"missing_revenue", "unapproved", "binding"} else 500), response.text
+    expected_status = 422 if fault in {"missing_revenue", "unapproved", "binding"} else 503 if fault == "receipt" else 500
+    assert response.status_code == expected_status, response.text
     assert effects(c.engine) == before and c.workflow.get(iid) == case
     assert c.repository.get_evaluation("durable-plan") is None
     assert c.repository.get_plan("durable-plan").status.value == "observing"
     assert c.labels.get(iid) is None
     if fault in {"native_write", "native_audit", "source_audit", "receipt"}:
-        monkeypatch.undo()
+        if fault == "native_write":
+            monkeypatch.setattr(c.workflow.repository, "save_transition", original)
+        elif fault == "receipt":
+            monkeypatch.setattr(c.engine, "execute", original)
+        else:
+            monkeypatch.setattr(c.audit, "record", original)
         retry = c.client.post(PLAN + "/evaluate", json=body, headers={"Idempotency-Key": "retry-evaluation"})
         assert retry.status_code == 200, retry.text
         assert c.workflow.get(iid).outcome.report_id == retry.json()["evaluation"]["evaluation_id"]

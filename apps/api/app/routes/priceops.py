@@ -1103,7 +1103,9 @@ else:
             The existing observation sweep owns maturity/effect/label writes.
             """
             from modules.intervention.application.approval_contract import verified_creator_subject
-            from modules.intervention.application.lifecycle_command_contract import _VerifiedLifecycleTransition
+            from modules.intervention.application.lifecycle_command_contract import (
+                _VerifiedLifecycleTransition,
+            )
             from modules.intervention.domain.lifecycle import InterventionError, InterventionStatus
 
             store_ids = {item.store_id for item in result.plan.items}
@@ -1129,7 +1131,10 @@ else:
                 binding = current.action_spec.get("action_outcome_binding", {})
                 snapshots = list(dict.fromkeys(snapshot for item in result.plan.items
                     for snapshot in item.source_snapshot_ids))
-                if (binding.get("tenant_id") != principal.tenant_id
+                if (binding.get("source_module") != "priceops"
+                        or binding.get("action_ref") != result.plan.plan_id
+                        or binding.get("policy_version") != current.policy_version
+                        or binding.get("tenant_id") != principal.tenant_id
                         or binding.get("execution_id") != execution.execution_id
                         or binding.get("action_version") != execution.execution_id
                         or binding.get("handoff_id") != handoff.handoff_id
