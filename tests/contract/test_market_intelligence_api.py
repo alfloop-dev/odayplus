@@ -107,9 +107,6 @@ def sample_site_context_payload() -> dict[str, Any]:
             "sample_count": 100,
             "first_observed_at": "2026-01-01T00:00:00Z",
             "last_observed_at": "2026-08-14T00:00:00Z",
-            "freshness_state": "fresh",
-            "age_seconds": 3600,
-            "negative_evidence_valid": True,
         },
         "contexts": [
             {
@@ -186,9 +183,6 @@ def sample_site_context_payload() -> dict[str, Any]:
                         "sample_count": 8,
                         "source_dataset_ids": ["ds-competitor"],
                         "uncertainty_pct": 10.0,
-                        # Not part of canonical SourceSupportSummary; this
-                        # must not leak into the BFF evidence response.
-                        "negative_evidence_valid": True,
                     },
                 },
                 "rent": {
@@ -209,13 +203,10 @@ def sample_site_context_payload() -> dict[str, Any]:
                 },
                 "mobility": {
                     "status": "available",
-                    "stay_duration_minutes_mean": 45.0,
-                    "unique_visitors_daily": 12000.0,
                     "activity_population": 15000,
                 },
                 "traffic": {
                     "status": "available",
-                    "daily_traffic_volume": 35000.0,
                     "hourly_volume_vph": 1200,
                 },
                 "event": {
@@ -245,9 +236,6 @@ def sample_site_context_payload() -> dict[str, Any]:
                     "sample_count": 100,
                     "first_observed_at": "2026-01-01T00:00:00Z",
                     "last_observed_at": "2026-08-14T00:00:00Z",
-                    "freshness_state": "fresh",
-                    "age_seconds": 3600,
-                    "negative_evidence_valid": True,
                 },
                 "component_manifest_refs": [
                     {
@@ -340,13 +328,10 @@ def sample_site_context_payload() -> dict[str, Any]:
                 },
                 "mobility": {
                     "status": "available",
-                    "stay_duration_minutes_mean": 30.0,
-                    "unique_visitors_daily": 8000.0,
                     "activity_population": 10000,
                 },
                 "traffic": {
                     "status": "available",
-                    "daily_traffic_volume": 20000.0,
                     "hourly_volume_vph": 800,
                 },
                 "event": {
@@ -378,9 +363,6 @@ def sample_site_context_payload() -> dict[str, Any]:
                     "sample_count": 50,
                     "first_observed_at": "2026-01-01T00:00:00Z",
                     "last_observed_at": "2026-08-14T00:00:00Z",
-                    "freshness_state": "fresh",
-                    "age_seconds": 7200,
-                    "negative_evidence_valid": False,
                 },
                 "component_manifest_refs": [],
             },
@@ -405,9 +387,6 @@ def sample_market_cell_payload() -> dict[str, Any]:
             "sample_count": 50,
             "first_observed_at": "2026-01-01T00:00:00Z",
             "last_observed_at": "2026-08-14T00:00:00Z",
-            "freshness_state": "fresh",
-            "age_seconds": 1800,
-            "negative_evidence_valid": True,
         },
         "cells": [
             {
@@ -422,7 +401,6 @@ def sample_market_cell_payload() -> dict[str, Any]:
                 "demographics": {
                     "total_population": 12000.0,
                     "household_count": 4500.0,
-                    "density_per_sq_km": 4000.0,
                 },
                 "competitors": {
                     "total_competitors": 3,
@@ -437,18 +415,8 @@ def sample_market_cell_payload() -> dict[str, Any]:
                     "sample_count": 10,
                     "confidence_pct": 95.0,
                 },
-                "listings": {
-                    "active_listings_count": 8,
-                },
-                "points_of_interest": {
-                    "total_poi_count": 150,
-                },
                 "mobility": {
-                    "total_foot_traffic": 45000.0,
                     "activity_population": 3000,
-                },
-                "events": {
-                    "active_events_count": 2,
                 },
                 "coverage": {
                     "overall_readiness": "ready",
@@ -467,9 +435,6 @@ def sample_market_cell_payload() -> dict[str, Any]:
                     "sample_count": 50,
                     "first_observed_at": "2026-01-01T00:00:00Z",
                     "last_observed_at": "2026-08-14T00:00:00Z",
-                    "freshness_state": "fresh",
-                    "age_seconds": 1800,
-                    "negative_evidence_valid": True,
                 },
             }
         ],
@@ -4320,3 +4285,331 @@ def test_round16_coverage_periods_need_a_real_store_timezone(
     surf["temporal_grain"] = "window"
     surf["cells"][0]["business_date"] = "9999-12-31"
     assert "cells.time_window:range" in _coverage_violations(_get_coverage(documents=(surf,)))
+
+
+# ---------------------------------------------------------------------------
+# Round 17: every way a producer names withdrawn evidence binds the cells on it
+# ---------------------------------------------------------------------------
+
+
+def _scoped_surface(base: dict[str, Any], **cell: Any) -> dict[str, Any]:
+    """One ready cell publishing everything by which a gap may name it."""
+    surf = _without_newest(base)
+    surf.update({"readiness": "usable_with_gaps", "temporal_grain": "business_date"})
+    surf["cells"][0].update(
+        {
+            "coverage_ids": ["proof-1"],
+            "search_execution_ids": ["search-1"],
+            "entity_type": "store",
+            "entity_id": "store-101",
+            **_AUG_13,
+            **cell,
+        }
+    )
+    return surf
+
+
+def _read_ready(surf: dict[str, Any], **query: str) -> Any:
+    _assert_coverage_schema_valid(surf)
+    return _get_coverage(
+        documents=(surf,), surface_id="cov-surface-001", readiness="ready", limit="1", **query
+    )
+
+
+@pytest.mark.parametrize(
+    "code,kind", [("quarantined_partition", "quarantined"), ("stale_beyond_sla", "stale")]
+)
+@pytest.mark.parametrize(
+    "named,other",
+    [
+        ({"search_execution_ids": ["search-1"]}, {"search_execution_ids": ["search-2"]}),
+        ({"coverage_ids": ["proof-1"]}, {"coverage_ids": ["proof-2"]}),
+        (
+            {"entity_type": "store", "entity_id": "store-101"},
+            {"entity_type": "store", "entity_id": "store-202"},
+        ),
+        (_AUG_13, {"business_date": "2026-08-12"}),
+        (_AUG_13_WINDOW, _window("2026-08-12T00:00:00+08:00", "2026-08-13T00:00:00+08:00")),
+        (
+            {"query_geometry": {"geometry_type": "H3_CELL", "h3_index": "8928308280fffff"}},
+            {"query_geometry": {"geometry_type": "H3_CELL", "h3_index": "89283082803ffff"}},
+        ),
+        (
+            {"query_geometry": {"geometry_type": "ADMIN_CODE", "admin_code": "63000010"}},
+            {"query_geometry": {"geometry_type": "ADMIN_CODE", "admin_code": "65000010"}},
+        ),
+        # The evidence it names decides, even when the rest of the scope is broader.
+        (
+            {"search_execution_ids": ["search-1"], **_AUG_13},
+            {"search_execution_ids": ["search-2"], **_AUG_13},
+        ),
+    ],
+)
+def test_round17_gap_withdraws_the_cells_in_every_scope_it_can_name(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    code: str,
+    kind: str,
+    named: dict[str, Any],
+    other: dict[str, Any],
+) -> None:
+    surf = _scoped_surface(sample_coverage_surface_payload)
+    surf["blockers"] = [_invalidating_gap(sample_data_gap_payload, code, kind, **named)]
+    violations = _coverage_violations(_read_ready(surf))
+    assert len(violations) == 1
+    assert violations[0] in (
+        "cells.readiness:contradicts_declared_gap",
+        "cells.readiness:unattributed_declared_gap",
+    )
+
+    # Blocked, the withdrawn cell stays on display.
+    surf["cells"][0]["readiness"] = "blocked"
+    shown = _get_coverage(documents=(surf,), surface_id="cov-surface-001")
+    assert (shown.status_code, shown.json()["cells"][0]["readiness"]) == (200, "blocked")
+
+    # A gap about anything else leaves the cell usable.
+    surf["cells"][0]["readiness"] = "ready"
+    surf["blockers"] = [_invalidating_gap(sample_data_gap_payload, code, kind, **other)]
+    ok = _read_ready(surf)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["cells"][0]["observed_count"] == 150
+
+
+def test_round17_unlinkable_gap_needs_some_cell_to_be_withdrawn(
+    sample_coverage_surface_payload: dict[str, Any], sample_data_gap_payload: dict[str, Any]
+) -> None:
+    """A cell that does not say which search it rests on cannot rule the gap out."""
+    surf = _scoped_surface(sample_coverage_surface_payload)
+    del surf["cells"][0]["search_execution_ids"]
+    surf["blockers"] = [
+        _invalidating_gap(
+            sample_data_gap_payload,
+            "quarantined_partition",
+            "quarantined",
+            search_execution_ids=["search-1"],
+        )
+    ]
+    assert _coverage_violations(_read_ready(surf)) == ["cells.readiness:unattributed_declared_gap"]
+    blocked = json.loads(json.dumps(surf["cells"][0]))
+    blocked.update(
+        {"cell_id": _OTHER_H3, "h3_index": _OTHER_H3, "entity_id": "store-2", "readiness": "blocked"}
+    )
+    surf["cells"].append(blocked)
+    surf["state_breakdown"]["complete"] = 2
+    assert _read_ready(surf).status_code == 200
+
+
+def _two_proof_surface(base: dict[str, Any]) -> dict[str, Any]:
+    """A ready cell on proof-1 beside a blocked one on proof-2."""
+    surf = _two_cell_surface(
+        base, cell_id=_OTHER_H3, h3_index=_OTHER_H3, coverage_ids=["proof-2"], readiness="blocked"
+    )
+    surf["readiness"] = "usable_with_gaps"
+    surf["cells"][0]["coverage_ids"] = ["proof-1"]
+    return surf
+
+
+@pytest.mark.parametrize("severity", ["blocking", "degrading", "informational"])
+@pytest.mark.parametrize("via", ["coverage_ids", "gap_ids", "other_cell"])
+def test_round17_reason_withdraws_the_proof_it_names_not_a_number_of_cells(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    severity: str,
+    via: str,
+) -> None:
+    def surface(proof: str) -> dict[str, Any]:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        reason = _reason("quarantined_partition", severity)
+        if via == "gap_ids":
+            # The gap itself does not invalidate evidence; the reason citing it does.
+            surf["blockers"] = [
+                _invalidating_gap(
+                    sample_data_gap_payload,
+                    "partial_partition_coverage",
+                    "partial",
+                    gap_id="gap-cited",
+                    coverage_ids=[proof],
+                )
+            ]
+            reason["gap_ids"] = ["gap-cited"]
+        else:
+            reason["coverage_ids"] = [proof]
+        if via == "other_cell":
+            surf["cells"][1]["reasons"] = [reason]
+        else:
+            surf["readiness_reasons"] = [reason]
+        return surf
+
+    # The other cell being blocked does not account for proof-1.
+    for reverse in (False, True):
+        surf = surface("proof-1")
+        if reverse:
+            surf["cells"].reverse()
+        assert _coverage_violations(_read_ready(surf)) == [
+            "cells.readiness:contradicts_declared_reason"
+        ]
+    ok = _read_ready(surface("proof-2"))
+    assert ok.status_code == 200, ok.text
+    assert [cell["observed_count"] for cell in ok.json()["cells"]] == [150]
+
+
+@pytest.mark.parametrize(
+    "code,state", [("stale_beyond_sla", "stale"), ("freshness_unknown", "unknown")]
+)
+def test_round17_freshness_reason_binds_the_proof_it_names(
+    sample_coverage_surface_payload: dict[str, Any], code: str, state: str
+) -> None:
+    for proof, status in (("proof-1", 422), ("proof-2", 200)):
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        surf["cells"][1]["freshness_state"] = state
+        surf["freshness"].update({"state": state, f"{state}_cell_count": 1})
+        surf["readiness_reasons"] = [{**_reason(code), "coverage_ids": [proof]}]
+        resp = _read_ready(surf)
+        assert resp.status_code == status, resp.text
+        if status == 422:
+            assert _coverage_violations(resp) == ["cells.readiness:contradicts_declared_reason"]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("resolution,status", [(9, 200), (8, 422)])
+def test_round17_h3_index_is_checked_and_queried_wherever_the_cell_publishes_it(
+    sample_coverage_surface_payload: dict[str, Any], nested: bool, resolution: int, status: int
+) -> None:
+    surf = _ready_coverage_surface(sample_coverage_surface_payload)
+    surf["h3_resolution"] = resolution
+    cell = surf["cells"][0]
+    cell["cell_id"] = "area-0"
+    if nested:
+        cell["query_geometry"] = {"geometry_type": "H3_CELL", "h3_index": cell.pop("h3_index")}
+    for query in ({}, {"h3_index": "8928308280fffff"}, {"h3_index": "8928308280FFFFF"}):
+        resp = _read_ready(surf, **query)
+        assert resp.status_code == status, resp.text
+        if status == 422:
+            assert _coverage_violations(resp) == ["cells.h3_index:resolution_mismatch"]
+        else:
+            assert resp.json()["cells"][0]["observed_count"] == 150
+    if status == 200:
+        assert _read_ready(surf, h3_index=_OTHER_H3).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "geometry,violation",
+    [
+        ({"geometry_type": "H3_CELL", "h3_index": "8928308280FFFFF"}, None),
+        # A query envelope may be a wider cell or region around the reported one.
+        ({"geometry_type": "H3_CELL", "h3_index": "8828308281fffff"}, None),
+        ({"geometry_type": "ADMIN_CODE", "admin_code": "63000"}, None),
+        (
+            {"geometry_type": "H3_CELL", "h3_index": "89283082803ffff"},
+            "cells.query_geometry.h3_index:mismatch",
+        ),
+        (
+            {"geometry_type": "H3_CELL", "h3_index": "ffffffffffffff0"},
+            "cells.h3_index:invalid_cell",
+        ),
+        (
+            {"geometry_type": "ADMIN_CODE", "admin_code": "65000010"},
+            "cells.query_geometry.admin_code:mismatch",
+        ),
+    ],
+)
+def test_round17_cell_cannot_name_two_places(
+    sample_coverage_surface_payload: dict[str, Any], geometry: dict[str, Any], violation: str | None
+) -> None:
+    surf = _ready_coverage_surface(sample_coverage_surface_payload)
+    surf["h3_resolution"] = 9
+    surf["cells"][0]["query_geometry"] = geometry
+    resp = _read_ready(surf)
+    if violation is None:
+        assert resp.status_code == 200, resp.text
+    else:
+        assert violation in _coverage_violations(resp)
+
+
+_JULY = _window("2026-07-01T00:00:00+08:00", "2026-08-01T00:00:00+08:00")
+# A month that rolls over the calendar boundary.
+_ROLLING = _window("2026-07-15T00:00:00+08:00", "2026-08-14T00:00:00+08:00")
+
+
+@pytest.mark.parametrize("grain", ["business_date", "day", "week", "month", "window", "none"])
+def test_round17_cell_date_outside_its_own_window_is_refused(
+    sample_coverage_surface_payload: dict[str, Any], grain: str
+) -> None:
+    surf = _admin_surface(sample_coverage_surface_payload, grain, {**_AUG_13, **_JULY}, _AUG_13)
+    for _ in range(2):
+        for query in ({}, {"limit": "1"}, {"limit": "1", "business_date": "2026-08-13"}):
+            resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001", **query)
+            assert "cells.time_window:contradicts_business_date" in _coverage_violations(resp)
+        surf["cells"].reverse()
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ({**_AUG_13, **_ROLLING}, _AUG_13),
+        ({**_AUG_13, **_ROLLING}, _ROLLING),
+    ],
+)
+def test_round17_one_date_or_one_window_is_one_period(
+    sample_coverage_surface_payload: dict[str, Any], first: dict[str, Any], second: dict[str, Any]
+) -> None:
+    surf = _admin_surface(sample_coverage_surface_payload, "month", first, second)
+    for _ in range(2):
+        resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001", limit="1")
+        assert "cells:ambiguous_target" in _coverage_violations(resp)
+        surf["cells"].reverse()
+
+    # The next rolling month, and daily cells sharing one wider window, stay apart.
+    for grain, a, b in (
+        (
+            "month",
+            {**_AUG_13, **_ROLLING},
+            {
+                "business_date": "2026-09-13",
+                **_window("2026-08-14T00:00:00+08:00", "2026-09-14T00:00:00+08:00"),
+            },
+        ),
+        ("day", {**_AUG_13, **_ROLLING}, {"business_date": "2026-08-12", **_ROLLING}),
+    ):
+        apart = _admin_surface(sample_coverage_surface_payload, grain, a, b)
+        resp = _get_coverage(documents=(apart,), surface_id="cov-surface-001")
+        assert resp.status_code == 200, resp.text
+
+
+def test_round17_coverage_fields_outside_the_pin_are_refused(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    surf = _ready_coverage_surface(sample_coverage_surface_payload)
+    surf["cells"][0]["unavailable_reason"] = "SOURCE_WITHHELD"
+    resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001")
+    assert _coverage_violations(resp) == ["cells.unavailable_reason:additional_property"]
+
+
+def test_round17_undeclared_source_support_never_reaches_the_evidence_response(
+    sample_site_context_payload: dict[str, Any],
+) -> None:
+    """A verdict outside the canonical summary is refused, not dropped or passed on."""
+
+    def evidence(payload: dict[str, Any]) -> Any:
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document("emgi.site-market-context.v1", "smc-doc-001", payload)
+        app = FastAPI()
+        app.include_router(
+            create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+            prefix="/api/v1",
+        )
+        with TestClient(app) as client:
+            return client.get(
+                "/api/v1/market-intelligence/evidence/site-taipei-001",
+                headers=HEADERS_EXPANSION_ALPHA,
+            )
+
+    ok = evidence(sample_site_context_payload)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["domains"]["competitor"]["negative_evidence_valid"] is None
+    sample_site_context_payload["contexts"][0]["competitor"]["source_support"][
+        "negative_evidence_valid"
+    ] = True
+    assert _coverage_violations(evidence(sample_site_context_payload)) == [
+        "competitor.source_support.negative_evidence_valid:additional_property"
+    ]

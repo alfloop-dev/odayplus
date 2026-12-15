@@ -1246,11 +1246,9 @@ class MarketDataFacade:
             "property_entity", property_id, tenant_id=tenant_id, principal=principal, waiver=waiver
         )
         try:
-            prop = self._client.get_property_entity(
-                property_id, tenant_id=effective_tenant_id, document_check=check
+            return self._client.get_property_entity(
+                property_id, tenant_id=effective_tenant_id, document_check=check, accept=accept
             )
-            accept()
-            return prop
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Property entity not found for property_id={property_id}: {err}",

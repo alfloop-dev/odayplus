@@ -24,7 +24,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformTransport,
     DataPlatformValidationError,
     check_raw_tenant_integrity,
-    coverage_cell_value_matches,
+    coverage_cell_matches,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
 )
@@ -40,7 +40,6 @@ from modules.market_intelligence_api.domain.models import (
     DataGapFilter,
 )
 from packages.oday_data_product_contracts_client.models.coverage_surface import (
-    CoverageCell,
     CoverageSurface,
     DataGap,
     DataGapDocument,
@@ -224,14 +223,6 @@ def _coverage_cell_predicates(filters: CoverageFilter | None) -> dict[str, str]:
     return predicates
 
 
-def _coverage_cell_matches(cell: CoverageCell, predicates: Mapping[str, str]) -> bool:
-    """True when a cell satisfies every supplied predicate."""
-    return all(
-        coverage_cell_value_matches(name, getattr(cell, name, None), value)
-        for name, value in predicates.items()
-    )
-
-
 def _project_coverage_surface(
     surface: CoverageSurface,
     *,
@@ -255,7 +246,7 @@ def _project_coverage_surface(
     if not predicates and limit <= 0:
         return surface
 
-    matched = [cell for cell in surface.cells if _coverage_cell_matches(cell, predicates)]
+    matched = [cell for cell in surface.cells if coverage_cell_matches(cell, predicates)]
     if predicates and not matched:
         raise MarketIntelligenceNotFoundError(
             f"No coverage cell matches the query (surface_id={surface.surface_id}, "
@@ -638,6 +629,7 @@ class DataPlatformMarketIntelligenceRepository:
                 details=err.details,
             ) from err
         try:
+            self._facade.client.validate_declared_fields("emgi.coverage-surface.v1", raw)
             self._facade.client.validate_coverage_surface(surface, requested_surface_id=surface_id)
         except DataPlatformValidationError as err:
             raise MarketIntelligenceValidationError(str(err), details=err.details) from err

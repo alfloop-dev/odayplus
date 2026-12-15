@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import re
+from calendar import monthrange
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -86,6 +87,9 @@ from packages.oday_data_product_contracts_client.models.coverage_surface import 
     CoverageSurface,
     DataGap,
     DataGapDocument,
+)
+from packages.oday_data_product_contracts_client.models.coverage_surface import (
+    ReadinessReason as CoverageReason,
 )
 from packages.oday_data_product_contracts_client.models.market_cell_profile import (
     MarketCellCompetitors,
@@ -339,17 +343,12 @@ _INVALIDATING_GAP_CODES = frozenset({
     _UNKNOWN_FRESHNESS_REASON_CODE,
 })
 _INVALIDATING_GAP_KINDS = frozenset({"stale", "quarantined"})
-# Fields by which a gap may say which part of a surface it is about.
-_GAP_SCOPE_FIELDS = (
-    "cell_id",
-    "coverage_ids",
-    "search_execution_ids",
-    "entity_type",
-    "entity_id",
-    "business_date",
-    "time_window",
-    "query_geometry",
-)
+# What a surface fails when a reason says evidence was withdrawn and no cell shows it.
+_UNATTRIBUTED_REASON_VIOLATIONS = {
+    _STALE_REASON_CODE: "freshness.stale_cell_count:unattributed_stale_cells",
+    _UNKNOWN_FRESHNESS_REASON_CODE: "freshness.unknown_cell_count:unattributed_unknown_cells",
+    _QUARANTINED_REASON_CODE: "cells.readiness:unattributed_quarantined_cells",
+}
 _ALLOWED_FOUNDATION_BACKENDS = frozenset({"local", "gcs", "s3"})
 _COMPLETE_COVERAGE_STATES = frozenset({"complete", "empty"})
 _VALID_COVERAGE_STATES = frozenset({
@@ -1074,9 +1073,36 @@ def names_market_cell(target: Any, *, cell_id: Any, h3_index: Any) -> bool:
     return target in (cell_id, h3_index) or same_h3_cell(h3_index, target)
 
 
-def coverage_cell_value_matches(name: str, value: Any, target: Any) -> bool:
-    """Whether a coverage cell's ``name`` field satisfies one query predicate."""
-    return str(value) == str(target) or (name == "h3_index" and same_h3_cell(value, target))
+def coverage_cell_value(cell: Any, name: str) -> Any:
+    """One published field of a coverage cell, raw or decoded.
+
+    A cell may publish its H3 index or admin code only inside ``query_geometry``;
+    wherever it is, it is the same place to a check and to a query.
+    """
+
+    def read(source: Any) -> Any:
+        return source.get(name) if isinstance(source, Mapping) else getattr(source, name, None)
+
+    value = read(cell)
+    if not value and name in ("h3_index", "admin_code"):
+        is_raw = isinstance(cell, Mapping)
+        value = read(cell.get("query_geometry") if is_raw else cell.query_geometry)
+    return value
+
+
+def coverage_cell_matches(cell: Any, predicates: Mapping[str, Any]) -> bool:
+    """Whether a coverage cell, raw or decoded, satisfies every query predicate."""
+    for name, target in predicates.items():
+        value = coverage_cell_value(cell, name)
+        if str(value) != str(target) and not (name == "h3_index" and same_h3_cell(value, target)):
+            return False
+    return True
+
+
+def _h3_cells_overlap(left: str, right: str) -> bool:
+    """Whether one of two valid H3 cells is, or contains, the other."""
+    coarse, fine = sorted((left, right), key=h3.get_resolution)
+    return same_h3_cell(h3.cell_to_parent(fine, h3.get_resolution(coarse)), coarse)
 
 
 def select_matching_market_cell_profile(
@@ -1784,31 +1810,59 @@ def _validate_data_gap_item(
             violations.append(f"{prefix}time_window:inverted")
 
 
-def _validate_raw_additional_properties(
-    raw_obj: Mapping[str, Any],
-    schema_def: Mapping[str, Any] | None,
+# Root collections whose items are named by field alone in violations.
+_PRODUCT_ITEM_COLLECTIONS: dict[str, frozenset[str]] = {
+    "emgi.site-market-context.v1": frozenset({"contexts"}),
+    "emgi.market-cell-profile.v1": frozenset({"cells", "zones"}),
+    "emgi.catchment-profile.v1": frozenset({"profiles"}),
+}
+# The transport's scope envelope, which some pinned documents do not declare. The
+# tenant isolation checks own it and have settled it before fields are compared.
+_TENANT_ENVELOPE_KEYS = frozenset({"tenant_id", "tenantId"})
+
+
+def _undeclared_field_violations(
+    schema: Mapping[str, Any],
+    defs: Mapping[str, Any],
+    value: Any,
+    prefix: str = "",
     *,
-    prefix: str,
-    violations: list[str],
-) -> None:
-    """Reject unknown fields when a pinned sub-schema sets ``additionalProperties: false``."""
-    if not isinstance(schema_def, Mapping) or schema_def.get("additionalProperties") is not False:
-        return
-    properties = schema_def.get("properties")
-    if not isinstance(properties, Mapping):
-        return
-    allowed = set(properties.keys())
-    for key in raw_obj:
-        if key not in allowed:
-            vkey = f"{prefix}.{key}" if prefix else str(key)
-            violations.append(f"{vkey}:additional_property")
+    unnamed: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Find every field, at any depth, that the pin forbids by ``additionalProperties: false``.
+
+    The generated decoder drops such fields silently, so a producer's statement
+    that evidence is withheld would be lost if it were not refused before that.
+    """
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        schema = defs[ref.removeprefix("#/$defs/")]
+    found: list[str] = []
+    for keyword in ("oneOf", "anyOf"):
+        for option in schema.get(keyword) or ():
+            found += _undeclared_field_violations(option, defs, value, prefix, unnamed=unnamed)
+    items = schema.get("items")
+    if isinstance(value, (list, tuple)) and isinstance(items, Mapping):
+        for item in value:
+            found += _undeclared_field_violations(items, defs, item, prefix)
+    properties = schema.get("properties")
+    if isinstance(value, Mapping) and isinstance(properties, Mapping):
+        for key, item in value.items():
+            declared = properties.get(key)
+            if isinstance(declared, Mapping):
+                found += _undeclared_field_violations(
+                    declared, defs, item, prefix if key in unnamed else f"{prefix}{key}."
+                )
+            elif schema.get("additionalProperties") is False:
+                found.append(f"{prefix}{key}:additional_property")
+    return list(dict.fromkeys(found))
 
 
 def _validate_raw_product_structure(
     contract_id: str,
     raw: Mapping[str, Any],
     *,
-    contract_defs: Mapping[str, Any] | None = None,
+    contract_defs: Mapping[str, Any],
 ) -> None:
     """Validate raw nested ``source_support``, ``metadata``, coverage maps, and string-array types prior to ``from_dict``."""
     collection_spec: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -1835,7 +1889,7 @@ def _validate_raw_product_structure(
 
     cov_schema_def: Mapping[str, Any] | None = None
     cov_def_name = coverage_def_names.get(contract_id)
-    if cov_def_name and isinstance(contract_defs, Mapping):
+    if cov_def_name:
         candidate_def = contract_defs.get(cov_def_name)
         if isinstance(candidate_def, Mapping):
             cov_schema_def = candidate_def
@@ -1909,9 +1963,6 @@ def _validate_raw_product_structure(
                 if not isinstance(raw_cov, Mapping):
                     violations.append("coverage:type")
                 else:
-                    _validate_raw_additional_properties(
-                        raw_cov, cov_schema_def, prefix="coverage", violations=violations
-                    )
                     _validate_raw_coverage_map(raw_cov, prefix="coverage", violations=violations)
                     if cov_schema_def is None or cov_allows_blocked:
                         _validate_raw_string_list(
@@ -1987,9 +2038,6 @@ def _validate_raw_product_structure(
                     if not isinstance(raw_zcov, Mapping):
                         violations.append("zone_coverage:type")
                     else:
-                        _validate_raw_additional_properties(
-                            raw_zcov, cov_schema_def, prefix="zone_coverage", violations=violations
-                        )
                         _validate_raw_coverage_map(
                             raw_zcov, prefix="zone_coverage", violations=violations
                         )
@@ -2704,10 +2752,7 @@ class InMemoryDataPlatformTransport:
         predicates = {k: params[k] for k in COVERAGE_CELL_PARAMS if params.get(k) is not None}
         if not predicates:
             return True
-        return any(
-            all(coverage_cell_value_matches(k, cell.get(k), v) for k, v in predicates.items())
-            for cell in doc.get("cells", [])
-        )
+        return any(coverage_cell_matches(cell, predicates) for cell in doc.get("cells", []))
 
     def _catchment_item_matches(self, prof: Mapping[str, Any], params: Mapping[str, Any]) -> bool:
         if "catchment_id" in params:
@@ -2798,18 +2843,10 @@ class DataPlatformClient:
             self._foundation_release = release
         return self._foundation_release
 
-    def _version_envelope_violations(
-        self, contract_id: str, raw: Mapping[str, Any], *, schema_model: str | None = None
-    ) -> list[str]:
-        """Check the raw root envelope against its pinned version-field constraints.
-
-        Generated ``from_dict`` fills a missing ``contract_version`` or
-        ``product_version`` from its default and keeps any other string, so
-        this must run on the fetched mapping before decoding. Only fields the
-        pinned root model declares are checked, with exactly the constraints
-        the schema states; a document that declares none is not given any.
-        Violations name the field and keyword only, never the payload value.
-        """
+    def _pinned_product_schema(
+        self, contract_id: str, *, schema_model: str | None = None
+    ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+        """The pinned model of a product document and the definitions it refers to."""
         release = self._verified_product_release()
         # DataGap is an addressable product defined in the pinned coverage
         # schema, not a separately pinned release. Use its actual definitions
@@ -2833,6 +2870,21 @@ class DataPlatformClient:
                 f"Pinned product contract {contract_id} has no {root_model} definition"
             )
         root = defs[root_model] if root_model in defs else schema
+        return root, defs
+
+    def _version_envelope_violations(
+        self, contract_id: str, raw: Mapping[str, Any], *, schema_model: str | None = None
+    ) -> list[str]:
+        """Check the raw root envelope against its pinned version-field constraints.
+
+        Generated ``from_dict`` fills a missing ``contract_version`` or
+        ``product_version`` from its default and keeps any other string, so
+        this must run on the fetched mapping before decoding. Only fields the
+        pinned root model declares are checked, with exactly the constraints
+        the schema states; a document that declares none is not given any.
+        Violations name the field and keyword only, never the payload value.
+        """
+        root, defs = self._pinned_product_schema(contract_id, schema_model=schema_model)
         required_fields = set(root.get("required") or ())
         violations = _schema_version_envelope_violations(
             contract_id,
@@ -3920,8 +3972,8 @@ class DataPlatformClient:
         everything that is, so that indistinguishable ones still count as one.
         """
         geometry = cell.query_geometry
-        h3_index = cell.h3_index or (geometry and geometry.h3_index) or None
-        admin_code = cell.admin_code or (geometry and geometry.admin_code) or None
+        h3_index = coverage_cell_value(cell, "h3_index") or None
+        admin_code = coverage_cell_value(cell, "admin_code") or None
         shape: Any = None
         if geometry is not None and geometry.coordinates is not None:
             shape = (
@@ -3943,44 +3995,75 @@ class DataPlatformClient:
         return published if any(unit is not None for unit in published) else None
 
     @staticmethod
-    def _coverage_cell_period(temporal_grain: str, timezone: ZoneInfo, cell: CoverageCell) -> Any:
-        """The period a cell reports on, in the temporal unit its surface declares.
-
-        A date and a window spelling one store-local period are the same period,
-        and whichever of them is auxiliary to the declared unit does not split it.
-        """
-        if temporal_grain == "none":
-            return None
+    def _published_period(
+        entry: CoverageCell | DataGap, timezone: ZoneInfo
+    ) -> tuple[date | None, tuple[datetime, datetime] | None]:
+        """The business date and the store-local window an entry says it covers."""
         try:
-            day = date.fromisoformat(cell.business_date or "")
+            day = date.fromisoformat(entry.business_date or "")
         except ValueError:
             day = None
-        window: tuple[datetime, datetime] | None = None
-        if cell.time_window is not None:
-            start = _parse_iso_timestamp(cell.time_window.window_start)
-            end = _parse_iso_timestamp(cell.time_window.window_end)
-            if start is None or end is None:
-                return (cell.time_window.window_start, cell.time_window.window_end)
-            window = (start.astimezone(timezone), end.astimezone(timezone))
+        if entry.time_window is None:
+            return day, None
+        start = _parse_iso_timestamp(entry.time_window.window_start)
+        end = _parse_iso_timestamp(entry.time_window.window_end)
+        if start is None or end is None:
+            return day, None  # Reported as a format violation.
+        return day, (start.astimezone(timezone), end.astimezone(timezone))
+
+    @staticmethod
+    def _calendar_span(
+        temporal_grain: str, day: date, timezone: ZoneInfo
+    ) -> tuple[datetime, datetime]:
+        """The day, ISO week or month that ``day`` stands for, in store-local time."""
+        first, last = day, day
+        if temporal_grain == "week":
+            first = day - timedelta(days=day.weekday())
+            last = first + timedelta(days=6)
+        elif temporal_grain == "month":
+            first = day.replace(day=1)
+            last = day.replace(day=monthrange(day.year, day.month)[1])
+        return (
+            datetime.combine(first, time.min, tzinfo=timezone),
+            datetime.combine(last + timedelta(days=1), time.min, tzinfo=timezone),
+        )
+
+    @staticmethod
+    def _spans_overlap(left: tuple[datetime, datetime], right: tuple[datetime, datetime]) -> bool:
+        start, end = max(left[0], right[0]), min(left[1], right[1])
+        # An empty span is an instant, which still falls within a period.
+        return start < end or (start == end and (left[0] == left[1] or right[0] == right[1]))
+
+    @staticmethod
+    def _coverage_cell_periods(temporal_grain: str, timezone: ZoneInfo, cell: CoverageCell) -> set[Any]:
+        """Every name of the period a cell reports on, in the unit its surface declares.
+
+        Cells sharing any of them report on one period: the date and the window
+        of a cell are two spellings of it, and a query may use either.
+        """
+        if temporal_grain == "none":
+            return {None}
+        day, window = DataPlatformClient._published_period(cell, timezone)
         if temporal_grain == "window":
             if window is None and day is not None:
-                window = tuple(
-                    datetime.combine(bound, time.min, tzinfo=timezone)
-                    for bound in (day, day + timedelta(days=1))
-                )
-            return tuple(bound.astimezone(UTC) for bound in window) if window else None
-        if window is not None and (day is None or temporal_grain in ("week", "month")):
+                window = DataPlatformClient._calendar_span("day", day, timezone)
+            return {window and tuple(bound.astimezone(UTC) for bound in window)}
+        periods: set[Any] = set()
+        if window is not None:
             # Store-local wall time, so a day of 25 hours is still one day.
             length = window[1].replace(tzinfo=None) - window[0].replace(tzinfo=None)
-            if length <= timedelta(days={"week": 7, "month": 31}.get(temporal_grain, 1)):
+            names_unit = length <= timedelta(days={"week": 7, "month": 31}.get(temporal_grain, 1))
+            if names_unit or day is None:
+                periods.add(tuple(bound.astimezone(UTC) for bound in window))
+            if names_unit and day is None:
                 day = window[0].date()
-            elif day is None:
-                return window
-        if day is None:
-            return cell.business_date
-        if temporal_grain == "week":
-            return tuple(day.isocalendar())[:2]
-        return (day.year, day.month) if temporal_grain == "month" else day
+        if day is not None:
+            periods.add(
+                {"week": tuple(day.isocalendar())[:2], "month": (day.year, day.month)}.get(
+                    temporal_grain, day
+                )
+            )
+        return periods or {cell.business_date}
 
     @staticmethod
     def _coverage_cell_conflicts(surface: CoverageSurface) -> list[str]:
@@ -4002,33 +4085,230 @@ class DataPlatformClient:
                 violations.append("cells.cell_id:duplicate")
             seen_ids.add(cell.cell_id)
 
-            place = DataPlatformClient._coverage_cell_place(surface.spatial_grain, cell)
-            if place is None and cell.entity_id is None:
-                continue
             try:
-                period = DataPlatformClient._coverage_cell_period(
+                day, window = DataPlatformClient._published_period(cell, timezone)
+                if (
+                    day is not None
+                    and window is not None
+                    and not DataPlatformClient._spans_overlap(
+                        DataPlatformClient._calendar_span("day", day, timezone), window
+                    )
+                ):
+                    violations.append("cells.time_window:contradicts_business_date")
+                periods = DataPlatformClient._coverage_cell_periods(
                     surface.temporal_grain, timezone, cell
                 )
             except OverflowError:
                 violations.append("cells.time_window:range")
                 continue
-            key = (place, cell.entity_type, cell.entity_id, period)
+            place = DataPlatformClient._coverage_cell_place(surface.spatial_grain, cell)
+            if place is None and cell.entity_id is None:
+                continue
             answer = (cell.state, cell.observed_count, cell.readiness, cell.freshness_state)
-            if answers.setdefault(key, answer) != answer:
-                violations.append("cells:ambiguous_target")
+            for period in periods:
+                key = (place, cell.entity_type, cell.entity_id, period)
+                if answers.setdefault(key, answer) != answer:
+                    violations.append("cells:ambiguous_target")
         return sorted(set(violations))
 
     @staticmethod
-    def _declared_cell_count(surface: CoverageSurface, code: str) -> int:
-        """How many cells the surface says ``code`` affects; declaring it means at least one."""
-        return max(
-            (
-                max(1, reason.affected_cell_count)
-                for reason in surface.readiness_reasons
-                if reason.code == code
-            ),
-            default=0,
-        )
+    def _coverage_cell_place_violations(surface: CoverageSurface) -> list[str]:
+        """Check each cell's H3 index, wherever published, and that it names one place."""
+        violations: list[str] = []
+        if surface.h3_resolution is not None or surface.spatial_grain == "h3_cell":
+            published = [coverage_cell_value(cell, "h3_index") for cell in surface.cells]
+            _validate_h3_cells(
+                [index for index in published if index is not None],
+                key="cells.h3_index",
+                violations=violations,
+                resolution=surface.h3_resolution,
+            )
+        for cell in surface.cells:
+            geometry = cell.query_geometry
+            if geometry is None:
+                continue
+            # The query envelope may be wider than the cell, but not elsewhere.
+            if cell.h3_index and geometry.h3_index:
+                invalid: list[str] = []
+                _validate_h3_cells(
+                    [cell.h3_index, geometry.h3_index], key="cells.h3_index", violations=invalid
+                )
+                if not invalid and not _h3_cells_overlap(cell.h3_index, geometry.h3_index):
+                    invalid = ["cells.query_geometry.h3_index:mismatch"]
+                violations.extend(invalid)
+            if (
+                cell.admin_code
+                and geometry.admin_code
+                and not cell.admin_code.startswith(geometry.admin_code)
+                and not geometry.admin_code.startswith(cell.admin_code)
+            ):
+                violations.append("cells.query_geometry.admin_code:mismatch")
+        return list(dict.fromkeys(violations))
+
+    @staticmethod
+    def _rests_on_named_proof(
+        named: CoverageReason | DataGap, cell: CoverageCell
+    ) -> bool | None:
+        """Whether a cell rests on evidence named by ID; None when neither side can tell."""
+        verdicts: list[bool] = []
+        for field_name in ("coverage_ids", "search_execution_ids"):
+            withdrawn = getattr(named, field_name, ())
+            held = getattr(cell, field_name)
+            if withdrawn and held:
+                verdicts.append(not set(withdrawn).isdisjoint(held))
+        return any(verdicts) if verdicts else None
+
+    @staticmethod
+    def _gap_concerns_cell(
+        gap: DataGap, cell: CoverageCell, surface: CoverageSurface, timezone: ZoneInfo
+    ) -> bool | None:
+        """Whether a gap is about a cell: yes, no, or None when the gap leaves it open.
+
+        Naming the cell or its evidence settles it. Otherwise a differing
+        entity, place or period rules the cell out, and a matching entity or
+        place confirms it; a period alone says when, not which cell.
+        """
+        by_proof = DataPlatformClient._rests_on_named_proof(gap, cell)
+        if gap.cell_id == cell.cell_id or by_proof is True:
+            return True
+        if gap.cell_id is not None or by_proof is False:
+            return False
+
+        verdicts: list[bool] = []
+        if gap.entity_type and cell.entity_type and gap.entity_type != cell.entity_type:
+            return False
+        if gap.entity_id and cell.entity_id:
+            verdicts.append(gap.entity_id == cell.entity_id)
+        region = gap.query_geometry
+        if region is not None:
+            h3_index = coverage_cell_value(cell, "h3_index")
+            if region.h3_index and h3_index:
+                if h3.is_valid_cell(region.h3_index) and h3.is_valid_cell(h3_index):
+                    verdicts.append(_h3_cells_overlap(region.h3_index, h3_index))
+            admin_code = coverage_cell_value(cell, "admin_code")
+            if region.admin_code and admin_code:
+                if region.admin_code == admin_code:
+                    verdicts.append(True)
+                elif not admin_code.startswith(region.admin_code):
+                    verdicts.append(False)
+            shape = cell.query_geometry
+            if region.coordinates is not None and shape is not None and shape.coordinates is not None:
+                same = (region.geometry_type, region.srid, region.coordinates) == (
+                    shape.geometry_type,
+                    shape.srid,
+                    shape.coordinates,
+                )
+                if same or region.geometry_type == shape.geometry_type == "POINT":
+                    verdicts.append(same)
+        spans = []
+        for entry, grain in ((gap, "day"), (cell, surface.temporal_grain)):
+            try:
+                day, window = DataPlatformClient._published_period(entry, timezone)
+                if window is None and day is not None:
+                    window = DataPlatformClient._calendar_span(grain, day, timezone)
+            except OverflowError:
+                window = None
+            spans.append(window)
+        if None not in spans and not DataPlatformClient._spans_overlap(*spans):
+            return False
+        if not all(verdicts):
+            return False
+        names_evidence = bool(gap.coverage_ids or gap.search_execution_ids)
+        return True if verdicts and not names_evidence else None
+
+    @staticmethod
+    def _withdrawn_evidence_violations(surface: CoverageSurface, *, fully_published: bool) -> list[str]:
+        """Find cells still offered although a gap or reason withdraws their evidence.
+
+        Each declaration is followed to the cells it concerns; how many cells
+        are blocked for other reasons says nothing about it. One that leaves the
+        cell open must, when every cell is published, be borne by one it may mean.
+        """
+        try:
+            timezone = ZoneInfo(surface.store_timezone)
+        except (KeyError, ValueError, OSError):
+            return []  # Reported with the cells' periods.
+        violations: list[str] = []
+        blockers = {gap.gap_id: gap for gap in surface.blockers}
+        by_name: dict[tuple[str, str], list[CoverageCell]] = {}
+        for cell in surface.cells:
+            by_name.setdefault(("cell_id", cell.cell_id), []).append(cell)
+            for field_name in ("coverage_ids", "search_execution_ids"):
+                for proof in getattr(cell, field_name):
+                    by_name.setdefault((field_name, proof), []).append(cell)
+
+        def resting_on(field_name: str, names: Sequence[str]) -> list[CoverageCell]:
+            return [cell for name in names for cell in by_name.get((field_name, name), ())]
+
+        def concerned_by(gap: DataGap) -> list[CoverageCell]:
+            named = [
+                *(resting_on("cell_id", [gap.cell_id]) if gap.cell_id is not None else ()),
+                *resting_on("coverage_ids", gap.coverage_ids),
+                *resting_on("search_execution_ids", gap.search_execution_ids),
+            ]
+            if named or gap.cell_id is not None:
+                return named
+            return [cell for cell in surface.cells if verdict(gap, cell) is True]
+
+        def verdict(gap: DataGap, cell: CoverageCell) -> bool | None:
+            return DataPlatformClient._gap_concerns_cell(gap, cell, surface, timezone)
+
+        for gap in surface.blockers:
+            if (
+                gap.reason_code not in _INVALIDATING_GAP_CODES
+                and gap.gap_kind not in _INVALIDATING_GAP_KINDS
+            ):
+                continue
+            concerned = concerned_by(gap)
+            if any(cell.readiness == "ready" for cell in concerned):
+                violations.append("cells.readiness:contradicts_declared_gap")
+            elif fully_published and not concerned and gap.cell_id is None:
+                possible = [cell for cell in surface.cells if verdict(gap, cell) is None]
+                if possible and all(cell.readiness == "ready" for cell in possible):
+                    violations.append("cells.readiness:unattributed_declared_gap")
+
+        def bears(code: str, cell: CoverageCell) -> bool:
+            if code == _STALE_REASON_CODE:
+                return cell.freshness_state == "stale"
+            if code == _UNKNOWN_FRESHNESS_REASON_CODE:
+                return cell.freshness_state == "unknown"
+            return cell.readiness != "ready"
+
+        def may_concern(reason: CoverageReason, cell: CoverageCell) -> bool:
+            if not reason.coverage_ids and not reason.gap_ids:
+                return True
+            return (
+                bool(reason.coverage_ids)
+                and DataPlatformClient._rests_on_named_proof(reason, cell) is not False
+            ) or any(
+                gap_id not in blockers or verdict(blockers[gap_id], cell) is not False
+                for gap_id in reason.gap_ids
+            )
+
+        # A cell's own reason also binds other cells resting on what it names.
+        own_reasons = [reason for cell in surface.cells for reason in cell.reasons]
+        for idx, reason in enumerate((*surface.readiness_reasons, *own_reasons)):
+            if reason.code not in _INVALIDATING_GAP_CODES:
+                continue
+            concerned = [
+                *resting_on("coverage_ids", reason.coverage_ids),
+                *(
+                    cell
+                    for gap_id in reason.gap_ids
+                    if gap_id in blockers
+                    for cell in concerned_by(blockers[gap_id])
+                ),
+            ]
+            if not all(bears(reason.code, cell) for cell in concerned):
+                violations.append("cells.readiness:contradicts_declared_reason")
+            elif fully_published and idx < len(surface.readiness_reasons):
+                bearing = [cell for cell in surface.cells if bears(reason.code, cell)]
+                if reason.affected_cell_count > len(bearing) or (
+                    not any(may_concern(reason, cell) for cell in bearing)
+                    and any(may_concern(reason, cell) for cell in surface.cells)
+                ):
+                    violations.append(_UNATTRIBUTED_REASON_VIOLATIONS[reason.code])
+        return list(dict.fromkeys(violations))
 
     def validate_coverage_surface(
         self,
@@ -4051,9 +4331,6 @@ class DataPlatformClient:
             if blocker.reason_code in _INVALIDATING_GAP_CODES
             or blocker.gap_kind in _INVALIDATING_GAP_KINDS
         ]
-        # A gap names the evidence it withdraws by cell or by coverage proof.
-        invalidated_cell_ids = {gap.cell_id for gap in invalidating_gaps if gap.cell_id is not None}
-        invalidated_proofs = {proof for gap in invalidating_gaps for proof in gap.coverage_ids}
         surface_readiness = getattr(surface.readiness, "value", surface.readiness)
         if not isinstance(surface_readiness, str) or surface_readiness not in _VALID_COVERAGE_SURFACE_READINESS:
             violations.append("readiness:enum")
@@ -4203,17 +4480,10 @@ class DataPlatformClient:
             if surface_readiness == "ready":
                 violations.append("readiness:exceeds_sla")
 
-        if surface.h3_resolution is not None or surface.spatial_grain == "h3_cell":
-            _validate_h3_cells(
-                [cell.h3_index for cell in surface.cells if cell.h3_index is not None],
-                key="cells.h3_index",
-                violations=violations,
-                resolution=surface.h3_resolution,
-            )
+        violations.extend(self._coverage_cell_place_violations(surface))
 
         actual_stale_cells = 0
         actual_unknown_cells = 0
-        unready_cells = 0
         for cell in surface.cells:
             if (cell.readiness == "ready" or surface_readiness == "ready") and any(
                 reason.severity == "blocking" for reason in cell.reasons
@@ -4227,13 +4497,6 @@ class DataPlatformClient:
                 reason.code not in _READY_REASON_CODES for reason in cell.reasons
             ):
                 violations.append("cells.readiness:contradicts_reason_code")
-            if cell.readiness == "ready" and (
-                cell.cell_id in invalidated_cell_ids
-                or not invalidated_proofs.isdisjoint(cell.coverage_ids)
-            ):
-                violations.append("cells.readiness:contradicts_declared_gap")
-            if cell.readiness != "ready":
-                unready_cells += 1
             _validate_bool_field(cell, "is_complete", prefix="cells.", violations=violations)
             _validate_bool_field(
                 cell, "negative_evidence_valid", prefix="cells.", violations=violations
@@ -4385,29 +4648,18 @@ class DataPlatformClient:
         # When every cell is published, stale evidence the surface reports must be
         # visible on a cell, or the expired one would be read as fresh.
         breakdown = surface.state_breakdown
-        if sum(getattr(breakdown, name) for name in _COVERAGE_STATE_COUNT_FIELDS) == len(
-            surface.cells
-        ):
+        fully_published = sum(
+            getattr(breakdown, name) for name in _COVERAGE_STATE_COUNT_FIELDS
+        ) == len(surface.cells)
+        withdrawn = self._withdrawn_evidence_violations(surface, fully_published=fully_published)
+        if fully_published:
             if freshness.stale_cell_count > actual_stale_cells or (
-                actual_stale_cells == 0 and (declared_stale_counts or freshness_state == "stale")
+                actual_stale_cells == 0 and freshness_state == "stale"
             ):
-                violations.append("freshness.stale_cell_count:unattributed_stale_cells")
-            # Likewise for undated and quarantined evidence.
-            if (
-                max(
-                    freshness.unknown_cell_count,
-                    self._declared_cell_count(surface, _UNKNOWN_FRESHNESS_REASON_CODE),
-                )
-                > actual_unknown_cells
-            ):
-                violations.append("freshness.unknown_cell_count:unattributed_unknown_cells")
-            if self._declared_cell_count(surface, _QUARANTINED_REASON_CODE) > unready_cells:
-                violations.append("cells.readiness:unattributed_quarantined_cells")
-            if unready_cells == 0 and any(
-                not any(getattr(gap, name) for name in _GAP_SCOPE_FIELDS)
-                for gap in invalidating_gaps
-            ):
-                violations.append("cells.readiness:unattributed_declared_gap")
+                withdrawn.append(_UNATTRIBUTED_REASON_VIOLATIONS[_STALE_REASON_CODE])
+            if freshness.unknown_cell_count > actual_unknown_cells:
+                withdrawn.append(_UNATTRIBUTED_REASON_VIOLATIONS[_UNKNOWN_FRESHNESS_REASON_CODE])
+        violations.extend(dict.fromkeys(withdrawn))
         if surface_readiness == "ready":
             if freshness_state in ("stale", "unknown"):
                 violations.append(f"freshness.state:{freshness_state}_when_ready")
@@ -4517,6 +4769,21 @@ class DataPlatformClient:
                 },
             )
 
+    def validate_declared_fields(self, contract_id: str, raw: Mapping[str, Any]) -> None:
+        """Refuse a product document stating anything its pinned contract does not declare."""
+        root, defs = self._pinned_product_schema(contract_id)
+        violations = _undeclared_field_violations(
+            root,
+            defs,
+            {key: value for key, value in raw.items() if key not in _TENANT_ENVELOPE_KEYS},
+            unnamed=_PRODUCT_ITEM_COLLECTIONS.get(contract_id, frozenset()),
+        )
+        if violations:
+            raise DataPlatformValidationError(
+                f"{contract_id} failed contract integrity validation",
+                details={"contract_id": contract_id, "integrity_violations": violations},
+            )
+
     def _decode_product_document(
         self,
         contract_id: str,
@@ -4527,16 +4794,7 @@ class DataPlatformClient:
     ) -> _ProductDocumentT:
         """Decode a fetched product document after its version envelope holds."""
         self.validate_product_version_envelope(contract_id, raw, model_name=model.__name__)
-        release = self._verified_product_release()
-        contract_defs: Mapping[str, Any] | None = None
-        try:
-            pinned = release.pin.contract(contract_id)
-            schema = release.schema_for(pinned)
-            defs = schema.get("$defs")
-            if isinstance(defs, Mapping):
-                contract_defs = defs
-        except ProductClientError:
-            contract_defs = None
+        _, contract_defs = self._pinned_product_schema(contract_id)
         _validate_raw_product_structure(contract_id, raw, contract_defs=contract_defs)
         payload = self._preserve_missing_product_tenant(raw) if preserve_missing_tenant else raw
         try:
@@ -4547,6 +4805,7 @@ class DataPlatformClient:
                 details={"contract_id": contract_id},
             ) from err
         _check_raw_tenant_integrity(contract_id, raw, doc)
+        self.validate_declared_fields(contract_id, raw)
         self._validate_product_document(contract_id, doc)
         return doc
 
@@ -4951,6 +5210,13 @@ class DataPlatformClient:
             doc, _ = self._select_listing(
                 doc, listing_id=listing_id, property_id=property_id, tenant_id=tenant_id, check=check
             )
+        elif property_id is not None and document_id is None:
+            doc, _ = self._property_document(
+                self._related_property_observation_documents(
+                    doc, property_id=property_id, tenant_id=tenant_id, document_check=check
+                ),
+                property_id,
+            )
         return self._settle_document_listings(
             doc,
             listing_id=listing_id,
@@ -5078,21 +5344,28 @@ class DataPlatformClient:
         *,
         tenant_id: str | None = None,
         document_check: Callable[[PropertyObservationDocument], None] | None = None,
+        accept: Callable[..., None] | None = None,
     ) -> PropertyEntity:
-        """Retrieve a specific PropertyEntity by property_id."""
-        doc = self._fetch_property_observation_document(
+        """Retrieve a PropertyEntity on which every document publishing it agrees.
+
+        ``accept`` (the caller's audit hook) receives the documents publishing it.
+        """
+        check = document_check or (lambda _doc: None)
+        seed = self._fetch_property_observation_document(
             property_id=property_id, tenant_id=tenant_id
         )
-        if document_check is not None:
-            document_check(doc)
-        prop = select_matching_property_entity(doc.properties, property_id=property_id)
-        if prop is not None:
-            return prop
-
-        raise DataPlatformDocumentNotFoundError(
-            f"PropertyEntity not found for property_id={property_id}",
-            details={"property_id": property_id, "tenant_id": tenant_id},
+        check(seed)
+        prop, publishers = self._property_entity_documents(
+            self._related_property_observation_documents(
+                seed, property_id=property_id, tenant_id=tenant_id, document_check=check
+            ),
+            property_id,
         )
+        if prop is None:
+            raise self._property_not_found(property_id)
+        if accept is not None:
+            accept(*publishers)
+        return prop
 
     def get_listing_observation(
         self, listing_id: str, *, tenant_id: str | None = None
@@ -5326,15 +5599,19 @@ class DataPlatformClient:
 
         # No single listing can be attributed to the property; only the property
         # itself (and a lone history, if any) is evidence.
-        self._property_entity_documents(at_property, property_id)
+        anchor, entity = self._property_document(at_property, property_id)
         history = select_matching_status_history(
             [hist for doc in at_property for hist in doc.status_histories],
             listing_obs=None,
             target_prop_id=property_id,
         )
-        documents = [seed]
+        documents = [anchor]
         if history is not None:
-            documents += [doc for doc in at_property[1:] if history in doc.status_histories]
+            documents += [
+                doc
+                for doc in at_property
+                if doc is not anchor and history in doc.status_histories
+            ]
             violations = self._related_cutoff_violations(
                 documents, property_id=property_id, listing_obs_id=history.listing_obs_id
             )
@@ -5343,15 +5620,38 @@ class DataPlatformClient:
                     raise _property_observation_error(_CUTOFF_MESSAGE, violations)
                 # It is sound for its own, later published listing (judged above),
                 # but this document did not know it yet.
-                history, documents = None, [seed]
+                history, documents = None, [anchor]
         return PropertyListingEvidence(
-            observation_document=seed,
+            observation_document=anchor,
             documents=tuple(documents),
-            property_entity=select_matching_property_entity(
-                seed.properties, property_id=property_id
-            ),
+            property_entity=entity,
             status_history=history,
         )
+
+    @staticmethod
+    def _property_not_found(property_id: str) -> DataPlatformDocumentNotFoundError:
+        return DataPlatformDocumentNotFoundError(
+            f"PropertyEntity not found for property_id={property_id}",
+            details={"property_id": property_id},
+        )
+
+    def _property_document(
+        self, docs: Sequence[PropertyObservationDocument], property_id: str
+    ) -> tuple[PropertyObservationDocument, PropertyEntity]:
+        """The one document publishing a property, whichever the transport returned first.
+
+        Its timestamps bound everything read with the property, so no order may
+        choose between several of them even if they agree on the property.
+        """
+        entity, publishers = self._property_entity_documents(docs, property_id)
+        if entity is None:
+            raise self._property_not_found(property_id)
+        if len(publishers) > 1:
+            raise _property_observation_error(
+                "PropertyEntity is published by several documents",
+                ["properties:ambiguous_target", "document:ambiguous_target"],
+            )
+        return publishers[0], entity
 
     @staticmethod
     def _property_entity_documents(

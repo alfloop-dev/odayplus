@@ -7708,3 +7708,247 @@ def test_round16_every_explicit_listing_condition_is_matched_across_documents(
             )
             is None
         )
+
+
+# ===========================================================================
+# Round 17: property reads and pinned fields do not depend on the first document
+# ===========================================================================
+
+
+def _later_neighbour(base):
+    """A later document about another listing at the same property, without the property."""
+    history = _listing_history("list-obs-002", "ACTIVE", "tr-r17")
+    history["last_seen_at"] = history["transitions"][0]["transition_time"] = _FUTURE
+    later = _round12_doc(base, "listing_observations", history=history)
+    later["created_at"] = later["knowledge_as_of"] = _FUTURE
+    later["listing_observations"][0].update(
+        {"listing_obs_id": "list-obs-002", "monthly_rent": 88000}
+    )
+    return later
+
+
+@pytest.mark.parametrize("transport_type", [InMemoryDataPlatformTransport, _FirstMatchTransport])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_round17_property_read_ignores_which_document_came_first(
+    sample_property_observation_payload, site_reviewer_principal, transport_type, reverse
+):
+    base = sample_property_observation_payload
+    doc = _round12_doc(base, "listing_observations", "properties")
+    doc["knowledge_as_of"] = doc["created_at"] = "2026-08-14T00:00:00Z"
+    docs = [doc, _later_neighbour(base)]
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    facade, bridge, engine = _round12_stack(
+        docs[::-1] if reverse else docs, transport=transport_type()
+    )
+
+    evidence = facade.get_property_listing_evidence(property_id="prop-tw-001", **scope)
+    assert evidence.property_entity.property_id == "prop-tw-001"
+    assert (evidence.listing_observation, evidence.status_history) == (None, None)
+    assert [item.created_at for item in evidence.documents] == ["2026-08-14T00:00:00Z"]
+    # Only the document that contributed is recorded as read.
+    assert [event.outcome for event in engine.audit_log.list_events()] == ["allow"]
+
+    enrichment = bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope)
+    assert (enrichment.property_id, enrichment.is_evidentiary) == ("prop-tw-001", True)
+    assert enrichment.observation_document.created_at == "2026-08-14T00:00:00Z"
+    entity = facade.get_property_entity("prop-tw-001", **scope)
+    assert entity == evidence.property_entity
+    read = facade.get_property_observation_document(property_id="prop-tw-001", **scope)
+    assert [prop.property_id for prop in read.properties] == ["prop-tw-001"]
+    assert read.created_at == "2026-08-14T00:00:00Z"
+    assert [event.outcome for event in engine.audit_log.list_events()] == ["allow"] * 4
+
+
+@pytest.mark.parametrize("transport_type", [InMemoryDataPlatformTransport, _FirstMatchTransport])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_round17_conflicting_property_is_refused_by_every_property_read(
+    sample_property_observation_payload, site_reviewer_principal, transport_type, reverse
+):
+    base = sample_property_observation_payload
+    doc_a = _round12_doc(base, "listing_observations", "properties")
+    moved = _round12_doc(base, "properties")
+    moved["properties"][0]["normalized_address"] = "No. 2, Conflicting Rd."
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    def reads(docs):
+        facade, bridge, engine = _round12_stack(
+            docs[::-1] if reverse else docs, transport=transport_type()
+        )
+        return engine, (
+            lambda: facade.get_property_entity("prop-tw-001", **scope),
+            lambda: facade.get_property_listing_evidence(property_id="prop-tw-001", **scope),
+            lambda: facade.get_property_observation_document(property_id="prop-tw-001", **scope),
+            lambda: bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope),
+        )
+
+    engine, refused = reads([doc_a, moved])
+    for read in refused:
+        _assert_listing_refused(read, "properties:ambiguous_target")
+    assert engine.audit_log.list_events() == []
+
+    engine, accepted = reads([doc_a])
+    for read in accepted:
+        assert read() is not None
+    assert {event.outcome for event in engine.audit_log.list_events()} == {"allow"}
+
+
+def test_round17_property_read_checks_the_tenant_of_every_related_document(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    class FilterIgnoringTransport(InMemoryDataPlatformTransport):
+        def query_records(self, contract_id, *, filter_params=None):
+            return list(self._documents[contract_id].values())
+
+    base = sample_property_observation_payload
+    foreign = _round12_doc(base, "listing_observations")
+    foreign["metadata"] = {"tenant_id": "tenant-beta"}
+    facade, _, engine = _round12_stack(
+        [_round12_doc(base, "properties"), foreign], transport=FilterIgnoringTransport()
+    )
+    for read in (
+        lambda **scope: facade.get_property_entity("prop-tw-001", **scope),
+        lambda **scope: facade.get_property_observation_document(
+            property_id="prop-tw-001", **scope
+        ),
+    ):
+        with pytest.raises(MarketDataAuthorizationError):
+            read(tenant_id="tenant-alpha", principal=site_reviewer_principal)
+    assert {event.outcome for event in engine.audit_log.list_events()} == {"deny"}
+
+
+def test_round17_property_published_nowhere_is_not_found(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    """Two listings naming a property do not make a document about it."""
+    base = sample_property_observation_payload
+    first = _round12_doc(base, "listing_observations")
+    docs = [first, _later_neighbour(base)]
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    for transport_type in (InMemoryDataPlatformTransport, _FirstMatchTransport):
+        for ordered in (docs, docs[::-1]):
+            facade, bridge, _ = _round12_stack(ordered, transport=transport_type())
+            with pytest.raises(MarketDataNotFoundError):
+                facade.get_property_entity("prop-tw-001", **scope)
+            with pytest.raises(MarketDataNotFoundError):
+                facade.get_property_observation_document(property_id="prop-tw-001", **scope)
+            assert (
+                bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope)
+                is None
+            )
+
+
+@pytest.mark.parametrize(
+    "withheld",
+    [
+        {"unavailable_reason": "SOURCE_WITHHELD"},
+        {"status": "unavailable"},
+        {"status": "unavailable", "unavailable_reason": "SOURCE_WITHHELD"},
+    ],
+)
+def test_round17_cell_rent_declared_unavailable_outside_the_pin_is_never_ranked(
+    sample_site_context_payload, sample_cell_profile_payload, expansion_principal, withheld
+):
+    from modules.market_intelligence_api.application.auth import MarketIntelligenceValidationError
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    contract = "emgi.market-cell-profile.v1"
+    cell = _rent_cell(sample_cell_profile_payload, "cell-2500", _H3_LOWER, 2500.0)
+    site = _rent_site(sample_site_context_payload, "site-3000", 3000.0)
+    kwargs = {"site_ids": ["site-3000"], "cell_ids": ["cell-2500"], "principal": expansion_principal}
+    assert _compare_rent(
+        [("emgi.site-market-context.v1", site), (contract, cell)], **kwargs
+    ) == "cell-2500"
+
+    cell["cells"][0]["rent"].update(withheld)
+    assert _raw_schema_errors(contract, cell) != []
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.site-market-context.v1", "site", site)
+    transport.store_document(contract, "cell", cell)
+    service = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=transport, enforce_auth=True), enforce_auth=True
+    )
+    period = {"period_grain": "MONTHLY", "period_key": "2026-08", "tenant_id": "tenant-alpha"}
+    for read in (
+        lambda: service.get_cell_evidence("cell-2500", **period, principal=expansion_principal),
+        lambda: service.compare_candidates(
+            CandidateCompareRequest(site_ids=["site-3000"], cell_ids=["cell-2500"], **period),
+            principal=expansion_principal,
+        ),
+    ):
+        with pytest.raises(MarketIntelligenceValidationError) as exc:
+            read()
+        assert exc.value.details["integrity_violations"] == [
+            f"rent.{name}:additional_property" for name in withheld
+        ]
+
+
+@pytest.mark.parametrize("kind", ["site", "cell", "catchment", "property"])
+def test_round17_undeclared_fields_are_refused_at_every_level_of_the_pin(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    sample_catchment_profile_payload,
+    sample_property_observation_payload,
+    kind,
+):
+    """Decoding drops what the pin does not declare, so it must be refused before that."""
+    contract, payload, read = {
+        "site": (
+            "emgi.site-market-context.v1",
+            sample_site_context_payload,
+            lambda client: client.get_site_market_context_document(),
+        ),
+        "cell": (
+            "emgi.market-cell-profile.v1",
+            sample_cell_profile_payload,
+            lambda client: client.get_market_cell_profile_document(),
+        ),
+        "catchment": (
+            "emgi.catchment-profile.v1",
+            sample_catchment_profile_payload,
+            lambda client: client.get_catchment_profile_document(),
+        ),
+        "property": (
+            _PROP_OBS,
+            sample_property_observation_payload,
+            lambda client: client.get_property_observation_document(),
+        ),
+    }[kind]
+
+    def objects(value, path=()):
+        if isinstance(value, dict):
+            yield path
+            for key, item in value.items():
+                # Domain maps constrain their values, which have their own checks.
+                if key not in ("domain_coverage", "domain_freshness"):
+                    yield from objects(item, (*path, key))
+        elif isinstance(value, list):
+            for idx, item in enumerate(value):
+                yield from objects(item, (*path, idx))
+
+    def decode(doc):
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document(contract, "doc-0", doc)
+        return read(DataPlatformClient(transport=transport))
+
+    assert _raw_schema_errors(contract, payload) == []
+    decode(payload)
+    refused = 0
+    for path in objects(payload):
+        doc = copy.deepcopy(payload)
+        target = doc
+        for key in path:
+            target = target[key]
+        target["withdrawn_by_source"] = True
+        if not any(
+            error.endswith(":additionalProperties") for error in _raw_schema_errors(contract, doc)
+        ):
+            continue  # Free-form or a typed map per the pin.
+        refused += 1
+        with pytest.raises(DataPlatformValidationError) as exc:
+            decode(doc)
+        assert any(
+            violation.endswith("withdrawn_by_source:additional_property")
+            for violation in exc.value.details["integrity_violations"]
+        ), path
+    assert refused > 1
