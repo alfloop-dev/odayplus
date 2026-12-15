@@ -993,8 +993,14 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             (config_dir / ".credentials.json").write_text(json.dumps({"claudeAiOauth": oauth}), encoding="utf-8")
         return config_dir
 
-    def _config(self, slots: dict[str, Path], *, inbox_fallback: bool = False) -> dict:
-        return {
+    def _config(
+        self,
+        slots: dict[str, Path],
+        *,
+        inbox_fallback: bool = False,
+        runtime_extra: dict[str, dict] | None = None,
+    ) -> dict:
+        config = {
             "paths": {"status_file": str(self.root / "ai-status.json")},
             "providers": {
                 name: {
@@ -1009,6 +1015,11 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 for name, config_dir in slots.items()
             },
         }
+        for name, extra in (runtime_extra or {}).items():
+            runtime = config["providers"][name]["runtime"]
+            runtime["env"].update(extra.pop("env", {}))
+            runtime.update(extra)
+        return config
 
     def _cli_calls(self, config_dir: Path) -> list[dict]:
         path = config_dir / "cli-calls.jsonl"
@@ -1107,6 +1118,104 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
         self.assertEqual(renewed["accessToken"], "sk-ant-oat01-renewed-by-cli")
         # The fresh slot is neither renewed nor touched by the other slot's run.
         self.assertEqual((fresh / ".credentials.json").read_bytes(), fresh_before)
+
+    def _expire(self, config_dir: Path) -> None:
+        path = config_dir / ".credentials.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["claudeAiOauth"]["expiresAt"] = self.now_ms - 3_600_000
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_two_lapsed_slots_never_receive_another_slots_token_even_after_renewal(self) -> None:
+        slots = {
+            "claude": self._slot(
+                "claude",
+                accessToken="sk-ant-oat01-old",
+                refreshToken="old-refresh",
+                expiresAt=self.now_ms - 6 * 3_600_000,
+            ),
+            "claude2": self._slot(
+                "claude2",
+                accessToken="sk-ant-oat01-fresh",
+                refreshToken="fresh-refresh",
+                expiresAt=self.now_ms - 2 * 3_600_000,
+            ),
+        }
+        config = self._config(slots)
+        # The supervisor env still carries the first slot's old access token,
+        # and later the token its CLI renewed: neither is the second slot's.
+        for idle_round, parent_token in enumerate(("sk-ant-oat01-old", "sk-ant-oat01-renewed-by-cli")):
+            if idle_round:
+                # Renewed logins sit idle again until the access tokens lapse.
+                for config_dir in slots.values():
+                    self._expire(config_dir)
+            for slot, config_dir in slots.items():
+                with self.subTest(round=idle_round, slot=slot):
+                    self.runs.clear()
+                    before = (config_dir / ".credentials.json").read_bytes()
+                    capability, result, spawn = self._deliver(
+                        config, slot, os_env={"CLAUDE_CODE_OAUTH_TOKEN": parent_token}
+                    )
+
+                    self.assertTrue(capability.can_auto_deliver)
+                    self.assertTrue(result.ok)
+                    self.assertTrue(result.auto_delivered)
+                    spawn.assert_called_once()
+                    self.assertEqual(self._work_runs(config_dir), idle_round + 1)
+                    run = self.runs[0]
+                    self.assertEqual(run["config_dir"], config_dir)
+                    self.assertEqual(run["returncode"], 0)
+                    self.assertIn('"result": "work done"', run["output"])
+                    self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", run["env"])
+                    self.assertEqual(run["credentials_before_cli"], before)
+                    self.assertFalse(any(call["env_token"] for call in self._cli_calls(config_dir)))
+                    self._assert_no_secret(result)
+                    renewed = json.loads((config_dir / ".credentials.json").read_text(encoding="utf-8"))
+                    self.assertEqual(renewed["claudeAiOauth"]["accessToken"], "sk-ant-oat01-renewed-by-cli")
+                    self.assertGreater(renewed["claudeAiOauth"]["expiresAt"], self.now_ms)
+
+        second = json.loads((slots["claude2"] / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
+        self.assertEqual(second["refreshToken"], "fresh-refresh")
+
+    def test_slot_configured_long_lived_token_stays_over_parent_leftover(self) -> None:
+        token_file = self.root / "claude2-token"
+        token_file.write_text("sk-ant-oat01-slot2-file\n", encoding="utf-8")
+        slots = {
+            name: self._slot(
+                name,
+                accessToken="sk-ant-oat01-old",
+                refreshToken="old-refresh",
+                expiresAt=self.now_ms - 3_600_000,
+            )
+            for name in ("claude", "claude2")
+        }
+        config = self._config(
+            slots,
+            runtime_extra={
+                "claude": {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-slot1-env"}},
+                "claude2": {"oauth_token_file": str(token_file)},
+            },
+        )
+        expected = {"claude": "sk-ant-oat01-slot1-env", "claude2": "sk-ant-oat01-slot2-file"}
+        for slot, config_dir in slots.items():
+            with self.subTest(slot=slot):
+                self.runs.clear()
+                capability, result, spawn = self._deliver(
+                    config, slot, os_env={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
+                )
+
+                self.assertTrue(capability.can_auto_deliver)
+                self.assertTrue(result.ok)
+                spawn.assert_called_once()
+                self.assertEqual(self._work_runs(config_dir), 1)
+                self.assertEqual(self.runs[0]["env"]["CLAUDE_CODE_OAUTH_TOKEN"], expected[slot])
+                self.assertTrue(all(call["env_token"] for call in self._cli_calls(config_dir)))
+                blob = json.dumps(
+                    {"notes": result.notes, "error": result.error, "command": result.command,
+                     "metadata": result.metadata},
+                    default=str,
+                )
+                self.assertNotIn(expected[slot], blob)
+                self.assertNotIn("sk-ant-oat01-parent", blob)
 
     def test_unrenewable_or_missing_login_never_starts_work(self) -> None:
         cases = {

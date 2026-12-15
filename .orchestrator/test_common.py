@@ -513,6 +513,48 @@ class ClaudeAuthTests(unittest.TestCase):
             self.assertTrue(common.claude_auth_ready("claude"))
             self.assertEqual(os.environ["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-old")
 
+    def test_token_inherited_from_another_profile_is_not_this_slots_login(self) -> None:
+        parent = {"HOME": "/home/supervisor", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
+        with mock.patch.dict(os.environ, parent, clear=True):
+            env = {**parent, "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+            common.apply_claude_oauth_token_file(env, {"env": {"CLAUDE_CONFIG_DIR": str(self.config_dir)}})
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+
+            # Same profile as the supervisor: the token is this slot's own env.
+            same = dict(parent)
+            common.apply_claude_oauth_token_file(same, {})
+            self.assertEqual(same["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-parent")
+            self.assertEqual(os.environ["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-parent")
+
+    def test_slot_configured_token_wins_over_inherited_one(self) -> None:
+        token_file = self.config_dir.parent / "slot-token"
+        token_file.write_text("sk-ant-oat01-from-file\n", encoding="utf-8")
+        parent = {"HOME": "/home/supervisor", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
+        slot_env = {"CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        with mock.patch.dict(os.environ, parent, clear=True):
+            explicit = {**parent, **slot_env, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"}
+            common.apply_claude_oauth_token_file(
+                explicit,
+                {"env": {**slot_env, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"},
+                 "oauth_token_file": str(token_file)},
+            )
+            self.assertEqual(explicit["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-explicit")
+
+            # The token file wins on this slot's own profile and on the supervisor's.
+            for own_profile in (True, False):
+                env = {**parent, **slot_env} if own_profile else dict(parent)
+                runtime = {"oauth_token_file": str(token_file)}
+                if own_profile:
+                    runtime["env"] = slot_env
+                common.apply_claude_oauth_token_file(env, runtime)
+                self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-from-file")
+
+            missing = {**parent, **slot_env}
+            common.apply_claude_oauth_token_file(
+                missing, {"env": slot_env, "oauth_token_file": str(token_file.parent / "absent")}
+            )
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", missing)
+
     def test_claude_oauth_refreshable_treats_missing_refresh_expiry_as_valid(self) -> None:
         self.assertTrue(common.claude_oauth_refreshable({"refreshToken": "old-refresh"}))
         self.assertFalse(common.claude_oauth_refreshable({"refreshToken": "  "}))

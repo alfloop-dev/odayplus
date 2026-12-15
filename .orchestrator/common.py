@@ -641,18 +641,29 @@ def claude_oauth_token_from_env(env: dict[str, str] | None = None) -> str | None
 
 
 def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) -> dict[str, str]:
-    if claude_oauth_token_from_env(env):
+    """Settle which `CLAUDE_CODE_OAUTH_TOKEN`, if any, belongs to this slot.
+
+    `env` is the supervisor's process env with the slot's runtime settings
+    applied. A token the slot configures itself, in `runtime.env` or in
+    `oauth_token_file`, is a legitimate long-lived login and wins. A token
+    only inherited from the supervisor's env belongs to the supervisor's own
+    Claude profile: when this slot runs on a different profile it is another
+    login's leftover, and passing it on would override the slot's own CLI
+    login, so it is removed.
+    """
+    if str((runtime.get("env", {}) or {}).get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip():
         return env
     token_file = str(runtime.get("oauth_token_file") or runtime.get("oauth_token_path") or "").strip()
-    if not token_file:
-        return env
-    path = Path(os.path.expanduser(token_file))
-    try:
-        token = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return env
-    if token:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    if token_file:
+        try:
+            token = Path(os.path.expanduser(token_file)).read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+        if token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+            return env
+    if claude_credentials_path(env) != claude_credentials_path(dict(os.environ)):
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     return env
 
 
@@ -707,7 +718,9 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
     renewed by it. When the env token is the stored access token, or the
     stored login is still fresh, the variable is removed from the caller's env
     so the CLI uses, and renews, the slot's own credentials; a distinct
-    long-lived token stays the login when the stored one has lapsed.
+    long-lived token stays the login when the stored one has lapsed. Which
+    token reaches this check is settled by `apply_claude_oauth_token_file`:
+    one inherited from another profile's env never does.
     """
     if not binary:
         return False
