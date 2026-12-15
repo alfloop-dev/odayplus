@@ -832,6 +832,20 @@ class Intervention:
             return max(self.planned_end, self.observation_window.maturity_time)
         return self.planned_end
 
+    def exposure_period(self) -> tuple[datetime, datetime] | None:
+        """When the executed treatment was actually in force at its store.
+
+        Stopping or rolling back ends an exposure; it does not undo the days
+        already run. A treatment stopped before it started was never exposed.
+        """
+        if self.execution is None or self.observation_window is None:
+            return None
+        start = self.observation_window.opened_at
+        end = max(self.planned_end, self.observation_window.outcome_window_end)
+        if self.status in {InterventionStatus.STOPPED, InterventionStatus.ROLLED_BACK}:
+            end = next((t.at for t in self.history if t.to_status is self.status), end)
+        return (start, end) if start <= end else None
+
     def with_transition(
         self,
         *,

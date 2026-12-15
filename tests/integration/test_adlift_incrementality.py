@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 
 import pytest
@@ -565,8 +566,8 @@ def _open_and_execute_ad_case(
         planned_start=planned_start,
         planned_end=planned_end,
         created_by="mkt-creator",
-        action_spec={
-            "campaign_id": campaign_id,
+        action_spec={"campaign_id": campaign_id},
+        source_spec={  # Server-supplied; a caller's action_spec cannot carry it.
             "action_outcome_binding": {
                 "source_module": "adlift",
                 "action_ref": campaign_id,
@@ -1438,8 +1439,8 @@ def test_receipt_digest_ignores_only_the_sign_jsonb_drops_from_zero():
         assert content_digest({"rows": [changed]}) != content_digest(readback)
 
 
-def test_adlift_native_outcome_flow_holds_on_postgresql(intake_blank_db, tmp_path, monkeypatch):
-    """The same authenticated routes on the production SQL dialect and lock path."""
+def _native_api_on_postgresql(database, monkeypatch):
+    """Point the authenticated campaign harness at the production SQL dialect."""
     from uuid import NAMESPACE_URL, UUID, uuid5
 
     from shared.infrastructure.persistence import engine as engines
@@ -1453,11 +1454,11 @@ def test_adlift_native_outcome_flow_holds_on_postgresql(intake_blank_db, tmp_pat
         except ValueError:
             return str(uuid5(NAMESPACE_URL, value))
 
-    _provision_canonical_schema(intake_blank_db)
+    _provision_canonical_schema(database)
     # The harness bundle's repositories are dialect-neutral; only its engine changes.
     # This database carries the canonical schema, not the separate intake migration.
     monkeypatch.setattr(engines, "SqliteEngine",
-        lambda _path: PostgresEngine(intake_blank_db.url(), validate_schema=False))
+        lambda _path: PostgresEngine(database.url(), validate_schema=False))
     for name in ("STORE", "OTHER"):
         monkeypatch.setattr(native_api, name, canonical(getattr(native_api, name)))
     monkeypatch.setattr(native_api, "CONTROLS", tuple(map(canonical, native_api.CONTROLS)))
@@ -1469,7 +1470,12 @@ def test_adlift_native_outcome_flow_holds_on_postgresql(intake_blank_db, tmp_pat
 
     for name in ("Store", "Brand", "AddressLocation"):
         monkeypatch.setattr(native_api, name, keyed(getattr(native_api, name)))
+    return native_api
 
+
+def test_adlift_native_outcome_flow_holds_on_postgresql(intake_blank_db, tmp_path, monkeypatch):
+    """The same authenticated routes on the production SQL dialect and lock path."""
+    native_api = _native_api_on_postgresql(intake_blank_db, monkeypatch)
     stores = (native_api.STORE, native_api.OTHER)
     with native_api.case(tmp_path / "audit-owner", monkeypatch) as c:
         assert c.bundle.engine.dialect == "postgresql"
@@ -2442,3 +2448,221 @@ def test_durable_adlift_source_consumer_and_save_share_the_same_lock(adlift_sour
             assert left.history(report.campaign_id) == [initial]
         assert writer.result(timeout=15).report_version == 2
     assert len(right.history(report.campaign_id)) == 2
+
+
+@contextmanager
+def _pre_ownership_writer(c, monkeypatch):
+    """Write the rows the release before store actuals and panel ownership wrote.
+
+    Its report had no store rows or period, its selection, readiness and audit
+    had no ownership, and its digests kept the sign of -0.0.
+    """
+    from dataclasses import replace
+
+    from modules.adlift.application import campaign_authority as authority_module
+    from modules.adlift.application import incrementality as service_module
+    from modules.adlift.domain import campaign_authority as domain
+    from modules.adlift.domain.incrementality import IncrementalityReport
+
+    added = {"store_results", "campaign_period_start", "campaign_period_end"}
+    current = {"to_dict": IncrementalityReport.to_dict, "run": service_module.run_incrementality,
+        "binding": c.authority._analysis_receipt_binding, "readiness": authority_module.CampaignReadiness,
+        "record": c.bundle.audit_log.record, "verified": c.authority._verified_readiness}
+
+    def binding(*args):
+        value = current["binding"](*args)
+        for selected in value["selections"]:
+            selected.pop("store_ownership")
+        return value
+
+    def record(event):
+        metadata = {k: v for k, v in event.metadata.items() if k != "store_ownership_sha256"}
+        return current["record"](replace(event, metadata=metadata))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(IncrementalityReport, "to_dict",
+            lambda self: {k: v for k, v in current["to_dict"](self).items() if k not in added})
+        patch.setattr(service_module, "run_incrementality", lambda *args, **kwargs: replace(
+            current["run"](*args, **kwargs), store_results=(), campaign_period_start=None, campaign_period_end=None))
+        patch.setattr(authority_module, "content_digest", domain._signed_digest)
+        patch.setattr(authority_module, "CampaignReadiness",
+            lambda **values: current["readiness"](**{**values, "store_ownership": ()}))
+        patch.setattr(c.authority, "_analysis_receipt_binding", binding)
+        patch.setattr(c.bundle.audit_log, "record", record)
+        # That release also let its own analysis open and approve a round.
+        patch.setattr(c.authority, "_verified_readiness",
+            lambda *args, **kwargs: current["verified"](*args, read_only=True))
+        yield
+
+
+def _second_campaign(c, native_api):
+    created = c.client.post(native_api.BASE, json={**native_api.PAYLOAD, "name": "Synthetic second campaign",
+        "treatment_store_ids": [native_api.OTHER], "period_start": "2026-05-11", "period_end": "2026-05-20"},
+        headers={**native_api._headers("marketer"), "Idempotency-Key": "synthetic-second"})
+    assert created.status_code == 201, created.text
+    return created.json()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgresql"])
+def test_reports_stored_before_panel_ownership_stay_readable_next_to_new_ones(
+        tmp_path, monkeypatch, request, backend):
+    import json
+
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    if backend == "postgresql":
+        native_api = _native_api_on_postgresql(request.getfixturevalue("intake_blank_db"), monkeypatch)
+    path, headers = tmp_path / "mixed.sqlite3", native_api._headers
+    with native_api.case(path, monkeypatch) as c:
+        older = native_api.create(c, stores=(native_api.STORE,))
+        with _pre_ownership_writer(c, monkeypatch):
+            first = native_api.analyze(c, older)
+        assert first.status_code == 202, first.text
+        assert "store_results" not in first.json()["reports"][0] and "-0.0" in first.text
+        ready, _ = c.bundle.adlift_campaign_repository.for_tenant(native_api.TENANT).readiness(
+            older["campaign_id"], older["revision"])
+        assert ready.store_ownership == () and ready.report.store_results == ()
+        newer = _second_campaign(c, native_api)
+        assert native_api.analyze(c, newer, key="second").status_code == 202
+
+    with native_api.case(path, monkeypatch, seed=False) as c:
+        before = native_api.business(c)
+
+        def read():
+            replay = c.client.post("/adlift/incrementality-jobs", json=json.loads(first.request.content),
+                headers={**headers("marketer"), "Idempotency-Key": "analysis-1"})
+            receipt = c.client.get("/adlift/incrementality-jobs/" + first.json()["job_id"], headers=headers("marketer"))
+            listed = c.client.get("/adlift/reports", headers=headers("marketer"))
+            detail = c.client.get("/adlift/reports/" + older["campaign_id"], headers=headers("marketer"))
+            return replay, receipt, listed, detail
+
+        replay, receipt, listed, detail = read()
+        assert replay.status_code == 202 and replay.json()["created"] is False, replay.text
+        assert receipt.status_code == 200, receipt.text
+        assert replay.json()["reports"] == receipt.json()["reports"] == first.json()["reports"]
+        assert listed.status_code == 200, listed.text
+        assert {item["campaign_id"] for item in listed.json()["items"]} == {older["campaign_id"], newer["campaign_id"]}
+        assert detail.status_code == 200 and detail.json()["report_id"] == first.json()["reports"][0]["report_id"]
+        assert detail.json()["store_results"] == []  # Absent evidence reads as absent.
+        changed = json.loads(first.request.content)
+        changed["campaigns"][0]["ad_spend"] += 1
+        assert c.client.post("/adlift/incrementality-jobs", json=changed,
+            headers={**headers("marketer"), "Idempotency-Key": "analysis-1"}).status_code == 409
+        # Today's grants still decide, down to a single revoked control store.
+        c.mappings["marketer"]["scope"]["store_ids"] = [native_api.STORE]
+        replay, receipt, listed, detail = read()
+        assert (replay.status_code, receipt.status_code, detail.status_code) == (403, 403, 404)
+        assert listed.json() == {"items": [], "count": 0}
+        c.mappings["marketer"]["scope"] = {"tenant_id": "6ba4fc89-e62c-413a-bdac-c4ad049ef83d"}
+        for path_ in ("/adlift/incrementality-jobs/" + first.json()["job_id"], "/adlift/reports/" + older["campaign_id"]):
+            assert c.client.get(path_, headers=headers("marketer")).status_code == 404
+        assert c.client.get("/adlift/reports", headers=headers("marketer")).json()["count"] == 0
+        assert native_api.business(c) == before
+
+
+@pytest.mark.parametrize("stripped", ["readiness", "report", "selection"])
+def test_a_current_analysis_cannot_pass_as_one_without_ownership_evidence(tmp_path, monkeypatch, stripped):
+    import json
+    from dataclasses import replace
+
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    with native_api.case(tmp_path / "stripped.sqlite3", monkeypatch) as c:
+        campaign = native_api.create(c)
+        job = native_api.analyze(c, campaign).json()
+        if stripped == "selection":
+            row = c.bundle.engine.query_one("SELECT * FROM durable_jobs WHERE job_id = ?", (job["job_id"],))
+            [column] = [k for k in dict(row) if isinstance(row[k], str) and "_canonical_adlift_bound_job" in row[k]]
+            stored = json.loads(row[column])
+
+            def strip(value):
+                if isinstance(value, dict):
+                    return {k: strip(v) for k, v in value.items() if k != "store_ownership"}
+                return [strip(v) for v in value] if isinstance(value, list) else value
+
+            c.bundle.engine.execute(f"UPDATE durable_jobs SET {column} = ? WHERE job_id = ?",
+                (json.dumps(strip(stored)), job["job_id"]))
+            assert c.client.get("/adlift/incrementality-jobs/" + job["job_id"],
+                headers=native_api._headers("marketer")).status_code == 503
+            assert native_api.analyze(c, campaign).status_code == 503
+            return
+        repo = c.bundle.adlift_campaign_repository.for_tenant(native_api.TENANT)
+        ready, version = repo.readiness(campaign["campaign_id"], campaign["revision"])
+        report = ready.report if stripped == "readiness" else replace(ready.report, store_results=(),
+            campaign_period_start=None, campaign_period_end=None)
+        repo.save_readiness(replace(ready, store_ownership=(), report=report), expected=version)
+        assert c.client.get("/adlift/reports", headers=native_api._headers("marketer")).status_code in {409, 503}
+
+
+def test_an_analysis_without_ownership_evidence_never_supports_a_new_result(tmp_path, monkeypatch):
+    """Readable history, but no new case, approval or outcome until re-analysed."""
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    with native_api.case(tmp_path / "old-round.sqlite3", monkeypatch) as c:
+        campaign = native_api.create(c)
+        with _pre_ownership_writer(c, monkeypatch):
+            assert native_api.analyze(c, campaign).status_code == 202
+        refused = native_api.open_native(c, campaign)
+        assert refused.status_code == 409, refused.text
+        with _pre_ownership_writer(c, monkeypatch):
+            native = native_api.pending(c, campaign)
+            assert native_api.decide(c, native).status_code == 200
+            _execute_native(c, native)
+        before = native_api.business(c)
+        outcome = native_api.analyze(c, campaign, key="executed-outcome",
+            changes={"observations": _native_panel(campaign)})
+        assert outcome.status_code == 409, outcome.text
+        assert _evaluate_native(c, native, GENERATED_AT).status_code == 422
+        assert native_api.business(c) == before
+        assert c.bundle.intervention_repository.get(native).outcome is None
+        assert c.bundle.intervention_label_registry.get(native) is None
+        assert c.client.get("/adlift/reports", headers=native_api._headers("marketer")).json()["count"] == 1
+        # The existing revision path records ownership and admits a new round.
+        revised = native_api.revise(c, campaign, "900.00")
+        assert native_api.analyze(c, revised).status_code == 202
+        assert native_api.open_native(c, revised).status_code == 201
+
+
+def test_adjusting_a_campaign_case_is_refused_so_the_round_keeps_its_recipient(tmp_path, monkeypatch):
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    with native_api.case(tmp_path / "adjust.sqlite3", monkeypatch) as c:
+        campaign, native = native_api.initialize_authority(c)
+        _execute_native(c, native)
+        c.mappings["executor"]["roles"] = ["regional_supervisor", "operations_manager"]
+        case, before = c.bundle.intervention_repository.get(native), native_api.business(c)
+        refused = native_api.lifecycle(c, native, "adjust", actor="executor", extra={"reason": "only a reason"})
+        assert refused.status_code == 422 and "source binding" in refused.text, refused.text
+        assert native_api.business(c) == before and c.bundle.intervention_repository.get(native) == case
+        collected = native_api.analyze(c, campaign, key="executed-outcome",
+            changes={"observations": _native_panel(campaign)})
+        assert collected.status_code == 202, collected.text
+        assert c.bundle.intervention_repository.get(native).outcome is not None
+
+
+def test_closed_panel_cannot_settle_the_native_window_through_a_future_clock(tmp_path, monkeypatch):
+    """Server day 22 May: the panel has closed, the native 14+7 days have not."""
+    from modules.intervention.application import workflow as workflow_module
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 5, 22, tzinfo=UTC)
+
+    with native_api.case(tmp_path / "early-claim.sqlite3", monkeypatch) as c:
+        campaign, native = native_api.initialize_authority(c)
+        _execute_native(c, native)
+        assert native_api.analyze(c, campaign, key="executed-outcome",
+            changes={"observations": _native_panel(campaign)}).status_code == 202
+        before = native_api.business(c)
+        with monkeypatch.context() as patch:
+            patch.setattr(workflow_module, "datetime", Clock)
+            refused = _evaluate_native(c, native, datetime(2026, 6, 1, tzinfo=UTC))
+            assert refused.status_code == 422 and "server clock" in refused.text, refused.text
+            assert native_api.business(c) == before
+            waiting = _evaluate_native(c, native, datetime(2026, 5, 22, tzinfo=UTC))
+            assert waiting.status_code == 200 and waiting.json()["status"] == "EVALUATING", waiting.text
+        done = _evaluate_native(c, native, datetime(2026, 6, 1, tzinfo=UTC))
+        assert done.status_code == 200 and done.json()["status"] == "COMPLETED", done.text
+        assert c.bundle.intervention_label_registry.get(native).is_mature

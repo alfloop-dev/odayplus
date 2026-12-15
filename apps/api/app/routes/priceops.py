@@ -1136,7 +1136,8 @@ else:
                 for store_id in sorted({item.store_id for item in handoff.treatments}):
                     cases = [case for case in native.list_by_store(store_id)
                         if case.action_spec.get("action_outcome_binding", {}).get("source_module") == "priceops"
-                        and case.action_spec["action_outcome_binding"].get("action_ref") == result.plan.plan_id]
+                        and case.action_spec["action_outcome_binding"].get("action_ref") == result.plan.plan_id
+                        and case.action_spec["action_outcome_binding"].get("handoff_id") == handoff.handoff_id]
                     if len(cases) != 1:
                         raise InterventionError("PRICEOPS_CANONICAL_INTERVENTION_REQUIRED")
                     current, raw = native.lifecycle_snapshot(cases[0].intervention_id, store_id=store_id)

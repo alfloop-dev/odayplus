@@ -143,6 +143,13 @@ class EvaluationResult:
         }
 
 
+def _required_measurement_method(value: str) -> str:
+    """One recorded method for the label, the evaluation and its consumers."""
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidScenarioError("PRICEOPS_MEASUREMENT_METHOD_REQUIRED")
+    return value.strip()
+
+
 class PriceOpsService:
     def __init__(
         self,
@@ -793,6 +800,7 @@ class PriceOpsService:
                 f"plan {plan_id} cannot be executed without a rollback plan"
             )
         now = executed_at or datetime.now(UTC)
+        measurement_method = _required_measurement_method(measurement_method)
 
         # Re-validate the same authorization boundary immediately before any
         # execution records are written.  In particular, a gate that was
@@ -1013,6 +1021,7 @@ class PriceOpsService:
                 f"plan {plan_id} must be simulated and optimized before evaluation"
             )
         now = generated_at or datetime.now(UTC)
+        measurement_method = _required_measurement_method(measurement_method)
         window = self.repository.get_window(plan_id)
         if outcome_window is not None:
             resolved_window = outcome_window

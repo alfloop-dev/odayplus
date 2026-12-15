@@ -28,6 +28,10 @@ from modules.adlift.domain.campaign_authority import (
     NativeBudgetBinding,
     NativeCampaignRound,
     content_digest,
+    is_pre_store_result_output,
+    matches_digest,
+    pre_store_result_content,
+    report_matches_digest,
 )
 from modules.adlift.domain.incrementality import IncrementalityReport, PreTrendStatus
 from modules.intervention.application.approval_contract import verified_creator_subject
@@ -387,11 +391,16 @@ class AdLiftCampaignBudgetAuthority:
             "configuration_sha256": ready.configuration_sha256,
             "store_ownership": ready.store_ownership})
 
-    def _verified_readiness(self, tenant: str, campaign_id: str, revision: int):
+    def _verified_readiness(self, tenant: str, campaign_id: str, revision: int, *,
+                            read_only: bool = False):
         """Shared source boundary for approval, report reads and outcome workers.
 
         Callers still enforce their own authenticated scope or persisted case
         binding. No global latest report and no synthetic principal is authority.
+
+        An analysis stored before panel ownership was recorded stays readable
+        under every check it was stored with. It cannot prove whose panel it
+        measured, so nothing new (approval, execution, outcome) rests on it.
         """
         configuration = self.campaigns._require(tenant, campaign_id)
         if configuration.revision != revision:
@@ -408,23 +417,27 @@ class AdLiftCampaignBudgetAuthority:
                 or not isinstance(report, IncrementalityReport)
                 or report.campaign_id != campaign_id
                 or report.treatment_store_ids != configuration.treatment_store_ids
-                or ready.report_sha256 != content_digest(report.to_dict())
+                or not report_matches_digest(report, ready.report_sha256)
                 or not report.source_snapshot_ids
                 or any(not isinstance(s, str) or not s.strip() for s in report.source_snapshot_ids)
                 or not isinstance(targets, tuple) or not targets
                 or any(not isinstance(i, str) or not i for i in targets)
                 or not set((*report.treatment_store_ids, *report.control_store_ids)) <= set(targets)):
             raise CampaignUnavailable("CAMPAIGN_CURRENT_REPORT_BINDING_INVALID")
+        predates_ownership = (not ready.store_ownership
+            and pre_store_result_content(report) is not None)
+        if predates_ownership and not read_only:
+            raise CampaignConflict("CAMPAIGN_ANALYSIS_PREDATES_STORE_OWNERSHIP")
         owners = self.campaigns._store_owners(tenant, targets, lock=True)
         actual_ownership = tuple((store.store_id, store.tenant_id, store.brand_id) for store in owners)
-        if not ready.store_ownership or ready.store_ownership != actual_ownership:
+        if not predates_ownership and ready.store_ownership != actual_ownership:
             raise CampaignConflict("CAMPAIGN_ANALYSIS_STORE_OWNERSHIP_CHANGED")
         if not isinstance(self.reports, DurableAdLiftRepository) or self.reports._store.engine is not self._engine():
             raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
         actual = [r for r in self.reports.history(campaign_id)
             if isinstance(r, IncrementalityReport) and r.report_id == report.report_id
             and r.report_version == report.report_version
-            and content_digest(r.to_dict()) == ready.report_sha256]
+            and report_matches_digest(r, ready.report_sha256)]
         provenance = [e for e in self.campaigns.audit_log.list_events(tenant_id=tenant)
             if e.event_type == "adlift.campaign_pretrend_evaluated.v1"
             and e.resource == f"adlift/campaign/{campaign_id}"
@@ -434,7 +447,10 @@ class AdLiftCampaignBudgetAuthority:
             and e.metadata.get("declared_data_version") == ready.declared_data_version
             and e.metadata.get("report_id") == report.report_id
             and e.metadata.get("report_sha256") == ready.report_sha256
-            and e.metadata.get("store_ownership_sha256") == content_digest(ready.store_ownership)]
+            # Audit is append-only: evidence recorded there cannot be dropped
+            # from the readiness row to make it look like an older one.
+            and (("store_ownership_sha256" not in e.metadata) if predates_ownership
+                else e.metadata.get("store_ownership_sha256") == content_digest(ready.store_ownership))]
         if len(actual) != 1 or len(provenance) != 1:
             raise CampaignUnavailable("CAMPAIGN_ACTUAL_ANALYSIS_PROVENANCE_REQUIRED")
         return configuration, ready
@@ -533,7 +549,7 @@ class AdLiftCampaignBudgetAuthority:
             raise CampaignUnavailable("CAMPAIGN_POST_EXECUTION_RECEIPT_CHANGED")
         binding = receipt.get("_canonical_adlift_bound_job", {})
         if (binding.get("tenant_id") != tenant
-                or binding.get("result_sha256") != self._analysis_result_sha(receipt)
+                or binding.get("result_sha256") != content_digest(self._analysis_result(receipt))
                 or outcome["selection"] not in binding.get("selections", [])):
             raise CampaignUnavailable("CAMPAIGN_POST_EXECUTION_RECEIPT_CHANGED")
         actual = self._verified_job_selection(tenant, outcome["selection"], receipt)
@@ -633,7 +649,8 @@ class AdLiftCampaignBudgetAuthority:
                     if ready.configuration_revision != configuration.revision:
                         continue  # A previous configuration is not the current report.
                     self._lock(tenant, ready.campaign_id)
-                    _, ready = self._verified_readiness(tenant, ready.campaign_id, ready.configuration_revision)
+                    _, ready = self._verified_readiness(tenant, ready.campaign_id,
+                        ready.configuration_revision, read_only=True)
                     report = ready.report
                     targets = ready.analysis_store_ids
                     native = self._repo(tenant).native_round(ready.campaign_id, ready.configuration_revision)
@@ -670,9 +687,23 @@ class AdLiftCampaignBudgetAuthority:
             raise CampaignInvalid("CAMPAIGN_ANALYSIS_REQUEST_INVALID") from exc
 
     @staticmethod
-    def _analysis_result_sha(payload: dict[str, Any]) -> str:
-        return content_digest({k: v for k, v in payload.items() if k not in {
-            "job_id", "_canonical_adlift_bound_job", "created", "audit_event_id", "correlation_id"}})
+    def _analysis_result(payload: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in payload.items() if k not in {
+            "job_id", "_canonical_adlift_bound_job", "created", "audit_event_id", "correlation_id"}}
+
+    def _result_matches(self, payload: dict[str, Any], expected: Any) -> bool:
+        result = self._analysis_result(payload)
+        if matches_digest(result, expected):
+            return True
+        # Older receipts were digested with -0.0, which JSONB then stored as
+        # 0.0. The report rows still hold the original content to digest.
+        outputs = result.get("reports")
+        if not isinstance(outputs, list) or not all(map(is_pre_store_result_output, outputs)):
+            return False
+        originals = [content for output in outputs for r in self.reports.history(output.get("campaign_id"))
+            if r.report_id == output.get("report_id") and (content := pre_store_result_content(r)) is not None]
+        return (content_digest(originals) == content_digest(outputs)
+            and matches_digest({**result, "reports": originals}, expected))
 
     def _analysis_receipt_binding(self, principal: Any, campaigns: list[Any],
                                   generated_at: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -701,7 +732,7 @@ class AdLiftCampaignBudgetAuthority:
                 "report_sha256": content_digest(output)})
         return {"schema": "adlift.canonical-bound-job.v1", "tenant_id": principal.tenant_id,
             "subject_id": principal.subject_id, "request_sha256": self.analysis_request_sha(campaigns, generated_at),
-            "result_sha256": self._analysis_result_sha(payload), "selections": selections}
+            "result_sha256": content_digest(self._analysis_result(payload)), "selections": selections}
 
     def authorize_bound_job(self, principal: Any, payload: dict[str, Any], *, action: Action,
                             campaigns: list[Any] | None = None, generated_at: Any = None,
@@ -717,26 +748,39 @@ class AdLiftCampaignBudgetAuthority:
         if campaigns is not None:
             if binding["subject_id"] != subject:
                 raise CampaignForbidden("CAMPAIGN_CACHED_ANALYSIS_SUBJECT_DENIED")
-        if binding["result_sha256"] != self._analysis_result_sha(payload):
+        if not isinstance(self.reports, DurableAdLiftRepository) or self.reports._store.engine is not self._engine():
+            raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
+        if not self._result_matches(payload, binding["result_sha256"]):
             raise CampaignUnavailable("CAMPAIGN_CACHED_ANALYSIS_RESULT_CHANGED")
         selections = binding["selections"]
         if not isinstance(selections, list) or not selections:
             raise CampaignUnavailable("CAMPAIGN_CACHED_ANALYSIS_BINDING_INVALID")
-        if not isinstance(self.reports, DurableAdLiftRepository) or self.reports._store.engine is not self._engine():
-            raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
         for selected in selections:
-            self._verified_job_selection(tenant, selected, payload)
+            self._verified_job_selection(tenant, selected, payload, read_only=True)
             # Source validation does not replace current principal grants.
             self.campaigns._stores(principal, tuple(selected["store_ids"]), action=action,
                 correlation_id=correlation_id)
 
-        if campaigns is not None and binding["request_sha256"] != self.analysis_request_sha(campaigns, generated_at):
+        if (campaigns is not None
+                and binding["request_sha256"] != self.analysis_request_sha(campaigns, generated_at)
+                and not matches_digest({"campaigns": campaigns, "generated_at": generated_at},
+                    binding["request_sha256"])):
             raise CampaignConflict("CAMPAIGN_ANALYSIS_IDEMPOTENCY_CONTENT_CHANGED")
 
-    def _verified_job_selection(self, tenant: str, selected: Any, payload: dict[str, Any]):
-        """One source boundary for authenticated receipt reads and native workers."""
+    def _verified_job_selection(self, tenant: str, selected: Any, payload: dict[str, Any], *,
+                                read_only: bool = False):
+        """One source boundary for authenticated receipt reads and native workers.
+
+        Only a read may accept a receipt stored before panel ownership, and only
+        when its report output is from that version too.
+        """
+        outputs = [r for r in payload.get("reports", []) if isinstance(r, dict)
+            and isinstance(selected, dict) and r.get("campaign_id") == selected.get("campaign_id")]
+        predates_ownership = (read_only and isinstance(selected, dict) and "store_ownership" not in selected
+            and len(outputs) == 1 and is_pre_store_result_output(outputs[0]))
         if (not isinstance(selected, dict) or set(selected) != {"campaign_id", "configuration_revision",
-                "configuration_sha256", "declared_data_version", "store_ids", "store_ownership",
+                "configuration_sha256", "declared_data_version", "store_ids",
+                *(() if predates_ownership else ("store_ownership",)),
                 "report_id", "report_version", "report_sha256"}
                 or not isinstance(selected["store_ids"], list) or not selected["store_ids"]
                 or any(not isinstance(i, str) or not i for i in selected["store_ids"])):
@@ -747,19 +791,20 @@ class AdLiftCampaignBudgetAuthority:
                 or configuration.proposals[-1].declared_data_version != selected["declared_data_version"]):
             raise CampaignConflict("CAMPAIGN_CACHED_ANALYSIS_CONFIGURATION_CHANGED")
         owners = self.campaigns._store_owners(tenant, tuple(selected["store_ids"]), lock=True)
-        if [[owner.store_id, owner.tenant_id, owner.brand_id] for owner in owners] != selected["store_ownership"]:
+        if not predates_ownership and selected["store_ownership"] != [
+                [owner.store_id, owner.tenant_id, owner.brand_id] for owner in owners]:
             raise CampaignConflict("CAMPAIGN_ANALYSIS_STORE_OWNERSHIP_CHANGED")
         rows = [r for r in self.reports.history(configuration.campaign_id)
             if isinstance(r, IncrementalityReport) and r.report_id == selected["report_id"]
             and r.report_version == selected["report_version"]]
-        outputs = [r for r in payload.get("reports", []) if isinstance(r, dict)
-            and r.get("campaign_id") == configuration.campaign_id]
         if (len(rows) != 1 or len(outputs) != 1
-                or content_digest(rows[0].to_dict()) != selected["report_sha256"]
-                or content_digest(outputs[0]) != selected["report_sha256"]
+                or (pre_store_result_content(rows[0]) is not None) != predates_ownership
+                or not report_matches_digest(rows[0], selected["report_sha256"])
+                or content_digest(outputs[0]) != content_digest(
+                    pre_store_result_content(rows[0]) or rows[0].to_dict())
                 or rows[0].treatment_store_ids != configuration.treatment_store_ids
-                or rows[0].campaign_period_start != configuration.period_start
-                or rows[0].campaign_period_end != configuration.period_end
+                or (not predates_ownership and (rows[0].campaign_period_start != configuration.period_start
+                    or rows[0].campaign_period_end != configuration.period_end))
                 or not set((*rows[0].treatment_store_ids, *rows[0].control_store_ids)) <= set(selected["store_ids"])):
             raise CampaignUnavailable("CAMPAIGN_CACHED_ANALYSIS_ACTUAL_REPORT_REQUIRED")
         return rows[0]

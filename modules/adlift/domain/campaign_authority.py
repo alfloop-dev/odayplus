@@ -29,6 +29,40 @@ def content_digest(value: Any) -> str:
         raise CampaignUnavailable("CAMPAIGN_CANONICAL_CONTENT_INVALID") from exc
 
 
+def _signed_digest(value: Any) -> str:
+    """The digest as written before zero signs were ignored."""
+    return sha256(canonical_json(value).encode()).hexdigest()
+
+
+def matches_digest(value: Any, expected: str) -> bool:
+    """Accept either digest generation; both bind every other byte of content."""
+    return expected in (content_digest(value), _signed_digest(value))
+
+
+_STORE_RESULT_KEYS = frozenset({"store_results", "campaign_period_start", "campaign_period_end"})
+
+
+def is_pre_store_result_output(output: Any) -> bool:
+    """A serialized report written before store actuals and period existed."""
+    return isinstance(output, dict) and not _STORE_RESULT_KEYS & set(output)
+
+
+def pre_store_result_content(report: IncrementalityReport) -> dict[str, Any] | None:
+    """The content such a report was digested with, or None for a current one.
+
+    The calculation now always records its period, so a report cannot pass as
+    an old one by leaving the newer evidence empty.
+    """
+    if report.store_results or report.campaign_period_start or report.campaign_period_end:
+        return None
+    return {key: value for key, value in report.to_dict().items() if key not in _STORE_RESULT_KEYS}
+
+
+def report_matches_digest(report: IncrementalityReport, expected: str) -> bool:
+    content = pre_store_result_content(report)
+    return matches_digest(report.to_dict() if content is None else content, expected)
+
+
 @dataclass(frozen=True)
 class CampaignReadiness:
     tenant_id: str

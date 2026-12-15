@@ -20,7 +20,7 @@ import json
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import wraps
 from math import isfinite
@@ -350,8 +350,18 @@ class InterventionWorkflow:
         action_spec: dict[str, Any] | None = None,
         correlation_id: str = "",
         intervention_id: str | None = None,
+        source_spec: dict[str, Any] | None = None,
     ) -> Intervention:
+        """Open a candidate case.
+
+        ``source_spec`` is the identity built by ``open_case_from_priceops``.
+        A caller's ``action_spec`` may not carry those fields: a manual case
+        stays unbound and never competes with a real handoff for its plan.
+        """
         resolved_kind = InterventionKind(kind)
+        self._guard_source_binding(None, action_spec)
+        if source_spec is not None:
+            action_spec = {**(action_spec or {}), **source_spec}
         self._guard_no_bandit_activation(action_spec)
         if self.campaign_budget_authority is not None:
             action_spec = self.campaign_budget_authority.prepare_action(kind=resolved_kind,
@@ -500,15 +510,14 @@ class InterventionWorkflow:
                 )
             return existing
 
-        action_spec: dict[str, Any] = {
+        source_spec: dict[str, Any] = {
             "priceops_plan_id": plan_id,
             "priceops_handoff_id": handoff_id,
             "priceops_execution_id": execution_id,
             "label_registry_entry_id": label_entry_id,
             "action_outcome_binding": binding,
         }
-        if rollback_plan_id:
-            action_spec["rollback_plan_id"] = rollback_plan_id
+        action_spec = {"rollback_plan_id": rollback_plan_id} if rollback_plan_id else None
 
         return self.open_case(
             store_id=store_id,
@@ -520,6 +529,7 @@ class InterventionWorkflow:
             created_by=created_by,
             window_spec=window_spec,
             action_spec=action_spec,
+            source_spec=source_spec,
             correlation_id=correlation_id or handoff_corr,
         )
 
@@ -1096,13 +1106,9 @@ class InterventionWorkflow:
             source_module
             or (exposure.source_module if exposure else "")
             or str(binding.get("source_module") or "")
-            or (
-                "adlift"
-                if intervention.kind is InterventionKind.AD_CAMPAIGN
-                else "priceops"
-                if intervention.kind is InterventionKind.PRICE_CHANGE
-                else "intervention"
-            )
+            # An operator's own measurement is not a PriceOps/AdLift record
+            # merely because of the treatment kind.
+            or "intervention"
         )
         resolved_treatment_stores = _dedupe_str_tuple(
             (
@@ -1173,6 +1179,10 @@ class InterventionWorkflow:
         self._require_status(intervention, {InterventionStatus.OBSERVING}, "collect outcome")
         if source_owner is not None and intervention.outcome is not None:
             raise InterventionError("source-bound outcome is already collected and cannot be replaced")
+        if source_owner == "priceops" and self.priceops_repository is not None:
+            # This is the only slot. Apply the check evaluation will apply
+            # before filling it, so it can never hold a result no one can use.
+            self._require_priceops_source(replace(intervention, outcome=candidate_outcome))
         updated = intervention.with_transition(
             to_status=InterventionStatus.OBSERVING,
             actor=actor,
@@ -1488,6 +1498,9 @@ class InterventionWorkflow:
                 or observed_until > evaluation.generated_at or observed_until > datetime.now(UTC)):
             # The case holds one outcome; days not yet observed must not fill it.
             raise InterventionError("priceops source evaluation precedes the end of its outcome window")
+        if execution.executed_at.tzinfo is None or evaluation.outcome_window[0] < execution.executed_at:
+            # Days before the new price took effect are not its outcome.
+            raise InterventionError("priceops source outcome window starts before the price execution")
         # The evaluated window may close before the label the activation promised.
         deadline = max(evaluation.label_maturity_time, labels[0].label_maturity_time)
         if recheck_outcome:
@@ -1624,6 +1637,9 @@ class InterventionWorkflow:
 
         if incremental_revenue is None:
             raise InterventionError("priceops outcome requires observed incremental revenue; gross margin is not revenue")
+        method_raw = str(getattr(evaluation, "measurement_method", None) or "").strip()
+        if not method_raw or method_raw != evaluation.measurement_method:
+            raise InterventionError("priceops source evaluation requires a measurement method")
         label_deadline = self._require_priceops_source(intervention, evaluation)
         exp_start, exp_end = evaluation.outcome_window
         resolved_action_version = (
@@ -1658,7 +1674,6 @@ class InterventionWorkflow:
         actual_gm = float(store_actuals.actual_incremental_gross_margin
             if store_actuals is not None else evaluation.actual_incremental_gross_margin)
         resolved_rev = float(incremental_revenue)
-        method_raw = str(getattr(evaluation, "measurement_method", "before_after"))
         eval_method = (
             EvaluationMethod.DID
             if has_control_group and "did" in method_raw.lower()
@@ -1706,6 +1721,22 @@ class InterventionWorkflow:
         )
 
     # -- effect evaluation + label writeback ------------------------------
+
+    @staticmethod
+    def evaluation_time(now: datetime | None) -> datetime:
+        """An as-of time may look back, never past the server clock.
+
+        Maturity is a fact about elapsed time, so a caller's future ``now``
+        cannot settle a window that is still open.
+        """
+        server_now = datetime.now(UTC)
+        if now is None:
+            return server_now
+        if now.tzinfo is None:
+            raise InterventionError("evaluation time requires a timezone")
+        if now > server_now:
+            raise InterventionError("evaluation time is later than the server clock")
+        return now
 
     @_locked_outcome_evaluation
     def evaluate_effect(
@@ -1800,11 +1831,11 @@ class InterventionWorkflow:
         # application has a source repository configured. Preserve that entry's
         # existing operator-outcome contract; source-bound cases fail closed.
         if intervention.kind is InterventionKind.PRICE_CHANGE and (
-            binding.get("handoff_id") or outcome.source_record_sha256
+            self._outcome_source_owner(intervention) == "priceops" or outcome.source_record_sha256
         ):
             self._require_priceops_source(intervention)
 
-        evaluated_at = now or datetime.now(UTC)
+        evaluated_at = self.evaluation_time(now)
         outcome_start, outcome_end, maturity_time = outcome.observation_period(window)
         mature = evaluated_at >= maturity_time
 
@@ -2157,6 +2188,15 @@ class InterventionWorkflow:
         self._check_version(original, expected_version)
         self._require_status(original, ACTIVE_INTERVENTION_STATUSES, "adjust")
         self._guard_source_binding(original, action_spec)
+        source_owner = self._outcome_source_owner(original)
+        if source_owner is not None:
+            # The replacement would be a different, separately approved action,
+            # while one handoff/round has exactly one recipient. Copying the
+            # binding leaves two claimants and no case able to take the result.
+            raise InterventionError(
+                f"source binding belongs to this case's {source_owner} action and cannot move to a "
+                f"replacement; stop or roll back the case and start a new {source_owner} action"
+            )
         if not reason.strip():
             raise InterventionError("adjusting an intervention requires a reason")
 
@@ -2461,13 +2501,19 @@ class InterventionWorkflow:
         snapshot_id: str | None = None,
         observation_start: datetime | None = None,
         observation_end: datetime | None = None,
+        label_matured_by: datetime | None = None,
         calculation_version: str | None = None,
         audit_event_id: str | None = None,
         correlation_id: str | None = None,
         qualified_only: bool = False,
         mature_only: bool = False,
     ) -> list[ActionOutcomeReadback]:
-        """Query action-outcome readbacks across existing repositories without a second registry."""
+        """Query action-outcome readbacks across existing repositories without a second registry.
+
+        ``observation_start``/``observation_end`` bound the measured period, the
+        same values a label reports as its outcome window. The later settlement
+        deadline is a separate question, asked with ``label_matured_by``.
+        """
         items = self.repository.list_by_store(store_id) if store_id else self.repository.list_all()
         results: list[ActionOutcomeReadback] = []
         for item in items:
@@ -2516,7 +2562,10 @@ class InterventionWorkflow:
                 if period is None or period[0] < observation_start:
                     continue
             if observation_end is not None:
-                if period is None or period[2] > observation_end:
+                if period is None or period[1] > observation_end:
+                    continue
+            if label_matured_by is not None:
+                if period is None or period[2] > label_matured_by:
                     continue
             item_calc_version = (
                 (effect.calculation_version if effect else "")
@@ -2556,8 +2605,14 @@ class InterventionWorkflow:
             raise InterventionError("bandit exploration activation is prohibited")
 
     @staticmethod
-    def _guard_source_binding(intervention: Intervention, action_spec: dict[str, Any] | None) -> None:
-        """The PriceOps handoff owns this identity; repeating it unchanged is fine."""
+    def _guard_source_binding(
+        intervention: Intervention | None, action_spec: dict[str, Any] | None
+    ) -> None:
+        """The PriceOps handoff owns this identity; repeating it unchanged is fine.
+
+        ``None`` is a case that does not exist yet, so it has nothing to repeat.
+        """
+        owned = intervention.action_spec if intervention is not None else {}
         for key in (
             "action_outcome_binding",
             "priceops_plan_id",
@@ -2566,8 +2621,7 @@ class InterventionWorkflow:
             "label_registry_entry_id",
         ):
             if key in (action_spec or {}) and (
-                key not in intervention.action_spec
-                or action_spec[key] != intervention.action_spec[key]
+                key not in owned or action_spec[key] != owned[key]
             ):
                 raise InterventionError(f"source binding is server-owned and cannot be changed: {key}")
 
@@ -2575,7 +2629,10 @@ class InterventionWorkflow:
         """Which module's persisted record owns this case's single outcome."""
         if "campaign_budget_binding" in intervention.action_spec:
             return "adlift"
-        return "priceops" if self._action_binding(intervention).get("handoff_id") else None
+        binding = self._action_binding(intervention)
+        # A PriceOps claim without its handoff is refused, not downgraded to a
+        # manual case that skips the source check.
+        return "priceops" if binding.get("handoff_id") or binding.get("source_module") == "priceops" else None
 
     @staticmethod
     def _action_binding(intervention: Intervention) -> dict[str, Any]:
@@ -2672,31 +2729,22 @@ class InterventionWorkflow:
         ended_at: datetime,
         relevant_stores: set[str],
     ) -> list[ConfounderEvent]:
+        """Other treatments actually in force during the measured period.
+
+        Status is not exposure: a treatment stopped or rolled back today still
+        ran until then, and that overlap stays in the observed figures.
+        """
         findings: list[ConfounderEvent] = []
-        excluded = {
-            InterventionStatus.STOPPED,
-            InterventionStatus.ROLLED_BACK,
-            InterventionStatus.REJECTED,
-            InterventionStatus.INELIGIBLE,
-        }
         seen_ids: set[str] = set()
         for store_id in sorted(relevant_stores):
             for other in self.repository.list_by_store(store_id):
                 if (
                     other.intervention_id == intervention.intervention_id
                     or other.intervention_id in seen_ids
-                    or other.execution is None
-                    or other.observation_window is None
-                    or other.status in excluded
                 ):
                     continue
-                other_window = other.observation_window
-                if not windows_overlap(
-                    started_at,
-                    ended_at,
-                    other_window.opened_at,
-                    other_window.outcome_window_end,
-                ):
+                exposure = other.exposure_period()
+                if exposure is None or not windows_overlap(started_at, ended_at, *exposure):
                     continue
                 seen_ids.add(other.intervention_id)
                 kind = (
@@ -2711,8 +2759,8 @@ class InterventionWorkflow:
                         event_id=f"overlap:{other.intervention_id}",
                         kind=kind,
                         store_id=other.store_id,
-                        started_at=other_window.opened_at,
-                        ended_at=other_window.outcome_window_end,
+                        started_at=exposure[0],
+                        ended_at=exposure[1],
                         severity="blocking",
                         source_ref=other.intervention_id,
                         description=f"overlapping {other.kind.value} intervention",

@@ -61,13 +61,11 @@ class ObservationSweepResult:
 
 
 def _resolve_priceops_plan_id(intervention: Intervention) -> str | None:
+    """Only the handoff's own binding names a plan; ``trigger_ref`` is caller text."""
     action_binding = intervention.action_spec.get("action_outcome_binding")
-    if isinstance(action_binding, dict) and action_binding.get("action_ref"):
+    if (isinstance(action_binding, dict) and action_binding.get("source_module") == "priceops"
+            and action_binding.get("action_ref")):
         return str(action_binding["action_ref"])
-    if intervention.action_spec.get("priceops_plan_id"):
-        return str(intervention.action_spec["priceops_plan_id"])
-    if intervention.trigger_ref.startswith("priceops:"):
-        return intervention.trigger_ref.removeprefix("priceops:") or None
     return None
 
 
@@ -103,6 +101,7 @@ def run_observation_sweep(
     skipped: list[str] = []
     skip_reasons: dict[str, str] = {}
     confounder_list = tuple(confounders)
+    now = workflow.evaluation_time(now)  # A sweep cannot mature cases early either.
     effective_cid = correlation_id or f"sweep:{job_id}"
 
     for intervention in workflow.list_all():

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from models.shared_ml.production_runtime import (
@@ -321,7 +321,7 @@ class AdLiftService:
                 store_id=updated.store_id,
                 status=updated.status.value,
                 observation_mature=(
-                    updated.observation_window.is_mature(now=eval_time)
+                    updated.observation_window.is_mature(now=min(eval_time, datetime.now(UTC)))
                     if updated.observation_window
                     else False
                 ),
