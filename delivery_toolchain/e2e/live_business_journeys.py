@@ -3266,6 +3266,23 @@ def _scope_evidence_class(document: Mapping[str, Any]) -> str | None:
     return raw_class if type(raw_class) is str and raw_class in EVIDENCE_CLASSES else None
 
 
+def scope_release_failures(
+    document: Mapping[str, Any], *, release_sha: str, manifest_digest: str
+) -> list[tuple[str, str]]:
+    """``(field, reason)`` for each release field the authorization does not name."""
+
+    failures: list[tuple[str, str]] = []
+    if str(document.get("release_sha") or "").lower() != release_sha:
+        failures.append(
+            ("release_sha", "scope authorization is not bound to the expected release SHA")
+        )
+    if not manifest_digest or document.get("manifest_digest") != manifest_digest:
+        failures.append(
+            ("manifest_digest", "scope authorization is not bound to the admitted manifest digest")
+        )
+    return failures
+
+
 def parse_scope(
     document: Mapping[str, Any] | None, *, binding: ReleaseBinding,
     evidence_class: str = EVIDENCE_LIVE,
@@ -3287,10 +3304,12 @@ def parse_scope(
         errors.append(f"scope kind must be {SCOPE_KIND!r}")
     if document.get("schema_version") != SCOPE_SCHEMA_VERSION:
         errors.append(f"scope schema_version must be {SCOPE_SCHEMA_VERSION}")
-    if str(document.get("release_sha") or "").lower() != binding.release_sha:
-        errors.append("scope authorization is not bound to the expected release SHA")
-    if not binding.manifest_digest or document.get("manifest_digest") != binding.manifest_digest:
-        errors.append("scope authorization is not bound to the admitted manifest digest")
+    errors.extend(
+        reason
+        for _, reason in scope_release_failures(
+            document, release_sha=binding.release_sha, manifest_digest=binding.manifest_digest
+        )
+    )
     for key in ("authorized_by", "authorization_ref"):
         if not _nonempty_str(document.get(key)):
             errors.append(f"scope authorization is missing {key}")
@@ -3300,6 +3319,11 @@ def parse_scope(
         journeys = {}
     header = {
         "evidence_class": scope_class,
+        # The release the authorization itself names, as it was presented.
+        **{
+            key: document[key] if isinstance(document.get(key), str) else None
+            for key in ("release_sha", "manifest_digest")
+        },
         "authorized_by": (
             document["authorized_by"].strip()
             if _nonempty_str(document.get("authorized_by"))
@@ -3722,6 +3746,8 @@ class JourneyResult:
     blockers: list[dict[str, str]] = field(default_factory=list)
     actor: dict[str, Any] = field(default_factory=dict)
     scope: dict[str, Any] = field(default_factory=dict)
+    #: API and Web release fields the BFF served to this journey.
+    release_identity: dict[str, Any] | None = None
     preflight_passed: bool = False
     before: dict[str, Any] | None = None
     after: dict[str, Any] | None = None
@@ -3763,6 +3789,7 @@ class JourneyResult:
                 {**self.blockers[0], "detail": redact(self.blockers[0]["detail"])}
                 if self.blockers else None
             ),
+            "release_identity": self.release_identity,
             "preflight_passed": self.preflight_passed,
             "actor": self.actor,
             "scope": self.scope,
@@ -4823,7 +4850,15 @@ class JourneyRunner:
             ):
                 return False
             self.result.grants[slot] = evidence
-        return True
+        # A replayed decision proves no second grant: refuse it here, while no
+        # write has left, not only in the audit that follows the writes.
+        return self.result.check(
+            self.evidence_is_distinct(),
+            "grant:distinct_evidence",
+            "each actor's grant needs its own correlation and authorization event, "
+            "neither of them used by another actor or an earlier journey",
+            "business-role",
+        )
 
     def bind_actor_view(
         self, slot: str, payload: Mapping[str, Any], correlation_id: str, *, stage: str = "read"
@@ -6663,7 +6698,10 @@ class JourneyRunner:
         # Authenticate through the real BFF, then bind BOTH its upstream and
         # the Web revision before even reading the authorized business record.
         response, _ = self.send(Step("bff_release_identity", "GET", RELEASE_IDENTITY_PATH))
-        errors = release_identity_failures(response.payload, self.binding, include_web=True)
+        self.result.release_identity = served_release_identity(response.payload, include_web=True)
+        errors = release_identity_failures(
+            self.result.release_identity, self.binding, include_web=True
+        )
         if not self.result.check(
             not response.failed and response.status == 200 and not errors,
             "runtime:bff_release_binding", "; ".join(detail for _, _, detail in errors)
@@ -6704,6 +6742,19 @@ class JourneyRunner:
 # ---------------------------------------------------------------------------
 
 
+API_IDENTITY_FIELDS = ("release_sha", "release_profile", "release_profile_valid", "manifest_digest")
+WEB_IDENTITY_FIELDS = ("web_release_sha", "web_release_profile", "web_manifest_digest")
+
+
+def served_release_identity(
+    payload: Mapping[str, Any], *, include_web: bool = False
+) -> dict[str, Any]:
+    """The release fields actually served, kept as receipt evidence."""
+
+    fields = API_IDENTITY_FIELDS + (WEB_IDENTITY_FIELDS if include_web else ())
+    return {key: copy.deepcopy(payload[key]) for key in fields if key in payload}
+
+
 def release_identity_failures(
     payload: Mapping[str, Any], binding: ReleaseBinding, *, include_web: bool = False
 ) -> list[tuple[str, str, str]]:
@@ -6728,14 +6779,22 @@ def release_identity_failures(
 
 def runtime_preflight(
     api: HttpClient | None, binding: ReleaseBinding
-) -> list[tuple[str, str, str]]:
-    """No readiness calls: that endpoint may trigger real provider probes."""
+) -> tuple[list[tuple[str, str, str]], dict[str, Any] | None]:
+    """Return the failures and the identity the API served (``None`` if none).
+
+    No readiness calls: that endpoint may trigger real provider probes.
+    """
     if api is None:
-        return [("runtime:api_origin", "release", f"no usable deployed API origin ({API_URL_ENV})")]
+        return [
+            ("runtime:api_origin", "release", f"no usable deployed API origin ({API_URL_ENV})")
+        ], None
     response = api.request("GET", RELEASE_IDENTITY_PATH, authenticated=False)
     if response.failed or response.status != 200:
-        return [("runtime:release_identity", "release", "read-only runtime identity unavailable")]
-    return release_identity_failures(response.payload, binding)
+        return [
+            ("runtime:release_identity", "release", "read-only runtime identity unavailable")
+        ], None
+    served = served_release_identity(response.payload)
+    return release_identity_failures(served, binding), served
 
 
 # ---------------------------------------------------------------------------
@@ -6946,6 +7005,7 @@ def run_journeys(
     for error in binding.errors:
         shared.append(("release:manifest_binding", "release", error))
     admitted = binding.full_admitted
+    api_identity: dict[str, Any] | None = None
     scope_journeys: dict[str, Any] = {}
     scope_header: dict[str, Any] = {}
     scope_errors: list[str] = []
@@ -6972,7 +7032,8 @@ def run_journeys(
                  "trusted invited business-actor tenant/store-scope readback is unavailable"),
             ])
         if not shared:
-            shared.extend(runtime_preflight(api, binding))
+            runtime_failures, api_identity = runtime_preflight(api, binding)
+            shared.extend(runtime_failures)
         if web is None:
             shared.append(("web:origin", "web", f"no usable deployed Web origin ({WEB_URL_ENV})"))
 
@@ -7092,7 +7153,7 @@ def run_journeys(
         "runner": runner_identity(),
         "run_id": run_id,
         "source_sha": binding.release_sha,
-        "release": binding.as_dict(),
+        "release": {**binding.as_dict(), "api_identity": api_identity},
         "scope_authorization": scope_header,
         "selection": [spec.journey_id for spec in specs],
         "complete_selection": complete,
@@ -8545,6 +8606,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             problems.append(f"journey recorded failed checks: {failed_checks[:5]}")
         required_checks = [
             "runtime:bff_release_binding",
+            "grant:distinct_evidence",
             f"read:{spec.read.name}:scope_binding",
             f"readback:{spec.readback.name}:scope_binding",
             "negative:cross_tenant_denied",
@@ -8647,6 +8709,41 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
     return problems
 
 
+def _release_drift(
+    receipt: Mapping[str, Any], *, expected_sha: str, expected_digest: str
+) -> dict[str, list[str]]:
+    """Who did not name the expected release, by the release fact concerned.
+
+    The receipt's own ``release`` block is only what the run was asked to bind.
+    The scope, the anonymous API read and each journey's BFF read (API and Web)
+    are what it was actually given.
+    """
+
+    drift: dict[str, list[str]] = {"release_sha": [], "manifest_digest": [], "release_profile": []}
+    for key, _ in scope_release_failures(
+        _as_dict(receipt.get("scope_authorization")),
+        release_sha=expected_sha,
+        manifest_digest=expected_digest,
+    ):
+        drift[key].append(f"scope:{key}")
+    expected = ReleaseBinding(expected_sha, expected_digest, RELEASE_PROFILE_FULL, "")
+    served = [("api", _as_dict(receipt.get("release")).get("api_identity"), False)]
+    # A journey absent from the receipt is already refused as missing.
+    served.extend(
+        (journey_id, _as_dict(entry).get("release_identity"), True)
+        for journey_id, entry in _as_dict(receipt.get("journeys")).items()
+        if journey_id in JOURNEYS_BY_ID
+    )
+    for source, identity, include_web in served:
+        for name, _, _ in release_identity_failures(
+            _as_dict(identity), expected, include_web=include_web
+        ):
+            key = name.removeprefix("runtime:")
+            fact = key.removeprefix("web_").removesuffix("_valid")
+            drift[fact].append(f"{source}:{key}")
+    return drift
+
+
 def verify_receipt(
     receipt: Mapping[str, Any] | None,
     *,
@@ -8726,16 +8823,21 @@ def verify_receipt(
     expected_digest = expected_digest.strip().lower()
     cmd_sha_ok, cmd_sha = command_expected_sha(argv)
     cmd_digest_ok, cmd_digest = command_expected_manifest_digest(argv)
+    raw_journeys = receipt.get("journeys")
+    journeys = _as_dict(raw_journeys)
+    drift = _release_drift(receipt, expected_sha=expected_sha, expected_digest=expected_digest)
     add(
         bool(SHA_PATTERN.fullmatch(expected_sha))
         and receipt.get("source_sha") == expected_sha
         and release.get("release_sha") == expected_sha
         and cmd_sha_ok
-        and (cmd_sha is None or cmd_sha == expected_sha),
+        and (cmd_sha is None or cmd_sha == expected_sha)
+        and not drift["release_sha"],
         "business_journeys:release_sha",
         (
             f"expected={expected_sha or '<missing>'} source={receipt.get('source_sha')} "
-            f"release={release.get('release_sha')} command={cmd_sha if cmd_sha_ok else '<invalid>'}"
+            f"release={release.get('release_sha')} command={cmd_sha if cmd_sha_ok else '<invalid>'} "
+            f"notServedBy={drift['release_sha'][:8]}"
         ),
         "release",
     )
@@ -8743,22 +8845,26 @@ def verify_receipt(
         bool(DIGEST_PATTERN.fullmatch(expected_digest))
         and release.get("manifest_digest") == expected_digest
         and cmd_digest_ok
-        and (cmd_digest is None or cmd_digest == expected_digest),
+        and (cmd_digest is None or cmd_digest == expected_digest)
+        and not drift["manifest_digest"],
         "business_journeys:manifest_digest",
         (
             f"expected={expected_digest or '<missing>'} receipt={release.get('manifest_digest')} "
-            f"command={cmd_digest if cmd_digest_ok else '<invalid>'}"
+            f"command={cmd_digest if cmd_digest_ok else '<invalid>'} "
+            f"notServedBy={drift['manifest_digest'][:8]}"
         ),
         "release",
     )
     add(
         release.get("sealed_release_profile") == RELEASE_PROFILE_FULL
         and release.get("full_profile_admitted") is True
-        and not release.get("errors"),
+        and not release.get("errors")
+        and not drift["release_profile"],
         "business_journeys:sealed_profile",
         (
             f"sealed={release.get('sealed_release_profile')} "
-            f"admitted={release.get('full_profile_admitted')}"
+            f"admitted={release.get('full_profile_admitted')} "
+            f"notServedBy={drift['release_profile'][:8]}"
         ),
         "release-profile",
     )
@@ -8774,7 +8880,6 @@ def verify_receipt(
         f"exit_code={command.get('exit_code')}",
     )
     summary = _as_dict(receipt.get("summary"))
-    raw_journeys = receipt.get("journeys")
     add(
         receipt.get("selection") == list(JOURNEY_IDS)
         and command_selected_journeys(argv) == list(JOURNEY_IDS)
@@ -8797,7 +8902,6 @@ def verify_receipt(
         "none" if not forbidden else f"paths={forbidden[:5]}",
         "data-binding",
     )
-    journeys = _as_dict(receipt.get("journeys"))
     earlier_identities: set[tuple[str, str]] = set()
     for journey_id in JOURNEY_IDS:
         entry = _as_dict(journeys.get(journey_id))

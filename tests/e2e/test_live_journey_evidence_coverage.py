@@ -5360,6 +5360,163 @@ def test_one_audit_event_never_proves_two_requests(
     _assert_only_journey_fails(receipt, journey_id, "audit:distinct_requests")
 
 
+def _approver_grant_read(web: fixtures.BusinessWeb) -> bool:
+    return (
+        web.scenario["status"] != "approved"
+        and web.calls[-1][2] == fixtures.ACTORS["expansion"]["approver"]
+    )
+
+
+@pytest.mark.parametrize(
+    "journey_id,earlier,later,when",
+    [
+        # Review round 18: the approver's grant read is served the primary's event.
+        ("expansion", (AUTHZ, SCENARIO_PATH), (AUTHZ, SCENARIO_PATH), _approver_grant_read),
+        # The grant read is served an event an earlier journey already rests on.
+        ("expansion", (AUTHZ, f"{PLAN_PATH}/submit"), (AUTHZ, SCENARIO_PATH), None),
+    ],
+    ids=["approver_replays_primary", "primary_replays_another_journey"],
+)
+def test_replayed_grant_event_blocks_before_writes_are_armed(
+    journey_id: str, earlier: tuple[str, str], later: tuple[str, str], when: Any
+) -> None:
+    web = _ReplayedEventWeb(earlier, later, when)
+    receipt, _, _ = fixtures.run(web)
+    assert web.replayed == 1
+    entry = receipt["journeys"][journey_id]
+    grants = entry["actor"]["verified_grants"]
+    assert len({grant["correlation_id"] for grant in grants.values()}) == len(grants) == 2
+    if when is _approver_grant_read:
+        assert grants["primary"]["event_id"] == grants["approver"]["event_id"]
+    assert entry["preflight_passed"] is False
+    assert entry["requests"]["business_writes"] == 0
+    assert entry["requests"]["worker_or_provider_triggers"] == 0
+    assert not [call for call in web.calls if call[0] == "POST" and "netplan" in call[1]]
+    assert web.scenario["status"] != "approved"
+    _assert_only_journey_fails(receipt, journey_id, "grant:distinct_evidence", status="BLOCKED")
+
+
+def test_distinct_grant_events_arm_the_writes() -> None:
+    web = fixtures.BusinessWeb()
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    for entry in receipt["journeys"].values():
+        assert entry["preflight_passed"] is True
+        grants = entry["actor"]["verified_grants"].values()
+        assert len({grant["event_id"] for grant in grants}) == len(grants)
+        assert {"grant:distinct_evidence"} <= {c["name"] for c in entry["checks"] if c["ok"]}
+
+
+# The receipt keeps the release each party actually reported -------------------
+
+#: The same SHA, built into other API and Web images.
+OTHER_IMAGES = fixtures.manifest(
+    images={"api": f"oday-api@sha256:{'3' * 64}", "web": f"oday-web@sha256:{'4' * 64}"}
+)
+OTHER_DIGEST = OTHER_IMAGES["manifest_digest"]
+
+
+def _assert_release_refused(receipt: dict[str, Any], digest: str, checks: set[str]) -> None:
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt, expected_digest=digest) == checks
+    report = fixtures.gate_report(receipt, expected_manifest_digest=digest)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_receipt_resealed_for_other_images_of_the_same_sha_is_blocked() -> None:
+    # Review round 18: only the top-level digest names the other images.
+    assert OTHER_IMAGES["candidate_sha"] == fixtures.SHA and OTHER_DIGEST != fixtures.DIGEST
+    receipt, _, _ = fixtures.run()
+    receipt["release"]["manifest_digest"] = OTHER_DIGEST
+    _assert_release_refused(receipt, OTHER_DIGEST, {"business_journeys:manifest_digest"})
+
+
+def test_environment_supplied_digest_and_plain_reseal_still_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(fixtures.bj.MANIFEST_DIGEST_ENV, fixtures.DIGEST)
+    digest = fixtures.bj.parse_args([]).expected_manifest_digest
+    receipt, _, api = fixtures.run(expected_digest=digest)
+    assert not [part for part in receipt["command"]["argv"] if "digest" in part]
+    # One anonymous API read, as before: the receipt only keeps its answer.
+    assert api.calls == [f"GET {fixtures.bj.RELEASE_IDENTITY_PATH}"]
+    fixtures.reseal(receipt)
+    _assert_full(receipt)
+
+
+def test_release_identity_evidence_keeps_only_release_fields() -> None:
+    web = fixtures.BusinessWeb()
+    web.release_identity["debug"] = "not release evidence"
+    receipt, _, _ = fixtures.run(web)
+    api = {
+        "release_sha": fixtures.SHA, "release_profile": "full",
+        "release_profile_valid": True, "manifest_digest": fixtures.DIGEST,
+    }
+    assert receipt["release"]["api_identity"] == api
+    for entry in receipt["journeys"].values():
+        assert entry["release_identity"] == {
+            **api, "web_release_sha": fixtures.SHA, "web_release_profile": "full",
+            "web_manifest_digest": fixtures.DIGEST,
+        }
+    assert receipt["scope_authorization"]["release_sha"] == fixtures.SHA
+    assert receipt["scope_authorization"]["manifest_digest"] == fixtures.DIGEST
+
+
+_SERVED = {
+    "scope": lambda receipt: receipt["scope_authorization"],
+    "api": lambda receipt: receipt["release"]["api_identity"],
+    "bff": lambda receipt: receipt["journeys"]["intake"]["release_identity"],
+}
+_CHECK_OF = {
+    "release_sha": "business_journeys:release_sha",
+    "manifest_digest": "business_journeys:manifest_digest",
+    "release_profile": "business_journeys:sealed_profile",
+    "release_profile_valid": "business_journeys:sealed_profile",
+}
+_WRONG = {
+    "release_sha": "c" * 40, "manifest_digest": OTHER_DIGEST,
+    "release_profile": "dev-admin", "release_profile_valid": False,
+}
+
+
+@pytest.mark.parametrize("fault", ["missing", "null", "wrong"])
+@pytest.mark.parametrize(
+    "source,key",
+    [
+        *(("scope", key) for key in ("release_sha", "manifest_digest")),
+        *(("api", key) for key in _CHECK_OF),
+        *(("bff", key) for key in _CHECK_OF),
+        *(("bff", f"web_{key}") for key in ("release_sha", "manifest_digest", "release_profile")),
+    ],
+)
+def test_resealed_release_identity_must_name_this_release(
+    source: str, key: str, fault: str
+) -> None:
+    receipt, _, _ = fixtures.run()
+    served = _SERVED[source](receipt)
+    name = key.removeprefix("web_")
+    if fault == "missing":
+        served.pop(key)
+    else:
+        served[key] = None if fault == "null" else _WRONG[name]
+    _assert_release_refused(receipt, fixtures.DIGEST, {_CHECK_OF[name]})
+
+
+@pytest.mark.parametrize("source", ["api", "bff"])
+@pytest.mark.parametrize("value", [None, [], "full", {}])
+def test_receipt_without_a_served_release_identity_is_blocked(source: str, value: Any) -> None:
+    receipt, _, _ = fixtures.run()
+    holder, key = (
+        (receipt["release"], "api_identity") if source == "api"
+        else (receipt["journeys"]["operations"], "release_identity")
+    )
+    holder[key] = value
+    _assert_release_refused(receipt, fixtures.DIGEST, set(_CHECK_OF.values()))
+    holder.pop(key)
+    _assert_release_refused(receipt, fixtures.DIGEST, set(_CHECK_OF.values()))
+
+
 def _refs(entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {row["write"]: row for row in entry["audit_refs"]}
 
