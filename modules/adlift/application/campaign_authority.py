@@ -146,6 +146,10 @@ class AdLiftCampaignBudgetAuthority:
             # Native commands and outcome writeback share campaign -> report
             # -> store/native ordering, never acquire a report after native rows.
             with self.reports.source_transaction(campaign_id):
+                if scope != "interventions:create":
+                    locked = native_repository.get(native_id, for_update=True)
+                    if (locked != current or locked.intervention_id != native_id):
+                        raise CampaignConflict("CAMPAIGN_NATIVE_CASE_CHANGED")
                 self._configuration(principal, campaign_id, action)
                 yield
         finally:

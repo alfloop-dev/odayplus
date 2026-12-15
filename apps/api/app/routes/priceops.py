@@ -342,6 +342,11 @@ else:
                 intervention_workflow.priceops_repository = price_repository
             elif intervention_workflow.priceops_repository is not price_repository:
                 raise ValueError("PriceOps handoff requires the canonical source owner")
+            if job_queue is not None:
+                if intervention_workflow.job_queue is None:
+                    intervention_workflow.job_queue = job_queue
+                elif intervention_workflow.job_queue is not job_queue:
+                    raise ValueError("PriceOps handoff requires the canonical audit delivery queue")
         active_audit_log = audit_log or InMemoryAuditLog()
         tenant_scope_required = (
             durable_commands_required

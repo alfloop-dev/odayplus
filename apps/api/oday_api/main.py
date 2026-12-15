@@ -2256,6 +2256,7 @@ else:
             label_hooks=[label_registry],
             campaign_budget_authority=campaign_budget_authority,
             priceops_repository=price_repo,
+            job_queue=job_queue,
         )
 
         from models.shared_ml import (

@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
@@ -218,6 +218,7 @@ class InterventionWorkflow:
         policy_version: str = POLICY_VERSION,
         campaign_budget_authority: Any = None,
         priceops_repository: Any = None,
+        job_queue: Any = None,
     ) -> None:
         self.repository = repository or InMemoryInterventionRepository()
         self.audit_log = audit_log or InMemoryAuditLog()
@@ -225,6 +226,7 @@ class InterventionWorkflow:
         self.policy_version = policy_version
         self.campaign_budget_authority = campaign_budget_authority
         self.priceops_repository = priceops_repository
+        self.job_queue = job_queue
         self._lifecycle_transition: ContextVar[_VerifiedLifecycleTransition | None] = ContextVar(
             "intervention_lifecycle_transition", default=None
         )
@@ -258,8 +260,13 @@ class InterventionWorkflow:
         if engine is None:
             yield  # Explicit in-memory domain fixtures are not SQL authority.
             return
-        from shared.infrastructure.persistence.repositories import DurablePriceOpsRepository
+        from shared.infrastructure.persistence.audit_log import DurableAuditLog
+        from shared.infrastructure.persistence.repositories import DurableLabelRegistry, DurablePriceOpsRepository
 
+        if (not isinstance(self.audit_log, DurableAuditLog) or self.audit_log._engine is not engine
+                or any(not isinstance(hook, DurableLabelRegistry) or hook._store.engine is not engine
+                    for hook in self.label_hooks)):
+            raise InterventionError("priceops same-engine native audit and label owners required")
         source = self.priceops_repository
         if not isinstance(source, DurablePriceOpsRepository):
             raise InterventionError("priceops canonical source owner required")
@@ -268,12 +275,22 @@ class InterventionWorkflow:
         plan_id = binding.get("action_ref")
         if not isinstance(plan_id, str) or not plan_id:
             raise InterventionError("priceops outcome source binding changed")
-        with source.source_transaction(plan_id):
+        with source.source_transaction(plan_id), ExitStack() as stack:
             current = self._require(intervention_id, for_update=True)
             if (current.intervention_id != initial.intervention_id
                     or current.store_id != initial.store_id or current.kind != initial.kind
                     or self._action_binding(current) != binding):
                 raise InterventionError("priceops outcome source binding changed")
+            sink = self.audit_log._worm_sink
+            if sink is not None:
+                from shared.audit.durable_delivery import DurableAuditDelivery
+                if getattr(self.job_queue, "_engine", None) is not engine:
+                    raise InterventionError("priceops same-engine audit delivery queue required")
+                tenant = self._resolve_bound_tenant(current)
+                if not tenant:
+                    raise InterventionError("priceops audit delivery tenant required")
+                stack.enter_context(self.audit_log.transactional_worm_sink(
+                    DurableAuditDelivery(engine, tenant, self.job_queue, sink)))
             yield
 
     @contextmanager

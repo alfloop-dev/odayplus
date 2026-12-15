@@ -172,32 +172,32 @@ def run_observation_sweep(
         if current.outcome is None:
             if current.kind is InterventionKind.PRICE_CHANGE and priceops_repository is not None:
                 plan_id = _resolve_priceops_plan_id(current)
-                evaluation = (
-                    priceops_repository.get_evaluation(plan_id)
-                    if plan_id
-                    else None
-                )
-                if evaluation is not None:
-                    try:
-                        current = workflow.collect_priceops_outcome(
-                            current.intervention_id,
-                            evaluation=evaluation,
-                            actor=actor,
-                            confounders=confounder_list,
-                            expected_policy_version=expected_policy_version,
-                            expected_dataset_version=expected_dataset_version,
-                            tenant_id=tenant_id,
-                            idempotency_key=(
-                                f"sweep:{job_id}:{current.intervention_id}"
-                                f":{evaluation.evaluation_id}"
-                            ),
-                            correlation_id=effective_cid,
-                        )
-                        collected.append(current.intervention_id)
-                    except InterventionError as exc:
-                        skipped.append(current.intervention_id)
-                        skip_reasons[current.intervention_id] = str(exc)
-                        continue
+                try:
+                    with workflow.priceops_source_context(current.intervention_id):
+                        # A caller-supplied reader is not production authority.
+                        # Read from the same locked source owner as collection.
+                        source = workflow.priceops_repository or priceops_repository
+                        evaluation = source.get_evaluation(plan_id) if plan_id else None
+                        if evaluation is not None:
+                            current = workflow.collect_priceops_outcome(
+                                current.intervention_id,
+                                evaluation=evaluation,
+                                actor=actor,
+                                confounders=confounder_list,
+                                expected_policy_version=expected_policy_version,
+                                expected_dataset_version=expected_dataset_version,
+                                tenant_id=tenant_id,
+                                idempotency_key=(
+                                    f"sweep:{job_id}:{current.intervention_id}"
+                                    f":{evaluation.evaluation_id}"
+                                ),
+                                correlation_id=effective_cid,
+                            )
+                            collected.append(current.intervention_id)
+                except InterventionError as exc:
+                    skipped.append(current.intervention_id)
+                    skip_reasons[current.intervention_id] = str(exc)
+                    continue
 
         if current.outcome is not None:
             # Auto-collection may reveal a later source settlement deadline.

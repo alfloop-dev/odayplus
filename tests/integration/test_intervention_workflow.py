@@ -4214,7 +4214,7 @@ def test_action_outcome_guards_idempotency_tenant_version_drift_and_no_bandit() 
 def priceops_native_handoff(tmp_path, monkeypatch, request):
     """Authenticated PriceOps commands, canonical masters, native SQL owner.
 
-    Entirely synthetic SQLite engineering proof, not external price execution.
+    Entirely synthetic isolated SQL proof, not external price execution.
     """
     from types import SimpleNamespace
 
@@ -4242,12 +4242,43 @@ def priceops_native_handoff(tmp_path, monkeypatch, request):
     )
     from tests.integration.test_priceops_command_authority import proposal
 
-    engine = SqliteEngine(tmp_path / "native-handoff.sqlite")
+    parameter = getattr(request, "param", 2)
+    backend = parameter.get("backend", "sqlite") if isinstance(parameter, dict) else "sqlite"
+    count = parameter.get("count", 2) if isinstance(parameter, dict) else parameter
+    path = tmp_path / "native-handoff.sqlite"
     tenant = "00000000-0000-0000-0000-000000000001"
     brand = "00000000-0000-0000-0000-000000000002"
+    store_ids = ("native-store-a", "native-store-b")
+    if backend == "postgresql":
+        from shared.infrastructure.persistence.postgresql import PostgresEngine
+        from tests.integration.test_postgresql_persistence import _provision_canonical_schema
+
+        database = request.getfixturevalue("intake_blank_db")
+        _provision_canonical_schema(database)
+        def open_engine():
+            return PostgresEngine(database.url(), validate_schema=False)
+        store_ids = ("00000000-0000-0000-0000-00000000000a", "00000000-0000-0000-0000-00000000000b")
+    else:
+        def open_engine():
+            return SqliteEngine(path)
+    engine = open_engine()
     try:
-        for identity in ("native-store-a", "native-store-b"):
-            _seed_store(engine, identity)
+        if backend == "postgresql":
+            from shared.domain.models import AddressLocation, Brand, Store, Tenant
+            from shared.infrastructure.persistence.repositories import (
+                DurableAddressLocationRepository, DurableTenantRepository,
+            )
+            address = "00000000-0000-0000-0000-000000000003"
+            DurableTenantRepository(engine).save_tenant(Tenant(tenant_id=tenant, tenant_name="Synthetic"))
+            DurableBrandRepository(engine).save_brand(Brand(brand_id=brand, tenant_id=tenant,
+                brand_code="SYNTHETIC", brand_name="Synthetic"))
+            DurableAddressLocationRepository(engine).save_address(AddressLocation(address_id=address, raw_address="Synthetic"))
+            for identity in store_ids:
+                DurableStoreRepository(engine).save_store(Store(store_id=identity, tenant_id=tenant,
+                    brand_id=brand, store_name="Synthetic", address_id=address))
+        else:
+            for identity in store_ids:
+                _seed_store(engine, identity)
         store = SqliteDocumentStore(engine)
         audit = DurableAuditLog(engine)
         flags = DurableFeatureFlagRegistry(store)
@@ -4282,7 +4313,7 @@ def priceops_native_handoff(tmp_path, monkeypatch, request):
 
         @app.middleware("http")
         async def correlation(request, call_next):
-            request.state.correlation_id = request.headers.get("x-correlation-id", "synthetic-native-handoff")
+            request.state.correlation_id = request.headers.get("x-correlation-id", "00000000-0000-0000-0000-000000000004")
             return await call_next(request)
 
         app.include_router(create_feature_flags_router(
@@ -4298,12 +4329,12 @@ def priceops_native_handoff(tmp_path, monkeypatch, request):
             label_registry=labels, job_queue=queue, require_durable_commands=True,
         ))
         client = TestClient(app, headers=headers("pricer"), raise_server_exceptions=False)
-        body = proposal("durable-plan", store_id="native-store-a", brand_id=brand)
+        body = proposal("durable-plan", store_id=store_ids[0], brand_id=brand)
         body["tenant_id"] = tenant
         body["items"][0]["source_snapshot_ids"] = ["synthetic-price-input-a"]
-        if getattr(request, "param", 2) == 2:
+        if count == 2:
             body["items"].append({**body["items"][0], "item_id": "second-item",
-                "store_id": "native-store-b", "source_snapshot_ids": ["synthetic-price-input-b"]})
+                "store_id": store_ids[1], "source_snapshot_ids": ["synthetic-price-input-b"]})
         # A fixed-price item has no executed treatment and must not create a case.
         body["items"].append({**body["items"][0], "item_id": "unchanged-item",
             "machine_type": "washer", "min_price": 80, "max_price": 80})
@@ -4317,7 +4348,7 @@ def priceops_native_handoff(tmp_path, monkeypatch, request):
             json={"actor_id": "forged", "reason": "independent synthetic price approval"})
         assert response.status_code == 200, response.text
         yield SimpleNamespace(engine=engine, client=client, repository=prices, workflow=workflow,
-            audit=audit, flags=flags, tenant=tenant, labels=labels, path=tmp_path / "native-handoff.sqlite")
+            audit=audit, flags=flags, tenant=tenant, labels=labels, path=path, stores=store_ids, open_engine=open_engine)
     finally:
         engine.close()
 
@@ -4654,7 +4685,7 @@ def _priceops_store_actuals(c):
     """Unequal synthetic observations; baseline stays owned by the simulation."""
     simulation = c.repository.get_simulation("durable-plan")
     rows = []
-    for store_id, revenue, delta in (("native-store-a", 0.0, 150.0), ("native-store-b", 4500.0, -75.0)):
+    for store_id, revenue, delta in ((c.stores[0], 0.0, 150.0), (c.stores[1], 4500.0, -75.0)):
         baseline = sum(item.simulation.expected_gross_margin for item in simulation.items if item.store_id == store_id)
         rows.append({"store_id": store_id, "incremental_revenue": revenue,
             "actual_gross_margin": baseline + delta, "source_snapshot_ids": ["synthetic-observed-" + store_id[-1]]})
@@ -4747,6 +4778,7 @@ def test_priceops_store_actuals_api_persists_unequal_values_and_replays_once(pri
         reader.close()
 
 
+@pytest.mark.parametrize("priceops_native_handoff", [2, {"backend": "postgresql", "count": 2}], indirect=True)
 def test_priceops_store_actuals_invalid_sets_and_second_write_are_atomic(priceops_native_handoff, monkeypatch):
     from copy import deepcopy
 
@@ -4958,8 +4990,9 @@ def test_priceops_immature_retry_rechecks_original_source_digest(priceops_native
     assert mature.label.outcome_window_end == source.outcome_window[1]
 
 
-@pytest.mark.parametrize("priceops_native_handoff", [1], indirect=True)
-def test_priceops_source_replacement_waits_through_native_evaluation(priceops_native_handoff, monkeypatch):
+@pytest.mark.parametrize("priceops_native_handoff", [1, {"backend": "postgresql", "count": 1}], indirect=True)
+@pytest.mark.parametrize("source_kind", ["plan", "execution", "handoff", "evaluation"])
+def test_priceops_source_replacement_waits_through_native_evaluation(priceops_native_handoff, monkeypatch, source_kind):
     """Independent SQL writer cannot replace an already-verified source mid-write."""
     from concurrent.futures import ThreadPoolExecutor
     from dataclasses import replace
@@ -4973,7 +5006,10 @@ def test_priceops_source_replacement_waits_through_native_evaluation(priceops_na
     response = c.client.post(PLAN + "/evaluate", json=_priceops_observed_evaluation())
     assert response.status_code == 200, response.text
     source = c.repository.get_evaluation("durable-plan")
-    reader = SqliteEngine(c.path)
+    plan = c.repository.get_plan("durable-plan")
+    execution = c.repository.get_execution("durable-plan")
+    [handoff] = c.repository.list_handoffs("durable-plan")
+    reader = c.open_engine()
     writer = DurablePriceOpsRepository(SqliteDocumentStore(reader))
     checked, release, attempted, saved = Event(), Event(), Event(), Event()
     original = c.workflow._require_priceops_source
@@ -4985,7 +5021,14 @@ def test_priceops_source_replacement_waits_through_native_evaluation(priceops_na
 
     def replace_source():
         attempted.set()
-        writer.save_evaluation(replace(source, generated_at=source.generated_at + timedelta(seconds=1)))
+        if source_kind == "plan":
+            writer.save_plan(replace(plan, tenant_id="changed-tenant"))
+        elif source_kind == "execution":
+            writer.save_execution(replace(execution, executor="changed-executor"))
+        elif source_kind == "handoff":
+            writer.save_handoff(replace(handoff, execution_id="changed-execution"))
+        else:
+            writer.save_evaluation(replace(source, generated_at=source.generated_at + timedelta(seconds=1)))
         saved.set()
 
     monkeypatch.setattr(c.workflow, "_require_priceops_source", pause_after_verification)
@@ -5008,6 +5051,44 @@ def test_priceops_source_replacement_waits_through_native_evaluation(priceops_na
         assert c.audit.verify_chain().ok
     finally:
         reader.close()
+
+
+@pytest.mark.parametrize("priceops_native_handoff", [1, {"backend": "postgresql", "count": 1}], indirect=True)
+def test_priceops_native_evaluation_failure_rolls_back_labels_audit_and_worm(priceops_native_handoff, tmp_path, monkeypatch):
+    from shared.audit.worm import LocalAppendOnlyWormSink
+    from tests.integration.test_priceops_activation_feature_flag import PLAN
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    [iid] = _priceops_activate_and_observe(c)
+    assert c.client.post(PLAN + "/evaluate", json=_priceops_observed_evaluation()).status_code == 200
+    original_case = c.workflow.get(iid)
+    before, audits = effects(c.engine), c.audit.list_events()
+    sink_path = tmp_path / "synthetic-outcome-worm"
+    c.audit._worm_sink = LocalAppendOnlyWormSink(sink_path)
+    record = c.audit.record
+
+    def fail_after_audit(event):
+        result = record(event)
+        if event.action == "evaluate_effect":
+            raise RuntimeError("synthetic native evaluation failure after audit/outbox append")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(c.audit, "record", fail_after_audit)
+        with pytest.raises(RuntimeError, match="synthetic native evaluation failure"):
+            c.workflow.evaluate_effect(iid, actor="observation-worker", tenant_id=c.tenant,
+                now=EXEC_TIME + timedelta(days=35))
+    assert effects(c.engine) == before
+    assert c.audit.list_events() == audits
+    assert c.workflow.get(iid) == original_case and c.labels.get(iid) is None
+    assert list(sink_path.rglob("*.json")) == []
+    result = c.workflow.evaluate_effect(iid, actor="observation-worker", tenant_id=c.tenant,
+        now=EXEC_TIME + timedelta(days=35))
+    assert c.labels.get(iid).audit_event_id == result.audit_event_id
+    assert len([event for event in c.audit.list_events() if event.action == "evaluate_effect"]) == 1
+    assert list(sink_path.rglob("*.json")) == []  # Durable delivery, not an external send.
+    assert c.audit.verify_chain().ok
 
 
 def test_priceops_sweep_reads_persisted_store_actuals_without_revenue_override(priceops_native_handoff):
