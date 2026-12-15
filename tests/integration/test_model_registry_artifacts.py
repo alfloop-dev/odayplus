@@ -921,6 +921,18 @@ def _verify_registry_readback_against_source(
         registry.assert_release_governance(
             model_name=spec.model_name, version=version, expected=expected_governance,
         )
+    # The runtime loads MLflow's JSON config, which the top-level tags checked
+    # above do not cover, and admission compares it whole with the durable one.
+    remote_governance = release_governance_values(remote)
+    remote_drift = sorted(
+        key for key, value in governance.items() if remote_governance[key] != value
+    )
+    if remote_drift:
+        raise ValueError(
+            f"remote governance mismatch for {spec.model_name}:{version}: {remote_drift}"
+        )
+    if dict(remote.monitoring_config) != dict(durable.monitoring_config):
+        raise ValueError(f"remote monitoring_config mismatch for {spec.model_name}:{version}")
     return durable, remote, card, validation, persisted_dataset
 
 
@@ -1254,6 +1266,45 @@ def test_released_readback_rejects_cross_version_validation_on_shared_snapshot(
         read_back()
     persist(("save_model_version", durable))
     read_back()
+
+    # The runtime reads MLflow's JSON config, not the top-level governance tags.
+    # Drift only that JSON: the card, durable version, alias and tags all stay v1.
+    def write_remote_config(value: str) -> str:
+        """Replace v1's JSON config tag and return the previous value."""
+        reopened, restarted, _ = _build_durable(db_path)
+        try:
+            registry = restarted.registry
+            raw = registry._find_model_version(spec.model_name, v1.version)
+            tag = registry._tag("monitoring_config")
+            registry._require_client().set_model_version_tag(
+                spec.model_name, str(raw.version), tag, value,
+            )
+            registry.assert_release_governance(
+                model_name=spec.model_name, version=v1.version,
+                expected=release_governance_values(durable), alias=ModelAlias.PRODUCTION,
+            )
+            return raw.tags[tag]
+        finally:
+            reopened.close()
+
+    config = dict(durable.monitoring_config)
+    governed = {key for key, value in release_governance_values(durable).items() if value}
+    assert config["validation_run_id"] == validation1.validation_run_id
+    assert type(config["release_revision"]) is int
+    for drifted, message in (
+        ({"validation_run_id": validation2.validation_run_id},
+         r"remote governance mismatch.*\['validation_run_id'\]"),
+        *(({key: "drifted"}, rf"remote governance mismatch.*\['{key}'\]")
+          for key in sorted(governed - {"validation_run_id"})),
+        # Equal as a tag value, yet runtime admission compares the typed config.
+        ({"release_revision": str(config["release_revision"])},
+         "remote monitoring_config mismatch"),
+    ):
+        original = write_remote_config(json.dumps({**config, **drifted}))
+        with pytest.raises(ValueError, match=message):
+            read_back()
+        write_remote_config(original)
+        read_back()
 
     reopened, restarted, _ = _build_durable(db_path)
     try:
