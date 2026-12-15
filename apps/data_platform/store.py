@@ -1385,6 +1385,16 @@ class PsycopgCanonicalStore:
         envelope: SourceEnvelope,
         projection: Any,
     ) -> None:
+        """Project one transaction, keeping first availability across exact replays.
+
+        ``observation_time`` / ``ingested_at`` say when the current canonical
+        content became available. Re-reading the same content-addressed snapshot
+        for the same tenant, while it is still this transaction's authority and
+        projects to the same values, adds no information: the stored row, like
+        its immutable lineage row, keeps its clocks. New source content, an
+        authority change, a changed projection or a row altered since (for
+        example retired) is a real update and advances them.
+        """
         authority_rank = {
             SourceKind.ORDERS: 1,
             SourceKind.TRANSACTION: 2,
@@ -1405,6 +1415,22 @@ class PsycopgCanonicalStore:
                 )
                 ON CONFLICT (transaction_id) DO NOTHING
                 RETURNING transaction_id
+            ), replayed_authority AS (
+                -- Reads the authority as it was before this statement. The
+                -- caller's canonical-target lock serializes other writers.
+                SELECT prior.transaction_id
+                FROM {self._schema}.transaction_authority AS prior
+                INNER JOIN {self._schema}.canonical_lineage AS lineage
+                    ON lineage.source_snapshot_id = prior.source_snapshot_id
+                   AND lineage.canonical_table = 'core.transactions'
+                   AND lineage.canonical_id = prior.transaction_id
+                   AND lineage.source_kind = prior.source_kind
+                WHERE prior.transaction_id = %s
+                  AND prior.source_kind = %s
+                  AND prior.source_snapshot_id = %s
+                  AND lineage.source_id = %s
+                  AND lineage.content_sha256 = %s
+                  AND lineage.tenant_id = %s
             )
             INSERT INTO {self._schema}.transaction_authority (
                 transaction_id, source_kind, authority_rank, source_snapshot_id
@@ -1416,7 +1442,8 @@ class PsycopgCanonicalStore:
                 updated_at = CURRENT_TIMESTAMP
             WHERE EXCLUDED.authority_rank <=
                   {self._schema}.transaction_authority.authority_rank
-            RETURNING source_kind, authority_rank
+            RETURNING source_kind, authority_rank,
+                      EXISTS (SELECT 1 FROM replayed_authority)
             """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
             (
                 projection.transaction_id,
@@ -1432,6 +1459,12 @@ class PsycopgCanonicalStore:
                 projection.payment_method,
                 projection.transaction_status,
                 projection.ingested_at,
+                projection.transaction_id,
+                envelope.source_kind.value,
+                envelope.source_snapshot_id,
+                envelope.source_id,
+                envelope.content_sha256,
+                projection.tenant_id,
                 projection.transaction_id,
                 envelope.source_kind.value,
                 authority_rank,
@@ -1454,9 +1487,10 @@ class PsycopgCanonicalStore:
                     f"authoritative {authority[0] if authority else 'unknown'}"
                 ),
             )
+        replayed_authority = bool(authority[2])
         connection.execute(
             """
-            INSERT INTO core.transactions (
+            INSERT INTO core.transactions AS existing (
                 transaction_id, source_transaction_id, store_id, machine_id,
                 member_id, event_time, observation_time, payment_time,
                 gross_amount, discount_amount, net_amount, currency,
@@ -1480,6 +1514,22 @@ class PsycopgCanonicalStore:
                 transaction_status = EXCLUDED.transaction_status,
                 source_system = 'fongniao_prod',
                 ingested_at = EXCLUDED.ingested_at
+            WHERE NOT %s
+               OR (
+                    existing.source_transaction_id, existing.store_id,
+                    existing.event_time, existing.payment_time,
+                    existing.gross_amount, existing.discount_amount,
+                    existing.net_amount, existing.currency,
+                    existing.payment_method, existing.transaction_status,
+                    existing.source_system
+               ) IS DISTINCT FROM (
+                    EXCLUDED.source_transaction_id, EXCLUDED.store_id,
+                    EXCLUDED.event_time, EXCLUDED.payment_time,
+                    EXCLUDED.gross_amount, EXCLUDED.discount_amount,
+                    EXCLUDED.net_amount, EXCLUDED.currency,
+                    EXCLUDED.payment_method, EXCLUDED.transaction_status,
+                    EXCLUDED.source_system
+               )
             """,
             (
                 projection.transaction_id,
@@ -1495,6 +1545,7 @@ class PsycopgCanonicalStore:
                 projection.payment_method,
                 projection.transaction_status,
                 projection.ingested_at,
+                replayed_authority,
             ),
         )
 

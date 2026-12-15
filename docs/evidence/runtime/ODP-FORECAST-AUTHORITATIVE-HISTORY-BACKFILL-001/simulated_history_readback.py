@@ -32,10 +32,10 @@ import sys
 import time
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -2844,6 +2844,917 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
     return manifest
 
 
+OBSERVATION_STATUSES: tuple[str, ...] = (
+    "positive_revenue",
+    "valid_zero_net_revenue",
+    "failed_or_refunded_only",
+    "non_twd_only",
+    "other_or_mixed_non_revenue",
+    "unobserved",
+    "missing_transmission",
+    "outage",
+)
+
+# Status for settled, observed days whose transactions never satisfy the
+# forecast_store_days revenue predicate (succeeded AND currency = 'TWD'),
+# keyed by the single non-revenue reason that explains every transaction.
+_SINGLE_REASON_NON_REVENUE_STATUS: dict[str, str] = {
+    "failed": "failed_or_refunded_only",
+    "refunded_or_voided": "failed_or_refunded_only",
+    "non_twd_succeeded": "non_twd_only",
+}
+
+# Per (store, UTC day) transaction facts read from core.transactions.  The
+# revenue predicate mirrors model_ready.forecast_store_days; the remaining
+# columns partition every non-revenue transaction into exactly one reason so
+# that the classifier never has to infer a cause.  ``?`` is the tenant id.
+FORECAST_DAILY_TXN_STATS_SQL = """
+SELECT
+    txn.store_id,
+    (txn.event_time AT TIME ZONE 'UTC')::date AS utc_date,
+    count(*)::bigint AS total_txns,
+    count(*) FILTER (
+        WHERE txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'
+    )::bigint AS revenue_txns,
+    coalesce(
+        sum(txn.net_amount) FILTER (
+            WHERE txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'
+        ),
+        0.0
+    )::double precision AS revenue_net_sum,
+    count(*) FILTER (WHERE txn.transaction_status = 'failed')::bigint AS failed_txns,
+    count(*) FILTER (
+        WHERE txn.transaction_status IN ('refunded', 'voided')
+    )::bigint AS refunded_or_voided_txns,
+    count(*) FILTER (
+        WHERE txn.transaction_status = 'succeeded' AND txn.currency IS DISTINCT FROM 'TWD'
+    )::bigint AS non_twd_txns,
+    count(*) FILTER (
+        WHERE txn.transaction_status NOT IN ('succeeded', 'failed', 'refunded', 'voided')
+    )::bigint AS other_status_txns
+FROM core.transactions AS txn
+INNER JOIN core.stores AS store ON store.store_id = txn.store_id
+WHERE store.tenant_id = ?
+GROUP BY txn.store_id, (txn.event_time AT TIME ZONE 'UTC')::date
+"""
+
+
+def _non_revenue_reason_counts(
+    stats: Mapping[str, Any], *, store_id: str, day: date
+) -> dict[str, int]:
+    """Partition a day's non-revenue transactions by their actual status/currency."""
+    total_txns = int(stats.get("total_txns") or 0)
+    revenue_txns = int(stats.get("revenue_txns") or 0)
+    counts = {
+        "failed": int(stats.get("failed_txns") or 0),
+        "refunded_or_voided": int(stats.get("refunded_or_voided_txns") or 0),
+        "non_twd_succeeded": int(stats.get("non_twd_txns") or 0),
+        "other_status": int(stats.get("other_status_txns") or 0),
+    }
+    if revenue_txns + sum(counts.values()) != total_txns:
+        raise SimulatedDataValidationError(
+            "UNEXPLAINED_TRANSACTION_STATUS",
+            f"{store_id}:{day.isoformat()} has {total_txns} transactions but "
+            f"{revenue_txns} revenue + {counts} non-revenue reasons",
+        )
+    return counts
+
+
+def _outage_store_days(
+    scenario_events: Sequence[SimulatedScenarioEvent],
+) -> set[tuple[str, date]]:
+    outage_days: set[tuple[str, date]] = set()
+    for event in scenario_events:
+        if event.event_type != "outage":
+            continue
+        cursor = event.effective_from.astimezone(UTC).date()
+        end_date = event.effective_until.astimezone(UTC).date()
+        while cursor <= end_date:
+            day_start = datetime.combine(cursor, datetime.min.time(), tzinfo=UTC)
+            day_end = day_start + timedelta(days=1)
+            if day_start < event.effective_until and day_end > event.effective_from:
+                outage_days.add((str(event.store_id), cursor))
+            cursor += timedelta(days=1)
+    return outage_days
+
+
+def classify_forecast_store_day_observations(
+    *,
+    store_inventory: Sequence[Mapping[str, Any]],
+    first_utc_date: date,
+    last_utc_date: date,
+    daily_txn_stats: Mapping[tuple[str, date], Mapping[str, Any]],
+    settled_utc_dates: set[date],
+    store_day_rows: Mapping[tuple[str, date], Mapping[str, Any]],
+    training_rows: Mapping[tuple[str, date], Mapping[str, Any]],
+    scenario_events: Sequence[SimulatedScenarioEvent] = (),
+) -> dict[str, Any]:
+    """Classify every UTC (store, day) without ever zero-filling unknown or non-revenue days."""
+    if last_utc_date < first_utc_date:
+        raise SimulatedDataValidationError(
+            "INVALID_DATE_RANGE", "last_utc_date must not precede first_utc_date"
+        )
+    outage_days = _outage_store_days(scenario_events)
+    totals: Counter[str] = Counter()
+    per_store: dict[str, dict[str, Any]] = {}
+    ordered_stores = sorted(
+        store_inventory,
+        key=lambda item: (str(item.get("source_store_id") or ""), str(item["store_id"])),
+    )
+
+    for store in ordered_stores:
+        store_id = str(store["store_id"])
+        source_store_id = str(store.get("source_store_id") or store_id)
+        store_format_code = str(store.get("store_format_code") or "unknown")
+        store_counts: Counter[str] = Counter()
+        gap_days: list[dict[str, Any]] = []
+
+        cursor = first_utc_date
+        while cursor <= last_utc_date:
+            key = (store_id, cursor)
+            stats = daily_txn_stats.get(key, {})
+            total_txns = int(stats.get("total_txns") or 0)
+            revenue_txns = int(stats.get("revenue_txns") or 0)
+            revenue_net_sum = float(stats.get("revenue_net_sum") or 0.0)
+            reason_counts = _non_revenue_reason_counts(stats, store_id=store_id, day=cursor)
+
+            store_day_row = store_day_rows.get(key)
+            training_row = training_rows.get(key)
+            if revenue_txns == 0 and (store_day_row is not None or training_row is not None):
+                raise SimulatedDataValidationError(
+                    "UNKNOWN_DAY_ZERO_FILLED",
+                    f"forecast_store_days unexpectedly produced a row for zero-revenue/unknown day {store_id}:{cursor.isoformat()}",
+                )
+
+            settled = cursor in settled_utc_dates
+            view_complete = (
+                store_day_row is None
+                or (
+                    bool(store_day_row.get("lineage_complete"))
+                    and bool(store_day_row.get("source_run_complete"))
+                )
+            )
+            if not settled or not view_complete:
+                status = "missing_transmission"
+                if training_row is not None and training_row.get("is_training_eligible") is True:
+                    raise SimulatedDataValidationError(
+                        "UNSETTLED_DAY_MARKED_ELIGIBLE",
+                        f"Unsettled/incomplete day {store_id}:{cursor.isoformat()} marked training eligible",
+                    )
+            elif revenue_txns > 0:
+                if revenue_net_sum == 0.0:
+                    if (
+                        store_day_row is None
+                        or float(store_day_row["daily_net_revenue"]) != 0.0
+                        or int(store_day_row["transaction_count"]) != revenue_txns
+                    ):
+                        raise SimulatedDataValidationError(
+                            "ZERO_NET_REVENUE_CONTRACT_VIOLATION",
+                            f"Valid zero-net-revenue day {store_id}:{cursor.isoformat()} did not match forecast_store_days",
+                        )
+                    status = "valid_zero_net_revenue"
+                elif revenue_net_sum > 0.0:
+                    if store_day_row is None:
+                        raise SimulatedDataValidationError(
+                            "REVENUE_DAY_MISSING_FROM_VIEW",
+                            f"Positive revenue day {store_id}:{cursor.isoformat()} missing from forecast_store_days",
+                        )
+                    status = "positive_revenue"
+                else:
+                    raise SimulatedDataValidationError(
+                        "NEGATIVE_NET_REVENUE",
+                        f"Unexpected negative daily net revenue for {store_id}:{cursor.isoformat()}",
+                    )
+            else:
+                present_reasons = {reason for reason, count in reason_counts.items() if count}
+                single_reason_statuses = {
+                    _SINGLE_REASON_NON_REVENUE_STATUS.get(reason) for reason in present_reasons
+                }
+                if key in outage_days:
+                    status = "outage"
+                elif total_txns == 0:
+                    status = "unobserved"
+                elif len(single_reason_statuses) == 1 and None not in single_reason_statuses:
+                    status = single_reason_statuses.pop()
+                else:
+                    status = "other_or_mixed_non_revenue"
+
+            store_counts[status] += 1
+            totals[status] += 1
+            if status not in ("positive_revenue", "valid_zero_net_revenue"):
+                gap_days.append(
+                    {
+                        "date": cursor.isoformat(),
+                        "status": status,
+                        "total_txns": total_txns,
+                        "non_revenue_reason_counts": reason_counts,
+                        "in_forecast_store_days": store_day_row is not None,
+                        "training_eligible": bool(
+                            training_row and training_row.get("is_training_eligible")
+                        ),
+                        "exclusion_reason": (
+                            training_row.get("exclusion_reason") if training_row else None
+                        ),
+                    }
+                )
+            cursor += timedelta(days=1)
+
+        per_store[store_id] = {
+            "store_id": store_id,
+            "source_store_id": source_store_id,
+            "store_format_code": store_format_code,
+            "status_counts": {status: store_counts[status] for status in OBSERVATION_STATUSES},
+            "gap_days": gap_days,
+        }
+
+    return {
+        "label": SIMULATED_LABEL,
+        "first_utc_date": first_utc_date.isoformat(),
+        "last_utc_date": last_utc_date.isoformat(),
+        "unknown_zero_filled_count": 0,
+        "totals_by_status": {status: totals[status] for status in OBSERVATION_STATUSES},
+        "per_store": per_store,
+    }
+
+
+def _longest_contiguous_run_days(dates: Sequence[date]) -> int:
+    ordered = sorted(set(dates))
+    best = 0
+    current = 0
+    prev: date | None = None
+    for day in ordered:
+        current = current + 1 if prev is not None and (day - prev).days == 1 else 1
+        if current > best:
+            best = current
+        prev = day
+    return best
+
+
+def build_forecast_segment_quality_report(
+    *,
+    model_spec: Any,
+    store_inventory: Sequence[Mapping[str, Any]],
+    observation_report: Mapping[str, Any],
+    training_rows: Sequence[Mapping[str, Any]],
+    expanded_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Summarize 4/8/12/24w segment sample coverage and explicit gap causes per store and format."""
+    rows_by_store: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in training_rows:
+        rows_by_store[str(row["store_id"])].append(row)
+
+    expanded_by_store_horizon: dict[str, Counter[int]] = defaultdict(Counter)
+    totals_by_horizon: Counter[int] = Counter()
+    for row in expanded_rows:
+        store_id = str(row["store_id"])
+        horizon_weeks = int(row["horizon_weeks"])
+        expanded_by_store_horizon[store_id][horizon_weeks] += 1
+        totals_by_horizon[horizon_weeks] += 1
+
+    per_store_obs = observation_report.get("per_store", {})
+    ordered_stores = sorted(
+        store_inventory,
+        key=lambda item: (str(item.get("source_store_id") or ""), str(item["store_id"])),
+    )
+
+    per_store_entries: list[dict[str, Any]] = []
+    by_format_acc: dict[str, dict[str, Any]] = {}
+
+    for store in ordered_stores:
+        store_id = str(store["store_id"])
+        source_store_id = str(store.get("source_store_id") or store_id)
+        store_format_code = str(store.get("store_format_code") or "unknown")
+        store_training = rows_by_store.get(store_id, [])
+        eligible_dates = [
+            row["date"] for row in store_training if row.get("is_training_eligible") is True
+        ]
+        ineligible_reasons = Counter(
+            str(row.get("exclusion_reason") or "UNKNOWN")
+            for row in store_training
+            if row.get("is_training_eligible") is not True
+        )
+        longest_run = _longest_contiguous_run_days(eligible_dates)
+        obs_entry = per_store_obs.get(store_id, {})
+        obs_counts = {
+            status: int(obs_entry.get("status_counts", {}).get(status, 0))
+            for status in OBSERVATION_STATUSES
+        }
+        calendar_days = sum(obs_counts.values())
+        horizon_counts = {
+            str(hw): int(expanded_by_store_horizon[store_id][hw])
+            for hw in FORECASTOPS_HORIZON_WEEKS
+        }
+        horizon_total = sum(horizon_counts.values())
+        meets_min_seg = horizon_total >= int(model_spec.minimum_segment_rows)
+        meets_24w = horizon_counts.get("24", 0) > 0
+
+        gap_reasons: list[str] = []
+        if not meets_min_seg:
+            gap_reasons.append("BELOW_MINIMUM_SEGMENT_ROWS")
+        if not meets_24w or any(horizon_counts[str(hw)] == 0 for hw in FORECASTOPS_HORIZON_WEEKS):
+            if longest_run < 168:
+                for status, reason in (
+                    ("failed_or_refunded_only", "FAILED_OR_REFUNDED_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW"),
+                    ("non_twd_only", "NON_TWD_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW"),
+                    ("other_or_mixed_non_revenue", "OTHER_OR_MIXED_NON_REVENUE_GAPS_SPLIT_CONTIGUOUS_WINDOW"),
+                ):
+                    if obs_counts[status] > 0:
+                        gap_reasons.append(reason)
+            if obs_counts["outage"] > 0:
+                gap_reasons.append("OUTAGE_GAPS_SPLIT_CONTIGUOUS_WINDOW")
+            if obs_counts["missing_transmission"] > 0:
+                gap_reasons.append("MISSING_TRANSMISSION_GAPS")
+            if obs_counts["unobserved"] > 0:
+                gap_reasons.append("UNOBSERVED_GAPS")
+            if len(eligible_dates) < 168 or (
+                not meets_24w and not gap_reasons
+            ):
+                gap_reasons.append("HISTORY_SHORTER_THAN_168_ELIGIBLE_DAYS")
+
+        per_store_entries.append(
+            {
+                "store_id": store_id,
+                "source_store_id": source_store_id,
+                "store_format_code": store_format_code,
+                "calendar_days": calendar_days,
+                "observation_status_counts": obs_counts,
+                "store_days_in_view": len(store_training),
+                "eligible_daily_rows": len(eligible_dates),
+                "ineligible_daily_rows": len(store_training) - len(eligible_dates),
+                "exclusion_reasons": dict(sorted(ineligible_reasons.items())),
+                "longest_contiguous_eligible_run_days": longest_run,
+                "horizon_rows_total": horizon_total,
+                "horizon_rows_by_weeks": horizon_counts,
+                "meets_minimum_segment_rows": meets_min_seg,
+                "meets_24w_contiguous_168d": meets_24w,
+                "gap_reasons": gap_reasons,
+            }
+        )
+
+        fmt_bucket = by_format_acc.setdefault(
+            store_format_code,
+            {
+                "stores": 0,
+                "eligible_daily_rows": 0,
+                "horizon_rows_total": 0,
+                "horizon_rows_by_weeks": {str(hw): 0 for hw in FORECASTOPS_HORIZON_WEEKS},
+                "stores_meeting_minimum_segment_rows": 0,
+                "stores_with_24w": 0,
+            },
+        )
+        fmt_bucket["stores"] += 1
+        fmt_bucket["eligible_daily_rows"] += len(eligible_dates)
+        fmt_bucket["horizon_rows_total"] += horizon_total
+        for hw in FORECASTOPS_HORIZON_WEEKS:
+            fmt_bucket["horizon_rows_by_weeks"][str(hw)] += horizon_counts[str(hw)]
+        if meets_min_seg:
+            fmt_bucket["stores_meeting_minimum_segment_rows"] += 1
+        if meets_24w:
+            fmt_bucket["stores_with_24w"] += 1
+
+    by_horizon: dict[str, dict[str, Any]] = {}
+    for hw in FORECASTOPS_HORIZON_WEEKS:
+        key = str(hw)
+        stores_with_rows = sum(
+            1 for entry in per_store_entries if entry["horizon_rows_by_weeks"][key] > 0
+        )
+        stores_meeting_seg = sum(
+            1
+            for entry in per_store_entries
+            if entry["horizon_rows_by_weeks"][key] >= int(model_spec.minimum_segment_rows)
+        )
+        by_horizon[key] = {
+            "horizon_days": hw * 7,
+            "row_count": int(totals_by_horizon[hw]),
+            "stores_with_rows": stores_with_rows,
+            "stores_meeting_minimum_segment_rows": stores_meeting_seg,
+            "stores_below_minimum_segment_rows": len(per_store_entries) - stores_meeting_seg,
+        }
+
+    return {
+        "thresholds": {
+            "minimum_rows": int(model_spec.minimum_rows),
+            "minimum_segment_rows": int(model_spec.minimum_segment_rows),
+            "horizon_weeks": list(FORECASTOPS_HORIZON_WEEKS),
+            "thresholds_relaxed": False,
+        },
+        "by_horizon": by_horizon,
+        "per_store": per_store_entries,
+        "by_store_format": dict(sorted(by_format_acc.items())),
+    }
+
+
+def _verify_24w_contiguous_windows(
+    loaded_rows: Sequence[Mapping[str, Any]],
+    expanded_rows: Sequence[Mapping[str, Any]],
+) -> None:
+    """Confirm every 24-week row spans 168 true contiguous eligible calendar days."""
+    eligible_dates_by_group: dict[tuple[str, str], set[date]] = defaultdict(set)
+    for row in loaded_rows:
+        if row.get("is_training_eligible") is True:
+            eligible_dates_by_group[(str(row["tenant_id"]), str(row["store_id"]))].add(
+                row["date"]
+            )
+    for row in expanded_rows:
+        if int(row["horizon_weeks"]) != 24:
+            continue
+        group_key = (str(row["tenant_id"]), str(row["store_id"]))
+        origin_date = row["date"]
+        available = eligible_dates_by_group.get(group_key, set())
+        missing = [
+            origin_date + timedelta(days=offset)
+            for offset in range(168)
+            if (origin_date + timedelta(days=offset)) not in available
+        ]
+        if missing:
+            raise SimulatedDataValidationError(
+                "INVALID_24W_CONTIGUOUS_WINDOW",
+                f"24w row {row['entity_id']} missing {len(missing)} contiguous day(s), first={missing[0]}",
+            )
+
+
+def _iso_or_none(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _snapshot_content_sha256_excluding_clocks(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Digest snapshot rows without availability clocks, to tell data drift from clock drift."""
+    digest = hashlib.sha256()
+    for row in sorted(rows, key=lambda item: str(item["entity_id"])):
+        content = {
+            key: value
+            for key, value in row.items()
+            if not (key.endswith("_time") or key.endswith("_at"))
+        }
+        digest.update(json.dumps(content, sort_keys=True, default=str).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _collect_readback_state(
+    *,
+    params: dict[str, Any],
+    spec: SimulatedDatasetSpec,
+    model_spec: Any,
+    bounds: DataBounds,
+    first_utc_day: date,
+    last_utc_day: date,
+    expected_orders: int,
+    scenario_events: Sequence[SimulatedScenarioEvent],
+    snapshot_db_path: Path,
+    snapshot_run_id: str,
+) -> dict[str, Any]:
+    import psycopg
+
+    from product_ops.modeling.release import prepare_model_rows
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.model_ready import (
+        DatasetSnapshotMaterializer,
+        DocumentStoreLineageRecorder,
+    )
+    from shared.infrastructure.persistence.repositories import DurableLearningHubRepository
+
+    with psycopg.connect(**params) as connection:
+        client = _Client(connection)
+        installed = ModelReadyViewInstaller(client).install()
+        canonical = connection.execute(
+            "SELECT count(*), (SELECT count(DISTINCT tenant_id) FROM data_plane.canonical_lineage "
+            "WHERE source_kind = 'orders'), count(DISTINCT store_id) FROM core.transactions"
+        ).fetchone()
+        lineage = connection.execute(
+            "SELECT count(*), count(DISTINCT source_id), count(DISTINCT run_id) "
+            "FROM data_plane.canonical_lineage WHERE source_kind = 'orders'"
+        ).fetchone()
+        canonical_clocks = connection.execute(
+            "SELECT min(observation_time), max(observation_time), min(ingested_at), max(ingested_at) "
+            "FROM core.transactions"
+        ).fetchone()
+        run_states = connection.execute(
+            "SELECT status, partition_complete, reconciled, count(*) FROM data_plane.ingestion_runs "
+            "WHERE source_kind = 'orders' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+        ).fetchall()
+        store_rows = client.query(
+            "SELECT store_id, source_store_id, store_format_code "
+            "FROM core.stores WHERE tenant_id = ? ORDER BY source_store_id",
+            (spec.tenant_id,),
+        )
+        txn_stat_rows = client.query(
+            FORECAST_DAILY_TXN_STATS_SQL,
+            (spec.tenant_id,),
+        )
+        settled_utc_rows = client.query(
+            """
+            SELECT DISTINCT partition_date
+            FROM model_ready.order_calendar_day_proofs
+            WHERE calendar_timezone = 'UTC'
+            """
+        )
+        store_days = client.query(
+            """
+            SELECT calendar_timezone, store_id, business_date, tenant_id,
+                   daily_net_revenue, transaction_count,
+                   lineage_complete, source_run_complete, source_scope_settled
+            FROM model_ready.forecast_store_days
+            WHERE calendar_timezone = 'UTC'
+            """
+        )
+        training = client.query(
+            "SELECT tenant_id, store_id, date, is_training_eligible, exclusion_reason "
+            "FROM model_ready.forecast_training_view"
+        )
+        source = PostgresModelReadySource(client)
+        inventory = source.inventory(model_spec)
+        try:
+            loaded = source.load(model_spec, bounds)
+            load_error = None
+        except ModelReadyDataError as exc:
+            loaded, load_error = None, str(exc)
+
+    expected_tenant = str(spec.tenant_id)
+    by_store: dict[str, list[date]] = defaultdict(list)
+    utc_tenants: set[str] = set()
+    store_day_map: dict[tuple[str, date], Mapping[str, Any]] = {}
+    for row in store_days:
+        store_id = str(row["store_id"])
+        day = row["business_date"]
+        by_store[store_id].append(day)
+        utc_tenants.add(str(row["tenant_id"]))
+        store_day_map[(store_id, day)] = row
+
+    training_map: dict[tuple[str, date], Mapping[str, Any]] = {}
+    eligible: dict[str, list[date]] = defaultdict(list)
+    for row in training:
+        training_map[(str(row["store_id"]), row["date"])] = row
+        if row["is_training_eligible"]:
+            eligible[str(row["store_id"])].append(row["date"])
+
+    daily_txn_stats = {
+        (str(row["store_id"]), row["utc_date"]): row for row in txn_stat_rows
+    }
+    settled_utc_dates = {row["partition_date"] for row in settled_utc_rows}
+    observation_report = classify_forecast_store_day_observations(
+        store_inventory=store_rows,
+        first_utc_date=first_utc_day,
+        last_utc_date=last_utc_day,
+        daily_txn_stats=daily_txn_stats,
+        settled_utc_dates=settled_utc_dates,
+        store_day_rows=store_day_map,
+        training_rows=training_map,
+        scenario_events=scenario_events,
+    )
+
+    expanded: tuple[dict[str, Any], ...] = ()
+    horizon: dict[str, Any] = {"status": "not_loaded", "load_error": load_error}
+    dataset_snapshot_summary: dict[str, Any] = {"status": "not_materialized"}
+    if loaded is not None:
+        expanded = expand_forecast_horizon_rows(loaded.rows)
+        _verify_24w_contiguous_windows(loaded.rows, expanded)
+        per_horizon = Counter(int(r["horizon_weeks"]) for r in expanded)
+        per_store = Counter(str(r["store_id"]) for r in expanded)
+        horizon = {
+            "status": "loaded",
+            "relation": loaded.relation,
+            "query_sha256": loaded.query_sha256,
+            "daily_rows": len(loaded.rows),
+            "tenants": len({str(r["tenant_id"]) for r in loaded.rows}),
+            "stores": len({str(r["store_id"]) for r in loaded.rows}),
+            "horizon_weeks": list(FORECASTOPS_HORIZON_WEEKS),
+            "horizon_rows": len(expanded),
+            "horizon_rows_by_weeks": {str(k): v for k, v in sorted(per_horizon.items())},
+            "minimum_rows": model_spec.minimum_rows,
+            "minimum_rows_met": len(expanded) >= model_spec.minimum_rows,
+            "minimum_segment_rows": model_spec.minimum_segment_rows,
+            "stores_below_minimum_segment_rows": sum(
+                1 for store in store_rows if per_store[str(store["store_id"])] < model_spec.minimum_segment_rows
+            ),
+            "inventory": inventory.to_dict(),
+        }
+        snapshot_as_of = max(r["label_maturity_time"] for r in expanded)
+        if snapshot_as_of > loaded.as_of_time:
+            raise SimulatedDataValidationError(
+                "IMMATURE_SNAPSHOT_AS_OF",
+                f"Expanded snapshot label_maturity_time {snapshot_as_of.isoformat()} exceeds {loaded.as_of_time.isoformat()}",
+            )
+        prepared = prepare_model_rows(model_spec, replace(loaded, as_of_time=snapshot_as_of))
+        snapshot_rows = [row.mapping for row in prepared]
+        feature_times = [row["feature_snapshot_time"] for row in snapshot_rows]
+        engine = SqliteEngine(snapshot_db_path)
+        try:
+            doc_store = SqliteDocumentStore(engine)
+            materializer = DatasetSnapshotMaterializer(
+                DurableLearningHubRepository(doc_store),
+                DocumentStoreLineageRecorder(doc_store),
+            )
+            materialized = materializer.materialize(
+                snapshot_rows,
+                run_id=snapshot_run_id,
+                require_training_eligible=True,
+                materialized_at=snapshot_as_of,
+            )
+            lineage_count = len(DocumentStoreLineageRecorder(doc_store).list_all())
+        finally:
+            engine.close()
+
+        reopen_engine = SqliteEngine(snapshot_db_path)
+        try:
+            reopen_store = SqliteDocumentStore(reopen_engine)
+            reloaded = DatasetSnapshotMaterializer(
+                DurableLearningHubRepository(reopen_store),
+                DocumentStoreLineageRecorder(reopen_store),
+            ).get(materialized.snapshot.dataset_snapshot_id)
+        finally:
+            reopen_engine.close()
+
+        if reloaded is None:
+            raise SimulatedDataValidationError(
+                "SNAPSHOT_RELOAD_FAILED",
+                f"Failed to reload dataset snapshot {materialized.snapshot.dataset_snapshot_id}",
+            )
+        dataset_snapshot_summary = {
+            "status": "materialized",
+            "dataset_snapshot_id": materialized.snapshot.dataset_snapshot_id,
+            "row_count": materialized.lineage.row_count,
+            "entity_count": materialized.lineage.entity_count,
+            "training_record_count": materialized.lineage.training_record_count,
+            "excluded_record_count": materialized.lineage.excluded_record_count,
+            "source_snapshot_count": len(materialized.lineage.source_snapshot_ids),
+            "view_versions": dict(materialized.lineage.view_versions),
+            "lineage_record_count": lineage_count,
+            "content_sha256_excluding_clocks": _snapshot_content_sha256_excluding_clocks(
+                snapshot_rows
+            ),
+            "min_feature_snapshot_time": min(feature_times).isoformat(),
+            "max_feature_snapshot_time": max(feature_times).isoformat(),
+            "reloaded_matches_original": (
+                reloaded.snapshot.dataset_snapshot_id == materialized.snapshot.dataset_snapshot_id
+                and reloaded.lineage.row_count == materialized.lineage.row_count
+                and reloaded.lineage.source_snapshot_ids == materialized.lineage.source_snapshot_ids
+            ),
+        }
+
+    segment_report = build_forecast_segment_quality_report(
+        model_spec=model_spec,
+        store_inventory=store_rows,
+        observation_report=observation_report,
+        training_rows=training,
+        expanded_rows=expanded,
+    )
+
+    return {
+        "installed": installed,
+        "canonical": {
+            "transactions": canonical[0],
+            "tenants": canonical[1],
+            "stores": canonical[2],
+            "order_lineage_rows": lineage[0],
+            "order_lineage_distinct_sources": lineage[1],
+            "order_lineage_owner_runs": lineage[2],
+            "every_order_landed_once": canonical[0] == lineage[0] == lineage[1] == expected_orders,
+        },
+        "canonical_clocks": {
+            "min_observation_time": _iso_or_none(canonical_clocks[0]),
+            "max_observation_time": _iso_or_none(canonical_clocks[1]),
+            "min_ingested_at": _iso_or_none(canonical_clocks[2]),
+            "max_ingested_at": _iso_or_none(canonical_clocks[3]),
+        },
+        "run_states": [list(map(str, row)) for row in run_states],
+        "views": {
+            "sql_sha256": hashlib.sha256(MODEL_READY_SQL_PATH.read_bytes()).hexdigest(),
+            "installed_sql_sha256": installed.get("sql_sha256"),
+            "forecast_view_version": installed.get("forecast", {}).get("view_version"),
+        },
+        "forecast_store_days_utc": {
+            "rows": len(store_days),
+            "stores": len(by_store),
+            "wrong_tenant_rows": sum(1 for t in utc_tenants if t != expected_tenant),
+            "per_store_continuity": dict(
+                Counter(json.dumps(_continuity(days), sort_keys=True) for days in by_store.values())
+            ),
+        },
+        "forecast_training_view": {
+            "rows": len(training),
+            "eligible_rows": sum(1 for r in training if r["is_training_eligible"]),
+            "exclusion_reasons": dict(
+                Counter(
+                    str(r["exclusion_reason"])
+                    for r in training
+                    if not r["is_training_eligible"]
+                )
+            ),
+            "stores_with_eligible_rows": len(eligible),
+            "eligible_per_store_continuity": dict(
+                Counter(
+                    json.dumps(_continuity(days), sort_keys=True) for days in eligible.values()
+                )
+            ),
+        },
+        "observation_status_audit": observation_report,
+        "segment_quality_report": segment_report,
+        "training_contract": horizon,
+        "dataset_snapshot": dataset_snapshot_summary,
+    }
+
+
+def summarize_backfill_cli_pass(
+    cli_runs: Sequence[Mapping[str, Any]], *, resume: bool
+) -> dict[str, Any]:
+    """Keep one backfill CLI pass's per-partition processing and reconciliation receipt."""
+    partitions: list[dict[str, Any]] = []
+    for cli in cli_runs:
+        for run_summary in cli["runs"]:
+            reconciliation = run_summary["reconciliation"]
+            partitions.append(
+                {
+                    "source_kind": run_summary["source_kind"],
+                    "partition_key": run_summary["partition_key"],
+                    "run_id": run_summary["run_id"],
+                    "status": run_summary["status"],
+                    "processed_count": int(run_summary["processed_count"]),
+                    "resumed_from": run_summary["resumed_from"],
+                    "reconciled": bool(reconciliation["reconciled"]),
+                    "source_total": int(reconciliation["source_total"]),
+                    "canonical_count": int(reconciliation["canonical_count"]),
+                    "source_checksum": reconciliation["source_checksum"],
+                    "canonical_checksum": reconciliation["canonical_checksum"],
+                }
+            )
+    order_partitions = [p for p in partitions if p["source_kind"] == SourceKind.ORDERS.value]
+    return {
+        "resume": resume,
+        "cli": [
+            {
+                "argv": list(cli["argv"]),
+                "exit_code": cli["exit_code"],
+                "status": cli["status"],
+                "runs": len(cli["runs"]),
+            }
+            for cli in cli_runs
+        ],
+        "all_exit_zero": bool(cli_runs) and all(cli["exit_code"] == 0 for cli in cli_runs),
+        "all_partitions_succeeded_and_reconciled": bool(partitions)
+        and all(p["status"] == "SUCCEEDED" and p["reconciled"] for p in partitions),
+        "partition_count": len(partitions),
+        "order_partition_count": len(order_partitions),
+        "order_processed_total": sum(p["processed_count"] for p in order_partitions),
+        "processed_total": sum(p["processed_count"] for p in partitions),
+        "resumed_partition_count": sum(1 for p in partitions if p["resumed_from"]),
+        "partitions": partitions,
+    }
+
+
+def _partition_facts(pass_summary: Mapping[str, Any], *fields: str) -> list[tuple[Any, ...]]:
+    return [
+        (p["source_kind"], p["partition_key"], *(p[field] for field in fields))
+        for p in pass_summary.get("partitions", [])
+    ]
+
+
+def evaluate_rerun_idempotency(
+    *,
+    first_pass: Mapping[str, Any],
+    second_pass: Mapping[str, Any],
+    first_state: Mapping[str, Any],
+    second_state: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compare a full no-resume replay with the first pass; every check must hold."""
+    first_snapshot = first_state.get("dataset_snapshot", {})
+    second_snapshot = second_state.get("dataset_snapshot", {})
+    first_contract = first_state.get("training_contract", {})
+    second_contract = second_state.get("training_contract", {})
+    checks = {
+        "second_pass_is_full_replay": (
+            second_pass.get("resume") is False
+            and second_pass.get("resumed_partition_count") == 0
+        ),
+        "second_pass_processed_nonempty": int(second_pass.get("order_processed_total") or 0) > 0,
+        "both_passes_succeeded_and_reconciled": all(
+            bool(item.get("all_exit_zero"))
+            and bool(item.get("all_partitions_succeeded_and_reconciled"))
+            for item in (first_pass, second_pass)
+        ),
+        "same_partitions": bool(_partition_facts(first_pass))
+        and _partition_facts(first_pass) == _partition_facts(second_pass),
+        "same_partition_processed_counts": (
+            _partition_facts(first_pass, "processed_count", "source_total", "canonical_count")
+            == _partition_facts(second_pass, "processed_count", "source_total", "canonical_count")
+        ),
+        "same_source_batch_checksums": (
+            _partition_facts(first_pass, "source_checksum", "canonical_checksum")
+            == _partition_facts(second_pass, "source_checksum", "canonical_checksum")
+        ),
+        "canonical_counts": first_state.get("canonical") == second_state.get("canonical")
+        and bool(second_state.get("canonical", {}).get("every_order_landed_once")),
+        # An exact replay is not a new observation: the canonical store must keep
+        # the first availability of unchanged rows.
+        "canonical_availability_clocks": (
+            first_state.get("canonical_clocks") is not None
+            and first_state.get("canonical_clocks") == second_state.get("canonical_clocks")
+        ),
+        "forecast_store_days_utc": (
+            first_state.get("forecast_store_days_utc") == second_state.get("forecast_store_days_utc")
+        ),
+        "forecast_training_view": (
+            first_state.get("forecast_training_view") == second_state.get("forecast_training_view")
+        ),
+        "observation_status_audit": (
+            first_state.get("observation_status_audit")
+            == second_state.get("observation_status_audit")
+        ),
+        "segment_quality_report": (
+            first_state.get("segment_quality_report") == second_state.get("segment_quality_report")
+        ),
+        "horizon_rows_by_weeks": (
+            first_contract.get("status") == second_contract.get("status") == "loaded"
+            and first_contract.get("daily_rows") == second_contract.get("daily_rows")
+            and first_contract.get("horizon_rows") == second_contract.get("horizon_rows")
+            and first_contract.get("horizon_rows_by_weeks")
+            == second_contract.get("horizon_rows_by_weeks")
+        ),
+        "dataset_snapshot_id": (
+            first_snapshot.get("status") == second_snapshot.get("status") == "materialized"
+            and first_snapshot.get("dataset_snapshot_id")
+            == second_snapshot.get("dataset_snapshot_id")
+        ),
+        "dataset_snapshot_row_counts": all(
+            first_snapshot.get(field) == second_snapshot.get(field)
+            for field in (
+                "row_count",
+                "entity_count",
+                "training_record_count",
+                "excluded_record_count",
+                "source_snapshot_count",
+            )
+        ),
+        "dataset_snapshot_content_excluding_clocks": (
+            first_snapshot.get("content_sha256_excluding_clocks") is not None
+            and first_snapshot.get("content_sha256_excluding_clocks")
+            == second_snapshot.get("content_sha256_excluding_clocks")
+        ),
+        "snapshot_reloads_match": (
+            first_snapshot.get("reloaded_matches_original") is True
+            and second_snapshot.get("reloaded_matches_original") is True
+        ),
+        "single_lineage_record": (
+            first_snapshot.get("lineage_record_count") == 1
+            and second_snapshot.get("lineage_record_count") == 1
+        ),
+    }
+    return {
+        "verified": True,
+        "idempotent": all(checks.values()),
+        "failed_checks": sorted(name for name, passed in checks.items() if not passed),
+        "checks": checks,
+        "first_order_processed_total": first_pass.get("order_processed_total"),
+        "second_order_processed_total": second_pass.get("order_processed_total"),
+        "dataset_snapshot_ids": [
+            first_snapshot.get("dataset_snapshot_id"),
+            second_snapshot.get("dataset_snapshot_id"),
+        ],
+        "lineage_record_count": second_snapshot.get("lineage_record_count"),
+        # Raw values behind the clock checks; dataset_snapshot_id hashes
+        # feature_snapshot_time, so any drift here changes the snapshot identity.
+        "clock_drift": {
+            "canonical": [first_state.get("canonical_clocks"), second_state.get("canonical_clocks")],
+            "feature_snapshot_time": [
+                {
+                    "min": item.get("min_feature_snapshot_time"),
+                    "max": item.get("max_feature_snapshot_time"),
+                }
+                for item in (first_snapshot, second_snapshot)
+            ],
+        },
+    }
+
+
+def readback_receipt_failures(receipt: Mapping[str, Any], *, verify_rerun: bool) -> list[str]:
+    """Return every reason the readback receipt must not exit 0 (empty means success)."""
+    failures: list[str] = []
+    if not receipt.get("canonical", {}).get("every_order_landed_once"):
+        failures.append("ORDERS_NOT_LANDED_EXACTLY_ONCE")
+    if not receipt.get("training_contract", {}).get("minimum_rows_met"):
+        failures.append("MINIMUM_ROWS_NOT_MET")
+    if set(receipt.get("order_runs", {}).get("statuses", {})) != {"SUCCEEDED"}:
+        failures.append("ORDER_RUNS_NOT_ALL_SUCCEEDED")
+    first_pass = receipt.get("backfill_passes", {}).get("first") or {}
+    if not (
+        first_pass.get("all_exit_zero")
+        and first_pass.get("all_partitions_succeeded_and_reconciled")
+    ):
+        failures.append("FIRST_BACKFILL_PASS_NOT_RECONCILED")
+    snapshot = receipt.get("dataset_snapshot", {})
+    if snapshot.get("status") != "materialized" or snapshot.get("reloaded_matches_original") is not True:
+        failures.append("DATASET_SNAPSHOT_NOT_REPRODUCED")
+    if verify_rerun:
+        rerun = receipt.get("rerun_idempotency")
+        if not rerun or rerun.get("verified") is not True:
+            failures.append("RERUN_NOT_VERIFIED")
+        elif rerun.get("idempotent") is not True:
+            failures.append(
+                "RERUN_NOT_IDEMPOTENT:" + ",".join(rerun.get("failed_checks") or ["unknown"])
+            )
+    return failures
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     import psycopg
 
@@ -2865,12 +3776,34 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     orders = documents[SourceKind.ORDERS]
     cross_day = sum(1 for o in orders if _taipei_day(o["createdAt"]) != _taipei_day(o["updatedAt"]))
 
+    effective_events: list[SimulatedScenarioEvent] = []
+    scenario_isolation: dict[str, Any] | None = None
+    if getattr(args, "include_default_scenarios", False):
+        admitted_places_map, _ = filter_point_in_time_documents(
+            {SourceKind.PLACE: documents.get(SourceKind.PLACE, [])},
+            spec.as_of,
+        )
+        place_ids = [
+            _native_source_id(SourceKind.PLACE, doc)
+            for doc in admitted_places_map.get(SourceKind.PLACE, [])
+        ]
+        if place_ids:
+            raw_events = default_simulated_scenario_events(spec, place_ids)
+            effective_events, _ = filter_point_in_time_events(raw_events, spec.as_of)
+            scenario_isolation = validate_and_separate_scenario_events(
+                spec,
+                documents,
+                effective_events,
+                guard_events=raw_events,
+            )
+
     admin = psycopg.conninfo.conninfo_to_dict(args.admin_dsn)
     dbname = f"odp_fahb_sim_{uuid.uuid4().hex[:10]}"
     with psycopg.connect(autocommit=True, **admin) as connection:
         connection.execute(f'CREATE DATABASE "{dbname}"')
     params = {**admin, "dbname": dbname}
     receipt: dict[str, Any] = {}
+    snapshot_db_path = scratch / f"snapshot_{dbname}.sqlite3"
     try:
         with psycopg.connect(**params) as connection:
             migrations = REPO / "infra/db/migrations"
@@ -2911,105 +3844,100 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         order_days = sorted({_taipei_day(o["createdAt"]) for o in orders})
+        utc_days = sorted({o["createdAt"].astimezone(UTC).date() for o in orders})
         first_day, last_day = order_days[0], order_days[-1]
+        first_utc_day, last_utc_day = utc_days[0], utc_days[-1]
         start = datetime.combine(first_day, datetime.min.time(), tzinfo=ORDERS_BUSINESS_TIMEZONE)
         end = datetime.combine(last_day + timedelta(days=2), datetime.min.time(), tzinfo=ORDERS_BUSINESS_TIMEZONE)
-        cli_runs: list[dict[str, Any]] = []
-        with (
-            mock.patch.object(DataPlaneConfig, "from_env", classmethod(lambda cls, environment=None: config)),
-            mock.patch.object(DataPlaneRunner, "from_env", classmethod(lambda cls: runner)),
-        ):
-            for kinds, window_start, window_end in (
-                (REFERENCE_KINDS, as_of - timedelta(days=1), as_of),
-                ((SourceKind.ORDERS,), start, end),
+        max_partitions = str(max(400, len(order_days) + 5))
+
+        def _run_backfill_cli_pass(*, resume: bool) -> list[dict[str, Any]]:
+            runs_out: list[dict[str, Any]] = []
+            with (
+                mock.patch.object(DataPlaneConfig, "from_env", classmethod(lambda cls, environment=None: config)),
+                mock.patch.object(DataPlaneRunner, "from_env", classmethod(lambda cls: runner)),
             ):
-                argv = []
-                for kind in kinds:
-                    argv += ["--kind", kind.value]
-                argv += [
-                    "--start", window_start.astimezone(UTC).isoformat(),
-                    "--end", window_end.astimezone(UTC).isoformat(),
-                    "--partition-days", "1", "--max-partitions", "400",
-                ]
-                buffer = io.StringIO()
-                with contextlib.redirect_stdout(buffer):
-                    exit_code = backfill.main(argv)
-                line = next(
-                    value for value in buffer.getvalue().splitlines()
-                    if value.startswith(backfill.BACKFILL_RECEIPT_PREFIX)
-                )
-                payload = json.loads(line[len(backfill.BACKFILL_RECEIPT_PREFIX):])
-                cli_runs.append({"argv": argv, "exit_code": exit_code, "status": payload["status"],
-                                 "runs": payload["runs"]})
+                for kinds, window_start, window_end in (
+                    (REFERENCE_KINDS, as_of - timedelta(days=1), as_of),
+                    ((SourceKind.ORDERS,), start, end),
+                ):
+                    argv = []
+                    for kind in kinds:
+                        argv += ["--kind", kind.value]
+                    argv += [
+                        "--start", window_start.astimezone(UTC).isoformat(),
+                        "--end", window_end.astimezone(UTC).isoformat(),
+                        "--partition-days", "1", "--max-partitions", max_partitions,
+                    ]
+                    if not resume:
+                        # Full replay: ignore per-partition checkpoints so every
+                        # source record is re-read and re-projected.
+                        argv.append("--no-resume")
+                    buffer = io.StringIO()
+                    with contextlib.redirect_stdout(buffer):
+                        exit_code = backfill.main(argv)
+                    line = next(
+                        value for value in buffer.getvalue().splitlines()
+                        if value.startswith(backfill.BACKFILL_RECEIPT_PREFIX)
+                    )
+                    payload = json.loads(line[len(backfill.BACKFILL_RECEIPT_PREFIX):])
+                    runs_out.append(
+                        {
+                            "argv": argv,
+                            "exit_code": exit_code,
+                            "status": payload["status"],
+                            "runs": payload["runs"],
+                        }
+                    )
+            return runs_out
 
+        cli_runs = _run_backfill_cli_pass(resume=True)
+        first_pass = summarize_backfill_cli_pass(cli_runs, resume=True)
         order_runs = [r for r in cli_runs[1]["runs"] if r["source_kind"] == "orders"]
-        with psycopg.connect(**params) as connection:
-            client = _Client(connection)
-            installed = ModelReadyViewInstaller(client).install()
-            canonical = connection.execute(
-                "SELECT count(*), (SELECT count(DISTINCT tenant_id) FROM data_plane.canonical_lineage "
-                "WHERE source_kind = 'orders'), count(DISTINCT store_id) FROM core.transactions"
-            ).fetchone()
-            lineage = connection.execute(
-                "SELECT count(*), count(DISTINCT source_id), count(DISTINCT run_id) "
-                "FROM data_plane.canonical_lineage WHERE source_kind = 'orders'"
-            ).fetchone()
-            run_states = connection.execute(
-                "SELECT status, partition_complete, reconciled, count(*) FROM data_plane.ingestion_runs "
-                "WHERE source_kind = 'orders' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
-            ).fetchall()
-            store_days = connection.execute(
-                "SELECT calendar_timezone, store_id, business_date, tenant_id FROM model_ready.forecast_store_days"
-            ).fetchall()
-            training = client.query(
-                "SELECT tenant_id, store_id, date, is_training_eligible, exclusion_reason "
-                "FROM model_ready.forecast_training_view"
-            )
-            model_spec = MODEL_SPECS["forecastops"]
-            bounds = DataBounds(
-                datetime.combine(first_day, datetime.min.time(), tzinfo=UTC),
-                datetime.combine(last_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
-                100_000,
-            )
-            try:
-                loaded = PostgresModelReadySource(client).load(model_spec, bounds)
-                load_error = None
-            except ModelReadyDataError as exc:
-                loaded, load_error = None, str(exc)
+        model_spec = MODEL_SPECS["forecastops"]
+        bounds = DataBounds(
+            datetime.combine(first_utc_day, datetime.min.time(), tzinfo=UTC),
+            datetime.combine(last_utc_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
+            100_000,
+        )
+        state = _collect_readback_state(
+            params=params,
+            spec=spec,
+            model_spec=model_spec,
+            bounds=bounds,
+            first_utc_day=first_utc_day,
+            last_utc_day=last_utc_day,
+            expected_orders=len(orders),
+            scenario_events=effective_events,
+            snapshot_db_path=snapshot_db_path,
+            snapshot_run_id=f"sim-readback-{dbname}-1",
+        )
 
-        expected_tenant = str(synthetic_tenant(dataset))
-        by_store: dict[str, list[date]] = defaultdict(list)
-        utc_tenants = set()
-        for zone, store_id, day, tenant in store_days:
-            if zone == "UTC":
-                by_store[str(store_id)].append(day)
-                utc_tenants.add(str(tenant))
-        eligible: dict[str, list[date]] = defaultdict(list)
-        for row in training:
-            if row["is_training_eligible"]:
-                eligible[str(row["store_id"])].append(row["date"])
-        horizon: dict[str, Any] = {"status": "not_loaded", "load_error": load_error}
-        if loaded is not None:
-            expanded = expand_forecast_horizon_rows(loaded.rows)
-            per_horizon = Counter(int(r["horizon_weeks"]) for r in expanded)
-            per_store = Counter(str(r["store_id"]) for r in expanded)
-            horizon = {
-                "status": "loaded",
-                "relation": loaded.relation,
-                "query_sha256": loaded.query_sha256,
-                "daily_rows": len(loaded.rows),
-                "tenants": len({str(r["tenant_id"]) for r in loaded.rows}),
-                "stores": len({str(r["store_id"]) for r in loaded.rows}),
-                "horizon_weeks": list(FORECASTOPS_HORIZON_WEEKS),
-                "horizon_rows": len(expanded),
-                "horizon_rows_by_weeks": {str(k): v for k, v in sorted(per_horizon.items())},
-                "minimum_rows": model_spec.minimum_rows,
-                "minimum_rows_met": len(expanded) >= model_spec.minimum_rows,
-                "minimum_segment_rows": model_spec.minimum_segment_rows,
-                "stores_below_minimum_segment_rows": sum(
-                    1 for count in per_store.values() if count < model_spec.minimum_segment_rows
-                ),
-            }
+        rerun_idempotency: dict[str, Any] | None = None
+        second_pass: dict[str, Any] | None = None
+        if getattr(args, "verify_rerun", False):
+            second_pass = summarize_backfill_cli_pass(
+                _run_backfill_cli_pass(resume=False), resume=False
+            )
+            rerun_state = _collect_readback_state(
+                params=params,
+                spec=spec,
+                model_spec=model_spec,
+                bounds=bounds,
+                first_utc_day=first_utc_day,
+                last_utc_day=last_utc_day,
+                expected_orders=len(orders),
+                scenario_events=effective_events,
+                snapshot_db_path=snapshot_db_path,
+                snapshot_run_id=f"sim-readback-{dbname}-2",
+            )
+            rerun_idempotency = evaluate_rerun_idempotency(
+                first_pass=first_pass,
+                second_pass=second_pass,
+                first_state=state,
+                second_state=rerun_state,
+            )
+
         receipt = {
             "label": SIMULATED_LABEL,
             "statement": "Validated on SIMULATED data only. Not real-data, live, cloud or production validation.",
@@ -3029,10 +3957,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "stores": len(documents[SourceKind.PLACE]),
                 "first_taipei_order_day": first_day.isoformat(),
                 "last_taipei_order_day": last_day.isoformat(),
+                "first_utc_order_day": first_utc_day.isoformat(),
+                "last_utc_order_day": last_utc_day.isoformat(),
             },
             "native_origin": "product_ops.data_platform.backfill.main -> DataPlaneRunner -> MongoSource -> "
                              "PsycopgCanonicalStore -> ModelReadyViewInstaller -> PostgresModelReadySource.load "
-                             "-> expand_forecast_horizon_rows",
+                             "-> expand_forecast_horizon_rows -> prepare_model_rows -> DatasetSnapshotMaterializer",
             "doubles": ["in-process Mongo collection evaluating MongoSource's emitted query",
                         "raw landing writes the original raw_<kind> shape",
                         "disposable PostgreSQL database on loopback PostGIS, dropped afterwards"],
@@ -3044,45 +3974,27 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "last_partition_key": order_runs[-1]["partition_key"],
                 "statuses": dict(Counter(r["status"] for r in order_runs)),
                 "processed_total": sum(r["processed_count"] for r in order_runs),
-                "durable_states": [list(map(str, row)) for row in run_states],
+                "durable_states": state["run_states"],
             },
-            "canonical": {
-                "transactions": canonical[0],
-                "tenants": canonical[1],
-                "stores": canonical[2],
-                "order_lineage_rows": lineage[0],
-                "order_lineage_distinct_sources": lineage[1],
-                "order_lineage_owner_runs": lineage[2],
-                "every_order_landed_once": canonical[0] == lineage[0] == lineage[1] == len(orders),
-            },
-            "views": {
-                "sql_sha256": hashlib.sha256(MODEL_READY_SQL_PATH.read_bytes()).hexdigest(),
-                "installed_sql_sha256": installed.get("sql_sha256"),
-                "forecast_view_version": installed.get("forecast", {}).get("view_version"),
-            },
-            "forecast_store_days_utc": {
-                "stores": len(by_store),
-                "wrong_tenant_rows": sum(1 for t in utc_tenants if t != expected_tenant),
-                "per_store_continuity": dict(Counter(
-                    json.dumps(_continuity(days), sort_keys=True) for days in by_store.values()
-                )),
-            },
-            "forecast_training_view": {
-                "rows": len(training),
-                "eligible_rows": sum(1 for r in training if r["is_training_eligible"]),
-                "exclusion_reasons": dict(Counter(str(r["exclusion_reason"]) for r in training
-                                                  if not r["is_training_eligible"])),
-                "stores_with_eligible_rows": len(eligible),
-                "eligible_per_store_continuity": dict(Counter(
-                    json.dumps(_continuity(days), sort_keys=True) for days in eligible.values()
-                )),
-            },
-            "training_contract": horizon,
+            "backfill_passes": {"first": first_pass, "second": second_pass},
+            "canonical": state["canonical"],
+            "views": state["views"],
+            "forecast_store_days_utc": state["forecast_store_days_utc"],
+            "forecast_training_view": state["forecast_training_view"],
+            "observation_status_audit": state["observation_status_audit"],
+            "segment_quality_report": state["segment_quality_report"],
+            "training_contract": state["training_contract"],
+            "dataset_snapshot": state["dataset_snapshot"],
+            "scenario_isolation": scenario_isolation,
             "proves_training_or_model_quality": False,
         }
+        if rerun_idempotency is not None:
+            receipt["rerun_idempotency"] = rerun_idempotency
     finally:
         with psycopg.connect(autocommit=True, **admin) as connection:
             connection.execute(f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
+        if snapshot_db_path.exists():
+            snapshot_db_path.unlink()
         receipt["disposable_database_dropped"] = True
         receipt["elapsed_seconds"] = round(time.monotonic() - started, 3)
     return receipt
@@ -3112,6 +4024,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--dataset-version", default="sim-unified-v1")
     parser.add_argument("--include-default-scenarios", action="store_true")
+    parser.add_argument("--verify-rerun", action="store_true")
     parser.add_argument("--print-schema", action="store_true")
     parser.add_argument("--scratch")
     parser.add_argument("--out")
@@ -3141,14 +4054,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.admin_dsn:
         parser.error("--admin-dsn is required when --mode readback")
     receipt = run(args)
+    failures = readback_receipt_failures(receipt, verify_rerun=args.verify_rerun)
+    receipt["exit_failures"] = failures
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
-    ok = (
-        receipt.get("canonical", {}).get("every_order_landed_once")
-        and receipt.get("training_contract", {}).get("minimum_rows_met")
-        and set(receipt.get("order_runs", {}).get("statuses", {})) == {"SUCCEEDED"}
-    )
-    return 0 if ok else 1
+    return 0 if not failures else 1
 
 
 if __name__ == "__main__":
