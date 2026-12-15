@@ -5697,3 +5697,71 @@ def test_round21_gap_only_surfaces_stay_displayable(
     for payload in (surf, empty):
         resp = _get_coverage(documents=(payload,), surface_id="cov-surface-001")
         assert resp.status_code == 200, resp.text
+
+
+# ---------------------------------------------------------------------------
+# Round 22: every statement about expired, undated or withdrawn cells needs a
+# cell that may bear it, whichever field of the surface makes the statement
+# ---------------------------------------------------------------------------
+
+
+def _blocked_beside_fresh(
+    base: dict[str, Any], *, label: str, state: str, unlisted: int = 0, **counts: int
+) -> dict[str, Any]:
+    """A ready, fresh cell naming no evidence beside a blocked one, all within the SLA."""
+    surf = _two_proof_surface(base)
+    surf["freshness"].update(
+        {
+            "state": state,
+            "max_age_seconds": 100,
+            "oldest_knowledge_as_of": "2026-08-13T23:58:20Z",
+            "newest_knowledge_as_of": "2026-08-13T23:58:20Z",
+            **counts,
+        }
+    )
+    for cell in surf["cells"]:
+        cell.pop("coverage_ids")
+        cell.update({"knowledge_as_of": "2026-08-13T23:58:20Z", "age_seconds": 100})
+    if label != "fresh":
+        _age_cell(surf["cells"][1], None)
+    surf["cells"][1]["freshness_state"] = label
+    surf["state_breakdown"]["complete"] += unlisted
+    return surf
+
+
+@pytest.mark.parametrize("named", [{"search_execution_ids": ["search-3"]}, {"coverage_ids": ["proof-3"]}])
+@pytest.mark.parametrize(
+    "code,kind,label,state,counts",
+    [
+        ("stale_beyond_sla", "stale", "unknown", "unknown", {"unknown_cell_count": 1}),
+        ("stale_beyond_sla", "stale", "fresh", "fresh", {}),
+        ("freshness_unknown", "partial", "fresh", "fresh", {}),
+    ],
+)
+def test_round22_blocker_is_not_borne_by_a_cell_with_another_freshness(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    code: str,
+    kind: str,
+    label: str,
+    state: str,
+    counts: dict[str, int],
+    named: dict[str, Any],
+) -> None:
+    def read(label: str = label, state: str = state, counts: Any = counts, **options: Any) -> Any:
+        surf = _blocked_beside_fresh(
+            sample_coverage_surface_payload, label=label, state=state, **counts, **options
+        )
+        surf["blockers"] = [_invalidating_gap(sample_data_gap_payload, code, kind, **named)]
+        return _read_ready(surf)
+
+    assert "cells.readiness:unattributed_declared_gap" in _coverage_violations(read())
+    # Honestly labelled, the blocked cell may be the one meant ...
+    honest = "stale" if kind == "stale" else "unknown"
+    usable = [read(honest, honest, {f"{honest}_cell_count": 1})]
+    # ... and so may a cell left out of the list, if the surface does not deny it.
+    if (kind, state) != ("stale", "fresh"):
+        usable.append(read(unlisted=1))
+    for resp in usable:
+        assert resp.status_code == 200, resp.text
+        assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150]

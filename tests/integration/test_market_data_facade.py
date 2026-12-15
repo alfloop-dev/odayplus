@@ -8667,3 +8667,64 @@ def test_round21_evidence_of_two_tenants_is_refused_for_a_draft_stating_none(
     draft = bridge.enrich_candidate_site(_round20_draft(), own)
     assert draft.observation_metadata["is_evidentiary"] is True
     assert (draft.listing.tenant_id, draft.address.tenant_id) == ("", "")
+
+
+# ===========================================================================
+# Round 22: evidence of a property also speaks for the listing a draft holds
+# ===========================================================================
+
+
+def _round22_two_listings(base, status, *, told_by="observation"):
+    """Two listings at one property, the one drafts hold in ``status``."""
+    document = _round12_doc(base, "properties", "listing_observations")
+    held = document["listing_observations"][0]
+    document["listing_observations"].append({**copy.deepcopy(held), "listing_obs_id": "list-obs-002"})
+    if told_by == "observation":
+        held["listing_status"] = status
+    else:
+        document["status_histories"] = [_round12_history(status)]
+        if told_by == "history_alone":
+            document["listing_observations"][0]["listing_obs_id"] = "list-obs-003"
+    assert _raw_schema_errors(_PROP_OBS, document) == []
+    return document
+
+
+@pytest.mark.parametrize("told_by", ["observation", "history", "history_alone"])
+@pytest.mark.parametrize("status", ["RENTED", "REMOVED", "EXPIRED", "DELISTED", "OFF_MARKET"])
+def test_round22_property_evidence_cannot_keep_a_listing_it_withdraws(
+    sample_property_observation_payload, site_reviewer_principal, status, told_by
+):
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    def read(document, **target):
+        _, bridge, _ = _round12_stack([document])
+        return bridge, bridge.reconcile_observation_for_listing(**target, **scope)
+
+    bridge, own = read(sample_property_observation_payload, listing_id="list-obs-001")
+
+    def held_draft():
+        return bridge.enrich_candidate_site(_round20_draft("tenant-alpha"), own)
+
+    _, later = read(
+        _round22_two_listings(sample_property_observation_payload, status, told_by=told_by),
+        property_id="prop-tw-001",
+    )
+    assert later.listing_observation is None
+    _assert_draft_refused(
+        bridge,
+        later,
+        held_draft(),
+        MarketDataValidationError,
+        ["listing_status:withdrawn_or_inactive"],
+    )
+    # A draft that holds no listing takes the property, and so does one whose
+    # listing is still offered.
+    empty = bridge.enrich_candidate_site(_round20_draft("tenant-alpha"), later)
+    assert (empty.property_entity_id, empty.listing_observation_id) == ("prop-tw-001", None)
+    _, active = read(
+        _round22_two_listings(sample_property_observation_payload, "ACTIVE", told_by=told_by),
+        property_id="prop-tw-001",
+    )
+    kept = bridge.enrich_candidate_site(held_draft(), active)
+    assert kept.listing_observation_id == "list-obs-001"
+    assert kept.observation_metadata["reconciled_at"] == active.reconciled_at.isoformat()
