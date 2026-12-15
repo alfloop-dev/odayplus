@@ -853,9 +853,12 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                                  for task in (self.TASK, self.OTHER)]
                 runtime_state.replace_event_queue(self.config, original_events=events, retained_events=[first, second])
                 select_slot = supervisor.select_dispatch_agent_id
-                selected = []
+                selected: list[str | None] = []
 
-                def select_then_reassign(*args: Any, **kwargs: Any) -> str | None:
+                def select_then_reassign(
+                    *args: Any, select_slot: Any = select_slot,
+                    selected: list[str | None] = selected, **kwargs: Any,
+                ) -> str | None:
                     slot = select_slot(*args, **kwargs)
                     if not selected:
                         self.assign(self.TASK, self.OWNER, self.NEW)
