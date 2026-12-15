@@ -14,6 +14,7 @@ from typing import Any
 
 from adapters.base import DeliveryRequest
 from common import (
+    claude_login_launchable,
     claude_model_selection_args,
     load_json,
     parse_iso_timestamp,
@@ -4874,6 +4875,24 @@ def resume_claude_worker(
         command.extend(["--mcp-config", str(config_path(config, "claude_mcp_config"))])
     log_path = config_path(config, "state_file").parent / "logs" / f"{new_runtime_id(f'{provider_id}-resume')}.log"
     env = claude_runtime_env(config, provider_id)
+    if not claude_login_launchable(env):
+        # Same launch gate as ClaudeCLIAdapter.deliver(): the slot's token
+        # could not be settled, or a dropped copy of its login could not be
+        # recorded. Nothing starts, and the poll fails this worker through the
+        # refused-resume path instead of leaving it waiting.
+        reason = "Claude login for this slot could not be settled safely; the session was not resumed."
+        write_activity_log(
+            config,
+            {
+                "type": "worker_resume_login_unavailable",
+                "provider": provider_id,
+                "task_id": worker.get("task_id"),
+                "worker_run_id": worker.get("run_id"),
+                "message": reason,
+            },
+        )
+        worker["protected_resume_refused"] = reason
+        return None
     repo_root = config_path(config, "status_file").parents[0]
     request_metadata = (worker.get("request_snapshot") or {}).get("metadata", {}) if isinstance(worker.get("request_snapshot"), dict) else {}
     workspace_root = Path(str(worker.get("workspace_path") or request_metadata.get("workspace_path") or repo_root)).expanduser().resolve()

@@ -381,6 +381,12 @@ class ClaudeAuthTests(unittest.TestCase):
     def _env(self, **extra: str) -> dict[str, str]:
         return {"CLAUDE_CONFIG_DIR": str(self.config_dir), **extra}
 
+    def _supervisor_home(self) -> str:
+        """A home of the supervisor's own, empty, so no test reads a real login."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
+
     def _status(self, payload: object = None, returncode: int = 0) -> mock.Mock:
         stdout = json.dumps({"loggedIn": True} if payload is None else payload)
         return mock.Mock(returncode=returncode, stdout=stdout)
@@ -543,7 +549,7 @@ class ClaudeAuthTests(unittest.TestCase):
             self.assertEqual(os.environ["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-old")
 
     def test_token_inherited_from_another_profile_is_not_this_slots_login(self) -> None:
-        parent = {"HOME": "/home/supervisor", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
+        parent = {"HOME": self._supervisor_home(), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
         with mock.patch.dict(os.environ, parent, clear=True):
             env = {**parent, "CLAUDE_CONFIG_DIR": str(self.config_dir)}
             common.apply_claude_oauth_token_file(env, {"env": {"CLAUDE_CONFIG_DIR": str(self.config_dir)}})
@@ -581,7 +587,7 @@ class ClaudeAuthTests(unittest.TestCase):
     def test_slot_configured_token_wins_over_inherited_one(self) -> None:
         token_file = self.config_dir.parent / "slot-token"
         token_file.write_text("sk-ant-oat01-from-file\n", encoding="utf-8")
-        parent = {"HOME": "/home/supervisor", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
+        parent = {"HOME": self._supervisor_home(), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
         slot_env = {"CLAUDE_CONFIG_DIR": str(self.config_dir)}
         with mock.patch.dict(os.environ, parent, clear=True):
             explicit = {**parent, **slot_env, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"}
@@ -606,6 +612,68 @@ class ClaudeAuthTests(unittest.TestCase):
                 missing, {"env": slot_env, "oauth_token_file": str(token_file.parent / "absent")}
             )
             self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", missing)
+
+    def _runtime_env(self, copies_dir: Path, **extra: str) -> common.ClaudeRuntimeEnv:
+        return common.ClaudeRuntimeEnv(self._env(**extra), login_copies_dir=copies_dir)
+
+    def test_unreadable_copy_record_leaves_the_slot_unsettled_and_not_ready(self) -> None:
+        self._write_credentials(
+            accessToken="sk-ant-oat01-renewed", refreshToken="new-refresh", expiresAt=self.now_ms + 3_600_000
+        )
+        copies_dir = self.config_dir.parent / "claude-login-copies"
+        copies_dir.mkdir(mode=0o000)
+        self.addCleanup(copies_dir.chmod, 0o755)
+        runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}
+        # A copy of an earlier login, or a login of its own: the record that
+        # would tell cannot be read, so neither guess reaches a worker.
+        env = common.apply_claude_oauth_token_file(self._runtime_env(copies_dir, **runtime["env"]), runtime)
+        self.assertTrue(env.login_unsettled)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        with mock.patch.object(common, "run_command") as run_command:
+            self.assertFalse(common.claude_auth_ready("claude", env=env))
+            self.assertFalse(common.claude_auth_ready(None, env=env))
+        run_command.assert_not_called()
+        self.assertFalse(common.claude_login_launchable(env))
+
+        # The stored login itself still shows a copy without reading the record.
+        self._write_credentials(accessToken="sk-ant-oat01-old", refreshToken="old-refresh", expiresAt=self.now_ms - 60_000)
+        env = common.apply_claude_oauth_token_file(self._runtime_env(copies_dir, **runtime["env"]), runtime)
+        self.assertFalse(env.login_unsettled)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+
+    def test_copy_is_recorded_only_by_a_launch_and_a_failed_record_blocks_it(self) -> None:
+        self._write_credentials(accessToken="sk-ant-oat01-old", refreshToken="old-refresh", expiresAt=self.now_ms - 60_000)
+        runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}
+        copies_dir = self.config_dir.parent / "runtime" / "claude-login-copies"
+        env = common.apply_claude_oauth_token_file(self._runtime_env(copies_dir, **runtime["env"]), runtime)
+        # Settling the token writes nothing; the launch records the copy.
+        self.assertFalse(copies_dir.parent.exists())
+        self.assertIsNotNone(env.login_copy_marker)
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertTrue(common.claude_auth_ready("claude", env=env))
+        self.assertFalse(copies_dir.parent.exists())
+
+        for blocked in ("parent", "record"):
+            with self.subTest(blocked=blocked):
+                if blocked == "parent":
+                    copies_dir.parent.mkdir(mode=0o500)
+                    restore = copies_dir.parent
+                else:
+                    copies_dir.parent.chmod(0o755)
+                    copies_dir.mkdir(mode=0o500)
+                    restore = copies_dir
+                try:
+                    self.assertFalse(common.claude_login_launchable(env))
+                finally:
+                    restore.chmod(0o755)
+                self.assertEqual(list(copies_dir.iterdir()) if copies_dir.exists() else [], [])
+
+        self.assertTrue(common.claude_login_launchable(env))
+        markers = list(copies_dir.iterdir())
+        self.assertEqual(len(markers), 1)
+        self.assertRegex(markers[0].name, r"^[0-9a-f]{64}$")
+        self.assertEqual(markers[0].read_bytes(), b"")
+        self.assertIsNone(env.login_copy_marker)
 
     def test_claude_oauth_refreshable_treats_missing_refresh_expiry_as_valid(self) -> None:
         self.assertTrue(common.claude_oauth_refreshable({"refreshToken": "old-refresh"}))

@@ -4,6 +4,7 @@ import os
 
 from common import (
     claude_auth_ready,
+    claude_login_launchable,
     claude_model_selection_args,
     config_path,
     delivery_workspace_root,
@@ -29,9 +30,7 @@ class ClaudeCLIAdapter(FileInboxAdapter):
         cli = configured_provider_binary(
             self.config, provider_id=provider_id, section="runtime", default="claude"
         )
-        auth_ready = claude_auth_ready(
-            cli, env=claude_runtime_env(self.config, provider_id, read_only=True)
-        )
+        auth_ready = claude_auth_ready(cli, env=claude_runtime_env(self.config, provider_id))
         if cli and auth_ready:
             return DeliveryCapability(
                 adapter=self.name,
@@ -79,8 +78,10 @@ class ClaudeCLIAdapter(FileInboxAdapter):
         )
         env = claude_runtime_env(self.config, provider_id)
         # Same offline rule as capability(): no token refresh happens here. The
-        # CLI renews its own login during the one run launched below.
-        auth_ready = claude_auth_ready(cli, env=env)
+        # CLI renews its own login during the one run launched below, so a
+        # copy of that login the env dropped is recorded first; a slot that
+        # cannot record it takes the not-ready path like one without a login.
+        auth_ready = claude_auth_ready(cli, env=env) and claude_login_launchable(env)
         if not cli or not auth_ready:
             if not inbox_fallback_enabled(self.config, default="claude", provider_id=provider_id):
                 reason = (

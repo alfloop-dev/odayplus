@@ -654,35 +654,87 @@ def claude_oauth_token_from_env(env: dict[str, str] | None = None) -> str | None
 _CLAUDE_LOGIN_COPIES_SEEN: set[str] = set()
 
 
-def _known_claude_login_copy(
-    env: dict[str, str], token: str, stored: dict[str, Any] | None, copies_dir: Path | None, *, remember: bool
-) -> bool:
+class ClaudeRuntimeEnv(dict):
+    """One Claude slot's process env, plus what settling its token left to a launch.
+
+    `claude_runtime_env()` builds it without writing anything. Its token
+    settlement leaves two facts here instead of acting on them:
+
+    - `login_unsettled`: a token whose origin could not be checked, because the
+      record of past login copies could not be read. Neither keeping nor
+      dropping it is known to be right, so the slot is not ready.
+    - `login_copy_marker`: a dropped token was a copy of the stored login that
+      is not yet on record; a launch records it first (see
+      `claude_login_launchable`).
+    """
+
+    def __init__(self, *args: Any, login_copies_dir: Path | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.login_copies_dir = login_copies_dir
+        self.login_unsettled = False
+        self.login_copy_marker: Path | None = None
+
+
+def _known_claude_login_copy(env: dict[str, str], token: str, stored: dict[str, Any] | None) -> bool | None:
     """Whether `token` is, or is known to have been, a copy of this profile's stored login.
 
     Once the CLI renews that login a copy left in the slot's configuration no
     longer matches it and looks like a login of its own, so the match is
-    remembered while it can be seen. Launches (`remember`) persist it as an
-    empty marker in the orchestrator's runtime state, named by a one-way digest
-    of profile and token; probes only read. Credentials are never written.
+    remembered while it can be seen: in this process, and as an empty marker
+    in the orchestrator's runtime state named by a one-way digest of profile
+    and token, which a launch writes. Credentials are never written. None
+    means that record exists but cannot be read.
     """
     fingerprint = hashlib.sha256(f"{claude_credentials_path(env)}\0{token}".encode()).hexdigest()
+    copies_dir = getattr(env, "login_copies_dir", None)
     marker = copies_dir / fingerprint if copies_dir else None
+    on_record = False
     if not (
         (stored and str(stored.get("accessToken") or "").strip() == token)
         or fingerprint in _CLAUDE_LOGIN_COPIES_SEEN
-        or (marker and marker.exists())
     ):
-        return False
+        if marker is None:
+            return False
+        try:
+            # os.stat, not Path.exists: newer Pythons read an unreadable
+            # directory as "no marker", which would bring the copy back.
+            os.stat(marker)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        on_record = True
     _CLAUDE_LOGIN_COPIES_SEEN.add(fingerprint)
-    if marker and remember:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
+    if marker is not None and not on_record:
+        env.login_copy_marker = marker  # type: ignore[attr-defined]
     return True
 
 
-def apply_claude_oauth_token_file(
-    env: dict[str, str], runtime: dict[str, Any], copies_dir: Path | None = None, *, remember: bool = False
-) -> dict[str, str]:
+def claude_login_launchable(env: dict[str, str]) -> bool:
+    """Whether a Claude worker may be started on `env` from `claude_runtime_env()`.
+
+    The launch-side half of the token settlement, shared by `deliver()` and
+    the approval resume. It is called only once the slot is otherwise ready
+    to start, and records a dropped copy of the stored login before the CLI
+    renews that login. A slot whose token could not be settled, or whose copy
+    cannot be recorded, must not start: after the renewal the copy would look
+    like a login of its own to the next supervisor process and come back.
+    """
+    if getattr(env, "login_unsettled", False):
+        return False
+    marker = getattr(env, "login_copy_marker", None)
+    if marker is None:
+        return True
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        return False
+    env.login_copy_marker = None  # type: ignore[attr-defined]
+    return True
+
+
+def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) -> dict[str, str]:
     """Settle which `CLAUDE_CODE_OAUTH_TOKEN`, if any, belongs to this slot.
 
     `env` is the supervisor's process env with the slot's runtime settings
@@ -717,10 +769,14 @@ def apply_claude_oauth_token_file(
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         return env
     stored = load_claude_oauth_tokens(env)
-    if _known_claude_login_copy(env, token, stored, copies_dir, remember=remember) or (
-        stored and not configured and _claude_stored_login_usable(stored)
-    ):
+    known_copy = _known_claude_login_copy(env, token, stored)
+    if known_copy or (stored and not configured and _claude_stored_login_usable(stored)):
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    elif known_copy is None:
+        # Possibly a stale copy, possibly a login of its own: carry neither
+        # guess into a worker. The slot reports not ready instead.
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        env.login_unsettled = True  # type: ignore[attr-defined]
     return env
 
 
@@ -766,9 +822,13 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
 
     `env` comes from `claude_runtime_env()`, which has already settled the
     slot's profile and token; a `CLAUDE_CODE_OAUTH_TOKEN` still present there
-    is a login of its own, so the stored one is not consulted.
+    is a login of its own, so the stored one is not consulted. A token that
+    could not be settled leaves the slot not ready. Launchers follow a ready
+    answer with `claude_login_launchable()`.
     """
     if not binary:
+        return False
+    if getattr(env, "login_unsettled", False):
         return False
     if claude_oauth_token_from_env(env):
         return True

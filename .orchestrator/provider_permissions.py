@@ -463,7 +463,7 @@ def _claude_provider_report(
     claude_applied: bool,
 ) -> dict[str, Any]:
     provider_settings = provider_config(config, provider_id, default="claude")
-    runtime_env = _provider_runtime_env(config, provider_id, read_only=True)
+    runtime_env = _provider_runtime_env(config, provider_id)
     provider_binary = configured_provider_binary(
         config, provider_id=provider_id, section="runtime", default="claude"
     )

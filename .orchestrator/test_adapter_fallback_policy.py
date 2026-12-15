@@ -1511,6 +1511,159 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 self.assertNotIn("sk-ant-oat01-configured", repr(result))
                 self._assert_no_secret(result)
 
+    def _copy_record(self, status_root: Path) -> Path:
+        return status_root / ".orchestrator" / "worker-runtime" / "claude-login-copies"
+
+    def _copy_case(self, status_root: Path, *, renewed: bool) -> tuple[dict, Path]:
+        """A slot whose configured token copies its lapsed stored login.
+
+        With `renewed`, one delivery has already run: it recorded the copy and
+        the CLI renewed the login, so only that record still tells the
+        configured token is a stale copy. The supervisor then restarts.
+        """
+        config_dir = self._slot(f"{status_root.name}-profile", **self._lapsed("old"))
+        config = self._config(
+            {"claude": config_dir}, runtime_extra={"claude": {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}}
+        )
+        config["paths"] = {
+            "status_file": str(status_root / "ai-status.json"),
+            "state_file": str(status_root / ".orchestrator" / "state.json"),
+            "activity_log": str(status_root / "activity.jsonl"),
+        }
+        config["agents"] = {"claude": {"provider": "claude", "adapter": "claude_cli"}}
+        self._restart_supervisor()
+        if renewed:
+            _, result, _ = self._deliver(config, "claude")
+            self.assertTrue(result.ok)
+            self.assertEqual(self._stored_login(config_dir)["accessToken"], "sk-ant-oat01-renewed-by-cli")
+            self.assertEqual(len(list(self._copy_record(status_root).iterdir())), 1)
+            self._restart_supervisor()
+        return config, config_dir
+
+    def _break_copy_record(self, status_root: Path, fault: str) -> Path | None:
+        """Make one step of the login-copy record raise PermissionError; returns what to restore."""
+        record = self._copy_record(status_root)
+        if fault == "none":
+            return None
+        if fault == "mkdir":
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.parent.chmod(0o500)
+            return record.parent
+        record.mkdir(parents=True, exist_ok=True)
+        # "lookup": a marker cannot even be checked; "write": none can be created.
+        record.chmod(0o000 if fault == "lookup" else 0o500)
+        return record
+
+    def _activity(self, config: dict) -> list[dict]:
+        path = Path(config["paths"]["activity_log"])
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    # (fault, renewed): which record step fails, and whether the login was renewed since the copy was recorded.
+    RECORD_FAULTS = (("none", False), ("lookup", False), ("mkdir", False), ("write", False), ("lookup", True))
+
+    def test_unusable_copy_record_starts_nothing_and_reaches_the_unavailable_flow(self) -> None:
+        """A login-copy record that cannot be read or written never ends dispatch in an exception."""
+        import supervisor
+
+        for fault, renewed in self.RECORD_FAULTS:
+            for case in ("renewable", "logged_out", "cli_missing"):
+                with (
+                    self.subTest(fault=fault, renewed=renewed, case=case),
+                    tempfile.TemporaryDirectory(dir=self.root) as tmpdir,
+                ):
+                    status_root = Path(tmpdir)
+                    config, config_dir = self._copy_case(status_root, renewed=renewed)
+                    if case == "logged_out":
+                        (config_dir / "mode").write_text("logged_out", encoding="utf-8")
+                    if case == "cli_missing":
+                        config["providers"]["claude"]["runtime"]["cli"] = str(self.root / "bin" / "absent")
+                    before = (config_dir / ".credentials.json").read_bytes()
+                    runs_before = self._work_runs(config_dir)
+                    restore = self._break_copy_record(status_root, fault)
+                    state: dict = {"workers": {}, "queue": {"events": {"wake": {"status": "queued"}}}}
+                    request = DeliveryRequest(
+                        agent_id="claude", provider="claude", delivery_mode="claude_cli", message="do the task"
+                    )
+                    self.runs.clear()
+                    try:
+                        capability = ClaudeCLIAdapter(config=config, provider_capabilities={}).capability("claude")
+                        with mock.patch("adapters.base.spawn_background_process", side_effect=self._fake_spawn) as spawn:
+                            ok, message, result = supervisor.start_worker_for_request(
+                                config, state, {}, request, queue_event_id="wake", attempt_count=1, event_id_for_log="wake"
+                            )
+                    finally:
+                        if restore is not None:
+                            restore.chmod(0o755)
+
+                    # The read-only probe cannot know that a launch will fail to record.
+                    self.assertEqual(capability.can_auto_deliver, case == "renewable" and not renewed)
+                    if case == "renewable" and fault == "none":
+                        self.assertTrue(ok, message)
+                        spawn.assert_called_once()
+                        self.assertEqual(self._work_runs(config_dir), runs_before + 1)
+                        self.assertIn('"result": "work done"', self.runs[0]["output"])
+                        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", self.runs[0]["env"])
+                        self.assertEqual(len(list(self._copy_record(status_root).iterdir())), 1)
+                        continue
+                    # Zero launches and an explicit failed dispatch through the
+                    # existing worker_failed flow, not an escaped exception.
+                    self.assertFalse(ok)
+                    self.assertIsNone(result)
+                    self.assertTrue(message)
+                    self.assertNotIn("sk-ant-oat01-old", message)
+                    spawn.assert_not_called()
+                    self.assertEqual(self._work_runs(config_dir), runs_before)
+                    self.assertEqual(state["workers"], {})
+                    self.assertEqual((config_dir / ".credentials.json").read_bytes(), before)
+                    self.assertEqual([entry["type"] for entry in self._activity(config)], ["worker_failed"])
+                    if fault == "none":
+                        # A slot that is not going to run records nothing.
+                        self.assertFalse(self._copy_record(status_root).exists())
+
+    def test_resume_takes_the_same_launch_gate_as_delivery(self) -> None:
+        import worker_failure_policy
+
+        for fault, renewed in self.RECORD_FAULTS:
+            with (
+                self.subTest(fault=fault, renewed=renewed),
+                tempfile.TemporaryDirectory(dir=self.root) as tmpdir,
+            ):
+                status_root = Path(tmpdir)
+                config, config_dir = self._copy_case(status_root, renewed=renewed)
+                (status_root / "ai-status.json").write_text(json.dumps({"tasks": [{"id": "RES-1"}]}), encoding="utf-8")
+                worker = {
+                    "run_id": "run-1",
+                    "session_id": "sess-1",
+                    "provider": "claude",
+                    "agent_id": "claude",
+                    "task_id": "RES-1",
+                    "request_snapshot": {"metadata": {"workspace_path": str(status_root), "status_root": str(status_root)}},
+                }
+                restore = self._break_copy_record(status_root, fault)
+                try:
+                    with mock.patch.object(
+                        worker_failure_policy, "spawn_background_process", return_value=(mock.Mock(pid=77), None)
+                    ) as spawn:
+                        result = worker_failure_policy.resume_claude_worker(config, worker, {})
+                finally:
+                    if restore is not None:
+                        restore.chmod(0o755)
+
+                if fault == "none":
+                    self.assertIsNotNone(result)
+                    spawn.assert_called_once()
+                    self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", spawn.call_args.kwargs["env"])
+                    self.assertEqual(len(list(self._copy_record(status_root).iterdir())), 1)
+                    continue
+                self.assertIsNone(result)
+                spawn.assert_not_called()
+                self.assertNotIn("pid", worker)
+                # worker_lifecycle fails a refused resume instead of leaving it waiting.
+                self.assertIn("not resumed", worker["protected_resume_refused"])
+                activity = self._activity(config)
+                self.assertEqual([entry["type"] for entry in activity], ["worker_resume_login_unavailable"])
+                self.assertNotIn("sk-ant-oat01-old", json.dumps(activity))
+
     def test_malformed_login_file_reaches_the_unavailable_flow(self) -> None:
         for content in ("[1]", "not json", '{"claudeAiOauth": [1]}'):
             for case, mode, cli in (

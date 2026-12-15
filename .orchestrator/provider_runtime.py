@@ -13,6 +13,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback.
     tomllib = None  # type: ignore[assignment]
 
 from common import (
+    ClaudeRuntimeEnv,
     agent_config_for,
     apply_claude_oauth_token_file,
     command_exists,
@@ -179,9 +180,7 @@ def configured_provider_binary(
 def claude_runtime_env(
     config: dict[str, Any] | None,
     provider_id: str = "claude",
-    *,
-    read_only: bool = False,
-) -> dict[str, str]:
+) -> ClaudeRuntimeEnv:
     """Build the one complete process environment used by Claude probes and workers.
 
     `CLAUDE_CONFIG_DIR` outranks HOME in the CLI, so one inherited from the
@@ -190,12 +189,15 @@ def claude_runtime_env(
     directory the slot configures itself stays. Launchers must not merge
     variables missing here back in from `os.environ`.
 
-    Building it for a launch records a configured token that only copies the
-    slot's stored login, so it stays recognizable after the CLI renews that
-    login. Probes pass `read_only` and write nothing.
+    Building it writes nothing, so probes and launches share it. A token that
+    only copies the slot's stored login is dropped here and recorded by
+    `claude_login_launchable()`, which every launch calls before starting.
     """
     base_env = dict(os.environ)
-    env = dict(base_env)
+    env = ClaudeRuntimeEnv(
+        base_env,
+        login_copies_dir=worker_runtime_paths(config or {}, provider_id)["claude_login_copies"],
+    )
     runtime = provider_section(config, provider_id=provider_id, section="runtime", default="claude")
     home = str(runtime.get("home") or "").strip()
     if home:
@@ -207,8 +209,7 @@ def claude_runtime_env(
     if (home or slot_env.get("HOME")) and not str(slot_env.get("CLAUDE_CONFIG_DIR") or "").strip():
         env.pop("CLAUDE_CONFIG_DIR", None)
     preserve_github_cli_auth_env(env, base_env)
-    copies_dir = worker_runtime_paths(config or {}, provider_id)["claude_login_copies"]
-    apply_claude_oauth_token_file(env, runtime, copies_dir, remember=not read_only)
+    apply_claude_oauth_token_file(env, runtime)
     return env
 
 
