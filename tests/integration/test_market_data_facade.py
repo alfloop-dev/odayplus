@@ -1079,8 +1079,8 @@ def test_t1_t2_two_tenant_isolation_and_default_scoping(
     cell_beta_payload["cells"] = [
         {
             **sample_cell_profile_payload["cells"][0],
-            "cell_id": "8928308280bbbbb",
-            "h3_index": "8928308280bbbbb",
+            "cell_id": "8928308280bffff",
+            "h3_index": "8928308280bffff",
         }
     ]
 
@@ -4827,11 +4827,19 @@ def test_round7_market_cell_document_scope_mismatch_cannot_win_compare(
     # Negative cases: document h3_resolution=8 (child stays 9) OR document period_key="2026-07" (child stays 2026-08).
     res_mismatch = copy.deepcopy(ok_cell_2500)
     res_mismatch["h3_resolution"] = 8
+    # Both declarations agree on 8, but the index itself is a resolution-9 cell.
+    index_mismatch = copy.deepcopy(res_mismatch)
+    index_mismatch["cells"][0]["h3_resolution"] = 8
+    not_a_cell = copy.deepcopy(ok_cell_2500)
+    not_a_cell["cells"][0]["cell_id"] = "8928308280fffff"
+    not_a_cell["cells"][0]["h3_index"] = "8928308281fffff"
     period_mismatch = copy.deepcopy(ok_cell_2500)
     period_mismatch["period_key"] = "2026-07"
 
     for bad_cell_doc, expected_violation in (
         (res_mismatch, "cell.h3_resolution:document_mismatch"),
+        (index_mismatch, "cell.h3_index:resolution_mismatch"),
+        (not_a_cell, "cell.h3_index:invalid_cell"),
         (period_mismatch, "item.period_key:document_mismatch"),
     ):
         assert _raw_schema_errors("emgi.market-cell-profile.v1", bad_cell_doc) == []
@@ -6707,3 +6715,239 @@ def test_round12_transport_without_related_listing_fails_closed(
             "document:related_documents_unavailable"
         ]
     assert engine.audit_log.list_events() == []
+
+
+# ===========================================================================
+# Round 13: conflicts are judged on the queried identity, wherever published
+# ===========================================================================
+
+_STORAGE_LAYOUTS = (
+    lambda a, b: {"docs": [a, b]},
+    lambda a, b: {"docs": [b, a]},
+    lambda a, b: {"docs": [a], "records": [b]},
+    lambda a, b: {"docs": [b], "records": [a]},
+    lambda a, b: {"docs": [], "records": [a, b]},
+)
+
+
+def _assert_listing_refused(read, expected):
+    with pytest.raises(MarketDataValidationError) as exc:
+        read()
+    assert expected in exc.value.details["integrity_violations"]
+
+
+@pytest.mark.parametrize("layout", _STORAGE_LAYOUTS)
+def test_round13_shared_source_listing_id_is_ambiguous_in_every_storage_layout(
+    sample_property_observation_payload, site_reviewer_principal, layout
+):
+    base = copy.deepcopy(sample_property_observation_payload)
+    base["listing_observations"][0]["source_listing_id"] = "source-001"
+    doc_a = _round12_doc(base, "properties", "listing_observations")
+    doc_b = copy.deepcopy(doc_a)
+    doc_b["listing_observations"][0].update(
+        {"listing_obs_id": "list-obs-002", "listing_status": "REMOVED"}
+    )
+    assert _raw_schema_errors(_PROP_OBS, doc_b) == []
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    facade, bridge, engine = _round12_stack(**layout(doc_a, doc_b))
+    for read in (
+        lambda: bridge.reconcile_observation_for_listing(source_listing_id="source-001", **scope),
+        lambda: bridge.reconcile_observation_for_listing(listing_id="source-001", **scope),
+        lambda: facade.get_listing_observation("source-001", **scope),
+        lambda: facade.get_property_observation_document(listing_id="source-001", **scope),
+    ):
+        _assert_listing_refused(read, "listing_observations:ambiguous_target")
+    assert engine.audit_log.list_events() == []
+
+    # Naming the observation itself stays unambiguous.
+    active = bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope)
+    assert _round12_intake(bridge, active)["rent_amount"] == 65000.0
+    removed = bridge.reconcile_observation_for_listing(listing_id="list-obs-002", **scope)
+    assert removed.is_evidentiary is False
+
+    # Alone, the source listing ID identifies doc A.
+    _, alone, _ = _round12_stack([], records=[doc_a])
+    enrichment = alone.reconcile_observation_for_listing(source_listing_id="source-001", **scope)
+    assert _round12_intake(alone, enrichment)["listing_status"] == "active"
+
+
+def test_round13_source_listing_conflict_is_found_behind_a_first_match_transport(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    """The client checks the queried identity itself; a transport may return one match."""
+
+    class FirstMatchTransport(InMemoryDataPlatformTransport):
+        def fetch_document(self, contract_id, *, document_id=None, params=None):
+            return next(iter(self._documents[contract_id].values()))
+
+    base = copy.deepcopy(sample_property_observation_payload)
+    base["listing_observations"][0]["source_listing_id"] = "source-001"
+    doc_a = _round12_doc(base, "properties", "listing_observations")
+    doc_b = copy.deepcopy(doc_a)
+    doc_b["listing_observations"][0]["listing_obs_id"] = "list-obs-002"
+    _, bridge, _ = _round12_stack([doc_a, doc_b], transport=FirstMatchTransport())
+    for query in ({"source_listing_id": "source-001"}, {"listing_id": "source-001"}):
+        _assert_listing_refused(
+            lambda q=query: bridge.reconcile_observation_for_listing(
+                **q, tenant_id="tenant-alpha", principal=site_reviewer_principal
+            ),
+            "listing_observations:ambiguous_target",
+        )
+
+
+@pytest.mark.parametrize("with_history", [True, False])
+@pytest.mark.parametrize("layout", _STORAGE_LAYOUTS)
+def test_round13_property_conflict_does_not_depend_on_listing_history(
+    sample_property_observation_payload, site_reviewer_principal, layout, with_history
+):
+    base = sample_property_observation_payload
+    doc_a = _round12_doc(base, "listing_observations", "properties")
+    moved = _round12_doc(
+        base, "properties", history=_round12_history("ACTIVE") if with_history else None
+    )
+    moved["properties"][0]["normalized_address"] = "No. 2, Conflicting Rd."
+    assert _raw_schema_errors(_PROP_OBS, moved) == []
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    facade, bridge, engine = _round12_stack(**layout(doc_a, moved))
+    for query in _IDENTITY_QUERIES:
+        _assert_listing_refused(
+            lambda q=query: bridge.reconcile_observation_for_listing(**q, **scope),
+            "properties:ambiguous_target",
+        )
+    _assert_listing_refused(
+        lambda: facade.get_listing_observation("list-obs-001", **scope),
+        "properties:ambiguous_target",
+    )
+    assert engine.audit_log.list_events() == []
+
+    # The same property published again without a difference is not a conflict.
+    same = _round12_doc(base, "properties")
+    _, ok_bridge, _ = _round12_stack(**layout(doc_a, same))
+    enrichment = ok_bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope)
+    assert _round12_intake(ok_bridge, enrichment)["address_raw"] == "No. 1, Sec. 5, Xinyi Rd."
+
+
+@pytest.mark.parametrize("withdrawn_status", ["REMOVED", "EXPIRED"])
+def test_round13_document_id_read_keeps_history_but_not_evidence(
+    sample_property_observation_payload, site_reviewer_principal, withdrawn_status
+):
+    """Reading by document_id stays possible, yet cannot launder a withdrawn listing."""
+    base = sample_property_observation_payload
+    doc_a = _round12_doc(base, "listing_observations", "properties")
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    def intake(facade, bridge, document_id="prop-r12-0", **query):
+        doc = facade.get_property_observation_document(document_id, **query, **scope)
+        (observation,), (entity,) = doc.listing_observations, doc.properties
+        assert observation.monthly_rent == 65000
+        return bridge.create_evidentiary_intake_payload(
+            observation, property_entity=entity, tenant_id="tenant-alpha"
+        )
+
+    history = _round12_doc(base, history=_round12_history(withdrawn_status))
+    facade, bridge, engine = _round12_stack([doc_a, history])
+    _assert_listing_refused(
+        lambda: intake(facade, bridge), "listing_status:withdrawn_or_inactive"
+    )
+    kept = facade.get_property_observation_document("prop-r12-1", **scope)
+    assert kept.status_histories[0].current_status.value == withdrawn_status
+    assert [ev.outcome for ev in engine.audit_log.list_events()] == ["allow"] * 2
+
+    # A withdrawal inside the same document is honoured for either way of reading it.
+    own = _round12_doc(
+        base, "listing_observations", "properties", history=_round12_history(withdrawn_status)
+    )
+    facade, bridge, _ = _round12_stack([own])
+    for query in ({}, {"listing_id": "list-obs-001"}, {"property_id": "prop-tw-001"}):
+        _assert_listing_refused(
+            lambda q=query: intake(facade, bridge, **q), "listing_status:withdrawn_or_inactive"
+        )
+
+    # A contradicted document is still readable, marked, and refused as evidence.
+    other = copy.deepcopy(doc_a)
+    other["listing_observations"][0]["listing_status"] = withdrawn_status
+    facade, bridge, _ = _round12_stack([doc_a], records=[other])
+    _assert_listing_refused(
+        lambda: intake(facade, bridge), "listing_observations:ambiguous_target"
+    )
+
+    # Control: an ACTIVE history leaves the document usable.
+    active = _round12_doc(base, history=_round12_history("ACTIVE"))
+    facade, bridge, _ = _round12_stack([doc_a, active])
+    payload = intake(facade, bridge)
+    assert (payload["listing_status"], payload["rent_amount"]) == ("active", 65000.0)
+
+
+@pytest.mark.parametrize("layout", _STORAGE_LAYOUTS)
+def test_round13_product_conflicts_do_not_depend_on_storage(
+    sample_site_context_payload, sample_cell_profile_payload, expansion_principal, layout
+):
+    """Site and cell reads share the transport lookup, so they share the conflict rule."""
+    scope = {"tenant_id": "tenant-alpha", "principal": expansion_principal}
+    for contract_id, payload, section, read in (
+        (
+            "emgi.site-market-context.v1",
+            sample_site_context_payload,
+            "contexts",
+            lambda f: f.get_site_market_context("site-taipei-001", **scope),
+        ),
+        (
+            "emgi.market-cell-profile.v1",
+            sample_cell_profile_payload,
+            "cells",
+            lambda f: f.get_market_cell_profile("8928308280fffff", **scope),
+        ),
+    ):
+        other = copy.deepcopy(payload)
+        other[section][0]["rent"]["mean_rent_per_ping"] = 1.0
+        assert _raw_schema_errors(contract_id, other) == []
+        stored = layout(payload, other)
+        transport = InMemoryDataPlatformTransport()
+        for idx, doc in enumerate(stored["docs"]):
+            transport.store_document(contract_id, f"doc-{idx}", doc)
+        for doc in stored.get("records", ()):
+            transport.store_record(contract_id, doc)
+        _assert_listing_refused(
+            lambda r=read, t=transport: r(MarketDataFacade(transport=t, enforce_auth=True)),
+            f"{section}:ambiguous_target",
+        )
+
+
+def test_round13_catchment_cells_match_the_declared_h3_resolution(
+    sample_site_context_payload, sample_catchment_profile_payload, expansion_principal
+):
+    scope = {"tenant_id": "tenant-alpha", "principal": expansion_principal}
+    site = copy.deepcopy(sample_site_context_payload)
+    site["contexts"][0]["identity"]["h3_resolution"] = 8
+    site_cells = copy.deepcopy(sample_site_context_payload)
+    site_cells["contexts"][0]["catchment"]["h3_resolution"] = 8
+    catchment = copy.deepcopy(sample_catchment_profile_payload)
+    catchment["profiles"][0]["boundary"]["h3_resolution"] = 8
+    catchment_id = catchment["profiles"][0]["profile_id"]
+    for contract_id, payload, read, expected in (
+        (
+            "emgi.site-market-context.v1",
+            site,
+            lambda f: f.get_site_market_context("site-taipei-001", **scope),
+            "identity.primary_h3_index:resolution_mismatch",
+        ),
+        (
+            "emgi.site-market-context.v1",
+            site_cells,
+            lambda f: f.get_site_market_context("site-taipei-001", **scope),
+            "catchment.h3_cells:resolution_mismatch",
+        ),
+        (
+            "emgi.catchment-profile.v1",
+            catchment,
+            lambda f: f.get_catchment_profile(catchment_id, **scope),
+            "boundary.h3_cells:resolution_mismatch",
+        ),
+    ):
+        assert _raw_schema_errors(contract_id, payload) == []
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document(contract_id, "doc-0", payload)
+        facade = MarketDataFacade(transport=transport, enforce_auth=True)
+        _assert_listing_refused(lambda r=read, f=facade: r(f), expected)

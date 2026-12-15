@@ -21,6 +21,8 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
+import h3
+
 # Foundation contracts client
 from packages.oday_data_contracts_client import (
     ContractClientError as FoundationClientError,
@@ -841,6 +843,10 @@ def select_matching_property_entity(
     return properties[0] if allow_singleton_fallback and len(properties) == 1 else None
 
 
+# Observation metadata key naming why a document read cannot offer the listing as
+# evidence. The document stays readable as history; intake refuses the listing.
+LISTING_EVIDENCE_CONFLICTS_KEY = "evidence_conflicts"
+
 WITHDRAWN_LISTING_STATUSES: frozenset[ListingStatus] = frozenset(
     {
         ListingStatus.REMOVED,
@@ -1386,6 +1392,33 @@ def _validate_component_manifest_refs(
             else:
                 for key in keys:
                     digest_index[key] = digest
+
+
+def _validate_h3_cells(
+    indexes: Sequence[Any],
+    *,
+    key: str,
+    violations: list[str],
+    resolution: Any = None,
+) -> None:
+    """Check H3 indexes are real cells at the declared resolution.
+
+    The resolution is encoded in the index itself, so agreement between two
+    declared resolutions says nothing about the area the evidence covers.
+    """
+    found: set[str] = set()
+    for index in indexes:
+        if not isinstance(index, str) or _H3_INDEX_RE.match(index) is None:
+            found.add(f"{key}:pattern")
+        elif not h3.is_valid_cell(index):
+            found.add(f"{key}:invalid_cell")
+        elif (
+            isinstance(resolution, int)
+            and not isinstance(resolution, bool)
+            and h3.get_resolution(index) != resolution
+        ):
+            found.add(f"{key}:resolution_mismatch")
+    violations.extend(sorted(found))
 
 
 def _validate_raw_string_list(
@@ -2209,45 +2242,30 @@ class InMemoryDataPlatformTransport:
         *,
         document_id: str | None,
         query_params: Mapping[str, Any],
+        include_records: bool,
     ) -> list[Mapping[str, Any]]:
-        matched_docs: list[Mapping[str, Any]] = []
-        if contract_id not in self._documents:
-            return matched_docs
-        for doc_key, doc in self._documents[contract_id].items():
-            if (
-                document_id
-                and doc_key != document_id
-                and doc.get("document_id") != document_id
-                and doc.get("profile_id") != document_id
-                and doc.get("plan_id") != document_id
-                and doc.get("surface_id") != document_id
-            ):
-                continue
-            if self._document_matches_params(contract_id, doc, query_params):
-                matched_docs.append(doc)
-        return matched_docs
-
-    def _matching_records(
-        self,
-        contract_id: str,
-        *,
-        document_id: str | None,
-        query_params: Mapping[str, Any],
-    ) -> list[Mapping[str, Any]]:
-        matched_recs: list[Mapping[str, Any]] = []
-        if contract_id not in self._records:
-            return matched_recs
-        for rec in self._records[contract_id]:
-            if document_id and (
-                rec.get("document_id") != document_id
-                and rec.get("profile_id") != document_id
-                and rec.get("plan_id") != document_id
-                and rec.get("surface_id") != document_id
-            ):
-                continue
-            if self._record_matches_params(contract_id, rec, query_params):
-                matched_recs.append(rec)
-        return matched_recs
+        """Every distinct published payload matching the query, wherever it is stored."""
+        candidates = list(self._documents.get(contract_id, {}).items())
+        if include_records:
+            candidates.extend((None, rec) for rec in self._records.get(contract_id, []))
+        return self._dedupe_mappings(
+            [
+                doc
+                for doc_key, doc in candidates
+                if (
+                    not document_id
+                    or document_id
+                    in (
+                        doc_key,
+                        doc.get("document_id"),
+                        doc.get("profile_id"),
+                        doc.get("plan_id"),
+                        doc.get("surface_id"),
+                    )
+                )
+                and self._document_matches_params(contract_id, doc, query_params)
+            ]
+        )
 
     def fetch_document(
         self,
@@ -2258,91 +2276,50 @@ class InMemoryDataPlatformTransport:
     ) -> Mapping[str, Any] | None:
         query_params = dict(params) if params else {}
 
-        # Single-plan lookups must inspect both stored documents and stored records
-        # together so order or storage-bucket differences never mask a conflict.
-        if contract_id == "emgi.data-acquisition-plan.v1" and (
-            document_id is not None or "plan_id" in query_params
-        ):
-            matched_docs = self._matching_documents(
-                contract_id, document_id=document_id, query_params=query_params
-            )
-            matched_recs = self._matching_records(
-                contract_id, document_id=document_id, query_params=query_params
-            )
-            distinct = self._dedupe_mappings([*matched_docs, *matched_recs])
-            if len(distinct) == 1:
-                return distinct[0]
-            if len(distinct) > 1:
-                raise DataPlatformValidationError(
-                    f"{contract_id} query matched multiple distinct plans",
-                    details={
-                        "contract_id": contract_id,
-                        "document_id": document_id,
-                        "integrity_violations": self._ambiguous_document_violations(
-                            contract_id, query_params
-                        ),
-                    },
-                )
-            return None
-
-        # 1. Search all stored documents matching document_id (if supplied) and
-        #    query_params. Returning the first match silently makes readbacks
-        #    order-dependent across documents, so multiple distinct matches
-        #    must fail closed as ambiguous.
-        if contract_id in self._documents:
-            matched_docs = self._matching_documents(
-                contract_id, document_id=document_id, query_params=query_params
-            )
-            distinct_docs = self._dedupe_mappings(matched_docs)
-            if len(distinct_docs) == 1:
-                return distinct_docs[0]
-            if len(distinct_docs) > 1:
-                raise DataPlatformValidationError(
-                    f"{contract_id} query matched multiple distinct documents",
-                    details={
-                        "contract_id": contract_id,
-                        "document_id": document_id,
-                        "integrity_violations": self._ambiguous_document_violations(
-                            contract_id, query_params
-                        ),
-                    },
-                )
-
-        # DataGap records and DataGapDocument have distinct pinned schemas.
-        # Leave records to query_records so the repository validates the whole
-        # batch, rather than decoding its first record as a document. Stored
-        # documents (including malformed or explicitly empty ones) still win.
-        if contract_id == "emgi.data-gap.v1":
-            return None
-
-        # For multi-plan listing queries without a plan_id filter, defer record
-        # enumeration to query_records so repositories see all records.
-        if (
+        # Stored documents and stored records are searched together: which
+        # bucket or order a payload was published in must never decide the
+        # answer or mask a conflict. Two exceptions leave records to
+        # query_records so repositories validate the whole batch: DataGap
+        # records have their own pinned schema, and a plan listing without a
+        # plan_id asks for every plan.
+        include_records = contract_id != "emgi.data-gap.v1" and not (
             contract_id == "emgi.data-acquisition-plan.v1"
             and document_id is None
             and "plan_id" not in query_params
-        ):
-            return None
-
-        # 2. Fallback to records for document-shaped contracts (e.g. DataAcquisitionPlan).
-        if contract_id in self._records:
-            matched_recs = self._matching_records(
-                contract_id, document_id=document_id, query_params=query_params
-            )
-            distinct_recs = self._dedupe_mappings(matched_recs)
-            if len(distinct_recs) == 1:
-                return distinct_recs[0]
-            if len(distinct_recs) > 1:
-                raise DataPlatformValidationError(
-                    f"{contract_id} query matched multiple distinct records",
-                    details={
-                        "contract_id": contract_id,
-                        "document_id": document_id,
-                        "integrity_violations": ["records:ambiguous_target"],
+        )
+        distinct = self._matching_documents(
+            contract_id,
+            document_id=document_id,
+            query_params=query_params,
+            include_records=include_records,
+        )
+        if contract_id == "emgi.coverage-surface.v1" and len(distinct) == 1:
+            # Cell predicates choose which cells to report; they must not
+            # silently choose between conflicting versions of one surface.
+            surface_id = distinct[0].get("surface_id")
+            if surface_id:
+                distinct = self._matching_documents(
+                    contract_id,
+                    document_id=surface_id,
+                    query_params={
+                        key: value
+                        for key, value in query_params.items()
+                        if key not in COVERAGE_CELL_PARAMS
                     },
+                    include_records=include_records,
                 )
-
-        return None
+        if len(distinct) > 1:
+            raise DataPlatformValidationError(
+                f"{contract_id} query matched multiple distinct documents",
+                details={
+                    "contract_id": contract_id,
+                    "document_id": document_id,
+                    "integrity_violations": self._ambiguous_document_violations(
+                        contract_id, query_params
+                    ),
+                },
+            )
+        return distinct[0] if distinct else None
 
     def query_records(
         self,
@@ -3021,11 +2998,19 @@ class DataPlatformClient:
                         violations=violations,
                         required_fields=("latitude", "longitude", "h3_resolution"),
                     )
-                    if (
-                        not isinstance(item.identity.primary_h3_index, str)
-                        or _H3_INDEX_RE.match(item.identity.primary_h3_index) is None
-                    ):
-                        violations.append("identity.primary_h3_index:pattern")
+                    _validate_h3_cells(
+                        [item.identity.primary_h3_index],
+                        key="identity.primary_h3_index",
+                        violations=violations,
+                        resolution=item.identity.h3_resolution,
+                    )
+                    if item.catchment is not None:
+                        _validate_h3_cells(
+                            item.catchment.h3_cells,
+                            key="catchment.h3_cells",
+                            violations=violations,
+                            resolution=item.catchment.h3_resolution,
+                        )
                 elif isinstance(item, MarketCellProfile):
                     _validate_required_string(
                         item, "cell_id", max_len=200, prefix="cell.", violations=violations
@@ -3037,11 +3022,12 @@ class DataPlatformClient:
                         violations=violations,
                         required_fields=("h3_resolution",),
                     )
-                    if (
-                        not isinstance(item.h3_index, str)
-                        or _H3_INDEX_RE.match(item.h3_index) is None
-                    ):
-                        violations.append("cell.h3_index:pattern")
+                    _validate_h3_cells(
+                        [item.h3_index],
+                        key="cell.h3_index",
+                        violations=violations,
+                        resolution=item.h3_resolution,
+                    )
                     if isinstance(doc, MarketCellProfileDocument) and (
                         item.h3_resolution != doc.h3_resolution
                     ):
@@ -3064,11 +3050,15 @@ class DataPlatformClient:
                         violations=violations,
                         required_fields=("latitude", "longitude"),
                     )
-                    if (
-                        not isinstance(item.origin.origin_h3, str)
-                        or _H3_INDEX_RE.match(item.origin.origin_h3) is None
-                    ):
-                        violations.append("origin.origin_h3:pattern")
+                    _validate_h3_cells(
+                        [item.origin.origin_h3], key="origin.origin_h3", violations=violations
+                    )
+                    _validate_h3_cells(
+                        item.boundary.h3_cells,
+                        key="boundary.h3_cells",
+                        violations=violations,
+                        resolution=item.boundary.h3_resolution,
+                    )
                     _validate_numeric_bounds(
                         item.boundary,
                         _CATCHMENT_BOUNDS,
@@ -3134,6 +3124,12 @@ class DataPlatformClient:
                     )
                     if zone.h3_resolution != doc.h3_resolution:
                         violations.append("zone.h3_resolution:document_mismatch")
+                    _validate_h3_cells(
+                        zone.h3_cells,
+                        key="zone.h3_cells",
+                        violations=violations,
+                        resolution=zone.h3_resolution,
+                    )
                     zone_grain = getattr(zone.period_grain, "value", zone.period_grain)
                     if zone_grain != doc_grain:
                         violations.append("zone.period_grain:document_mismatch")
@@ -3880,11 +3876,28 @@ class DataPlatformClient:
             ):
                 newest_exceeds_sla = True
                 surface_exceeds_sla = True
+            # The envelope cutoff bounds every observation, so once it is past
+            # the SLA no cell can be fresh even if no finer timestamp was published.
+            if (
+                surface_knowledge_dt is not None
+                and evaluated_dt is not None
+                and _elapsed_seconds(surface_knowledge_dt, evaluated_dt) > sla_seconds
+            ):
+                newest_exceeds_sla = True
+                surface_exceeds_sla = True
         if surface_exceeds_sla:
             if freshness_state == "fresh":
                 violations.append("freshness.state:exceeds_sla")
             if surface_readiness == "ready":
                 violations.append("readiness:exceeds_sla")
+
+        if surface.h3_resolution is not None or surface.spatial_grain == "h3_cell":
+            _validate_h3_cells(
+                [cell.h3_index for cell in surface.cells if cell.h3_index is not None],
+                key="cells.h3_index",
+                violations=violations,
+                resolution=surface.h3_resolution,
+            )
 
         actual_stale_cells = 0
         for cell in surface.cells:
@@ -4764,6 +4777,18 @@ class DataPlatformClient:
                     ),
                 )
             observation = selected
+            if target_listing is not None and target_listing != observation.listing_obs_id:
+                # A source listing ID may be shared by several observations, so it
+                # only identifies one if no other document publishes another.
+                named = self._related_property_observation_documents(
+                    seed, listing_id=target_listing, tenant_id=scope, document_check=check
+                )
+                select_matching_listing_observation(
+                    [obs for doc in named for obs in doc.listing_observations],
+                    listing_id=listing_id,
+                    source_listing_id=source_listing_id,
+                    property_id=property_id,
+                )
 
         target_property = observation.property_id
         related = self._related_property_observation_documents(
@@ -4799,19 +4824,17 @@ class DataPlatformClient:
             if matched and doc is not anchor:
                 evidence_docs.append(doc)
 
-        if not any(prop.property_id == target_property for prop in anchor.properties):
-            try:
-                property_doc = self.get_property_observation_document(
-                    property_id=target_property, tenant_id=scope
-                )
-            except DataPlatformDocumentNotFoundError:
-                pass
-            else:
-                check(property_doc)
-                if property_doc not in evidence_docs:
-                    evidence_docs.append(property_doc)
+        # A property conflict counts wherever it is published, including in
+        # documents that say nothing about this listing.
+        property_docs = [
+            doc
+            for doc in self._related_property_observation_documents(
+                anchor, property_id=target_property, tenant_id=scope, document_check=check
+            )
+            if any(prop.property_id == target_property for prop in doc.properties)
+        ]
         entities: list[PropertyEntity] = []
-        for doc in evidence_docs:
+        for doc in property_docs:
             entity = select_matching_property_entity(doc.properties, property_id=target_property)
             if entity is not None and entity not in entities:
                 entities.append(entity)
@@ -4819,6 +4842,14 @@ class DataPlatformClient:
             raise _property_observation_error(
                 "PropertyEntity target match is ambiguous", ["properties:ambiguous_target"]
             )
+        if property_docs and anchor not in property_docs:
+            if len(property_docs) > 1:
+                raise _property_observation_error(
+                    "PropertyEntity is published by several documents",
+                    ["properties:ambiguous_target", "document:ambiguous_target"],
+                )
+            if property_docs[0] not in evidence_docs:
+                evidence_docs.append(property_docs[0])
 
         # Documents other than the anchor were only validated against their own
         # timestamps; they must not bring later knowledge into this observation.
@@ -4980,6 +5011,7 @@ __all__ = [
     "DataPlatformTransport",
     "DataPlatformValidationError",
     "InMemoryDataPlatformTransport",
+    "LISTING_EVIDENCE_CONFLICTS_KEY",
     "PropertyListingEvidence",
     "WITHDRAWN_LISTING_STATUSES",
     "check_raw_tenant_integrity",

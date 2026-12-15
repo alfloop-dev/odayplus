@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, NoReturn
 
 from modules.external_data.infrastructure.data_platform_client import (
+    LISTING_EVIDENCE_CONFLICTS_KEY,
     WITHDRAWN_LISTING_STATUSES,
     DataPlatformClient,
     DataPlatformClientError,
@@ -1363,7 +1365,7 @@ class MarketDataFacade:
                 )
         return evidence
 
-    def _reject_unseen_withdrawal(
+    def _settle_document_listings(
         self,
         doc: PropertyObservationDocument,
         *,
@@ -1371,36 +1373,53 @@ class MarketDataFacade:
         property_id: str | None,
         tenant_id: str | None,
         document_check: Callable[[PropertyObservationDocument], None],
-    ) -> None:
-        """Refuse a document whose matched listing is contradicted by a related document.
+    ) -> PropertyObservationDocument:
+        """Give each listing in the document its status across related documents.
 
-        A whole document is returned verbatim, so a withdrawal published in
-        another document would otherwise be invisible to its reader.
+        A listing the caller asked for by identity is refused when a related
+        document withdraws or contradicts it. Any other listing (including all of
+        them when reading by ``document_id``) stays readable as history, carrying
+        the withdrawn status or a conflict marker that intake refuses.
         """
+        settled: list[PropertyListingObservation] = []
         for obs in doc.listing_observations:
-            if property_id is not None and obs.property_id != property_id:
-                continue
-            if listing_id is not None and listing_id not in (
-                obs.listing_obs_id,
-                obs.source_listing_id,
-            ):
-                continue
-            own_status = resolve_effective_listing_status(
-                obs,
-                select_matching_status_history(
-                    doc.status_histories, listing_obs=obs, target_prop_id=obs.property_id
-                ),
+            requested = (
+                (property_id is not None or listing_id is not None)
+                and (property_id is None or obs.property_id == property_id)
+                and (listing_id is None or listing_id in (obs.listing_obs_id, obs.source_listing_id))
             )
-            resolved = self._client.resolve_property_listing_evidence(
-                listing_id=obs.listing_obs_id,
-                source_listing_id=obs.source_listing_id,
-                property_id=obs.property_id,
-                tenant_id=tenant_id,
-                document_check=document_check,
-            ).listing_observation
+            try:
+                own_status = resolve_effective_listing_status(
+                    obs,
+                    select_matching_status_history(
+                        doc.status_histories, listing_obs=obs, target_prop_id=obs.property_id
+                    ),
+                )
+                resolved = self._client.resolve_property_listing_evidence(
+                    listing_id=obs.listing_obs_id,
+                    source_listing_id=obs.source_listing_id,
+                    property_id=obs.property_id,
+                    tenant_id=tenant_id,
+                    document_check=document_check,
+                ).listing_observation
+            except DataPlatformTenantConflictError:
+                raise
+            except DataPlatformValidationError as err:
+                if requested:
+                    raise
+                conflicts = list(
+                    err.details.get("integrity_violations") or ["document:related_document_invalid"]
+                )
+                settled.append(
+                    replace(
+                        obs, metadata={**obs.metadata, LISTING_EVIDENCE_CONFLICTS_KEY: conflicts}
+                    )
+                )
+                continue
+            assert resolved is not None
             if (
-                own_status not in WITHDRAWN_LISTING_STATUSES
-                and resolved is not None
+                requested
+                and own_status not in WITHDRAWN_LISTING_STATUSES
                 and resolved.listing_status in WITHDRAWN_LISTING_STATUSES
             ):
                 raise DataPlatformValidationError(
@@ -1411,6 +1430,8 @@ class MarketDataFacade:
                         "integrity_violations": ["listing_status:withdrawn_in_related_document"],
                     },
                 )
+            settled.append(resolved)
+        return replace(doc, listing_observations=settled)
 
     def get_property_observation_document(
         self,
@@ -1422,7 +1443,11 @@ class MarketDataFacade:
         principal: Principal | None = None,
         waiver: TenantAccessWaiver | str | None = None,
     ) -> PropertyObservationDocument:
-        """Authorized read of a complete PropertyObservationDocument."""
+        """Authorized read of a complete PropertyObservationDocument.
+
+        Listing observations carry their status across related documents, so a
+        withdrawn listing is never handed out as active.
+        """
         effective_tenant_id = self._authorize_read(
             "property_observation_document",
             document_id or property_id or listing_id,
@@ -1446,21 +1471,20 @@ class MarketDataFacade:
                 principal=principal,
                 waiver=waiver,
             )
-            if property_id is not None or listing_id is not None:
-                self._reject_unseen_withdrawal(
-                    doc,
-                    listing_id=listing_id,
-                    property_id=property_id,
-                    tenant_id=effective_tenant_id,
-                    document_check=lambda related: self._check_envelope_tenant(
-                        "property_observation_document",
-                        document_id or property_id or listing_id,
-                        related,
-                        requested_tenant_id=tenant_id,
-                        principal=principal,
-                        waiver=waiver,
-                    ),
-                )
+            doc = self._settle_document_listings(
+                doc,
+                listing_id=listing_id,
+                property_id=property_id,
+                tenant_id=effective_tenant_id,
+                document_check=lambda related: self._check_envelope_tenant(
+                    "property_observation_document",
+                    document_id or property_id or listing_id,
+                    related,
+                    requested_tenant_id=tenant_id,
+                    principal=principal,
+                    waiver=waiver,
+                ),
+            )
             if pending_audit is not None:
                 resolved_tenant, decision = pending_audit
                 self._record_audit(

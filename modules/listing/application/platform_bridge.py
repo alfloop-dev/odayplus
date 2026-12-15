@@ -36,6 +36,7 @@ from modules.external_data.application.market_data_facade import (
     MarketDataValidationError,
 )
 from modules.external_data.infrastructure.data_platform_client import (
+    LISTING_EVIDENCE_CONFLICTS_KEY,
     WITHDRAWN_LISTING_STATUSES,
     resolve_effective_listing_status,
 )
@@ -310,6 +311,17 @@ class AssistedListingPlatformBridge:
                 details={
                     "contract_id": "emgi.property-observation.v1",
                     "integrity_violations": violations,
+                },
+            )
+
+        conflicts = (observation.metadata or {}).get(LISTING_EVIDENCE_CONFLICTS_KEY)
+        if conflicts:
+            raise MarketDataValidationError(
+                "Cannot create evidentiary intake payload from a listing with conflicting documents",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "listing_obs_id": observation.listing_obs_id,
+                    "integrity_violations": list(conflicts),
                 },
             )
 

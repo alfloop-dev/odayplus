@@ -267,7 +267,7 @@ def sample_site_context_payload() -> dict[str, Any]:
                     "site_name": "Taipei Daan Candidate #2",
                     "latitude": 25.026,
                     "longitude": 121.543,
-                    "primary_h3_index": "8928308281fffff",
+                    "primary_h3_index": "89283082813ffff",
                     "h3_resolution": 9,
                     "district": "Daan",
                     "county": "Taipei City",
@@ -558,7 +558,7 @@ def sample_data_gap_payload() -> dict[str, Any]:
                 "reason_code": "LOW_SAMPLE_COUNT",
                 "remediation": "field_survey_expansion",
                 "scope_principal_id": "principal-sys",
-                "cell_id": "8928308281fffff",
+                "cell_id": "89283082813ffff",
             }
         ],
     }
@@ -3409,6 +3409,44 @@ def test_round10_acquisition_plan_document_and_record_conflict_consistent(
         assert resp_get.json()["status"] == "proposed"
 
 
+def _ready_coverage_surface(
+    base: dict[str, Any], *, keep_optional_ages: bool = False
+) -> dict[str, Any]:
+    surf = json.loads(json.dumps(base))
+    surf.pop("coverage_percentage", None)
+    surf.pop("overall_state", None)
+    surf["store_timezone"] = "Asia/Taipei"
+    surf["spatial_grain"] = "h3_cell"
+    surf["temporal_grain"] = "month"
+    surf["readiness"] = "ready"
+    surf["readiness_reasons"] = [
+        {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
+    ]
+    surf["knowledge_as_of"] = "2026-08-14T00:00:00Z"
+    surf["freshness"].update(
+        {
+            "evaluated_at": "2026-08-14T00:00:00Z",
+            "sla_seconds": 4000,
+            "stale_cell_count": 0,
+            "unknown_cell_count": 0,
+            "newest_knowledge_as_of": "2026-08-13T23:00:00Z",
+        }
+    )
+    surf["cells"][0]["expected_count"] = 150
+    if not keep_optional_ages:
+        surf["freshness"].pop("max_age_seconds", None)
+        surf["cells"][0].pop("knowledge_as_of", None)
+        surf["cells"][0].pop("age_seconds", None)
+    else:
+        surf["freshness"]["max_age_seconds"] = 3600
+        surf["cells"][0]["knowledge_as_of"] = "2026-08-13T23:00:00Z"
+        surf["cells"][0]["age_seconds"] = 3600
+    surf["state_breakdown"].update({"complete": 1, "partial": 0})
+    surf["search_completeness"].update({"complete": 1, "partial": 0})
+    surf["blockers"] = []
+    return surf
+
+
 def test_round11_coverage_newest_knowledge_as_of_exceeds_sla_and_undeclared_coverage_tenant(
     sample_coverage_surface_payload: dict[str, Any],
 ) -> None:
@@ -3423,39 +3461,9 @@ def test_round11_coverage_newest_knowledge_as_of_exceeds_sla_and_undeclared_cove
     cov_validator = Draft202012Validator(cov_schema)
 
     def _ready_surface(*, keep_optional_ages: bool = False) -> dict[str, Any]:
-        surf = json.loads(json.dumps(sample_coverage_surface_payload))
-        surf.pop("coverage_percentage", None)
-        surf.pop("overall_state", None)
-        surf["store_timezone"] = "Asia/Taipei"
-        surf["spatial_grain"] = "h3_cell"
-        surf["temporal_grain"] = "month"
-        surf["readiness"] = "ready"
-        surf["readiness_reasons"] = [
-            {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
-        ]
-        surf["knowledge_as_of"] = "2026-08-14T00:00:00Z"
-        surf["freshness"].update(
-            {
-                "evaluated_at": "2026-08-14T00:00:00Z",
-                "sla_seconds": 4000,
-                "stale_cell_count": 0,
-                "unknown_cell_count": 0,
-                "newest_knowledge_as_of": "2026-08-13T23:00:00Z",
-            }
+        return _ready_coverage_surface(
+            sample_coverage_surface_payload, keep_optional_ages=keep_optional_ages
         )
-        surf["cells"][0]["expected_count"] = 150
-        if not keep_optional_ages:
-            surf["freshness"].pop("max_age_seconds", None)
-            surf["cells"][0].pop("knowledge_as_of", None)
-            surf["cells"][0].pop("age_seconds", None)
-        else:
-            surf["freshness"]["max_age_seconds"] = 3600
-            surf["cells"][0]["knowledge_as_of"] = "2026-08-13T23:00:00Z"
-            surf["cells"][0]["age_seconds"] = 3600
-        surf["state_breakdown"].update({"complete": 1, "partial": 0})
-        surf["search_completeness"].update({"complete": 1, "partial": 0})
-        surf["blockers"] = []
-        return surf
 
     def _get_cov(payload: dict[str, Any]) -> Any:
         t = InMemoryDataPlatformTransport()
@@ -3555,3 +3563,129 @@ def test_round11_coverage_newest_knowledge_as_of_exceeds_sla_and_undeclared_cove
     conflict_resp = _get_cov(conflicting_cov_tenant)
     assert conflict_resp.status_code == 403, conflict_resp.text
     assert conflict_resp.json()["detail"]["code"] == "cross_tenant_access_denied"
+
+
+def _get_coverage(
+    *, documents: tuple[dict[str, Any], ...] = (), records: tuple[dict[str, Any], ...] = (), **query: str
+) -> Any:
+    transport = InMemoryDataPlatformTransport()
+    for idx, payload in enumerate(documents):
+        transport.store_document("emgi.coverage-surface.v1", f"cov-doc-{idx}", payload)
+    for payload in records:
+        transport.store_record("emgi.coverage-surface.v1", payload)
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(facade=MarketDataFacade(transport=transport)),
+        prefix="/api/v1",
+    )
+    with TestClient(app) as client:
+        return client.get(
+            "/api/v1/market-intelligence/coverage", params=query, headers=HEADERS_EXPANSION_ALPHA
+        )
+
+
+def _assert_coverage_schema_valid(*payloads: dict[str, Any]) -> None:
+    from packages.oday_data_product_contracts_client import load_release
+
+    release = load_release()
+    validator = Draft202012Validator(
+        release.schema_for(release.pin.contract("emgi.coverage-surface.v1"))
+    )
+    for payload in payloads:
+        assert list(validator.iter_errors(payload)) == []
+
+
+def _stale_coverage_surface(base: dict[str, Any]) -> dict[str, Any]:
+    surf = _ready_coverage_surface(base)
+    surf["readiness"] = surf["cells"][0]["readiness"] = "usable_with_gaps"
+    surf["freshness"].update({"state": "stale", "stale_cell_count": 1})
+    surf["freshness"].pop("newest_knowledge_as_of")
+    surf["knowledge_as_of"] = "2026-08-13T22:00:00Z"
+    surf["cells"][0]["freshness_state"] = "stale"
+    return surf
+
+
+def test_round13_coverage_envelope_cutoff_bounds_freshness(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """The surface's own knowledge cutoff alone must be enough to expire it."""
+    fresh = _ready_coverage_surface(sample_coverage_surface_payload)
+    fresh["freshness"].pop("newest_knowledge_as_of")
+    fresh["knowledge_as_of"] = "2026-08-13T23:00:00Z"
+    expired = json.loads(json.dumps(fresh))
+    expired["knowledge_as_of"] = "2026-08-13T22:00:00Z"
+    stale = _stale_coverage_surface(sample_coverage_surface_payload)
+    _assert_coverage_schema_valid(fresh, expired, stale)
+
+    ok = _get_coverage(documents=(fresh,), surface_id="cov-surface-001")
+    assert (ok.status_code, ok.json()["readiness"]) == (200, "ready")
+
+    rejected = _get_coverage(documents=(expired,), surface_id="cov-surface-001")
+    assert rejected.status_code == 422, rejected.text
+    violations = rejected.json()["detail"]["details"]["integrity_violations"]
+    assert "readiness:exceeds_sla" in violations
+    assert "cells.freshness_state:exceeds_sla" in violations
+    assert "freshness.stale_cell_count:understates_stale_cells" in violations
+
+    # The same expired evidence stays displayable when it is honestly labelled.
+    shown = _get_coverage(documents=(stale,), surface_id="cov-surface-001")
+    assert (shown.status_code, shown.json()["freshness"]["state"]) == (200, "stale")
+
+
+def test_round13_coverage_conflict_is_independent_of_storage_and_cell_filters(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """Neither the storage bucket nor a cell filter may pick a side of a conflict."""
+    ready = _ready_coverage_surface(sample_coverage_surface_payload)
+    stale = _stale_coverage_surface(sample_coverage_surface_payload)
+    _assert_coverage_schema_valid(ready, stale)
+
+    for query in (
+        {"surface_id": "cov-surface-001"},
+        {},
+        {"surface_id": "cov-surface-001", "readiness": "ready"},
+        {"readiness": "ready"},
+    ):
+        for layout in (
+            {"documents": (ready, stale)},
+            {"records": (ready, stale)},
+            {"documents": (ready,), "records": (stale,)},
+            {"documents": (stale,), "records": (ready,)},
+        ):
+            resp = _get_coverage(**layout, **query)
+            assert resp.status_code == 422, (query, resp.text)
+            assert (
+                "document:ambiguous_target"
+                in resp.json()["detail"]["details"]["integrity_violations"]
+            )
+        # One surface, or the same payload published twice, is not a conflict.
+        for layout in (
+            {"documents": (ready,)},
+            {"records": (ready,)},
+            {"documents": (ready,), "records": (json.loads(json.dumps(ready)),)},
+        ):
+            resp = _get_coverage(**layout, **query)
+            assert (resp.status_code, resp.json()["readiness"]) == (200, "ready")
+
+    # A cell filter still selects between genuinely different surfaces.
+    other = json.loads(json.dumps(stale))
+    other["surface_id"] = "cov-surface-002"
+    resp = _get_coverage(documents=(ready,), records=(other,), readiness="ready")
+    assert (resp.status_code, resp.json()["surface_id"]) == (200, "cov-surface-001")
+
+
+def test_round13_coverage_cells_match_the_declared_h3_resolution(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    for resolution, status in ((9, 200), (8, 422)):
+        surf = _ready_coverage_surface(sample_coverage_surface_payload)
+        surf["h3_resolution"] = resolution
+        surf["cells"][0]["h3_index"] = "8928308280fffff"
+        _assert_coverage_schema_valid(surf)
+        resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001")
+        assert resp.status_code == status, resp.text
+        if status == 422:
+            assert (
+                "cells.h3_index:resolution_mismatch"
+                in resp.json()["detail"]["details"]["integrity_violations"]
+            )
