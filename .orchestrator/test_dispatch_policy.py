@@ -6537,6 +6537,7 @@ class _NativeFleet:
         # Whether the launch's own agent gate runs unreplaced: pauses, pools,
         # provider readiness and slot occupancy as the fleet records them.
         self.native_agent_gate = False
+        self.dispatch_agents: list[str] | None = None
         self.save_board()
 
     @staticmethod
@@ -6707,9 +6708,10 @@ class _NativeFleet:
     def dispatch(self) -> None:
         """Queue and launch for the candidate's own agent, as one tick does."""
         agent = self.candidate["reviewer" if self.candidate["status"] == "review" else "owner"]
+        agents = self.dispatch_agents or [agent.lower()]
         with self._native():
-            supervisor.dispatch_ready_tasks(self.config, self.state, agent_ids_override=[agent.lower()])
-            supervisor.process_queue(self.config, self.state, {}, agent_ids_override=[agent.lower()])
+            supervisor.dispatch_ready_tasks(self.config, self.state, agent_ids_override=agents)
+            supervisor.process_queue(self.config, self.state, {}, agent_ids_override=agents)
 
     def tick(self) -> None:
         self.poll()
@@ -7295,6 +7297,7 @@ def test_a_queued_retry_its_lease_refuses_holds_no_slot_and_ends_no_worker(tmp_p
     wake that cannot take it, so the healthy card fits without ending anyone.
     """
     fleet = _NativeFleet(tmp_path, _takeover_task(), slot_count=2)
+    fleet.native_agent_gate = True
     _uncommitted_work(fleet)
     fleet.dispatch()
     assert fleet.launched == []
@@ -7373,6 +7376,85 @@ def test_a_tracking_ref_without_its_remote_ends_no_worker(tmp_path: Path) -> Non
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+
+
+@pytest.mark.parametrize("obstruction", ["context_protected", "origin_url_missing", "invalid_branch", "dispatcher_disabled"])
+def test_native_takeover_checks_launch_requirements_before_ending_work(tmp_path: Path, obstruction: str) -> None:
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    fleet.native_agent_gate = True
+    if obstruction == "context_protected":
+        fleet.candidate["protected_paths"] = ["AI_COLLABORATION_GUIDE.md"]
+        repair = lambda: fleet.candidate.pop("protected_paths")
+    elif obstruction == "origin_url_missing":
+        fleet.git(fleet.checkout, "config", "--unset-all", "remote.origin.url")
+        assert "origin" in fleet.git(fleet.checkout, "remote").splitlines()
+        repair = lambda: fleet.git(fleet.checkout, "config", "remote.origin.url", str(fleet.origin))
+    elif obstruction == "invalid_branch":
+        fleet.candidate["branch"] = "task/.hidden"
+        repair = lambda: fleet.candidate.pop("branch")
+    else:
+        fleet.config["ready_dispatcher"]["enabled"] = False
+        repair = lambda: fleet.config["ready_dispatcher"].update(enabled=True)
+    fleet.save_board()
+    worker = fleet.occupy("Codex2")
+    before = fleet.footprint()
+    for _round in range(3):
+        fleet.tick()
+    assert fleet.terminated == []
+    assert worker["status"] == "running"
+    assert fleet.launched == []
+    assert fleet.footprint() == before
+
+    repair()
+    fleet.save_board()
+    for _round in range(3):
+        fleet.tick()
+    assert fleet.terminated == [worker["pid"]]
+    assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+
+
+@pytest.mark.parametrize("helper_enabled,owner_busy", [(True, True), (False, True), (True, False), (False, False)])
+def test_native_unheld_helper_claim_never_yields_twice_or_for_disabled_help(
+    tmp_path: Path, helper_enabled: bool, owner_busy: bool
+) -> None:
+    claim = {
+        "claimed_by": "Claude", "generation": 1,
+        "lease_expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+    }
+    fleet = _NativeFleet(tmp_path, _takeover_task(helper_execution_lease=claim))
+    fleet.native_agent_gate = True
+    fleet.dispatch_agents = ["codex2", "claude"]
+    fleet.config["ready_dispatcher"]["helper_execution_lease"]["enabled"] = helper_enabled
+    helper_worker = fleet.occupy("Claude")
+    owner_worker = fleet.occupy("Codex2") if owner_busy else None
+    for _round in range(3):
+        fleet.tick()
+    assert len(fleet.terminated) == int(owner_busy)
+    assert len(fleet.launched) == 1
+    assert helper_worker["status"] == "running" or helper_enabled
+    if not helper_enabled:
+        assert helper_worker["status"] == "running"
+    if owner_worker is not None:
+        assert sum(w["status"] == "superseded" for w in (helper_worker, owner_worker)) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+
+
+def test_native_disabled_second_slot_is_not_spare_capacity(tmp_path: Path) -> None:
+    fleet = _NativeFleet(tmp_path, _takeover_task(), slot_count=2)
+    fleet.native_agent_gate = True
+    fleet.config["agents"]["codex2_slot_2"]["disabled"] = True
+    worker = fleet.occupy("Codex2")
+    with fleet._native():
+        assert supervisor.select_dispatch_agent_id(fleet.config, fleet.state, "codex2", supervisor.active_worker_statuses(fleet.config), {}) is None
+    for _round in range(3):
+        fleet.tick()
+    assert fleet.terminated == [worker["pid"]]
+    assert len(fleet.launched) == 1
     lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
     assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
 
