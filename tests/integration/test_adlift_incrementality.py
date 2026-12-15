@@ -1210,6 +1210,71 @@ def canonical_adlift_writeback(tmp_path, monkeypatch):
             path=path, workflow=workflow, service=service)
 
 
+@pytest.mark.parametrize("entry", ["writeback", "sweep", "completed_replay"])
+@pytest.mark.parametrize("fault", ["treatment_tenant", "control_tenant", "brand_tenant",
+    "treatment_brand", "control_brand", "inactive_store", "missing_ownership", "forged_ownership"])
+def test_canonical_adlift_consumers_recheck_panel_store_and_brand_ownership(
+    canonical_adlift_writeback, entry, fault,
+):
+    """Real SQL ownership changes must not add native outcomes, labels or audit.
+
+    The same-tenant brand-transfer cases need the frozen analysis ownership,
+    not just another tenant equality test. Both matched controls and treatment
+    stores are part of this source boundary, including on completed replays.
+    """
+    from dataclasses import replace
+
+    from modules.intervention.domain.lifecycle import InterventionError
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from shared.domain.models import Brand, Tenant
+    from tests.integration.test_adlift_campaign_budget_authority import CONTROLS
+
+    f = canonical_adlift_writeback
+    bundle = f.c.bundle
+    original_store = bundle.intervention_repository.get(f.native).store_id
+    if entry == "completed_replay":
+        completed = f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
+            actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+        assert completed.outcome_qualified
+    repo = bundle.adlift_campaign_repository.for_tenant(f.tenant)
+    ready, version = repo.readiness(f.campaign["campaign_id"], f.campaign["revision"])
+    if fault in {"missing_ownership", "forged_ownership"}:
+        owners = () if fault == "missing_ownership" else tuple(
+            (store_id, tenant_id, "forged-brand") for store_id, tenant_id, _ in ready.store_ownership)
+        repo.save_readiness(replace(ready, store_ownership=owners), expected=version)
+    else:
+        foreign = "5c98871d-723c-4ade-94e3-e91b1c06459c"
+        bundle.tenant_repository.save_tenant(Tenant(tenant_id=foreign, tenant_name="Synthetic foreign tenant"))
+        store_id = CONTROLS[0] if fault.startswith("control_") else original_store
+        store = bundle.store_repository.get_store(store_id)
+        if fault.endswith("_tenant") and fault != "brand_tenant":
+            bundle.store_repository.save_store(replace(store, tenant_id=foreign))
+        elif fault == "brand_tenant":
+            brand = bundle.brand_repository.get_brand(store.brand_id)
+            bundle.brand_repository.save_brand(replace(brand, tenant_id=foreign))
+        elif fault.endswith("_brand"):
+            bundle.brand_repository.save_brand(Brand(brand_id="synthetic-reassigned-brand",
+                tenant_id=f.tenant, brand_code="reassigned", brand_name="Synthetic reassigned brand"))
+            bundle.store_repository.save_store(replace(store, brand_id="synthetic-reassigned-brand"))
+        else:
+            bundle.store_repository.save_store(replace(store, is_current=False))
+
+    tables = ("durable_documents", "interventions", "durable_audit_events", "durable_jobs",
+        "durable_sequences", "durable_outbox_events")
+    before = {table: [tuple(row) for row in bundle.engine.query("SELECT * FROM " + table)] for table in tables}
+    if entry == "sweep":
+        result = run_observation_sweep(f.workflow, job_id="ownership-recheck", now=GENERATED_AT,
+            tenant_id=f.tenant, auto_evaluate=True, adlift_repository=bundle.adlift_repository)
+        assert result.collected_ids == result.evaluated_ids == result.qualified_ids == ()
+        assert result.skipped_ids == (f.native,)
+    else:
+        with pytest.raises(InterventionError, match="CAMPAIGN_"):
+            f.service.writeback_to_intervention(f.native, campaign_id=f.campaign["campaign_id"],
+                actor="outcome-worker", tenant_id=f.tenant, now=GENERATED_AT)
+    assert {table: [tuple(row) for row in bundle.engine.query("SELECT * FROM " + table)] for table in tables} == before
+    assert bundle.audit_log.verify_chain().ok
+
+
 @pytest.mark.parametrize("entry", ["writeback", "sweep"])
 @pytest.mark.parametrize("failure", ["collection_audit", "label", "evaluation_audit", "delivery_job"])
 def test_canonical_adlift_result_failure_rolls_back_every_effect_and_retries(

@@ -236,6 +236,33 @@ def business(c):
             for table in ("durable_documents", "durable_jobs", "durable_outbox_events")}
 
 
+@pytest.mark.parametrize("store_id", (STORE, CONTROLS[0]))
+def test_bound_analysis_and_report_reads_reject_same_tenant_brand_transfer(tmp_path, monkeypatch, store_id):
+    from dataclasses import replace
+
+    with case(tmp_path / "ownership-read.sqlite3", monkeypatch) as c:
+        campaign = create(c)
+        analysis = analyze(c, campaign)
+        assert analysis.status_code == 202, analysis.text
+        job_id = analysis.json()["job_id"]
+        ready, _ = c.bundle.adlift_campaign_repository.for_tenant(TENANT).readiness(
+            campaign["campaign_id"], campaign["revision"])
+        assert ready.store_ownership == tuple(sorted((store, TENANT, "synthetic-brand")
+            for store in (STORE, CONTROLS[0])))
+        c.bundle.brand_repository.save_brand(Brand(brand_id="synthetic-reassigned-brand",
+            tenant_id=TENANT, brand_code="reassigned", brand_name="Synthetic reassigned brand"))
+        store = c.bundle.store_repository.get_store(store_id)
+        c.bundle.store_repository.save_store(replace(store, brand_id="synthetic-reassigned-brand"))
+        before = business(c)
+        assert analyze(c, campaign).status_code == 409
+        receipt = c.client.get("/adlift/incrementality-jobs/" + job_id, headers=_headers("marketer"))
+        assert receipt.status_code == 409, receipt.text
+        report = c.client.get("/adlift/reports/" + campaign["campaign_id"], headers=_headers("marketer"))
+        assert report.status_code == 409, report.text
+        assert business(c) == before
+        assert c.bundle.audit_log.verify_chain().ok
+
+
 def test_initial_allocation_requires_original_native_approval_not_authorized_zero(tmp_path, monkeypatch):
     with case(tmp_path / "initial.sqlite3", monkeypatch) as c:
         campaign = create(c)

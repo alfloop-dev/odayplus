@@ -359,6 +359,8 @@ else:
                     campaign_id=campaign_id, evidence_level=evidence_level)
             except CampaignForbidden as exc:
                 raise HTTPException(403, detail="CAMPAIGN_REPORT_SCOPE_DENIED") from exc
+            except CampaignConflict as exc:
+                raise HTTPException(409, detail="CAMPAIGN_REPORT_CONTEXT_CHANGED") from exc
             except CampaignUnavailable as exc:
                 raise HTTPException(503, detail="CAMPAIGN_REPORT_OWNER_UNAVAILABLE") from exc
 

@@ -374,7 +374,8 @@ class AdLiftCampaignBudgetAuthority:
     def _readiness_digest(ready: CampaignReadiness) -> str:
         return content_digest({"report_id": ready.report.report_id,
             "report_version": ready.report.report_version, "report_sha256": ready.report_sha256,
-            "configuration_sha256": ready.configuration_sha256})
+            "configuration_sha256": ready.configuration_sha256,
+            "store_ownership": ready.store_ownership})
 
     def _verified_readiness(self, tenant: str, campaign_id: str, revision: int):
         """Shared source boundary for approval, report reads and outcome workers.
@@ -404,6 +405,10 @@ class AdLiftCampaignBudgetAuthority:
                 or any(not isinstance(i, str) or not i for i in targets)
                 or not set((*report.treatment_store_ids, *report.control_store_ids)) <= set(targets)):
             raise CampaignUnavailable("CAMPAIGN_CURRENT_REPORT_BINDING_INVALID")
+        owners = self.campaigns._store_owners(tenant, targets, lock=True)
+        actual_ownership = tuple((store.store_id, store.tenant_id, store.brand_id) for store in owners)
+        if not ready.store_ownership or ready.store_ownership != actual_ownership:
+            raise CampaignConflict("CAMPAIGN_ANALYSIS_STORE_OWNERSHIP_CHANGED")
         if not isinstance(self.reports, DurableAdLiftRepository) or self.reports._store.engine is not self._engine():
             raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
         actual = [r for r in self.reports.history(campaign_id)
@@ -418,7 +423,8 @@ class AdLiftCampaignBudgetAuthority:
             and e.metadata.get("configuration_sha256") == ready.configuration_sha256
             and e.metadata.get("declared_data_version") == ready.declared_data_version
             and e.metadata.get("report_id") == report.report_id
-            and e.metadata.get("report_sha256") == ready.report_sha256]
+            and e.metadata.get("report_sha256") == ready.report_sha256
+            and e.metadata.get("store_ownership_sha256") == content_digest(ready.store_ownership)]
         if len(actual) != 1 or len(provenance) != 1:
             raise CampaignUnavailable("CAMPAIGN_ACTUAL_ANALYSIS_PROVENANCE_REQUIRED")
         return configuration, ready
@@ -561,11 +567,14 @@ class AdLiftCampaignBudgetAuthority:
             if len(matching) != 1:
                 raise CampaignUnavailable("CAMPAIGN_ANALYSIS_ACTUAL_REPORT_REQUIRED")
             output = matching[0]
+            owners = self.campaigns._store_owners(principal.tenant_id,
+                tuple(dict.fromkeys((*actual.treatment_store_ids, *actual.candidate_control_store_ids))), lock=True)
             selections.append({"campaign_id": configuration.campaign_id,
                 "configuration_revision": configuration.revision,
                 "configuration_sha256": content_digest(configuration.to_dict()),
                 "declared_data_version": configuration.proposals[-1].declared_data_version,
                 "store_ids": list(dict.fromkeys((*actual.treatment_store_ids, *actual.candidate_control_store_ids))),
+                "store_ownership": [[store.store_id, store.tenant_id, store.brand_id] for store in owners],
                 "report_id": output["report_id"], "report_version": output["report_version"],
                 "report_sha256": content_digest(output)})
         return {"schema": "adlift.canonical-bound-job.v1", "tenant_id": principal.tenant_id,
@@ -595,15 +604,17 @@ class AdLiftCampaignBudgetAuthority:
             raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
         for selected in selections:
             if (not isinstance(selected, dict) or set(selected) != {"campaign_id", "configuration_revision",
-                    "configuration_sha256", "declared_data_version", "store_ids", "report_id", "report_version", "report_sha256"}
+                    "configuration_sha256", "declared_data_version", "store_ids", "store_ownership", "report_id", "report_version", "report_sha256"}
                     or not isinstance(selected["store_ids"], list) or not selected["store_ids"]
                     or any(not isinstance(i, str) or not i for i in selected["store_ids"])):
                 raise CampaignUnavailable("CAMPAIGN_CACHED_ANALYSIS_BINDING_INVALID")
             configuration = self.campaigns._require(tenant, selected["campaign_id"])
             # Current grants apply to the frozen actual treatment and control
             # target set even if a new body omits or replaces the selector.
-            self.campaigns._stores(principal, tuple(selected["store_ids"]), action=action,
+            owners = self.campaigns._stores(principal, tuple(selected["store_ids"]), action=action,
                 correlation_id=correlation_id)
+            if [list(owner) for owner in owners] != selected["store_ownership"]:
+                raise CampaignConflict("CAMPAIGN_ANALYSIS_STORE_OWNERSHIP_CHANGED")
             if (configuration.revision != selected["configuration_revision"]
                     or content_digest(configuration.to_dict()) != selected["configuration_sha256"]
                     or configuration.proposals[-1].declared_data_version != selected["declared_data_version"]):
@@ -708,7 +719,7 @@ class AdLiftCampaignBudgetAuthority:
                         or actual.campaign_period_end != configuration.period_end):
                     raise CampaignConflict("CAMPAIGN_ANALYSIS_TARGET_CHANGED")
                 store_ids = tuple(dict.fromkeys((*actual.treatment_store_ids, *actual.candidate_control_store_ids)))
-                self.campaigns._stores(principal, store_ids, action=Action.CREATE,
+                store_ownership = self.campaigns._stores(principal, store_ids, action=Action.CREATE,
                     correlation_id=correlation_id, lock=True)
                 raw_metrics = item.get("observations", item.get("metrics", ()))
                 if (not isinstance(raw_metrics, (list, tuple)) or not raw_metrics
@@ -752,7 +763,7 @@ class AdLiftCampaignBudgetAuthority:
                 # duplicates/out-of-window rows; never interpolate or pad gaps.
                 if len(seen) != len(store_ids) * expected_days:
                     raise CampaignInvalid("CAMPAIGN_ANALYSIS_PANEL_INCOMPLETE")
-                selected[campaign_id] = (configuration, actual.candidate_control_store_ids)
+                selected[campaign_id] = (configuration, actual.candidate_control_store_ids, store_ownership)
             # The same shipped model/worker computes and stores the real report.
             # Its observed ad_spend remains an input, never the proposed budget.
             result = compute(campaigns)
@@ -772,7 +783,7 @@ class AdLiftCampaignBudgetAuthority:
                     declared_data_version=configuration.proposals[-1].declared_data_version,
                     report=report, report_sha256=content_digest(report.to_dict()),
                     analysis_store_ids=tuple(dict.fromkeys((*report.treatment_store_ids,
-                        *selected[campaign_id][1]))))
+                        *selected[campaign_id][1]))), store_ownership=selected[campaign_id][2])
                 repo = self._repo(tenant)
                 current = repo.readiness(campaign_id, configuration.revision)
                 repo.save_readiness(value, expected=None if current is None else current[1])
@@ -783,6 +794,7 @@ class AdLiftCampaignBudgetAuthority:
                         "configuration_sha256": value.configuration_sha256,
                         "declared_data_version": value.declared_data_version,
                         "report_id": report.report_id, "report_sha256": value.report_sha256,
+                        "store_ownership_sha256": content_digest(value.store_ownership),
                         "actor_evidence": "authenticated_principal.v1"}))
             if len(result.result["reports"]) != len(selected):
                 raise CampaignUnavailable("CAMPAIGN_ANALYSIS_REPORT_SET_INVALID")

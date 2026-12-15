@@ -29,6 +29,9 @@ class CampaignReadiness:
     report: IncrementalityReport
     report_sha256: str
     analysis_store_ids: tuple[str, ...] = ()
+    # Actual canonical store/tenant/brand ownership at analysis time. A later
+    # same-tenant brand transfer is not the same panel, even if IDs still match.
+    store_ownership: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
