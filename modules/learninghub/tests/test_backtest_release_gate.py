@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from threading import Event
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -40,6 +42,7 @@ from shared.infrastructure.persistence import (
     SqliteDocumentStore,
     SqliteEngine,
 )
+from shared.infrastructure.persistence.postgresql import PostgresEngine
 from tests.integration._learninghub_fixtures import (
     DEFAULT_MODEL_NAME,
     dataset_rows,
@@ -2833,6 +2836,93 @@ def test_legacy_reconciliation_rolls_back_as_one_unit(tmp_path, monkeypatch):
         assert repo.reconcile_backtest_receipt_ids()["migrated"] == ["legacy-a", "legacy-b"]
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "sqlite",
+        pytest.param(
+            "postgresql",
+            marks=pytest.mark.skipif(
+                not os.environ.get("INTAKE_TEST_DATABASE_URL"),
+                reason="INTAKE_TEST_DATABASE_URL is not configured",
+            ),
+        ),
+    ],
+)
+def test_concurrent_first_conversion_keeps_one_report(tmp_path, monkeypatch, backend):
+    # Private collection names: a shared test database keeps its own marker.
+    suffix = uuid4().hex
+    names = {
+        attr: f"{getattr(DurableLearningHubRepository, attr)}.{suffix}"
+        for attr in ("_BACKTEST_RECEIPTS", "_BACKTEST_RECEIPTS_BY_ID", "_MIGRATIONS")
+    }
+    for attr, name in names.items():
+        monkeypatch.setattr(DurableLearningHubRepository, attr, name)
+
+    def connect():
+        if backend == "sqlite":
+            return SqliteEngine(str(tmp_path / "concurrent-conversion.db"))
+        return PostgresEngine(
+            os.environ["INTAKE_TEST_DATABASE_URL"],
+            bootstrap=True,
+            validate_schema=False,
+            min_pool_size=1,
+            max_pool_size=2,
+        )
+
+    engine_a = connect()
+    engine_b = connect()
+    try:
+        store_a, store_b = SqliteDocumentStore(engine_a), SqliteDocumentStore(engine_b)
+        for receipt_id, version in (("legacy-a", "1.0.0"), ("legacy-b", "1.1.0")):
+            receipt = _legacy_receipt(receipt_id, version)
+            for key in (f"{receipt.model_name}:{version}", receipt_id):
+                store_a.put(
+                    names["_BACKTEST_RECEIPTS"], key, receipt, group_key=receipt.model_name
+                )
+        scanned, resume = Event(), Event()
+        list_items = store_a.list_items
+
+        def pause_after_scan(collection):
+            rows = list_items(collection)
+            if collection == names["_BACKTEST_RECEIPTS"]:
+                scanned.set()
+                assert resume.wait(10)
+            return rows
+
+        monkeypatch.setattr(store_a, "list_items", pause_after_scan)
+
+        def convert(store):
+            return DurableLearningHubRepository(store).reconcile_backtest_receipt_ids()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a_future = pool.submit(convert, store_a)
+            try:
+                assert scanned.wait(10)
+                b_future = pool.submit(convert, store_b)
+                time.sleep(0.5)
+                # A holds the conversion lock from marker check to marker write.
+                assert not b_future.done()
+            finally:
+                resume.set()
+            report_a, report_b = a_future.result(timeout=20), b_future.result(timeout=20)
+
+        assert report_a["migrated"] == ["legacy-a", "legacy-b"]
+        assert report_a["legacy_rows"] == 4
+        assert report_a["already_present"] == report_a["conflicts"] == []
+        assert report_b == report_a
+        assert [k for k, _ in store_b.list_items(names["_BACKTEST_RECEIPTS_BY_ID"])] == [
+            "legacy-a",
+            "legacy-b",
+        ]
+    finally:
+        with engine_a.transaction():
+            for name in names.values():
+                engine_a.execute("DELETE FROM durable_documents WHERE collection = ?", (name,))
+        engine_a.close()
+        engine_b.close()
 
 
 @pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])

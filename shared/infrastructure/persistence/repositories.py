@@ -1867,9 +1867,15 @@ class DurableLearningHubRepository:
             return existing_report
         engine = self._store.engine
         with _atomic_write(engine):
-            if getattr(engine, "dialect", None) != "postgresql" and not engine._conn.in_transaction:
-                # Same cross-connection write lock as release_recovery_guard:
-                # a second process re-checks the marker only after this commits.
+            # Same cross-connection locks as release_recovery_guard: a second
+            # process re-checks the marker only after this commits, so it cannot
+            # replace the recorded report with its own "already present" one.
+            if getattr(engine, "dialect", None) == "postgresql":
+                engine.query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
+                    (f"{self._MIGRATIONS}:{self._BACKTEST_RECEIPT_ID_MIGRATION}",),
+                )
+            elif not engine._conn.in_transaction:
                 engine.execute("BEGIN IMMEDIATE")
             existing_report = self._store.get(
                 self._MIGRATIONS, self._BACKTEST_RECEIPT_ID_MIGRATION
