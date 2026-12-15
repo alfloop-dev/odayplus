@@ -3136,14 +3136,25 @@ def task_delivery_checkout(
     return resolved["checkout"], resolved["branch"]
 
 
+_GITHUB_REMOTE_URL_RE = re.compile(
+    r"^(?:(?:https?|ssh|git)://(?:[^/@\s]+@)?github\.com(?::\d+)?/|git@github\.com:)([^/\s]+/[^/\s]+)$",
+    re.IGNORECASE,
+)
+
+
+def _github_remote_repository_slug(remote_url: str) -> str | None:
+    cleaned = re.sub(r"\.git$", "", remote_url.strip().rstrip("/"), flags=re.IGNORECASE).rstrip("/")
+    match = _GITHUB_REMOTE_URL_RE.fullmatch(cleaned)
+    return match.group(1) if match else None
+
+
 def git_remote_repository_slug(repository_root: Path, remote: str) -> str | None:
     remote_url = run_git_command(
         ["remote", "get-url", remote],
         cwd=repository_root,
         required=False,
     )
-    match = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", remote_url)
-    return match.group(1) if match else None
+    return _github_remote_repository_slug(remote_url)
 
 
 def enforce_delivery_merged_gate(
@@ -7656,7 +7667,7 @@ def _review_pr_repository_gap(
     task: dict[str, Any],
     submission: dict[str, Any],
 ) -> str | None:
-    """Verify the task and its submitted PR URL resolve to the same repository."""
+    """Verify the task, its submitted PR URL, and checkout origin resolve to the same repository."""
     binding = resolve_task_repository(config, task)
     if not binding.resolved or not binding.repo_id or binding.root is None:
         return f"the task repository could not be resolved ({binding.error or binding.source})"
@@ -7677,8 +7688,8 @@ def _review_pr_repository_gap(
     url_binding = resolve_task_repository(config, {"repository": url_repo})
     task_root = binding.root.resolve(strict=False)
     binding_slug = normalized_repository_slug(binding.slug)
-    origin_slug = checkout_origin_slug(task_root)
 
+    # Phase 1: Task binding and PR URL binding agreement.
     if url_binding.resolved and url_binding.root is not None:
         url_root = url_binding.root.resolve(strict=False)
         url_binding_slug = normalized_repository_slug(url_binding.slug)
@@ -7686,31 +7697,49 @@ def _review_pr_repository_gap(
             url_root != task_root
             or (binding_slug and binding_slug != url_slug)
             or (url_binding_slug and url_binding_slug != url_slug)
-            or (origin_slug and origin_slug != url_slug)
         ):
             return (
                 f"the task resolves to repository {binding.slug or binding.repo_id!r}, "
                 f"but the submitted PR URL belongs to {url_repo!r}"
             )
-        return None
-
-    if binding_slug is None and not url_binding.repo_id and origin_slug and origin_slug == url_slug:
-        return None
-
-    if url_binding.repo_id and url_binding.repo_id != binding.repo_id:
+    elif binding_slug is None and not url_binding.repo_id:
+        # Unconfigured slug on the default binding: require Phase 2 origin proof.
+        pass
+    elif url_binding.repo_id and url_binding.repo_id != binding.repo_id:
         return (
             f"the task resolves to repository {binding.slug or binding.repo_id!r}, "
             f"but the submitted PR URL belongs to {url_repo!r} ({url_binding.error or url_binding.source})"
         )
-    if binding_slug and binding_slug != url_slug:
+    elif binding_slug and binding_slug != url_slug:
         return (
             f"the task resolves to repository {binding.slug!r}, "
             f"but the submitted PR URL belongs to {url_repo!r}"
         )
-    return (
-        f"the submitted PR URL repository {url_repo!r} could not be resolved "
-        f"({url_binding.error or url_binding.source})"
-    )
+    else:
+        return (
+            f"the submitted PR URL repository {url_repo!r} could not be resolved "
+            f"({url_binding.error or url_binding.source})"
+        )
+
+    # Phase 2: Checkout git root and origin remote verification (mandatory before returning None).
+    toplevel_raw = run_git_command(["rev-parse", "--show-toplevel"], cwd=task_root, required=False).strip()
+    if not toplevel_raw or Path(toplevel_raw).resolve(strict=False) != task_root:
+        return f"checkout {task_root} is not a git repository root to prove it belongs to {url_repo!r}"
+
+    origin_url = run_git_command(["remote", "get-url", "origin"], cwd=task_root, required=False).strip()
+    if not origin_url:
+        return f"checkout {task_root} has no origin remote to prove it belongs to {url_repo!r}"
+
+    origin_slug = normalized_repository_slug(_github_remote_repository_slug(origin_url))
+    registry_origin_slug = checkout_origin_slug(task_root)
+    if origin_slug is None:
+        return f"checkout {task_root} origin remote {origin_url!r} does not identify GitHub repository {url_repo!r}"
+    if origin_slug != url_slug or (registry_origin_slug is not None and registry_origin_slug != url_slug):
+        return (
+            f"checkout {task_root} origin remote {origin_url!r} resolves to {origin_slug!r}, "
+            f"not {url_repo!r}"
+        )
+    return None
 
 
 def former_review_handoff_gap(

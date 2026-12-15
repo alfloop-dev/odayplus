@@ -2470,13 +2470,25 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.write_source_range("Codex")
 
-    def write_source_range(self, author: str) -> None:
+    def write_source_range(
+        self,
+        author: str,
+        *,
+        repo_dir: Path | None = None,
+        origin_url: str | None = None,
+    ) -> None:
         """A fresh repository and task record whose source commit `author` signed."""
-        self.repo = Path(tempfile.mkdtemp(prefix="test-source-author-"))
-        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        if repo_dir is None:
+            self.repo = Path(tempfile.mkdtemp(prefix="test-source-author-"))
+            self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        else:
+            self.repo = Path(repo_dir)
+            self.repo.mkdir(parents=True, exist_ok=True)
         self.git("init", "-q", "-b", "dev")
         self.git("config", "user.email", "worker@pantheon.local")
         self.git("config", "user.name", "Worker")
+        if origin_url is not None:
+            self.git("remote", "add", "origin", origin_url)
         (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
         self.git("add", "base.txt")
         self.git("commit", "-q", "-m", "bootstrap")
@@ -8483,7 +8495,8 @@ def isolate_native_status_root(case: unittest.TestCase, prefix: str) -> None:
     """Give one test its own status root for real CLI transactions at a fixed time."""
     temp = tempfile.TemporaryDirectory(prefix=prefix)
     case.addCleanup(temp.cleanup)
-    root = Path(temp.name)
+    root = Path(temp.name) / "odayplus"
+    root.mkdir(parents=True, exist_ok=True)
     for module, names in (
         (ai_status, _AI_STATUS_ROOT_ATTRIBUTES),
         (task_archive, _TASK_ARCHIVE_ROOT_ATTRIBUTES),
@@ -9444,8 +9457,13 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         """The real `submit_review` of a real Git range that Codex wrote and `owner` finalizes."""
         source = SourceAuthorReviewIndependenceTests()
         source.TASK_ID, source.BRANCH = self.TASK_ID, f"task/{self.TASK_ID}"
-        source.write_source_range("Codex")
+        source.write_source_range(
+            "Codex",
+            repo_dir=ai_status.STATUS_ROOT,
+            origin_url="https://github.com/alfloop-dev/odayplus.git",
+        )
         self.addCleanup(source.doCleanups)
+        self.source_repo = source.repo
         for patch in source.repo_patches(
             actor=owner,
             pr={**source.pr(), "url": "https://github.com/alfloop-dev/odayplus/pull/4242"},
@@ -9706,8 +9724,14 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         self.fresh()
         sent = self.left_behind()
         sibling = ai_status.STATUS_ROOT.parent / "oday-data-platform"
-        sibling.mkdir(exist_ok=True)
-        self.addCleanup(shutil.rmtree, sibling, ignore_errors=True)
+        self.assertNotEqual(sibling.parent.resolve(), Path(tempfile.gettempdir()).resolve())
+        sibling.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", "-b", "dev"], cwd=sibling, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/alfloop-dev/oday-data-platform.git"],
+            cwd=sibling,
+            check=True,
+        )
         state = self.assign("Claude", self.CURRENT, metadata={"repository": "oday_data_platform"})
         self.assertEqual(self.subject_handoffs(state), [sent])
         (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
@@ -9972,6 +9996,188 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 self.assign(owner, reviewer, metadata=metadata)
             self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
             self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+    def test_cross_repo_fixture_does_not_touch_external_same_named_directory(self) -> None:
+        """Sibling cross-repo paths stay inside each test's own container, never shared temp."""
+        with tempfile.TemporaryDirectory(prefix="ai-status-shared-tmp-sim-") as outer_dir:
+            external = Path(outer_dir) / "oday-data-platform"
+            external.mkdir(parents=True, exist_ok=True)
+            sentinel = external / "sentinel.txt"
+            sentinel.write_text("preserve-me\n", encoding="utf-8")
+
+            with mock.patch.object(tempfile, "tempdir", outer_dir):
+                self.fresh()
+                sent = self.left_behind()
+                sibling = ai_status.STATUS_ROOT.parent / "oday-data-platform"
+                self.assertNotEqual(sibling.resolve(), external.resolve())
+                sibling.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "init", "-q", "-b", "dev"], cwd=sibling, check=True)
+                subprocess.run(
+                    ["git", "remote", "add", "origin", "https://github.com/alfloop-dev/oday-data-platform.git"],
+                    cwd=sibling,
+                    check=True,
+                )
+                state = self.assign("Claude", self.CURRENT, metadata={"repository": "oday_data_platform"})
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                # Trigger cleanup of the isolated test root while external remains outside it.
+                self.fresh()
+
+            self.assertTrue(external.is_dir())
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve-me\n")
+
+    def test_missing_or_mismatched_checkout_origin_keeps_the_handoff(self) -> None:
+        """A checkout missing `origin` or pointing to another repo (even with `/`) cannot settle."""
+        cases = (
+            ("missing_origin", None, "has no origin remote"),
+            (
+                "foreign_origin_trailing_slash",
+                "https://github.com/alfloop-dev/oday-data-platform/",
+                "alfloop-dev/oday-data-platform",
+            ),
+            (
+                "foreign_origin_git_trailing_slash",
+                "https://github.com/other-org/other-repo.git/",
+                "other-org/other-repo",
+            ),
+            (
+                "foreign_ssh_trailing_slash",
+                "git@github.com:other-org/other-repo/",
+                "other-org/other-repo",
+            ),
+            (
+                "non_github_https_origin",
+                "https://gitlab.example.com/alfloop-dev/odayplus/",
+                "does not identify GitHub repository",
+            ),
+            (
+                "local_path_origin",
+                "file:///tmp/alfloop-dev/odayplus",
+                "does not identify GitHub repository",
+            ),
+        )
+        for name, remote_url, expected_reason in cases:
+            with self.subTest(case=name):
+                self.fresh()
+                sent = self.left_behind()
+                if remote_url is None:
+                    subprocess.run(["git", "remote", "remove", "origin"], cwd=self.source_repo, check=True)
+                else:
+                    subprocess.run(
+                        ["git", "remote", "set-url", "origin", remote_url],
+                        cwd=self.source_repo,
+                        check=True,
+                    )
+                if remote_url is None or remote_url.endswith("/"):
+                    self.assertIsNone(multi_repo_registry.checkout_origin_slug(self.source_repo))
+                self.assertTrue(
+                    multi_repo_registry.resolve_task_repository(
+                        ai_status.status_runtime_config(), self.task()
+                    ).resolved
+                )
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    state = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                entry = ai_status.load_logs()[-1]
+                self.assertNotIn("superseded_handoffs", entry)
+                (reported,) = entry["unproven_handoffs"]
+                self.assertIn(expected_reason, reported["reason"])
+                self.assertIn(reported["reason"], output.getvalue())
+
+                # Restoring a valid GitHub origin (even with a trailing slash) settles cleanly.
+                if remote_url is None:
+                    subprocess.run(
+                        ["git", "remote", "add", "origin", "https://github.com/alfloop-dev/odayplus/"],
+                        cwd=self.source_repo,
+                        check=True,
+                    )
+                else:
+                    subprocess.run(
+                        ["git", "remote", "set-url", "origin", "https://github.com/alfloop-dev/odayplus/"],
+                        cwd=self.source_repo,
+                        check=True,
+                    )
+                settled = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(settled), [self.settled(sent)])
+                self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+
+    def test_a_review_dispatch_queued_for_the_old_reviewer_before_the_assignment_is_dropped(self) -> None:
+        """In the committed ready-dispatcher mode, a pre-queued review event for the former reviewer is dropped."""
+        config = self.scan_config()
+        config["events"]["enqueue_runtime_events"] = False
+        self.submitted()
+        runtime = self.runtime_state.load_runtime_state(config)
+        launched: list[Any] = []
+        with mock.patch.object(self.supervisor, "process_queue"):
+            self.tick(config, runtime, launched)
+        self.assertEqual(
+            [(e["target_display_name"], e["reason"]) for e in self.runtime_state.load_event_queue(config)],
+            [(self.FORMER, "review_ready_dispatch")],
+        )
+        self.older_assign("Claude", self.CURRENT)
+        self.assign("Claude", self.CURRENT)
+        for _round in range(3):
+            self.sync()
+            self.tick(config, runtime, launched)
+        restarted = json.loads(json.dumps(runtime))
+        for key in ("initialized_at", "tasks", "pending_handoff_keys", "seen_event_keys"):
+            restarted.pop(key, None)
+        self.tick(config, restarted, launched, replay=True)
+        self.assertEqual(self.launched_agents(launched), [self.CURRENT])
+        self.assertEqual(launched[0].reason, "review_ready_dispatch")
+        self.assertNotIn(
+            self.FORMER,
+            [e["target_display_name"] for e in self.runtime_state.load_event_queue(config)],
+        )
+
+    def test_a_watcher_review_event_queued_before_reassignment_is_the_only_one_that_can_still_name_the_former_reviewer(
+        self,
+    ) -> None:
+        """`assign` settles the board, not pre-queued watcher events.
+
+        KNOWN GAP, outside `owned_paths` (`.orchestrator/dispatch_engine.py:2811-2814`
+        and `.orchestrator/supervisor.py:5835-5859`, where `dispatch_engine.py` is owned
+        by `ODP-SUPERVISOR-DISPATCH-READINESS-261215`): when `enqueue_runtime_events`
+        is enabled, `process_queue` only skips execution dispatch reasons, so a
+        `status:review` or `handoff_pending` event queued before reassignment can
+        still wake the former reviewer. From the assignment onward, `assign` guarantees
+        that no new `handoff_pending` or former-reviewer event is emitted.
+        """
+        config = self.scan_config(handoffs=True)
+        self.submitted()
+        runtime = self.runtime_state.load_runtime_state(config)
+        pre_queued = self.scan(config, runtime, replay=True)
+        self.assertEqual(set(pre_queued), {(self.FORMER, "status:review"), (self.FORMER, "handoff_pending")})
+        queue = Path(config["paths"]["event_queue"])
+        queued_before = queue.read_bytes()
+        earlier = {event["event_id"] for event in map(json.loads, queued_before.splitlines())}
+
+        self.older_assign("Claude", self.CURRENT)
+        self.assign("Claude", self.CURRENT)
+        self.assertEqual(queue.read_bytes(), queued_before)
+
+        later: list[tuple[str, str]] = []
+        for _round in range(3):
+            self.sync()
+            later += self.scan(config, runtime)
+        later += self.scan(config, json.loads(json.dumps(runtime)), replay=True)
+        self.assertNotIn(self.FORMER, {target for target, _ in later})
+        self.assertNotIn("handoff_pending", {reason for _, reason in later})
+        self.assertEqual(later, [(self.CURRENT, "status:review")])
+
+        launched: list[Any] = []
+        for _round in range(3):
+            self.sync()
+            self.tick(config, runtime, launched)
+        restarted = json.loads(json.dumps(runtime))
+        self.tick(config, restarted, launched, replay=True)
+        for request, agent in zip(launched, self.launched_agents(launched), strict=True):
+            if agent == self.FORMER:
+                run = next(w for w in runtime["workers"].values() if w["request_snapshot"]["message"] == request.message)
+                self.assertIn(run["queue_event_id"], earlier)
+        for event in self.runtime_state.load_event_queue(config):
+            if event["target_display_name"] == self.FORMER:
+                self.assertIn(event["event_id"], earlier)
 
 
 class ActivityLogRotationTests(unittest.TestCase):
