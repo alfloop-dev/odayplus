@@ -351,6 +351,28 @@ def test_geographic_actual_single_or_mixed_source_lineage_is_admitted(
     assert set(snapshot.source_snapshot_ids) == set(sources)
 
 
+@pytest.mark.parametrize("sources", [
+    [[]], [False], [True], [[_QUERY_MARKER]], [["canonical-orders"]], [{}], [0], [1.5],
+    False, 7, {"canonical-orders": True}, b"canonical-orders",
+    # One valid identifier must not carry an invalid element into lineage.
+    ["canonical-orders", []], ["canonical-orders", False], ["canonical-orders", [_QUERY_MARKER]],
+])
+def test_source_lineage_rejects_raw_types_before_they_become_identifiers(
+    geographic_row, sources,
+) -> None:
+    row = {**geographic_row, "source_snapshot_ids": sources}
+    for admit in (model_ready_record_from_mapping, lambda item: build_dataset_snapshot([item])):
+        with pytest.raises(DatasetSnapshotError, match="flat collection of string identifiers"):
+            admit(row)
+
+
+def test_source_lineage_keeps_scalar_and_collection_identifiers(geographic_row) -> None:
+    for sources in ("canonical-orders", ("canonical-orders",), {"canonical-orders"},
+                    [None, "", "canonical-orders"]):
+        record = model_ready_record_from_mapping({**geographic_row, "source_snapshot_ids": sources})
+        assert record.source_snapshot_ids == ("canonical-orders",)
+
+
 def test_non_geographic_view_keeps_optional_source_and_equal_time_rules() -> None:
     origin = datetime(2025, 4, 1, tzinfo=UTC)
     snapshot = build_dataset_snapshot([{

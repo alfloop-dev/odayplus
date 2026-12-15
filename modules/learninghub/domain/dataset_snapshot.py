@@ -135,16 +135,28 @@ def _parse_float_or_none(value: Any) -> float | None:
     return float(value)
 
 
-def _tuple_of_strings(value: Any) -> tuple[str, ...]:
-    if value in (None, ""):
+def _source_snapshot_ids(value: Any) -> tuple[str, ...]:
+    """Read raw lineage identifiers without manufacturing identity from bad types.
+
+    The raw types only exist here: stringifying first turned ``[[]]`` into the
+    identifier ``"[]"`` and ``[False]`` into ``"False"``, which no later
+    admission check could tell apart from an actual source snapshot.
+    """
+    if value is None:
         return ()
     if isinstance(value, str):
-        return (value,)
-    return tuple(str(item) for item in value if item not in (None, ""))
+        return (value,) if value else ()
+    if not isinstance(value, (list, tuple, set, frozenset)) or any(
+        item is not None and not isinstance(item, str) for item in value
+    ):
+        raise DatasetSnapshotError(
+            "source_snapshot_ids must be a string or a flat collection of string identifiers"
+        )
+    return tuple(item for item in value if item)
 
 
 def model_ready_record_from_mapping(row: Mapping[str, Any]) -> ModelReadyRecord:
-    source_snapshot_ids = _tuple_of_strings(row.get("source_snapshot_ids"))
+    source_snapshot_ids = _source_snapshot_ids(row.get("source_snapshot_ids"))
     known_fields = {
         "view_name",
         "view_version",

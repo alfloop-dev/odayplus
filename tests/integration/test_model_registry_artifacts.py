@@ -25,8 +25,10 @@ from pathlib import Path
 from uuid import UUID, uuid5
 
 import pytest
+from fastapi.testclient import TestClient
 from mlflow.tracking import MlflowClient
 
+from apps.api.oday_api.main import create_app
 from models.shared_ml import (
     ArtifactKind,
     InMemoryArtifactStore,
@@ -38,6 +40,7 @@ from models.shared_ml import (
     ModelStage,
     ModelVersion,
     SegmentMetric,
+    ValidationRun,
     artifact_uri,
     build_model_registry_evidence,
     compute_content_digest,
@@ -48,7 +51,12 @@ from modules.learninghub import (
     ReleaseType,
     run_learninghub_release,
 )
+from modules.learninghub.application.release import (
+    ModelReleaseDecision,
+    _model_card_checksum,
+)
 from modules.learninghub.domain.dataset_snapshot import (
+    DatasetSnapshotError,
     PointInTimeViolation,
 )
 from modules.learninghub.infrastructure.mlflow_adapter import (
@@ -62,6 +70,7 @@ from product_ops.modeling.install_views import (
 )
 from product_ops.modeling.release import prepare_model_rows
 from product_ops.modeling.storage import ModelReadyDataError, PostgresModelReadySource
+from shared.auth import Role
 from shared.governance import default_model_performance_drift_policy
 from shared.infrastructure.persistence import (
     DurableArtifactStore,
@@ -70,6 +79,7 @@ from shared.infrastructure.persistence import (
     SqliteDocumentStore,
     SqliteEngine,
 )
+from tests.integration._authz import auth_headers
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration.test_model_ready_geo_views import (
     FUTURE_H3_INDEX,
@@ -694,7 +704,7 @@ def _prepare_spec_candidate(
     model_key: str,
     version: str,
     rows: list[dict[str, object]],
-) -> tuple[ModelVersion, object, object]:
+) -> tuple[ModelVersion, object, object, ValidationRun]:
     spec = MODEL_SPECS[model_key]
     snapshot = service.register_dataset_snapshot(rows, dataset_snapshot_id=None)
     policy = default_model_performance_drift_policy()
@@ -789,7 +799,7 @@ def _prepare_spec_candidate(
         model_card=card,
         validation_run=validation,
     )
-    return registered, record, snapshot
+    return registered, record, snapshot, validation
 
 
 def _verify_registry_readback_against_source(
@@ -802,7 +812,16 @@ def _verify_registry_readback_against_source(
     source,
     expected_snapshot_id: str,
     expected_artifact_digest: str,
+    expected_validation_run_id: str,
+    release: ModelReleaseDecision | None = None,
 ):
+    """Reconcile persisted model evidence with its source and its own version.
+
+    Every object is reread from durable storage. ``release`` is the decision
+    returned by the release command: once given, the governance projection is
+    rebuilt from the reread card and validation run, never from the projection
+    under test, and must match both the durable version and the MLflow tags.
+    """
     spec = MODEL_SPECS[model_key]
     expected = source["expected"]
 
@@ -814,6 +833,23 @@ def _verify_registry_readback_against_source(
     validation = repo.get_validation_run(card.validation_run_id)
     if validation is None or not validation.passed:
         raise ValueError(f"missing passed validation run for {spec.model_name}:{version}")
+    # Versions may share one dataset snapshot, so a passing run on the same
+    # dataset is not evidence for this version.
+    for owner, name, model_version in (
+        ("durable model", durable.model_name, durable.version),
+        ("MLflow model", remote.model_name, remote.version),
+        ("model card", card.model_name, card.model_version),
+        ("validation run", validation.model_name, validation.model_version),
+    ):
+        if (name, model_version) != (spec.model_name, version):
+            raise ValueError(
+                f"{owner} belongs to {name}:{model_version}, not {spec.model_name}:{version}"
+            )
+    if not (card.validation_run_id == validation.validation_run_id == expected_validation_run_id):
+        raise ValueError(
+            f"validation_run_id mismatch for {spec.model_name}:{version}: "
+            f"{card.validation_run_id} != {expected_validation_run_id}"
+        )
 
     persisted_dataset = repo.get_dataset_snapshot(durable.dataset_snapshot_id)
     if persisted_dataset is None:
@@ -861,6 +897,30 @@ def _verify_registry_readback_against_source(
         raise ValueError(f"unexpected view versions: {persisted_dataset.view_versions}")
     if raw.tags.get(registry._tag("artifact_sha256")) != expected_artifact_digest:
         raise ValueError("artifact_sha256 tag mismatch")
+    governance = release_governance_values(durable)
+    if release is None:
+        if any(governance.values()):
+            raise ValueError(f"unreleased {spec.model_name}:{version} carries release governance")
+    else:
+        expected_governance = {
+            "release_id": release.release_id,
+            "release_revision": str(release.release_revision),
+            "approval_id": release.approval_id,
+            "release_scope": release.scope,
+            "requested_by": release.requested_by,
+            "release_approved_by": release.approved_by,
+            "model_card_checksum": _model_card_checksum(card),
+            "validation_run_id": validation.validation_run_id,
+            "validation_status": validation.status.value,
+        }
+        drift = sorted(
+            key for key, value in expected_governance.items() if governance[key] != value
+        )
+        if release.to_version != version or drift:
+            raise ValueError(f"release governance mismatch for {spec.model_name}:{version}: {drift}")
+        registry.assert_release_governance(
+            model_name=spec.model_name, version=version, expected=expected_governance,
+        )
     return durable, remote, card, validation, persisted_dataset
 
 
@@ -889,7 +949,7 @@ def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
         assert registry1._require_client().tracking_uri == mlflow_uri
         assert registry1._require_client()._registry_uri == mlflow_uri
 
-        registered, record, dataset_snapshot = _prepare_spec_candidate(
+        registered, record, dataset_snapshot, validation = _prepare_spec_candidate(
             service1,
             artifacts1,
             model_key=model_key,
@@ -935,6 +995,7 @@ def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
                 source=geographic_source,
                 expected_snapshot_id=dataset_snapshot.dataset_snapshot_id,
                 expected_artifact_digest=record.content_digest,
+                expected_validation_run_id=validation.validation_run_id,
             )
         )
         assert persisted_dataset.entity_count == 3
@@ -969,7 +1030,7 @@ def test_geographic_readback_rejects_same_count_identity_and_source_corruption(
     spec = MODEL_SPECS[model_key]
     engine, service, artifacts = _build_durable(db_path)
     try:
-        version, artifact, snapshot = _prepare_spec_candidate(
+        version, artifact, snapshot, validation = _prepare_spec_candidate(
             service, artifacts, model_key=model_key, version="sim-source-check",
             rows=geographic_source["rows"],
         )
@@ -995,6 +1056,7 @@ def test_geographic_readback_rejects_same_count_identity_and_source_corruption(
                     version=version.version, source=geographic_source,
                     expected_snapshot_id=snapshot.dataset_snapshot_id,
                     expected_artifact_digest=artifact.content_digest,
+                    expected_validation_run_id=validation.validation_run_id,
                 )
         service.repository.save_dataset_snapshot(snapshot)
     finally:
@@ -1040,11 +1102,18 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
         {**row, "source_snapshot_ids": []},
         {**row, "source_snapshot_ids": markers},
     ]
+    pit_rejections = len(rejected_rows)
+    # Raw types that must never be stringified into a source identifier.
+    rejected_rows += [
+        {**row, "source_snapshot_ids": sources}
+        for sources in ([[]], [False], [markers], [*actual_sources, []], [*actual_sources, False])
+    ]
     engine, service, _artifacts = _build_durable(db_path)
     try:
         for index, rejected in enumerate(rejected_rows):
             snapshot_id = f"rejected-{model_key}-{index}"
-            with pytest.raises(PointInTimeViolation):
+            expected_error = PointInTimeViolation if index < pit_rejections else DatasetSnapshotError
+            with pytest.raises(expected_error):
                 service.register_dataset_snapshot([rejected], dataset_snapshot_id=snapshot_id)
             assert service.repository.get_dataset_snapshot(snapshot_id) is None
         # Valid single actual source and the normal mixed lineage stay admitted.
@@ -1068,6 +1137,136 @@ def test_real_geographic_rows_reject_ten_admission_counterexamples_without_trace
         assert not service2.registry._require_client().search_registered_models()
     finally:
         engine2.close()
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_released_readback_rejects_cross_version_validation_on_shared_snapshot(
+    geographic_source, db_path: str, model_key: str,
+) -> None:
+    spec = MODEL_SPECS[model_key]
+    engine, service, artifacts = _build_durable(db_path)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    try:
+        v1, record1, snapshot1, validation1 = _prepare_spec_candidate(
+            service, artifacts, model_key=model_key, version="sim-shared-v1",
+            rows=geographic_source["rows"],
+        )
+        v2, _record2, snapshot2, validation2 = _prepare_spec_candidate(
+            service, artifacts, model_key=model_key, version="sim-shared-v2",
+            rows=geographic_source["rows"],
+        )
+        # The dangerous case: only the version separates two passing runs.
+        assert snapshot1.dataset_snapshot_id == snapshot2.dataset_snapshot_id
+        assert validation1.passed and validation2.passed
+        assert validation1.validation_run_id != validation2.validation_run_id
+        release_v1 = _release(
+            service, model_name=spec.model_name, version=v1.version,
+            release_type=ReleaseType.FULL, reason="promote validated v1",
+            approval_id=f"approval-{model_key}-shared-v1", rollback_target=v1.version,
+            monitoring_window="48h", success_criteria=("mae within threshold",),
+            fail_criteria=("mae regresses",), correlation_id=f"corr-{model_key}-shared-v1",
+        )
+    finally:
+        engine.close()
+
+    def read_back():
+        """Restart: reconcile only what storage and MLflow return."""
+        reopened, restarted, _ = _build_durable(db_path)
+        try:
+            registry = restarted.registry
+            result = _verify_registry_readback_against_source(
+                restarted.repository, registry,
+                registry._find_model_version(spec.model_name, v1.version),
+                model_key=model_key, version=v1.version, source=geographic_source,
+                expected_snapshot_id=snapshot1.dataset_snapshot_id,
+                expected_artifact_digest=record1.content_digest,
+                expected_validation_run_id=validation1.validation_run_id,
+                release=release_v1,
+            )
+            production = restarted.repository.get_alias(spec.model_name, ModelAlias.PRODUCTION)
+            assert production is not None and production.version == v1.version
+            return result
+        finally:
+            reopened.close()
+
+    def api_versions() -> dict[str, dict[str, object]]:
+        """The product's own model readback, over the same persisted state."""
+        reopened, restarted, _ = _build_durable(db_path)
+        try:
+            app = create_app(learninghub_repository=restarted.repository)
+            response = TestClient(app, headers=auth_headers(Role.MODEL_OWNER)).get(
+                f"/api/v1/learninghub/models/{spec.model_name}"
+            )
+            assert response.status_code == 200, response.text
+            return {item["version"]: item for item in response.json()["versions"]}
+        finally:
+            reopened.close()
+
+    def persist(*saves) -> None:
+        reopened, restarted, _ = _build_durable(db_path)
+        try:
+            for method, value in saves:
+                getattr(restarted.repository, method)(value)
+        finally:
+            reopened.close()
+
+    durable, _remote, card, validation, _dataset = read_back()
+    assert validation.validation_run_id == validation1.validation_run_id
+    assert durable.stage is ModelStage.PRODUCTION
+    released = api_versions()
+    assert released[v1.version]["validation_run"]["validation_run_id"] == validation1.validation_run_id
+    assert released[v2.version]["validation_run"]["validation_run_id"] == validation2.validation_run_id
+
+    # v1's published card now cites v2's passing run on the same snapshot.
+    persist(("save_model_card", replace(card, validation_run_id=validation2.validation_run_id)))
+    with pytest.raises(ValueError, match=f"validation run belongs to {spec.model_name}:{v2.version}"):
+        read_back()
+    assert "validation_run" not in api_versions()[v1.version]
+
+    # Another model's run, and a later passing run of v1 that was never the
+    # released evidence.
+    foreign = replace(validation, validation_run_id="foreign-model-run", model_name="other_model")
+    ungoverned = replace(validation, validation_run_id="ungoverned-v1-run")
+    for run, message in (
+        (foreign, "validation run belongs to other_model"),
+        (ungoverned, "validation_run_id mismatch"),
+    ):
+        persist(
+            ("save_validation_run", run),
+            ("save_model_card", replace(card, validation_run_id=run.validation_run_id)),
+        )
+        with pytest.raises(ValueError, match=message):
+            read_back()
+
+    # Right run, but the card changed after its checksum was governed.
+    persist(("save_model_card", replace(card, owner="someone-else")))
+    with pytest.raises(ValueError, match="release governance mismatch.*model_card_checksum"):
+        read_back()
+    persist(("save_model_card", card))
+    read_back()
+
+    # Durable governance, then the MLflow projection, cite v2's run.
+    persist(("save_model_version", durable._replace(monitoring_config={
+        **durable.monitoring_config, "validation_run_id": validation2.validation_run_id,
+    })))
+    with pytest.raises(ValueError, match="release governance mismatch.*validation_run_id"):
+        read_back()
+    persist(("save_model_version", durable))
+    read_back()
+
+    reopened, restarted, _ = _build_durable(db_path)
+    try:
+        registry = restarted.registry
+        raw = registry._find_model_version(spec.model_name, v1.version)
+        registry._require_client().set_model_version_tag(
+            spec.model_name, str(raw.version), registry._tag("validation_run_id"),
+            validation2.validation_run_id,
+        )
+    finally:
+        reopened.close()
+    with pytest.raises(MlflowAliasSynchronizationError, match="disagree.*validation_run_id"):
+        read_back()
 
 
 @pytest.mark.requires_live_env
@@ -1097,21 +1296,21 @@ def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
         assert service.registry._require_client()._registry_uri == mlflow_uri
         assert _mlflow_db_path(db_path).parent == tmp_path
 
-        v1, record1, snap1 = _prepare_spec_candidate(
+        v1, record1, snap1, validation1 = _prepare_spec_candidate(
             service,
             artifacts,
             model_key=model_key,
             version="sim-202612-v1",
             rows=rows,
         )
-        v2, _record2, _snap2 = _prepare_spec_candidate(
+        v2, _record2, _snap2, _validation2 = _prepare_spec_candidate(
             service,
             artifacts,
             model_key=model_key,
             version="sim-202612-v2",
             rows=rows,
         )
-        _release(
+        release_v1 = _release(
             service,
             model_name=spec.model_name,
             version=v1.version,
@@ -1144,6 +1343,8 @@ def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
             source=geographic_source,
             expected_snapshot_id=snap1.dataset_snapshot_id,
             expected_artifact_digest=record1.content_digest,
+            expected_validation_run_id=validation1.validation_run_id,
+            release=release_v1,
         )
 
         # Positive control: governed production alias resolves to v1.

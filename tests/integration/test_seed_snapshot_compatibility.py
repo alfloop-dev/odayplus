@@ -29,8 +29,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from fastapi.testclient import TestClient
 from mlflow.tracking import MlflowClient
 
+from apps.api.oday_api.main import create_app
 from apps.data_platform.config import DataPlaneConfig
 from apps.data_platform.contracts import (
     BackfillWindow,
@@ -62,13 +64,26 @@ from apps.data_platform.store_opening import (
 )
 from models.shared_ml.registry import ModelStage
 from modules.external_data.connectors.store_opening import StoreOpeningAuthorityConnector
-from modules.learninghub import InMemoryLearningHubRepository, MlflowRegistryAdapter
+from modules.learninghub import (
+    InMemoryLearningHubRepository,
+    LearningHubService,
+    MlflowRegistryAdapter,
+)
+from modules.learninghub.domain.dataset_snapshot import DatasetSnapshotError
 from modules.learninghub.infrastructure.mlflow_adapter import (
     LearningHubRuntimeConfigurationError,
 )
 from product_ops.data_platform.backfill import BACKFILL_RECEIPT_PREFIX
 from product_ops.data_platform.backfill import main as backfill_main
 from product_ops.modeling.release import MODEL_SPECS
+from shared.auth import Role
+from shared.infrastructure.persistence import (
+    DurableLearningHubRepository,
+    SqliteDocumentStore,
+    SqliteEngine,
+)
+from tests.data.test_pit_snapshot import geographic_row  # noqa: F401
+from tests.integration._authz import auth_headers
 from tests.integration._learninghub_fixtures import model_version
 
 MERCHANT_SITESCORE = "ODP-DEMO-SITESCORE-001"
@@ -2029,3 +2044,81 @@ def test_daily_orders_scope_differs_from_sitescore_batch_training_prerequisites(
     assert summary.processed_count == 1
     assert store.place_store_ids == set()
     assert store.run_windows == [(SourceKind.ORDERS, "2026-12-13__2026-12-14", daily_window)]
+
+
+# ---------------------------------------------------------------------------
+# Geographic training lineage: raw source types at the service and HTTP callers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("via_api", [False, True], ids=["service", "http-api"])
+def test_geographic_lineage_types_are_refused_by_real_callers_without_traces(
+    geographic_row, tmp_path: Path, via_api: bool,  # noqa: F811
+) -> None:
+    """``geographic_row`` is parametrized over SiteScore and HeatZone."""
+    database = tmp_path / "lineage.sqlite3"
+    marker = f"postgres:model_ready.{geographic_row['view_name']}:sha256:{'a' * 64}"
+    label = next(iter(geographic_row["labels"]))
+    rejected = {
+        "empty-nested": [[]],
+        "boolean": [False],
+        "nested-marker": [[marker]],
+        "marker-only": [marker],
+        "valid-plus-boolean": ["canonical-orders", False],
+        "scalar-boolean": False,
+    }
+    admitted = {
+        "single": ({label: 900.0}, ["canonical-orders"]),
+        "mixed": ({label: 900.0}, [marker, "canonical-orders", "canonical-place"]),
+        "zero-revenue": ({label: 0.0}, ["canonical-orders"]),
+    }
+
+    def register(repository, snapshot_id: str, row: dict[str, object]) -> str | None:
+        """Submit through the real caller; return the refusal, or None if saved."""
+        if not via_api:
+            try:
+                LearningHubService(
+                    repository=repository,
+                    registry=MlflowRegistryAdapter(repository, client=Mock(spec=MlflowClient)),
+                ).register_dataset_snapshot([row], dataset_snapshot_id=snapshot_id)
+            except DatasetSnapshotError as exc:
+                return str(exc)
+            return None
+        response = TestClient(
+            create_app(learninghub_repository=repository), headers=auth_headers(Role.MODEL_OWNER),
+        ).post("/api/v1/learninghub/dataset-snapshots", json=json.loads(json.dumps(
+            {"rows": [row], "dataset_snapshot_id": snapshot_id}, default=datetime.isoformat,
+        )))
+        if response.status_code == 201:
+            return None
+        assert response.status_code == 422, response.text
+        return str(response.json())
+
+    def persisted() -> dict[str, int]:
+        """Training rows per snapshot after a restart, read from storage only."""
+        engine = SqliteEngine(database)
+        try:
+            stored = DurableLearningHubRepository(SqliteDocumentStore(engine))
+            return {
+                name: snapshot.training_record_count
+                for name in (*rejected, *admitted)
+                if (snapshot := stored.get_dataset_snapshot(name)) is not None
+            }
+        finally:
+            engine.close()
+
+    engine = SqliteEngine(database)
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(engine))
+        for name, (labels, sources) in admitted.items():
+            row = {**geographic_row, "labels": labels, "source_snapshot_ids": sources}
+            assert register(repository, name, row) is None
+            saved = repository.get_dataset_snapshot(name)
+            assert set(saved.source_snapshot_ids) == set(sources)
+            assert saved.records[0].labels == labels
+        for name, sources in rejected.items():
+            refusal = register(repository, name, {**geographic_row, "source_snapshot_ids": sources})
+            assert refusal is not None and "source_snapshot_ids" in refusal, name
+    finally:
+        engine.close()
+    assert persisted() == dict.fromkeys(admitted, 1)
