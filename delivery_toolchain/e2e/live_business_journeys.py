@@ -330,6 +330,17 @@ ADLIFT_POST_ASYNCHRONOUS = "asynchronous"
 ADLIFT_POST_REPORT_FIELDS = (
     "post_report_count", "post_report_campaign_ids", "post_report_provenance",
 )
+#: The job status each kind of reply carries; any other one is neither.
+ADLIFT_POST_MODES: Mapping[str, str] = {
+    "succeeded": ADLIFT_POST_SYNCHRONOUS,
+    "queued": ADLIFT_POST_ASYNCHRONOUS,
+    "running": ADLIFT_POST_ASYNCHRONOUS,
+}
+#: What a write's reply says, if it says it at all, when the write was fresh: the
+#: routes' own ``created`` and the replay markers of the API and the console.
+FRESH_WRITE_MARKERS: Mapping[str, bool] = {
+    "created": True, "idempotent_replay": False, "idempotentReplay": False,
+}
 STORE_OPS_ISSUE_SEVERITIES = frozenset({"low", "medium", "high", "critical"})
 STORE_OPS_ENVELOPE_FIELDS = frozenset(
     {"issueId", "issueTitle", "storeId", "storeName", "actorRoleId", "actorName"}
@@ -1565,6 +1576,22 @@ def _same_json(left: Any, right: Any) -> bool:
     )
 
 
+def _object_rows(value: Any) -> bool:
+    """A served history: a list, possibly empty, whose every row is an object."""
+
+    return isinstance(value, list) and all(isinstance(row, dict) for row in value)
+
+
+def replayed_write_markers(payload: Mapping[str, Any]) -> list[str]:
+    """What a write reply says against having written anything new."""
+
+    return [
+        f"{name}={payload[name]!r}"
+        for name, fresh in FRESH_WRITE_MARKERS.items()
+        if name in payload and payload[name] is not fresh
+    ]
+
+
 def _blank_to_none(value: Any) -> Any:
     """``""`` and ``null`` are both an absent fact; ``false``, 0 and ``[]`` are none."""
 
@@ -2151,7 +2178,8 @@ def operations_transition_admissible(
         isinstance(status, str)
         and (status in admitted[action] if action in admitted else status != "closed")
         and all(
-            state.get(key) is None or isinstance(state.get(key), list)
+            # An issue without any history yet may leave it out.
+            state.get(key) is None or _object_rows(state.get(key))
             for key in ("issue.workflowRecords", "issue.outcomeReviews")
         )
         and operations_expected_state(core, str(action), body) != core
@@ -2159,10 +2187,15 @@ def operations_transition_admissible(
 
 
 def netplan_draft_admissible(state: Mapping[str, Any], store_id: Any) -> bool:
-    """Only a draft holding this store's options may be solved and submitted."""
+    """Only a draft holding this store's options may be solved and submitted.
 
-    return state.get("status") == "draft" and _netplan_options_by_entity_valid(
-        state.get("options_by_entity"), store_id
+    Its approvals must be readable: the new one is told apart from them.
+    """
+
+    return (
+        state.get("status") == "draft"
+        and _netplan_options_by_entity_valid(state.get("options_by_entity"), store_id)
+        and _object_rows(state.get("approvals"))
     )
 
 
@@ -3034,11 +3067,24 @@ def _optional_fact(value: Any) -> bool:
     return value is None or isinstance(value, str) or _finite_numbers({"fact": value}, "fact")
 
 
-def intake_malformed_fields(intake: Mapping[str, Any]) -> list[str]:
-    """Submission fields (names only) that are not shaped as the owner keeps them.
+def _malformed_masks(row: Mapping[str, Any]) -> set[str]:
+    """Fields of ``row`` whose mask flag is no boolean, or withholds nothing."""
 
-    Every decision reads the whole field table, so one cell that is no object
-    stops any action; it is not a field the intake does not have.
+    return {
+        key.removesuffix("_masked")
+        for key, flag in row.items()
+        if key.endswith("_masked")
+        and (type(flag) is not bool or (flag and row.get(key.removesuffix("_masked")) is not None))
+    }
+
+
+def intake_malformed_fields(intake: Mapping[str, Any], action: Any) -> list[str]:
+    """Intake fields (names only) that are not shaped as the owner keeps them.
+
+    Every decision reads the whole field table and appends to the audit trail,
+    so one cell or row that is no object stops any action; it is not a field
+    the intake does not have. ``create`` also reads ``originalUrl`` itself,
+    which may be null but not missing.
     """
 
     cells = intake.get("parsedFields")
@@ -3047,14 +3093,19 @@ def intake_malformed_fields(intake: Mapping[str, Any]) -> list[str]:
         for name in ("originalUrl", "heatZoneId", "snapshotId")
         if intake.get(name) is not None and not isinstance(intake[name], str)
     }
-    if intake.get("originalUrl_masked") not in (None, False, True) or (
-        intake.get("originalUrl_masked") and intake.get("originalUrl") is not None
-    ):
+    malformed |= _malformed_masks(intake)
+    if action == "create" and "originalUrl" not in intake:
         malformed.add("originalUrl")
+    if not _object_rows(intake.get("auditEvents")):
+        malformed.add("auditEvents")
     if not isinstance(cells, dict):
         malformed.add("parsedFields")
     else:
-        malformed |= {f"parsedFields.{name}" for name in cells if not isinstance(cells[name], dict)}
+        malformed |= {
+            f"parsedFields.{name}"
+            for name, cell in cells.items()
+            if not isinstance(cell, dict) or type(cell.get("masked", False)) is not bool
+        }
     return sorted(malformed)
 
 
@@ -3102,7 +3153,7 @@ def intake_unusable_fields(
         for name in copied
         if name in parsed_fields
         and (
-            parsed_fields[name].get("masked") not in (None, False)
+            parsed_fields[name].get("masked", False) is not False
             # What the owner leaves out when absent must be text, or a number.
             or (name not in INTAKE_REQUIRED_FIELDS and not _optional_fact(values[name]))
         )
@@ -3122,6 +3173,24 @@ def intake_unusable_fields(
         if not usable:
             unusable.add(name)
     return sorted(unusable)
+
+
+def intake_malformed_target(action: Any, listing: Mapping[str, Any]) -> list[str]:
+    """Fields (names only) of the target listing this decision cannot work on.
+
+    ``revise`` reads each fact of the target before it writes it. Any fact the
+    intake does not replace is compared with the listing served afterwards.
+    """
+
+    return sorted(
+        _malformed_masks(listing)
+        | {
+            name
+            for name in INTAKE_FACT_FIELDS
+            if not _optional_fact(listing.get(name))
+            or (action == "revise" and name not in listing)
+        }
+    )
 
 
 def intake_submission_changes(before: Any, served: Any) -> list[str]:
@@ -3145,22 +3214,31 @@ def intake_listing_source(
     """
 
     if action != "create":
-        return {key: _as_dict(prior_listing).get(key) for key in INTAKE_LISTING_SOURCE_FIELDS}
+        held = _as_dict(prior_listing)
+        return {
+            key: held.get(key, False if key.endswith("_masked") else None)
+            for key in INTAKE_LISTING_SOURCE_FIELDS
+        }
     values = intake_effective_fields(intake["parsedFields"])
     return {
         "address": values.get("address"),
         "sourceUrl": intake.get("originalUrl"),
-        "sourceUrl_masked": intake.get("originalUrl_masked"),
+        "sourceUrl_masked": intake.get("originalUrl_masked", False),
         "sourceListingId": values.get("providerListingId") or "",
         "heatZoneId": intake.get("heatZoneId"),
     }
 
 
 def intake_listing_source_kept(listing: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
-    """Whether a served listing is where, and from where, ``source`` says."""
+    """Whether a served listing is where, and from where, ``source`` says.
+
+    A mask flag is a boolean, and one that is not there withholds nothing.
+    """
 
     return all(
-        _same_json(_blank_to_none(listing.get(key)), _blank_to_none(value))
+        listing.get(key, False) is value
+        if key.endswith("_masked")
+        else _same_json(_blank_to_none(listing.get(key)), _blank_to_none(value))
         for key, value in source.items()
     )
 
@@ -4463,8 +4541,9 @@ class JourneyRunner:
         self.after_payload: dict[str, Any] = {}
         self.write_responses: dict[str, dict[str, Any]] = {}
         self.before_listings: dict[str, dict[str, Any]] = {}
-        #: ADLIFT_POST_REPORT_FIELDS, once the POST itself answered with the report.
-        self._adlift_post_report: dict[str, Any] | None = None
+        #: How the AdLift POST answered, with ADLIFT_POST_REPORT_FIELDS if it
+        #: answered with the report itself.
+        self._adlift_post: dict[str, Any] = {}
 
     # -- plumbing ---------------------------------------------------------
 
@@ -4745,8 +4824,9 @@ class JourneyRunner:
                 "scope-authorization",
             ):
                 return None
-            unusable = intake_malformed_fields(payload) or intake_unusable_fields(
-                _as_dict(self.scope.writes.get("decide")).get("action"), payload["parsedFields"]
+            decided = _as_dict(self.scope.writes.get("decide")).get("action")
+            unusable = intake_malformed_fields(payload, decided) or intake_unusable_fields(
+                decided, payload["parsedFields"]
             )
             if not self.result.check(
                 not unusable,
@@ -4782,12 +4862,21 @@ class JourneyRunner:
             "action"
         ) in {"revise", "duplicate"}:
             target = self.before_listings.get(str(self.scope.records.get("target_listing_id")))
+            malformed_target = intake_malformed_target(
+                _as_dict(self.scope.writes.get("decide")).get("action"), _as_dict(target)
+            )
             if not self.result.check(
                 target is not None
                 and _canonical_uuid(target.get("tenantId")) == self.scope.tenant_id
-                and not find_surrogate_values(target),
+                and not find_surrogate_values(target)
+                and not malformed_target,
                 "read:target_listing_binding",
-                "target listing must exist in the authorized tenant",
+                "target listing must exist in the authorized tenant"
+                + (
+                    f" with usable fields; missing or malformed: {malformed_target}"
+                    if target is not None and malformed_target
+                    else ""
+                ),
                 "business-data",
             ):
                 return None
@@ -4801,6 +4890,7 @@ class JourneyRunner:
             if not self.result.check(
                 _nonempty_str(snapshot_id)
                 and isinstance(prior_evidence, list)
+                and all(_nonempty_str(item) for item in prior_evidence)
                 and snapshot_id not in prior_evidence,
                 "read:target_snapshot_evidence",
                 f"intake.snapshotId={snapshot_id!r} must be a snapshot the target listing does not "
@@ -4991,8 +5081,14 @@ class JourneyRunner:
                 ):
                     return None
             state = _as_dict(self.identity(payload)).get("state", {})
+            issue = _as_dict(payload.get("issue"))
             if not self.result.check(
-                operations_transition_admissible(state, action, body),
+                operations_transition_admissible(state, action, body)
+                # The owner starts a history that is missing, never one that is null.
+                and not any(
+                    key in issue and issue[key] is None
+                    for key in ("workflowRecords", "outcomeReviews")
+                ),
                 "read:transition_admission", "authorized transition needs an admissible, non-noop business outcome", "business-data",
             ):
                 return None
@@ -5047,6 +5143,19 @@ class JourneyRunner:
                 "read:price_action_optimization",
                 f"{price_act} needs the plan's current production optimization for the same "
                 "plan, items, stores and source snapshots",
+                "business-data",
+            ):
+                return None
+        if self.spec.journey_id == "governance":
+            unreadable = [
+                key for key in ("decisions", "auditRows") if not _object_rows(payload.get(key))
+            ]
+            if not self.result.check(
+                not unreadable,
+                "read:governance_history",
+                "complete"
+                if not unreadable
+                else f"history the new decision must be told apart from is unreadable: {unreadable}",
                 "business-data",
             ):
                 return None
@@ -5410,14 +5519,17 @@ class JourneyRunner:
             self.result.write_readbacks[step.name] = self._served_bindings(
                 payload, step.response_bindings
             )
+            replayed = replayed_write_markers(payload)
             problems = (
-                (f" missing={missing}" if missing else "")
+                (f" replayed={replayed}" if replayed else "")
+                + (f" missing={missing}" if missing else "")
                 + (f" emptyLists={empty}" if empty else "")
                 + (f" mismatched={mismatched}" if mismatched else "")
             )
             if not self.result.check(
                 not response.failed
                 and response.status in step.expect
+                and not replayed
                 and not missing
                 and not empty
                 and not mismatched,
@@ -5528,26 +5640,23 @@ class JourneyRunner:
                     "data-binding",
                 ):
                     return False
-                raw_post_status = payload.get("status")
-                post_status = str(raw_post_status or "").strip().lower()
-                if post_status in {"failed", "cancelled"}:
-                    self.result.check(
+                # The status says which reply this is; the report must agree.
+                post_status = payload.get("status")
+                post_mode = (
+                    ADLIFT_POST_MODES.get(post_status) if isinstance(post_status, str) else None
+                )
+                reported = payload.get("reports") is not None
+                if post_mode is None or reported != (post_mode == ADLIFT_POST_SYNCHRONOUS):
+                    return self.result.check(
                         False,
                         "write:adlift_job:sync_result",
-                        f"status={post_status}",
+                        f"status={post_status!r} reports={'served' if reported else 'none'} "
+                        "(expected succeeded with its report, or queued/running without one)",
                         "worker",
                     )
-                    return False
-                if (
-                    post_status == "succeeded"
-                    or payload.get("reports") is not None
-                    or not isinstance(raw_post_status, (str, type(None)))
-                ):
+                self._adlift_post = {"post_mode": post_mode, "post_status": post_status}
+                if post_mode == ADLIFT_POST_SYNCHRONOUS:
                     sync_errors: list[str] = []
-                    if not isinstance(raw_post_status, (str, type(None))):
-                        sync_errors.append(f"status={raw_post_status!r} (expected a string)")
-                    if "created" in payload and payload.get("created") is not True:
-                        sync_errors.append(f"created={payload.get('created')!r} (expected True)")
                     expected_campaign_id = self.scope.records.get("campaign_id")
                     raw_post_reports = payload.get("reports")
                     post_campaign_ids = (
@@ -5594,7 +5703,7 @@ class JourneyRunner:
                         "worker",
                     ):
                         return False
-                    self._adlift_post_report = {
+                    self._adlift_post |= {
                         "post_report_count": len(raw_post_reports),
                         "post_report_campaign_ids": post_campaign_ids,
                         "post_report_provenance": post_prov,
@@ -6056,13 +6165,9 @@ class JourneyRunner:
             "status": status or None,
             # What the poll actually served, beside the id the POST returned.
             "readback": self._served_bindings(payload, job.result_bindings),
-            "post_mode": (
-                ADLIFT_POST_ASYNCHRONOUS
-                if self._adlift_post_report is None
-                else ADLIFT_POST_SYNCHRONOUS
-            ),
-            **copy.deepcopy(self._adlift_post_report or {}),
+            **copy.deepcopy(self._adlift_post),
         }
+        post_report = self._adlift_post.get("post_report_provenance")
         self.result.job_refs.append(ref)
         if not self.result.check(
             status == "succeeded",
@@ -6113,9 +6218,9 @@ class JourneyRunner:
             )
             mismatched.extend(job_prov_errors)
             if (
-                self._adlift_post_report is not None
+                post_report is not None
                 and job_prov is not None
-                and not _same_json(job_prov, self._adlift_post_report["post_report_provenance"])
+                and not _same_json(job_prov, post_report)
             ):
                 mismatched.append(
                     "job report provenance differs from synchronous POST /adlift/incrementality-jobs report"
@@ -6159,10 +6264,7 @@ class JourneyRunner:
             mismatched.extend(durable_errors)
             if job_prov is not None and durable_prov != job_prov:
                 mismatched.append("durable report provenance differs from job report provenance")
-            if (
-                self._adlift_post_report is not None
-                and not _same_json(durable_prov, self._adlift_post_report["post_report_provenance"])
-            ):
+            if post_report is not None and not _same_json(durable_prov, post_report):
                 mismatched.append("durable report provenance differs from synchronous POST report provenance")
         prev_id = (
             self.captured.get(job.previous_result_capture) if job.previous_result_capture else None
@@ -8806,16 +8908,21 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             job_prov = _as_dict(ref.get("job_report_provenance"))
             job_prov_snapshots = _nonempty_string_list(job_prov.get("source_snapshot_ids"))
             # The recorded branch decides what is due, never the fields left over.
+            post_status = ref.get("post_status")
+            post_ok = (
+                isinstance(post_status, str)
+                and post_status in ADLIFT_POST_MODES
+                and ref.get("post_mode") == ADLIFT_POST_MODES[post_status]
+            )
             if ref.get("post_mode") == ADLIFT_POST_SYNCHRONOUS:
                 post_ok = (
-                    _same_json(ref.get("post_report_count"), 1)
+                    post_ok
+                    and _same_json(ref.get("post_report_count"), 1)
                     and ref.get("post_report_campaign_ids") == [records.get("campaign_id")]
                     and _same_json(ref.get("post_report_provenance"), job_prov)
                 )
             else:
-                post_ok = ref.get("post_mode") == ADLIFT_POST_ASYNCHRONOUS and not any(
-                    key in ref for key in ADLIFT_POST_REPORT_FIELDS
-                )
+                post_ok = post_ok and not any(key in ref for key in ADLIFT_POST_REPORT_FIELDS)
             return (
                 _same_json(ref.get("job_report_count"), 1)
                 and ref.get("job_report_campaign_ids") == [records.get("campaign_id")]
@@ -9207,7 +9314,13 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 )
         if spec.journey_id == "governance":
             # The readback audits the decision, then the trail is audited again.
-            required_checks.extend(["readback:governance_written_decision", "audit:decision"])
+            required_checks.extend(
+                [
+                    "read:governance_history",
+                    "readback:governance_written_decision",
+                    "audit:decision",
+                ]
+            )
         if spec.journey_id == "franchise":
             required_checks.append("readback:written_record_identity")
         if spec.journey_id == "expansion":

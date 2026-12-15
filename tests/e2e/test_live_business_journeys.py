@@ -1246,7 +1246,7 @@ class BusinessWeb:
                         "sourceEvidence": [snapshot_id] if snapshot_id else [],
                         "sourceUrl": self.intake["originalUrl"],
                         "sourceListingId": facts.get("providerListingId") or "",
-                        "heatZoneId": self.intake["heatZoneId"], "address": facts["address"],
+                        "heatZoneId": self.intake.get("heatZoneId"), "address": facts["address"],
                         "rentPerMonth": facts["rent"], "areaPing": facts["areaPing"],
                         "floor": facts.get("floor") or "",
                     })
@@ -1720,6 +1720,7 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
             "status": "succeeded",
             "readback": {"job_id": "ALJ-77"},
             "post_mode": "asynchronous",
+            "post_status": "queued",
             "result_readback": {"report_id": "ALR-77", "campaign_id": "CMP-3001"},
             "job_report_count": 1,
             "job_report_campaign_ids": ["CMP-3001"],

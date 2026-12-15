@@ -2561,9 +2561,9 @@ def test_growth_adlift_sync_post_mismatch_fails_runner_and_gate(fault: str) -> N
     receipt, _, _ = fixtures.run(BadSyncAdLiftWeb())
     growth = receipt["journeys"]["growth"]
     assert growth["status"] == "FAILED"
-    expected_check = (
-        "job:business_result" if fault == "wrong_report_id" else "write:adlift_job:sync_result"
-    )
+    expected_check = {
+        "wrong_report_id": "job:business_result", "created_false": "write:adlift_job",
+    }.get(fault, SYNC_RESULT)
     assert growth["first_failure"]["check"] == expected_check
     assert "business_journey:growth" in fixtures.failing_checks(receipt)
     report = fixtures.gate_report(receipt)
@@ -5782,12 +5782,14 @@ def test_intake_revision_without_attributable_snapshot_blocks_before_writes(snap
 def _native_decision(
     path: Any, action: str, held: str, snapshot: str | None, *,
     url: str | None = "https://broker.example.invalid/B", cells: dict[str, Any] | None = None,
+    lost: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """One real ``decide_intake`` through its durable repository, as HTTP serves it.
 
     ``held`` names the match before the decision: the durable listing this
     decision may target ("same"), another listing ("other") or no match ("none").
-    ``cells`` replaces submitted fields; ``...`` leaves one out.
+    ``cells`` replaces submitted fields; ``...`` leaves one out. ``lost`` names
+    what the stored intake itself does not have.
     """
 
     from modules.listing.application.intake_authorization import (
@@ -5815,7 +5817,8 @@ def _native_decision(
 
     def decide(intake_id: str, action: str, rent: str, snapshot: str | None, match: Any,
                target: str | None = None, url: str | None = "https://broker.example.invalid/A",
-               cells: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+               cells: dict[str, Any] | None = None,
+               lost: tuple[str, ...] = ()) -> tuple[dict[str, Any], dict[str, Any]]:
         fields = {
             "address": {"normalizedValue": "Manual address 1"},
             "providerListingId": {"normalizedValue": "6001"},
@@ -5823,14 +5826,17 @@ def _native_decision(
             "areaPing": {"normalizedValue": "22.5"},
             **(cells or {}),
         }
-        bundle.operator_intake_repository.save_intake({
+        record = {
             "id": intake_id, "sourceId": "broker-desk", "tenantId": fixtures.TENANT,
             "heatZoneId": "HZ-01", "originalUrl": url,
             "policy": "ASSISTED_ENTRY_ONLY", "intakeMethod": "ASSISTED_MANUAL",
             "stage": "READY", "version": 1, "snapshotId": snapshot, "auditEvents": [],
             "parsedFields": {name: cell for name, cell in fields.items() if cell is not ...},
             "matchResult": match,
-        })
+        }
+        bundle.operator_intake_repository.save_intake(
+            {key: value for key, value in record.items() if key not in lost}
+        )
         before = mask_intake(principal, service.get_intake(intake_id))
         service.decide_intake(
             intake_id=intake_id, action=action, reason="Offline decision test",
@@ -5854,7 +5860,7 @@ def _native_decision(
     }
     rows_before = listings()
     before, after = decide("INTAKE-B", action, "54000", snapshot, match,
-                           listed if action == "revise" else None, url, cells)
+                           listed if action == "revise" else None, url, cells, lost)
     rows_after = listings()
     bundle.engine.close()
     return {"before": before, "after": after, "rows_before": rows_before,
@@ -5921,7 +5927,7 @@ def test_intake_rules_accept_what_the_native_owner_persists(
     assert native["before"]["originalUrl"] and masked["before"]["originalUrl"] is None
     for view in (native, masked):
         assert bj.intake_submission_changes(view["before"], view["after"]) == []
-        assert bj.intake_malformed_fields(view["before"]) == []
+        assert bj.intake_malformed_fields(view["before"], action) == []
         assert bj.intake_unusable_fields(action, view["before"]["parsedFields"]) == []
 
     if action not in {"create", "revise", "duplicate"}:
@@ -7352,7 +7358,7 @@ def test_native_create_without_a_url_is_accepted(tmp_path: Any, url: str | None)
     bj = fixtures.bj
     native = _native_decision(tmp_path, "create", "none", None, url=url)
     row = native["rows_after"][native["after"]["matchResult"]["targetListingId"]]
-    assert bj.intake_malformed_fields(native["before"]) == []
+    assert bj.intake_malformed_fields(native["before"], "create") == []
     source = bj.intake_listing_source("create", native["before"], None)
     assert bj.intake_listing_source_kept(row, source)
     for value in (False, 0, [], "https://other-portal.example.invalid/1"):
@@ -7378,3 +7384,337 @@ def test_workflow_history_is_compared_as_served_json() -> None:
     _assert_full(receipt)
     state["issue.workflowRecords"][0]["count"] = True
     _resealed_refusal(receipt, "operations")
+
+
+# A reply must agree with itself; what a write builds on is read first (round 23) --
+
+ADLIFT_JOBS_PATH = "/api/v1/adlift/incrementality-jobs"
+
+
+@pytest.mark.parametrize("value", [False, None, 0, 1, "true", []])
+def test_queued_adlift_reply_that_created_nothing_is_refused(value: Any) -> None:
+    web = _OneReplyWeb("POST", ADLIFT_JOBS_PATH, lambda p: p.update(created=value))
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "growth", "write:adlift_job")
+    assert f"created={value!r}" in receipt["journeys"]["growth"]["first_failure"]["detail"]
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+@pytest.mark.parametrize("created", [{}, {"created": True}])
+def test_pending_adlift_reply_is_asynchronous(status: str, created: dict[str, Any]) -> None:
+    web = _OneReplyWeb(
+        "POST", ADLIFT_JOBS_PATH, lambda p: p.update(status=status, reports=None, **created)
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_full(receipt)
+    ref = receipt["journeys"]["growth"]["job_refs"][0]
+    assert (ref["post_mode"], ref["post_status"]) == ("asynchronous", status)
+
+
+@pytest.mark.parametrize(
+    "status", ["invalid", "", " queued", "Succeeded", "partial", "failed", "cancelled", None, ...]
+)
+@pytest.mark.parametrize("base", [fixtures.BusinessWeb, _SyncAdLiftPostWeb])
+def test_adlift_reply_of_no_known_status_is_neither_mode(base: Any, status: Any) -> None:
+    class Web(base):  # type: ignore[valid-type, misc]
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (method, path) == ("POST", ADLIFT_JOBS_PATH) and resp.status == 202:
+                resp.payload["status"] = status
+                if status is ...:
+                    del resp.payload["status"]
+            return resp
+
+    receipt, _, _ = fixtures.run(Web())
+    _assert_only_journey_fails(receipt, "growth", SYNC_RESULT)
+    assert receipt["journeys"]["growth"]["job_refs"] == []
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+@pytest.mark.parametrize("reports", ["served", []])
+def test_pending_adlift_reply_may_not_carry_a_report(status: str, reports: Any) -> None:
+    class Web(_SyncAdLiftPostWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (method, path) == ("POST", ADLIFT_JOBS_PATH) and resp.status == 202:
+                resp.payload["status"] = status
+                if reports != "served":
+                    resp.payload["reports"] = reports
+            return resp
+
+    receipt, _, _ = fixtures.run(Web())
+    _assert_only_journey_fails(receipt, "growth", SYNC_RESULT)
+
+
+def test_succeeded_adlift_reply_needs_its_report() -> None:
+    web = _OneReplyWeb("POST", ADLIFT_JOBS_PATH, lambda p: p.update(status="succeeded"))
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "growth", SYNC_RESULT)
+
+
+@pytest.mark.parametrize("base", [fixtures.BusinessWeb, _SyncAdLiftPostWeb])
+@pytest.mark.parametrize("status", ["invalid", "other_mode", None, True, ["queued"], "lost"])
+def test_adlift_receipt_keeps_the_status_its_mode_came_from(base: Any, status: Any) -> None:
+    receipt, _, _ = fixtures.run(base())
+    _assert_full(receipt)
+    ref = receipt["journeys"]["growth"]["job_refs"][0]
+    if status == "lost":
+        del ref["post_status"]
+    elif status == "other_mode":
+        ref["post_status"] = "succeeded" if ref["post_status"] == "queued" else "queued"
+    else:
+        ref["post_status"] = status
+    _resealed_refusal(receipt, "growth")
+
+
+def test_native_adlift_route_marks_a_replay_the_runner_refuses() -> None:
+    from shared.api.idempotency import REPLAY_FIELD, apply_replay_marker
+
+    bj = fixtures.bj
+    assert REPLAY_FIELD in bj.FRESH_WRITE_MARKERS
+    assert bj.replayed_write_markers(apply_replay_marker({"id": 1}, replayed=False)) == []
+    assert bj.replayed_write_markers(apply_replay_marker({"id": 1}, replayed=True)) == [
+        f"{REPLAY_FIELD}=True"
+    ]
+    assert bj.replayed_write_markers({"created": True, "idempotentReplay": False}) == []
+
+
+_WRITE_REPLIES = [
+    ("operations", "/api/v1/operator/store-ops/issues/", "idempotentReplay", "write:transition"),
+    ("growth", "/api/v1/priceops/plans/", "idempotent_replay", "write:price_action"),
+    ("governance", "/api/v1/operator/governance/decisions", "idempotentReplay", "write:decision"),
+    ("franchise", "/api/v1/operator/shell/franchisee/reports", "idempotentReplay", "write:report"),
+]
+
+
+@pytest.mark.parametrize("journey_id,path,marker,check", _WRITE_REPLIES)
+@pytest.mark.parametrize("value", [True, False, None, 0])
+def test_write_reply_marked_as_a_replay_is_not_a_fresh_write(
+    journey_id: str, path: str, marker: str, check: str, value: Any
+) -> None:
+    class Web(fixtures.BusinessWeb):
+        changed = 0
+
+        def request(self, method: str, target: str, **kwargs: Any) -> fixtures.Resp:
+            resp = deepcopy(super().request(method, target, **kwargs))
+            if method == "POST" and target.startswith(path) and resp.status < 400:
+                resp.payload[marker] = value
+                self.changed += 1
+            return resp
+
+    web = Web()
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    if value is False:
+        _assert_full(receipt)
+    else:
+        _assert_only_journey_fails(receipt, journey_id, check)
+
+
+_UNREADABLE = [None, "rows", {}, [None], ["broken"], [{"id": "OLD"}, 1]]
+
+
+@pytest.mark.parametrize("action", ["create", "revise", "duplicate", "quarantine", "reject"])
+@pytest.mark.parametrize("rows", [*_UNREADABLE, ...])
+def test_unreadable_intake_audit_trail_blocks_before_any_write(action: str, rows: Any) -> None:
+    web = fixtures.BusinessWeb()
+    web.intake["auditEvents"] = rows
+    if rows is ...:
+        del web.intake["auditEvents"]
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    _assert_only_journey_fails(receipt, "intake", FIELDS, status="BLOCKED")
+    _assert_no_decision_was_made(web, receipt)
+    assert "auditEvents" in receipt["journeys"]["intake"]["first_failure"]["detail"]
+
+
+@pytest.mark.parametrize("action", ["create", "revise", "duplicate", "quarantine", "reject"])
+def test_only_create_needs_the_source_url_to_be_served(action: str) -> None:
+    web = fixtures.BusinessWeb()
+    del web.intake["originalUrl"]
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    if action != "create":
+        _assert_full(receipt)
+        return
+    _assert_only_journey_fails(receipt, "intake", FIELDS, status="BLOCKED")
+    _assert_no_decision_was_made(web, receipt)
+    assert "originalUrl" in receipt["journeys"]["intake"]["first_failure"]["detail"]
+
+
+@pytest.mark.parametrize("key,value", [("auditEvents", []), ("originalUrl", None)])
+def test_empty_trail_and_null_url_are_served_facts(key: str, value: Any) -> None:
+    web = fixtures.BusinessWeb()
+    web.intake[key] = value
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+
+
+@pytest.mark.parametrize("action", ["create", "revise", "duplicate", "quarantine", "reject"])
+def test_heat_zone_the_intake_leaves_out_follows_the_owner(tmp_path: Any, action: str) -> None:
+    web = fixtures.BusinessWeb()
+    del web.intake["heatZoneId"]
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    _assert_full(receipt)
+    if action != "create":
+        return
+    assert web.listings[-1]["heatZoneId"] is None
+    native = _native_decision(tmp_path, "create", "none", "snap-b", lost=("heatZoneId",))
+    row = native["rows_after"][native["after"]["matchResult"]["targetListingId"]]
+    assert "heatZoneId" not in native["before"] and row["heatZoneId"] is None
+
+
+@pytest.mark.parametrize("key", ["originalUrl", "auditEvents"])
+def test_native_owner_cannot_create_without_what_the_runner_requires(
+    tmp_path: Any, key: str
+) -> None:
+    with pytest.raises(KeyError, match=key):
+        _native_decision(tmp_path, "create", "none", "snap-b", lost=(key,))
+
+
+_NO_FLAG = [0, 1, 0.0, 1.0, None, "", "true", []]
+
+
+@pytest.mark.parametrize("flag", _NO_FLAG)
+@pytest.mark.parametrize("where", ["url", "rent", "unrelated"])
+@pytest.mark.parametrize("action", ["create", "reject"])
+def test_mask_flag_that_is_no_boolean_blocks_before_any_write(
+    action: str, where: str, flag: Any
+) -> None:
+    web = fixtures.BusinessWeb()
+    if where == "url":
+        web = _created_listing_web(sourceUrl=None, sourceUrl_masked=flag)
+        web.intake.update(originalUrl=None, originalUrl_masked=flag)
+        name = "originalUrl"
+    else:
+        web.intake["parsedFields"].setdefault(where, {"normalizedValue": "x"})["masked"] = flag
+        name = f"parsedFields.{where}"
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    _assert_only_journey_fails(receipt, "intake", FIELDS, status="BLOCKED")
+    _assert_no_decision_was_made(web, receipt)
+    assert name in receipt["journeys"]["intake"]["first_failure"]["detail"]
+    assert "broker.example.invalid" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("flag", _NO_FLAG)
+@pytest.mark.parametrize("held", [True, False, ...])
+def test_created_listing_may_not_serve_another_mask_flag(held: Any, flag: Any) -> None:
+    web = _created_listing_web(sourceUrl=None, sourceUrl_masked=flag)
+    web.intake["originalUrl"] = None
+    if held is not ...:
+        web.intake["originalUrl_masked"] = held
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", OUTCOME)
+
+
+@pytest.mark.parametrize("intake", [{}, {"originalUrl_masked": False}])
+@pytest.mark.parametrize("listing", [{}, {"sourceUrl_masked": False}])
+def test_mask_flag_that_is_false_or_absent_withholds_nothing(
+    intake: dict[str, Any], listing: dict[str, Any]
+) -> None:
+    web = _created_listing_web(**listing)
+    web.intake.update(intake)
+    web.intake["parsedFields"]["rent"]["masked"] = False
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_full(receipt)
+
+
+@pytest.mark.parametrize("action", ["revise", "duplicate"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        *(lambda row, v=value: row.update(sourceUrl=None, sourceUrl_masked=v) for value in _NO_FLAG),
+        lambda row: row.update(sourceUrl_masked=True),
+        *(lambda row, v=value: row.update(rentPerMonth=v) for value in (False, [], {})),
+        lambda row: row.update(floor=[]),
+    ],
+)
+def test_malformed_target_listing_blocks_before_any_write(action: str, change: Any) -> None:
+    web = fixtures.BusinessWeb()
+    change(web.listings[0])
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    _assert_only_journey_fails(receipt, "intake", "read:target_listing_binding", status="BLOCKED")
+    _assert_no_decision_was_made(web, receipt)
+    assert "broker.example.invalid" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("name", ["rentPerMonth", "areaPing", "floor"])
+def test_only_revise_needs_each_fact_of_its_target(name: str) -> None:
+    for action in ("revise", "duplicate"):
+        web = fixtures.BusinessWeb()
+        del web.listings[0][name]
+        receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+        if action == "duplicate":
+            _assert_full(receipt)
+            continue
+        _assert_only_journey_fails(
+            receipt, "intake", "read:target_listing_binding", status="BLOCKED"
+        )
+        _assert_no_decision_was_made(web, receipt)
+
+
+@pytest.mark.parametrize("action", ["revise", "duplicate"])
+@pytest.mark.parametrize("evidence", [[None], [""], [{"id": "snap-0"}]])
+def test_unreadable_target_evidence_blocks_before_any_write(action: str, evidence: Any) -> None:
+    web = fixtures.BusinessWeb()
+    web.listings[0]["sourceEvidence"] = evidence
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope(action))
+    _assert_only_journey_fails(receipt, "intake", "read:target_snapshot_evidence", status="BLOCKED")
+    _assert_no_decision_was_made(web, receipt)
+
+
+_HISTORIES = [
+    ("operations", "issue", "workflowRecords", "read:transition_admission"),
+    ("operations", "issue", "outcomeReviews", "read:transition_admission"),
+    ("growth", "plan", "approvals", None),
+    ("growth", "plan", "status_history", None),
+    ("expansion", "scenario", "approvals", "read:operator_solve_binding"),
+    ("governance", "governance", "decisions", "read:governance_history"),
+    ("governance", "governance", "auditRows", "read:governance_history"),
+    ("franchise", "store", "reports", "read:read_own_store:scope_binding"),
+]
+
+
+@pytest.mark.parametrize("journey_id,record,key,check", _HISTORIES)
+@pytest.mark.parametrize("rows", _UNREADABLE)
+def test_unreadable_history_blocks_its_journey_before_any_write(
+    journey_id: str, record: str, key: str, check: str | None, rows: Any
+) -> None:
+    web = fixtures.BusinessWeb()
+    getattr(web, record)[key] = deepcopy(rows)
+    receipt, _, _ = fixtures.run(web)
+    entry = receipt["journeys"][journey_id]
+    _assert_only_journey_fails(
+        receipt, journey_id, check or entry["first_failure"]["check"], status="BLOCKED"
+    )
+    assert entry["first_failure"]["check"].startswith("read:")
+    requests = entry["requests"]
+    assert requests["business_writes"] == requests["worker_or_provider_triggers"] == 0
+
+
+@pytest.mark.parametrize("key", ["workflowRecords", "outcomeReviews"])
+def test_issue_without_a_history_yet_is_admitted(key: str) -> None:
+    web = fixtures.BusinessWeb()
+    del web.issue[key]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+
+
+@pytest.mark.parametrize(
+    "journey_id,path",
+    [("operations", "issue.workflowRecords"), ("operations", "issue.outcomeReviews"),
+     ("expansion", "approvals"), ("governance", "decisions"), ("governance", "auditRows"),
+     ("intake", "auditEvents")],
+)
+@pytest.mark.parametrize("row", [None, "broken"])
+def test_receipt_with_an_unreadable_prior_history_is_refused(
+    journey_id: str, path: str, row: Any
+) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    for side in ("before", "after"):  # consistent on both sides, so only its shape is wrong
+        receipt["journeys"][journey_id][side]["state"][path].insert(0, row)
+    _resealed_refusal(receipt, journey_id)
