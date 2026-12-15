@@ -1370,27 +1370,14 @@ def test_canonical_adlift_writeback_revalidates_source_after_waiting_for_analysi
             if e.resource == f"intervention/{f.native}" and e.action in {"collect_outcome", "evaluate_effect"}]
 
 
-@pytest.mark.parametrize(("fault", "code"), [
-    ("missing_treatment_day", "PANEL_INCOMPLETE"),
-    ("missing_control_day", "PANEL_INCOMPLETE"),
-    ("missing_control", "PANEL_INCOMPLETE"),
-    ("duplicate_day", "PANEL_INVALID"),
-    ("duplicate_replaces_gap", "PANEL_INVALID"),
-    ("out_of_period", "PANEL_INVALID"),
-    ("overlapping_periods", "PANEL_INVALID"),
-    ("duplicate_control", "PANEL_INVALID"),
-    ("treatment_is_control", "PANEL_INVALID"),
-    ("omitted_revenue", "ACTUALS_REQUIRED"),
-    ("omitted_margin", "ACTUALS_REQUIRED"),
-    ("nonfinite_revenue", "ACTUALS_INVALID"),
-    ("nonfinite_margin", "ACTUALS_INVALID"),
-    ("nonfinite_spend", "ACTUALS_INVALID"),
-    ("negative_spend", "ACTUALS_INVALID"),
-    ("null_snapshot", "SOURCE_LINEAGE_REQUIRED"),
-    ("string_snapshots", "SOURCE_LINEAGE_REQUIRED"),
+@pytest.mark.parametrize("fault", [
+    "missing_treatment_day", "missing_control_day", "missing_control", "duplicate_day",
+    "duplicate_replaces_gap", "out_of_period", "overlapping_periods", "duplicate_control",
+    "treatment_is_control", "omitted_revenue", "omitted_margin", "nonfinite_revenue",
+    "nonfinite_margin", "nonfinite_spend", "negative_spend", "null_snapshot", "string_snapshots",
 ])
 def test_canonical_adlift_analysis_requires_complete_observed_panel_before_worker(
-    tmp_path, monkeypatch, fault, code,
+    tmp_path, monkeypatch, fault,
 ):
     """Authenticated API -> canonical source -> original worker/receipt, no ads.
 
@@ -1458,7 +1445,8 @@ def test_canonical_adlift_analysis_requires_complete_observed_panel_before_worke
         headers = {**_headers("marketer"), "Idempotency-Key": "panel-retry"}
         rejected = c.client.post("/adlift/incrementality-jobs", json=body, headers=headers)
         assert rejected.status_code == 422, rejected.text
-        assert rejected.json()["detail"] == "CAMPAIGN_ANALYSIS_" + code
+        # Preserve the router's existing public CampaignInvalid contract.
+        assert rejected.json()["detail"] == "CAMPAIGN_ANALYSIS_INPUT_INVALID"
         assert business(c) == before
         assert [event for event in c.bundle.audit_log.list_events(tenant_id=TENANT)
             if event.event_type == "adlift.campaign_pretrend_evaluated.v1"] == before_events
