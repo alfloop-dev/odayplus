@@ -1623,8 +1623,10 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                     if case == "cli_missing":
                         self.assertIn("Claude CLI is unavailable", error)
                     elif case == "renewable" or renewed:
-                        # Not misreported as a missing login: the record is what failed.
+                        # Not misreported as a missing login: the record is what failed,
+                        # and it is refused whatever the inbox policy says.
                         self.assertIn("login-copy record could not be read or written", error)
+                        self.assertNotIn("inbox fallback is disabled", error)
                     else:
                         self.assertIn("not authenticated", error)
                     if fault == "none":
