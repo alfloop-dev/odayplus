@@ -475,6 +475,7 @@ class InterventionOutcome:
     idempotency_key: str | None = None
     source_outcome_window: tuple[datetime, datetime] | None = None
     source_label_maturity_time: datetime | None = None
+    source_record_sha256: str = ""
 
     def observation_period(self, window: ObservationWindow) -> tuple[datetime, datetime, datetime]:
         """Preserve the measured period without shortening either maturity gate."""
@@ -549,6 +550,7 @@ class InterventionOutcome:
                 self.source_label_maturity_time.isoformat()
                 if self.source_label_maturity_time else None
             ),
+            "source_record_sha256": self.source_record_sha256,
         }
 
 

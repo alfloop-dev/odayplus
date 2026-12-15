@@ -4663,6 +4663,9 @@ def _priceops_store_actuals(c):
 
 
 def test_priceops_store_actuals_api_persists_unequal_values_and_replays_once(priceops_native_handoff):
+    import hashlib
+    import json
+
     from shared.infrastructure.persistence.audit_log import DurableAuditLog
     from shared.infrastructure.persistence.repositories import (
         DurableLabelRegistry,
@@ -4685,6 +4688,8 @@ def test_priceops_store_actuals_api_persists_unequal_values_and_replays_once(pri
         store = SqliteDocumentStore(reader)
         source = DurablePriceOpsRepository(store).get_evaluation("durable-plan")
         assert source.to_dict() == payload["evaluation"]
+        digest = hashlib.sha256(json.dumps(payload["evaluation"], sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
         assert source.actual_incremental_gross_margin == 75.0
         assert source.store_ids == ("native-store-a", "native-store-b")
         assert {row.store_id: (row.incremental_revenue, row.actual_incremental_gross_margin)
@@ -4698,6 +4703,11 @@ def test_priceops_store_actuals_api_persists_unequal_values_and_replays_once(pri
             assert case.outcome.treatment_store_ids == (case.store_id,)
             assert case.outcome.report_id == source.evaluation_id
             assert case.outcome.source_outcome_window == source.outcome_window
+            assert case.outcome.source_record_sha256 == digest
+            assert case.to_dict()["outcome"]["source_record_sha256"] == digest
+            [collected] = [event for event in DurableAuditLog(reader).list_events(tenant_id=c.tenant)
+                if event.resource == f"intervention/{iid}" and event.action == "collect_outcome"]
+            assert collected.metadata["source_record_sha256"] == digest
             assert "synthetic-observed-" + case.store_id[-1] in case.outcome.source_snapshot_ids
             assert "synthetic-observed-" + ("b" if case.store_id.endswith("a") else "a") not in case.outcome.source_snapshot_ids
         before = effects(c.engine)
@@ -4832,7 +4842,8 @@ def test_priceops_native_collection_verifies_canonical_source_without_writes(pri
 
 @pytest.mark.parametrize("entry", ["direct", "api", "sweep"])
 @pytest.mark.parametrize("fault", ["revenue", "margin", "observed_snapshots", "window", "maturity", "method",
-    "report_id", "foreign_plan", "execution", "handoff", "input_snapshots", "missing_owner"])
+    "report_id", "foreign_plan", "execution", "handoff", "input_snapshots", "missing_owner",
+    "reused_snapshot", "source_metadata", "removed_rows", "missing_digest"])
 def test_priceops_evaluation_rechecks_source_after_collection_without_writes(priceops_native_handoff, entry, fault):
     """The native outcome is not continuing authority for a changed source."""
     from dataclasses import replace
@@ -4871,6 +4882,19 @@ def test_priceops_evaluation_rechecks_source_after_collection_without_writes(pri
         plan = c.repository.get_plan("durable-plan")
         c.repository.save_plan(replace(plan, items=tuple(
             replace(item, source_snapshot_ids=("changed-input",)) for item in plan.items)))
+    elif fault == "reused_snapshot":
+        c.repository.save_evaluation(replace(source, store_results=tuple(
+            replace(row, source_snapshot_ids=("synthetic-price-input-" + row.store_id[-1],))
+            for row in source.store_results)))
+    elif fault == "source_metadata":
+        c.repository.save_evaluation(replace(source, generated_at=source.generated_at + timedelta(seconds=1)))
+    elif fault == "removed_rows":
+        margin = c.workflow.get(ids[0]).outcome.incremental_gross_margin
+        c.repository.save_evaluation(replace(source, store_results=(), store_ids=(), actual_incremental_gross_margin=margin))
+    elif fault == "missing_digest":
+        for iid in ids:
+            case = c.workflow.get(iid)
+            c.workflow.repository.save(replace(case, outcome=replace(case.outcome, source_record_sha256="")))
     else:
         c.workflow.priceops_repository = None
 
@@ -4902,6 +4926,36 @@ def test_priceops_evaluation_rechecks_source_after_collection_without_writes(pri
     assert effects(c.engine) == before
     assert [c.workflow.get(iid) for iid in ids] == cases
     assert all(c.labels.get(iid) is None for iid in ids)
+
+
+@pytest.mark.parametrize("priceops_native_handoff", [1], indirect=True)
+def test_priceops_immature_retry_rechecks_original_source_digest(priceops_native_handoff):
+    from dataclasses import replace
+
+    from tests.integration.test_priceops_activation_feature_flag import PLAN
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    [iid] = _priceops_activate_and_observe(c)
+    response = c.client.post(PLAN + "/evaluate", json=_priceops_observed_evaluation())
+    assert response.status_code == 200, response.text
+    source = c.repository.get_evaluation("durable-plan")
+    early = c.workflow.evaluate_effect(iid, actor="observation-worker", tenant_id=c.tenant,
+        now=EXEC_TIME + timedelta(days=29))
+    assert early.intervention.status is InterventionStatus.EVALUATING and not early.label.is_mature
+    c.repository.save_evaluation(replace(source, generated_at=source.generated_at + timedelta(seconds=1)))
+    before, case, label = effects(c.engine), c.workflow.get(iid), c.labels.get(iid)
+    with pytest.raises(InterventionError, match="priceops .*source"):
+        c.workflow.evaluate_effect(iid, actor="observation-worker", tenant_id=c.tenant,
+            now=EXEC_TIME + timedelta(days=36))
+    assert effects(c.engine) == before and c.workflow.get(iid) == case and c.labels.get(iid) == label
+    # Restoring the exact source permits the existing mature retry, not a new case.
+    c.repository.save_evaluation(source)
+    mature = c.workflow.evaluate_effect(iid, actor="observation-worker", tenant_id=c.tenant,
+        now=EXEC_TIME + timedelta(days=36))
+    assert mature.intervention.status is InterventionStatus.COMPLETED and mature.label.is_mature
+    assert mature.intervention.outcome == early.intervention.outcome
+    assert mature.label.outcome_window_end == source.outcome_window[1]
 
 
 def test_priceops_sweep_reads_persisted_store_actuals_without_revenue_override(priceops_native_handoff):

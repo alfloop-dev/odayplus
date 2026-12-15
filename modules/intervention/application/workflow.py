@@ -15,6 +15,8 @@ maintenance, cleaning). It enforces the ODP-MOD-05 / ODP-ML-05 guardrails:
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -911,6 +913,7 @@ class InterventionWorkflow:
         insufficiency_reason: str | None = None,
         source_outcome_window: tuple[datetime, datetime] | None = None,
         source_label_maturity_time: datetime | None = None,
+        source_record_sha256: str = "",
         expected_policy_version: str | None = None,
         expected_action_version: str | None = None,
         expected_dataset_version: str | None = None,
@@ -1065,6 +1068,7 @@ class InterventionWorkflow:
             idempotency_key=idempotency_key,
             source_outcome_window=source_outcome_window,
             source_label_maturity_time=source_label_maturity_time,
+            source_record_sha256=source_record_sha256,
         )
 
         if (
@@ -1104,6 +1108,7 @@ class InterventionWorkflow:
             "idempotency_key": candidate_outcome.idempotency_key,
             "source_outcome_window": candidate_outcome.to_dict()["source_outcome_window"],
             "source_label_maturity_time": candidate_outcome.to_dict()["source_label_maturity_time"],
+            "source_record_sha256": candidate_outcome.source_record_sha256,
         }
         if resolved_tenant is not None:
             audit_extra["tenant_id"] = resolved_tenant
@@ -1391,6 +1396,8 @@ class InterventionWorkflow:
                     or outcome.action_ref != evaluation.plan_id
                     or outcome.action_version != binding.get("action_version")
                     or outcome.report_id != evaluation.evaluation_id
+                    or not outcome.source_record_sha256
+                    or outcome.source_record_sha256 != self._priceops_source_digest(evaluation)
                     or outcome.source_outcome_window != evaluation.outcome_window
                     or outcome.source_label_maturity_time != evaluation.label_maturity_time
                     or outcome.measurement_method != evaluation.measurement_method
@@ -1400,6 +1407,15 @@ class InterventionWorkflow:
                         outcome.incremental_revenue != actuals.incremental_revenue
                         or not set(actuals.source_snapshot_ids) <= set(outcome.source_snapshot_ids)))):
                 raise InterventionError("priceops collected outcome differs from current source actuals")
+
+    @staticmethod
+    def _priceops_source_digest(evaluation: Any) -> str:
+        """Bind the full original evaluation, including metadata and row presence."""
+        try:
+            encoded = json.dumps(evaluation.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise InterventionError("priceops source evaluation is not canonical JSON") from exc
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _priceops_store_actuals(evaluation: Any, store_id: str) -> Any:
@@ -1576,6 +1592,7 @@ class InterventionWorkflow:
             report_id=str(getattr(evaluation, "evaluation_id", "") or "") or None,
             source_outcome_window=evaluation.outcome_window,
             source_label_maturity_time=evaluation.label_maturity_time,
+            source_record_sha256=self._priceops_source_digest(evaluation),
             evidence_assessable=True,
             expected_policy_version=expected_policy_version,
             expected_action_version=expected_action_version,
@@ -2493,6 +2510,7 @@ class InterventionWorkflow:
             outcome.insufficiency_reason,
             outcome.source_outcome_window,
             outcome.source_label_maturity_time,
+            outcome.source_record_sha256,
         )
 
     def _detect_overlapping_confounders(
