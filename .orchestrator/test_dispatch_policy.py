@@ -6652,3 +6652,52 @@ def test_repaired_worktree_restores_preemption_only_when_the_slot_is_needed(tmp_
         mock.patch.object(supervisor, "pid_is_alive", return_value=True),
     ):
         assert supervisor.higher_priority_ready_task_exists(cfg3, worker3, task_map3, state3) is False
+
+
+def test_poll_workers_keeps_the_finalize_worker_until_the_blocked_candidate_is_repaired(
+    tmp_path: Path,
+) -> None:
+    """The real `worker_lifecycle` preemption call, polled round after round."""
+    cfg, repo, candidate, task_map, worker, state = _lease_block_fixture(tmp_path)
+    cfg["supervisor"] = {"stall_after_seconds": 300}
+    status = {"tasks": list(task_map.values())}
+
+    def poll() -> None:
+        with (
+            mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}),
+            mock.patch.object(supervisor, "load_status", return_value=status),
+            mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+            mock.patch.object(supervisor, "load_provider_report", return_value={}),
+            mock.patch.object(supervisor, "retry_due_workers", return_value=False),
+            mock.patch.object(supervisor, "pid_is_alive", return_value=True),
+            mock.patch.object(supervisor, "detect_worker_failure", return_value=None),
+            mock.patch.object(supervisor, "worker_matches_current_assignment", return_value=True),
+            # The finalize worker sits at a clean terminal checkpoint, so the
+            # only thing protecting it is whether a candidate can take its slot.
+            mock.patch.object(supervisor, "worker_worktree_is_clean", return_value=True),
+            mock.patch.object(supervisor, "preserve_dead_worker_worktree"),
+            mock.patch.object(supervisor, "sync_preempted_task_status"),
+            mock.patch.object(supervisor, "write_activity_log"),
+            mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
+        ):
+            supervisor.poll_workers(cfg, state)
+        return terminate
+
+    with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD):
+        for _round in range(6):
+            _refuse_dirty_lease(cfg, state, candidate, task_map, repo)
+            terminate = poll()
+            terminate.assert_not_called()
+            assert worker["status"] == "running"
+        # Past every retry window: still nothing repaired, still not preempted.
+        _set_block_age(state, 3 * 3600)
+        terminate = poll()
+        terminate.assert_not_called()
+        assert worker["status"] == "running"
+
+        subprocess.run(["git", "add", "wip.py"], cwd=repo, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "save wip"], cwd=repo, capture_output=True, check=True)
+        terminate = poll()
+        terminate.assert_called_once_with(worker["pid"])
+        assert worker["status"] == "superseded"
+        assert "prioritize higher-priority" in worker["last_error"]
