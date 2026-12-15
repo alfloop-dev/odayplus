@@ -12,9 +12,19 @@ from modules.adlift.domain.incrementality import IncrementalityReport
 from shared.audit.integrity import canonical_json
 
 
+def _unsigned_zero(value: Any) -> Any:
+    """PostgreSQL JSONB stores -0.0 as 0.0; equal numbers must digest equally."""
+    if isinstance(value, dict):
+        return {key: _unsigned_zero(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unsigned_zero(item) for item in value]
+    return 0.0 if isinstance(value, float) and value == 0 else value
+
+
 def content_digest(value: Any) -> str:
+    """Compare a persisted record with its readback on either SQL dialect."""
     try:
-        return sha256(canonical_json(value).encode()).hexdigest()
+        return sha256(canonical_json(_unsigned_zero(value)).encode()).hexdigest()
     except (TypeError, ValueError, OverflowError) as exc:
         raise CampaignUnavailable("CAMPAIGN_CANONICAL_CONTENT_INVALID") from exc
 

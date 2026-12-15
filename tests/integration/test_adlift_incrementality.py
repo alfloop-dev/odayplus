@@ -1428,6 +1428,87 @@ def test_adlift_analysis_receipt_reaches_native_outcome_retry_and_readback_throu
         reader.close()
 
 
+def test_receipt_digest_ignores_only_the_sign_jsonb_drops_from_zero():
+    from modules.adlift.domain.campaign_authority import content_digest
+
+    stored, readback = {"rows": [{"slope": -0.0, "lift": -1.5}]}, {"rows": [{"slope": 0.0, "lift": -1.5}]}
+    assert content_digest(stored) == content_digest(readback)
+    for changed in ({"slope": 0.0, "lift": 1.5}, {"slope": None, "lift": -1.5}, {"slope": 1e-9, "lift": -1.5},
+            {"slope": False, "lift": -1.5}):
+        assert content_digest({"rows": [changed]}) != content_digest(readback)
+
+
+def test_adlift_native_outcome_flow_holds_on_postgresql(intake_blank_db, tmp_path, monkeypatch):
+    """The same authenticated routes on the production SQL dialect and lock path."""
+    from uuid import NAMESPACE_URL, UUID, uuid5
+
+    from shared.infrastructure.persistence import engine as engines
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+    from tests.integration.test_postgresql_persistence import _provision_canonical_schema
+
+    def canonical(value):  # PostgreSQL master data is keyed by UUID.
+        try:
+            return str(UUID(value))
+        except ValueError:
+            return str(uuid5(NAMESPACE_URL, value))
+
+    _provision_canonical_schema(intake_blank_db)
+    # The harness bundle's repositories are dialect-neutral; only its engine changes.
+    # This database carries the canonical schema, not the separate intake migration.
+    monkeypatch.setattr(engines, "SqliteEngine",
+        lambda _path: PostgresEngine(intake_blank_db.url(), validate_schema=False))
+    for name in ("STORE", "OTHER"):
+        monkeypatch.setattr(native_api, name, canonical(getattr(native_api, name)))
+    monkeypatch.setattr(native_api, "CONTROLS", tuple(map(canonical, native_api.CONTROLS)))
+
+    def keyed(model):
+        return lambda **values: model(**{
+            key: canonical(value) if key in {"store_id", "brand_id", "address_id"} else value
+            for key, value in values.items()})
+
+    for name in ("Store", "Brand", "AddressLocation"):
+        monkeypatch.setattr(native_api, name, keyed(getattr(native_api, name)))
+
+    stores = (native_api.STORE, native_api.OTHER)
+    with native_api.case(tmp_path / "audit-owner", monkeypatch) as c:
+        assert c.bundle.engine.dialect == "postgresql"
+        campaign = native_api.create(c, stores=stores)
+        assert native_api.analyze(c, campaign).status_code == 202
+        natives = [native_api.pending(c, campaign, store) for store in stores]
+        for native in natives:
+            assert native_api.decide(c, native).status_code == 200
+        for native in natives:
+            _execute_native(c, native)
+        panel = {"observations": _native_panel(campaign)}
+        early = native_api.analyze(c, campaign, key="executed-outcome", changes=panel)
+        assert early.status_code == 202, early.text
+        report = c.bundle.adlift_repository.history(campaign["campaign_id"])[-1]
+        assert native_api.analyze(c, campaign, key="another-outcome", changes=panel).status_code == 409
+        # The stored receipt stays readable and replays exactly after JSONB storage.
+        receipt = c.client.get("/adlift/incrementality-jobs/" + early.json()["job_id"],
+            headers=native_api._headers("marketer"))
+        assert receipt.status_code == 200, receipt.text
+        replay = native_api.analyze(c, campaign, key="executed-outcome", changes=panel)
+        assert replay.status_code == 202 and replay.json()["created"] is False, replay.text
+        for native in natives:
+            waiting = _evaluate_native(c, native, datetime(2026, 5, 21, tzinfo=UTC))
+            assert waiting.status_code == 200 and waiting.json()["status"] == "EVALUATING", waiting.text
+            done = _evaluate_native(c, native, datetime(2026, 6, 1, tzinfo=UTC))
+            assert done.status_code == 200 and done.json()["status"] == "COMPLETED", done.text
+    with native_api.case(tmp_path / "audit-owner", monkeypatch, seed=False) as reopened:
+        for native, row in zip(natives, report.store_results, strict=True):
+            saved = reopened.bundle.intervention_repository.get(native)
+            label = reopened.bundle.intervention_label_registry.get(native)
+            assert saved.outcome.report_id == label.report_id == report.report_id
+            assert saved.outcome.incremental_revenue == label.incremental_revenue == row.incremental_revenue
+            assert label.is_mature and label.outcome_qualified
+        events = [e for e in reopened.bundle.audit_log.list_events(tenant_id=native_api.TENANT)
+            if e.event_type == "intervention.lifecycle.v1" and e.action == "collect_outcome"]
+        assert sorted(e.resource for e in events) == sorted(f"intervention/{native}" for native in natives)
+        assert reopened.bundle.audit_log.verify_chain().ok
+
+
 def test_application_composes_adlift_analysis_with_the_native_outcome_workflow(tmp_path, monkeypatch):
     """The shipped factory, not only this suite's router harness, joins both owners."""
     from apps.api.app.routes import adlift
