@@ -7045,7 +7045,10 @@ def test_asking_about_a_checkout_leaves_its_index_unwritten(tmp_path: Path) -> N
     os.utime(readme, (later, later))
     before = fleet.index_bytes(fleet.worktree)
 
-    with fleet._native():
+    with (
+        fleet._native(),
+        mock.patch.object(common, "write_task_brief", side_effect=AssertionError("read-only probe generated context")),
+    ):
         refusal = dispatch_engine.worktree_takeover_refusal(
             fleet.config, fleet.state, fleet.candidate, REASON_OWNED_IN_PROGRESS, "Codex2"
         )
@@ -7386,17 +7389,21 @@ def test_native_takeover_checks_launch_requirements_before_ending_work(tmp_path:
     fleet.native_agent_gate = True
     if obstruction == "context_protected":
         fleet.candidate["protected_paths"] = ["AI_COLLABORATION_GUIDE.md"]
-        repair = lambda: fleet.candidate.pop("protected_paths")
+        def repair():
+            fleet.candidate.pop("protected_paths")
     elif obstruction == "origin_url_missing":
         fleet.git(fleet.checkout, "config", "--unset-all", "remote.origin.url")
         assert "origin" in fleet.git(fleet.checkout, "remote").splitlines()
-        repair = lambda: fleet.git(fleet.checkout, "config", "remote.origin.url", str(fleet.origin))
+        def repair():
+            fleet.git(fleet.checkout, "config", "remote.origin.url", str(fleet.origin))
     elif obstruction == "invalid_branch":
         fleet.candidate["branch"] = "task/.hidden"
-        repair = lambda: fleet.candidate.pop("branch")
+        def repair():
+            fleet.candidate.pop("branch")
     else:
         fleet.config["ready_dispatcher"]["enabled"] = False
-        repair = lambda: fleet.config["ready_dispatcher"].update(enabled=True)
+        def repair():
+            fleet.config["ready_dispatcher"].update(enabled=True)
     fleet.save_board()
     worker = fleet.occupy("Codex2")
     before = fleet.footprint()

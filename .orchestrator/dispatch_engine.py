@@ -10,6 +10,7 @@ import ai_status as runtime_ai_status
 import worker_workspace
 from common import (
     normalize_agent_id,
+    required_execution_context_files,
 )
 from common import (
     parse_iso_timestamp as parse_runtime_timestamp,
@@ -2306,15 +2307,8 @@ def agent_dispatch_loads(
             continue
         loads.setdefault(agent_name, []).append(priority)
 
-    queue_records = state.get("queue", {}).get("events", {})
-    for event in load_event_queue(config):
-        event_id = str(event.get("event_id") or "")
-        if not event_id:
-            continue
-        if event_id in active_event_ids:
-            continue
-        record = queue_records.get(event_id, {})
-        if record.get("status") in {"completed", "failed"}:
+    for event, takeable in _pending_dispatch_events(config, state):
+        if not takeable:
             continue
         reason = str(event.get("reason") or "")
         priority = dispatch_reason_priority(reason)
@@ -2551,13 +2545,138 @@ def _persisted_provider_report(config: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
-def _is_worker_occupancy_block(reason: str) -> bool:
-    """A refusal only because live workers fill the agent, which callers count themselves.
+def _pending_dispatch_events(config, state, task_map=None):
+    """Unheld events the native prune keeps, and whether preparation can lease.
 
-    A full quota group is not one of them: it is shared with other agents, so
-    ending this worker need not make room in it.
+    A refused retry still serves its task (no duplicate wake), but reserves no
+    physical process. This is shared by selection and priority interruption.
     """
-    return auto_dispatch_block_is_temporary_capacity(reason) and not reason.startswith("quota group")
+    try:
+        events = load_event_queue(config)
+    except KeyError:
+        events = []
+    if not events:
+        return
+    if task_map is None:
+        task_map = task_index_from_status(config, load_status(config))
+    active_statuses = active_worker_statuses(config)
+    records = (state.get("queue") or {}).get("events") or {}
+    for event in events:
+        event_id = str(event.get("event_id") or "")
+        if not event_id:
+            continue
+        related = [w for w in (state.get("workers") or {}).values() if w.get("queue_event_id") == event_id]
+        holders = queue_event_holders(state, event_id)
+        if any(worker_counts_as_active_capacity(config, w, active_statuses) for w in holders):
+            continue
+        record = records.get(event_id, {})
+        if record.get("status") in {"completed", "failed"} or queue_event_is_orphaned(config, event, record, related):
+            continue
+        if _supervisor_module().stale_dispatch_skip_message(config, event, task_map):
+            continue
+        task = task_map.get(str(event.get("task_id") or ""))
+        target = str(event.get("target_display_name") or display_name_for(config, event.get("target_agent")))
+        takeable = task is None or worktree_takeover_refusal(
+            config, state, task, str(event.get("reason") or ""), target
+        ) is None
+        yield event, takeable
+
+
+def _available_dispatch_slots(config, state, agent_id, provider_report=None, *, pending=None):
+    """Run native admission and physical-slot selection against virtual leases.
+
+    Never infer admission from a refusal string or the number of configured
+    slots: disabled/paused slots and shared pool quotas still apply. The
+    virtual worker map is local; no queue, worker or worktree lease is changed.
+    """
+    if not ready_dispatch_settings(config).get("enabled", True):
+        return []
+    active_statuses = active_worker_statuses(config)
+    virtual = {**state, "workers": dict(state.get("workers") or {})}
+
+    def reserve(target):
+        target = normalize_agent_id(target)
+        if agent_auto_dispatch_block_reason(config, virtual, target, provider_report):
+            return None
+        active_count = sum(
+            worker_counts_as_active_capacity(config, w, active_statuses)
+            and worker_logical_dispatch_agent_id(config, w) == target
+            for w in virtual["workers"].values()
+        )
+        if active_count >= agent_dispatch_capacity(config, target):
+            return None
+        slot = select_dispatch_agent_id(config, virtual, target, active_statuses, provider_report)
+        if slot is None:
+            return None
+        key = f"__dispatch_reservation_{len(virtual['workers'])}"
+        virtual["workers"][key] = {
+            "run_id": key, "agent_id": slot, "logical_agent_id": target,
+            "status": "running", "provider": (config.get("agents", {}).get(target) or {}).get("provider"),
+            "quota_group": agent_quota_group_id(config, target),
+        }
+        return slot
+
+    for event, takeable in pending if pending is not None else _pending_dispatch_events(config, state):
+        if takeable:
+            reserve(event.get("target_agent") or event.get("target_display_name"))
+    slots = []
+    for _ in range(agent_dispatch_capacity(config, agent_id)):
+        slot = reserve(agent_id)
+        if slot is None:
+            break
+        slots.append(slot)
+    return slots
+
+
+def _helper_dispatch_eligible(
+    config, state, task, target_agent, task_map, agent_loads, provider_report=None,
+    *, active_quota_counts=None, pending_quota_counts=None, dispatchable_agent_ids=None, handoffs=None,
+):
+    """The helper lane's existing eligibility rule, for selection and interruption."""
+    settings = ready_dispatch_settings(config)
+    helper = settings.get("helper_execution_lease", {}) or {}
+    if not helper.get("enabled", True):
+        return False
+    schema = config.get("schema", {})
+    owner = task.get(schema.get("assignee_field", "owner"))
+    reviewer = task.get(schema.get("reviewer_field", "reviewer"))
+    target = normalize_agent_id(target_agent)
+    claim = task.get("helper_execution_lease") or {}
+    live = helper_claim_is_live(claim)
+    statuses = {str(s).lower() for s in helper.get("claimable_statuses", ["todo", "in_progress"])}
+    status = str(task.get("status") or "").lower()
+    if (
+        status not in statuses or status in {"review", "review_approved", "blocked", "done"}
+        or task_is_human_gate(task) or bool(task.get("non_dispatchable"))
+        or is_human_gate_agent(str(task.get("waiting_for") or ""))
+        or is_human_gate_agent(str(owner or ""))
+        or target in {normalize_agent_id(str(owner or "")), normalize_agent_id(str(reviewer or ""))}
+        or runtime_ai_status.merge_group_recovery_publication_pending(
+            task, handoffs if handoffs is not None else load_status(config).get("handoffs")
+        )
+        or not dependencies_satisfied(task, task_map, normalized_status_set(settings.get("dependency_done_statuses"), ["done"]))
+    ):
+        return False
+    if live:
+        return normalize_agent_id(str(claim.get("claimed_by") or "")) == target
+    dispatch_state = state.get("ready_dispatcher", {}) or {}
+    chair_max = int((((state.get("capacity_controller") or {}).get("chair_decision") or {}).get(
+        "max_helper_claims", helper.get("max_claims_per_tick", 4))) or 0)
+    max_helper = min(int(helper.get("max_claims_per_tick", 4)), chair_max)
+    active_claims = sum(
+        helper_claim_is_live(t.get("helper_execution_lease") or {})
+        and normalize_agent_id(str((t.get("helper_execution_lease") or {}).get("claimed_by") or "")) == target
+        for t in task_map.values()
+    )
+    return (
+        int(dispatch_state.get("helper_dispatches_this_tick", 0) or 0) < max_helper
+        and active_claims < int(helper.get("max_claims_per_agent", 2))
+        and (not helper.get("require_owner_saturated", True) or helper_owner_is_saturated(
+            config, task, agent_loads, helper, state=state, provider_report=provider_report,
+            active_quota_counts=active_quota_counts, pending_quota_counts=pending_quota_counts,
+            dispatchable_agent_ids=dispatchable_agent_ids,
+        ))
+    )
 
 @_entrypoint
 
@@ -2579,6 +2698,13 @@ def higher_priority_ready_task_exists(
     agent_name = display_name_for(config, logical_agent_id)
     current_task_id = str(worker.get("task_id") or "")
     settings = ready_dispatch_settings(config)
+    if not settings.get("enabled", True):
+        return False
+    effective_state = state or {"workers": {str(worker.get("run_id") or "__current__"): worker}, "queue": {"events": {}}}
+    reserved_task_ids = effective_state.get("_priority_yield_task_ids")
+    report = _persisted_provider_report(config)
+    pending = list(_pending_dispatch_events(config, effective_state, task_map))
+    loads = agent_dispatch_loads(config, effective_state, active_worker_statuses(config))
     active_statuses = active_worker_statuses(config)
     review_statuses = normalized_status_set(settings.get("review_statuses"), ["review"])
     dependency_done_statuses = normalized_status_set(settings.get("dependency_done_statuses"), ["done"])
@@ -2594,7 +2720,7 @@ def higher_priority_ready_task_exists(
     urgent_priority_cutoff = dispatch_reason_priority(REASON_OWNED_FINALIZE)
 
     for task_id, task in task_map.items():
-        if task_id == current_task_id:
+        if task_id == current_task_id or task_id in (reserved_task_ids or ()):
             continue
         if task_is_sidecar(task) and not task_is_sidecar(current_task or {}):
             continue
@@ -2648,8 +2774,17 @@ def higher_priority_ready_task_exists(
             dependencies_done_statuses=dependency_done_statuses,
             readiness_force_refresh=False,
         )
-        if candidate_priority is None:
-            continue
+        if candidate_priority in {None, 4}:
+            if not _helper_dispatch_eligible(config, effective_state, task, agent_name, task_map, loads, report):
+                continue
+            candidate_priority = 4
+            # Helpers are a last resort, not a reason to end a worker while
+            # the eligible owner can take the card in an already free slot.
+            owner_id = normalize_agent_id(str(task.get(owner_field) or ""))
+            if agent_can_take_task(config, str(task.get(owner_field) or ""), task, role=ROLE_OWNER) and _available_dispatch_slots(
+                config, effective_state, owner_id, report, pending=pending
+            ):
+                continue
         # The other half of the dispatcher's own gate: role/provider policy,
         # disabled and sidecar-only agents. `dispatch_priority_for_task` answers
         # "is this work ready", not "may this agent be given it", and preemption
@@ -2676,77 +2811,13 @@ def higher_priority_ready_task_exists(
     if not higher_priority_task_ids:
         return False
 
-    effective_state = state or {
-        "workers": {str(worker.get("run_id") or "__current__"): worker},
-        "queue": {"events": {}},
-    }
-    occupied_count = 0
-    active_event_ids: set[str] = set()
-    unheld_events: list[dict[str, Any]] = []
-
-    for other in (effective_state.get("workers", {}) or {}).values():
-        if not worker_counts_as_active_capacity(config, other, active_statuses):
-            continue
-        other_agent_id = worker_logical_dispatch_agent_id(config, other)
-        if display_name_for(config, other_agent_id) != agent_name:
-            continue
-        occupied_count += 1
-        event_id = str(other.get("queue_event_id") or "")
-        if event_id:
-            active_event_ids.add(event_id)
-
-    queue_records = (effective_state.get("queue", {}) or {}).get("events", {}) or {}
-    # Whether a task is served is the dispatcher's own fleet-wide answer: it skips
-    # any task a worker is running or a live event will deliver, whoever the agent
-    # is. A P0 its helper already executes is not waiting for its owner's slot.
-    # Only capacity below is counted per agent.
     _active_agents, served_task_agents = active_worker_indexes(effective_state, active_statuses, config)
     served_task_ids = {task_id for task_id, _agent in served_task_agents}
-    try:
-        queued_events = load_event_queue(config)
-    except KeyError:
-        queued_events = []
-    for event in queued_events:
-        event_id = str(event.get("event_id") or "")
-        if not event_id:
-            continue
-        record = queue_records.get(event_id, {})
-        if record.get("status") in {"completed", "failed"}:
-            continue
-        # Live means the queue prune, which runs before the next dispatch, keeps
-        # it: not an orphan, and not a wake gone stale (reassigned, gated, out of
-        # policy) with no active worker holding it. One the prune drops neither
-        # serves its task nor holds a slot, and counting it would end a worker
-        # for capacity that is already free.
-        related_workers = [
-            other
-            for other in (effective_state.get("workers", {}) or {}).values()
-            if other.get("queue_event_id") == event_id
-        ]
-        if queue_event_is_orphaned(config, event, record, related_workers):
-            continue
-        # The prune's own staleness question (owner notifications included),
-        # not this module's execution-only half of it.
-        if _supervisor_module().stale_dispatch_skip_message(config, event, task_map) and not any(
-            holder.get("status") in active_statuses for holder in queue_event_holders(effective_state, event_id)
-        ):
-            continue
-        if event.get("task_id"):
-            served_task_ids.add(str(event["task_id"]))
-        target_agent = str(event.get("target_display_name") or display_name_for(config, str(event.get("target_agent") or "")))
-        if target_agent == agent_name and event_id not in active_event_ids:
-            occupied_count += 1
-            unheld_events.append(event)
-
-    agent_capacity = agent_dispatch_capacity(config, logical_agent_id)
+    served_task_ids.update(str(event.get("task_id")) for event, _takeable in pending if event.get("task_id"))
     unserved_higher_priority = higher_priority_task_ids - served_task_ids
-    if len(unserved_higher_priority) <= max(0, agent_capacity - occupied_count):
+    free_slots = len(_available_dispatch_slots(config, effective_state, logical_agent_id, report, pending=pending))
+    if len(unserved_higher_priority) <= free_slots:
         return False
-    # The agent half of the dispatcher's gate: the launch asks
-    # `agent_auto_dispatch_block_reason`, then for a slot, before it prepares
-    # anything. A paused or unready agent gets nothing from a freed slot. Asked
-    # of the fleet as it would be with this worker ended, so the slot it holds
-    # is not itself the reason; the slots are counted here, not by that answer.
     worker_run_id = str(worker.get("run_id") or "")
     freed_state = {
         **effective_state,
@@ -2756,27 +2827,8 @@ def higher_priority_ready_task_exists(
             if other is not worker and not (worker_run_id and str(other.get("run_id") or run_id) == worker_run_id)
         },
     }
-    report = _persisted_provider_report(config)
-    agent_block = agent_auto_dispatch_block_reason(config, freed_state, logical_agent_id, report)
-    if agent_block and not _is_worker_occupancy_block(agent_block):
+    if len(_available_dispatch_slots(config, freed_state, logical_agent_id, report, pending=pending)) <= free_slots:
         return False
-    if select_dispatch_agent_id(config, freed_state, logical_agent_id, active_statuses, report) is None:
-        return False
-    # A queued wake with no worker yet holds a slot only if its own launch
-    # would: the launch marks a refused preparation failed and leases nothing.
-    # Its task stays served -- the retry is still on its way, and is not sent
-    # twice -- but the slot it was counted for is free for another card.
-    for event in unheld_events:
-        event_task = task_map.get(str(event.get("task_id") or ""))
-        if event_task is None:
-            continue
-        if worktree_takeover_refusal(
-            config, effective_state, event_task, str(event.get("reason") or ""), agent_name
-        ) is not None:
-            occupied_count -= 1
-            if len(unserved_higher_priority) <= max(0, agent_capacity - occupied_count):
-                return False
-    free_slots = max(0, agent_capacity - occupied_count)
     # The worktree half of the dispatcher's gate. A candidate the workspace
     # preparation would refuse (uncommitted changes, an unfinished git
     # operation, the wrong branch, an unresolvable submitted commit) is refused
@@ -2794,6 +2846,8 @@ def higher_priority_ready_task_exists(
         ):
             takeable += 1
             if takeable > free_slots:
+                if reserved_task_ids is not None:
+                    reserved_task_ids.add(task_id)
                 return True
     return False
 
@@ -3090,16 +3144,17 @@ def worktree_takeover_refusal(
     fleet's worktree root. Without either the takeover cannot be confirmed, and
     an unconfirmed takeover is a refusal: the running worker keeps its slot.
     """
-    request = DeliveryRequest(
-        agent_id=normalize_agent_id(str(target_agent or "")),
-        provider="",
-        delivery_mode="",
-        message="",
-        task_id=str(task.get("id") or ""),
-        reason=reason,
-        metadata={"task": task},
-    )
     try:
+        request = DeliveryRequest(
+            agent_id=normalize_agent_id(str(target_agent or "")),
+            provider="",
+            delivery_mode="",
+            message="",
+            task_id=str(task.get("id") or ""),
+            reason=reason,
+            context_files=required_execution_context_files(str(task.get("id") or "")),
+            metadata={"task": task},
+        )
         return worker_workspace.worker_workspace_lease_refusal(config, state, request, target_agent=target_agent)
     except Exception as exc:
         # The launch fails closed on an unreadable record or checkout; so does
@@ -3490,7 +3545,11 @@ def dispatch_ready_tasks(
     pending_task_ids = {task_id for task_id, _agent_id in pending_task_agents if task_id}
     agent_loads = agent_dispatch_loads(config, state, active_statuses)
     active_quota_counts = active_quota_group_counts(config, state, active_statuses)
-    pending_quota_counts = queued_quota_group_counts(config, state)
+    pending_quota_counts: dict[str, int] = {}
+    for event, takeable in _pending_dispatch_events(config, state, task_map):
+        group = agent_quota_group_id(config, str(event.get("target_agent") or ""))
+        if takeable and group:
+            pending_quota_counts[group] = pending_quota_counts.get(group, 0) + 1
 
     changed = metadata_repaired or review_states_repaired or claims_released
     if report_narrowed_helper_claimable_statuses(config, state, settings):
@@ -3624,22 +3683,14 @@ def dispatch_ready_tasks(
         target_agent = display_name_for(config, agent_id)
         if agent_auto_dispatch_block_reason(config, state, agent_id, provider_report):
             continue
-        # A logical agent without explicit worker slots can run only one
-        # process at a time. Do not build a same-agent queue backlog.
-        if not logical_worker_slot_ids(config, agent_id) and (
-            agent_id in active_agents or agent_id in pending_agents
-        ):
-            continue
         quota_limit = account_pool_effective_concurrency(config, state, agent_id)
         quota_group = agent_quota_group_id(config, agent_id)
         quota_used = active_quota_counts.get(quota_group, 0) + pending_quota_counts.get(quota_group, 0)
         if quota_limit is not None and quota_group and quota_used >= quota_limit:
             continue
-        agent_capacity = agent_dispatch_capacity(config, agent_id)
-        current_agent_load = len(agent_loads.get(target_agent, []))
-        if current_agent_load >= agent_capacity:
+        available_agent_slots = len(_available_dispatch_slots(config, state, agent_id, provider_report))
+        if available_agent_slots <= 0:
             continue
-        available_agent_slots = agent_capacity - current_agent_load
         if quota_limit is not None and quota_group:
             available_agent_slots = min(available_agent_slots, max(0, quota_limit - quota_used))
             if available_agent_slots <= 0:
@@ -3984,83 +4035,13 @@ def dispatch_ready_tasks(
                         reason = "owned_ready_dispatch"
                         priority = 3
 
-                    helper_settings = settings.get("helper_execution_lease", {}) or {}
-                    if reason is None and helper_settings.get("enabled", True):
-                        claimable_statuses = {
-                            str(value).lower()
-                            for value in helper_settings.get("claimable_statuses", ["todo", "in_progress"])
-                        }
-                        claim = task.get("helper_execution_lease") or {}
-                        claimed_by = normalize_agent_id(str(claim.get("claimed_by") or ""))
-                        existing_claim_live = helper_claim_is_live(claim)
-                        independent = norm_target not in {norm_task_owner, norm_task_reviewer}
-                        owner_saturated = helper_owner_is_saturated(
-                            config,
-                            task,
-                            agent_loads,
-                            helper_settings,
-                            state=state,
-                            provider_report=provider_report,
-                            active_quota_counts=active_quota_counts,
-                            pending_quota_counts=pending_quota_counts,
-                            # Truthy, matching how `agent_sequence` above resolves the
-                            # override: an empty list means "no subset given", not "no
-                            # agent is dispatchable". Reading it as the latter made
-                            # every owner look undispatchable to the saturation check.
-                            dispatchable_agent_ids=agent_ids_override or None,
-                        )
-                        helper_dispatches = int(dispatch_state.get("helper_dispatches_this_tick", 0) or 0)
-                        chair_max = int(
-                            ((state.get("capacity_controller", {}) or {}).get("chair_decision", {}) or {}).get(
-                                "max_helper_claims", helper_settings.get("max_claims_per_tick", 4)
-                            )
-                            or 0
-                        )
-                        max_helper = min(int(helper_settings.get("max_claims_per_tick", 4)), chair_max or 0)
-                        active_claims_for_agent = sum(
-                            1
-                            for candidate in tasks
-                            if helper_claim_is_live(candidate.get("helper_execution_lease") or {})
-                            and normalize_agent_id(
-                                str((candidate.get("helper_execution_lease") or {}).get("claimed_by") or "")
-                            )
-                            == norm_target
-                        )
-                        can_acquire_new_helper = (
-                            helper_dispatches < max_helper
-                            and active_claims_for_agent < int(helper_settings.get("max_claims_per_agent", 2))
-                        )
-                        if (
-                            task_status in claimable_statuses
-                            and task_status not in {"review", "review_approved", "blocked", "done"}
-                            and not task_is_human_gate(task)
-                            and not bool(task.get("non_dispatchable"))
-                            and not is_human_gate_agent(str(task.get("waiting_for") or ""))
-                            and not is_human_gate_agent(str(task_owner or ""))
-                            # Publishing the merged PR of an owner-returned
-                            # merge_group recovery is owner-only (the publisher
-                            # refuses any helper), so a helper lease on it could
-                            # only fail and hold the task's lock against its
-                            # owner. The owner keeps waiting for capacity.
-                            and not runtime_ai_status.merge_group_recovery_publication_pending(
-                                task, status.get("handoffs")
-                            )
-                            and dependencies_satisfied(task, task_map, dependency_done_statuses)
-                            and independent
-                            and (
-                                (existing_claim_live and claimed_by == norm_target)
-                                or (
-                                    (not existing_claim_live)
-                                    and can_acquire_new_helper
-                                    and (
-                                        owner_saturated
-                                        or not helper_settings.get("require_owner_saturated", True)
-                                    )
-                                )
-                            )
-                        ):
-                            reason = REASON_HELPER_CLAIM
-                            priority = 4
+                    if reason is None and _helper_dispatch_eligible(
+                        config, state, task, target_agent, task_map, agent_loads, provider_report,
+                        active_quota_counts=active_quota_counts, pending_quota_counts=pending_quota_counts,
+                        dispatchable_agent_ids=agent_ids_override or None, handoffs=status.get("handoffs"),
+                    ):
+                        reason = REASON_HELPER_CLAIM
+                        priority = 4
 
                     if reason is not None and not agent_can_take_task(
                         config, target_agent, task, role=dispatch_reason_role(reason)

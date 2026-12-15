@@ -2107,6 +2107,19 @@ def write_task_brief(config: dict[str, Any], task_id: str | None) -> Path | None
     return path
 
 
+def required_execution_context_files(task_id: str | None, *, brief: Path | None = None) -> list[str]:
+    """Mandatory worker context names without generating briefs or source caches."""
+    files = ["AI_COLLABORATION_GUIDE.md"]
+    if task_id:
+        files.append(relpath(brief or task_brief_path(task_id)))
+    if WORKER_ANCHOR_SPEC_PATH.exists():
+        files.append(relpath(WORKER_ANCHOR_SPEC_PATH))
+    if CLOSEOUT_SPEC_PATH.exists():
+        files.append(relpath(CLOSEOUT_SPEC_PATH))
+    files.append("ai-status.json")
+    return unique_strings(files)
+
+
 def execution_context_files(config: dict[str, Any], task_id: str | None) -> list[str]:
     files = ["AI_COLLABORATION_GUIDE.md"]
     try:
@@ -2155,13 +2168,7 @@ def execution_context_files(config: dict[str, Any], task_id: str | None) -> list
         files.append("ai-status.json")
         return unique_strings(files)
 
-    if brief is not None:
-        files.append(relpath(brief))
-    if WORKER_ANCHOR_SPEC_PATH.exists():
-        files.append(relpath(WORKER_ANCHOR_SPEC_PATH))
-    if CLOSEOUT_SPEC_PATH.exists():
-        files.append(relpath(CLOSEOUT_SPEC_PATH))
-    files.append("ai-status.json")
+    files.extend(required_execution_context_files(task_id if brief is not None else None, brief=brief))
     return unique_strings(files)
 
 

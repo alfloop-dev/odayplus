@@ -342,16 +342,23 @@ class LeaseRefusalParityTests(unittest.TestCase):
         return head
 
     def _footprint(self) -> tuple:
-        seen = [self._out(self.checkout, "for-each-ref"), self._out(self.checkout, "worktree", "list", "--porcelain")]
-        if (self.worktree / ".git").exists():
-            seen += [
-                self._out(self.worktree, "status", "--porcelain=v2", "--branch", "--untracked-files=all"),
-                self._out(self.worktree, "ls-files", "--stage"),
-            ]
-        return tuple(seen)
+        trees = [self.checkout] + ([self.worktree] if (self.worktree / ".git").exists() else [])
+        indexes = []
+        for tree in trees:
+            index = Path(self._out(tree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+            indexes.append(index.read_bytes() if index.exists() else None)
+        with mock.patch.dict(os.environ, {"GIT_OPTIONAL_LOCKS": "0"}):
+            seen = [self._out(self.checkout, "for-each-ref"), self._out(self.checkout, "worktree", "list", "--porcelain")]
+            if (self.worktree / ".git").exists():
+                seen += [
+                    self._out(self.worktree, "status", "--porcelain=v2", "--branch", "--untracked-files=all"),
+                    self._out(self.worktree, "ls-files", "--stage"),
+                ]
+        return (tuple(indexes), *seen)
 
     def _assert_parity(
-        self, refusal: str | None, *, reason: str = "owned_in_progress_dispatch", agent: str = "Codex", **task
+        self, refusal: str | None, *, reason: str = "owned_in_progress_dispatch", agent: str = "Codex",
+        context_files: list[str] | None = None, **task
     ) -> supervisor.DeliveryRequest:
         record = {"id": self.TASK, "owner": "Codex", **task}
         config = self._config()
@@ -363,6 +370,7 @@ class LeaseRefusalParityTests(unittest.TestCase):
             message="wake",
             task_id=self.TASK,
             reason=reason,
+            context_files=context_files or [],
             metadata={"task": record},
         )
         before, state_before = self._footprint(), json.dumps(self.state, sort_keys=True)
@@ -635,6 +643,43 @@ class LeaseRefusalParityTests(unittest.TestCase):
         self._lock(worktree, "ORIG_HEAD")
         self._lock(worktree, f"refs/heads/{self.BRANCH}")
         self._assert_parity(None, **self._review(self.base_one))
+
+    def test_a_remote_name_without_a_url_is_not_a_fetch_target(self) -> None:
+        self._git(self.checkout, "config", "--unset-all", "remote.origin.url")
+        self.assertIn("origin", self._out(self.checkout, "remote").splitlines())
+        self.assertEqual(self._out(self.checkout, "rev-parse", "origin/dev"), self.base_one)
+        self._assert_parity("missing_origin_remote")
+
+    def test_git_rejects_hidden_components_and_dot_suffixes_before_any_checkout(self) -> None:
+        for branch in ("task/.hidden", "task/trailing.", "task/x.lock/child", "task//child", "task/control\x01"):
+            with self.subTest(branch=branch):
+                self._assert_parity("invalid task branch", branch=branch)
+                self.assertFalse(self.worktree.exists())
+
+    def test_required_context_cannot_overlap_canonical_protection(self) -> None:
+        self._assert_parity(
+            "overlaps protected path", protected_paths=["AI_COLLABORATION_GUIDE.md"],
+            context_files=["AI_COLLABORATION_GUIDE.md"],
+        )
+        self.assertFalse(self.worktree.exists())
+
+    def test_first_sparse_checkout_needs_shared_config_without_a_remote_task_branch(self) -> None:
+        configured = subprocess.run(
+            ["git", "config", "--get", "extensions.worktreeConfig"], cwd=self.checkout, capture_output=True, text=True
+        )
+        self.assertNotEqual(configured.stdout.strip(), "true")
+        lock = self._lock(self.checkout, "config")
+        self._assert_parity("git_lock_held: config.lock")
+        self.assertTrue(lock.exists())
+        lock.unlink()
+        self._assert_parity(None)
+
+    def test_checkout_mtime_changes_do_not_rewrite_the_real_index_during_the_probe(self) -> None:
+        tree = self._checkout_task()
+        readme = next(p for p in tree.iterdir() if p.is_file() and p.name != ".git")
+        later = readme.stat().st_mtime + 120
+        os.utime(readme, (later, later))
+        self._assert_parity(None)
 
     def test_an_unconfigured_root_or_unreadable_board_confirms_nothing(self) -> None:
         request = self._assert_parity(None)

@@ -147,7 +147,10 @@ def _origin_remote_refusal(repo_root: Path) -> str | None:
     it again. The launch fetches, so it refuses here; a takeover question
     does not fetch, so it has to ask the same thing without the network.
     """
-    return None if "origin" in _git_output(repo_root, "remote")[1].splitlines() else "missing_origin_remote"
+    # A name/fetch refspec alone is not a fetch target. Never return the URL
+    # (or Git's stderr, which may contain credentials) in a refusal.
+    code, url = _git_output(repo_root, "config", "--get", "remote.origin.url")
+    return None if code == 0 and url.strip() else "missing_origin_remote"
 
 
 def _tracked_worker_base(
@@ -273,7 +276,11 @@ def branch_name_is_usable(name: str) -> bool:
         return False
     if name.endswith(".lock") or ".." in name or "@{" in name:
         return False
-    return _INVALID_BRANCH_CHARS.search(name) is None
+    if _INVALID_BRANCH_CHARS.search(name) is not None:
+        return False
+    return subprocess.run(
+        ["git", "check-ref-format", "--branch", name], capture_output=True, check=False
+    ).returncode == 0
 
 
 @_entrypoint
@@ -2424,6 +2431,28 @@ def _local_exclude_pattern(rel_path: str) -> str:
     return "/" + _GITIGNORE_MAGIC.sub(r"\\\1", normalized)
 
 
+def _context_path_refusal(rel_path: str, roots: tuple[Path, ...], protected_paths: tuple[str, ...]) -> str | None:
+    """Context protection metadata only, shared by lease planning and seeding.
+
+    Check aliases and directory children before any content read or copy.
+    """
+    for root in roots:
+        error = context_path_protection_error(root, rel_path, protected_paths)
+        if error:
+            return error
+        base = root / rel_path
+        try:
+            if base.is_dir():
+                for child in base.rglob("*"):
+                    child_rel = (Path(rel_path) / child.relative_to(base)).as_posix()
+                    error = context_path_protection_error(root, child_rel, protected_paths)
+                    if error:
+                        return error
+        except OSError:
+            return f"context metadata for {rel_path!r} is unreadable"
+    return None
+
+
 @_entrypoint
 def materialize_worker_context_files(
     config: dict[str, Any],
@@ -2460,30 +2489,9 @@ def materialize_worker_context_files(
         the requested one (a task-brief compatibility candidate, which is read
         from, or generated into, the status root only).
         """
-        for root in roots or (status_root, workspace_path):
-            error = context_path_protection_error(root, rel_path, protected_paths)
-            if error:
-                raise ValueError(f"Fail-closed on workspace materialization for task {request.task_id}: {error}")
-            base = root / rel_path
-            try:
-                is_tree = base.is_dir()
-            except OSError as os_error:
-                raise ValueError(
-                    f"Fail-closed on workspace materialization for task {request.task_id}: "
-                    f"context metadata for {rel_path!r} is unreadable ({os_error})"
-                ) from os_error
-            if is_tree:
-                # A context directory is not protected (checked above, through
-                # any alias to its resolved path), so listing its entry names
-                # is safe; each child is judged by metadata, through the same
-                # aliases the copy follows, before anything is hashed or copied.
-                for child in base.rglob("*"):
-                    child_rel = (Path(rel_path) / child.relative_to(base)).as_posix()
-                    error = context_path_protection_error(root, child_rel, protected_paths)
-                    if error:
-                        raise ValueError(
-                            f"Fail-closed on workspace materialization for task {request.task_id}: {error}"
-                        )
+        error = _context_path_refusal(rel_path, roots or (status_root, workspace_path), protected_paths)
+        if error:
+            raise ValueError(f"Fail-closed on workspace materialization for task {request.task_id}: {error}")
 
     status_data = load_status(config)
     tasks = status_data.get("tasks", []) or []
@@ -2994,7 +3002,21 @@ def _resolve_worker_lease_target(
         repo_root,
         fallback=binding.repo_id or "pantheon",
     )
-    branch = worker_task_branch(config, workspace_task_id, task_record)
+    recorded_branch = str((task_record or {}).get("branch") or "").strip()
+    branch = recorded_branch or worker_task_branch(config, workspace_task_id, task_record)
+    if not branch_name_is_usable(branch):
+        return None, "Cannot lease isolated worker worktree: invalid task branch.", None
+    worktree_path = worker_task_worktree_path(
+        config, workspace_task_id, settings, repo_root, repository_id=repository_id
+    )
+    roots = (config_path(config, "status_file").parents[0].resolve(), worktree_path)
+    for context_path in request.context_files or ():
+        rel_path = str(context_path or "").strip().replace("\\", "/")
+        if not rel_path or Path(rel_path).is_absolute():
+            continue
+        error = _context_path_refusal(rel_path, roots, protected_paths)
+        if error:
+            return None, f"Cannot lease isolated worker worktree for {workspace_task_id}: {error}", None
     frozen_evidence = (
         str(request.reason or "") in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS, REASON_HELPER_CLAIM}
         and isinstance(task_record, dict)
@@ -3014,9 +3036,7 @@ def _resolve_worker_lease_target(
         repository_id=repository_id,
         default_branch=binding.default_branch,
         branch=branch,
-        worktree_path=worker_task_worktree_path(
-            config, workspace_task_id, settings, repo_root, repository_id=repository_id
-        ),
+        worktree_path=worktree_path,
     ), None, None
 
 
