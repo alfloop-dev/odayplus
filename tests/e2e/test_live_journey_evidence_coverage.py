@@ -7377,12 +7377,14 @@ def test_workflow_history_is_compared_as_served_json() -> None:
     receipt, _, _ = fixtures.run()
     state = receipt["journeys"]["operations"]["after"]["state"]
     before = receipt["journeys"]["operations"]["before"]["state"]
-    row = {**deepcopy(state["issue.workflowRecords"][-1]), "id": "WF-OLD", "count": 1}
+    row = deepcopy(state["issue.workflowRecords"][-1])
+    row.update(id="WF-OLD", workflowAuditId="WF-OLD")
+    row["submission"] = {**row["submission"], "needEvidence": False}
     before["issue.workflowRecords"] = [row]
     state["issue.workflowRecords"].insert(0, deepcopy(row))
     fixtures.reseal(receipt)
     _assert_full(receipt)
-    state["issue.workflowRecords"][0]["count"] = True
+    state["issue.workflowRecords"][0]["submission"]["needEvidence"] = 0
     _resealed_refusal(receipt, "operations")
 
 
@@ -7873,7 +7875,8 @@ def test_expansion_pre_decide_reused_approval_id_is_refused() -> None:
     )
     receipt, _, _ = fixtures.run(web)
     assert web.changed == 1
-    _assert_only_journey_fails(receipt, "expansion", "readback:written_record_identity")
+    _assert_only_journey_fails(receipt, "expansion", "write:submit:fresh_projection")
+    assert not web.writes_to(f"{SCENARIO_PATH}/decide")
 
 
 def test_expansion_pending_approval_unreadable_approvals_stops_before_decide() -> None:
@@ -8022,3 +8025,388 @@ def test_growth_non_string_previous_report_id_blocks_before_any_write(
     _assert_only_journey_fails(receipt, "growth", expected_check, status="BLOCKED")
     requests = receipt["journeys"]["growth"]["requests"]
     assert requests["business_writes"] == requests["worker_or_provider_triggers"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Review round 25: Expansion solve/submit approvals & status_history,
+# Intake explicit replay header + causation_id/reason_code, and Operations
+# store_ops_reviews.record_contract + issue/store scope across all histories.
+# ---------------------------------------------------------------------------
+
+
+def test_expansion_solve_readback_reused_approval_id_stops_before_submit_and_decide() -> None:
+    web = _OneReplyWeb(
+        "GET",
+        SCENARIO_PATH,
+        lambda p: p.update(approvals=[{"approval_id": "NP-APP-1"}]),
+        lambda p: p["status"] == "solved",
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "expansion", "write:solve:fresh_projection")
+    assert not web.writes_to(f"{SCENARIO_PATH}/submit")
+    assert not web.writes_to(f"{SCENARIO_PATH}/decide")
+
+
+def test_expansion_solve_readback_dropped_prior_approval_stops_before_submit() -> None:
+    web = _OneReplyWeb(
+        "GET",
+        SCENARIO_PATH,
+        lambda p: p["approvals"].clear(),
+        lambda p: p["status"] == "solved",
+    )
+    web.scenario["approvals"] = [{"approval_id": "NP-APP-0"}]
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "expansion", "write:solve:fresh_projection")
+    assert not web.writes_to(f"{SCENARIO_PATH}/submit")
+    assert not web.writes_to(f"{SCENARIO_PATH}/decide")
+
+
+@pytest.mark.parametrize("fault", ["missing", "non_dict", "reused", "extra"])
+def test_resealed_expansion_solved_approvals_must_match_before_and_stay_distinct(
+    fault: str,
+) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    captured = receipt["journeys"]["expansion"]["captured"]
+    if fault == "missing":
+        del captured["solved_approvals"]
+    elif fault == "non_dict":
+        captured["solved_approvals"] = [None]
+    elif fault == "reused":
+        captured["solved_approvals"] = [{"approval_id": captured["approval_id"]}]
+    else:
+        captured["solved_approvals"] = [{"approval_id": "NP-APP-0"}]
+    _resealed_refusal(receipt, "expansion")
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p["status_history"][-1].update(
+            actor=fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])
+        ),
+        lambda p: p.update(status_history=[]),
+        lambda p: p["status_history"][-1].update(reason="Different approval reason"),
+        lambda p: p["status_history"][-1].update(occurred_at="2026-10-08T01:02:03Z"),
+        lambda p: p["status_history"][-1].update(from_status="solved"),
+        lambda p: p["status_history"][-1].update(correlation_id=""),
+    ],
+)
+def test_expansion_approved_status_history_contradiction_is_refused(mutate: Any) -> None:
+    web = _OneReplyWeb(
+        "GET",
+        SCENARIO_PATH,
+        mutate,
+        lambda p: p["status"] == "approved",
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed >= 1
+    _assert_only_journey_fails(receipt, "expansion", "readback:written_record_identity")
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda h: h.clear(),
+        lambda h: h[-1].update(actor=fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])),
+        lambda h: h[-1].update(reason="Different approval reason"),
+        lambda h: h[-1].update(occurred_at="2026-10-08T01:02:03Z"),
+        lambda h: h[-1].update(from_status="solved"),
+        lambda h: h[-1].update(correlation_id=""),
+    ],
+)
+def test_resealed_expansion_approved_status_history_must_match_approval(mutate: Any) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    mutate(receipt["journeys"]["expansion"]["after"]["state"]["status_history"])
+    _resealed_refusal(receipt, "expansion")
+
+
+def test_expansion_status_history_uses_scenario_correlation_distinct_from_http_write() -> None:
+    web = fixtures.BusinessWeb()
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    expansion = receipt["journeys"]["expansion"]
+    history = expansion["after"]["state"]["status_history"]
+    assert history[-1]["correlation_id"] == web.scenario["correlation_id"]
+    assert history[-1]["correlation_id"] != expansion["correlation_ids"]["decide"]
+
+
+def test_intake_policy_post_with_cleared_headers_is_refused() -> None:
+    class ClearedHeadersPolicyWeb(fixtures.BusinessWeb):
+        changed = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            resp = super().request(method, path, **kwargs)
+            if method == "POST" and path == "/api/v1/canonical-intakes" and resp.status == 201:
+                resp.headers.clear()
+                self.changed += 1
+            return resp
+
+    web = ClearedHeadersPolicyWeb()
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "intake", "policy:blocked_source_rejected")
+    policy_outcome = receipt["journeys"]["intake"]["policy_outcome"]
+    assert policy_outcome["durable"] is False
+    assert policy_outcome["idempotency_replayed"] is None
+    assert not any(m == "GET" and p.startswith("/api/v1/canonical-intakes/") for m, p, _ in web.calls)
+
+
+@pytest.mark.parametrize("bad_flag", [..., None, True, "false"])
+def test_resealed_intake_policy_requires_explicit_false_replay_header(bad_flag: Any) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    policy_outcome = receipt["journeys"]["intake"]["policy_outcome"]
+    if bad_flag is ...:
+        del policy_outcome["idempotency_replayed"]
+    else:
+        policy_outcome["idempotency_replayed"] = bad_flag
+    _resealed_refusal(receipt, "intake")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "start_uses_audit_event_id",
+        "start_missing_causation_id",
+        "start_wrong_causation_id",
+        "submit_has_causation_id",
+        "identity_missing_causation_id",
+        "policy_reuses_start_causation_id",
+        "quarantine_retrieval_approved_reason",
+        "quarantine_legacy_source_blocked_reason",
+        "quarantine_missing_reason_code",
+        "quarantine_unknown_reason_for_source_blocked",
+        "start_has_reason_code",
+    ],
+)
+@pytest.mark.parametrize("resealed", [False, True], ids=["served", "resealed"])
+def test_intake_policy_trail_checks_causation_and_reason_code(
+    fault: str, resealed: bool
+) -> None:
+    web = fixtures.BusinessWeb()
+
+    def apply_fault(items: list[dict[str, Any]], submission: dict[str, Any]) -> None:
+        if fault == "start_uses_audit_event_id":
+            items[1]["causation_id"] = submission["audit_event_id"]
+        elif fault == "start_missing_causation_id":
+            items[1]["causation_id"] = None
+        elif fault == "start_wrong_causation_id":
+            items[1]["causation_id"] = str(uuid4())
+        elif fault == "submit_has_causation_id":
+            items[0]["causation_id"] = submission["outbox_event_id"]
+        elif fault == "identity_missing_causation_id":
+            items[2]["causation_id"] = None
+        elif fault == "policy_reuses_start_causation_id":
+            items[3]["causation_id"] = items[1]["causation_id"]
+        elif fault == "quarantine_retrieval_approved_reason":
+            items[-1]["reason_code"] = "RETRIEVAL_APPROVED"
+        elif fault == "quarantine_legacy_source_blocked_reason":
+            items[-1]["reason_code"] = "SOURCE_BLOCKED"
+        elif fault == "quarantine_missing_reason_code":
+            items[-1]["reason_code"] = None
+        elif fault == "quarantine_unknown_reason_for_source_blocked":
+            items[-1]["reason_code"] = "SOURCE_POLICY_UNKNOWN"
+        else:
+            items[1]["reason_code"] = "SOURCE_ACCESS_BLOCKED"
+
+    if not resealed:
+        apply_fault(web.policy_intake["processing_history"]["items"], web.policy_submission)
+        receipt, _, _ = fixtures.run(web)
+        _assert_only_journey_fails(receipt, "intake", "policy:blocked_source_rejected")
+        assert receipt["journeys"]["intake"]["policy_outcome"]["durable"] is False
+        return
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    policy_outcome = receipt["journeys"]["intake"]["policy_outcome"]
+    apply_fault(policy_outcome["transitions"], policy_outcome["submission"])
+    _resealed_refusal(receipt, "intake")
+
+
+def test_intake_policy_unknown_rejects_source_access_blocked_reason_code() -> None:
+    web = fixtures.BusinessWeb()
+    web.policy_intake["source_info"]["recorded_policy_state"] = "POLICY_UNKNOWN"
+    receipt, _, _ = fixtures.run(web)
+    _assert_only_journey_fails(receipt, "intake", "policy:blocked_source_rejected")
+    assert receipt["journeys"]["intake"]["policy_outcome"]["durable"] is False
+
+
+def test_native_policy_quarantine_reason_codes_match_rules_module() -> None:
+    import inspect
+    import re
+
+    from modules.listing.application import native_intake_source_policy_rules
+
+    source = inspect.getsource(native_intake_source_policy_rules.classify_native_source_policy)
+    observed: dict[str, set[str]] = {"SOURCE_BLOCKED": set(), "POLICY_UNKNOWN": set()}
+    for policy_state, reason_code in re.findall(
+        r'decision\("QUARANTINED",\s*"([^"]+)",\s*"([^"]+)"\)', source
+    ):
+        observed.setdefault(policy_state, set()).add(reason_code)
+    assert {
+        key: set(values)
+        for key, values in fixtures.bj.NATIVE_POLICY_QUARANTINE_REASON_CODES.items()
+    } == observed
+
+
+def _valid_store_ops_review_record(
+    history_key: str, *, issue_id: str = "SO-ISS-1001", store_id: str = "ST-0412"
+) -> dict[str, Any]:
+    record_id = f"AUD-PRIOR-{history_key}"
+    base: dict[str, Any] = {
+        "id": record_id,
+        "issueId": issue_id,
+        "storeId": store_id,
+        "actorSubjectId": fixtures.account_id(fixtures.ACTORS["operations"]["primary"]),
+        "actorName": "營運主管",
+        "actorRoleId": "opsLead",
+        "actorEvidence": "authenticated_principal",
+        "recordedAt": fixtures.NOW,
+        "correlationId": f"corr-prior-{history_key}",
+        "workflowAuditId": record_id,
+        "auditEventId": f"evt-prior-{history_key}",
+        "sourceIssueUpdatedAt": fixtures.NOW,
+        "evidenceIds": [],
+    }
+    if history_key == "replyReviews":
+        return {
+            **base,
+            "deliveryStatus": "not_sent",
+            "submission": {
+                "channel": "google",
+                "decision": "approve",
+                "draftReply": "感謝回饋，我們已安排清潔人員複檢。",
+                "reviewerNote": None,
+                "publishAfterApproval": False,
+            },
+        }
+    if history_key == "outcomeReviews":
+        return {
+            **base,
+            "submission": {
+                "outcome": "effective",
+                "impactSummary": "完成門市巡檢與複查。",
+                "evidenceSummary": "無待補件。",
+                "closeIssue": False,
+                "followUpTarget": None,
+                "followUpAction": None,
+            },
+        }
+    return {
+        **base,
+        "action": "assign",
+        "assigneeIdentityStatus": "not_verified",
+        "submission": {
+            "ownerRoleId": "storeOps",
+            "ownerName": "門市店長",
+            "slaDueAt": fixtures.NOW,
+            "handoffNote": "指派門市主責跟進。",
+        },
+    }
+
+
+def _mutate_invalid_store_ops_row(history_key: str, fault: str) -> dict[str, Any]:
+    if fault == "cross_issue_and_store":
+        return {"issueId": "other", "storeId": "ST-0999"}
+    row = _valid_store_ops_review_record(history_key)
+    if fault == "wrong_issue":
+        row["issueId"] = "other"
+    elif fault == "wrong_store":
+        row["storeId"] = "ST-0999"
+    elif fault == "wrong_contract":
+        if history_key in {"replyReviews", "outcomeReviews"}:
+            row["action"] = "triage"
+        else:
+            row["action"] = "unknown"
+    elif fault == "mismatched_workflow_audit_id":
+        row["workflowAuditId"] = "AUD-OTHER"
+    elif fault == "naive_recorded_at":
+        row["recordedAt"] = "2026-10-07T09:00:00"
+    elif fault == "mismatched_actor_evidence":
+        row["actorEvidence"] = "caller_supplied"
+    elif fault == "extra_field":
+        row["extraField"] = True
+    return row
+
+
+@pytest.mark.parametrize("history_key", ["replyReviews", "outcomeReviews", "workflowRecords"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "cross_issue_and_store",
+        "wrong_issue",
+        "wrong_store",
+        "wrong_contract",
+        "mismatched_workflow_audit_id",
+        "naive_recorded_at",
+        "mismatched_actor_evidence",
+        "extra_field",
+    ],
+)
+def test_operations_invalid_or_cross_scope_prior_history_blocks_before_write(
+    history_key: str, fault: str
+) -> None:
+    web = fixtures.BusinessWeb()
+    web.issue[history_key] = [_mutate_invalid_store_ops_row(history_key, fault)]
+    receipt, _, _ = fixtures.run(web)
+    _assert_only_journey_fails(
+        receipt, "operations", "read:transition_admission", status="BLOCKED"
+    )
+    requests = receipt["journeys"]["operations"]["requests"]
+    assert requests["business_writes"] == requests["worker_or_provider_triggers"] == 0
+
+
+@pytest.mark.parametrize("history_key", ["replyReviews", "outcomeReviews", "workflowRecords"])
+@pytest.mark.parametrize("fault", ["cross_issue_and_store", "wrong_issue", "wrong_store", "wrong_contract"])
+def test_resealed_operations_invalid_or_cross_scope_history_is_refused(
+    history_key: str, fault: str
+) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    bad = _mutate_invalid_store_ops_row(history_key, fault)
+    ops = receipt["journeys"]["operations"]
+    ops["before"]["state"][f"issue.{history_key}"].insert(0, deepcopy(bad))
+    ops["after"]["state"][f"issue.{history_key}"].insert(0, deepcopy(bad))
+    _resealed_refusal(receipt, "operations")
+
+
+def test_operations_valid_contract_prior_histories_pass_runner_and_gate() -> None:
+    from modules.opsboard.domain.store_ops_reviews import record_contract
+
+    web = fixtures.BusinessWeb()
+    for history_key in ("replyReviews", "outcomeReviews", "workflowRecords"):
+        row = _valid_store_ops_review_record(history_key)
+        model_cls, _ = record_contract(history_key, row)
+        model_cls.model_validate(row)
+        web.issue[history_key] = [row]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+
+
+def test_store_ops_review_contracts_match_domain_models() -> None:
+    from modules.opsboard.domain import store_ops_reviews as sor
+
+    assert set(sor.WORKFLOW_RECORD_TYPES) == set(fixtures.bj.STORE_OPS_WORKFLOW_FIXED_FIELDS)
+    base_fields = set(sor._ReviewRecord.model_fields) | {"submission"}
+    assert set(fixtures.bj.STORE_OPS_REVIEW_BASE_FIELDS) == base_fields
+    assert (
+        set(fixtures.bj.STORE_OPS_REPLY_REVIEW_SUBMISSION_FIELDS)
+        == set(sor.ReplyReviewSubmission.model_fields)
+    )
+    assert (
+        set(fixtures.bj.STORE_OPS_CAMERA_PURPOSE_SUBMISSION_FIELDS)
+        == set(sor.CameraPurposeSubmission.model_fields)
+    )
+    assert (
+        set(fixtures.bj.STORE_OPS_SUBMISSION_ALLOWED_FIELDS["outcome"])
+        == set(sor.OutcomeSubmission.model_fields)
+    )
+    for action, model_cls in sor.WORKFLOW_RECORD_TYPES.items():
+        fixed = set(model_cls.model_fields) - base_fields - {"action"}
+        assert set(fixtures.bj.STORE_OPS_WORKFLOW_FIXED_FIELDS[action]) == fixed
+        for field_name, expected in fixtures.bj.STORE_OPS_WORKFLOW_FIXED_FIELDS[action].items():
+            assert model_cls.model_fields[field_name].default == expected
+

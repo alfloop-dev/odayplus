@@ -319,6 +319,7 @@ class BusinessWeb:
         self.scenario: dict[str, Any] = {
             "scenario_id": "NP-SCN-31",
             "tenant_id": TENANT,
+            "correlation_id": "corr-netplan-scenario-31",
             "status": "draft",
             "status_history": [],
             "options_by_entity": {"RB-801": ["C-1", "C-2"]},
@@ -480,12 +481,22 @@ class BusinessWeb:
                                   4: "native-intake-source-policy"}.get(index),
             "permission": {1: "intake.create", 2: "intake.process",
                            3: "source_policy.evaluate", 4: "intake.quarantine"}[index],
-            "reason_code": "SOURCE_BLOCKED" if index == 4 else None,
+            "reason_code": "SOURCE_ACCESS_BLOCKED" if index == 4 else None,
             "expected_version": index - 1 if index > 1 else None, "resulting_version": index,
             "job_id": str(uuid5(NAMESPACE_DNS, f"offline-policy-job-{index}")) if index > 1 else None,
             "source_policy_version": 7 if index >= 3 else None,
             "parser_release_id": None, "source_snapshot_id": None, "match_case_id": None,
-            "correlation_id": self.policy_submission["correlation_id"], "causation_id": None, "occurred_at": NOW,
+            "correlation_id": self.policy_submission["correlation_id"],
+            "causation_id": (
+                None
+                if index == 1
+                else (
+                    self.policy_submission["outbox_event_id"]
+                    if index == 2
+                    else str(uuid5(NAMESPACE_DNS, f"offline-policy-causation-{index}"))
+                )
+            ),
+            "occurred_at": NOW,
         } for index, state in enumerate(states, 1)]
         self.policy_intake = {
             "intake_id": self.policy_submission["intake_id"], "tenant_id": TENANT,
@@ -707,8 +718,7 @@ class BusinessWeb:
             }
             if action != "outcome":
                 record["action"] = action
-            if action == "triage":
-                record["clockAdvanced"] = False
+                record.update(bj.STORE_OPS_WORKFLOW_FIXED_FIELDS.get(action, {}))
             issue_view.setdefault(history_key, []).append(record)
             review_record_hash = hashlib.sha256(
                 json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
@@ -960,10 +970,21 @@ class BusinessWeb:
                     {
                         "from_status": prev_status,
                         "to_status": self.scenario["status"],
-                        "actor": account_id(ctx.actor),
-                        "reason": str(ctx.body.get("reason") or "submitted for network planning approval").strip(),
+                        "actor": (
+                            ctx.body.get("actor_id")
+                            if step == "decide"
+                            else account_id(ctx.actor)
+                        ),
+                        "reason": (
+                            ctx.body.get("reason")
+                            if step == "decide"
+                            else str(
+                                ctx.body.get("reason")
+                                or "submitted for network planning approval"
+                            ).strip()
+                        ),
                         "occurred_at": NOW,
-                        "correlation_id": ctx.headers.get("x-correlation-id"),
+                        "correlation_id": self.scenario["correlation_id"],
                     }
                 )
             event_type = {"solve": "netplan.solved", "submit": "netplan.submitted"}.get(
@@ -1046,7 +1067,7 @@ class BusinessWeb:
                         if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
                         else "",
                         "occurred_at": NOW,
-                        "correlation_id": ctx.headers.get("x-correlation-id"),
+                        "correlation_id": self.scenario["correlation_id"],
                     }
                 )
                 self.rebalance.update({
@@ -2307,6 +2328,10 @@ def test_durable_quarantine_without_retrieval_satisfies_the_policy_probe(policy:
 
     web = BusinessWeb()
     web.policy_intake["source_info"]["recorded_policy_state"] = policy
+    if policy == "POLICY_UNKNOWN":
+        web.policy_intake["processing_history"]["items"][-1]["reason_code"] = (
+            "SOURCE_POLICY_UNKNOWN"
+        )
     web.policy_pending_reads = 2
     scope = scope_document()
     authored = scope["journeys"]["intake"]["writes"]["policy_probe"]["body"]
@@ -3889,6 +3914,8 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
                             event["event_id"] = payload["audit_event_id"]
                             break
                     self.scenario["approvals"] = [item.to_dict() for item in repo.list_approvals(scenario.scenario_id)]
+                    actual_history = repo.get_scenario(scenario.scenario_id).to_dict()["status_history"]
+                    self.scenario["status_history"][-1] = actual_history[-1]
                     return Resp(200, payload)
                 return response
 

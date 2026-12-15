@@ -254,6 +254,21 @@ NATIVE_POLICY_QUARANTINE_TRAIL: tuple[tuple[str | None, str, str | None, str, bo
         True,
     ),
 )
+#: Native ``source_policy_state`` -> ``reason_code`` recorded by
+#: ``native_intake_source_policy_rules.classify_native_source_policy`` when
+#: quarantining a submission.
+NATIVE_POLICY_QUARANTINE_REASON_CODES: Mapping[str, frozenset[str]] = {
+    "SOURCE_BLOCKED": frozenset({"SOURCE_ACCESS_BLOCKED"}),
+    "POLICY_UNKNOWN": frozenset(
+        {
+            "SOURCE_ENABLEMENT_UNVERIFIED",
+            "SOURCE_ASSOCIATION_UNVERIFIED",
+            "SOURCE_APPROVAL_UNVERIFIED",
+            "SOURCE_RETRIEVAL_LIMITS_UNVERIFIED",
+            "SOURCE_POLICY_UNKNOWN",
+        }
+    ),
+}
 #: Served listing facts retained to prove the intake decision's target.
 INTAKE_TARGET_FIELDS = (
     "id",
@@ -405,6 +420,59 @@ STORE_OPS_REASON_FIELDS: Mapping[str, tuple[str, ...]] = {
     "escalate": ("reason",),
     "transfer": ("reason", "handoffNote"),
 }
+#: ``modules/opsboard/domain/store_ops_reviews.py`` persisted record contract.
+STORE_OPS_REVIEW_BASE_FIELDS: frozenset[str] = frozenset(
+    {
+        "id",
+        "issueId",
+        "storeId",
+        "actorSubjectId",
+        "actorName",
+        "actorRoleId",
+        "actorEvidence",
+        "recordedAt",
+        "correlationId",
+        "workflowAuditId",
+        "auditEventId",
+        "sourceIssueUpdatedAt",
+        "evidenceIds",
+        "submission",
+    }
+)
+STORE_OPS_WORKFLOW_FIXED_FIELDS: Mapping[str, Mapping[str, Any]] = {
+    "triage": {"clockAdvanced": False},
+    "assign": {"assigneeIdentityStatus": "not_verified"},
+    "actions": {
+        "executionStatus": "not_executed",
+        "approvalRequestStatus": "not_created",
+    },
+    "field-report": {
+        "reporterIdentityStatus": "not_verified",
+        "attachmentEvidenceStatus": "not_verified",
+    },
+    "escalate": {
+        "notificationStatus": "not_sent",
+        "routingStatus": "not_dispatched",
+    },
+    "transfer": {
+        "assigneeIdentityStatus": "not_verified",
+        "watchSubscriptionStatus": "not_created",
+    },
+    "camera-purpose": {},
+}
+STORE_OPS_CAMERA_PURPOSE_SUBMISSION_FIELDS: frozenset[str] = frozenset(
+    {
+        "purpose",
+        "cameraLocation",
+        "timeWindow",
+        "retentionHours",
+        "privacyAcknowledged",
+        "auditNote",
+    }
+)
+STORE_OPS_REPLY_REVIEW_SUBMISSION_FIELDS: frozenset[str] = frozenset(
+    {"channel", "decision", "draftReply", "reviewerNote", "publishAfterApproval"}
+)
 #: Actor slots a journey may use. ``denied`` is always required.
 ACTOR_SLOTS = ("primary", "approver", "marketer", "denied")
 
@@ -1583,8 +1651,33 @@ def _object_rows(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(row, dict) for row in value)
 
 
+def _idempotency_replayed_header(headers: Mapping[str, Any] | None) -> bool | str | None:
+    """Parse ``Idempotency-Replayed`` header when present, or ``None`` if absent."""
+
+    if not isinstance(headers, Mapping):
+        return None
+    values = [
+        value
+        for key, value in headers.items()
+        if str(key).lower() == "idempotency-replayed"
+    ]
+    if not values:
+        return None
+    if len(values) == 1 and isinstance(values[0], str):
+        normalized = values[0].strip().lower()
+        if normalized == "false":
+            return False
+        if normalized == "true":
+            return True
+        return values[0]
+    return ", ".join(repr(value) for value in values)
+
+
 def replayed_write_markers(
-    payload: Mapping[str, Any], *, headers: Mapping[str, Any] | None = None
+    payload: Mapping[str, Any],
+    *,
+    headers: Mapping[str, Any] | None = None,
+    require_replay_header: bool = False,
 ) -> list[str]:
     """What a write reply says against having written anything new."""
 
@@ -1593,11 +1686,15 @@ def replayed_write_markers(
         for name, fresh in FRESH_WRITE_MARKERS.items()
         if name in payload and payload[name] is not fresh
     ]
+    found_header = False
     if isinstance(headers, Mapping):
         for key, value in headers.items():
             if str(key).lower() == "idempotency-replayed":
+                found_header = True
                 if not isinstance(value, str) or value.strip().lower() != "false":
                     markers.append(f"header:Idempotency-Replayed={value!r}")
+    if require_replay_header and not found_header:
+        markers.append("header:Idempotency-Replayed=<missing>")
     return markers
 
 
@@ -1993,6 +2090,108 @@ def netplan_approval_record_valid(
     )
 
 
+def _netplan_approval_ids(rows: Any) -> list[str] | None:
+    """Validate a served NetPlan ``approvals`` list and return its unique IDs."""
+
+    if not _object_rows(rows):
+        return None
+    ids: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        approval_id = row.get("approval_id")
+        if not _nonempty_str(approval_id) or approval_id in seen:
+            return None
+        seen.add(approval_id)
+        ids.append(approval_id)
+    return ids
+
+
+def netplan_approvals_history_valid(
+    *,
+    before_rows: Any,
+    solved_rows: Any,
+    submitted_rows: Any,
+    after_rows: Any,
+    approval_id: Any,
+) -> bool:
+    """Require prior approvals to stay identical through solve/submit until decide."""
+
+    if not _nonempty_str(approval_id):
+        return False
+    before_ids = _netplan_approval_ids(before_rows)
+    solved_ids = _netplan_approval_ids(solved_rows)
+    submitted_ids = _netplan_approval_ids(submitted_rows)
+    after_ids = _netplan_approval_ids(after_rows)
+    if None in (before_ids, solved_ids, submitted_ids, after_ids):
+        return False
+    assert (
+        before_ids is not None
+        and solved_ids is not None
+        and submitted_ids is not None
+        and after_ids is not None
+    )
+    return (
+        before_ids == solved_ids == submitted_ids
+        and approval_id not in before_ids
+        and after_ids == [*before_ids, approval_id]
+    )
+
+
+def _netplan_status_transition_valid(
+    row: Any, *, from_status: str, to_status: str
+) -> bool:
+    """Validate one ``StatusTransition.to_dict()`` entry from ``domain/planning.py``."""
+
+    return (
+        isinstance(row, dict)
+        and row.get("from_status") == from_status
+        and row.get("to_status") == to_status
+        and _nonempty_str(row.get("actor"))
+        and isinstance(row.get("reason"), str)
+        and _parse_aware_datetime(row.get("occurred_at")) is not None
+        and _nonempty_str(row.get("correlation_id"))
+    )
+
+
+def netplan_approved_transition_valid(
+    before_history: Any,
+    after_history: Any,
+    *,
+    approval: Mapping[str, Any],
+) -> bool:
+    """Validate draft->solved->pending_approval->approved transitions against ``approval``."""
+
+    if not _object_rows(before_history) or not _object_rows(after_history):
+        return False
+    if len(after_history) != len(before_history) + 3:
+        return False
+    if not _same_json(after_history[: len(before_history)], before_history):
+        return False
+    solved_move, submit_move, approve_move = after_history[len(before_history) :]
+    if not (
+        _netplan_status_transition_valid(solved_move, from_status="draft", to_status="solved")
+        and _netplan_status_transition_valid(
+            submit_move, from_status="solved", to_status="pending_approval"
+        )
+        and _netplan_status_transition_valid(
+            approve_move, from_status="pending_approval", to_status="approved"
+        )
+    ):
+        return False
+    actor_id = approval.get("actor_id")
+    reason = approval.get("reason")
+    decided_at = _parse_aware_datetime(approval.get("decided_at"))
+    approved_at = _parse_aware_datetime(approve_move.get("occurred_at"))
+    return (
+        _canonical_uuid(actor_id) is not None
+        and approve_move.get("actor") == actor_id
+        and _nonempty_str(reason)
+        and approve_move.get("reason") == reason
+        and decided_at is not None
+        and approved_at == decided_at
+    )
+
+
 def _netplan_options_by_entity_valid(options_by_entity: Any, store_id: Any) -> bool:
     return (
         isinstance(options_by_entity, dict)
@@ -2042,6 +2241,141 @@ def _operations_transition_reason(
     return None
 
 
+def _store_ops_review_record_valid(
+    history_key: str,
+    record: Any,
+    *,
+    issue_id: Any,
+    store_id: Any,
+) -> bool:
+    """Validate one Store Ops review record against ``store_ops_reviews.record_contract``."""
+
+    if not isinstance(record, dict) or not _nonempty_str(issue_id) or not _nonempty_str(store_id):
+        return False
+    if history_key == "outcomeReviews":
+        expected_keys = STORE_OPS_REVIEW_BASE_FIELDS
+        allowed_sub = STORE_OPS_SUBMISSION_ALLOWED_FIELDS["outcome"]
+    elif history_key == "replyReviews":
+        expected_keys = STORE_OPS_REVIEW_BASE_FIELDS | {"deliveryStatus"}
+        if record.get("deliveryStatus") != "not_sent":
+            return False
+        allowed_sub = STORE_OPS_REPLY_REVIEW_SUBMISSION_FIELDS
+    elif history_key == "workflowRecords":
+        action = record.get("action")
+        if not isinstance(action, str) or action not in STORE_OPS_WORKFLOW_FIXED_FIELDS:
+            return False
+        fixed = STORE_OPS_WORKFLOW_FIXED_FIELDS[action]
+        for key, expected in fixed.items():
+            if isinstance(expected, bool):
+                if record.get(key) is not expected:
+                    return False
+            elif record.get(key) != expected:
+                return False
+        expected_keys = STORE_OPS_REVIEW_BASE_FIELDS | {"action"} | set(fixed)
+        allowed_sub = (
+            STORE_OPS_CAMERA_PURPOSE_SUBMISSION_FIELDS
+            if action == "camera-purpose"
+            else STORE_OPS_SUBMISSION_ALLOWED_FIELDS[action]
+        )
+    else:
+        return False
+
+    if set(record) != expected_keys:
+        return False
+    rec_id = record.get("id")
+    if (
+        not _nonempty_str(rec_id)
+        or rec_id != record.get("workflowAuditId")
+        or record.get("issueId") != issue_id
+        or record.get("storeId") != store_id
+        or not isinstance(record.get("actorName"), str)
+        or not isinstance(record.get("actorRoleId"), str)
+        or not _nonempty_str(record.get("correlationId"))
+        or not _nonempty_str(record.get("auditEventId"))
+        or _parse_aware_datetime(record.get("recordedAt")) is None
+        or _parse_aware_datetime(record.get("sourceIssueUpdatedAt")) is None
+    ):
+        return False
+    actor_evidence = record.get("actorEvidence")
+    actor_subject_id = record.get("actorSubjectId")
+    if actor_evidence == "authenticated_principal":
+        if not _nonempty_str(actor_subject_id):
+            return False
+    elif actor_evidence == "caller_supplied":
+        if actor_subject_id is not None:
+            return False
+    else:
+        return False
+    evidence_ids = record.get("evidenceIds")
+    if not isinstance(evidence_ids, list) or not all(isinstance(item, str) for item in evidence_ids):
+        return False
+    submission = record.get("submission")
+    if not isinstance(submission, dict) or set(submission) - allowed_sub:
+        return False
+    if history_key == "outcomeReviews":
+        outcome = submission.get("outcome")
+        if (
+            outcome not in {"effective", "ineffective", "inconclusive"}
+            or not _nonempty_str(submission.get("impactSummary"))
+            or not isinstance(submission.get("evidenceSummary"), str)
+            or not isinstance(submission.get("closeIssue"), bool)
+        ):
+            return False
+        if outcome != "effective" and (
+            submission.get("closeIssue") is not False
+            or submission.get("followUpTarget") not in {"storeOps", "growth", "network", "govern"}
+            or not _nonempty_str(submission.get("followUpAction"))
+        ):
+            return False
+    elif history_key == "replyReviews":
+        decision = submission.get("decision")
+        if (
+            submission.get("channel") not in {"google", "customerService"}
+            or decision not in {"approve", "return", "reject"}
+            or not _nonempty_str(submission.get("draftReply"))
+            or not isinstance(submission.get("publishAfterApproval"), bool)
+        ):
+            return False
+        if decision != "approve" and (
+            not _nonempty_str(submission.get("reviewerNote"))
+            or submission.get("publishAfterApproval") is not False
+        ):
+            return False
+    elif history_key == "workflowRecords" and record.get("action") == "camera-purpose":
+        retention = submission.get("retentionHours")
+        if not _nonempty_str(submission.get("purpose")) or (
+            retention is not None and (type(retention) is not int or not 1 <= retention <= 72)
+        ):
+            return False
+    return True
+
+
+def _store_ops_review_history_valid(
+    history_key: str,
+    rows: Any,
+    *,
+    issue_id: Any,
+    store_id: Any,
+) -> bool:
+    """Validate one Store Ops review history list against contract and issue/store scope."""
+
+    if rows is None:
+        return True
+    if not _object_rows(rows):
+        return False
+    seen_ids: set[str] = set()
+    for row in rows:
+        if not _store_ops_review_record_valid(
+            history_key, row, issue_id=issue_id, store_id=store_id
+        ):
+            return False
+        row_id = row["id"]
+        if row_id in seen_ids:
+            return False
+        seen_ids.add(row_id)
+    return True
+
+
 def _operations_workflow_record_valid(
     *,
     action: Any,
@@ -2062,7 +2396,15 @@ def _operations_workflow_record_valid(
     expected_correlation_id: Any,
     expected_reason: Any,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
-    def _unchanged_history(before_val: Any, after_val: Any, written_val: Any) -> bool:
+    def _unchanged_history(
+        history_key: str, before_val: Any, after_val: Any, written_val: Any
+    ) -> bool:
+        if not _store_ops_review_history_valid(
+            history_key, before_val, issue_id=issue_id, store_id=store_id
+        ) or not _store_ops_review_history_valid(
+            history_key, after_val, issue_id=issue_id, store_id=store_id
+        ):
+            return False
         if before_val is None:
             if after_val not in (None, []):
                 return False
@@ -2079,6 +2421,14 @@ def _operations_workflow_record_valid(
 
     if not isinstance(action, str) or action not in STORE_OPS_SUBMISSION_ALLOWED_FIELDS:
         return False, None, None
+    active_history_key = "outcomeReviews" if action == "outcome" else "workflowRecords"
+    other_history_key = "workflowRecords" if action == "outcome" else "outcomeReviews"
+    if not _store_ops_review_history_valid(
+        active_history_key, before_rows, issue_id=issue_id, store_id=store_id
+    ) or not _store_ops_review_history_valid(
+        active_history_key, after_rows, issue_id=issue_id, store_id=store_id
+    ):
+        return False, None, None
     if before_rows is None:
         prior: list[Any] = []
     elif _object_rows(before_rows):
@@ -2091,9 +2441,9 @@ def _operations_workflow_record_valid(
         return False, None, None
     if written_rows is not _MISSING and not _same_json(written_rows, after_rows):
         return False, None, None
-    if not _unchanged_history(before_other, after_other, written_other):
+    if not _unchanged_history(other_history_key, before_other, after_other, written_other):
         return False, None, None
-    if not _unchanged_history(before_replies, after_replies, written_replies):
+    if not _unchanged_history("replyReviews", before_replies, after_replies, written_replies):
         return False, None, None
     rec = after_rows[-1]
     if not isinstance(rec, dict):
@@ -2188,7 +2538,12 @@ def allowed_value_served(value: Any, allowed: Collection[str]) -> bool:
 
 
 def operations_transition_admissible(
-    state: Mapping[str, Any], action: Any, body: Mapping[str, Any]
+    state: Mapping[str, Any],
+    action: Any,
+    body: Mapping[str, Any],
+    *,
+    issue_id: Any = None,
+    store_id: Any = None,
 ) -> bool:
     """Whether the issue, as served before the write, admits this transition."""
 
@@ -2201,13 +2556,17 @@ def operations_transition_admissible(
         "outcome": {"observing", "outcomeready"},
     }
     status = state.get("issue.status")
+    resolved_store = store_id if store_id is not None else state.get("issue.storeId")
     return (
         isinstance(status, str)
         and (status in admitted[action] if action in admitted else status != "closed")
         and all(
-            # An issue without any history yet may leave it out.
-            state.get(key) is None or _object_rows(state.get(key))
-            for key in ("issue.workflowRecords", "issue.outcomeReviews", "issue.replyReviews")
+            # An issue without any history yet may leave it out; any served row
+            # must obey store_ops_reviews.record_contract and match this issue/store.
+            _store_ops_review_history_valid(
+                key, state.get(f"issue.{key}"), issue_id=issue_id, store_id=resolved_store
+            )
+            for key in ("workflowRecords", "outcomeReviews", "replyReviews")
         )
         and operations_expected_state(core, str(action), body) != core
     )
@@ -2222,7 +2581,7 @@ def netplan_draft_admissible(state: Mapping[str, Any], store_id: Any) -> bool:
     return (
         state.get("status") == "draft"
         and _netplan_options_by_entity_valid(state.get("options_by_entity"), store_id)
-        and _object_rows(state.get("approvals"))
+        and _netplan_approval_ids(state.get("approvals")) is not None
         and _object_rows(state.get("status_history"))
     )
 
@@ -3396,12 +3755,22 @@ def intake_target_listing_valid(
 
 
 def native_policy_trail_valid(
-    trail: Any, *, submission: Mapping[str, Any], submitter_id: Any
+    trail: Any,
+    *,
+    submission: Mapping[str, Any],
+    submitter_id: Any,
+    recorded_policy_state: Any = None,
 ) -> bool:
     """Every native transition from admission to quarantine, step by step."""
 
+    allowed_reasons = NATIVE_POLICY_QUARANTINE_REASON_CODES.get(recorded_policy_state)
+    outbox_event_id = _canonical_uuid(submission.get("outbox_event_id"))
+    audit_event_id = _canonical_uuid(submission.get("audit_event_id"))
     if (
-        not isinstance(trail, list)
+        not allowed_reasons
+        or outbox_event_id is None
+        or audit_event_id is None
+        or not isinstance(trail, list)
         or len(trail) != len(NATIVE_POLICY_QUARANTINE_TRAIL)
         or not all(isinstance(item, dict) for item in trail)
         or _canonical_uuid(submitter_id) is None
@@ -3410,14 +3779,20 @@ def native_policy_trail_valid(
     correlation_id = submission.get("correlation_id")
     transition_ids = [_canonical_uuid(item.get("transition_id")) for item in trail]
     job_ids = [_canonical_uuid(item.get("job_id")) for item in trail[1:]]
+    causation_ids = [_canonical_uuid(item.get("causation_id")) for item in trail[1:]]
     if (
         _canonical_uuid(correlation_id) is None
         or None in transition_ids
         or len(set(transition_ids)) != len(trail)
         or trail[0].get("transition_id") != submission.get("transition_id")
         or trail[0].get("job_id") is not None
+        or trail[0].get("causation_id") is not None
         or None in job_ids
         or len(set(job_ids)) != len(job_ids)
+        or None in causation_ids
+        or len(set(causation_ids)) != len(causation_ids)
+        or causation_ids[0] != outbox_event_id
+        or audit_event_id in set(causation_ids)
     ):
         return False
     for version, (item, native) in enumerate(
@@ -3426,12 +3801,19 @@ def native_policy_trail_valid(
         from_state, to_state, principal, permission, records_policy = native
         expected_version = item.get("expected_version")
         policy_version = item.get("source_policy_version")
+        reason_code = item.get("reason_code")
+        reason_ok = (
+            isinstance(reason_code, str) and reason_code in allowed_reasons
+            if version == len(NATIVE_POLICY_QUARANTINE_TRAIL)
+            else reason_code is None
+        )
         if (
             item.get("from_state") != from_state
             or item.get("to_state") != to_state
             or item.get("service_principal") != principal
             or item.get("actor_subject_id") != (submitter_id if principal is None else None)
             or item.get("permission") != permission
+            or not reason_ok
             or type(item.get("sequence_no")) is not int
             or type(item.get("resulting_version")) is not int
             or not item["sequence_no"] == item["resulting_version"] == version
@@ -5144,7 +5526,13 @@ class JourneyRunner:
             state = _as_dict(self.identity(payload)).get("state", {})
             issue = _as_dict(payload.get("issue"))
             if not self.result.check(
-                operations_transition_admissible(state, action, body)
+                operations_transition_admissible(
+                    state,
+                    action,
+                    body,
+                    issue_id=self.scope.records.get("issue_id"),
+                    store_id=self.captured.get("issue_store_id"),
+                )
                 # The owner starts a history that is missing, never one that is null.
                 and not any(
                     key in issue and issue[key] is None
@@ -5925,6 +6313,10 @@ class JourneyRunner:
                         return False
                 completed_at = self.captured.get("solve_completed_at")
                 selected_candidate = canonical.payload.get("selected_candidate_id")
+                before_approval_ids = _netplan_approval_ids(self.before_payload.get("approvals"))
+                solved_approval_ids = _netplan_approval_ids(canonical.payload.get("approvals"))
+                before_history = self.before_payload.get("status_history")
+                solved_history = canonical.payload.get("status_history")
                 if not self.result.check(
                     not canonical.failed and canonical.status == 200
                     and not find_surrogate_values(canonical.payload)
@@ -5960,8 +6352,17 @@ class JourneyRunner:
                         before_solved_at=dig(self.before_payload, "solve.solved_at"),
                         previous_completed_at=self.captured.get("previous_solve_completed_at"),
                     )
-                    and _object_rows(canonical.payload.get("approvals"))
-                    and _object_rows(canonical.payload.get("status_history"))
+                    and before_approval_ids is not None
+                    and solved_approval_ids == before_approval_ids
+                    and _object_rows(before_history)
+                    and _object_rows(solved_history)
+                    and len(solved_history) == len(before_history) + 1
+                    and _same_json(solved_history[:-1], before_history)
+                    and _netplan_status_transition_valid(
+                        solved_history[-1], from_status="draft", to_status="solved"
+                    )
+                    and _parse_aware_datetime(solved_history[-1].get("occurred_at"))
+                    == _parse_aware_datetime(completed_at)
                     and dig(canonical.payload, "solve.solved_at") == completed_at,
                     "write:solve:fresh_projection", "projection must match this fresh canonical solve",
                     "disclosure",
@@ -5993,6 +6394,9 @@ class JourneyRunner:
                 ):
                     return False
                 self.result.captured["solve_completed_at"] = completed_at
+                self.result.captured["solved_approvals"] = copy.deepcopy(
+                    canonical.payload["approvals"]
+                )
             if self.spec.journey_id == "expansion" and step.name == "submit":
                 submit_markers = [
                     *find_surrogate_values(payload),
@@ -6063,6 +6467,12 @@ class JourneyRunner:
                     if not self.bind_record(submitted.payload, stage="readback", step_name="submit_readback"):
                         return False
                 completed_at = self.captured.get("solve_completed_at")
+                solved_approval_ids = _netplan_approval_ids(
+                    self.result.captured.get("solved_approvals")
+                )
+                submitted_approval_ids = _netplan_approval_ids(submitted.payload.get("approvals"))
+                before_history = self.before_payload.get("status_history")
+                submitted_history = submitted.payload.get("status_history")
                 if not self.result.check(
                     not submitted.failed
                     and submitted.status == 200
@@ -6106,8 +6516,20 @@ class JourneyRunner:
                         self.scope.tenant_id,
                         require_selected_candidate=True,
                     )
-                    and _object_rows(submitted.payload.get("approvals"))
-                    and _object_rows(submitted.payload.get("status_history"))
+                    and solved_approval_ids is not None
+                    and submitted_approval_ids == solved_approval_ids
+                    and _object_rows(before_history)
+                    and _object_rows(submitted_history)
+                    and len(submitted_history) == len(before_history) + 2
+                    and _same_json(submitted_history[: len(before_history)], before_history)
+                    and _netplan_status_transition_valid(
+                        submitted_history[-2], from_status="draft", to_status="solved"
+                    )
+                    and _netplan_status_transition_valid(
+                        submitted_history[-1],
+                        from_status="solved",
+                        to_status="pending_approval",
+                    )
                     and all(
                         dig(submitted.payload, f"approval_disclosure_readiness.{key}")
                         == dig(self.before_payload, f"approval_disclosure_readiness.{key}")
@@ -6558,23 +6980,32 @@ class JourneyRunner:
         def matching(rows: Any) -> list[dict[str, Any]]:
             return [row for row in rows if row.get(id_key) == identifier] if _object_rows(rows) else []
         written, durable = matching(written_rows), matching(durable_rows)
+        solved_rows = self.result.captured.get("solved_approvals")
         submitted_rows = self.result.captured.get("submitted_approvals")
-        fresh = (
-            _present(identifier)
-            and _object_rows(before_rows)
-            and not matching(before_rows)
-            and (
-                not is_approval
-                or (_object_rows(submitted_rows) and not matching(submitted_rows))
+        if is_approval:
+            fresh = netplan_approvals_history_valid(
+                before_rows=before_rows,
+                solved_rows=solved_rows,
+                submitted_rows=submitted_rows,
+                after_rows=durable_rows,
+                approval_id=identifier,
             )
-        )
+        else:
+            fresh = (
+                _present(identifier)
+                and _object_rows(before_rows)
+                and not matching(before_rows)
+            )
         same = _object_rows(durable_rows) and len(written) == len(durable) == 1 and all(
             _present(written[0].get(key)) and written[0].get(key) == durable[0].get(key) for key in keys
         )
         authentic = not is_approval or (
             same
-            and _object_rows(self.before_payload.get("status_history"))
-            and _object_rows(payload.get("status_history"))
+            and netplan_approved_transition_valid(
+                self.before_payload.get("status_history"),
+                payload.get("status_history"),
+                approval=durable[0],
+            )
             and durable[0].get("authentic_approval_verified") is True
             # POST and GET serialize the same stored ApprovalRecord.
             and _same_json(durable[0], self.result.captured.get("decide_approval_record"))
@@ -7207,17 +7638,26 @@ class JourneyRunner:
         # The original native admission owner creates a SUBMITTED graph. It
         # does not synchronously evaluate source policy or return legacy READY.
         submitted = response.payload
+        response_headers = getattr(response, "headers", None)
+        idempotency_replayed = _idempotency_replayed_header(response_headers)
         replayed = replayed_write_markers(
             submitted if not response.failed else {},
-            headers=getattr(response, "headers", None),
+            headers=response_headers,
+            require_replay_header=True,
         )
-        outcome: dict[str, Any] = {"status": response.status, "correlation_id": correlation_id,
-                                  "mode": "quarantined", "durable": False}
+        outcome: dict[str, Any] = {
+            "status": response.status,
+            "correlation_id": correlation_id,
+            "idempotency_replayed": idempotency_replayed,
+            "mode": "quarantined",
+            "durable": False,
+        }
         if replayed:
             outcome["replayed"] = replayed
         receipt_keys = ("intake_id", "transition_id", "audit_event_id", "outbox_event_id", "correlation_id")
         admitted = (
             not response.failed and response.status in policy.submit.expect
+            and idempotency_replayed is False
             and not replayed
             and submitted.get("processing_state") == "SUBMITTED"
             and submitted.get("intake_method") == "URL"
@@ -7265,9 +7705,9 @@ class JourneyRunner:
                     "intake_id", "intake_version", "through_sequence", "next_cursor", "previous_cursor")},
                 "transitions": [{key: item.get(key) for key in (
                     "transition_id", "sequence_no", "from_state", "to_state",
-                    "actor_subject_id", "service_principal", "permission",
+                    "actor_subject_id", "service_principal", "permission", "reason_code",
                     "expected_version", "resulting_version", "job_id", "source_policy_version",
-                    "source_snapshot_id", "match_case_id", "correlation_id")}
+                    "source_snapshot_id", "match_case_id", "correlation_id", "causation_id")}
                     for item in transitions if isinstance(item, dict)] if isinstance(transitions, list) else None,
                 "evidence": {key: evidence.get(key) for key in (
                     "intake_id", "intake_version", "through_at", "observed_at", "next_cursor", "previous_cursor")},
@@ -7298,7 +7738,11 @@ class JourneyRunner:
                 and _present(evidence.get("observed_at")) and evidence.get("through_at") == evidence.get("observed_at")
                 and history.get("through_sequence") == len(trail) == row["version"]
                 and native_policy_trail_valid(
-                    transitions, submission=submitted, submitter_id=self.scope.account_ids["primary"])
+                    transitions,
+                    submission=submitted,
+                    submitter_id=self.scope.account_ids["primary"],
+                    recorded_policy_state=source.get("recorded_policy_state"),
+                )
             )
             outcome["durable"] = bool(proven)
         self.result.policy_outcome = outcome
@@ -8509,7 +8953,13 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             not store_bound
             or not isinstance(body, dict)
             or expected_reason is None
-            or not operations_transition_admissible(before_state, str(action), body)
+            or not operations_transition_admissible(
+                before_state,
+                str(action),
+                body,
+                issue_id=records.get("issue_id"),
+                store_id=captured_store,
+            )
             or after_core != operations_expected_state(before_core, str(action), body)
             or not rec_ok
             or rec is None
@@ -8621,20 +9071,23 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         before_rows = _as_dict(before.get("state")).get(list_key)
         after_rows = _as_dict(after.get("state")).get(list_key)
         matched = [row for row in after_rows if row.get(id_key) == identifier] if _object_rows(after_rows) else []
+        solved_rows = captures.get("solved_approvals")
         submitted_rows = captures.get("submitted_approvals")
-        fresh = (
-            _present(identifier)
-            and _object_rows(before_rows)
-            and _object_rows(after_rows)
-            and all(row.get(id_key) != identifier for row in before_rows)
-            and (
-                not approval
-                or (
-                    _object_rows(submitted_rows)
-                    and all(row.get(id_key) != identifier for row in submitted_rows)
-                )
+        if approval:
+            fresh = netplan_approvals_history_valid(
+                before_rows=before_rows,
+                solved_rows=solved_rows,
+                submitted_rows=submitted_rows,
+                after_rows=after_rows,
+                approval_id=identifier,
             )
-        )
+        else:
+            fresh = (
+                _present(identifier)
+                and _object_rows(before_rows)
+                and _object_rows(after_rows)
+                and all(row.get(id_key) != identifier for row in before_rows)
+            )
         row = matched[0] if len(matched) == 1 else {}
         accounts = _as_dict(scope.get("account_ids"))
         if approval:
@@ -8731,7 +9184,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 not find_netplan_simulated_lease_markers(pre_state)
                 and not find_netplan_simulated_lease_markers(post_state)
                 and not find_netplan_simulated_lease_markers(captures)
-                and _object_rows(post_state.get("status_history"))
+                and netplan_approved_transition_valid(
+                    pre_state.get("status_history"),
+                    post_state.get("status_history"),
+                    approval=row,
+                )
                 and _nonempty_str(captures.get("solve_workflow_audit_id"))
                 and netplan_draft_admissible(pre_state, records.get("rebalance_store_id"))
                 and post_state.get("options_by_entity") == pre_state.get("options_by_entity")
@@ -9243,6 +9700,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         write_corr_set = {value for value in write_correlations if _nonempty_str(value)}
         policy_proven = (
             probes.get("policy_rejected") is True
+            and policy.get("idempotency_replayed") is False
             and not policy.get("replayed")
             and not replayed_write_markers(submitted)
             and policy.get("status") == 201 and policy.get("readback_status") == 200
@@ -9280,8 +9738,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _present(evidence.get("observed_at")) and evidence.get("through_at") == evidence.get("observed_at")
             and history.get("through_sequence") == len(trail) == policy["version"]
             and native_policy_trail_valid(
-                policy.get("transitions"), submission=submitted,
-                submitter_id=_as_dict(scope.get("account_ids")).get("primary"))
+                policy.get("transitions"),
+                submission=submitted,
+                submitter_id=_as_dict(scope.get("account_ids")).get("primary"),
+                recorded_policy_state=policy.get("policy"),
+            )
         )
         if not policy_proven:
             problems.append("native policy quarantine and no-retrieval proof missing or different")
