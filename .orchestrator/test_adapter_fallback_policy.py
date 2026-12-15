@@ -14,6 +14,9 @@ from unittest import mock
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
+SCRIPTS_DIR = THIS_DIR.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 import common
 import provider_permissions
@@ -1175,6 +1178,33 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
 
         second = json.loads((slots["claude2"] / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
         self.assertEqual(second["refreshToken"], "fresh-refresh")
+
+    def test_slot_on_supervisor_profile_outlives_its_own_stale_env_token(self) -> None:
+        config_dir = self._slot(
+            "claude",
+            accessToken="sk-ant-oat01-old",
+            refreshToken="old-refresh",
+            expiresAt=self.now_ms - 3_600_000,
+        )
+        config = self._config({"claude": config_dir})
+        # The supervisor runs on this very profile and keeps the access token it
+        # was started with. Once the CLI has renewed the login, that token no
+        # longer matches the stored one, yet it is still not a long-lived login.
+        parent = {"CLAUDE_CONFIG_DIR": str(config_dir), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}
+        for idle_round in range(2):
+            with self.subTest(round=idle_round):
+                self.runs.clear()
+                self._expire(config_dir)
+                capability, result, spawn = self._deliver(config, "claude", os_env=parent)
+
+                self.assertTrue(capability.can_auto_deliver)
+                self.assertTrue(result.ok)
+                spawn.assert_called_once()
+                self.assertEqual(self._work_runs(config_dir), idle_round + 1)
+                self.assertIn('"result": "work done"', self.runs[0]["output"])
+                self.assertFalse("CLAUDE_CODE_OAUTH_TOKEN" in self.runs[0]["env"], "worker env carries an OAuth token")
+                self.assertFalse(any(call["env_token"] for call in self._cli_calls(config_dir)))
+                self._assert_no_secret(result)
 
     def test_slot_configured_long_lived_token_stays_over_parent_leftover(self) -> None:
         token_file = self.root / "claude2-token"

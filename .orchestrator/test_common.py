@@ -526,6 +526,29 @@ class ClaudeAuthTests(unittest.TestCase):
             self.assertEqual(same["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-parent")
             self.assertEqual(os.environ["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-parent")
 
+    def test_inherited_token_on_same_profile_yields_only_to_a_usable_stored_login(self) -> None:
+        lapsed = self.now_ms - 60_000
+        cases = (
+            ("fresh", {"expiresAt": self.now_ms + 3_600_000}, False),
+            ("renewable", {"expiresAt": lapsed, "refreshToken": "old-refresh"}, False),
+            ("unrenewable", {"expiresAt": lapsed}, True),
+            ("refresh_expired", {"expiresAt": lapsed, "refreshToken": "old-refresh",
+                                 "refreshTokenExpiresAt": lapsed}, True),
+        )
+        parent = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-parent")
+        with mock.patch.dict(os.environ, parent, clear=True):
+            for name, oauth, kept in cases:
+                with self.subTest(stored_login=name):
+                    before = self._write_credentials(accessToken="sk-ant-oat01-renewed", **oauth)
+                    env = common.apply_claude_oauth_token_file(dict(parent), {})
+                    self.assertEqual("CLAUDE_CODE_OAUTH_TOKEN" in env, kept)
+                    self.assertEqual((self.config_dir / ".credentials.json").read_bytes(), before)
+
+                    # A token this slot configures itself is not an inherited one.
+                    runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"}}
+                    explicit = common.apply_claude_oauth_token_file({**parent, **runtime["env"]}, runtime)
+                    self.assertEqual(explicit["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-explicit")
+
     def test_slot_configured_token_wins_over_inherited_one(self) -> None:
         token_file = self.config_dir.parent / "slot-token"
         token_file.write_text("sk-ant-oat01-from-file\n", encoding="utf-8")

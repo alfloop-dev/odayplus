@@ -634,6 +634,11 @@ def claude_oauth_refreshable(oauth: dict[str, Any], *, skew_seconds: int = 300) 
     return expires_at_ms > int(time.time() * 1000) + (skew_seconds * 1000)
 
 
+def _claude_stored_login_usable(oauth: dict[str, Any]) -> bool:
+    """Whether the CLI can run on this stored login, renewing it if it lapsed."""
+    return not claude_oauth_token_expired(oauth) or claude_oauth_refreshable(oauth)
+
+
 def claude_oauth_token_from_env(env: dict[str, str] | None = None) -> str | None:
     source = env or os.environ
     token = str(source.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
@@ -647,9 +652,11 @@ def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) 
     applied. A token the slot configures itself, in `runtime.env` or in
     `oauth_token_file`, is a legitimate long-lived login and wins. A token
     only inherited from the supervisor's env belongs to the supervisor's own
-    Claude profile: when this slot runs on a different profile it is another
-    login's leftover, and passing it on would override the slot's own CLI
-    login, so it is removed.
+    Claude profile, so it is removed when this slot runs on a different one.
+    On the same profile it is still only as old as the supervisor process:
+    after the CLI has renewed the stored login it is a stale copy that cannot
+    be told from a long-lived token, so it also yields to a stored login the
+    CLI can use or renew, and is kept only when there is none.
     """
     if str((runtime.get("env", {}) or {}).get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip():
         return env
@@ -662,7 +669,10 @@ def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) 
         if token:
             env["CLAUDE_CODE_OAUTH_TOKEN"] = token
             return env
-    if claude_credentials_path(env) != claude_credentials_path(dict(os.environ)):
+    loaded = load_claude_oauth_tokens(env)
+    if claude_credentials_path(env) != claude_credentials_path(dict(os.environ)) or (
+        loaded and _claude_stored_login_usable(loaded[1])
+    ):
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     return env
 
@@ -720,7 +730,7 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
     so the CLI uses, and renews, the slot's own credentials; a distinct
     long-lived token stays the login when the stored one has lapsed. Which
     token reaches this check is settled by `apply_claude_oauth_token_file`:
-    one inherited from another profile's env never does.
+    one inherited from the supervisor's env never displaces a usable login.
     """
     if not binary:
         return False
@@ -731,7 +741,7 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
         stored_token = str((oauth or {}).get("accessToken") or "").strip()
         if oauth is not None and stored_token == env_token:
             _drop_mirrored_claude_env_token(env)
-            return not claude_oauth_token_expired(oauth) or claude_oauth_refreshable(oauth)
+            return _claude_stored_login_usable(oauth)
         if oauth is not None and stored_token and not claude_oauth_token_expired(oauth):
             _drop_mirrored_claude_env_token(env)
         return True
@@ -753,7 +763,7 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
     if oauth is None:
         # `loggedIn` alone is not proof of credentials this slot can renew.
         return False
-    return not claude_oauth_token_expired(oauth) or claude_oauth_refreshable(oauth)
+    return _claude_stored_login_usable(oauth)
 
 
 # Every provider wrapper in `.orchestrator/bin/` reports a missing target with
