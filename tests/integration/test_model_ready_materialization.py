@@ -12,6 +12,7 @@ durable repositories/recorder against the same on-disk SQLite file.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
@@ -506,32 +507,7 @@ def _query_observation_inputs(
         (tenant_id,),
     )
     txn_stat_rows = client.query(
-        """
-        SELECT
-            txn.store_id,
-            (txn.event_time AT TIME ZONE 'UTC')::date AS utc_date,
-            count(*)::bigint AS total_txns,
-            count(*) FILTER (
-                WHERE txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'
-            )::bigint AS revenue_txns,
-            coalesce(
-                sum(txn.net_amount) FILTER (
-                    WHERE txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'
-                ),
-                0.0
-            )::double precision AS revenue_net_sum,
-            count(*) FILTER (WHERE txn.transaction_status = 'failed')::bigint AS failed_txns,
-            count(*) FILTER (
-                WHERE txn.transaction_status IN ('refunded', 'voided')
-            )::bigint AS refunded_or_voided_txns,
-            count(*) FILTER (
-                WHERE txn.transaction_status = 'succeeded' AND txn.currency <> 'TWD'
-            )::bigint AS non_twd_txns
-        FROM core.transactions AS txn
-        INNER JOIN core.stores AS store ON store.store_id = txn.store_id
-        WHERE store.tenant_id = ?
-        GROUP BY txn.store_id, (txn.event_time AT TIME ZONE 'UTC')::date
-        """,
+        _load_readback().FORECAST_DAILY_TXN_STATS_SQL,
         (tenant_id,),
     )
     settled_dates = {
@@ -578,6 +554,9 @@ def test_postgresql_forecast_observation_status_having_contract_never_zero_fills
     # Day 33: unobserved (settled run, 0 transactions, no outage)
     # Day 34: outage (settled run, 0 transactions, isolated outage scenario event)
     # Day 35: missing_transmission (no settled UTC day proof, or unsettled partition_complete=False)
+    # Day 36: succeeded USD only (non_twd_only; previously misfiled as failed_or_refunded_only)
+    # Day 37: failed + succeeded USD (other_or_mixed_non_revenue)
+    # Day 38: partial only (other_or_mixed_non_revenue; never a failure/refund)
     failed_day = start_day + timedelta(days=30)
     refunded_day = start_day + timedelta(days=31)
     voided_day = start_day + timedelta(days=32)
@@ -586,6 +565,9 @@ def test_postgresql_forecast_observation_status_having_contract_never_zero_fills
     missing_day = start_day + timedelta(days=35)
     zero_rev_day = start_day + timedelta(days=28)
     post_zero_day = start_day + timedelta(days=29)
+    usd_day = start_day + timedelta(days=36)
+    mixed_day = start_day + timedelta(days=37)
+    partial_day = start_day + timedelta(days=38)
 
     outage_event = readback.SimulatedScenarioEvent(
         scenario_id="SCN-OUTAGE-PG-001",
@@ -612,6 +594,25 @@ def test_postgresql_forecast_observation_status_having_contract_never_zero_fills
         for offset in range(total_days - 1):  # leave missing_day without a run
             day = start_day + timedelta(days=offset)
             runs[day] = _insert_settled_utc_order_run(connection, day, name_prefix="obs")
+        for day in (usd_day, mixed_day, partial_day):
+            runs[day] = _insert_settled_utc_order_run(connection, day, name_prefix="obs")
+        for label, day, status, currency in (
+            ("obs-usd", usd_day, "succeeded", "USD"),
+            ("obs-mixed-failed", mixed_day, "failed", "TWD"),
+            ("obs-mixed-usd", mixed_day, "succeeded", "USD"),
+            ("obs-partial", partial_day, "partial", "TWD"),
+        ):
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_id,
+                run_id=runs[day],
+                day=day,
+                label=label,
+                net_amount=100.0,
+                status=status,
+                currency=currency,
+            )
 
         for offset in range(28):
             day = start_day + timedelta(days=offset)
@@ -686,14 +687,24 @@ def test_postgresql_forecast_observation_status_having_contract_never_zero_fills
         assert int(store_day_rows[(str(store_id), zero_rev_day)]["transaction_count"]) == 1
         assert training_map[(str(store_id), zero_rev_day)]["is_training_eligible"] is True
         assert training_map[(str(store_id), post_zero_day)]["is_training_eligible"] is True
-        for non_rev_day in (failed_day, refunded_day, voided_day, unobserved_day, outage_day, missing_day):
+        for non_rev_day in (
+            failed_day,
+            refunded_day,
+            voided_day,
+            unobserved_day,
+            outage_day,
+            missing_day,
+            usd_day,
+            mixed_day,
+            partial_day,
+        ):
             assert (str(store_id), non_rev_day) not in store_day_rows
             assert (str(store_id), non_rev_day) not in training_map
 
         report = readback.classify_forecast_store_day_observations(
             store_inventory=store_rows,
             first_utc_date=start_day,
-            last_utc_date=missing_day,
+            last_utc_date=partial_day,
             daily_txn_stats=txn_stats,
             settled_utc_dates=settled_dates,
             store_day_rows=store_day_rows,
@@ -705,10 +716,28 @@ def test_postgresql_forecast_observation_status_having_contract_never_zero_fills
             "positive_revenue": 29,
             "valid_zero_net_revenue": 1,
             "failed_or_refunded_only": 3,
+            "non_twd_only": 1,
+            "other_or_mixed_non_revenue": 2,
             "unobserved": 1,
             "missing_transmission": 1,
             "outage": 1,
         }
+        gaps = {
+            gap["date"]: gap for gap in report["per_store"][str(store_id)]["gap_days"]
+        }
+        assert gaps[usd_day.isoformat()]["status"] == "non_twd_only"
+        assert gaps[usd_day.isoformat()]["non_revenue_reason_counts"] == {
+            "failed": 0,
+            "refunded_or_voided": 0,
+            "non_twd_succeeded": 1,
+            "other_status": 0,
+        }
+        assert gaps[mixed_day.isoformat()]["status"] == "other_or_mixed_non_revenue"
+        assert gaps[mixed_day.isoformat()]["non_revenue_reason_counts"]["failed"] == 1
+        assert gaps[mixed_day.isoformat()]["non_revenue_reason_counts"]["non_twd_succeeded"] == 1
+        assert gaps[partial_day.isoformat()]["status"] == "other_or_mixed_non_revenue"
+        assert gaps[partial_day.isoformat()]["non_revenue_reason_counts"]["other_status"] == 1
+        assert gaps[failed_day.isoformat()]["status"] == "failed_or_refunded_only"
 
         # An unsettled partition (partition_complete=False) with an ingested
         # transaction must also be classified as missing_transmission and never eligible.
@@ -734,7 +763,7 @@ def test_postgresql_forecast_observation_status_having_contract_never_zero_fills
             unsettled_report = readback.classify_forecast_store_day_observations(
                 store_inventory=s_rows,
                 first_utc_date=start_day,
-                last_utc_date=missing_day,
+                last_utc_date=partial_day,
                 daily_txn_stats=t_stats,
                 settled_utc_dates=s_dates,
                 store_day_rows=sd_rows,
@@ -808,7 +837,18 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                     net_amount=400.0 + offset,
                 )
             # Store C (vending, 210d span with failed-only & refunded-only gaps splitting runs < 168d)
-            if offset == 100:
+            if offset == 50:
+                _insert_store_txn(
+                    connection,
+                    tenant_id=tenant_id,
+                    store_id=store_gapped,
+                    run_id=runs[day],
+                    day=day,
+                    label=f"c-usd-{offset}",
+                    net_amount=300.0,
+                    currency="USD",
+                )
+            elif offset == 100:
                 _insert_store_txn(
                     connection,
                     tenant_id=tenant_id,
@@ -916,6 +956,12 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
             "FAILED_OR_REFUNDED_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW"
             in by_code["SEG-STORE-003-GAP"]["gap_reasons"]
         )
+        assert (
+            "NON_TWD_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW"
+            in by_code["SEG-STORE-003-GAP"]["gap_reasons"]
+        )
+        assert by_code["SEG-STORE-003-GAP"]["observation_status_counts"]["non_twd_only"] == 1
+        assert by_code["SEG-STORE-003-GAP"]["observation_status_counts"]["failed_or_refunded_only"] == 2
         assert seg_1["by_store_format"]["laundry"]["stores_with_24w"] == 1
         assert seg_1["by_store_format"]["vending"]["stores_with_24w"] == 0
 
@@ -1008,3 +1054,207 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
             )
             with pytest.raises(ModelReadyDataError, match="TEST_BLOCKED"):
                 source.load(spec, bounds)
+
+
+def test_classifier_refuses_transactions_without_an_explained_reason() -> None:
+    readback = _load_readback()
+    store_id = str(_uuid("store:unexplained"))
+    day = date(2026, 3, 1)
+    with pytest.raises(readback.SimulatedDataValidationError, match="UNEXPLAINED_TRANSACTION_STATUS"):
+        readback.classify_forecast_store_day_observations(
+            store_inventory=[{"store_id": store_id, "source_store_id": "U-1"}],
+            first_utc_date=day,
+            last_utc_date=day,
+            # Two transactions but only one is accounted for by a known reason.
+            daily_txn_stats={(store_id, day): {"total_txns": 2, "failed_txns": 1}},
+            settled_utc_dates={day},
+            store_day_rows={},
+            training_rows={},
+        )
+
+
+def _cli_pass(*, resume: bool, processed: int = 5, checksum: str = "c1") -> dict[str, Any]:
+    runs = [
+        {
+            "run_id": f"run-{resume}-{key}",
+            "source_kind": kind,
+            "partition_key": key,
+            "status": "SUCCEEDED",
+            "processed_count": processed,
+            "resumed_from": None,
+            "reconciliation": {
+                "reconciled": True,
+                "source_total": processed,
+                "canonical_count": processed,
+                "source_checksum": checksum,
+                "canonical_checksum": checksum,
+            },
+        }
+        for kind, key in (("place", "ref"), ("orders", "2026-03-01"), ("orders", "2026-03-02"))
+    ]
+    argv = [] if resume else ["--no-resume"]
+    return {"argv": argv, "exit_code": 0, "status": "SUCCEEDED", "runs": runs}
+
+
+def _readback_state(snapshot_id: str = "ds_same", lineage_records: int = 1) -> dict[str, Any]:
+    return {
+        "canonical": {"transactions": 10, "order_lineage_rows": 10, "every_order_landed_once": True},
+        "forecast_store_days_utc": {"rows": 4},
+        "forecast_training_view": {"rows": 4, "eligible_rows": 3},
+        "observation_status_audit": {"totals_by_status": {"positive_revenue": 4}},
+        "segment_quality_report": {"by_horizon": {"4": {"row_count": 3}}},
+        "training_contract": {
+            "status": "loaded",
+            "daily_rows": 3,
+            "horizon_rows": 3,
+            "horizon_rows_by_weeks": {"4": 3},
+            "minimum_rows_met": True,
+        },
+        "dataset_snapshot": {
+            "status": "materialized",
+            "dataset_snapshot_id": snapshot_id,
+            "row_count": 3,
+            "entity_count": 3,
+            "training_record_count": 3,
+            "excluded_record_count": 0,
+            "source_snapshot_count": 10,
+            "content_sha256_excluding_clocks": "content",
+            "lineage_record_count": lineage_records,
+            "reloaded_matches_original": True,
+        },
+    }
+
+
+def test_rerun_idempotency_requires_a_nonempty_full_replay_of_the_same_batch() -> None:
+    readback = _load_readback()
+    first = readback.summarize_backfill_cli_pass([_cli_pass(resume=True)], resume=True)
+    second = readback.summarize_backfill_cli_pass([_cli_pass(resume=False)], resume=False)
+    ok = readback.evaluate_rerun_idempotency(
+        first_pass=first, second_pass=second, first_state=_readback_state(), second_state=_readback_state()
+    )
+    assert ok["idempotent"] is True and ok["failed_checks"] == []
+
+    def failed(**overrides: Any) -> list[str]:
+        kwargs = {
+            "first_pass": first,
+            "second_pass": second,
+            "first_state": _readback_state(),
+            "second_state": _readback_state(),
+            **overrides,
+        }
+        result = readback.evaluate_rerun_idempotency(**kwargs)
+        assert result["idempotent"] is False
+        return result["failed_checks"]
+
+    # Default resume reprocesses nothing after a complete first pass.
+    resumed_empty = readback.summarize_backfill_cli_pass(
+        [_cli_pass(resume=True, processed=0)], resume=True
+    )
+    assert {"second_pass_is_full_replay", "second_pass_processed_nonempty"} <= set(
+        failed(second_pass=resumed_empty)
+    )
+    # A different source batch must not count as a replay of the first.
+    other_batch = readback.summarize_backfill_cli_pass(
+        [_cli_pass(resume=False, checksum="c2")], resume=False
+    )
+    assert failed(second_pass=other_batch) == ["same_source_batch_checksums"]
+    # Snapshot identity, single lineage and durable reload are all required.
+    assert failed(second_state=_readback_state(snapshot_id="ds_other", lineage_records=2)) == [
+        "dataset_snapshot_id",
+        "single_lineage_record",
+    ]
+    not_reloaded = _readback_state()
+    not_reloaded["dataset_snapshot"]["reloaded_matches_original"] = False
+    assert failed(second_state=not_reloaded) == ["snapshot_reloads_match"]
+    drifted_segments = _readback_state()
+    drifted_segments["segment_quality_report"] = {"by_horizon": {"4": {"row_count": 2}}}
+    assert failed(second_state=drifted_segments) == ["segment_quality_report"]
+
+
+def test_readback_main_exits_nonzero_when_rerun_is_not_idempotent(monkeypatch, tmp_path) -> None:
+    readback = _load_readback()
+    first = readback.summarize_backfill_cli_pass([_cli_pass(resume=True)], resume=True)
+    receipt = {
+        "canonical": {"every_order_landed_once": True},
+        "training_contract": {"minimum_rows_met": True},
+        "order_runs": {"statuses": {"SUCCEEDED": 2}},
+        "backfill_passes": {"first": first, "second": None},
+        "dataset_snapshot": {"status": "materialized", "reloaded_matches_original": True},
+    }
+    assert readback.readback_receipt_failures(receipt, verify_rerun=False) == []
+    assert readback.readback_receipt_failures(receipt, verify_rerun=True) == ["RERUN_NOT_VERIFIED"]
+
+    non_idempotent = {
+        **receipt,
+        "rerun_idempotency": {
+            "verified": True,
+            "idempotent": False,
+            "failed_checks": ["dataset_snapshot_id"],
+        },
+    }
+    monkeypatch.setattr(readback, "run", lambda args: dict(non_idempotent))
+    out = tmp_path / "receipt.json"
+    argv = ["--admin-dsn", "postgresql://unused", "--scratch", str(tmp_path), "--out", str(out)]
+    assert readback.main([*argv, "--verify-rerun"]) == 1
+    written = json.loads(out.read_text())
+    assert written["exit_failures"] == ["RERUN_NOT_IDEMPOTENT:dataset_snapshot_id"]
+
+    monkeypatch.setattr(readback, "run", lambda args: dict(receipt))
+    assert readback.main(argv) == 0
+
+
+@pytest.mark.requires_live_env
+def test_readback_cli_full_replay_on_isolated_postgresql(intake_pg_server, tmp_path) -> None:
+    """Drive the real readback CLI: backfill.main -> views -> load -> snapshot, twice.
+
+    The second pass is a full ``--no-resume`` replay. It reproduces the same batch
+    and every data count, but the canonical store refreshes observation_time and
+    ingested_at, which moves feature_snapshot_time and therefore dataset_snapshot_id.
+    The CLI must report that as non-idempotent and exit non-zero.
+    """
+    import psycopg
+
+    readback = _load_readback()
+    admin_dsn = psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params)
+    common = ["--admin-dsn", admin_dsn, "--stores", "2", "--order-days", "120"]
+
+    single_out = tmp_path / "single.json"
+    assert readback.main(
+        [*common, "--scratch", str(tmp_path / "s1"), "--out", str(single_out)]
+    ) == 0
+    single = json.loads(single_out.read_text())
+    assert single["exit_failures"] == []
+    assert single["disposable_database_dropped"] is True
+    assert single["canonical"]["every_order_landed_once"] is True
+    assert single["backfill_passes"]["second"] is None
+    first_only = single["backfill_passes"]["first"]
+    assert first_only["all_exit_zero"] and first_only["all_partitions_succeeded_and_reconciled"]
+    assert first_only["order_processed_total"] >= single["source"]["orders"] > 0
+    assert single["training_contract"]["minimum_rows_met"] is True
+    assert single["dataset_snapshot"]["reloaded_matches_original"] is True
+    assert single["observation_status_audit"]["unknown_zero_filled_count"] == 0
+
+    rerun_out = tmp_path / "rerun.json"
+    assert readback.main(
+        [*common, "--verify-rerun", "--scratch", str(tmp_path / "s2"), "--out", str(rerun_out)]
+    ) == 1
+    rerun_receipt = json.loads(rerun_out.read_text())
+    first, second = (rerun_receipt["backfill_passes"][key] for key in ("first", "second"))
+    assert "--no-resume" not in first["cli"][0]["argv"]
+    assert all("--no-resume" in cli["argv"] for cli in second["cli"])
+    assert second["resumed_partition_count"] == 0
+    assert second["order_processed_total"] == first["order_processed_total"] > 0
+    assert [p["partition_key"] for p in second["partitions"]] == [
+        p["partition_key"] for p in first["partitions"]
+    ]
+    rerun = rerun_receipt["rerun_idempotency"]
+    assert rerun["failed_checks"] == ["dataset_snapshot_id", "single_lineage_record"]
+    assert all(
+        passed for name, passed in rerun["checks"].items() if name not in rerun["failed_checks"]
+    )
+    assert rerun["checks"]["dataset_snapshot_content_excluding_clocks"] is True
+    first_clocks, second_clocks = rerun["clock_drift"]["canonical"]
+    assert second_clocks["min_observation_time"] > first_clocks["max_observation_time"]
+    assert rerun_receipt["exit_failures"] == [
+        "RERUN_NOT_IDEMPOTENT:dataset_snapshot_id,single_lineage_record"
+    ]

@@ -2848,10 +2848,76 @@ OBSERVATION_STATUSES: tuple[str, ...] = (
     "positive_revenue",
     "valid_zero_net_revenue",
     "failed_or_refunded_only",
+    "non_twd_only",
+    "other_or_mixed_non_revenue",
     "unobserved",
     "missing_transmission",
     "outage",
 )
+
+# Status for settled, observed days whose transactions never satisfy the
+# forecast_store_days revenue predicate (succeeded AND currency = 'TWD'),
+# keyed by the single non-revenue reason that explains every transaction.
+_SINGLE_REASON_NON_REVENUE_STATUS: dict[str, str] = {
+    "failed": "failed_or_refunded_only",
+    "refunded_or_voided": "failed_or_refunded_only",
+    "non_twd_succeeded": "non_twd_only",
+}
+
+# Per (store, UTC day) transaction facts read from core.transactions.  The
+# revenue predicate mirrors model_ready.forecast_store_days; the remaining
+# columns partition every non-revenue transaction into exactly one reason so
+# that the classifier never has to infer a cause.  ``?`` is the tenant id.
+FORECAST_DAILY_TXN_STATS_SQL = """
+SELECT
+    txn.store_id,
+    (txn.event_time AT TIME ZONE 'UTC')::date AS utc_date,
+    count(*)::bigint AS total_txns,
+    count(*) FILTER (
+        WHERE txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'
+    )::bigint AS revenue_txns,
+    coalesce(
+        sum(txn.net_amount) FILTER (
+            WHERE txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'
+        ),
+        0.0
+    )::double precision AS revenue_net_sum,
+    count(*) FILTER (WHERE txn.transaction_status = 'failed')::bigint AS failed_txns,
+    count(*) FILTER (
+        WHERE txn.transaction_status IN ('refunded', 'voided')
+    )::bigint AS refunded_or_voided_txns,
+    count(*) FILTER (
+        WHERE txn.transaction_status = 'succeeded' AND txn.currency IS DISTINCT FROM 'TWD'
+    )::bigint AS non_twd_txns,
+    count(*) FILTER (
+        WHERE txn.transaction_status NOT IN ('succeeded', 'failed', 'refunded', 'voided')
+    )::bigint AS other_status_txns
+FROM core.transactions AS txn
+INNER JOIN core.stores AS store ON store.store_id = txn.store_id
+WHERE store.tenant_id = ?
+GROUP BY txn.store_id, (txn.event_time AT TIME ZONE 'UTC')::date
+"""
+
+
+def _non_revenue_reason_counts(
+    stats: Mapping[str, Any], *, store_id: str, day: date
+) -> dict[str, int]:
+    """Partition a day's non-revenue transactions by their actual status/currency."""
+    total_txns = int(stats.get("total_txns") or 0)
+    revenue_txns = int(stats.get("revenue_txns") or 0)
+    counts = {
+        "failed": int(stats.get("failed_txns") or 0),
+        "refunded_or_voided": int(stats.get("refunded_or_voided_txns") or 0),
+        "non_twd_succeeded": int(stats.get("non_twd_txns") or 0),
+        "other_status": int(stats.get("other_status_txns") or 0),
+    }
+    if revenue_txns + sum(counts.values()) != total_txns:
+        raise SimulatedDataValidationError(
+            "UNEXPLAINED_TRANSACTION_STATUS",
+            f"{store_id}:{day.isoformat()} has {total_txns} transactions but "
+            f"{revenue_txns} revenue + {counts} non-revenue reasons",
+        )
+    return counts
 
 
 def _outage_store_days(
@@ -2910,9 +2976,7 @@ def classify_forecast_store_day_observations(
             total_txns = int(stats.get("total_txns") or 0)
             revenue_txns = int(stats.get("revenue_txns") or 0)
             revenue_net_sum = float(stats.get("revenue_net_sum") or 0.0)
-            failed_txns = int(stats.get("failed_txns") or 0)
-            refunded_or_voided_txns = int(stats.get("refunded_or_voided_txns") or 0)
-            non_twd_txns = int(stats.get("non_twd_txns") or 0)
+            reason_counts = _non_revenue_reason_counts(stats, store_id=store_id, day=cursor)
 
             store_day_row = store_day_rows.get(key)
             training_row = training_rows.get(key)
@@ -2962,12 +3026,18 @@ def classify_forecast_store_day_observations(
                         f"Unexpected negative daily net revenue for {store_id}:{cursor.isoformat()}",
                     )
             else:
+                present_reasons = {reason for reason, count in reason_counts.items() if count}
+                single_reason_statuses = {
+                    _SINGLE_REASON_NON_REVENUE_STATUS.get(reason) for reason in present_reasons
+                }
                 if key in outage_days:
                     status = "outage"
-                elif total_txns > 0:
-                    status = "failed_or_refunded_only"
-                else:
+                elif total_txns == 0:
                     status = "unobserved"
+                elif len(single_reason_statuses) == 1 and None not in single_reason_statuses:
+                    status = single_reason_statuses.pop()
+                else:
+                    status = "other_or_mixed_non_revenue"
 
             store_counts[status] += 1
             totals[status] += 1
@@ -2977,9 +3047,7 @@ def classify_forecast_store_day_observations(
                         "date": cursor.isoformat(),
                         "status": status,
                         "total_txns": total_txns,
-                        "failed_txns": failed_txns,
-                        "refunded_or_voided_txns": refunded_or_voided_txns,
-                        "non_twd_txns": non_twd_txns,
+                        "non_revenue_reason_counts": reason_counts,
                         "in_forecast_store_days": store_day_row is not None,
                         "training_eligible": bool(
                             training_row and training_row.get("is_training_eligible")
@@ -3084,8 +3152,14 @@ def build_forecast_segment_quality_report(
         if not meets_min_seg:
             gap_reasons.append("BELOW_MINIMUM_SEGMENT_ROWS")
         if not meets_24w or any(horizon_counts[str(hw)] == 0 for hw in FORECASTOPS_HORIZON_WEEKS):
-            if obs_counts["failed_or_refunded_only"] > 0 and longest_run < 168:
-                gap_reasons.append("FAILED_OR_REFUNDED_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW")
+            if longest_run < 168:
+                for status, reason in (
+                    ("failed_or_refunded_only", "FAILED_OR_REFUNDED_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW"),
+                    ("non_twd_only", "NON_TWD_ONLY_GAPS_SPLIT_CONTIGUOUS_WINDOW"),
+                    ("other_or_mixed_non_revenue", "OTHER_OR_MIXED_NON_REVENUE_GAPS_SPLIT_CONTIGUOUS_WINDOW"),
+                ):
+                    if obs_counts[status] > 0:
+                        gap_reasons.append(reason)
             if obs_counts["outage"] > 0:
                 gap_reasons.append("OUTAGE_GAPS_SPLIT_CONTIGUOUS_WINDOW")
             if obs_counts["missing_transmission"] > 0:
@@ -3199,6 +3273,23 @@ def _verify_24w_contiguous_windows(
             )
 
 
+def _iso_or_none(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _snapshot_content_sha256_excluding_clocks(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Digest snapshot rows without the availability clocks that a replay may move."""
+    digest = hashlib.sha256()
+    for row in sorted(rows, key=lambda item: str(item["entity_id"])):
+        content = {
+            key: value
+            for key, value in row.items()
+            if not (key.endswith("_time") or key.endswith("_at"))
+        }
+        digest.update(json.dumps(content, sort_keys=True, default=str).encode("utf-8"))
+    return digest.hexdigest()
+
+
 def _collect_readback_state(
     *,
     params: dict[str, Any],
@@ -3234,6 +3325,10 @@ def _collect_readback_state(
             "SELECT count(*), count(DISTINCT source_id), count(DISTINCT run_id) "
             "FROM data_plane.canonical_lineage WHERE source_kind = 'orders'"
         ).fetchone()
+        canonical_clocks = connection.execute(
+            "SELECT min(observation_time), max(observation_time), min(ingested_at), max(ingested_at) "
+            "FROM core.transactions"
+        ).fetchone()
         run_states = connection.execute(
             "SELECT status, partition_complete, reconciled, count(*) FROM data_plane.ingestion_runs "
             "WHERE source_kind = 'orders' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
@@ -3244,32 +3339,7 @@ def _collect_readback_state(
             (spec.tenant_id,),
         )
         txn_stat_rows = client.query(
-            """
-            SELECT
-                txn.store_id,
-                (txn.event_time AT TIME ZONE 'UTC')::date AS utc_date,
-                count(*)::bigint AS total_txns,
-                count(*) FILTER (
-                    WHERE txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'
-                )::bigint AS revenue_txns,
-                coalesce(
-                    sum(txn.net_amount) FILTER (
-                        WHERE txn.transaction_status = 'succeeded' AND txn.currency = 'TWD'
-                    ),
-                    0.0
-                )::double precision AS revenue_net_sum,
-                count(*) FILTER (WHERE txn.transaction_status = 'failed')::bigint AS failed_txns,
-                count(*) FILTER (
-                    WHERE txn.transaction_status IN ('refunded', 'voided')
-                )::bigint AS refunded_or_voided_txns,
-                count(*) FILTER (
-                    WHERE txn.transaction_status = 'succeeded' AND txn.currency <> 'TWD'
-                )::bigint AS non_twd_txns
-            FROM core.transactions AS txn
-            INNER JOIN core.stores AS store ON store.store_id = txn.store_id
-            WHERE store.tenant_id = ?
-            GROUP BY txn.store_id, (txn.event_time AT TIME ZONE 'UTC')::date
-            """,
+            FORECAST_DAILY_TXN_STATS_SQL,
             (spec.tenant_id,),
         )
         settled_utc_rows = client.query(
@@ -3367,6 +3437,7 @@ def _collect_readback_state(
             )
         prepared = prepare_model_rows(model_spec, replace(loaded, as_of_time=snapshot_as_of))
         snapshot_rows = [row.mapping for row in prepared]
+        feature_times = [row["feature_snapshot_time"] for row in snapshot_rows]
         engine = SqliteEngine(snapshot_db_path)
         try:
             doc_store = SqliteDocumentStore(engine)
@@ -3409,6 +3480,11 @@ def _collect_readback_state(
             "source_snapshot_count": len(materialized.lineage.source_snapshot_ids),
             "view_versions": dict(materialized.lineage.view_versions),
             "lineage_record_count": lineage_count,
+            "content_sha256_excluding_clocks": _snapshot_content_sha256_excluding_clocks(
+                snapshot_rows
+            ),
+            "min_feature_snapshot_time": min(feature_times).isoformat(),
+            "max_feature_snapshot_time": max(feature_times).isoformat(),
             "reloaded_matches_original": (
                 reloaded.snapshot.dataset_snapshot_id == materialized.snapshot.dataset_snapshot_id
                 and reloaded.lineage.row_count == materialized.lineage.row_count
@@ -3434,6 +3510,12 @@ def _collect_readback_state(
             "order_lineage_distinct_sources": lineage[1],
             "order_lineage_owner_runs": lineage[2],
             "every_order_landed_once": canonical[0] == lineage[0] == lineage[1] == expected_orders,
+        },
+        "canonical_clocks": {
+            "min_observation_time": _iso_or_none(canonical_clocks[0]),
+            "max_observation_time": _iso_or_none(canonical_clocks[1]),
+            "min_ingested_at": _iso_or_none(canonical_clocks[2]),
+            "max_ingested_at": _iso_or_none(canonical_clocks[3]),
         },
         "run_states": [list(map(str, row)) for row in run_states],
         "views": {
@@ -3471,6 +3553,200 @@ def _collect_readback_state(
         "training_contract": horizon,
         "dataset_snapshot": dataset_snapshot_summary,
     }
+
+
+def summarize_backfill_cli_pass(
+    cli_runs: Sequence[Mapping[str, Any]], *, resume: bool
+) -> dict[str, Any]:
+    """Keep one backfill CLI pass's per-partition processing and reconciliation receipt."""
+    partitions: list[dict[str, Any]] = []
+    for cli in cli_runs:
+        for run_summary in cli["runs"]:
+            reconciliation = run_summary["reconciliation"]
+            partitions.append(
+                {
+                    "source_kind": run_summary["source_kind"],
+                    "partition_key": run_summary["partition_key"],
+                    "run_id": run_summary["run_id"],
+                    "status": run_summary["status"],
+                    "processed_count": int(run_summary["processed_count"]),
+                    "resumed_from": run_summary["resumed_from"],
+                    "reconciled": bool(reconciliation["reconciled"]),
+                    "source_total": int(reconciliation["source_total"]),
+                    "canonical_count": int(reconciliation["canonical_count"]),
+                    "source_checksum": reconciliation["source_checksum"],
+                    "canonical_checksum": reconciliation["canonical_checksum"],
+                }
+            )
+    order_partitions = [p for p in partitions if p["source_kind"] == SourceKind.ORDERS.value]
+    return {
+        "resume": resume,
+        "cli": [
+            {
+                "argv": list(cli["argv"]),
+                "exit_code": cli["exit_code"],
+                "status": cli["status"],
+                "runs": len(cli["runs"]),
+            }
+            for cli in cli_runs
+        ],
+        "all_exit_zero": bool(cli_runs) and all(cli["exit_code"] == 0 for cli in cli_runs),
+        "all_partitions_succeeded_and_reconciled": bool(partitions)
+        and all(p["status"] == "SUCCEEDED" and p["reconciled"] for p in partitions),
+        "partition_count": len(partitions),
+        "order_partition_count": len(order_partitions),
+        "order_processed_total": sum(p["processed_count"] for p in order_partitions),
+        "processed_total": sum(p["processed_count"] for p in partitions),
+        "resumed_partition_count": sum(1 for p in partitions if p["resumed_from"]),
+        "partitions": partitions,
+    }
+
+
+def _partition_facts(pass_summary: Mapping[str, Any], *fields: str) -> list[tuple[Any, ...]]:
+    return [
+        (p["source_kind"], p["partition_key"], *(p[field] for field in fields))
+        for p in pass_summary.get("partitions", [])
+    ]
+
+
+def evaluate_rerun_idempotency(
+    *,
+    first_pass: Mapping[str, Any],
+    second_pass: Mapping[str, Any],
+    first_state: Mapping[str, Any],
+    second_state: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compare a full no-resume replay with the first pass; every check must hold."""
+    first_snapshot = first_state.get("dataset_snapshot", {})
+    second_snapshot = second_state.get("dataset_snapshot", {})
+    first_contract = first_state.get("training_contract", {})
+    second_contract = second_state.get("training_contract", {})
+    checks = {
+        "second_pass_is_full_replay": (
+            second_pass.get("resume") is False
+            and second_pass.get("resumed_partition_count") == 0
+        ),
+        "second_pass_processed_nonempty": int(second_pass.get("order_processed_total") or 0) > 0,
+        "both_passes_succeeded_and_reconciled": all(
+            bool(item.get("all_exit_zero"))
+            and bool(item.get("all_partitions_succeeded_and_reconciled"))
+            for item in (first_pass, second_pass)
+        ),
+        "same_partitions": bool(_partition_facts(first_pass))
+        and _partition_facts(first_pass) == _partition_facts(second_pass),
+        "same_partition_processed_counts": (
+            _partition_facts(first_pass, "processed_count", "source_total", "canonical_count")
+            == _partition_facts(second_pass, "processed_count", "source_total", "canonical_count")
+        ),
+        "same_source_batch_checksums": (
+            _partition_facts(first_pass, "source_checksum", "canonical_checksum")
+            == _partition_facts(second_pass, "source_checksum", "canonical_checksum")
+        ),
+        "canonical_counts": first_state.get("canonical") == second_state.get("canonical")
+        and bool(second_state.get("canonical", {}).get("every_order_landed_once")),
+        "forecast_store_days_utc": (
+            first_state.get("forecast_store_days_utc") == second_state.get("forecast_store_days_utc")
+        ),
+        "forecast_training_view": (
+            first_state.get("forecast_training_view") == second_state.get("forecast_training_view")
+        ),
+        "observation_status_audit": (
+            first_state.get("observation_status_audit")
+            == second_state.get("observation_status_audit")
+        ),
+        "segment_quality_report": (
+            first_state.get("segment_quality_report") == second_state.get("segment_quality_report")
+        ),
+        "horizon_rows_by_weeks": (
+            first_contract.get("status") == second_contract.get("status") == "loaded"
+            and first_contract.get("daily_rows") == second_contract.get("daily_rows")
+            and first_contract.get("horizon_rows") == second_contract.get("horizon_rows")
+            and first_contract.get("horizon_rows_by_weeks")
+            == second_contract.get("horizon_rows_by_weeks")
+        ),
+        "dataset_snapshot_id": (
+            first_snapshot.get("status") == second_snapshot.get("status") == "materialized"
+            and first_snapshot.get("dataset_snapshot_id")
+            == second_snapshot.get("dataset_snapshot_id")
+        ),
+        "dataset_snapshot_row_counts": all(
+            first_snapshot.get(field) == second_snapshot.get(field)
+            for field in (
+                "row_count",
+                "entity_count",
+                "training_record_count",
+                "excluded_record_count",
+                "source_snapshot_count",
+            )
+        ),
+        "dataset_snapshot_content_excluding_clocks": (
+            first_snapshot.get("content_sha256_excluding_clocks") is not None
+            and first_snapshot.get("content_sha256_excluding_clocks")
+            == second_snapshot.get("content_sha256_excluding_clocks")
+        ),
+        "snapshot_reloads_match": (
+            first_snapshot.get("reloaded_matches_original") is True
+            and second_snapshot.get("reloaded_matches_original") is True
+        ),
+        "single_lineage_record": (
+            first_snapshot.get("lineage_record_count") == 1
+            and second_snapshot.get("lineage_record_count") == 1
+        ),
+    }
+    return {
+        "verified": True,
+        "idempotent": all(checks.values()),
+        "failed_checks": sorted(name for name, passed in checks.items() if not passed),
+        "checks": checks,
+        "first_order_processed_total": first_pass.get("order_processed_total"),
+        "second_order_processed_total": second_pass.get("order_processed_total"),
+        "dataset_snapshot_ids": [
+            first_snapshot.get("dataset_snapshot_id"),
+            second_snapshot.get("dataset_snapshot_id"),
+        ],
+        "lineage_record_count": second_snapshot.get("lineage_record_count"),
+        # Evidence only (never relaxes a check): which availability clocks the
+        # replay moved.  dataset_snapshot_id hashes feature_snapshot_time.
+        "clock_drift": {
+            "canonical": [first_state.get("canonical_clocks"), second_state.get("canonical_clocks")],
+            "feature_snapshot_time": [
+                {
+                    "min": item.get("min_feature_snapshot_time"),
+                    "max": item.get("max_feature_snapshot_time"),
+                }
+                for item in (first_snapshot, second_snapshot)
+            ],
+        },
+    }
+
+
+def readback_receipt_failures(receipt: Mapping[str, Any], *, verify_rerun: bool) -> list[str]:
+    """Return every reason the readback receipt must not exit 0 (empty means success)."""
+    failures: list[str] = []
+    if not receipt.get("canonical", {}).get("every_order_landed_once"):
+        failures.append("ORDERS_NOT_LANDED_EXACTLY_ONCE")
+    if not receipt.get("training_contract", {}).get("minimum_rows_met"):
+        failures.append("MINIMUM_ROWS_NOT_MET")
+    if set(receipt.get("order_runs", {}).get("statuses", {})) != {"SUCCEEDED"}:
+        failures.append("ORDER_RUNS_NOT_ALL_SUCCEEDED")
+    first_pass = receipt.get("backfill_passes", {}).get("first") or {}
+    if not (
+        first_pass.get("all_exit_zero")
+        and first_pass.get("all_partitions_succeeded_and_reconciled")
+    ):
+        failures.append("FIRST_BACKFILL_PASS_NOT_RECONCILED")
+    snapshot = receipt.get("dataset_snapshot", {})
+    if snapshot.get("status") != "materialized" or snapshot.get("reloaded_matches_original") is not True:
+        failures.append("DATASET_SNAPSHOT_NOT_REPRODUCED")
+    if verify_rerun:
+        rerun = receipt.get("rerun_idempotency")
+        if not rerun or rerun.get("verified") is not True:
+            failures.append("RERUN_NOT_VERIFIED")
+        elif rerun.get("idempotent") is not True:
+            failures.append(
+                "RERUN_NOT_IDEMPOTENT:" + ",".join(rerun.get("failed_checks") or ["unknown"])
+            )
+    return failures
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
@@ -3569,7 +3845,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         end = datetime.combine(last_day + timedelta(days=2), datetime.min.time(), tzinfo=ORDERS_BUSINESS_TIMEZONE)
         max_partitions = str(max(400, len(order_days) + 5))
 
-        def _run_backfill_pass() -> list[dict[str, Any]]:
+        def _run_backfill_cli_pass(*, resume: bool) -> list[dict[str, Any]]:
             runs_out: list[dict[str, Any]] = []
             with (
                 mock.patch.object(DataPlaneConfig, "from_env", classmethod(lambda cls, environment=None: config)),
@@ -3587,6 +3863,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         "--end", window_end.astimezone(UTC).isoformat(),
                         "--partition-days", "1", "--max-partitions", max_partitions,
                     ]
+                    if not resume:
+                        # Full replay: ignore per-partition checkpoints so every
+                        # source record is re-read and re-projected.
+                        argv.append("--no-resume")
                     buffer = io.StringIO()
                     with contextlib.redirect_stdout(buffer):
                         exit_code = backfill.main(argv)
@@ -3605,7 +3885,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     )
             return runs_out
 
-        cli_runs = _run_backfill_pass()
+        cli_runs = _run_backfill_cli_pass(resume=True)
+        first_pass = summarize_backfill_cli_pass(cli_runs, resume=True)
         order_runs = [r for r in cli_runs[1]["runs"] if r["source_kind"] == "orders"]
         model_spec = MODEL_SPECS["forecastops"]
         bounds = DataBounds(
@@ -3627,8 +3908,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         rerun_idempotency: dict[str, Any] | None = None
+        second_pass: dict[str, Any] | None = None
         if getattr(args, "verify_rerun", False):
-            _run_backfill_pass()
+            second_pass = summarize_backfill_cli_pass(
+                _run_backfill_cli_pass(resume=False), resume=False
+            )
             rerun_state = _collect_readback_state(
                 params=params,
                 spec=spec,
@@ -3641,49 +3925,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 snapshot_db_path=snapshot_db_path,
                 snapshot_run_id=f"sim-readback-{dbname}-2",
             )
-            checks = {
-                "canonical_transactions": (
-                    state["canonical"]["transactions"] == rerun_state["canonical"]["transactions"]
-                ),
-                "order_lineage_rows": (
-                    state["canonical"]["order_lineage_rows"]
-                    == rerun_state["canonical"]["order_lineage_rows"]
-                ),
-                "forecast_store_days_utc_rows": (
-                    state["forecast_store_days_utc"]["rows"]
-                    == rerun_state["forecast_store_days_utc"]["rows"]
-                ),
-                "forecast_training_view_rows": (
-                    state["forecast_training_view"]["rows"]
-                    == rerun_state["forecast_training_view"]["rows"]
-                ),
-                "eligible_rows": (
-                    state["forecast_training_view"]["eligible_rows"]
-                    == rerun_state["forecast_training_view"]["eligible_rows"]
-                ),
-                "horizon_rows": (
-                    state["training_contract"].get("horizon_rows")
-                    == rerun_state["training_contract"].get("horizon_rows")
-                ),
-                "horizon_rows_by_weeks": (
-                    state["training_contract"].get("horizon_rows_by_weeks")
-                    == rerun_state["training_contract"].get("horizon_rows_by_weeks")
-                ),
-                "dataset_snapshot_id": (
-                    state["dataset_snapshot"].get("dataset_snapshot_id")
-                    == rerun_state["dataset_snapshot"].get("dataset_snapshot_id")
-                ),
-                "single_lineage_record": (
-                    rerun_state["dataset_snapshot"].get("lineage_record_count") == 1
-                ),
-            }
-            rerun_idempotency = {
-                "verified": True,
-                "idempotent": all(checks.values()),
-                "checks": checks,
-                "dataset_snapshot_id": rerun_state["dataset_snapshot"].get("dataset_snapshot_id"),
-                "lineage_record_count": rerun_state["dataset_snapshot"].get("lineage_record_count"),
-            }
+            rerun_idempotency = evaluate_rerun_idempotency(
+                first_pass=first_pass,
+                second_pass=second_pass,
+                first_state=state,
+                second_state=rerun_state,
+            )
 
         receipt = {
             "label": SIMULATED_LABEL,
@@ -3723,6 +3970,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "processed_total": sum(r["processed_count"] for r in order_runs),
                 "durable_states": state["run_states"],
             },
+            "backfill_passes": {"first": first_pass, "second": second_pass},
             "canonical": state["canonical"],
             "views": state["views"],
             "forecast_store_days_utc": state["forecast_store_days_utc"],
@@ -3800,14 +4048,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.admin_dsn:
         parser.error("--admin-dsn is required when --mode readback")
     receipt = run(args)
+    failures = readback_receipt_failures(receipt, verify_rerun=args.verify_rerun)
+    receipt["exit_failures"] = failures
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
-    ok = (
-        receipt.get("canonical", {}).get("every_order_landed_once")
-        and receipt.get("training_contract", {}).get("minimum_rows_met")
-        and set(receipt.get("order_runs", {}).get("statuses", {})) == {"SUCCEEDED"}
-    )
-    return 0 if ok else 1
+    return 0 if not failures else 1
 
 
 if __name__ == "__main__":
