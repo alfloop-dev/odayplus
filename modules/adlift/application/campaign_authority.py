@@ -576,6 +576,8 @@ class AdLiftCampaignBudgetAuthority:
             raise CampaignUnavailable("CAMPAIGN_REPORT_SAME_SQL_OWNER_REQUIRED")
         visible = []
         with engine.transaction():
+            if getattr(engine, "dialect", "") != "postgresql" and not engine._conn.in_transaction:
+                engine.execute("BEGIN IMMEDIATE")
             ready_rows = self._repo(tenant).readiness_rows()
             for ready in ready_rows:
                 if campaign_id is not None and ready.campaign_id != campaign_id:

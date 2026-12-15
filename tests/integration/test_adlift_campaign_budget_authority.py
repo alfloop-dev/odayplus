@@ -409,15 +409,16 @@ def test_actual_analysis_must_join_same_tenant_configuration_version_and_stores(
         assert c.bundle.adlift_campaign_repository.for_tenant(TENANT).readiness(campaign["campaign_id"], 1) is None
 
 
-def test_new_actual_report_replaces_readiness_and_old_bound_case_cannot_approve(tmp_path, monkeypatch):
+def test_native_round_freezes_readiness_until_post_execution_actuals(tmp_path, monkeypatch):
     with case(tmp_path / "report-race.sqlite3", monkeypatch) as c:
         campaign = create(c)
         assert analyze(c, campaign).status_code == 202
         native = pending(c, campaign)
-        assert analyze(c, campaign, key="actual-report-refresh").status_code == 202
         before = business(c)
-        assert decide(c, native).status_code == 409
-        assert business(c) == before and c.bundle.intervention_repository.get(native).approval is None
+        assert analyze(c, campaign, key="actual-report-refresh").status_code == 409
+        assert business(c) == before
+        assert decide(c, native).status_code == 200
+        assert c.bundle.intervention_repository.get(native).approval.approved
 
 
 def test_two_real_engine_native_decisions_commit_one_complete_authority_and_reopen(tmp_path, monkeypatch):
