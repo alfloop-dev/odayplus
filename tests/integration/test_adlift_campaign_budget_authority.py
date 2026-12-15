@@ -109,7 +109,7 @@ def case(path, monkeypatch, *, seed=True, restricted=False):
             audit_log=bundle.audit_log, job_queue=bundle.job_queue, runtime_mode="poc",
             campaign_repository=bundle.adlift_campaign_repository,
             store_repository=bundle.store_repository, brand_repository=bundle.brand_repository,
-            boundary=boundary, campaign_budget_authority=authority))
+            boundary=boundary, campaign_budget_authority=authority, intervention_workflow=workflow))
         app.include_router(create_interventions_router(workflow=workflow,
             store_repository=bundle.store_repository, brand_repository=bundle.brand_repository,
             label_registry=bundle.intervention_label_registry, job_queue=bundle.job_queue,
@@ -234,6 +234,33 @@ def initialize_authority(c):
 def business(c):
     return {table: [dict(r) for r in c.bundle.engine.query("SELECT * FROM " + table)]
             for table in ("durable_documents", "durable_jobs", "durable_outbox_events")}
+
+
+@pytest.mark.parametrize("store_id", (STORE, CONTROLS[0]))
+def test_bound_analysis_and_report_reads_reject_same_tenant_brand_transfer(tmp_path, monkeypatch, store_id):
+    from dataclasses import replace
+
+    with case(tmp_path / "ownership-read.sqlite3", monkeypatch) as c:
+        campaign = create(c)
+        analysis = analyze(c, campaign)
+        assert analysis.status_code == 202, analysis.text
+        job_id = analysis.json()["job_id"]
+        ready, _ = c.bundle.adlift_campaign_repository.for_tenant(TENANT).readiness(
+            campaign["campaign_id"], campaign["revision"])
+        assert ready.store_ownership == tuple(sorted((store, TENANT, "synthetic-brand")
+            for store in (STORE, CONTROLS[0])))
+        c.bundle.brand_repository.save_brand(Brand(brand_id="synthetic-reassigned-brand",
+            tenant_id=TENANT, brand_code="reassigned", brand_name="Synthetic reassigned brand"))
+        store = c.bundle.store_repository.get_store(store_id)
+        c.bundle.store_repository.save_store(replace(store, brand_id="synthetic-reassigned-brand"))
+        before = business(c)
+        assert analyze(c, campaign).status_code == 409
+        receipt = c.client.get("/adlift/incrementality-jobs/" + job_id, headers=_headers("marketer"))
+        assert receipt.status_code == 409, receipt.text
+        report = c.client.get("/adlift/reports/" + campaign["campaign_id"], headers=_headers("marketer"))
+        assert report.status_code == 409, report.text
+        assert business(c) == before
+        assert c.bundle.audit_log.verify_chain().ok
 
 
 def test_initial_allocation_requires_original_native_approval_not_authorized_zero(tmp_path, monkeypatch):
@@ -382,15 +409,16 @@ def test_actual_analysis_must_join_same_tenant_configuration_version_and_stores(
         assert c.bundle.adlift_campaign_repository.for_tenant(TENANT).readiness(campaign["campaign_id"], 1) is None
 
 
-def test_new_actual_report_replaces_readiness_and_old_bound_case_cannot_approve(tmp_path, monkeypatch):
+def test_native_round_freezes_readiness_until_post_execution_actuals(tmp_path, monkeypatch):
     with case(tmp_path / "report-race.sqlite3", monkeypatch) as c:
         campaign = create(c)
         assert analyze(c, campaign).status_code == 202
         native = pending(c, campaign)
-        assert analyze(c, campaign, key="actual-report-refresh").status_code == 202
         before = business(c)
-        assert decide(c, native).status_code == 409
-        assert business(c) == before and c.bundle.intervention_repository.get(native).approval is None
+        assert analyze(c, campaign, key="actual-report-refresh").status_code == 409
+        assert business(c) == before
+        assert decide(c, native).status_code == 200
+        assert c.bundle.intervention_repository.get(native).approval.approved
 
 
 def test_two_real_engine_native_decisions_commit_one_complete_authority_and_reopen(tmp_path, monkeypatch):
